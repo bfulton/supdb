@@ -1,0 +1,23 @@
+--- a/tests/settle.rs	2026-11-28 20:35:58.565137314 +0000
++++ b/tests/settle.rs	2026-11-28 20:35:58.567191217 +0000
+@@ -2901,7 +2901,20 @@
+                 want.insert(k.clone(), vec![vec![b'a' + round; 100]]);
+             }
+             db.commit().unwrap();
++            let landed = db.tables_landed();
+             db.seal().unwrap();
++            // The first seal's readable landing in before the second
++            // round's commit lends its batch: a landing between the lend
++            // and the pass has the thread skip the pass, the look the
++            // windows wait for never comes, and the writer waits out the
++            // hold's minute, two runs in thirty-six of the whole binary.
++            if round == 0 {
++                let t = std::time::Instant::now();
++                while db.tables_landed() == landed {
++                    assert!(t.elapsed().as_secs() < 60, "the first seal's landing");
++                    std::thread::sleep(std::time::Duration::from_millis(1));
++                }
++            }
+         }
+         let both = db.look_inside_a_freeze_held();
+         // Read with the look still held after its trim: nothing of the
