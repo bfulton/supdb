@@ -2415,15 +2415,16 @@ struct PhaseMark {
 /// Takes the readings around a bounded pass's phases, and nothing for
 /// an unbounded one, and the device's writes across the ordered load in
 /// either. The device is the one the store's directory is on
-/// (`env::device_stat_of`), or none: a device that is not the store's
+/// (`env::DeviceWrites`), or none: a device that is not the store's
 /// counts somebody else's requests.
 struct Counting<'a> {
     bound: Option<&'a Bound>,
     /// The store's directory, which the load's reading syncs.
     store_dir: PathBuf,
-    /// The store's device's `stat`, wherever it can be read.
-    store_dev: Option<PathBuf>,
-    /// The same, bounded alone: the phases' read counts.
+    /// The store's device's write counter, wherever it can be read.
+    store_dev: Option<env::DeviceWrites>,
+    /// The store's device's `stat`, bounded alone: the phases' read
+    /// counts.
     dev_stat: Option<PathBuf>,
     out: Vec<(String, String, PhaseCounts)>,
     trace: Option<PhaseTrace>,
@@ -2443,9 +2444,9 @@ impl<'a> Counting<'a> {
         if let Some(b) = bound {
             probe_counts(b)?;
         }
-        let store_dev = env::device_stat_of(dir);
+        let store_dev = env::DeviceWrites::of(dir);
         let dev_stat = bound
-            .and(store_dev.clone())
+            .and_then(|_| env::device_stat_of(dir))
             .filter(|p| dev_read_stat(p).is_some());
         Ok(Counting {
             bound,
@@ -2793,7 +2794,7 @@ fn read_phase(
 
 /// The pass's store loaded in key order, its seconds and the bytes its
 /// device wrote returned, or no bytes where the store is on no device the
-/// kernel counts (`env::device_stat_of`). Then the question whether a forced arm's form covers it:
+/// kernel counts (`env::DeviceWrites`). Then the question whether a forced arm's form covers it:
 /// the form files are made by the `sync` the load ends in, so a forced arm
 /// that is not covered, or a stride arm with no stride file, is refused here
 /// and not after the hour its reads would take.
@@ -2816,8 +2817,8 @@ fn ordered_load(
     let dev = || {
         counting
             .store_dev
-            .as_deref()
-            .and_then(env::device_written_bytes)
+            .as_ref()
+            .and_then(env::DeviceWrites::written_bytes)
     };
     env::sync_filesystem(&counting.store_dir)?;
     let d0 = dev();

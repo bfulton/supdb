@@ -158,17 +158,20 @@ reader being there.
 The load's two byte quantities are taken apart, and they are not the same
 question. Device bytes written per byte stored is a flow: the device's
 write counter across the load, what the engine made the disk do to take
-the keys durably, amplification included. It is read from the `stat` of
-the block device the store's directory is on (sectors written,
-`env::device_stat_of`), with the filesystem synced (`syncfs`) before the
-load's first batch and again after the arm's `sync`, both outside the
+the keys durably, amplification included. It is read from the device's
+own counter (`env::DeviceWrites`): on Linux the `stat` of the block
+device the store's directory is on (sectors written), on macOS the
+statistics IOKit's block storage driver keeps for the disk under the
+store's volume (`Bytes (Write)`), which are the whole disk's. The
+filesystem is synced (`syncfs`, on macOS the volume's `fsync_volume_np`)
+before the load's first batch and again after the arm's `sync`, both outside the
 clock: the first so that the window holds nothing an earlier pass left
 for the kernel to write, the second so that it holds everything this load
 did, the files an engine leaves to the kernel's writeback included
 (supdb writes its ordered indexes unsynced, since it rebuilds them) and
 the filesystem's journal and metadata. Where no such device is under the
-store -- off Linux, an overlay, a tmpfs -- the quantity is omitted, never
-taken from another counter. The device is the machine's, so another
+store -- an overlay, a tmpfs, a host that is neither -- the quantity is
+omitted, never taken from another counter. The device is the machine's, so another
 writer on it inside the window is counted too; the syncs leave the
 window only the load's own length for one.
 
