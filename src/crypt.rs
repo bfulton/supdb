@@ -568,34 +568,21 @@ pub struct ReadOptions {
     /// Without a bound, the default, a reader comes to hold as much
     /// plaintext as its reads have touched, up to the whole object, until
     /// it is dropped. Nothing is kept on a wasm target, whatever this says.
+    ///
+    /// A reader that keeps asks the kernel for the fresh pages of a long
+    /// range in one call (`MADV_POPULATE_WRITE`, Linux) before its chunks
+    /// are decrypted into them, where each chunk's first write would
+    /// otherwise fault its page in alone. Only a range of several chunks is
+    /// asked for, and no more of it than the reader has room to keep, so a
+    /// read of one chunk and a reader at its bound take no page they will
+    /// not write.
     pub keep_bytes: u64,
-    /// Ask the kernel for the fresh pages of a long range in one call
-    /// (`MADV_POPULATE_WRITE`, Linux) before its chunks are decrypted into
-    /// them, where each chunk's first write would otherwise fault its page
-    /// in alone. On by default: with a fast cipher the pages are most of a
-    /// first touch, and it took a quarter off the open of a `Blob` over an
-    /// envelope, which is its index sections' first touch, with no read
-    /// after it moved (`examples/crypt_cost.rs`, `kept+populate`). Only a
-    /// range of several chunks is asked for, and no more of it than the
-    /// reader has room to keep, so a read of one chunk and a reader at its
-    /// bound take no page they will not write.
-    pub populate: bool,
-    /// REFUTED here, and off: huge pages under the kept plaintext
-    /// (`MADV_HUGEPAGE`, Linux), one fault for two megabytes. The open and
-    /// the first pass of point reads both took four tenths longer with it
-    /// (`kept+huge` in the same probe), the kernel zeroing two megabytes
-    /// for a chunk of four kilobytes, and memory is then taken two
-    /// megabytes at a time whatever `keep_bytes` counts. Kept as the arm
-    /// for a host that prices a page otherwise.
-    pub huge_pages: bool,
 }
 
 impl Default for ReadOptions {
     fn default() -> Self {
         ReadOptions {
             keep_bytes: u64::MAX,
-            populate: true,
-            huge_pages: false,
         }
     }
 }
@@ -633,8 +620,6 @@ struct Kept {
     /// Plaintext bytes held, and the most that may be.
     bytes: AtomicU64,
     limit: u64,
-    /// `ReadOptions::populate`.
-    populate: bool,
     /// Chunks `READY`, and whether that is all of them.
     ready: AtomicU64,
     whole: std::sync::atomic::AtomicBool,
@@ -663,15 +648,8 @@ impl Kept {
         // A mapping the kernel will not make, an object past what it will
         // promise, is a reader that keeps nothing and not one that fails.
         let map: memmap2::MmapRaw = memmap2::MmapOptions::new().len(len).map_anon().ok()?.into();
-        #[cfg(target_os = "linux")]
-        if opts.huge_pages {
-            // SAFETY: advice over the whole of a mapping this value owns;
-            // it changes how the kernel backs the pages and no byte of one.
-            unsafe { libc::madvise(map.as_mut_ptr().cast(), len, libc::MADV_HUGEPAGE) };
-        }
         Some(Kept {
             map,
-            populate: opts.populate,
             state: (0..hdr.chunks())
                 .map(|_| std::sync::atomic::AtomicU8::new(EMPTY))
                 .collect(),
@@ -1070,7 +1048,7 @@ impl<B: Bytes, A: Aead> Bytes for Encrypted<B, A> {
             if !(long && k.knows(first, last)) {
                 // The pages from the first chunk not yet kept to the
                 // range's end, in one call, once.
-                let mut fresh = long && k.populate;
+                let mut fresh = long;
                 for c in first..=last {
                     #[cfg(test)]
                     k.walked.fetch_add(1, Ordering::Relaxed);
@@ -2009,7 +1987,6 @@ mod tests {
             keep_bytes: 16 * 4080,
             ..ReadOptions::default()
         };
-        assert!(bound.populate, "the default asks");
         let e = Encrypted::open_with(SliceBytes(&stored), Toy::new(11), &bound).unwrap();
         assert!(
             e.slice_at(0, p.len()).is_none(),
@@ -2023,17 +2000,11 @@ mod tests {
         );
         assert_eq!(read_whole(&e).unwrap(), p);
 
-        for (populate, huge_pages) in [(true, false), (false, false), (false, true), (true, true)] {
-            let opts = ReadOptions {
-                populate,
-                huge_pages,
-                ..ReadOptions::default()
-            };
-            let e = Encrypted::open_with(SliceBytes(&stored), Toy::new(11), &opts).unwrap();
-            assert_eq!(e.slice_at(4096, 300_000).unwrap(), &p[4096..304_096]);
-            assert_eq!(e.slice_at(0, p.len()).unwrap(), &p[..]);
-            assert_eq!(e.kept_bytes(), p.len() as u64);
-        }
+        let e = Encrypted::open_with(SliceBytes(&stored), Toy::new(11), &ReadOptions::default())
+            .unwrap();
+        assert_eq!(e.slice_at(4096, 300_000).unwrap(), &p[4096..304_096]);
+        assert_eq!(e.slice_at(0, p.len()).unwrap(), &p[..]);
+        assert_eq!(e.kept_bytes(), p.len() as u64);
     }
 
     /// A long range lent once is known whole after, and asked for again it
