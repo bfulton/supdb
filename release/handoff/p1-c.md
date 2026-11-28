@@ -12,7 +12,8 @@ and is signed. Times are UTC.
 | PR13 | `745febd` zpages-recode, `70cbecc` merge-drop, `70ce215` the zpages tests' Linux-only helpers (macOS clippy) | green at `70ce215`: every group, with `lists` rerun after `git fetch origin main` | RED against `8e3f9d71` on `merge`, carried to PR18 (below) |
 | PR14 | `1ee67db` zpages-coding, `e4e6e0f` `zpages_hold_after_settle` goes (no setter left), `b52e269` zpages-codec | green at `b52e269`: "all checks passed: build test stride onefile lint wasm bench lists" | green against `70ce215` |
 | PR15 | `607ed7d` the open's attach drops raw pages only where asked (a fix of 1ee67db's positional tuple), `69cec32` zpages-read, `f317848` zpages-walk | green at `f317848`: "all checks passed: build test stride onefile lint wasm bench lists" | RED against `b52e269` by the script's verdict, but it passes under the amended rule: each gain is inlining that moved, and every probe's net falls (below) |
-| PR16 | `6869f6c` zpages-cursor (seven options go; `zpages_scan_cursor` held as a hidden seam, below) | green at `6869f6c`: "all checks passed: build test stride onefile lint wasm bench lists" | RED against `f317848`: `scan` +1.0 and `scan_long` +1.15 a scan, `work` +0.83 an op, register allocation with the net above zero (below); reported |
+| PR16 | `6869f6c` zpages-cursor (seven options go; `zpages_scan_cursor` held as a hidden seam, below) | green at `6869f6c`: "all checks passed: build test stride onefile lint wasm bench lists" | RED against `f317848`: `scan` +1.0 and `scan_long` +1.15 a scan, `work` +0.83 an op, register allocation with the net above zero; carried (below) |
+| PR17 | `f344d83` forms-carry (`freeze_settles` held as a hidden seam, below), `ea77faf` hot-raw | green at `ea77faf`: "all checks passed: build test stride onefile lint wasm bench lists" (18:38 UTC) | RED against `6869f6c`: `Reader::sync_log` +1 a call (a `vzeroupper` on its exit), `Db::append_pinned` +0.27 an op on `work`; carried (below) |
 
 ### PR15's count, read by function
 
@@ -69,19 +70,45 @@ read by position:
     `FenceSearch::Words` and `true`, which are what its defaults gave.
   - Every other removed field is a struct's or an initializer's, named.
 
-## Next: PR17 (forms-carry, then hot-raw)
+## Stopped here, at the coordinator's word, after PR17
 
-- forms-carry: `forms_carry`, `freeze_settles` and `forms_rebase` go.
-  `rebase_recuts_sparse` is a seam: its arms supdb-rebasedrops and
-  supdb-rebasedropsshed go. 13 test functions in tests/db.rs.
-- hot-raw: eight options go. `zpages_hot_raw` and `zpages_hot_fill` are
-  seams: their arms supdb-znohotraw and supdb-znohotfill go. Five test
-  functions in tests/zpages.rs.
+The tree is clean and everything is pushed. Nothing of PR18 is written.
 
-Then:
+## Next: PR18 (settle-filing, then merge-walk)
 
-    sh scripts/check.sh           # to its last line
-    sh scripts/cost.sh 6869f6c    # nothing else on the machine
+- settle-filing: `forms_settle_past_llc`, `forms_settle_room_pressure`,
+  `forms_settle_sheds_unbound`, `forms_settle_keys_all`,
+  `forms_settle_rebuild_from`, `forms_settle_recent_pct` and
+  `forms_settle_far` go. `forms_settle_backlog_pct`, `forms_settle_every`
+  and `forms_settle_builds` are seams: their arms go and the fields stay
+  hidden. The arms supdb-cache64tofitzpageshot8dropsettleevery and
+  supdb-rebasedropsshed went already (745febd, f344d83). The tests are
+  two in tests/settle.rs and six in tests/db.rs; track B's settle
+  clusters edit tests/settle.rs too.
+- merge-walk: `merge_keys_by_heads`, `merge_walk_cached` and
+  `merge_verifies_inputs` go. `cursor_merge` stays as a seam (PR30's row).
+  It edits `bench/examples/merge_walk.rs`, the cost gate's `merge`
+  probe, and removes the collect-sort-probe merge path.
+- Before PR18, read each option's row in release/options.csv:
+
+      python3 -B -c "import csv; [print(r['name'],r['category'],r['decision']) for r in csv.DictReader(open('release/options.csv')) if r['name'].startswith(('forms_settle_','merge_keys_by','merge_walk_c','merge_verif'))]"
+
+- At its end, run the whole gate, then count against the group's base
+  and, for `compact_run`, against `8e3f9d71`:
+
+      sh scripts/check.sh           # to its last line
+      sh scripts/cost.sh ea77faf    # the group's base, the last code commit
+      sh scripts/cost.sh 8e3f9d71 merge
+
+  If `compact_run` still gains, make one try at a shape that removes the
+  carried value. If that fails, declare it in `scripts/raises.txt` with
+  the instruction reading as its reason, and report it.
+- To read a red by instruction, a copy of `scripts/cost.sh` without
+  `"$BIN"` in its cleanup line keeps the probes' binaries in
+  /tmp/supdb-cost/bin/{base,head}. Then run
+  `valgrind --tool=callgrind --dump-instr=yes --collect-atstart=no
+  --toggle-collect=<the probe's toggle>` on each, and disassemble with
+  `llvm-objdump` (binutils' objdump misdecodes some VEX instructions).
 
 ## Held back, and why
 
@@ -118,8 +145,37 @@ Then:
   and under one held cursor that count is one either way. Only its arm
   supdb-blockcursors goes. This waits for the coordinator to confirm.
 
-## After PR17
+- PR17's count against `6869f6c`:
+  - Every scan probe gains `Reader::sync_log` +0.999 a scan, and land
+    +1.695 an op. `sync_log`'s source did not change. Read by
+    instruction on `scan`, its hot path is the same but for one
+    `vzeroupper` before the head's `retq`. Its `vzeroupper` sites went
+    from 34 to 73 in the function, as an AVX register use moved onto a
+    path that shares the exit. It is not one of the allowed kinds: the
+    `scan` net is +1.30, `scan_s` +1.00 and `scan_z` +13.12.
+  - `work`: `Db::append_pinned` +0.267 an op (+80,000 over the run). It
+    has seven more instructions in the head and the same four
+    `vzeroupper`. It is not yet read by instruction.
+  - Carried, by the coordinator's word for PR16's, to the spill pass on
+    the merged tree.
+- PR16's two reds are carried to the same pass, with `settle_each` and
+  `patch_block`, by the coordinator's word.
+- `freeze_settles`: the ledger says inline, but it is kept as a hidden
+  seam, off as it ships, and only its two arms go.
+  `a_scan_builds_the_snapshot_only_where_a_block_needs_it` needs the
+  settling freeze to stand a scan over carried forms with no snapshot,
+  and a `db.settle()` before the counted scan did not bring that state
+  back. That test's subject, `scan_lazy_snapshot`, is track B's PR10
+  removal, and the seam can go with it.
+- Unresolved: `a_copy_of_fixed_size_records_is_one_stream_until_a_write_it_cannot_take`
+  (tests/settle.rs) failed 3 times in 25 runs of the binary at
+  `f344d83` and 0 in 26 at `d09c132`, and it passed all three times
+  PR17's gate ran it. The failure is an `abandon_forms` drop (reason 7),
+  which hangs on the upkeep's timing, and the commit only removes checks
+  of options that were always true. It is not yet called a flake.
 
-PR18 is settle-filing, then merge-walk. Each follows
+## The rules
+
+Each group follows
 `release/ledger-review/consistency-and-order.md` (its rows and its
 appendix) and `release/phase1.md`.
