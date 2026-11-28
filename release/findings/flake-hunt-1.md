@@ -58,6 +58,16 @@ of its own and its stores removed between runs. The driver is
 | two busy loops | not started | |
 | four busy loops | not started | |
 
+## The gate on `01c8d059`
+
+`sh scripts/check.sh`: `build` and `test` passed. `stride` failed once on
+`tests/durable.rs` `a_drain_names_its_runs_segment_durable_before_it_answers`
+("background-early: the drain answered early where it may", left 0,
+right 1). That test is the flakes session's, fixed on
+`claude/supdb-pretag-flakes` (`b19aba9`) and not in this tree. Then
+`sh scripts/check.sh stride onefile lint wasm bench lists` passed whole,
+`stride` included.
+
 ## The CI history
 
 Read through the Actions API: every workflow, every page, and the jobs of
