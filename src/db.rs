@@ -5692,96 +5692,6 @@ pub struct Options {
     /// On, the fsync, kept for pricing as `supdb-oidxsync` and
     /// `supdb-ingestoidxsync`.
     pub ord_durable: bool,
-    /// EXPERIMENT: whether an ordered table -- the memtable a direct run
-    /// keeps for the reads a run in progress serves -- holds its committed
-    /// values as references into the run's own segment, read through a
-    /// mapping of it, rather than as copies. The direct run writes every
-    /// record to its segment at the commit already, and the copy was the
-    /// table's value arena: a third of the writer's fresh pages over a
-    /// load of three hundred thousand keys, the first touch of each a
-    /// fault the host prices. A value stays a copy, in one of two staging
-    /// arenas, until the writer's buffer has carried its record to the
-    /// file, and an arena is reused once no head names a chunk in it and
-    /// the readers pinned before have gone. Measured, it takes two fifths
-    /// of the writer's faults and a twentieth of its CPU over that load
-    /// and moves the load 4% in twelve pairs, short of significance and of
-    /// the tenth it was to move; the entries, the keys and the staging copy
-    /// are the rest of the table's cost, and at ten thousand keys the
-    /// mapping's pages cost what the copy's did, the commits 7% slower
-    /// with more faults in twelve pairs of the load's phases. Off, the
-    /// default, the copies; on, the arm `supdb-refvals` and
-    /// `supdb-ingestrefvals`.
-    pub direct_table_refs: bool,
-    /// Whether a direct run's commit writes each entry's record in one
-    /// call (`SegmentWriter::put_one`), the value streamed from the
-    /// table's arena into the batch, rather than through `begin`, `value`
-    /// and `end`, which stage the value, encode the run and build the
-    /// record in three buffers of their own before the batch: three
-    /// copies of every value an ordered load wrote, of six between the
-    /// caller's slice and the file. The bytes written are the same. Off,
-    /// the three calls, kept for pricing as `supdb-recordsteps` and
-    /// `supdb-ingestrecordsteps`.
-    pub direct_put_one: bool,
-    /// A direct run's table lays its values out as the segment's records,
-    /// in the file's own layout, so a commit writes the batch to the file
-    /// from the table's arena and copies nothing: the record is encoded
-    /// once, at the append, where the table copied the value in and the
-    /// commit encoded the record into the batch and the piece buffer
-    /// before the kernel's copy. The stream reaches the file as the buffer
-    /// path's pieces did -- a whole write piece at a time, one `writev`
-    /// each whatever arena blocks it spans, and the tail with the index
-    /// at the close -- because the kernel sizes the page cache's folios by
-    /// the write that makes them and every read over the segment trailed
-    /// while the stream's writes were a commit's batch at the offset it
-    /// fell on, over a file byte for byte the same. A reader of the run
-    /// reads the value inside its record. The buffered ordered load's
-    /// commits read a fifth lower by their phase column at ten thousand
-    /// keys with the writer's faults down by the staged copy's pages, and
-    /// the load 1.06-1.12x in five sittings, four at p < .05; every read,
-    /// scan and mix cell level once the folios matched. Off, the copies,
-    /// kept as the arm `supdb-copyvals` and `supdb-ingestcopyvals`. Not
-    /// with `direct_table_refs`, which is another shape of the same table.
-    pub direct_stream: bool,
-    /// A streamed direct run's segment writer keeps no copy of the keys:
-    /// the table's record stream holds every key with its record and the
-    /// table its entries, so the close composes the key section, the
-    /// ordered index and the landing's Bloom from the table, in one pass
-    /// over keys it reads in place. What the copies cost was sixty-four
-    /// bytes of fresh memory a key -- the writer's key, span, offset and
-    /// hash and the index builder's key and start -- a quarter of the
-    /// first-touched pages of an ordered load, each priced by the host
-    /// (`docs/engine.md`, the pages a load touches). Off, the copies, as
-    /// the arm `supdb-keycopies` and `supdb-ingestkeycopies`. Nothing
-    /// without `direct_stream`, whose records the offsets are read from.
-    pub direct_derive_keys: bool,
-    /// A streamed direct run's record stream runs in a ring: its arena's
-    /// blocks are a megabyte, the writer's piece, and a block the file
-    /// holds whole is given up at the commit that wrote it, under the
-    /// readers' epoch, and its pages taken again for the next block once
-    /// every reader pinned when it went has left; a record in a block
-    /// given up is read through the run's mapping, as a reference-holding
-    /// table reads every committed record. A load of three hundred thousand
-    /// keys first-touched thirteen thousand pages of anonymous memory, two
-    /// thirds of them the stream's thirty-five megabytes, and each first
-    /// touch costs this host from a fraction of a microsecond to tens of
-    /// them by the sitting (`docs/engine.md`, the pages a load touches);
-    /// the ring holds a few megabytes whatever the run grows to. Off, the
-    /// stream kept whole in blocks of four megabytes, the arm
-    /// `supdb-norecycle` and `supdb-ingestnorecycle`. Nothing without
-    /// `direct_stream`. A run addresses four gigabytes of stream under it.
-    pub direct_recycle: bool,
-    /// A streamed direct run's table keeps no copy of its keys: each entry
-    /// names the key where its record holds it, in the stream, and the
-    /// lookups, the scan snapshot and the close read it there -- through
-    /// the arena while the block is live and through the run's mapping
-    /// once the block is recycled. The copy was sixteen bytes a key of
-    /// fresh memory, a quarter of what a load first-touched after the
-    /// stream ran in a ring. A key that would run across two of the
-    /// arena's blocks, one in a megabyte, is copied as before and read
-    /// from the copy, as is every key past two gigabytes of one run. Off,
-    /// the copies, the arm `supdb-keysarena` and `supdb-ingestkeysarena`.
-    /// Nothing without `direct_stream`.
-    pub direct_keys_in_stream: bool,
     /// An ordered table's write log is the range of its entries
     /// (`MemTable::log_len`, `log_at`): every write to one makes a new
     /// entry, each above the last, so write `i` is entry `i`, and the
@@ -7747,12 +7657,6 @@ impl Default for Options {
             bounds_by_heads: true,
             land_bounds_read: true,
             ord_durable: false,
-            direct_table_refs: false,
-            direct_put_one: true,
-            direct_stream: true,
-            direct_derive_keys: true,
-            direct_recycle: true,
-            direct_keys_in_stream: true,
             direct_log_range: true,
             direct_slim_entries: true,
             direct_map_bytes: 0,
@@ -9657,11 +9561,6 @@ struct Direct {
     tmp: PathBuf,
     id: u64,
     committed: usize,
-    /// Committed entries whose value still waits in a staging arena for
-    /// the writer's buffer to carry its record to the file: each with its
-    /// value's place in the file, converted to a reference once the file
-    /// holds it (`Options::direct_table_refs`).
-    pending: std::collections::VecDeque<(usize, u64, u32)>,
     /// With `Options::direct_stream`, where the table's record stream is
     /// written to from here: its end at the last commit, marker included.
     stream_from: usize,
@@ -13154,13 +13053,6 @@ impl SegmentWriter {
         Ok(())
     }
 
-    /// Everything written so far made durable: a direct segment's commit.
-    /// Where the last record's one inline value lies in the file, and its
-    /// length; zero for a record whose values went to a block.
-    pub(crate) fn last_value_at(&self) -> (u64, u32) {
-        self.last_value
-    }
-
     /// The bytes the file holds: what the writer's buffer has carried to
     /// it, a piece at a time or at a sync; the rest of what was written
     /// waits in the buffer.
@@ -14816,10 +14708,6 @@ impl PieceWriter {
         self.0.value(v)
     }
 
-    fn last_value_at(&self) -> (u64, u32) {
-        self.0.last_value_at()
-    }
-
     fn file_written(&self) -> u64 {
         self.0.file_written()
     }
@@ -14899,10 +14787,6 @@ impl PieceWriter {
 
     fn set_run_start(&mut self, seq: u64, chained: bool) -> Result<()> {
         self.0.set_run_start(seq, chained)
-    }
-
-    fn mark(&mut self) -> Result<()> {
-        self.0.mark()
     }
 
     fn sync(&mut self) -> Result<()> {
@@ -15695,21 +15579,11 @@ struct MemTable {
     /// Entry numbers by hash, or null when `ordered`.
     index: AtomicPtr<Index>,
     ordered: bool,
-    /// An ordered table whose committed values are references into the
-    /// run's segment (`Options::direct_table_refs`): a head is then
-    /// `REF_STAGED | arena offset` for a value the writer has not
-    /// committed, in `vals` as any chunk is, and `file offset << REF_LEN_BITS
-    /// | len` for a committed one, read through `run`. Every staged head
-    /// is above every committed one and above any commit's watermark, so
-    /// the watermark rule reads unchanged. The commit rewrites the heads
-    /// of the batch it writes and resets the arena, which nothing but
-    /// staged heads point into.
-    refs: bool,
     /// What a commit of the run does after its batch is in the run's file
-    /// (`Db::commit_direct`): `RUN_REFS`, as `refs`, and `RUN_LOGGED` for
-    /// a store under a cipher, whose run is a memory file and whose
-    /// commits are made durable by the log. One byte for both, so that a
-    /// commit of a run that does neither makes the one test it made.
+    /// (`Db::commit_direct`): `RUN_LOGGED` for a store under a cipher,
+    /// whose run is a memory file and whose commits are made durable by
+    /// the log. One byte, so that a commit of a run that does nothing
+    /// after makes the one test it made.
     after: u8,
     /// The table's values are the segment's records themselves
     /// (`Options::direct_stream`): `vals` is the run's record stream, laid
@@ -15773,9 +15647,6 @@ struct MemTable {
     /// retired (`upkeep_staging`). A head says which arena with
     /// `REF_ARENA2`.
     vals2: ByteArena,
-    /// Writer-only: which arena takes the next chunk, the chunks each
-    /// holds that a head still names, and the epoch each was drained at.
-    staging: UnsafeCell<Staging>,
     keys: ByteArena,
     vals: ByteArena,
     /// Tombstone chunks pushed so far. Non-zero is what tells a read that
@@ -16982,20 +16853,6 @@ impl ByteArena {
         t.at = to;
     }
 
-    /// Writer: the tail back to the first block's start, when the arena
-    /// holds one block or none, so the next reservations reuse the pages
-    /// the last ones touched; with more blocks it stays as it is, since a
-    /// block past the first would be allocated again rather than reused.
-    /// The caller owns the knowledge that nothing reads the bytes.
-    fn reset_if_single_block(&self) {
-        // SAFETY: writer-only.
-        let t = unsafe { &mut *self.tail.get() };
-        if t.next_block <= 1 {
-            t.at = 0;
-            t.block_end = self.caps[0].load(AtomicOrdering::Relaxed);
-        }
-    }
-
     /// Writer: the tail, where the next reservation starts.
     fn tail(&self) -> usize {
         // SAFETY: writer-only.
@@ -18051,7 +17908,6 @@ impl MemTable {
                 src().populated(index_populated).huge(huge),
             )))),
             ordered: false,
-            refs: false,
             after: 0,
             stream: false,
             stream_compact: false,
@@ -18074,7 +17930,6 @@ impl MemTable {
             rewrite_hold: std::sync::atomic::AtomicU8::new(0),
             slim: Slab::new(src()),
             vals2: ByteArena::new(prefault, src()),
-            staging: UnsafeCell::new(Staging::default()),
             keys: ByteArena::new(prefault, src()),
             vals: ByteArena::new(prefault, src().huge(huge)),
             tombs: AtomicUsize::new(0),
@@ -18270,11 +18125,8 @@ impl MemTable {
     }
 
     fn new_ordered(
-        refs: bool,
         shape: BlockShape,
-        stream: Option<bool>,
-        recycle: bool,
-        keys_in_stream: bool,
+        compact: bool,
         log_range: bool,
         slim_entries: bool,
     ) -> MemTable {
@@ -18288,17 +18140,15 @@ impl MemTable {
             pool,
         } = shape;
         let src = || blocks::Source::new(mapped, pool.clone());
-        debug_assert!(!(refs && stream.is_some()), "two shapes of one table");
         MemTable {
             mapped,
             fold_hash: false,
             entries: Slab::new(src()),
             index: AtomicPtr::new(std::ptr::null_mut()),
             ordered: true,
-            refs,
-            after: if refs { RUN_REFS } else { 0 },
-            stream: stream.is_some(),
-            stream_compact: stream.unwrap_or(false),
+            after: 0,
+            stream: true,
+            stream_compact: compact,
             stream_lean: false,
             stream_committed: AtomicUsize::new(0),
             stream_payload: AtomicU64::new(0),
@@ -18306,20 +18156,15 @@ impl MemTable {
             run: AtomicPtr::new(std::ptr::null_mut()),
             run_flushed: AtomicU64::new(0),
             retired_runs: UnsafeCell::new(Vec::new()),
-            recycle: stream.is_some() && recycle,
+            recycle: true,
             stream_base: AtomicU64::new(0),
-            keys_in_stream: stream.is_some() && keys_in_stream,
+            keys_in_stream: true,
             log_range,
-            slim_entries: stream.is_some() && keys_in_stream && slim_entries,
+            slim_entries,
             slim: Slab::new(src()),
             vals2: ByteArena::new(prefault, src()),
-            staging: UnsafeCell::new(Staging::default()),
             keys: ByteArena::new(prefault, src()),
-            vals: if stream.is_some() && recycle {
-                ByteArena::with_shift(prefault, STREAM_SHIFT, src())
-            } else {
-                ByteArena::new(prefault, src())
-            },
+            vals: ByteArena::with_shift(prefault, STREAM_SHIFT, src()),
             tombs: AtomicUsize::new(0),
             marks: Default::default(),
             mark: AtomicU64::new(0),
@@ -18528,22 +18373,6 @@ impl MemTable {
             }
             return;
         }
-        if self.refs {
-            // A staged chunk is in the arena under its tag; a committed
-            // reference is in the run's file, whose lines the hint can
-            // name once the mapping is published.
-            if off & REF_STAGED != 0 {
-                let (a, at) = self.arena_of(off);
-                a.prefetch(at, bytes);
-            } else if let Some(run) = self.run() {
-                let at = (off >> REF_LEN_BITS) as usize;
-                let len = ((off & REF_LEN_MASK) as usize).min(bytes);
-                if at + len <= self.run_flushed.load(AtomicOrdering::Acquire) as usize {
-                    prefetch_lines(run.map[at..].as_ptr(), len);
-                }
-            }
-            return;
-        }
         self.vals.prefetch(off as usize, bytes);
     }
 
@@ -18565,7 +18394,7 @@ impl MemTable {
     }
 
     /// Writer: the entries from `n` on forgotten; see `Slab::truncate`.
-    fn truncate_entries(&self, n: usize, rd: &Readers) {
+    fn truncate_entries(&self, n: usize) {
         if self.stream {
             // The uncommitted records go with their entries: the stream
             // back to the last commit's marker.
@@ -18575,14 +18404,6 @@ impl MemTable {
                 self.stream_payload_committed.load(AtomicOrdering::Relaxed),
                 AtomicOrdering::Relaxed,
             );
-        }
-        if self.refs {
-            for i in n..self.len() {
-                let h = MemTable::head(self.entry(i));
-                if h & REF_STAGED != 0 {
-                    self.chunk_gone(h, rd);
-                }
-            }
         }
         if self.slim_entries {
             // The fat entries the truncated words point at go with them.
@@ -18612,7 +18433,7 @@ impl MemTable {
         // in the file, none of them one order, and an entry has the one
         // chunk it was appended with: what hides a staged entry from a
         // handle is the count, and nothing a watermark could add.
-        let wm = if self.refs || self.stream {
+        let wm = if self.stream {
             u64::MAX
         } else {
             self.vals.tail() as u64
@@ -18903,7 +18724,7 @@ impl MemTable {
     /// side by side wherever a block's end does not part them.
     fn new_put_entry(&self, hash: u64, key: &[u8], value: &[u8]) -> usize {
         debug_assert!(
-            !self.ordered && !self.stream && !self.refs && !self.slim_entries,
+            !self.ordered && !self.stream && !self.slim_entries,
             "a put's entry is a hashed table's"
         );
         debug_assert!(
@@ -19009,18 +18830,6 @@ impl MemTable {
     }
 
     fn push_chunk(&self, prev: u64, value: &[u8]) -> u64 {
-        if self.refs {
-            // SAFETY: writer-only.
-            let st = unsafe { &mut *self.staging.get() };
-            let sel = st.sel;
-            st.in_arena[sel] += 1;
-            let a = if sel == 1 { &self.vals2 } else { &self.vals };
-            let off = a.reserve(CHUNK_HDR + value.len());
-            a.write(off, &prev.to_le_bytes());
-            a.write(off + 8, &(value.len() as u32).to_le_bytes());
-            a.write(off + CHUNK_HDR, value);
-            return off as u64 | REF_STAGED | if sel == 1 { REF_ARENA2 } else { 0 };
-        }
         // One lookup of the block for the header and the value, where a
         // `write` each was three.
         let len = CHUNK_HDR + value.len();
@@ -19356,7 +19165,7 @@ impl MemTable {
     /// then `push_chunk` lay down, except that the two are never parted
     /// by a block's end.
     fn push_tomb_chunk(&self, prev: u64, value: &[u8]) -> u64 {
-        debug_assert!(!self.refs && !self.stream, "a hashed table's chunks");
+        debug_assert!(!self.stream, "a hashed table's chunks");
         let len = 2 * CHUNK_HDR + value.len();
         let off = self.vals.reserve(len);
         let chunk = (off + CHUNK_HDR) as u64;
@@ -19371,30 +19180,10 @@ impl MemTable {
         chunk
     }
 
-    /// A tagged head's arena and the offset in it (`refs` only).
-    fn arena_of(&self, off: u64) -> (&ByteArena, usize) {
-        debug_assert!(off & REF_STAGED != 0);
-        let a = if off & REF_ARENA2 != 0 {
-            &self.vals2
-        } else {
-            &self.vals
-        };
-        (a, (off & !REF_TAGS) as usize)
-    }
-
     fn chunk_prev(&self, off: u64) -> u64 {
         if self.stream {
             // One value a key, in its record: no chain.
             return NO_CHUNK;
-        }
-        if self.refs {
-            // One value a key, so a committed reference has no chain; a
-            // staged chunk is in an arena, under its tags.
-            if off & REF_STAGED == 0 {
-                return NO_CHUNK;
-            }
-            let (a, at) = self.arena_of(off);
-            return u64::from_le_bytes(a.slice(at, 8).try_into().expect("eight bytes"));
         }
         u64::from_le_bytes(
             self.vals
@@ -19407,13 +19196,6 @@ impl MemTable {
     fn chunk_len(&self, off: u64) -> u32 {
         if self.stream {
             return (off & REF_LEN_MASK) as u32;
-        }
-        if self.refs {
-            if off & REF_STAGED == 0 {
-                return (off & REF_LEN_MASK) as u32;
-            }
-            let (a, at) = self.arena_of(off);
-            return u32::from_le_bytes(a.slice(at + 8, 4).try_into().expect("four bytes"));
         }
         u32::from_le_bytes(
             self.vals
@@ -19452,59 +19234,6 @@ impl MemTable {
     /// Writer: the file length every committed reference stays below.
     fn set_run_flushed(&self, len: u64) {
         self.run_flushed.store(len, AtomicOrdering::Release);
-    }
-
-    /// Writer: entry `id`'s head, a committed reference into the run in
-    /// place of the chunk it named, which its arena is then one chunk
-    /// closer to being rid of; the arena drained of its last is stamped
-    /// with the epoch, past which the readers that could have loaded the
-    /// head before are gone.
-    fn set_ref(&self, id: usize, off: u64, len: u32, rd: &Readers) {
-        debug_assert!(self.refs);
-        let e = self.fat(id);
-        let old = e.chain_head();
-        e.head
-            .store(ref_pack(off, len) + 1, AtomicOrdering::Release);
-        if old & REF_STAGED != 0 {
-            self.chunk_gone(old, rd);
-        }
-    }
-
-    /// Writer: one fewer head names a chunk in the arena `old` is in.
-    fn chunk_gone(&self, old: u64, rd: &Readers) {
-        let x = usize::from(old & REF_ARENA2 != 0);
-        // SAFETY: writer-only.
-        let st = unsafe { &mut *self.staging.get() };
-        st.in_arena[x] -= 1;
-        if st.in_arena[x] == 0 {
-            st.drained_at[x] = Some(rd.bump());
-        }
-    }
-
-    /// Writer, once a commit: an arena no head names, drained before every
-    /// reader now pinned arrived, has its pages given back for reuse; and
-    /// the arena the chunks go into, once it holds about a piece, is left
-    /// to drain while the other takes them. An arena turned to before its
-    /// reset is appended to as it stands, which overwrites nothing.
-    fn upkeep_staging(&self, rd: &Readers) {
-        debug_assert!(self.refs);
-        // SAFETY: writer-only.
-        let st = unsafe { &mut *self.staging.get() };
-        let arena = |x: usize| if x == 1 { &self.vals2 } else { &self.vals };
-        let oldest = rd.oldest_pinned();
-        for x in 0..2 {
-            if st.in_arena[x] == 0 {
-                if let Some(t) = st.drained_at[x] {
-                    if t <= oldest {
-                        arena(x).reset_if_single_block();
-                        st.drained_at[x] = None;
-                    }
-                }
-            }
-        }
-        if arena(st.sel).tail() >= STAGING_ROTATE {
-            st.sel ^= 1;
-        }
     }
 
     fn is_tomb(&self, off: u64) -> bool {
@@ -19672,7 +19401,7 @@ impl MemTable {
         buf: &mut [std::mem::MaybeUninit<&'t [u8]>; LIVE_SMALL],
     ) -> Option<(usize, bool)> {
         debug_assert!(
-            !self.ordered && !self.stream && !self.refs,
+            !self.ordered && !self.stream,
             "a hashed table's chunks are in its arena, under plain offsets"
         );
         let mut at = MemTable::head(e);
@@ -19720,24 +19449,6 @@ impl MemTable {
                 return self.vals2.slice(at, len as usize);
             }
             return self.stream_bytes(at, len as usize);
-        }
-        if self.refs {
-            let off = off as u64;
-            if off & REF_STAGED != 0 {
-                let (a, at) = self.arena_of(off);
-                return a.slice(at + CHUNK_HDR, len as usize);
-            }
-            let at = off >> REF_LEN_BITS;
-            let end = at + u64::from(len);
-            // Not a debug assertion: past the pushed length the mapping
-            // may hold no page, and the kernel's answer to that is a
-            // signal, not an error.
-            assert!(
-                end <= self.run_flushed.load(AtomicOrdering::Acquire),
-                "a committed reference names bytes the run has not pushed"
-            );
-            let run = self.run().expect("a committed reference has a run to read");
-            return &run.map[at as usize..end as usize];
         }
         self.vals.slice(off + CHUNK_HDR, len as usize)
     }
@@ -20894,21 +20605,6 @@ impl RunMap {
     }
 }
 
-/// Which staging arena the writer appends into, how many chunks each
-/// holds that some head still names, and the epoch each was drained at
-/// (`MemTable::upkeep_staging`).
-#[derive(Default)]
-struct Staging {
-    sel: usize,
-    in_arena: [usize; 2],
-    drained_at: [Option<u64>; 2],
-}
-
-/// Chunk bytes a staging arena takes before the writer turns to the other:
-/// about one piece of the segment writer's buffer, since a chunk waits in
-/// the arena until the piece its record is in reaches the file.
-const STAGING_ROTATE: usize = 1 << 20;
-
 /// A staged value's head in a table with `refs`: the arena offset with
 /// this bit, and `REF_ARENA2` for the second arena.
 const REF_STAGED: u64 = 1 << 62;
@@ -20932,10 +20628,8 @@ fn ref_pack(off: u64, len: u32) -> u64 {
     (off << REF_LEN_BITS) | u64::from(len)
 }
 
-/// `MemTable::after`: the committed values read through the run's file
-/// from here on (`Options::direct_table_refs`), and the batch sealed into
-/// the log as well (a store under a cipher).
-const RUN_REFS: u8 = 1;
+/// `MemTable::after`: the batch sealed into the log as well (a store
+/// under a cipher).
 const RUN_LOGGED: u8 = 2;
 
 /// The compact form's controller under a cipher, left out where the store
@@ -20959,11 +20653,6 @@ fn check_options(opts: &Options) -> Result<()> {
     if !opts.held_frames && !matches!(opts.sync, SyncPolicy::Explicit) {
         return Err(err(
             "held_frames off is a held log's shape: only SyncPolicy::Explicit keeps no frames",
-        ));
-    }
-    if opts.direct_stream && opts.direct_table_refs {
-        return Err(err(
-            "direct_stream and direct_table_refs are two shapes of one table",
         ));
     }
     if opts.put_in_place
@@ -45887,13 +45576,8 @@ impl Db {
                 if !self.mem().ordered {
                     let old = self.mem().clone();
                     let table = MemTable::new_ordered(
-                        self.opts.direct_table_refs,
                         self.opts.block_shape(&self.shared.block_pool),
-                        self.opts
-                            .direct_stream
-                            .then_some(self.opts.segment.compact_records),
-                        self.opts.direct_recycle,
-                        self.opts.direct_keys_in_stream,
+                        self.opts.segment.compact_records,
                         self.opts.direct_log_range,
                         self.opts.direct_slim_entries,
                     )
@@ -46568,7 +46252,7 @@ impl Db {
                 )
             })
             .collect();
-        self.mem().truncate_entries(committed, &self.shared.readers);
+        self.mem().truncate_entries(committed);
         // The run is handed whatever the close answers, so a failure of it
         // -- the next log file not marked as following a run left loose
         // (`close_run`) -- is the store's lost durability, which every
@@ -47079,17 +46763,9 @@ impl Db {
             // refuses a gap before a run that says so (`RUN_NOTE_CHAINED`).
             let chained = !self.owes_sync();
             w.set_run_start(self.wal.seq, chained)?;
-            if self.r.mem().stream && self.opts.direct_derive_keys {
-                // The table keeps the keys; the writer counts them and
-                // the close reads them from there.
-                w.set_deferred_keys()?;
-            } else {
-                // Sized for the run the seal threshold allows, at a key and
-                // value of sixty-four bytes together: address space until
-                // touched, and the doublings the batches met otherwise.
-                let hint = (self.seal_threshold() / 64).max(1 << 10);
-                w.reserve_keys(hint, hint * 16);
-            }
+            // The table keeps the keys; the writer counts them and the
+            // close reads them from there.
+            w.set_deferred_keys()?;
             w.set_marks(true);
             w.0.out.fault |= std::mem::take(&mut self.run_fault_open);
             self.direct = Some(Direct {
@@ -47097,7 +46773,6 @@ impl Db {
                 tmp,
                 id,
                 committed: 0,
-                pending: std::collections::VecDeque::new(),
                 stream_from: 0,
                 logged: 0,
                 payload_from: 0,
@@ -47117,19 +46792,17 @@ impl Db {
             n => n,
         };
         let shared: &Shared = &self.r.shared;
-        let put_one = self.opts.direct_put_one;
         let lean = self.opts.direct_lean_append;
         let d = self.direct.as_mut().expect("opened above");
         let after = mem.after;
-        let refs = after & RUN_REFS != 0;
-        if (refs || mem.recycle) && mem.run().is_none() {
-            // The table reads its committed values through the run's
-            // file from here on -- every one with `refs`, those in blocks
-            // given up with `recycle`; the mapping starts at twice the
-            // run's allowance and grows with the file.
+        if mem.recycle && mem.run().is_none() {
+            // The table reads its committed values in blocks given up
+            // through the run's file from here on; the mapping starts at
+            // twice the run's allowance and grows with the file.
             mem.set_run(RunMap::open(&d.tmp, map_bytes)?, &shared.readers);
         }
-        if mem.stream {
+        debug_assert!(mem.stream, "a direct run's table is its stream");
+        {
             // The records are in the table's stream already, laid out as
             // the file takes them: the writer accounts for each and the
             // batch goes to the file from the arena, its marker behind it.
@@ -47203,26 +46876,6 @@ impl Db {
                         .fetch_add(n as u64, AtomicOrdering::Relaxed);
                 }
             }
-        } else {
-            for i in d.committed..mem.len() {
-                let e = mem.entry(i);
-                debug_assert_eq!(
-                    e.count, 1,
-                    "an ordered entry has the one value it was appended with"
-                );
-                if put_one {
-                    d.w.put_one(mem.key_of(e), mem.value_at(MemTable::head(e) as usize))?;
-                } else {
-                    d.w.begin(mem.key_of(e))?;
-                    d.w.value(mem.value_at(MemTable::head(e) as usize));
-                    d.w.end_with(false)?;
-                }
-                if refs {
-                    let (at, len) = d.w.last_value_at();
-                    d.pending.push_back((i, at, len));
-                }
-            }
-            d.w.mark()?;
         }
         // The batch's records take their sequence numbers: one a key, as
         // a WAL record takes one, so that what is written after the run
@@ -47273,8 +46926,6 @@ impl Db {
             self.unsynced = 0;
         }
         // Borrowed again: the syncs above take the store whole.
-        let mem: &MemTable = self.r.mem();
-        let shared: &Shared = &self.r.shared;
         let d = self.direct.as_mut().expect("opened above");
         if !due {
             // Written, under every policy: a commit that returned is on
@@ -47291,26 +46942,6 @@ impl Db {
         // commit may owe are behind it.
         if after == 0 {
             return Ok(());
-        }
-        if refs {
-            // What the file holds -- the writer's buffer carries records
-            // to it a piece at a time, or the sync just did -- the table
-            // reads through its mapping from now on, each such entry's
-            // head a reference in place of its copy; the rest wait in the
-            // arena for the next piece. The mapping is grown past the
-            // file's end first where it would fall short, and the length
-            // published before any reference that needs it.
-            let written = d.w.file_written();
-            grow_run_map(mem, &d.tmp, written, shared)?;
-            mem.set_run_flushed(written);
-            while let Some(&(i, at, len)) = d.pending.front() {
-                if at + u64::from(len) > written {
-                    break;
-                }
-                mem.set_ref(i, at, len, &shared.readers);
-                d.pending.pop_front();
-            }
-            mem.upkeep_staging(&shared.readers);
         }
         if after & RUN_LOGGED != 0 {
             let mem = self.r.mem().clone();
@@ -68751,7 +68382,6 @@ mod streaming_writes {
         for (compact, lean) in [(false, false), (true, false), (false, true), (true, true)] {
             let rd = Readers::new(false);
             let mem = MemTable::new_ordered(
-                false,
                 BlockShape {
                     prefault: false,
                     index_populated: true,
@@ -68759,9 +68389,7 @@ mod streaming_writes {
                     mapped: true,
                     pool: None,
                 },
-                Some(compact),
-                true,
-                true,
+                compact,
                 true,
                 true,
             )

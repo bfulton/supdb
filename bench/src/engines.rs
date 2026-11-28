@@ -942,19 +942,6 @@ pub struct Supdb {
     /// a quarter of the default's fresh pages for the piece buffer.
     /// `supdb-piece256`, and `supdb-ingestpiece256` buffered.
     piece256: bool,
-    /// A direct run's records written by `begin`, `value` and `end`, as
-    /// before `Options::direct_put_one`. `supdb-recordsteps`, and
-    /// `supdb-ingestrecordsteps` buffered.
-    recordsteps: bool,
-    /// A direct run's table holding a copy of each value, re-encoded at
-    /// the commit, the shape before `Options::direct_stream`.
-    /// `supdb-copyvals`, and `supdb-ingestcopyvals` buffered.
-    copyvals: bool,
-    /// A direct run's segment writer keeping its own copy of every key
-    /// for the key section, the ordered index and the Bloom, the shape
-    /// before `Options::direct_derive_keys`. `supdb-keycopies`, and
-    /// `supdb-ingestkeycopies` buffered.
-    keycopies: bool,
     /// The install of the builder ahead's forms reads each block's bounds
     /// from the partition itself, `Options::ahead_sends_bounds` off.
     /// `supdb-installreads`.
@@ -1131,10 +1118,6 @@ pub struct Supdb {
     /// asked the kernel for (`Options::zpages_settle_joins_asks` off).
     /// `supdb-zsettleloose`.
     zsettleloose: bool,
-    /// A direct run's record stream kept whole in the arena, the shape
-    /// before `Options::direct_recycle`. `supdb-norecycle`, and
-    /// `supdb-ingestnorecycle` buffered.
-    norecycle: bool,
     /// The engine's large blocks from the global allocator, the shape
     /// before `Options::blocks_mapped`. `supdb-heapblocks`, and
     /// `supdb-ingestheapblocks` buffered.
@@ -1143,10 +1126,6 @@ pub struct Supdb {
     /// unmapped at its drop (`Options::blocks_pool_bytes` of zero):
     /// `supdb-nopool`, and `supdb-ingestnopool` buffered.
     nopool: bool,
-    /// A streamed table keeping a copy of every key, the shape before
-    /// `Options::direct_keys_in_stream`. `supdb-keysarena`, and
-    /// `supdb-ingestkeysarena` buffered.
-    keysarena: bool,
     /// The upkeep thread's back-off as it was, climbing from its first
     /// park, the shape before `Options::upkeep_alert`. `supdb-noalert`,
     /// and `supdb-ingestnoalert` buffered.
@@ -1211,10 +1190,6 @@ pub struct Supdb {
     /// `Options::ord_durable`. `supdb-oidxsync`, and `supdb-ingestoidxsync`
     /// buffered.
     oidxsync: bool,
-    /// A direct run's table holding references into its segment in place
-    /// of its values (`Options::direct_table_refs`). `supdb-refvals`, and
-    /// `supdb-ingestrefvals` buffered.
-    refvals: bool,
     /// A piece's keys ranked over the partition's records, as before
     /// `Options::piece_ranks_by_heads`. `supdb-rankrecords`, and
     /// `supdb-ingestrankrecords` buffered.
@@ -2363,19 +2338,6 @@ struct Policy {
     /// a quarter of the default's fresh pages for the piece buffer.
     /// `supdb-piece256`, and `supdb-ingestpiece256` buffered.
     piece256: bool,
-    /// A direct run's records written by `begin`, `value` and `end`, as
-    /// before `Options::direct_put_one`. `supdb-recordsteps`, and
-    /// `supdb-ingestrecordsteps` buffered.
-    recordsteps: bool,
-    /// A direct run's table holding a copy of each value, re-encoded at
-    /// the commit, the shape before `Options::direct_stream`.
-    /// `supdb-copyvals`, and `supdb-ingestcopyvals` buffered.
-    copyvals: bool,
-    /// A direct run's segment writer keeping its own copy of every key
-    /// for the key section, the ordered index and the Bloom, the shape
-    /// before `Options::direct_derive_keys`. `supdb-keycopies`, and
-    /// `supdb-ingestkeycopies` buffered.
-    keycopies: bool,
     /// The install of the builder ahead's forms reads each block's bounds
     /// from the partition itself, `Options::ahead_sends_bounds` off.
     /// `supdb-installreads`.
@@ -2552,10 +2514,6 @@ struct Policy {
     /// asked the kernel for (`Options::zpages_settle_joins_asks` off).
     /// `supdb-zsettleloose`.
     zsettleloose: bool,
-    /// A direct run's record stream kept whole in the arena, the shape
-    /// before `Options::direct_recycle`. `supdb-norecycle`, and
-    /// `supdb-ingestnorecycle` buffered.
-    norecycle: bool,
     /// The engine's large blocks from the global allocator, the shape
     /// before `Options::blocks_mapped`. `supdb-heapblocks`, and
     /// `supdb-ingestheapblocks` buffered.
@@ -2564,10 +2522,6 @@ struct Policy {
     /// unmapped at its drop (`Options::blocks_pool_bytes` of zero):
     /// `supdb-nopool`, and `supdb-ingestnopool` buffered.
     nopool: bool,
-    /// A streamed table keeping a copy of every key, the shape before
-    /// `Options::direct_keys_in_stream`. `supdb-keysarena`, and
-    /// `supdb-ingestkeysarena` buffered.
-    keysarena: bool,
     /// The upkeep thread's back-off as it was, climbing from its first
     /// park, the shape before `Options::upkeep_alert`. `supdb-noalert`,
     /// and `supdb-ingestnoalert` buffered.
@@ -2631,10 +2585,6 @@ struct Policy {
     /// `Options::ord_durable`. `supdb-oidxsync`, and `supdb-ingestoidxsync`
     /// buffered.
     oidxsync: bool,
-    /// A direct run's table holding references into its segment in place
-    /// of its values (`Options::direct_table_refs`). `supdb-refvals`, and
-    /// `supdb-ingestrefvals` buffered.
-    refvals: bool,
     /// A piece's keys ranked over the partition's records, as before
     /// `Options::piece_ranks_by_heads`. `supdb-rankrecords`, and
     /// `supdb-ingestrankrecords` buffered.
@@ -3206,7 +3156,6 @@ impl Default for Policy {
             copyslack: false,
             manifestfree: false,
             oidxsync: false,
-            refvals: false,
             lendbursts: false,
             paced: false,
             pacelends: false,
@@ -3278,9 +3227,6 @@ impl Default for Policy {
             manifestpending: false,
             populate: false,
             piece256: false,
-            recordsteps: false,
-            copyvals: false,
-            keycopies: false,
             installreads: false,
             noabandon: false,
             deferbursts: false,
@@ -3323,10 +3269,8 @@ impl Default for Policy {
             walaheadflat: false,
             walaheadbeside: false,
             zsettleloose: false,
-            norecycle: false,
             heapblocks: false,
             nopool: false,
-            keysarena: false,
             noalert: false,
             ordlog: false,
             fatentries: false,
@@ -5986,33 +5930,6 @@ impl Supdb {
         )
     }
 
-    /// A direct run's table holding references into its segment in place
-    /// of copies of its values (`Options::direct_table_refs`): against
-    /// `supdb` it prices the copy and the fresh pages it touches on the
-    /// writer's path.
-    pub fn create_refvals(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                refvals: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` with the references, as `supdb-refvals`.
-    pub fn create_ingest_refvals(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                refvals: true,
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb` with every commit lending its batch to the upkeep thread
     /// (`Options::upkeep_inline_bursts` off). Its commits sync, so they
     /// lend either way: against `supdb` it is a null pairing.
@@ -7309,81 +7226,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb` with a direct run's records written in three calls each,
-    /// as before `Options::direct_put_one`.
-    pub fn create_recordsteps(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                recordsteps: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` as `supdb-recordsteps`.
-    pub fn create_ingest_recordsteps(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                recordsteps: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` with a direct run's table copying each value and the commit
-    /// re-encoding it, the shape before `Options::direct_stream`.
-    pub fn create_copyvals(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                copyvals: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` as `supdb-copyvals`.
-    pub fn create_ingest_copyvals(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                copyvals: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` with a direct run's segment writer keeping its own copy
-    /// of every key, the shape before `Options::direct_derive_keys`.
-    pub fn create_keycopies(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                keycopies: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` as `supdb-keycopies`.
-    pub fn create_ingest_keycopies(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                keycopies: true,
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb` with the install of the builder ahead's forms reading
     /// each block's bounds itself.
     pub fn create_installreads(path: &Path) -> Res<Supdb> {
@@ -8097,31 +7939,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb` with a direct run's record stream kept whole in its arena,
-    /// the shape before `Options::direct_recycle`.
-    pub fn create_norecycle(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                norecycle: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` as `supdb-norecycle`.
-    pub fn create_ingest_norecycle(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                norecycle: true,
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb` with its large blocks from the global allocator, the shape
     /// before `Options::blocks_mapped`.
     pub fn create_heapblocks(path: &Path) -> Res<Supdb> {
@@ -8142,31 +7959,6 @@ impl Supdb {
                 partition: false,
                 durable: false,
                 heapblocks: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` with a streamed table keeping a copy of every key, the
-    /// shape before `Options::direct_keys_in_stream`.
-    pub fn create_keysarena(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                keysarena: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` as `supdb-keysarena`.
-    pub fn create_ingest_keysarena(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                keysarena: true,
                 ..Policy::default()
             },
         )
@@ -9492,7 +9284,6 @@ impl Supdb {
             copyslack,
             manifestfree,
             oidxsync,
-            refvals,
             lendbursts,
             paced,
             pacelends,
@@ -9564,9 +9355,6 @@ impl Supdb {
             manifestpending,
             populate,
             piece256,
-            recordsteps,
-            copyvals,
-            keycopies,
             installreads,
             noabandon,
             deferbursts,
@@ -9609,10 +9397,8 @@ impl Supdb {
             walaheadflat,
             walaheadbeside,
             zsettleloose,
-            norecycle,
             heapblocks,
             nopool,
-            keysarena,
             noalert,
             ordlog,
             fatentries,
@@ -9880,7 +9666,6 @@ impl Supdb {
             copy_exact: !copyslack,
             manifest_spare: !manifestfree,
             ord_durable: oidxsync,
-            direct_table_refs: refvals,
             piece_ranks_by_heads: !rankrecords,
             forms_convert_unread: !(bg || bglag),
             // The capped conversions and the builder's, kept to price again
@@ -10114,17 +9899,12 @@ impl Supdb {
             wal_ahead_beside: walaheadbeside,
             zpages_settle_joins_asks: !zsettleloose,
             prefault: populate,
-            direct_put_one: !recordsteps,
-            direct_stream: !copyvals && !refvals,
-            direct_derive_keys: !keycopies,
-            direct_recycle: !norecycle,
             blocks_mapped: !heapblocks,
             blocks_pool_bytes: if nopool {
                 0
             } else {
                 supdb::Options::default().blocks_pool_bytes
             },
-            direct_keys_in_stream: !keysarena,
             upkeep_alert: !noalert,
             direct_log_range: !ordlog,
             direct_slim_entries: !fatentries,
@@ -10510,7 +10290,6 @@ impl Supdb {
             copyslack,
             manifestfree,
             oidxsync,
-            refvals,
             lendbursts,
             paced,
             pacelends,
@@ -10582,9 +10361,6 @@ impl Supdb {
             manifestpending,
             populate,
             piece256,
-            recordsteps,
-            copyvals,
-            keycopies,
             installreads,
             noabandon,
             deferbursts,
@@ -10627,10 +10403,8 @@ impl Supdb {
             walaheadflat,
             walaheadbeside,
             zsettleloose,
-            norecycle,
             heapblocks,
             nopool,
-            keysarena,
             noalert,
             ordlog,
             fatentries,
@@ -11782,13 +11556,6 @@ impl Engine for Supdb {
                 "supdb-ingestoidxsync"
             };
         }
-        if self.refvals {
-            return if self.partition {
-                "supdb-refvals"
-            } else {
-                "supdb-ingestrefvals"
-            };
-        }
         if self.lendbursts {
             return if self.partition {
                 "supdb-lendbursts"
@@ -12266,27 +12033,6 @@ impl Engine for Supdb {
                 "supdb-ingestpiece256"
             };
         }
-        if self.recordsteps {
-            return if self.partition {
-                "supdb-recordsteps"
-            } else {
-                "supdb-ingestrecordsteps"
-            };
-        }
-        if self.copyvals {
-            return if self.partition {
-                "supdb-copyvals"
-            } else {
-                "supdb-ingestcopyvals"
-            };
-        }
-        if self.keycopies {
-            return if self.partition {
-                "supdb-keycopies"
-            } else {
-                "supdb-ingestkeycopies"
-            };
-        }
         if self.installreads {
             return "supdb-installreads";
         }
@@ -12446,13 +12192,6 @@ impl Engine for Supdb {
         if self.oocz {
             return "supdb-oocz";
         }
-        if self.norecycle {
-            return if self.partition {
-                "supdb-norecycle"
-            } else {
-                "supdb-ingestnorecycle"
-            };
-        }
         if self.heapblocks {
             return if self.partition {
                 "supdb-heapblocks"
@@ -12465,13 +12204,6 @@ impl Engine for Supdb {
                 "supdb-nopool"
             } else {
                 "supdb-ingestnopool"
-            };
-        }
-        if self.keysarena {
-            return if self.partition {
-                "supdb-keysarena"
-            } else {
-                "supdb-ingestkeysarena"
             };
         }
         if self.noalert {
@@ -15076,7 +14808,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-copyslack"
         | "supdb-manifestfree"
         | "supdb-oidxsync"
-        | "supdb-refvals"
         | "supdb-lendbursts"
         | "supdb-inlineall"
         | "supdb-lazysettle"
@@ -15157,9 +14888,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-manifestpending"
         | "supdb-populate"
         | "supdb-piece256"
-        | "supdb-recordsteps"
-        | "supdb-copyvals"
-        | "supdb-keycopies"
         | "supdb-installreads"
         | "supdb-noabandon"
         | "supdb-deferbursts"
@@ -15207,10 +14935,8 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-walaheadflat"
         | "supdb-walaheadbeside"
         | "supdb-zsettleloose"
-        | "supdb-norecycle"
         | "supdb-heapblocks"
         | "supdb-nopool"
-        | "supdb-keysarena"
         | "supdb-noalert"
         | "supdb-ordlog"
         | "supdb-fatentries"
@@ -15357,7 +15083,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestcopyslack"
         | "supdb-ingestmanifestfree"
         | "supdb-ingestoidxsync"
-        | "supdb-ingestrefvals"
         | "supdb-ingestlendbursts"
         | "supdb-ingestpaced"
         | "supdb-ingestsettleloads"
@@ -15396,13 +15121,8 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestmanifestpending"
         | "supdb-ingestpopulate"
         | "supdb-ingestpiece256"
-        | "supdb-ingestrecordsteps"
-        | "supdb-ingestcopyvals"
-        | "supdb-ingestkeycopies"
-        | "supdb-ingestnorecycle"
         | "supdb-ingestheapblocks"
         | "supdb-ingestnopool"
-        | "supdb-ingestkeysarena"
         | "supdb-ingestnoalert"
         | "supdb-ingestordlog"
         | "supdb-ingestfatentries"
@@ -16334,12 +16054,10 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-copyslack" => supdb_arm(Supdb::create_copyslack, dir)?,
         "supdb-manifestfree" => supdb_arm(Supdb::create_manifestfree, dir)?,
         "supdb-oidxsync" => supdb_arm(Supdb::create_oidxsync, dir)?,
-        "supdb-refvals" => supdb_arm(Supdb::create_refvals, dir)?,
         "supdb-ingestconvertsources" => supdb_arm(Supdb::create_ingest_convertsources, dir)?,
         "supdb-ingestcopyslack" => supdb_arm(Supdb::create_ingest_copyslack, dir)?,
         "supdb-ingestmanifestfree" => supdb_arm(Supdb::create_ingest_manifestfree, dir)?,
         "supdb-ingestoidxsync" => supdb_arm(Supdb::create_ingest_oidxsync, dir)?,
-        "supdb-ingestrefvals" => supdb_arm(Supdb::create_ingest_refvals, dir)?,
         "supdb-rankrecords" => supdb_arm(Supdb::create_rankrecords, dir)?,
         "supdb-ingestrankrecords" => supdb_arm(Supdb::create_ingest_rankrecords, dir)?,
         "supdb-inlinemaint" => supdb_arm(Supdb::create_inlinemaint, dir)?,
@@ -17738,12 +17456,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-ingestpopulate" => supdb_arm(Supdb::create_ingest_populate, dir)?,
         "supdb-piece256" => supdb_arm(Supdb::create_piece256, dir)?,
         "supdb-ingestpiece256" => supdb_arm(Supdb::create_ingest_piece256, dir)?,
-        "supdb-recordsteps" => supdb_arm(Supdb::create_recordsteps, dir)?,
-        "supdb-ingestrecordsteps" => supdb_arm(Supdb::create_ingest_recordsteps, dir)?,
-        "supdb-copyvals" => supdb_arm(Supdb::create_copyvals, dir)?,
-        "supdb-ingestcopyvals" => supdb_arm(Supdb::create_ingest_copyvals, dir)?,
-        "supdb-keycopies" => supdb_arm(Supdb::create_keycopies, dir)?,
-        "supdb-ingestkeycopies" => supdb_arm(Supdb::create_ingest_keycopies, dir)?,
         "supdb-installreads" => supdb_arm(Supdb::create_installreads, dir)?,
         "supdb-noabandon" => supdb_arm(Supdb::create_noabandon, dir)?,
         "supdb-deferbursts" => supdb_arm(Supdb::create_deferbursts, dir)?,
@@ -17802,8 +17514,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
             dir,
         )?,
         "supdb-zsettleloose" => supdb_arm(Supdb::create_zsettleloose, dir)?,
-        "supdb-norecycle" => supdb_arm(Supdb::create_norecycle, dir)?,
-        "supdb-ingestnorecycle" => supdb_arm(Supdb::create_ingest_norecycle, dir)?,
         "supdb-heapblocks" => supdb_arm(Supdb::create_heapblocks, dir)?,
         "supdb-ingestheapblocks" => supdb_arm(Supdb::create_ingest_heapblocks, dir)?,
         "supdb-nopool" => supdb_arm(
@@ -17832,8 +17542,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
             },
             dir,
         )?,
-        "supdb-keysarena" => supdb_arm(Supdb::create_keysarena, dir)?,
-        "supdb-ingestkeysarena" => supdb_arm(Supdb::create_ingest_keysarena, dir)?,
         "supdb-noalert" => supdb_arm(Supdb::create_noalert, dir)?,
         "supdb-ingestnoalert" => supdb_arm(Supdb::create_ingest_noalert, dir)?,
         "supdb-ordlog" => supdb_arm(Supdb::create_ordlog, dir)?,
@@ -21074,15 +20782,7 @@ mod tests {
                         so.direct_lean_append && so.close_readable_inline,
                         "the engine's defaults"
                     );
-                    assert_eq!(
-                        (o.direct_stream, o.direct_derive_keys, o.direct_slim_entries),
-                        (
-                            so.direct_stream,
-                            so.direct_derive_keys,
-                            so.direct_slim_entries
-                        ),
-                        "{arm}"
-                    );
+                    assert_eq!(o.direct_slim_entries, so.direct_slim_entries, "{arm}");
                     assert_eq!(
                         open(arm, &dir(&format!("{arm}-open")), 1).unwrap().name(),
                         arm
