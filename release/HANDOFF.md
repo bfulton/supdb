@@ -25,11 +25,11 @@ Paste this into a new session:
 > `release/phase1.md`, and the repo's `CLAUDE.md` and `bench/CLAUDE.md`,
 > which are authoritative. Next, in order: (1) run round 6 again at the
 > branch head (`sh release/tools/round.sh <worktree> 0e0ec88d <logdir>`)
-> and read every group, the count and the fuzz; (2) merge track D's final
-> head (PR26, gated at `c881215`) with every hunk held to the three checks
-> below, then a round; (3) finish phase 1 from the hand-off files: PR18
-> (`release/handoff/p1-c.md`), PR19 (`release/handoff/p1-a-pr19/`), PR27
-> (`release/handoff/p1-d-pr27/`), PR28 and PR29 (`release/handoff/p1-d.md`),
+> and read every group, the count and the fuzz; (2) merge track D's head
+> `5fd49ec` (PR26 and PR27 gated; PR28 and PR29 as patches) with every hunk
+> held to the three checks below, then a round; (3) finish phase 1 from the hand-off files: PR18
+> (`release/handoff/p1-c.md`), PR19 (`release/handoff/p1-a-pr19/`), PR28 and
+> PR29 (`release/handoff/p1-d-pr28-29/`, `release/handoff/p1-d.md`),
 > PR30, and the spill pass on the merged tree, counted against C0;
 > (4) every flake to a proven cause (Bright: "track down completely any
 > flakiness": a forced phase, a fix, a mutant, never a retry or a wider
@@ -90,7 +90,7 @@ were not; re-checked with the three checks (`603f2034`), they hold no stray.
 | `claude/supdb-pretag-p1-a` | PR5 to PR8, PR19 | stopped, session archived. PR5 and PR6 merged (`fdeeb878`); PR7 and PR8 merged (`603f2034`); PR19 written and **not gated**, kept as four patch files in `release/handoff/p1-a-pr19/` (`git am`, gate, count, then take the patches out) | `release/handoff/p1-a.md` |
 | `claude/supdb-pretag-p1-b` | PR9 to PR12, PR20, PR21 | done, session archived; all merged (`0e0ec88d`, `e109b2b8`) | `release/handoff/p1-b.md` |
 | `claude/supdb-pretag-p1-c` | PR13 to PR18 | stopped, session archived. PR13 and PR14 merged; PR15 to PR17 merged (`603f2034`); PR18 not started, its steps in the hand-off file | `release/handoff/p1-c.md` |
-| `claude/supdb-pretag-p1-d` | PR22 to PR29 | PR22 merged; PR23 to PR25 merged (`603f2034`); PR26 gated at `c881215`, to merge; PR27 kept as patch files, PR28 and PR29 written up in the hand-off file | `release/handoff/p1-d.md` |
+| `claude/supdb-pretag-p1-d` | PR22 to PR29 | stopped, session archived, head `5fd49ec`. PR22 to PR25 merged (`603f2034`); **PR26 (`c881215`) and PR27 (`1f93efc`) gated and counted on the branch, not yet merged** (a trial merge onto the working branch conflicts in `bench/src/engines.rs` 68 hunks, `src/db.rs` 3, `bench/DESIGN.md` 1: hold each to the three checks above, then a round); PR28 and PR29 written and **not gated**, four patch files in `release/handoff/p1-d-pr28-29/` on top of `1f93efc` | `release/handoff/p1-d.md` |
 | `claude/supdb-pretag-hostile-fixes` | the six highs of `release/findings/hostile-input.md` and `unsafe.md`, and a key's values past 4 GiB in total | done and merged at `68c68ad0` and `f9f267e8` (the writer cuts a run past an extent's 32-bit length into several extents; the real case of 66 appends of 64 MiB answers `Ok` through flush, close, reopen and `read_all`): gate green twice, fuzz past the ranges green; the browser reader opens all 14,364 crafted cases with no trap and no misread; the wasm module grows to 133,566 bytes (cap 131,556 at C0: the reason is the new refusals' checks and their messages); the count is red by those checks on the write and open paths, read paths unmoved | `release/handoff/hostile-fixes.md` |
 | `claude/supdb-pretag-flakes` | the known flakes | stopped, session archived, all merged (`586864a3`). Five fixed in their tests; the pager's placeholder debt fixed in the engine (`58810f2`). Open, each with its exact next step in the file: the cipher cache's adoption overshoot (direction chosen: bound the backed bytes, `peak_backed`, a give-back at `Paged::back`; not written), the builders' rest test, `cipher_looks` close test (reproduces under qemu; no bytes counted without a chunk; next, catch a wait that stands 3 s), `a_reads_rest_waits_for_a_cache_another_reader_holds` | `release/findings/flakes.md` |
 | `claude/supdb-pretag-flake-settle` | the settle copy's abandon | done and merged (`64ee887b`, `f79beb25`): a writer's freeze judged the upkeep by a position read before its publish; `keeps_short` reads the kept list, then the position, at all three sites; the seam `Db::look_inside_a_freeze`; the mutant red; the gate green twice on `4485fca`. The read-order test `cb7a9f9c` was merged before its own count and gates finished (the session was archived mid-check), so its first verdicts are the round's | `release/findings/flake-settle.md` |
