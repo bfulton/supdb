@@ -390,22 +390,14 @@ fn the_option_is_refused_beside_the_manifest_shapes_it_cannot_keep_in(
     small: fn(bool) -> Options,
     tag: &str,
 ) {
-    for (name, o) in [
-        (
+    {
+        let (name, o) = (
             "pending",
             Options {
                 manifest_pending: true,
                 ..small(true)
             },
-        ),
-        (
-            "rename",
-            Options {
-                manifest_slots: false,
-                ..small(true)
-            },
-        ),
-    ] {
+        );
         let d = tdir(tag, &format!("refuse-{name}"));
         let e = Db::create(&d, o).err().expect("refused");
         assert!(e.to_string().contains("one_file"), "{name}: {e}");
@@ -696,24 +688,15 @@ fn a_store_in_one_file_is_refused_under_the_manifest_shapes_it_cannot_keep_in(
     db.flush().unwrap();
     db.close().unwrap();
     let before = listing(&d);
-    for (name, o) in [
-        (
+    {
+        let (name, o) = (
             "pending",
             Options {
                 one_file: false,
                 manifest_pending: true,
                 ..small(true)
             },
-        ),
-        (
-            "rename",
-            Options {
-                one_file: false,
-                manifest_slots: false,
-                ..small(true)
-            },
-        ),
-    ] {
+        );
         let e = Db::open(&d, o).err().expect("refused");
         let e = e.to_string();
         assert!(
@@ -722,14 +705,13 @@ fn a_store_in_one_file_is_refused_under_the_manifest_shapes_it_cannot_keep_in(
         );
         assert_eq!(listing(&d), before, "{name}");
     }
-    // And with neither asked, as the store is kept.
+    // And without it, as the store is kept.
     assert_eq!(
         dump(
             &Db::open(
                 &d,
                 Options {
                     manifest_pending: false,
-                    manifest_slots: true,
                     ..small(true)
                 }
             )

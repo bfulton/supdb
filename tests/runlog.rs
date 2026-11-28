@@ -1450,54 +1450,45 @@ fn a_log_with_no_frames_writes_nothing_and_its_sync_drains() {
 /// oldest of what is held, the rest held on.
 #[test]
 fn frames_a_durable_seal_covers_are_never_written() {
-    // Under the manifest in two slots and under the one renamed into
-    // place (`Options::manifest_slots`): each tells the log what it covers
-    // once it is on the device.
-    for slots in [true, false] {
-        let opts = || Options {
-            manifest_slots: slots,
-            // The renamed manifest is a store of files' alone.
-            ..common::files(explicit())
-        };
-        let d = dir(&format!("covered-{slots}"));
-        let mut db = Db::create(&d, opts()).unwrap();
-        logged_batch(&mut db, 0);
-        logged_batch(&mut db, 1);
-        db.sync().unwrap();
-        let first = db.wal_held();
-        assert!(first.spilled > 0 && first.dropped == 0, "{first:?}");
-        logged_batch(&mut db, 2);
-        let held = db.wal_held().held;
-        assert!(held > 0);
-        // The drain: every batch so far in a segment the manifest names,
-        // on the device before the flush returns, since the log could not
-        // have covered the window. A sync straight after it has nothing
-        // to write: what the log held is covered, and is dropped.
-        db.flush().unwrap();
-        db.sync().unwrap();
-        let h = db.wal_held();
-        assert_eq!(
-            (h.held, h.dropped, h.spilled),
-            (0, held, first.spilled),
-            "slots {slots}: the frames the flush covered: {h:?}"
-        );
-        assert_eq!(log_frames(&d), first.spilled, "a covered frame was written");
-        logged_batch(&mut db, 3);
-        db.sync().unwrap();
-        assert!(db.wal_held().spilled > first.spilled);
-        logged_batch(&mut db, 4);
-        db.crash();
+    let opts = explicit;
+    let d = dir("covered");
+    let mut db = Db::create(&d, opts()).unwrap();
+    logged_batch(&mut db, 0);
+    logged_batch(&mut db, 1);
+    db.sync().unwrap();
+    let first = db.wal_held();
+    assert!(first.spilled > 0 && first.dropped == 0, "{first:?}");
+    logged_batch(&mut db, 2);
+    let held = db.wal_held().held;
+    assert!(held > 0);
+    // The drain: every batch so far in a segment the manifest names,
+    // on the device before the flush returns, since the log could not
+    // have covered the window. A sync straight after it has nothing
+    // to write: what the log held is covered, and is dropped.
+    db.flush().unwrap();
+    db.sync().unwrap();
+    let h = db.wal_held();
+    assert_eq!(
+        (h.held, h.dropped, h.spilled),
+        (0, held, first.spilled),
+        "the frames the flush covered: {h:?}"
+    );
+    assert_eq!(log_frames(&d), first.spilled, "a covered frame was written");
+    logged_batch(&mut db, 3);
+    db.sync().unwrap();
+    assert!(db.wal_held().spilled > first.spilled);
+    logged_batch(&mut db, 4);
+    db.crash();
 
-        let db = Db::open(&d, opts()).unwrap_or_else(|e| {
-            panic!("slots {slots}: a log with a covered gap in it does not open: {e}");
-        });
-        for b in 0..4 {
-            assert!(logged(&db, b), "slots {slots}: batch {b} is gone");
-        }
-        assert!(!logged(&db, 4), "a batch held at the crash is there");
-        db.close().unwrap();
-        let _ = std::fs::remove_dir_all(&d);
+    let db = Db::open(&d, opts()).unwrap_or_else(|e| {
+        panic!("a log with a covered gap in it does not open: {e}");
+    });
+    for b in 0..4 {
+        assert!(logged(&db, b), "batch {b} is gone");
     }
+    assert!(!logged(&db, 4), "a batch held at the crash is there");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
 
     // A seal of the first table alone, durable while the second table's
     // batch is held: the first's frames go, the second's stay and are

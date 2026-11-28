@@ -122,8 +122,6 @@ const DOOR: &[&str] = &[
     "open_lock",
     "sync_file",
     "sync_slot",
-    "sync_dir_as",
-    "DirSync",
     "hold_one",
     "one_under",
     "one_of",
@@ -141,8 +139,6 @@ const DOOR: &[&str] = &[
     "note_file",
     "trace_io",
     "traced_descriptors",
-    "hook_dir_sync",
-    "DirHook",
 ];
 
 /// The stages a line may name (forms.md section 4, design.md section 10).

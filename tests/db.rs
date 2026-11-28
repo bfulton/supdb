@@ -21,7 +21,7 @@ fn dir(name: &str) -> PathBuf {
     d
 }
 
-/// The manifest's two slots (`Options::manifest_slots`): the file names a
+/// The manifest's two slots: the file names a
 /// publish alternates between.
 const MANIFEST_SLOTS: [&str; 2] = ["manifest", "manifest.alt"];
 
@@ -7789,20 +7789,16 @@ fn a_settles_conversion_leaves_the_fill_its_walk() {
     }
 }
 
-/// A manifest publish keeps the manifest it replaces linked under a spare
-/// name, so that the rename frees no inode on the publish's path, and the
-/// spare is unlinked by the segment work when idle and at open
-/// (`Options::manifest_spare`). The `manifest` name is complete at every
-/// moment either way; the spares are what this test is about: none is left
-/// once the store is closed, and one a crash would leave is gone after an
-/// open, which reads the store as if it were not there.
+/// A manifest publish under the shape before the slots kept the manifest
+/// it replaced linked under a spare name, for the segment work's idle tick
+/// to unlink; a store a crash left with one is opened as if it were not
+/// there, and the open removes it.
 #[test]
-fn a_manifest_publish_leaves_its_spare_to_the_sweep() {
+fn an_open_sweeps_a_manifest_spare_a_crash_left() {
     let d = dir("manifest-spare");
     let opts = Options {
         seal_bytes: 1 << 20,
         partition_bytes: Some(64 << 10),
-        manifest_slots: false,
         // A store in one file keeps no such manifest (`Options::one_file`).
         ..common::files(common::options())
     };
@@ -7818,24 +7814,14 @@ fn a_manifest_publish_leaves_its_spare_to_the_sweep() {
     {
         let mut db = Db::create(&d, opts.clone()).unwrap();
         for k in 0..2000u32 {
-            db.append(format!("key-{k:05}").as_bytes(), b"v0");
+            db.append(format!("key-{k:05}").as_bytes(), b"v1");
         }
         db.commit().unwrap();
         db.flush().unwrap();
-        for k in 0..2000u32 {
-            db.put(format!("key-{k:05}").as_bytes(), b"v1");
-        }
-        db.commit().unwrap();
-        db.flush().unwrap();
-        assert!(d.join("manifest").is_file(), "the manifest is in place");
         drop(db);
     }
-    assert_eq!(
-        spares(&d),
-        Vec::<String>::new(),
-        "the closing sweep left no spare"
-    );
     std::fs::write(d.join("manifest.prev-77"), b"stale").unwrap();
+    assert_eq!(spares(&d).len(), 1, "premise: the spare is there");
     let db = Db::open(&d, opts).unwrap();
     assert_eq!(
         spares(&d),

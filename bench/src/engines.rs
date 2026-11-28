@@ -922,10 +922,6 @@ pub struct Supdb {
     /// alone it prices what the sweep returns.
     /// `supdb-cache256tofitnosweep`.
     nosweep: bool,
-    /// The manifest published by a temp file, a rename and a directory
-    /// fsync, as before the two slots (`Options::manifest_slots` off).
-    /// `supdb-manifestrename`, and `supdb-ingestmanifestrename` buffered.
-    manifestrename: bool,
     /// A seal's manifest slot written at its readable landing, naming its
     /// segments pending (`Options::manifest_pending`). `supdb-manifestpending`,
     /// and `supdb-ingestmanifestpending` buffered.
@@ -1154,10 +1150,6 @@ pub struct Supdb {
     /// as before `Options::copy_exact`. `supdb-copyslack`, and
     /// `supdb-ingestcopyslack` buffered.
     copyslack: bool,
-    /// A manifest publish that renames over the old manifest and frees it
-    /// on the path, as before `Options::manifest_spare`. `supdb-manifestfree`,
-    /// and `supdb-ingestmanifestfree` buffered.
-    manifestfree: bool,
     /// The ordered index fsynced where it is written, as before
     /// `Options::ord_durable`. `supdb-oidxsync`, and `supdb-ingestoidxsync`
     /// buffered.
@@ -2286,10 +2278,6 @@ struct Policy {
     /// alone it prices what the sweep returns.
     /// `supdb-cache256tofitnosweep`.
     nosweep: bool,
-    /// The manifest published by a temp file, a rename and a directory
-    /// fsync, as before the two slots (`Options::manifest_slots` off).
-    /// `supdb-manifestrename`, and `supdb-ingestmanifestrename` buffered.
-    manifestrename: bool,
     /// A seal's manifest slot written at its readable landing, naming its
     /// segments pending (`Options::manifest_pending`). `supdb-manifestpending`,
     /// and `supdb-ingestmanifestpending` buffered.
@@ -2517,10 +2505,6 @@ struct Policy {
     /// as before `Options::copy_exact`. `supdb-copyslack`, and
     /// `supdb-ingestcopyslack` buffered.
     copyslack: bool,
-    /// A manifest publish that renames over the old manifest and frees it
-    /// on the path, as before `Options::manifest_spare`. `supdb-manifestfree`,
-    /// and `supdb-ingestmanifestfree` buffered.
-    manifestfree: bool,
     /// The ordered index fsynced where it is written, as before
     /// `Options::ord_durable`. `supdb-oidxsync`, and `supdb-ingestoidxsync`
     /// buffered.
@@ -3087,7 +3071,6 @@ impl Default for Policy {
             inlinemaint: false,
             convertsources: false,
             copyslack: false,
-            manifestfree: false,
             oidxsync: false,
             lendbursts: false,
             paced: false,
@@ -3155,7 +3138,6 @@ impl Default for Policy {
             notrim: false,
             noshed: false,
             nosweep: false,
-            manifestrename: false,
             manifestpending: false,
             populate: false,
             piece256: false,
@@ -5773,33 +5755,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb` whose manifest publish frees the old manifest on its path,
-    /// as before `Options::manifest_spare`: against `supdb` it prices the
-    /// spare link and the deferred unlink.
-    pub fn create_manifestfree(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                manifestfree: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` freeing the old manifest on the path, as
-    /// `supdb-manifestfree`.
-    pub fn create_ingest_manifestfree(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                manifestfree: true,
-                ..Policy::default()
-            },
-        )
-    }
-
     /// The ordered index fsynced where it is written, as before
     /// `Options::ord_durable`: against `supdb` it prices the fsync of a
     /// file the open can rebuild, on every seal's and merge's landing.
@@ -7004,31 +6959,6 @@ impl Supdb {
                 partition: false,
                 durable: false,
                 settlefar: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` publishing its manifest by a temp file, a rename and a
-    /// directory fsync, as before the two slots.
-    pub fn create_manifestrename(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                manifestrename: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` as `supdb-manifestrename`.
-    pub fn create_ingest_manifestrename(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                manifestrename: true,
                 ..Policy::default()
             },
         )
@@ -9064,7 +8994,6 @@ impl Supdb {
             inlinemaint,
             convertsources,
             copyslack,
-            manifestfree,
             oidxsync,
             lendbursts,
             paced,
@@ -9132,7 +9061,6 @@ impl Supdb {
             notrim,
             noshed,
             nosweep,
-            manifestrename,
             manifestpending,
             populate,
             piece256,
@@ -9437,7 +9365,6 @@ impl Supdb {
             freeze_settles: settlefreeze,
             convert_from_form: !convertsources,
             copy_exact: !copyslack,
-            manifest_spare: !manifestfree,
             ord_durable: oidxsync,
             piece_ranks_by_heads: !rankrecords,
             forms_convert_unread: !(bg || bglag),
@@ -9606,7 +9533,6 @@ impl Supdb {
             },
             forms_fit_shed: !noshed,
             forms_fit_sweep: !nosweep,
-            manifest_slots: !manifestrename,
             manifest_pending: manifestpending,
             ahead_sends_bounds: !installreads,
             upkeep_abandons: !noabandon,
@@ -10048,7 +9974,6 @@ impl Supdb {
             inlinemaint,
             convertsources,
             copyslack,
-            manifestfree,
             oidxsync,
             lendbursts,
             paced,
@@ -10116,7 +10041,6 @@ impl Supdb {
             notrim,
             noshed,
             nosweep,
-            manifestrename,
             manifestpending,
             populate,
             piece256,
@@ -11283,13 +11207,6 @@ impl Engine for Supdb {
                 "supdb-ingestcopyslack"
             };
         }
-        if self.manifestfree {
-            return if self.partition {
-                "supdb-manifestfree"
-            } else {
-                "supdb-ingestmanifestfree"
-            };
-        }
         if self.oidxsync {
             return if self.partition {
                 "supdb-oidxsync"
@@ -11741,13 +11658,6 @@ impl Engine for Supdb {
                 "supdb-tofit"
             } else {
                 "supdb-ingesttofit"
-            };
-        }
-        if self.manifestrename {
-            return if self.partition {
-                "supdb-manifestrename"
-            } else {
-                "supdb-ingestmanifestrename"
             };
         }
         if self.manifestpending {
@@ -14513,7 +14423,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-piecesonly"
         | "supdb-convertsources"
         | "supdb-copyslack"
-        | "supdb-manifestfree"
         | "supdb-oidxsync"
         | "supdb-lendbursts"
         | "supdb-inlineall"
@@ -14590,7 +14499,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-cache256tofitnotrim"
         | "supdb-cache256tofitnoshed"
         | "supdb-cache256tofitnosweep"
-        | "supdb-manifestrename"
         | "supdb-manifestpending"
         | "supdb-populate"
         | "supdb-piece256"
@@ -14779,7 +14687,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestpiecesonly"
         | "supdb-ingestconvertsources"
         | "supdb-ingestcopyslack"
-        | "supdb-ingestmanifestfree"
         | "supdb-ingestoidxsync"
         | "supdb-ingestlendbursts"
         | "supdb-ingestpaced"
@@ -14814,7 +14721,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestruncreate"
         | "supdb-ingestsettlefar"
         | "supdb-ingesttofit"
-        | "supdb-ingestmanifestrename"
         | "supdb-ingestmanifestpending"
         | "supdb-ingestpopulate"
         | "supdb-ingestpiece256"
@@ -15731,11 +15637,9 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-ingestpiecesonly" => supdb_arm(Supdb::create_ingest_piecesonly, dir)?,
         "supdb-convertsources" => supdb_arm(Supdb::create_convertsources, dir)?,
         "supdb-copyslack" => supdb_arm(Supdb::create_copyslack, dir)?,
-        "supdb-manifestfree" => supdb_arm(Supdb::create_manifestfree, dir)?,
         "supdb-oidxsync" => supdb_arm(Supdb::create_oidxsync, dir)?,
         "supdb-ingestconvertsources" => supdb_arm(Supdb::create_ingest_convertsources, dir)?,
         "supdb-ingestcopyslack" => supdb_arm(Supdb::create_ingest_copyslack, dir)?,
-        "supdb-ingestmanifestfree" => supdb_arm(Supdb::create_ingest_manifestfree, dir)?,
         "supdb-ingestoidxsync" => supdb_arm(Supdb::create_ingest_oidxsync, dir)?,
         "supdb-rankrecords" => supdb_arm(Supdb::create_rankrecords, dir)?,
         "supdb-ingestrankrecords" => supdb_arm(Supdb::create_ingest_rankrecords, dir)?,
@@ -17122,9 +17026,7 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-cache256tofitnotrim" => supdb_arm(Supdb::create_cache256_tofit_notrim, dir)?,
         "supdb-cache256tofitnoshed" => supdb_arm(Supdb::create_cache256_tofit_noshed, dir)?,
         "supdb-cache256tofitnosweep" => supdb_arm(Supdb::create_cache256_tofit_nosweep, dir)?,
-        "supdb-manifestrename" => supdb_arm(Supdb::create_manifestrename, dir)?,
         "supdb-manifestpending" => supdb_arm(Supdb::create_manifestpending, dir)?,
-        "supdb-ingestmanifestrename" => supdb_arm(Supdb::create_ingest_manifestrename, dir)?,
         "supdb-ingestmanifestpending" => supdb_arm(Supdb::create_ingest_manifestpending, dir)?,
         "supdb-populate" => supdb_arm(Supdb::create_populate, dir)?,
         "supdb-ingestpopulate" => supdb_arm(Supdb::create_ingest_populate, dir)?,
@@ -20333,7 +20235,6 @@ mod tests {
                     assert_eq!(o.drain_answers_readable, on);
                     let drain = |o: &supdb::Options| {
                         (
-                            o.manifest_slots,
                             o.drain_names_partition,
                             o.zpages_buy_crosses,
                             o.jobs_mapped,
