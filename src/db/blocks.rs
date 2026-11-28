@@ -2234,16 +2234,23 @@ mod tests {
         let jobs: &'static Pool = Box::leak(Box::new(Pool::new()));
         let n = (MAP_FROM + 17 * 4096) / 8;
         let blen = n * 8;
+        // Untouched, as above: none of it resident where the kernel is
+        // asked, all of it where it cannot be.
+        let untouched = if cfg!(target_os = "linux") { 0 } else { blen };
         {
             let mut v: BigVec<u64> = BigVec::new_in(Site::Test, true, Some(jobs));
             v.reserve(n);
             assert!(v.is_mapped());
-            assert_eq!(at(blen), (1, 0, 0), "a job's buffer, untouched");
+            assert_eq!(at(blen), (1, untouched, 0), "a job's buffer, untouched");
         }
-        assert_eq!(at(blen), (1, 0, 1), "kept by the jobs' pool at its drop");
+        assert_eq!(
+            at(blen),
+            (1, untouched, 1),
+            "kept by the jobs' pool at its drop"
+        );
         let mut w: BigVec<u64> = BigVec::new_in(Site::Test, true, Some(jobs));
         w.reserve(n);
-        assert_eq!(at(blen), (1, 0, 0), "taken by the next job's array");
+        assert_eq!(at(blen), (1, untouched, 0), "taken by the next job's array");
         drop(w);
         jobs.drain();
         assert_eq!(at(blen), (0, 0, 0), "drained, and counted nowhere");
