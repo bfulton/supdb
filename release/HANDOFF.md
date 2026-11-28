@@ -11,6 +11,34 @@ is near its limit (Bright, 2026-11-28, about 9:20 AM Eastern). Each session
 pushes after every finished unit and keeps a hand-off file current, so a
 stop at any moment loses at most the unit in progress.
 
+## To resume
+
+Paste this into a new session:
+
+> You are picking up supdb's pre-tag passes (repo bfulton/supdb) from an
+> earlier coordinating session that wound down for the weekly usage limit.
+> Everything is on one branch, `claude/supdb-pretag-coordination-4qj5t4`,
+> which becomes the single pull request into main at the end (`release/`
+> comes off in its last commit). Don't open the PR, merge, push to main,
+> delete branches or close PRs: Bright does those. Read first, in order:
+> `release/HANDOFF.md` (this file), `release/STATUS.md` and
+> `release/phase1.md`, and the repo's `CLAUDE.md` and `bench/CLAUDE.md`,
+> which are authoritative. Next, in order: (1) run round 6 again at the
+> branch head (`sh release/tools/round.sh <worktree> 0e0ec88d <logdir>`)
+> and read every group, the count and the fuzz; (2) merge track D's final
+> head (PR26, gated at `c881215`) with every hunk held to the three checks
+> below, then a round; (3) finish phase 1 from the hand-off files: PR18
+> (`release/handoff/p1-c.md`), PR19 (`release/handoff/p1-a-pr19/`), PR27
+> (`release/handoff/p1-d-pr27/`), PR28 and PR29 (`release/handoff/p1-d.md`),
+> PR30, and the spill pass on the merged tree, counted against C0;
+> (4) every flake to a proven cause (Bright: "track down completely any
+> flakiness": a forced phase, a fix, a mutant, never a retry or a wider
+> margin), the open ones with their next steps in
+> `release/findings/flakes.md`, `flake-hunt-1.md` and `flake-hunt-2.md`;
+> (5) then phases 2 to 7 below. Working with Bright: no in-the-weeds
+> process questions (take the default), short statuses every so often
+> with times in US Eastern, and one pull request in all.
+
 ## What the branch holds
 
 Read with `git log --first-parent b3a043dc..HEAD`.
@@ -35,7 +63,7 @@ Rounds run on the merged tree (`release/tools/round.sh`):
 | 1 | `793cec2b` | all green | green | green |
 | 2 | `abeecbdd` | all green but one test: the settle copy's abandon, twice (named since: an engine race, fix in `claude/supdb-pretag-flake-settle`) | red: `compact_run` +2.0 and `Reader::settle_each` +13.9 an op, both spills carried (below) | green |
 | 3 | `e927955f` | all green | green | green |
-| 6 | `e3e98aaa` (tracks A, C and D's groups to PR8, PR17 and PR25; both hunts' fixes) | running at the hand-off's writing: read `release/tools/round.sh`'s log, or run it again | | |
+| 6 | `e3e98aaa` (tracks A, C and D's groups to PR8, PR17 and PR25; both hunts' fixes) | build and test green; stride red on one test only, I7 (`tests/settle.rs` `a_look_that_lands_inside_a_freeze_asks_the_upkeep_to_give_nothing_up`, the known flake whose candidate fix is `release/findings/flake-hunt-1/look-landing.diff`, not applied); onefile to lists, the count and the fuzz were still running at the hand-off: run the round again at the head | | |
 | 5 | `0e0ec88d` (track B's PR10 to PR12 and PR20) | all green | red only by track B's known reads: `Reader::build_over` +0.33 (padding), `work_probe::main` +0.17, `BuildCtx::overlay_all` +0.05 (inlining), and `Reader::patch_block` +0.38 an op (carried: `splice_run` inlined); scans down 27 to 112 an op | green |
 | 4 | `68c68ad0` | all green; holds track C's fix to PR14 (`607ed7d0`: removing a flag from `Db::z_attach`'s positional tuple shifted the raw-drop test onto the decode timer's slot, so a store with `zpages_drop_raw` off dropped anyway; now a named struct and a test) and the six hostile-input fixes | red by the hostile-input fixes' checks: `Db::append_batch` +13.8 an op (probes +4.8), `merge_walk::main` +2.0, `SegmentWriter::end_with` +1.0, the open path's few hundred over the run; and `compact_run` +13.5 an op on `merge`, read by instruction as inlining that moved (the k-way walk laid out again around `end_with`, which took `key_hash` and `BigVec::push` in), with the `merge` probe's total down 21 an op once the 4 GiB cut lands | green |
 
