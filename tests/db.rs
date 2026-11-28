@@ -18054,7 +18054,13 @@ fn a_crash_with_three_seals_in_flight_replays_them_all() {
 fn readers_on_threads_keep_answering_beside_three_frozen_tables() {
     let d = dir("readers-three-frozen");
     let opts = Options {
+        // Only the test's own seals freeze: no commit seals at a share of
+        // the store (`Options::seal_max_pct`), whose floor of a megabyte
+        // the commits of the rounds' landings reached on a loaded runner,
+        // each round's landings taking as many commits as they took time,
+        // and a commit in the held round after froze a fourth table.
         seal_bytes: 1 << 30,
+        seal_max_pct: 0,
         partition_bytes: Some(64 << 10),
         l0_trigger: 2,
         ..common::options()
