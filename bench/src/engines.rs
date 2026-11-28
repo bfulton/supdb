@@ -1043,11 +1043,6 @@ pub struct Supdb {
     /// (`Options::drain_syncs_beside`), `None` for the engine's default:
     /// `supdb-ingestsyncbeside` and `supdb-syncbeside` pin it on.
     syncbeside: Option<bool>,
-    /// A direct run's append and commit without the per-record work the
-    /// records no longer need (`Options::direct_lean_append`), `None` for
-    /// the engine's default: `supdb-directfull` and
-    /// `supdb-ingestdirectfull` are the walk, the shape before.
-    directlean: Option<bool>,
     /// A run of ordered ingest begun in a file made ahead of it
     /// (`Options::run_spare`), `None` for the engine's default:
     /// `supdb-runcreate` and `supdb-ingestruncreate` make the file at the
@@ -1130,14 +1125,6 @@ pub struct Supdb {
     /// park, the shape before `Options::upkeep_alert`. `supdb-noalert`,
     /// and `supdb-ingestnoalert` buffered.
     noalert: bool,
-    /// An ordered table keeping a write log as a hash table does, the
-    /// shape before `Options::direct_log_range`. `supdb-ordlog`, and
-    /// `supdb-ingestordlog` buffered.
-    ordlog: bool,
-    /// An ordered table's entries twenty-four bytes each, the shape
-    /// before `Options::direct_slim_entries`. `supdb-fatentries`, and
-    /// `supdb-ingestfatentries` buffered.
-    fatentries: bool,
     /// Aligned pieces over a range at which they are merged into one
     /// piece, or none for the engine's own, which leaves them for the
     /// partition merge. `supdb-tier`.
@@ -2439,11 +2426,6 @@ struct Policy {
     /// (`Options::drain_syncs_beside`), `None` for the engine's default:
     /// `supdb-ingestsyncbeside` and `supdb-syncbeside` pin it on.
     syncbeside: Option<bool>,
-    /// A direct run's append and commit without the per-record work the
-    /// records no longer need (`Options::direct_lean_append`), `None` for
-    /// the engine's default: `supdb-directfull` and
-    /// `supdb-ingestdirectfull` are the walk, the shape before.
-    directlean: Option<bool>,
     /// A run of ordered ingest begun in a file made ahead of it
     /// (`Options::run_spare`), `None` for the engine's default:
     /// `supdb-runcreate` and `supdb-ingestruncreate` make the file at the
@@ -2526,14 +2508,6 @@ struct Policy {
     /// park, the shape before `Options::upkeep_alert`. `supdb-noalert`,
     /// and `supdb-ingestnoalert` buffered.
     noalert: bool,
-    /// An ordered table keeping a write log as a hash table does, the
-    /// shape before `Options::direct_log_range`. `supdb-ordlog`, and
-    /// `supdb-ingestordlog` buffered.
-    ordlog: bool,
-    /// An ordered table's entries twenty-four bytes each, the shape
-    /// before `Options::direct_slim_entries`. `supdb-fatentries`, and
-    /// `supdb-ingestfatentries` buffered.
-    fatentries: bool,
     /// Aligned pieces over a range at which they are merged into one
     /// piece, or none for the engine's own, which leaves them for the
     /// partition merge. `supdb-tier`.
@@ -3250,7 +3224,6 @@ impl Default for Policy {
             chainuncovered: None,
             drainreadable: None,
             syncbeside: None,
-            directlean: None,
             runspare: None,
             formsoffbuilt: None,
             formson: false,
@@ -3272,8 +3245,6 @@ impl Default for Policy {
             heapblocks: false,
             nopool: false,
             noalert: false,
-            ordlog: false,
-            fatentries: false,
             rankrecords: false,
             shape: false,
             rotate: false,
@@ -7492,20 +7463,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb` whose direct runs walk every record of a batch at the
-    /// commit and take the memtable hash of every key
-    /// (`Options::direct_lean_append` off), the shape before.
-    /// `supdb-directfull`.
-    pub fn create_directfull(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                directlean: Some(false),
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb` whose runs of ordered ingest make their file at their
     /// first commit (`Options::run_spare` off), the shape before: the
     /// first fdatasync carries the new inode and the first sync that
@@ -7529,19 +7486,6 @@ impl Supdb {
                 partition: false,
                 durable: false,
                 runspare: Some(false),
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` as `supdb-directfull`. `supdb-ingestdirectfull`.
-    pub fn create_ingest_directfull(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                directlean: Some(false),
                 ..Policy::default()
             },
         )
@@ -7984,56 +7928,6 @@ impl Supdb {
                 partition: false,
                 durable: false,
                 noalert: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` with an ordered table keeping a write log, the shape
-    /// before `Options::direct_log_range`.
-    pub fn create_ordlog(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                ordlog: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` as `supdb-ordlog`.
-    pub fn create_ingest_ordlog(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                ordlog: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` with an ordered table's entries twenty-four bytes each, the
-    /// shape before `Options::direct_slim_entries`.
-    pub fn create_fatentries(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                fatentries: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` as `supdb-fatentries`.
-    pub fn create_ingest_fatentries(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                fatentries: true,
                 ..Policy::default()
             },
         )
@@ -9378,7 +9272,6 @@ impl Supdb {
             chainuncovered,
             drainreadable,
             syncbeside,
-            directlean,
             runspare,
             formsoffbuilt,
             formson,
@@ -9400,8 +9293,6 @@ impl Supdb {
             heapblocks,
             nopool,
             noalert,
-            ordlog,
-            fatentries,
             rankrecords,
             shape,
             aheadmin,
@@ -9872,7 +9763,6 @@ impl Supdb {
             drain_answers_readable: drainreadable
                 .unwrap_or(supdb::Options::default().drain_answers_readable),
             drain_syncs_beside: syncbeside.unwrap_or(supdb::Options::default().drain_syncs_beside),
-            direct_lean_append: directlean.unwrap_or(supdb::Options::default().direct_lean_append),
             run_spare: runspare.unwrap_or(supdb::Options::default().run_spare),
             scan_forms_off_counts_built: formsoffbuilt
                 .unwrap_or(supdb::Options::default().scan_forms_off_counts_built),
@@ -9906,8 +9796,6 @@ impl Supdb {
                 supdb::Options::default().blocks_pool_bytes
             },
             upkeep_alert: !noalert,
-            direct_log_range: !ordlog,
-            direct_slim_entries: !fatentries,
             // The scan phases timed where the arm asks, or where the
             // counters lines will read them: ten clock reads a scan.
             scan_timers: timers
@@ -10384,7 +10272,6 @@ impl Supdb {
             chainuncovered,
             drainreadable,
             syncbeside,
-            directlean,
             runspare,
             formsoffbuilt,
             formson,
@@ -10406,8 +10293,6 @@ impl Supdb {
             heapblocks,
             nopool,
             noalert,
-            ordlog,
-            fatentries,
             rankrecords,
             shape,
             aheadmin,
@@ -12109,13 +11994,6 @@ impl Engine for Supdb {
                 "supdb-ingestsyncbeside"
             };
         }
-        if self.directlean == Some(false) {
-            return if self.partition {
-                "supdb-directfull"
-            } else {
-                "supdb-ingestdirectfull"
-            };
-        }
         if self.runspare == Some(false) {
             return if self.partition {
                 "supdb-runcreate"
@@ -12211,20 +12089,6 @@ impl Engine for Supdb {
                 "supdb-noalert"
             } else {
                 "supdb-ingestnoalert"
-            };
-        }
-        if self.ordlog {
-            return if self.partition {
-                "supdb-ordlog"
-            } else {
-                "supdb-ingestordlog"
-            };
-        }
-        if self.fatentries {
-            return if self.partition {
-                "supdb-fatentries"
-            } else {
-                "supdb-ingestfatentries"
             };
         }
         if self.rankrecords {
@@ -14938,8 +14802,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-heapblocks"
         | "supdb-nopool"
         | "supdb-noalert"
-        | "supdb-ordlog"
-        | "supdb-fatentries"
         | "supdb-inlinemaint"
         | "supdb-rotate"
         | "supdb-nofrozen"
@@ -15029,7 +14891,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-drainreadable"
         | "supdb-drainstrict"
         | "supdb-syncbeside"
-        | "supdb-directfull"
         | "supdb-runcreate"
         | "supdb-jobspooled"
         | "supdb-zslabjobs"
@@ -15113,7 +14974,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestnoidleplan"
         | "supdb-ingesttimers"
         | "supdb-ingestsyncbeside"
-        | "supdb-ingestdirectfull"
         | "supdb-ingestruncreate"
         | "supdb-ingestsettlefar"
         | "supdb-ingesttofit"
@@ -15124,8 +14984,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestheapblocks"
         | "supdb-ingestnopool"
         | "supdb-ingestnoalert"
-        | "supdb-ingestordlog"
-        | "supdb-ingestfatentries"
         | "supdb-ingestrebuild"
         | "supdb-rankrecords"
         | "supdb-ingestrankrecords"
@@ -16523,10 +16381,8 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-drainstrict" => supdb_arm(Supdb::create_drainstrict, dir)?,
         "supdb-syncbeside" => supdb_arm(Supdb::create_syncbeside, dir)?,
         "supdb-ingestsyncbeside" => supdb_arm(Supdb::create_ingest_syncbeside, dir)?,
-        "supdb-directfull" => supdb_arm(Supdb::create_directfull, dir)?,
         "supdb-runcreate" => supdb_arm(Supdb::create_runcreate, dir)?,
         "supdb-ingestruncreate" => supdb_arm(Supdb::create_ingest_runcreate, dir)?,
-        "supdb-ingestdirectfull" => supdb_arm(Supdb::create_ingest_directfull, dir)?,
         "supdb-jobspooled" => supdb_arm(Supdb::create_jobspooled, dir)?,
         "supdb-zslabjobs" => supdb_arm(Supdb::create_zslabjobs, dir)?,
         "supdb-zstrideallslabjobs" => supdb_arm(Supdb::create_zstride_all_slab_jobs, dir)?,
@@ -17544,10 +17400,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         )?,
         "supdb-noalert" => supdb_arm(Supdb::create_noalert, dir)?,
         "supdb-ingestnoalert" => supdb_arm(Supdb::create_ingest_noalert, dir)?,
-        "supdb-ordlog" => supdb_arm(Supdb::create_ordlog, dir)?,
-        "supdb-ingestordlog" => supdb_arm(Supdb::create_ingest_ordlog, dir)?,
-        "supdb-fatentries" => supdb_arm(Supdb::create_fatentries, dir)?,
-        "supdb-ingestfatentries" => supdb_arm(Supdb::create_ingest_fatentries, dir)?,
         "supdb-ingestsettlefreeze" => supdb_arm(Supdb::create_ingest_settlefreeze, dir)?,
         "supdb-ingestconvertcap" => supdb_arm(Supdb::create_ingest_convertcap, dir)?,
         "supdb-ingestshortpass" => supdb_arm(Supdb::create_ingest_shortpass, dir)?,
@@ -20744,45 +20596,6 @@ mod tests {
                     assert_eq!(o.drain_syncs_beside, on, "{arm}");
                     assert!(so.drain_syncs_beside, "the engine's default pays beside");
                     assert_eq!(o.drain_answers_readable, so.drain_answers_readable, "{arm}");
-                    assert_eq!(
-                        open(arm, &dir(&format!("{arm}-open")), 1).unwrap().name(),
-                        arm
-                    );
-                    assert_eq!(guarantee(arm), guarantee(s.name()), "{arm}");
-                }
-                // A direct run that walks every record at the commit, the
-                // shape before, durable and buffered, each differing from its
-                // sibling by that alone.
-                for (z, s, arm, lean, inline) in [
-                    (
-                        Supdb::create_directfull(&dir("directfull")).unwrap(),
-                        &base,
-                        "supdb-directfull",
-                        false,
-                        true,
-                    ),
-                    (
-                        Supdb::create_ingest_directfull(&dir("ingestdirectfull")).unwrap(),
-                        &sib,
-                        "supdb-ingestdirectfull",
-                        false,
-                        true,
-                    ),
-                ] {
-                    assert_eq!(z.name(), arm);
-                    assert_eq!(z.features(), s.features(), "{arm}");
-                    let o = z.db.as_ref().unwrap().options();
-                    let so = s.db.as_ref().unwrap().options();
-                    assert_eq!(
-                        (o.direct_lean_append, o.close_readable_inline),
-                        (lean, inline),
-                        "{arm}"
-                    );
-                    assert!(
-                        so.direct_lean_append && so.close_readable_inline,
-                        "the engine's defaults"
-                    );
-                    assert_eq!(o.direct_slim_entries, so.direct_slim_entries, "{arm}");
                     assert_eq!(
                         open(arm, &dir(&format!("{arm}-open")), 1).unwrap().name(),
                         arm

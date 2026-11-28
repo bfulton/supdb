@@ -19332,9 +19332,8 @@ fn a_failed_presync_is_the_flushs_answer() {
     assert_eq!(read_vec(&db, b"k9999"), vec![b"z".to_vec()]);
 }
 
-/// A direct run's lean append (`Options::direct_lean_append`) and its close
-/// on the writer (`Options::close_readable_inline`) write the files the walk
-/// and the seal thread wrote, byte for byte but the second each segment was
+/// A direct run's close on the writer (`Options::close_readable_inline`)
+/// writes the files the seal thread wrote, byte for byte but the second each segment was
 /// finished in: keys of every length either side of the records' four-byte
 /// pad, values empty, short, of every length either side of it, and over
 /// the sixty-four kilobytes a slim entry holds, so fat entries among slim
@@ -19359,15 +19358,14 @@ fn the_lean_direct_run_writes_the_walks_bytes() {
         supdb::SyncPolicy::Always,
         supdb::SyncPolicy::EveryN(u32::MAX),
     ] {
-        let shapes = [(true, true), (false, true), (true, false), (false, false)];
+        let shapes = [true, false];
         let mut files: Vec<Vec<(String, Vec<u8>)>> = Vec::new();
-        for (lean, inline) in shapes {
-            let d = dir(&format!("leanbytes-{sync:?}-{lean}-{inline}"));
+        for inline in shapes {
+            let d = dir(&format!("leanbytes-{sync:?}-{inline}"));
             // Every value inline, so every key is the one run's, the
             // sixty-four-kilobyte ones among them.
             let opts = Options {
                 sync,
-                direct_lean_append: lean,
                 close_readable_inline: inline,
                 inline_bytes: 128 << 10,
                 ..common::options()
@@ -19381,20 +19379,16 @@ fn the_lean_direct_run_writes_the_walks_bytes() {
                     c += 1;
                     assert!(
                         db.runs_unsynced().0.is_some(),
-                        "lean {lean} inline {inline}: key {i} in the one run"
+                        "inline {inline}: key {i} in the one run"
                     );
                 }
             }
             db.commit().unwrap();
             db.flush().unwrap();
             db.settle().unwrap();
-            assert_eq!(db.segments(), 1, "lean {lean} inline {inline}");
+            assert_eq!(db.segments(), 1, "inline {inline}");
             for (k, v) in &keys {
-                assert_eq!(
-                    read_vec(&db, k),
-                    vec![v.clone()],
-                    "lean {lean} inline {inline}"
-                );
+                assert_eq!(read_vec(&db, k), vec![v.clone()], "inline {inline}");
             }
             drop(db);
             let mut f: Vec<(String, Vec<u8>)> = std::fs::read_dir(&d)

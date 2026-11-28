@@ -5379,29 +5379,6 @@ pub struct Options {
     /// a drain behind its slot.
     #[doc(hidden)]
     pub drain_syncs_beside: bool,
-    /// A direct run's writer path without the work its records need no
-    /// longer: an ordered table's append takes no memtable hash for a key
-    /// whose entry is a slim word, which carries none -- the hash is
-    /// taken only for the fat entry that does -- and the commit accounts
-    /// for its batch's records in the segment writer in one call
-    /// (`SegmentWriter::put_encoded_run`), from the batch's first and last
-    /// entries and the stream's own byte counts, where it walked every
-    /// entry, rebuilt its record's shape and handed each key over for an
-    /// order check and a copy the table had made already. The file is the
-    /// same byte for byte: what the writer counts of a batch is the sum
-    /// of what it counted of each record, held to it entry by entry in a
-    /// checked build. And a record's pads are laid by one word each
-    /// (`flatindex::record_into_lean`), where a fill of each pad was a
-    /// call into the C library whatever its length, two a record of the
-    /// suite's shape with no pad at all. The commits' path counted 930
-    /// instructions a record at ten thousand keys and counts 496, the
-    /// writer's CPU over the commits a quarter lower, and the ordered load
-    /// reads 1.04-1.14x of the walk in both orders at ten and three
-    /// hundred thousand keys, buffered and durable, but for one sitting of
-    /// the durable load at ten thousand, level. On; off,
-    /// `supdb-directfull` and `supdb-ingestdirectfull`, the walk.
-    #[doc(hidden)]
-    pub direct_lean_append: bool,
     /// A drain's close of a direct run whose every commit is synced runs
     /// on the writer up to the segment being readable -- the trailer, the
     /// ordered index, the link, the readable signal -- with the seal's
@@ -5692,25 +5669,6 @@ pub struct Options {
     /// On, the fsync, kept for pricing as `supdb-oidxsync` and
     /// `supdb-ingestoidxsync`.
     pub ord_durable: bool,
-    /// An ordered table's write log is the range of its entries
-    /// (`MemTable::log_len`, `log_at`): every write to one makes a new
-    /// entry, each above the last, so write `i` is entry `i`, and the
-    /// log a hash table keeps -- a word a write, a fresh page every
-    /// thousand -- says nothing the entry count does not. Off, the arm
-    /// `supdb-ordlog` and `supdb-ingestordlog`: the ordered table keeps
-    /// the log as a hash table does.
-    pub direct_log_range: bool,
-    /// An ordered table's entry is one word (`MemTable::slim`): the record's
-    /// offset in the stream, the key's length and the value's, from which
-    /// the key's place and the head are arithmetic and the key and value
-    /// are read in the record, where a lookup reads them anyway. The
-    /// twenty-four byte entry stays for a record that straddles a block of
-    /// the stream, a key copied past the bias or a value over sixty-four
-    /// kilobytes, behind a flag bit in the word. A load first-touches each
-    /// entry once, and the entries were half of a load's fresh pages at
-    /// three hundred thousand keys. Off, the arm `supdb-fatentries` and
-    /// `supdb-ingestfatentries`: every entry twenty-four bytes.
-    pub direct_slim_entries: bool,
     /// Bytes the mapping of a direct run's segment starts with; zero, the
     /// default, twice `seal_bytes`. The mapping grows when the run's file
     /// outgrows it. For a test of the growth.
@@ -7639,7 +7597,6 @@ impl Default for Options {
             manifest_pending: false,
             drain_answers_readable: true,
             drain_syncs_beside: true,
-            direct_lean_append: true,
             close_readable_inline: true,
             run_spare: true,
             seal_snapshot_far: false,
@@ -7657,8 +7614,6 @@ impl Default for Options {
             bounds_by_heads: true,
             land_bounds_read: true,
             ord_durable: false,
-            direct_log_range: true,
-            direct_slim_entries: true,
             direct_map_bytes: 0,
             forms_settle_recent_pct: 0,
             forms_settle_far: false,
@@ -15596,9 +15551,6 @@ struct MemTable {
     stream: bool,
     /// `SegmentOptions::compact_records` of the run the stream is for.
     stream_compact: bool,
-    /// `stream` with `Options::direct_lean_append`: a record laid in the
-    /// stream by `flatindex::record_into_lean`, the same bytes.
-    stream_lean: bool,
     /// The stream's end at the last commit, past its marker: where a
     /// truncation of the uncommitted tail rewinds the stream to.
     stream_committed: AtomicUsize,
@@ -17911,7 +17863,6 @@ impl MemTable {
             after: 0,
             stream: false,
             stream_compact: false,
-            stream_lean: false,
             stream_committed: AtomicUsize::new(0),
             stream_payload: AtomicU64::new(0),
             stream_payload_committed: AtomicU64::new(0),
@@ -18124,12 +18075,7 @@ impl MemTable {
         self
     }
 
-    fn new_ordered(
-        shape: BlockShape,
-        compact: bool,
-        log_range: bool,
-        slim_entries: bool,
-    ) -> MemTable {
+    fn new_ordered(shape: BlockShape, compact: bool) -> MemTable {
         // An ordered table keeps no hash index, the one block a shape's
         // population and its hash are for.
         let BlockShape {
@@ -18149,7 +18095,6 @@ impl MemTable {
             after: 0,
             stream: true,
             stream_compact: compact,
-            stream_lean: false,
             stream_committed: AtomicUsize::new(0),
             stream_payload: AtomicU64::new(0),
             stream_payload_committed: AtomicU64::new(0),
@@ -18159,8 +18104,8 @@ impl MemTable {
             recycle: true,
             stream_base: AtomicU64::new(0),
             keys_in_stream: true,
-            log_range,
-            slim_entries,
+            log_range: true,
+            slim_entries: true,
             slim: Slab::new(src()),
             vals2: ByteArena::new(prefault, src()),
             keys: ByteArena::new(prefault, src()),
@@ -18178,15 +18123,6 @@ impl MemTable {
             settled: std::sync::atomic::AtomicBool::new(false),
             rewrite_hold: std::sync::atomic::AtomicU8::new(0),
         }
-    }
-
-    /// The table with a stream's records laid by
-    /// `flatindex::record_into_lean` where `on`
-    /// (`Options::direct_lean_append`): the same bytes. Before the table
-    /// is shared.
-    fn with_lean_records(mut self, on: bool) -> MemTable {
-        self.stream_lean = self.stream && on;
-        self
     }
 
     /// The writes so far, for a handle's `log_at`: the entry count where
@@ -18897,15 +18833,9 @@ impl MemTable {
             at
         } else {
             let compact = self.stream_compact;
-            if self.stream_lean {
-                self.vals.write_with(off, rec_len, |rec| {
-                    flatindex::record_into_lean(rec, key, &[ext], tail, compact)
-                })
-            } else {
-                self.vals.write_with(off, rec_len, |rec| {
-                    flatindex::record_into(rec, key, &[ext], tail, compact)
-                })
-            }
+            self.vals.write_with(off, rec_len, |rec| {
+                flatindex::record_into_lean(rec, key, &[ext], tail, compact)
+            })
         };
         let voff = off + tail_at;
         if value.is_empty() {
@@ -45578,10 +45508,7 @@ impl Db {
                     let table = MemTable::new_ordered(
                         self.opts.block_shape(&self.shared.block_pool),
                         self.opts.segment.compact_records,
-                        self.opts.direct_log_range,
-                        self.opts.direct_slim_entries,
-                    )
-                    .with_lean_records(self.opts.direct_lean_append);
+                    );
                     // Under a cipher the run's file is a memory file, and
                     // what makes a commit of it durable is the log.
                     let table = if self.vault.is_some() {
@@ -45595,11 +45522,7 @@ impl Db {
                 self.max_key.clear();
                 self.max_key.extend_from_slice(key);
                 let mem = self.mem();
-                if self.opts.direct_lean_append {
-                    mem.append_ordered(key, value);
-                } else {
-                    mem.append(mem.hash(key), key, value, &self.shared.readers);
-                }
+                mem.append_ordered(key, value);
                 self.mem_bytes += key.len() + value.len();
                 return;
             }
@@ -46792,7 +46715,6 @@ impl Db {
             n => n,
         };
         let shared: &Shared = &self.r.shared;
-        let lean = self.opts.direct_lean_append;
         let d = self.direct.as_mut().expect("opened above");
         let after = mem.after;
         if mem.recycle && mem.run().is_none() {
@@ -46810,10 +46732,10 @@ impl Db {
                 d.w.set_stream_source(self.r.mem().clone());
                 d.payload_from = 0;
             }
-            if lean && d.w.3 {
+            if d.w.3 {
                 // The batch at once: its records lie one after another in
                 // the stream from where the last commit's marker ended,
-                // each key above the last (`Options::direct_lean_append`).
+                // each key above the last.
                 let (a, b) = (d.committed, mem.len());
                 let to = mem.stream_tail();
                 let payload = mem.stream_payload() - d.payload_from;
@@ -68379,7 +68301,7 @@ mod streaming_writes {
     /// the head where the key is the copy.
     #[test]
     fn a_streamed_tables_keys_read_in_place_and_across_a_seam() {
-        for (compact, lean) in [(false, false), (true, false), (false, true), (true, true)] {
+        for compact in [false, true] {
             let rd = Readers::new(false);
             let mem = MemTable::new_ordered(
                 BlockShape {
@@ -68390,10 +68312,7 @@ mod streaming_writes {
                     pool: None,
                 },
                 compact,
-                true,
-                true,
-            )
-            .with_lean_records(lean);
+            );
             let block = mem.vals.block_len();
             let value = vec![b'v'; 10];
             let (ext, tail) = MemTable::stream_ext(value.len());

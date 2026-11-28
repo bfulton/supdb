@@ -1800,16 +1800,7 @@ fn a_failed_sync_of_the_log_directory_at_a_rotation_is_made_by_a_guard() {
 /// the run alive, and each reaches the writes these tests fail.
 fn run_arms() -> Vec<(&'static str, Options)> {
     let d = Options::default;
-    vec![
-        ("default", d()),
-        (
-            "fatentries",
-            Options {
-                direct_slim_entries: false,
-                ..d()
-            },
-        ),
-    ]
+    vec![("default", d())]
 }
 
 /// The open run's temp file in `d`: the run's own log until it closes.
