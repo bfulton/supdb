@@ -744,15 +744,14 @@ form file out of service refuses the pass),
 counts (a pass refuses it unless every partition has its form file and the
 reads went through the form files), and `supdb-nocachezpagesnodrop`,
 `supdb-nocachezpagesnowarm`, `supdb-nocachezpagessettle`,
-`supdb-nocachezpagesnomemo`, `supdb-nocachezpagesheads`,
-`supdb-nocachezpagesprefetch` and `supdb-nocachezpagesrankwalk` are that
+`supdb-nocachezpagesnomemo`, `supdb-nocachezpagesheads` and
+`supdb-nocachezpagesprefetch` are that
 arm with one of its options moved: the build's release of the raw
 records off, the warm of a form file after its attach off, every
 build left to the settle of the form rather than started as its
 partition lands, the memo of decoded groups off, a scan's seeks by the
-ordered index's heads instead of the form file's fence, a scan's prefetch
-of the pages it will cross on, and the overlay walk of a covered
-partition cut by rank rather than carried through a cursor; and
+ordered index's heads instead of the form file's fence, and a scan's
+prefetch of the pages it will cross on; and
 `supdb-nocacheautozpageseager` is `supdb-nocacheautozpages` with the
 controller buying the form at
 SUSPECT on the model's prediction, once the sampler has priced it and the
@@ -766,10 +765,7 @@ cache under a bound: what the short scans of the Zipfian head gain from
 the merged forms against what the point reads lose to the page cache the
 cache displaces (a cache of 256 MB beside the form did not fit a 640 MiB
 bound at five million keys: the cgroup killed the harness in the shuffled
-load), and `supdb-cache64tofitautozpagesraw` is that arm with the cache's
-reads of a partition through the raw records rather than the form file
-(`Options::zpages_block_cache` off), the shape the combined arm was first
-priced in, and `supdb-cache64tofitautozpagespromote` is the combined arm
+load), and `supdb-cache64tofitautozpagespromote` is the combined arm
 with a block that reads have walked a block's worth of entries held as a
 merged copy in its slot under the form, a clean block included
 (`Options::zpages_promote_copies`), so the hot blocks are walked without
@@ -777,24 +773,7 @@ a group decoded. `supdb-cache64tofitautozpagesspan` is the combined arm with a
 block-cache scan's block taken from the fence and the page's directory
 and its rank sought only for a block not held as a copy
 (`Options::zpages_seek_span`), where the default seeks every scan's rank
-through a group. `supdb-cache64tofitautozpagesmemolinear` is the combined arm with the
-memo's slot the group's number plus a multiple of the form file's
-identity (`Options::zpages_memo_hash` off), where the default hashes the
-two over every slot. `supdb-cache64tofitautozpagescheckedviews` is the
-combined arm with every view of a form file's page checked and the memo
-asked after it (`Options::zpages_trusted_views` off), where the default
-reads a verified page's directory trusted, and `supdb-nocachezpagescheckedviews`
-is the forced arm with the same, the pair against `supdb-nocachezpages`;
-`supdb-cache64tofitautozpagesmemofirst` is the combined arm with a
-verified page's group asked of the memo before any view of the page
-(`Options::zpages_memo_first`), where the default asks after it;
-`supdb-cache64tofitautozpagesfencetree` is the combined arm with the
-form file's fence searched through a tree over the entries' words built at
-the attach (`Options::zpages_fence_tree`), where the default searches the
-keys; `supdb-cache64tofitautozpagesmemonoahead` is the combined arm
-with a decode asking nothing ahead for the memo entry its put displaces
-(`Options::zpages_memo_ahead` off), where the default asks for its line
-before the decode; `supdb-cache64tofitautozpagesstartcache` is the
+through a group. `supdb-cache64tofitautozpagesstartcache` is the
 combined arm with a scan's start key kept with its block
 (`Options::scan_start_cache` at 4,096 entries), a scan starting where a
 scan started skipping the partition's seek, where the default seeks every
@@ -839,12 +818,9 @@ bound to the scans, the shape before every such commit filed its batch and
 built the blocks it filed into (`Options::forms_settle_every`,
 `forms_settle_builds`), and `supdb-cache64tofitautozpagessettlebuilds` is
 `supdb-cache64tofitautozpages`, which pins that shape, with the two on;
-`supdb-rebasedrops` is `supdb` with a partition's sparse block forms
-dropped at the look that carries its table across the merge that rewrites
-it (`Options::rebase_recuts_sparse` off), `supdb-settleshedunbound` with
-the fills' forms shed where their room goes while the cache's budget is
-not bound (`Options::forms_settle_sheds_unbound`), and
-`supdb-rebasedropsshed` with both, the default as it stood before the two;
+`supdb-settleshedunbound` is `supdb` with the fills' forms shed where
+their room goes while the cache's budget is not bound
+(`Options::forms_settle_sheds_unbound`);
 `supdb-settlegallop`, `supdb-settleformnear`, `supdb-settlepatchwhole`,
 `supdb-settlevaluenear` and `supdb-settletablenear` are `supdb` with one of
 a settle's asks ahead taken away -- each raw resolve a gallop over the
@@ -859,30 +835,13 @@ lines not asked for (`Options::settle_table_ahead`) -- and
 through their mappings throughout, no copy of a raw-served partition's
 held in the process's own memory out of core (`Options::heads_owned`
 off);
-`supdb-zpointwhole` is `supdb` with a point read through a form file
-decoding its group whole into the handle's memo at every miss, no decode
-of a first-touched group only as far as its key and no admission at the
-second touch (`Options::zpages_point_part` off), `supdb-znopointkeys`
-with no table of where the keys read through the memo lie
-(`Options::zpages_point_keys` off), and `supdb-zpointplain` with both
-off, the point read through the form as it stood; `supdb-zscanputs` is
-`supdb` with every decode of a walk through a form file put in the memo,
-no first touch of a group decoded into the cursor's own buffer
-(`Options::zpages_scan_admit` off), and `supdb-zmemoplain` with all three
-off, the memo as it stood; `supdb-zwalkwhole` is `supdb` with every group
-a walk opens through a form file decoded whole, none only as far as the
-walk reads (`Options::zpages_walk_part` off); `supdb-zbulkmemo` is
-`supdb` with every decode of the bulk walk through a form file
-(`ZFile::scan_at`) put in the memo, no first touch decoded into the
-thread's own buffer (`Options::zpages_bulk_admit` off), and
-`supdb-zbulknoahead` with the bulk walk asking for no group's lines ahead
-of its open (`Options::zpages_bulk_ahead` off), `supdb-zbulkpart` with
-its own decode of the group it ends inside made only as far as it reads
-(`Options::zpages_bulk_part` on), and `supdb-zbulkaheadwithin` with its
+`supdb-znopointkeys` is `supdb` with no table of where the keys read
+through a form file's memo lie (`Options::zpages_point_keys` off);
+`supdb-zbulknoahead` is `supdb` with the bulk walk through a form file
+(`ZFile::scan_at`) asking for no group's lines ahead
+of its open (`Options::zpages_bulk_ahead` off), and `supdb-zbulkaheadwithin` with its
 ask made for the next group of a page as well as the next page's head
-(`Options::zpages_bulk_ahead_within`), and `supdb-zbulksearch` with the
-fence searched at every page and the memo asked twice a group
-(`Options::zpages_bulk_steps` off);
+(`Options::zpages_bulk_ahead_within`);
 `supdb-settlegated` and `supdb-ingestsettlegated` are `supdb` and
 `supdb-ingest` filing a commit's batch at the write only where the
 partitions' data passes the last-level cache
@@ -912,9 +871,6 @@ other batch within the backlog bound (`Options::upkeep_pace_syncs_model`);
 buying commit has synced, where the default writes it ahead of the
 commit's frames on the writer's path (`Options::wal_ahead_beside`,
 refuted);
-`supdb-zhotresident` is `supdb` with the hot-raw fill asking for the
-partitions the reads have not skewed by how much of their records the cache
-holds, most first (`Options::zpages_hot_fill_resident_first`);
 `supdb-zhotfillquiet` is `supdb` with
 the hot-raw fill's quiet looks taking the growth share into their room
 (`Options::zpages_hot_fill_quiet`);
@@ -930,15 +886,7 @@ or three times, holding the blocks it walks as copies under the form
 (`Options::promote_starts`), and `supdb-nohotstarts` with none held so;
 `supdb-settleroomstill` is `supdb` with the room its commits' fills build in closed
 for a second by any growth of the memory group's refaults since the last
-reading, however old (`Options::forms_settle_room_pressure` off);
-`supdb-cache64tofitautozpagesperrun` is the combined arm with a block read
-through a cursor a run, a seek a cut and a read by rank a replaced record
-(`Options::zpages_block_cursor` off), where the default reads a block through
-one cursor held across it; `supdb-cache64tofitautozpagesmemo4`,
-`supdb-cache64tofitautozpagesmemo16` and `supdb-cache64tofitautozpagesmemo32`
-are the combined arm with the memo of decoded groups capped at four, sixteen
-and thirty-two mebibytes (`Options::zpages_memo_bytes`), where the default
-caps it at eight. The
+reading, however old (`Options::forms_settle_room_pressure` off). The
 forced arm's
 `sync` builds the form files, so its load carries the build, and in memory
 it reads slower than the raw form: it is an arm for the bound, not a
