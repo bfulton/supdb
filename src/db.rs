@@ -3290,7 +3290,9 @@ pub struct Options {
     /// file's sequence into the next, refuses a gap where
     /// the file before was synced when the next began, and ends the log
     /// at one where it was not. A closed file retires at the landing of
-    /// the next seal, which covers every record in it.
+    /// the next seal, which covers every record in it. A seam for the
+    /// tests that build a retired log file.
+    #[doc(hidden)]
     pub seal_rotates_wal: bool,
     /// EXPERIMENT: a commit under the seal threshold seals anyway when no
     /// seal is writing a table -- the frozen list empty and no table
@@ -3363,23 +3365,10 @@ pub struct Options {
     /// and LMDB's commit is an overwrite. The write mixes' commits are where
     /// it pays, and the loads, whose commits are few and large, are where it
     /// was first priced and read a tie (`docs/engine.md`, the open items).
-    /// Off is the log grown by its appends and a retired file removed,
-    /// `supdb-walappend`.
+    /// Off is the log grown by its appends and a retired file removed: a
+    /// seam for the tests that build a log that is not recycled.
+    #[doc(hidden)]
     pub recycle_wal: bool,
-    /// Under `recycle_wal`, a pre-written or recycled WAL's pages dropped
-    /// from the page cache once written, and every write into it padded in
-    /// zeros to its last page's end: a recycled file is overwritten in
-    /// place, and a commit's last page, written in part into a page the
-    /// cache does not hold, is read from the device first, on the commit's
-    /// path; padded, every page a write lands in is written whole but the
-    /// tail page, which the write before left in the cache, and the device
-    /// writes those pages whole either way. Kept resident instead, the pair
-    /// the store pre-writes, the live file and its spare, was 64 MiB of page
-    /// cache the store's reads could not use under a bound, and a window of
-    /// it kept ahead by `POSIX_FADV_WILLNEED` read each recycled file back
-    /// from the device, which the burst of syncing commits beside it paid
-    /// for. Off keeps the whole file resident, the shape first priced.
-    pub wal_recycle_pads: bool,
     /// Under `recycle_wal`, where every commit syncs
     /// (`SyncPolicy::Always`), how far past a commit's end a file not yet
     /// written through is pre-written at once, and never further than
@@ -3394,62 +3383,6 @@ pub struct Options {
     /// little it holds. Under any other policy only the retired files are
     /// recycled, whose blocks their last life wrote.
     pub wal_ahead_bytes: usize,
-    /// The log is pre-written ahead only of a run of small commits, and
-    /// only once the run has written as much as the pre-write is long. A
-    /// mebibyte of zeros costs this device what a mebibyte of frames
-    /// does, written and flushed, and a quarter to a half of a
-    /// millisecond besides, and buys each commit that lands in it an
-    /// fdatasync with no journal commit behind it: up to two fifths of
-    /// the syncs' time where a mebibyte holds sixty commits, and less
-    /// than nothing where it holds eight, whose appends sync for less
-    /// than the same bytes laid over page-sized zeros
-    /// (`WAL_AHEAD_COMMIT`). So a commit over `WAL_AHEAD_COMMIT` appends,
-    /// pre-writes nothing and ends the run; a commit within it counts
-    /// toward the run, and where it does not fit what is pre-written --
-    /// it grows the file, and pays the journal commit either way -- it
-    /// pre-writes `wal_ahead_bytes` past its end once the run's commits
-    /// have written that much themselves. A run that long has paid in
-    /// journal commits about twice what the zeros cost, and is the
-    /// evidence that there is a run to buy them for: a store of a few
-    /// dozen commits never pays for a megabyte it will not write into,
-    /// and a pass of a few commits never reads the purchase. A run goes
-    /// on across a rotation into a file with nothing pre-written.
-    ///
-    /// Off is the shape first shipped, the whole of `wal_ahead_bytes`
-    /// past every commit that comes within half of it of the pre-written
-    /// end, whatever the commit's size and from a file's first: a
-    /// mebibyte of zeros written and flushed by whichever commit came
-    /// first, three milliseconds of it, and two megabytes of log written
-    /// for every one a load or a burst appends. At ten thousand keys the
-    /// suite's ycsb-B, one commit in a pass of a millisecond and a half,
-    /// read 0.32-0.40x of the log grown by its appends in every pair,
-    /// the shuffled load 0.73-0.83x and the full rewrite's burst
-    /// 0.76-0.86x, and the load still 0.91x at three hundred thousand --
-    /// a window priced on the write mixes at three and ten million keys
-    /// and never on the smallest write set, nor on the commits of a
-    /// thousand writes (`CLAUDE.md`). `supdb-walaheadflat` is that shape.
-    #[doc(hidden)]
-    pub wal_ahead_small_runs: bool,
-    /// The log's pre-write made beside the commit that buys it, on a
-    /// helper thread, and not ahead of the commit's frames on the writer's
-    /// path (`wal_ahead_bytes`): the commit appends its frames and syncs
-    /// them, and only then is the reach handed to a helper, which writes it
-    /// in zeros and syncs them. The log's next write joins the helper
-    /// before it writes, so the two never write the file at once and the
-    /// reach counts as pre-written only once its zeros are synced; an
-    /// error the helper's sync met is that write's, since the helper's
-    /// handle shares the file's description and the error is reported
-    /// once to it. Refuted, and off: the helper's zeros and its own
-    /// fdatasync take about three milliseconds a mebibyte here, a write
-    /// mix commits every few hundred microseconds, and the next commit
-    /// waits out the whole of it at the join, where inline the zeros ride
-    /// the buying commit's one flush -- the writer's wait for the reaches
-    /// read 18 ms against 3 at a hundred thousand keys and 3.2 against 0.55
-    /// at thirty, the same reaches bought in both, in both orders
-    /// (`docs/engine.md`, the log's pre-write). `supdb-walaheadbeside` is
-    /// the arm.
-    #[doc(hidden)]
-    pub wal_ahead_beside: bool,
     /// PROTOTYPE, on by default: keep merged copies of the partition
     /// blocks that scans read over unsealed keys, so a scan over them
     /// walks one sorted copy instead of merging. `false` is the merge on
@@ -7444,10 +7377,7 @@ impl Default for Options {
             seal_rotates_wal: false,
             seal_idle: false,
             recycle_wal: true,
-            wal_recycle_pads: true,
             wal_ahead_bytes: 1 << 20,
-            wal_ahead_small_runs: true,
-            wal_ahead_beside: false,
             read_advice: ReadAdvice::default(),
             scan_readahead_bytes: 256 << 10,
             scan_block_cache: true,
@@ -7821,23 +7751,10 @@ struct Wal {
     /// the length the pre-write stops at (`Options::wal_ahead_bytes`);
     /// zero for none.
     ahead: u64,
-    /// Whether only a run of small writes pre-writes, once it has written
-    /// `ahead` itself (`Options::wal_ahead_small_runs`), and what the run
-    /// in progress has written; without it every write that comes within
-    /// half of `ahead` of `extent` pre-writes.
-    ahead_runs: bool,
+    /// What the run of small writes in progress has written: only a run
+    /// of small writes pre-writes, once it has written `ahead` itself.
     ahead_run: u64,
     cap: u64,
-    /// The pre-write made on a helper after the commit's sync
-    /// (`Options::wal_ahead_beside`): the reach a write found due, handed
-    /// to the helper at the sync after it, and the helper in flight, which
-    /// answers the end it pre-wrote and is joined before the file is
-    /// written or synced again.
-    beside: bool,
-    zero_due: Option<(u64, u64)>,
-    zeroing: Option<std::thread::JoinHandle<std::io::Result<u64>>>,
-    /// A test's failure for the next helper (`Db::fail_next_wal_zeroing`).
-    zero_fail: bool,
     /// The pre-writes this file made, and the time the writer spent on
     /// them: writing the zeros inline, or waiting at a join beside.
     ahead_writes: u64,
@@ -7849,7 +7766,7 @@ struct Wal {
 /// syncs every commit (`Options::wal_ahead_bytes`); none otherwise. The
 /// stop is a pre-write's reach past the rotation's size, since the commit
 /// that crosses it writes its batch before the log rotates.
-fn wal_ahead(opts: &Options) -> Option<(u64, bool, u64)> {
+fn wal_ahead(opts: &Options) -> Option<(u64, u64)> {
     if !opts.recycle_wal || opts.wal_ahead_bytes == 0 || !matches!(opts.sync, SyncPolicy::Always) {
         return None;
     }
@@ -7858,11 +7775,7 @@ fn wal_ahead(opts: &Options) -> Option<(u64, bool, u64)> {
     let ahead = (opts.wal_ahead_bytes as u64)
         .min(opts.seal_bytes as u64)
         .max(zselect::PAGE);
-    Some((
-        ahead,
-        opts.wal_ahead_small_runs,
-        opts.seal_bytes as u64 + ahead,
-    ))
+    Some((ahead, opts.seal_bytes as u64 + ahead))
 }
 
 /// The WAL's frames a sync has covered dropped from the page cache this
@@ -8193,12 +8106,7 @@ fn wal_record(pending: &mut Vec<u8>, seq: u64, kind: u8, key: &[u8], value: &[u8
     }
 }
 
-/// A helper still writing the reach joined at the file's close, since a
-/// closed file is a spare to recycle, and a helper still writing zeros into
-/// a recycled file would write them over its next life's frames
-/// (`Options::wal_ahead_beside`).
-///
-/// And what the log holds in the process goes to its file first
+/// What the log holds in the process goes to its file first
 /// (`SyncPolicy::Explicit`), unsynced: a store dropped without its close
 /// is left as a process that ended is under the policies that write every
 /// commit, its commits in the file and none of them promised. A store
@@ -8207,9 +8115,6 @@ fn wal_record(pending: &mut Vec<u8>, seq: u64, kind: u8, key: &[u8], value: &[u8
 impl Drop for Wal {
     fn drop(&mut self) {
         let _ = self.spill();
-        if let Some(h) = self.zeroing.take() {
-            let _ = h.join();
-        }
     }
 }
 
@@ -8248,13 +8153,8 @@ impl Wal {
             extent: 0,
             pads: false,
             ahead: 0,
-            ahead_runs: false,
             ahead_run: 0,
             cap: 0,
-            beside: false,
-            zero_due: None,
-            zeroing: None,
-            zero_fail: false,
             ahead_writes: 0,
             ahead_wait_ns: 0,
         })
@@ -8318,7 +8218,7 @@ impl Wal {
     /// Under a cipher the zeros follow the sealed header, and read as a
     /// record of no bytes whose tag is zeroes, which the tag refuses
     /// (`vault::LogCipher::open_records`).
-    fn prefill(&mut self, bytes: u64, pads: bool) -> Result<()> {
+    fn prefill(&mut self, bytes: u64) -> Result<()> {
         let zeros = vec![0u8; 4096];
         let mut at = self.written;
         while at < bytes {
@@ -8329,8 +8229,8 @@ impl Wal {
         self.file.sync_all()?;
         self.file.seek(SeekFrom::Start(self.written))?;
         self.extent = bytes.max(self.written);
-        self.pads = pads;
-        if pads && self.extent > zselect::PAGE {
+        self.pads = true;
+        if self.extent > zselect::PAGE {
             self.file
                 .drop_range(zselect::PAGE, self.extent - zselect::PAGE);
         }
@@ -8352,7 +8252,7 @@ impl Wal {
     /// key wrapped for another file, which a store that recycles reads as
     /// a log with nothing in it (`replay`), as a plain log's old header
     /// reads.
-    fn recycle(spare: &Path, path: &Path, id: u64, kind: u8, pads: bool) -> Result<Wal> {
+    fn recycle(spare: &Path, path: &Path, id: u64, kind: u8) -> Result<Wal> {
         if let (Some(enc), head) = Wal::begin(path, id, kind)? {
             let mut file = vault::open_write(spare)?;
             file.seek(SeekFrom::Start(0))?;
@@ -8388,13 +8288,8 @@ impl Wal {
                 extent: 0,
                 pads: false,
                 ahead: 0,
-                ahead_runs: false,
                 ahead_run: 0,
                 cap: 0,
-                beside: false,
-                zero_due: None,
-                zeroing: None,
-                zero_fail: false,
                 ahead_writes: 0,
                 ahead_wait_ns: 0,
             });
@@ -8426,15 +8321,10 @@ impl Wal {
             after_run: kind == WAL_LOOSE_RUN,
             dropped: 0,
             extent,
-            pads,
+            pads: true,
             ahead: 0,
-            ahead_runs: false,
             ahead_run: 0,
             cap: 0,
-            beside: false,
-            zero_due: None,
-            zeroing: None,
-            zero_fail: false,
             ahead_writes: 0,
             ahead_wait_ns: 0,
             head: WAL_MAGIC.len() as u64,
@@ -8453,12 +8343,10 @@ impl Wal {
     /// once its run of small writes has written `ahead`
     /// (`Options::wal_ahead_small_runs`); without, whenever a write comes
     /// within half of `ahead` of what is pre-written.
-    fn set_ahead(&mut self, ahead: u64, runs: bool, cap: u64, pads: bool, beside: bool) {
+    fn set_ahead(&mut self, ahead: u64, cap: u64) {
         self.ahead = ahead;
-        self.ahead_runs = runs;
-        self.beside = beside;
         self.cap = cap;
-        self.pads = pads;
+        self.pads = true;
         self.extent = self.extent.max(self.written);
     }
 
@@ -8572,13 +8460,8 @@ impl Wal {
             extent: 0,
             pads: false,
             ahead: 0,
-            ahead_runs: false,
             ahead_run: 0,
             cap: 0,
-            beside: false,
-            zero_due: None,
-            zeroing: None,
-            zero_fail: false,
             ahead_writes: 0,
             ahead_wait_ns: 0,
         })
@@ -8772,23 +8655,15 @@ impl Wal {
             return Ok(());
         }
         // Whatever fails below fails before `written` moves, and is put
-        // back (`put_back`): the pre-write's helper joined, the reach
-        // written, the frames written.
-        if let Err(e) = self.join_zeroing() {
-            return Err(self.put_back(e));
-        }
+        // back (`put_back`): the reach written, the frames written.
         if self.enc.is_some() {
             return self.write_sealed(from);
         }
         let end = self.written + (self.pending.len() - from) as u64;
         let grow = if self.ahead == 0 {
             false
-        } else if !self.ahead_runs {
-            // The whole reach, kept at least half ahead of every write.
-            end + self.ahead / 2 > self.extent
         } else if (self.pending.len() - from) as u64 > WAL_AHEAD_COMMIT {
-            // A large write appends, pre-writes nothing and ends the run
-            // (`Options::wal_ahead_small_runs`).
+            // A large write appends, pre-writes nothing and ends the run.
             self.ahead_run = 0;
             false
         } else {
@@ -8798,27 +8673,14 @@ impl Wal {
             self.ahead_run += (self.pending.len() - from) as u64;
             end > self.extent && self.ahead_run >= self.ahead
         };
-        let mut due = None;
         if grow && self.extent < self.cap {
             let to = ((end + self.ahead).min(self.cap) + zselect::PAGE - 1) & !(zselect::PAGE - 1);
-            if self.beside {
-                // Handed to a helper once this write's frames are synced;
-                // none for a write that reaches the rotation's size (the
-                // stop less a reach, `wal_ahead`), since the log rotates
-                // behind it, the reach would serve no frame, and the
-                // file's close would wait for the helper on the commit's
-                // path.
-                if end + self.ahead < self.cap {
-                    due = Some((end, to));
-                }
-            } else {
-                let t = std::time::Instant::now();
-                if let Err(e) = self.extend_to(end, to) {
-                    return Err(self.put_back(e));
-                }
-                self.ahead_writes += 1;
-                self.ahead_wait_ns += t.elapsed().as_nanos() as u64;
+            let t = std::time::Instant::now();
+            if let Err(e) = self.extend_to(end, to) {
+                return Err(self.put_back(e));
             }
+            self.ahead_writes += 1;
+            self.ahead_wait_ns += t.elapsed().as_nanos() as u64;
         }
         // Inside a pre-written or recycled file, the write runs to its last
         // page's end in zeros, so that page is written whole and never read
@@ -8856,12 +8718,6 @@ impl Wal {
         }
         self.written = end;
         self.pending.clear();
-        // A reach bought by an earlier write and not yet handed over is
-        // this write's to buy again or to leave, so a reach handed over is
-        // always the last write's and starts at the tail: a large write
-        // that ends the run leaves it, as it would have found it
-        // pre-written inline and bought nothing (`Options::wal_ahead_beside`).
-        self.zero_due = due;
         Ok(())
     }
 
@@ -8994,78 +8850,8 @@ impl Wal {
         // What the log holds is written first: a sync acknowledges every
         // commit before it, wherever the commit left its frames.
         self.spill()?;
-        self.join_zeroing()?;
         self.file.plain().sync_data()?;
         self.synced = self.written;
-        if let Some((end, to)) = self.zero_due.take() {
-            self.launch_zeroing(end, to);
-        }
-        Ok(())
-    }
-
-    /// The reach a write found due written in zeros and synced on a helper
-    /// (`Options::wal_ahead_beside`), from what is pre-written or the page
-    /// after `end` out to `to`, in page-sized writes as `extend_to` writes
-    /// them, at their offsets: the helper's handle shares the file's
-    /// description and its cursor, which a positioned write leaves where
-    /// the writer put it. A handle or a thread that cannot be had leaves
-    /// the reach unwritten, as a pre-write is only ever a saving.
-    fn launch_zeroing(&mut self, end: u64, to: u64) {
-        // The reach is the last write's, since every write takes back what
-        // an earlier one bought (`Wal::write`), so it starts at the tail as
-        // the sync finds it; and from the tail all the same, since zeros
-        // laid from an earlier write's end would lie over the frames
-        // written since.
-        debug_assert_eq!(end, self.written, "a reach handed over is the last write's");
-        let end = end.max(self.written);
-        let page_end = (end + zselect::PAGE - 1) & !(zselect::PAGE - 1);
-        let from = self.extent.max(page_end);
-        if from >= to {
-            return;
-        }
-        let Ok(file) = self.file.try_clone() else {
-            return;
-        };
-        let fail = std::mem::take(&mut self.zero_fail);
-        let spawned = std::thread::Builder::new()
-            .name("supdb-walzero".into())
-            .spawn(move || -> std::io::Result<u64> {
-                let zeros = [0u8; 4096];
-                let mut at = from;
-                while at < to {
-                    let n = (zeros.len() as u64).min(to - at) as usize;
-                    file.write_all_at(&zeros[..n], at)?;
-                    at += n as u64;
-                }
-                if fail {
-                    return Err(std::io::Error::other(
-                        "an injected failure of the log's pre-write",
-                    ));
-                }
-                file.sync_data()?;
-                Ok(to)
-            });
-        if let Ok(h) = spawned {
-            self.zeroing = Some(h);
-            self.ahead_writes += 1;
-        }
-    }
-
-    /// The helper in flight joined, the reach it pre-wrote counted as
-    /// pre-written, and its error, which its sync took from the file's
-    /// description, answered as the caller's (`Options::wal_ahead_beside`).
-    fn join_zeroing(&mut self) -> Result<()> {
-        let Some(h) = self.zeroing.take() else {
-            return Ok(());
-        };
-        let t = std::time::Instant::now();
-        let joined = h.join();
-        self.ahead_wait_ns += t.elapsed().as_nanos() as u64;
-        let to = match joined {
-            Ok(r) => r?,
-            Err(_) => return Err(std::io::Error::other("the log's pre-write panicked")),
-        };
-        self.extent = self.extent.max(to);
         Ok(())
     }
 
@@ -43365,34 +43151,21 @@ impl Db {
         if self.opts.recycle_wal {
             let ahead = wal_ahead(&self.opts);
             if let Some(spare) = self.shared.take_spare() {
-                let mut wal = Wal::recycle(&spare, &path, id, kind, self.opts.wal_recycle_pads)?;
-                if let Some((ahead, runs, cap)) = ahead {
-                    wal.set_ahead(
-                        ahead,
-                        runs,
-                        cap,
-                        self.opts.wal_recycle_pads,
-                        self.opts.wal_ahead_beside,
-                    );
+                let mut wal = Wal::recycle(&spare, &path, id, kind)?;
+                if let Some((ahead, cap)) = ahead {
+                    wal.set_ahead(ahead, cap);
                 }
                 return Ok(wal);
             }
             let mut wal = Wal::create(&path, id, kind)?;
             match ahead {
-                Some((ahead, runs, cap)) => {
-                    wal.set_ahead(
-                        ahead,
-                        runs,
-                        cap,
-                        self.opts.wal_recycle_pads,
-                        self.opts.wal_ahead_beside,
-                    );
-                    // A run of small commits goes on across the rotation
-                    // (`Options::wal_ahead_small_runs`).
+                Some((ahead, cap)) => {
+                    wal.set_ahead(ahead, cap);
+                    // A run of small commits goes on across the rotation.
                     wal.ahead_run = self.wal.ahead_run;
                 }
                 None if self.opts.wal_ahead_bytes == 0 => {
-                    wal.prefill(self.opts.seal_bytes as u64, self.opts.wal_recycle_pads)?;
+                    wal.prefill(self.opts.seal_bytes as u64)?;
                     if let Some(t) = &mut self.wal_trace {
                         t.push((vault::real(&path), vault::len(&path).ok()));
                     }
@@ -43617,24 +43390,17 @@ impl Db {
             spare_run = RunSpare::Ready(next_seg);
             next_seg += 1;
         }
-        if let Some((ahead, runs, cap)) = wal_ahead(&opts) {
+        if let Some((ahead, cap)) = wal_ahead(&opts) {
             // Pre-written as the commits reach it, and no spare until a
             // retired file is one.
-            wal.set_ahead(
-                ahead,
-                runs,
-                cap,
-                opts.wal_recycle_pads,
-                opts.wal_ahead_beside,
-            );
+            wal.set_ahead(ahead, cap);
         } else if opts.recycle_wal && opts.wal_ahead_bytes == 0 {
             // The live file and one spare, both written through, so the
             // first rotation recycles too and no rotation ever pays the
             // pre-write on the commit path.
-            wal.prefill(opts.seal_bytes as u64, opts.wal_recycle_pads)?;
+            wal.prefill(opts.seal_bytes as u64)?;
             let spare = Db::spare_path(dir, 0);
-            Wal::create(&spare, 0, WAL_CHAINED)?
-                .prefill(opts.seal_bytes as u64, opts.wal_recycle_pads)?;
+            Wal::create(&spare, 0, WAL_CHAINED)?.prefill(opts.seal_bytes as u64)?;
             spare_wal = Box::into_raw(Box::new(spare));
             vault::sync_dir(dir)?;
         }
@@ -45028,14 +44794,8 @@ impl Db {
         if let Some((cap, frames)) = wal_hold(&opts) {
             wal.set_hold(cap, frames);
         }
-        if let Some((ahead, runs, cap)) = wal_ahead(&opts) {
-            wal.set_ahead(
-                ahead,
-                runs,
-                cap,
-                opts.wal_recycle_pads,
-                opts.wal_ahead_beside,
-            );
+        if let Some((ahead, cap)) = wal_ahead(&opts) {
+            wal.set_ahead(ahead, cap);
         }
         let mut next_seg = seg_ids
             .iter()
@@ -51480,22 +51240,6 @@ impl Db {
         }
     }
 
-    /// A test's: the log's pre-write in flight joined, and the length of
-    /// the live file after it (`Options::wal_ahead_beside`).
-    #[doc(hidden)]
-    pub fn wal_join_ahead(&mut self) -> Result<u64> {
-        self.wal.join_zeroing()?;
-        self.wal.file.len()
-    }
-
-    /// A test's: the log's next pre-write beside fails after its zeros are
-    /// written and before its sync, as a sync that met an error would
-    /// (`Options::wal_ahead_beside`).
-    #[doc(hidden)]
-    pub fn fail_next_wal_zeroing(&mut self) {
-        self.wal.zero_fail = true;
-    }
-
     /// A test's: whether the run of ordered ingest in progress holds
     /// commits no sync has covered, none where no run is open; and the
     /// count of runs that closed so and that no sync by policy has
@@ -51582,14 +51326,7 @@ impl Db {
     /// ends.
     #[doc(hidden)]
     pub fn crash(self) {
-        let mut me = std::mem::ManuallyDrop::new(self);
-        // A dead process's threads write nothing after it, and a helper
-        // still writing the log's reach would write over what a reopen
-        // appends; joined, it leaves zeros past the tail, which a crash
-        // inside its writes leaves too (`Options::wal_ahead_beside`).
-        if let Some(h) = me.wal.zeroing.take() {
-            let _ = h.join();
-        }
+        let me = std::mem::ManuallyDrop::new(self);
         // A dead process's record of the guards it made goes with it: the
         // open after finds them on disk.
         vault::forget_guards(&me.dir);

@@ -1090,21 +1090,10 @@ pub struct Supdb {
     /// form is installed alone (`Options::out_of_core_installed`).
     /// `supdb-oocz`.
     oocz: bool,
-    /// The WAL grown by its appends and a retired file removed, the shape
-    /// before `Options::recycle_wal`. `supdb-walappend`.
-    walappend: bool,
     /// The WAL pre-written whole when it is made, a live file and a spare
     /// at create, the shape `Options::wal_ahead_bytes` replaced (zero).
     /// `supdb-walprefill`.
     walprefill: bool,
-    /// The WAL pre-written its whole reach ahead of every commit,
-    /// whatever the commit's size, from a file's first
-    /// (`Options::wal_ahead_small_runs` off). `supdb-walaheadflat`.
-    walaheadflat: bool,
-    /// The WAL's pre-write made on a helper beside the commit that buys
-    /// it, once the commit has synced (`Options::wal_ahead_beside`,
-    /// refuted). `supdb-walaheadbeside`.
-    walaheadbeside: bool,
     /// A settle that returns without waiting for the form files the store
     /// asked the kernel for (`Options::zpages_settle_joins_asks` off).
     /// `supdb-zsettleloose`.
@@ -1180,7 +1169,6 @@ pub struct Supdb {
     /// A store with no partitions partitioned once it is read,
     /// `Options::adaptive_shape`. `supdb-ingestshape`.
     shape: bool,
-    rotate: bool,
     nofrozen: bool,
     idle: bool,
     /// Segments written in 2 MB pieces, `SegmentOptions::write_piece`.
@@ -2466,21 +2454,10 @@ struct Policy {
     /// form is installed alone (`Options::out_of_core_installed`).
     /// `supdb-oocz`.
     oocz: bool,
-    /// The WAL grown by its appends and a retired file removed, the shape
-    /// before `Options::recycle_wal`. `supdb-walappend`.
-    walappend: bool,
     /// The WAL pre-written whole when it is made, a live file and a spare
     /// at create, the shape `Options::wal_ahead_bytes` replaced (zero).
     /// `supdb-walprefill`.
     walprefill: bool,
-    /// The WAL pre-written its whole reach ahead of every commit,
-    /// whatever the commit's size, from a file's first
-    /// (`Options::wal_ahead_small_runs` off). `supdb-walaheadflat`.
-    walaheadflat: bool,
-    /// The WAL's pre-write made on a helper beside the commit that buys
-    /// it, once the commit has synced (`Options::wal_ahead_beside`,
-    /// refuted). `supdb-walaheadbeside`.
-    walaheadbeside: bool,
     /// A settle that returns without waiting for the form files the store
     /// asked the kernel for (`Options::zpages_settle_joins_asks` off).
     /// `supdb-zsettleloose`.
@@ -2555,9 +2532,6 @@ struct Policy {
     /// A store with no partitions partitioned once it is read,
     /// `Options::adaptive_shape`. `supdb-ingestshape`.
     shape: bool,
-    /// A seal syncs and rotates the WAL, the shape before seals kept it,
-    /// `Options::seal_rotates_wal`. `supdb-rotate`, `supdb-shaperotate`.
-    rotate: bool,
     /// Each reader of a frozen table sorts it for itself, as before the
     /// table kept its own snapshot: `Options::frozen_snaps` off.
     /// `supdb-nofrozen`, and `supdb-shapenofrozen` under the shape.
@@ -3221,17 +3195,13 @@ impl Default for Policy {
             pacesyncsraw: false,
             pacesyncs5: false,
             oocz: false,
-            walappend: false,
             walprefill: false,
-            walaheadflat: false,
-            walaheadbeside: false,
             zsettleloose: false,
             heapblocks: false,
             nopool: false,
             noalert: false,
             rankrecords: false,
             shape: false,
-            rotate: false,
             nofrozen: false,
             idle: false,
             pmd: false,
@@ -4043,19 +4013,6 @@ impl Supdb {
                 drain: false,
                 durable: false,
                 shape: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` whose seals sync and rotate the WAL on the writer's
-    /// thread (`Options::seal_rotates_wal`), the shape before seals kept
-    /// it: the comparison arm for that change.
-    pub fn create_rotate(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                rotate: true,
                 ..Policy::default()
             },
         )
@@ -5352,21 +5309,6 @@ impl Supdb {
                 durable: false,
                 shape: true,
                 idle: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingestshape` whose seals rotate the WAL, as `supdb-rotate`.
-    pub fn create_shape_rotate(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                drain: false,
-                durable: false,
-                shape: true,
-                rotate: true,
                 ..Policy::default()
             },
         )
@@ -7757,17 +7699,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb` whose WAL grows by its appends (`Options::recycle_wal` off).
-    pub fn create_walappend(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                walappend: true,
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb` whose WAL is pre-written whole when it is made
     /// (`Options::wal_ahead_bytes` zero).
     pub fn create_walprefill(path: &Path) -> Res<Supdb> {
@@ -7775,19 +7706,6 @@ impl Supdb {
             path,
             Policy {
                 walprefill: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` whose WAL is pre-written its whole reach ahead of every
-    /// commit, whatever the commit's size, from a file's first
-    /// (`Options::wal_ahead_small_runs` off).
-    pub fn create_walaheadflat(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                walaheadflat: true,
                 ..Policy::default()
             },
         )
@@ -9254,10 +9172,7 @@ impl Supdb {
             pacesyncsraw,
             pacesyncs5,
             oocz,
-            walappend,
             walprefill,
-            walaheadflat,
-            walaheadbeside,
             zsettleloose,
             heapblocks,
             nopool,
@@ -9280,7 +9195,6 @@ impl Supdb {
             aheadpub,
             pubalways,
             leave,
-            rotate,
             nofrozen,
             idle,
             pmd,
@@ -9746,10 +9660,7 @@ impl Supdb {
             },
             upkeep_pace_syncs_census: !pacesyncsraw,
             out_of_core_installed: oocz,
-            recycle_wal: !walappend,
             wal_ahead_bytes: if walprefill { 0 } else { 1 << 20 },
-            wal_ahead_small_runs: !walaheadflat,
-            wal_ahead_beside: walaheadbeside,
             zpages_settle_joins_asks: !zsettleloose,
             prefault: populate,
             blocks_mapped: !heapblocks,
@@ -10001,7 +9912,6 @@ impl Supdb {
             // when the pins were priced: the store refuses the pair.
             publish_in_background: !inlinemaint,
             adaptive_shape: shape,
-            seal_rotates_wal: rotate,
             frozen_snaps: !nofrozen,
             seal_idle: idle,
             // Below this the builder declines and the writer fills the
@@ -10246,10 +10156,7 @@ impl Supdb {
             pacesyncsraw,
             pacesyncs5,
             oocz,
-            walappend,
             walprefill,
-            walaheadflat,
-            walaheadbeside,
             zsettleloose,
             heapblocks,
             nopool,
@@ -10272,7 +10179,6 @@ impl Supdb {
             aheadpub,
             pubalways,
             leave,
-            rotate,
             nofrozen,
             idle,
             pmd,
@@ -11279,13 +11185,6 @@ impl Engine for Supdb {
                 "supdb-nofrozen"
             };
         }
-        if self.rotate {
-            return if self.shape {
-                "supdb-shaperotate"
-            } else {
-                "supdb-rotate"
-            };
-        }
         if self.settle {
             return "supdb-settle";
         }
@@ -12006,17 +11905,8 @@ impl Engine for Supdb {
         if self.pacesyncs5 {
             return "supdb-pacesyncs5";
         }
-        if self.walappend {
-            return "supdb-walappend";
-        }
         if self.walprefill {
             return "supdb-walprefill";
-        }
-        if self.walaheadbeside {
-            return "supdb-walaheadbeside";
-        }
-        if self.walaheadflat {
-            return "supdb-walaheadflat";
         }
         if self.zsettleloose {
             return "supdb-zsettleloose";
@@ -12466,8 +12356,7 @@ impl Engine for Supdb {
             ("builds_clean", bk.0[3] as f64),
             ("recopies", bk.1 as f64),
             ("wide_walks", db.wide_walks() as f64),
-            // The log's pre-writes and the writer's time on them
-            // (`Options::wal_ahead_beside`).
+            // The log's pre-writes and the writer's time on them.
             ("wal_ahead_writes", db.wal_ahead_counts().0 as f64),
             ("wal_ahead_wait_us", db.wal_ahead_counts().1 as f64 / 1e3),
             ("sheds", bk.2 as f64),
@@ -14747,16 +14636,12 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-pacesyncsraw"
         | "supdb-pacesyncs5"
         | "supdb-oocz"
-        | "supdb-walappend"
         | "supdb-walprefill"
-        | "supdb-walaheadflat"
-        | "supdb-walaheadbeside"
         | "supdb-zsettleloose"
         | "supdb-heapblocks"
         | "supdb-nopool"
         | "supdb-noalert"
         | "supdb-inlinemaint"
-        | "supdb-rotate"
         | "supdb-nofrozen"
         | "supdb-idle"
         | "supdb-pmd"
@@ -14882,7 +14767,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestsync"
         | "supdb-ingestinline"
         | "supdb-ingestshape"
-        | "supdb-shaperotate"
         | "supdb-shapenofrozen"
         | "supdb-shapeidle"
         | "supdb-ingestpmd"
@@ -15859,9 +15743,7 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-ingestinline" => supdb_arm(Supdb::create_ingest_inline, dir)?,
         "supdb-ingestsync" => supdb_arm(Supdb::create_ingest_sync, dir)?,
         "supdb-ingestshape" => supdb_arm(Supdb::create_ingest_shape, dir)?,
-        "supdb-rotate" => supdb_arm(Supdb::create_rotate, dir)?,
         "supdb-nofrozen" => supdb_arm(Supdb::create_nofrozen, dir)?,
-        "supdb-shaperotate" => supdb_arm(Supdb::create_shape_rotate, dir)?,
         "supdb-shapenofrozen" => supdb_arm(Supdb::create_shape_nofrozen, dir)?,
         "supdb-pmd" => supdb_arm(Supdb::create_pmd, dir)?,
         "supdb-ingestpmd" => supdb_arm(Supdb::create_ingest_pmd, dir)?,
@@ -17290,21 +17172,7 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-pacesyncsraw" => supdb_arm(Supdb::create_pacesyncsraw, dir)?,
         "supdb-pacesyncs5" => supdb_arm(Supdb::create_pacesyncs5, dir)?,
         "supdb-oocz" => supdb_arm(Supdb::create_oocz, dir)?,
-        "supdb-walappend" => supdb_arm(Supdb::create_walappend, dir)?,
         "supdb-walprefill" => supdb_arm(Supdb::create_walprefill, dir)?,
-        "supdb-walaheadflat" => supdb_arm(Supdb::create_walaheadflat, dir)?,
-        "supdb-walaheadbeside" => supdb_arm(
-            |d| {
-                Supdb::with_policy(
-                    d,
-                    Policy {
-                        walaheadbeside: true,
-                        ..Policy::default()
-                    },
-                )
-            },
-            dir,
-        )?,
         "supdb-zsettleloose" => supdb_arm(Supdb::create_zsettleloose, dir)?,
         "supdb-heapblocks" => supdb_arm(Supdb::create_heapblocks, dir)?,
         "supdb-ingestheapblocks" => supdb_arm(Supdb::create_ingest_heapblocks, dir)?,
@@ -20779,40 +20647,11 @@ mod tests {
                 assert!(o.out_of_core_installed && !b.out_of_core_installed);
             }
             {
-                let z = Supdb::create_walappend(&dir("walappend")).unwrap();
-                assert_eq!(z.name(), "supdb-walappend");
-                assert_eq!(z.features(), base.features());
-                let o = z.db.as_ref().unwrap().options();
-                assert!(!o.recycle_wal && b.recycle_wal);
-            }
-            {
                 let z = Supdb::create_walprefill(&dir("walprefill")).unwrap();
                 assert_eq!(z.name(), "supdb-walprefill");
                 assert_eq!(z.features(), base.features());
                 let o = z.db.as_ref().unwrap().options();
                 assert!(o.wal_ahead_bytes == 0 && b.wal_ahead_bytes > 0);
-            }
-            {
-                let z = Supdb::create_walaheadflat(&dir("walaheadflat")).unwrap();
-                assert_eq!(z.name(), "supdb-walaheadflat");
-                assert_eq!(z.features(), base.features());
-                let o = z.db.as_ref().unwrap().options();
-                assert!(!o.wal_ahead_small_runs && b.wal_ahead_small_runs);
-            }
-            {
-                let z = Supdb::with_policy(
-                    &dir("walaheadbeside"),
-                    Policy {
-                        walaheadbeside: true,
-                        ..Policy::default()
-                    },
-                )
-                .unwrap();
-                assert_eq!(z.name(), "supdb-walaheadbeside");
-                assert_eq!(z.features(), base.features());
-                let o = z.db.as_ref().unwrap().options();
-                assert!(o.wal_ahead_beside && !b.wal_ahead_beside);
-                assert!(o.wal_ahead_small_runs);
             }
             {
                 let z = Supdb::create_zsettleloose(&dir("zsettleloose")).unwrap();
