@@ -1594,51 +1594,6 @@ fn the_probe_merge_arm_passes_the_same_oracle() {
     oracle(false, supdb::Upkeep::Inline);
 }
 
-/// An unpinned writer holds no state it reads, so a store refuses it
-/// beside any other thread that publishes: the segment work on its own
-/// thread replaced and freed a state under the writer's read, and the
-/// suite's unpinned arm faulted in a third of its runs. Inline, where the
-/// writer is the one publisher, it is the shape the pins were priced
-/// against, and the model holds there.
-#[test]
-fn an_unpinned_writer_is_refused_beside_another_publisher() {
-    let refused = |name: &str, opts: Options| {
-        let d = dir(name);
-        let e = Db::create(&d, opts.clone())
-            .err()
-            .expect("create refuses it");
-        assert!(e.to_string().contains("writer_pins"), "{e}");
-        assert!(Db::open(&d, opts).is_err(), "and so does open");
-    };
-    refused(
-        "nopin-background",
-        Options {
-            writer_pins: false,
-            ..common::options()
-        },
-    );
-    refused(
-        "nopin-keeper",
-        Options {
-            writer_pins: false,
-            publish_in_background: false,
-            snapshot_keeper: true,
-            ..common::options()
-        },
-    );
-    oracle_in(
-        "oracle-nopin-inline",
-        Options {
-            writer_pins: false,
-            publish_in_background: false,
-            // The forced form is refused beside an unpinned writer
-            // (`check_options`); the controller is inert there.
-            zpages: supdb::ZPages::Auto,
-            ..common::options()
-        },
-    );
-}
-
 /// The oracle with seals that take their end from the live WAL
 /// (`seal_rotates_wal` off) and a log small enough to rotate by size
 /// every few commits: files that span landed seals, files closed and
@@ -6890,27 +6845,25 @@ fn a_block_shed_from_any_partition_takes_its_published_form_with_it() {
 }
 
 /// The sweep at an operation's end that a handle's pin holds remembers
-/// the pin (`Options::sweep_remembers_pin`): under a snapshot held, a
+/// the pin (`Readers::oldest_for`): under a snapshot held, a
 /// flush's landing retires the state before it and the writer's scans
 /// after a commit retire snapshots, and each waits for that pin, so the
 /// sweep at every operation's end finds it. The first finds it by a walk
 /// of the reader table and remembers the slot; the ends after read that
 /// slot and walk no more -- the shortcut count moves by about one an
-/// operation and the walk count by a few, where without the option every
-/// end walks and nothing is shortcut. The pin released, the next
+/// operation and the walk count by a few. The pin released, the next
 /// commit's and scan's sweeps free what waited, so what the shortcut
 /// skipped was a walk and not a free.
 #[test]
 fn a_sweep_a_pin_holds_remembers_the_pin() {
-    for on in [true, false] {
-        let name = format!("sweep-remembers-{on}");
+    {
+        let name = "sweep-remembers".to_string();
         let (mut db, r, mut m) = shed_over_published_forms_with(&name, false, |o| {
             // The commits leave their batches to the reads, so the pin
             // this test releases is the one thing a sweep waits behind
             // (`Options::forms_settle_every` and `forms_settle_builds` off).
             o.forms_settle_every = false;
             o.forms_settle_builds = false;
-            o.sweep_remembers_pin = on;
             // Room for the forms the rounds below make: nothing sheds.
             o.scan_cache_bytes = 1 << 30;
         });
@@ -6943,17 +6896,10 @@ fn a_sweep_a_pin_holds_remembers_the_pin() {
         }
         let hits = db.sweep_shortcuts() - hits0;
         let walks = db.sweep_walks() - walks0;
-        if on {
-            assert!(
-                hits >= ops / 2 && walks <= ops / 4,
-                "{name}: the ends read the remembered pin: {hits} shortcuts, {walks} walks over {ops} operations"
-            );
-        } else {
-            assert!(
-                hits == 0 && walks >= ops,
-                "{name}: every end walks: {hits} shortcuts, {walks} walks over {ops} operations"
-            );
-        }
+        assert!(
+            hits >= ops / 2 && walks <= ops / 4,
+            "{name}: the ends read the remembered pin: {hits} shortcuts, {walks} walks over {ops} operations"
+        );
         let held = db.retired_waiting();
         assert!(
             held.0 + held.1 > 0,
@@ -12345,20 +12291,13 @@ fn a_piece_kept_across_a_merge_is_ranked_against_the_partition_it_meets() {
 /// the snapshot that stood.
 #[test]
 fn a_scan_snapshot_stands_across_a_publish_that_leaves_the_memtables() {
-    for (label, block_cache, runs) in [
-        ("stands", false, false),
-        ("stands-cache", true, false),
-        // With the runs copied, so the slots written since the copy, which
-        // a stood snapshot keeps reading the chains for, matter.
-        ("stands-runs", false, true),
-    ] {
+    for (label, block_cache) in [("stands", false), ("stands-cache", true)] {
         let d = dir(&format!("snap-stands-{label}"));
         let opts = Options {
             seal_bytes: 1 << 20,
             partition_bytes: Some(64 << 20),
             l0_trigger: 2,
             scan_block_cache: block_cache,
-            snapshot_runs: runs,
             // The builds counted below are the scans' own.
             forms_settle_backlog_pct: 0,
             ..common::options()
@@ -15012,330 +14951,6 @@ fn pieces_merge_case(tier_pieces: usize, l0_trigger: usize) {
     }
 }
 
-/// The scan snapshot carries each unsealed key's chain as a run in key
-/// order, and a read of a run answers as a read of the chain does: a
-/// tombstone in it cuts every older source, a chunk past a handle's
-/// commit is not there, a frozen table's run is whole, and a key written
-/// again after the copy is read from its chain. Held on the block path
-/// and on the merge path, through the writer and through a handle under
-/// `Latest`, across a seal left in flight.
-#[test]
-fn the_snapshots_runs_answer_as_the_chains_do() {
-    for (block_cache, keeper) in [(true, false), (false, false), (true, true), (false, true)] {
-        let d = dir(&format!("snap-runs-{block_cache}-{keeper}"));
-        let opts = Options {
-            seal_bytes: 1 << 20,
-            partition_bytes: Some(2 << 10),
-            scan_block_cache: block_cache,
-            scan_cache_ahead: false,
-            share_snapshot: true,
-            snapshot_runs: true,
-            // With the keeper extending the published snapshot beside
-            // every step below, so the reads meet its versions too.
-            snapshot_keeper: keeper,
-            snapshot_keeper_recent_pct: 0,
-            ..common::options()
-        };
-        let mut db = Db::create(&d, opts).unwrap();
-        let mut m = ScanModel::default();
-        let key = |k: u32| format!("key-{k:06}");
-        for k in 0..3000u32 {
-            m.append(&mut db, &key(k), "p");
-        }
-        db.commit().unwrap();
-        db.flush().unwrap();
-        m.flushed();
-        assert!(db.levels().0 > 1, "several partitions");
-        // Updates as the suite makes them, a delete and an append; then a
-        // seal left in flight, so the runs are copied from a frozen table
-        // and a live one both.
-        for k in (0..3000u32).step_by(2) {
-            m.delete(&mut db, &key(k));
-            m.append(&mut db, &key(k), "u1");
-        }
-        db.commit().unwrap();
-        db.seal().unwrap();
-        for k in (0..3000u32).step_by(4) {
-            m.delete(&mut db, &key(k));
-            m.append(&mut db, &key(k), "u2");
-        }
-        for k in (1..3000u32).step_by(8) {
-            m.append(&mut db, &key(k), "a2");
-        }
-        db.commit().unwrap();
-        let reader = db.reader().unwrap();
-        let mut sink = 0usize;
-        db.scan(key(0).as_bytes(), 3000, kv(&mut |_k, v| sink += v.len()))
-            .unwrap();
-        m.check(
-            &db,
-            &format!("cache {block_cache}: the writer over the runs"),
-        );
-        m.check(
-            &reader,
-            &format!("cache {block_cache}: a handle over the runs"),
-        );
-        // Writes after the copy, over keys the runs hold and over new
-        // ones, staged: the handle at its commit sees none of them and
-        // the writer sees them all, from the chains.
-        let scan_one = |r: &supdb::Reader, k: u32| -> Vec<Vec<u8>> {
-            let mut out = Vec::new();
-            let want = key(k);
-            r.scan(
-                want.as_bytes(),
-                1,
-                kv(&mut |kk, v| {
-                    if kk == want.as_bytes() {
-                        out.push(v.to_vec());
-                    }
-                }),
-            )
-            .unwrap();
-            out
-        };
-        let before_12 = scan_one(&reader, 12);
-        let before_17 = scan_one(&reader, 17);
-        assert_eq!(before_12, vec![b"u2".to_vec()]);
-        assert_eq!(before_17, vec![b"p".to_vec(), b"a2".to_vec()]);
-        for k in (0..3000u32).step_by(6) {
-            m.delete(&mut db, &key(k));
-            m.append(&mut db, &key(k), "u3");
-        }
-        for k in (1..3000u32).step_by(16) {
-            m.append(&mut db, &key(k), "a3");
-        }
-        assert_eq!(
-            scan_one(&db, 12),
-            vec![b"u3".to_vec()],
-            "the writer sees its staged delete"
-        );
-        assert_eq!(
-            scan_one(&db, 17),
-            vec![b"p".to_vec(), b"a2".to_vec(), b"a3".to_vec()],
-            "the writer sees its staged append"
-        );
-        assert_eq!(
-            scan_one(&reader, 12),
-            before_12,
-            "staged, so unseen under Latest"
-        );
-        assert_eq!(
-            scan_one(&reader, 17),
-            before_17,
-            "staged, so unseen under Latest"
-        );
-        db.commit().unwrap();
-        m.check(
-            &db,
-            &format!("cache {block_cache}: the writer after writes over copied runs"),
-        );
-        m.check(
-            &reader,
-            &format!("cache {block_cache}: a handle after the commit of writes over copied runs"),
-        );
-        // A handle claimed now adopts the writer's snapshot, runs and all.
-        let later = db.reader().unwrap();
-        m.check(
-            &later,
-            &format!("cache {block_cache}: a handle claimed after"),
-        );
-        db.settle().unwrap();
-        m.check(&db, &format!("cache {block_cache}: after the seal lands"));
-        m.check(
-            &reader,
-            &format!("cache {block_cache}: a handle after the seal lands"),
-        );
-        drop(reader);
-        drop(later);
-        drop(db);
-        let db = Db::open(&d, common::options()).unwrap();
-        m.check(&db, &format!("cache {block_cache}: reopened"));
-    }
-}
-
-/// The run keeper: dormant until a scan, then every commit's batch is
-/// appended to the published snapshot and its runs, so the scans after a
-/// burst adopt a current snapshot and sort nothing; carried across a
-/// seal's freeze and its landing; and past its bound of writes since the
-/// last scan, dormant again, the scan bringing the rest itself.
-#[test]
-fn the_run_keeper_keeps_the_published_snapshot_current() {
-    for (block_cache, pct) in [(true, 0), (false, 0), (true, 100), (false, 100)] {
-        let d = dir(&format!("snap-keeper-{block_cache}-{pct}"));
-        let opts = Options {
-            seal_bytes: 1 << 20,
-            partition_bytes: Some(2 << 10),
-            scan_block_cache: block_cache,
-            scan_cache_ahead: false,
-            share_snapshot: true,
-            snapshot_runs: true,
-            snapshot_keeper: true,
-            snapshot_keeper_recent_pct: pct,
-            // The seal below is held in flight across a burst of writes
-            // (`hold_seal_landing`), and the writer drives its own
-            // landings: on a thread of its own the landing may fall
-            // between the keeper's settle and the scan after it, and the
-            // landing's carry is checked apart, after the settle that
-            // lands it. Unheld, a seal that finished first landed at the
-            // burst's commit, whose upkeep sorted the live table again
-            // where the keeper carries it across a landing anywhere else.
-            publish_in_background: false,
-            ..common::options()
-        };
-        let mut db = Db::create(&d, opts).unwrap();
-        let mut m = ScanModel::default();
-        let key = |k: u32| format!("key-{k:06}");
-        for k in 0..3000u32 {
-            m.append(&mut db, &key(k), "p");
-        }
-        db.commit().unwrap();
-        db.flush().unwrap();
-        m.flushed();
-        assert!(db.levels().0 > 1, "several partitions");
-        // Before any scan over the store the keeper is dormant: a
-        // commit does not wake it, and nothing is kept.
-        for k in (0..3000u32).step_by(3) {
-            m.delete(&mut db, &key(k));
-            m.append(&mut db, &key(k), "u0");
-        }
-        db.commit().unwrap();
-        assert_eq!(
-            db.snapshot_kept().0,
-            0,
-            "{block_cache} {pct}: dormant before a scan"
-        );
-        m.check(
-            &db,
-            &format!("{block_cache} {pct}: the writer before the keeper"),
-        );
-        let builds = db.snapshot_builds();
-        // A burst after the scan: updates over the run's keys and new
-        // keys, in rounds the keeper follows commit by commit.
-        for round in 0..10u32 {
-            for k in (round..3000).step_by(10) {
-                m.delete(&mut db, &key(k));
-                m.append(&mut db, &key(k), &format!("u{round}"));
-            }
-            for k in 3000 + round * 50..3000 + round * 50 + 50 {
-                m.append(&mut db, &key(k), "n");
-            }
-            db.commit().unwrap();
-        }
-        db.settle_keeper();
-        let (kept, _) = db.snapshot_kept();
-        assert!(
-            kept > 0,
-            "{block_cache} {pct}: the keeper extended the snapshot"
-        );
-        // The scans after adopt what it published: nothing is sorted
-        // again, through the writer or a handle claimed now.
-        m.check(
-            &db,
-            &format!("{block_cache} {pct}: the writer over the kept snapshot"),
-        );
-        assert_eq!(
-            db.snapshot_builds(),
-            builds,
-            "{block_cache} {pct}: the writer adopted the keeper's snapshot"
-        );
-        let reader = db.reader().unwrap();
-        m.check(
-            &reader,
-            &format!("{block_cache} {pct}: a handle over the kept snapshot"),
-        );
-        assert_eq!(
-            db.snapshot_builds(),
-            builds,
-            "{block_cache} {pct}: the handle adopted it"
-        );
-        // A seal held in flight: the keeper carries the snapshot across
-        // the freeze, the live entries frozen ones now, and the writes
-        // after go into the new table over the same keys.
-        db.hold_seal_landing(true);
-        db.seal().unwrap();
-        db.settle_keeper();
-        assert_eq!(
-            db.snapshot_kept().1,
-            1,
-            "{block_cache} {pct}: carried across the freeze"
-        );
-        let builds = db.snapshot_builds();
-        for k in (0..3000u32).step_by(7) {
-            m.delete(&mut db, &key(k));
-            m.append(&mut db, &key(k), "f1");
-        }
-        for k in (1..3000u32).step_by(11) {
-            m.append(&mut db, &key(k), "f2");
-        }
-        db.commit().unwrap();
-        db.settle_keeper();
-        m.check(
-            &db,
-            &format!("{block_cache} {pct}: the writer across the freeze"),
-        );
-        m.check(
-            &reader,
-            &format!("{block_cache} {pct}: a handle across the freeze"),
-        );
-        assert_eq!(
-            db.snapshot_builds(),
-            builds,
-            "{block_cache} {pct}: nothing sorted again across the freeze"
-        );
-        // The seal lands: the frozen entries leave the snapshot. At least
-        // one more carry: the landing's publish, and a merge it starts
-        // is one more when the keeper meets the two apart.
-        db.hold_seal_landing(false);
-        db.settle().unwrap();
-        assert!(
-            db.snapshot_kept().1 >= 2,
-            "{block_cache} {pct}: carried across the landing: {}",
-            db.snapshot_kept().1
-        );
-        m.check(
-            &db,
-            &format!("{block_cache} {pct}: the writer after the seal lands"),
-        );
-        m.check(
-            &reader,
-            &format!("{block_cache} {pct}: a handle after the seal lands"),
-        );
-        assert_eq!(
-            db.snapshot_builds(),
-            builds,
-            "{block_cache} {pct}: nothing sorted again across the landing"
-        );
-        // Past the bound of writes since the last scan the keeper goes
-        // dormant, and the scan after brings the rest itself: right
-        // either way, and the runs it holds are the chains' answers.
-        for round in 0..4u32 {
-            for k in (0..3000u32).step_by(2) {
-                m.delete(&mut db, &key(k));
-                m.append(&mut db, &key(k), &format!("d{round}"));
-            }
-            db.commit().unwrap();
-        }
-        m.check(
-            &db,
-            &format!("{block_cache} {pct}: the writer past the bound"),
-        );
-        m.check(
-            &reader,
-            &format!("{block_cache} {pct}: a handle past the bound"),
-        );
-        let later = db.reader().unwrap();
-        m.check(
-            &later,
-            &format!("{block_cache} {pct}: a handle claimed after"),
-        );
-        drop(reader);
-        drop(later);
-        drop(db);
-        let db = Db::open(&d, common::options()).unwrap();
-        m.check(&db, &format!("{block_cache} {pct}: reopened"));
-    }
-}
-
 /// A run no longer than the one it replaces is written over it in the
 /// writer's copy of a form, so a burst that rewrites every key leaves the
 /// copies the size a build makes them. Appended instead, half of every
@@ -16687,9 +16302,9 @@ fn a_live_write_over_the_frozen_table_is_one_key_on_every_scan_path() {
 }
 
 /// The scan paths a frozen table's keys reach a scan through, each the
-/// arm that keeps it: the block cache's, the merge over unrouted sources,
-/// the snapshot's runs and a snapshot each handle builds alone.
-fn scan_path_arms() -> [(&'static str, Options); 7] {
+/// arm that keeps it: the block cache's, the merge over unrouted sources
+/// and a snapshot each handle builds alone.
+fn scan_path_arms() -> [(&'static str, Options); 6] {
     [
         ("default", common::options()),
         // The compact form forced, with the block cache and without it: the
@@ -16727,13 +16342,6 @@ fn scan_path_arms() -> [(&'static str, Options); 7] {
             "nocache",
             Options {
                 scan_block_cache: false,
-                ..common::options()
-            },
-        ),
-        (
-            "runs",
-            Options {
-                snapshot_runs: true,
                 ..common::options()
             },
         ),
@@ -19925,12 +19533,12 @@ fn a_synced_runs_drain_closes_on_the_writer_and_defers_its_directory_sync() {
 }
 
 /// A seal its close can name the store's first partition before the
-/// finish composes no Bloom (`Options::bloom_pieces_only`): a fresh
+/// finish composes no Bloom: a fresh
 /// store's drain, ordered and shuffled, closed on the writer, on the seal
 /// thread, from the writer's key copies, and sealed from a hashed table.
 /// A seal that may be a piece composes it -- one over a partition limit
 /// its finished file passes, and a hashed table's with a tombstone in it
-/// -- and so does every seal with the option off. Every key reads back
+/// --. Every key reads back
 /// through a handle and after a reopen, and each finished file is held to
 /// its bound in a checked build.
 #[test]
@@ -19954,14 +19562,6 @@ fn a_seal_named_the_first_partition_ahead_composes_no_bloom() {
                     ..common::options()
                 },
                 1,
-            ),
-            (
-                "off",
-                Options {
-                    bloom_pieces_only: false,
-                    ..common::options()
-                },
-                0,
             ),
             (
                 "over-limit",
@@ -20047,43 +19647,26 @@ fn a_seal_named_the_first_partition_ahead_composes_no_bloom() {
 }
 
 /// A landing makes an empty live table only for a table it retires that
-/// is still the live one (`Options::land_fresh_lazy`): a drain, whose
-/// writer froze its table, makes none, and a `sync` that hands the live
-/// table and lands before the writer writes again makes the one it
-/// installs; with the option off every landing that retires a table
-/// makes one. The writes after read back either way.
+/// is still the live one: a drain, whose writer froze its table, makes
+/// none, and a `sync` that hands the live table and lands before the
+/// writer writes again makes the one it installs. The writes after read
+/// back.
 #[test]
 fn a_landing_makes_a_fresh_table_only_where_it_installs_one() {
-    for (lazy, drained) in [(true, 0u64), (false, 1)] {
+    {
         let keys = drain_keys(true, 3000);
-        let d = dir(&format!("landfresh-drain-{lazy}"));
-        let opts = Options {
-            land_fresh_lazy: lazy,
-            ..common::options()
-        };
-        let mut db = Db::create(&d, opts).unwrap();
+        let d = dir("landfresh-drain");
+        let mut db = Db::create(&d, common::options()).unwrap();
         drain_load(&mut db, &keys);
         db.flush().unwrap();
         db.settle().unwrap();
-        assert_eq!(
-            db.seal_waits().landing_tables,
-            drained,
-            "lazy {lazy}: {:?}",
-            db.seal_waits()
-        );
+        assert_eq!(db.seal_waits().landing_tables, 0, "{:?}", db.seal_waits());
         drain_check(&db, &keys, "after the drain");
     }
-    for lazy in [true, false] {
-        let d = dir(&format!("landfresh-handed-{lazy}"));
+    {
+        let d = dir("landfresh-handed");
         let n = 14_000u32;
-        let mut db = load_ordered_with_tail_opts(
-            &d,
-            n,
-            Options {
-                land_fresh_lazy: lazy,
-                ..load_ordered_with_tail_options()
-            },
-        );
+        let mut db = load_ordered_with_tail_opts(&d, n, load_ordered_with_tail_options());
         // The run's mid-load seal landed first, so the count read here is
         // every landing's but the sync's.
         wait_for("the mid-load seal's landing", || !db.in_flight().0);
@@ -20101,7 +19684,7 @@ fn a_landing_makes_a_fresh_table_only_where_it_installs_one() {
         assert_eq!(
             db.seal_waits().landing_tables - before,
             1,
-            "lazy {lazy}: the table it installed"
+            "the table it installed"
         );
         for k in (0..n).step_by(7) {
             db.put(&tail_key(k), &tail_val(2));
@@ -22341,17 +21924,7 @@ fn the_segment_work_ends_with_a_crash_straight_after_a_flush() {
     let n = 3000u32;
     for round in 0..8 {
         let d = dir("crash-flush");
-        // The keeper's thread in half the rounds: it ends with the store
-        // as the upkeep's does, and a crash that waited for one that ran
-        // on would not return.
-        let mut db = Db::create(
-            &d,
-            Options {
-                snapshot_keeper: round % 2 == 1,
-                ..crash_opts()
-            },
-        )
-        .unwrap();
+        let mut db = Db::create(&d, crash_opts()).unwrap();
         crash_batch(&mut db, n, "a");
         db.flush().unwrap();
         crash_batch(&mut db, n, "b");
@@ -22818,20 +22391,11 @@ fn a_landing_leaves_its_pieces_bounds_where_no_table_stands_to_read_them() {
 /// and overwrite again once it is dropped.
 #[test]
 fn a_store_that_overwrites_its_puts_answers_the_last_put() {
-    // The scan snapshot copies a key's chain under `snapshot_runs`, and the
-    // copy is read again only where the log says the key was written since.
-    for runs in [false, true] {
-        overwriting_store_answers_the_last_put(runs);
-    }
-}
-
-fn overwriting_store_answers_the_last_put(runs: bool) {
     let opts = || Options {
         sync: supdb::SyncPolicy::Explicit,
         put_in_place: true,
         upkeep: supdb::Upkeep::Inline,
         scan_block_cache: false,
-        snapshot_runs: runs,
         seal_bytes: 64 << 10,
         ..common::options()
     };
@@ -22852,7 +22416,7 @@ fn overwriting_store_answers_the_last_put(runs: bool) {
     .into_iter()
     .enumerate()
     {
-        let d = dir(&format!("put-in-place-refused-{runs}-{i}"));
+        let d = dir(&format!("put-in-place-refused-{i}"));
         assert!(Db::open(&d, bad).is_err(), "combination {i} is refused");
     }
     let d = dir("put-in-place");
@@ -22905,7 +22469,7 @@ fn overwriting_store_answers_the_last_put(runs: bool) {
         }
     }
     // A store of partitions alone, whose scans emit the live table's keys
-    // from the snapshot's copies of their runs (`snapshot_runs`) where the
+    // from the snapshot's copies of their runs where the
     // log says nothing has written them since: every key put once into a
     // fresh table, then a scan, then overwrites of values the snapshot
     // copied, with no seal between, then a scan. An overwrite is a write

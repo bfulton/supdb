@@ -704,9 +704,7 @@ pub enum ZPages {
     Off,
     /// Every partition has a form file, and every point read and count of a
     /// partition is answered from it. Built on demand by
-    /// `Db::zpages_settle`, attached at open, and refused beside
-    /// `writer_pins` off, since the cell it is read through is freed with
-    /// its segment under the epoch. A partition that has none -- being
+    /// `Db::zpages_settle` and attached at open. A partition that has none -- being
     /// built, declined, damaged -- is read from the raw form and counted.
     /// Scans of a covered partition are walked over the raw form, and
     /// counted, so a form file's mapping is advised `MADV_RANDOM` in every
@@ -1565,24 +1563,6 @@ pub struct Options {
     /// the records alone: `supdb-cipherautoaheadflat`.
     #[doc(hidden)]
     pub merge_ahead_shares: bool,
-    /// A merge's writer syncs its output behind it every this many bytes
-    /// (`SegmentOptions::sync_ahead` for the merge's writers alone), zero
-    /// for the segment's own. The writer's hint moves a piece to the
-    /// device and only an fsync makes the device flush its write-back
-    /// cache, so between two of the merge's syncs the cache fills with
-    /// its output and the next commit's fdatasync flushes it: through the
-    /// scrambled E mix at three million keys in core, beside the merges
-    /// of the scrambled write mixes' debt, the commits' fdatasync took
-    /// 2.85 ms where the unscrambled E's took 0.81, a third of them past
-    /// 3 ms, with the merges' helpers syncing 8 MB every 20 ms beside them
-    /// (`docs/engine.md`). A megabyte made seven times the merges' syncs
-    /// and moved the scrambled E's commits nothing in two sittings (638
-    /// ms against 631, 520 against 597), while the lag sweep at three
-    /// million keys read 12% worse by its weighted sum in both reps, the
-    /// merges paying the bursts down slower for the syncs: refuted, so
-    /// zero, the segment's own, is the default and `supdb-mergesync1m` is
-    /// the arm.
-    pub merge_sync_ahead: u64,
     /// I/O priority of the seal and merge threads.
     pub background_io: BackgroundIo,
     /// Have the segment writer fdatasync every this many bytes as it
@@ -1608,17 +1588,6 @@ pub struct Options {
     /// cache, which caches partition blocks, had nothing to hold. `false`
     /// is that shape, kept as an arm.
     pub flush_schedules: bool,
-    /// EXPERIMENT: the writer pins its slot in the reader table and holds
-    /// the state for the length of each of its operations, as a handle
-    /// does for each read. Nothing needs it while the writer is the only
-    /// thread that publishes; it is what lets another thread publish
-    /// without freeing or swapping a state under the writer. `false` is
-    /// the shape before it, kept to price it, and a store refuses it
-    /// beside another publisher -- `publish_in_background` or
-    /// `snapshot_keeper` -- since the segment work would free a state the
-    /// writer is reading, and under a cipher (`Encryption::Cipher`), whose
-    /// cache gives back the pages of a file no pinned reader holds.
-    pub writer_pins: bool,
     /// EXPERIMENT: the pin is a plain store and a load, and the sweep
     /// that frees fences for it, once, through `membarrier` (`Readers`);
     /// off, every pin fences -- a sequentially consistent store of the
@@ -1655,7 +1624,7 @@ pub struct Options {
     /// load of this field and one branch not taken. `Always` is the arm
     /// that prices the form (`supdb-nocachezpages`): a point read and a
     /// count of a partition is answered from its form file, a scan of one
-    /// is not. Refused beside `writer_pins` off.
+    /// is not.
     pub zpages: ZPages,
     /// The record bytes below which `ZPages::Always` declines a partition
     /// and writes no file. A test's: it lowers the floor to build form files
@@ -3085,46 +3054,6 @@ pub struct Options {
     /// into the block it overlays: adopting saves the sort and buys that
     /// list. See the sweep in the pull request for where the two cross.
     pub snapshot_adopt_behind: usize,
-    /// EXPERIMENT: the scan snapshot carries each unsealed key's chain,
-    /// copied in key order when the snapshot is built, so a read of an
-    /// overlaid key streams the copy instead of chasing the memtable's
-    /// entry, chain and value; and a block those runs cover -- three
-    /// quarters of its keys or more, counting every source's run over
-    /// it -- is walked on a read's first touch rather than copied,
-    /// since every partition record under such a run is masked by its
-    /// update's tombstone and the copy would be a copy of the run, and
-    /// copied on its second, since a block read over and over wants
-    /// the copy.
-    /// `docs/engine.md` has the pricing: on the lag sweep's last point at
-    /// ten thousand keys the handle passes read 8.0 µs a scan against
-    /// 9.7 without, level at thirty thousand where the pieces' keys are
-    /// read per window either way, and the writer's own pass reads
-    /// slower by the copy, which lands in the first scan after a burst
-    /// -- at ten thousand keys 1.5 ms over ten thousand chains, half the
-    /// pass. Off, and `supdb-runs` prices it; `snapshot_keeper` pays the
-    /// copy at the commit instead, on a thread of the store's own, and
-    /// is the write-time structure this is the read half of.
-    pub snapshot_runs: bool,
-    /// EXPERIMENT: the run keeper, a thread of the store's own at idle
-    /// priority that keeps the published scan snapshot current to the
-    /// commits. Polling them once a scan has happened over the store,
-    /// it appends the batches' keys and runs to the snapshot's shared
-    /// arena and publishes the extended version, so the first scan
-    /// after a burst adopts a snapshot that has the burst instead of
-    /// sorting it and copying its runs -- the copy that landed in the
-    /// writer's first scan under `snapshot_runs` alone, or inline at
-    /// each commit where the forms are maintained there. It carries the
-    /// snapshot across a seal, the live entries becoming frozen ones at
-    /// the freeze and leaving when the seal lands, and across a merge
-    /// unchanged. Off, and `supdb-keeper` prices it beside `supdb-runs`;
-    /// `docs/engine.md` has the figures.
-    pub snapshot_keeper: bool,
-    /// EXPERIMENT: how far past the last scan over the store the keeper
-    /// follows the writes, as a percentage of the store's sealed keys,
-    /// before it waits for a scan: its copy is a copy of every value
-    /// written, and a load with no read in sight is not worth doubling
-    /// in memory. Zero follows every write.
-    pub snapshot_keeper_recent_pct: usize,
     /// EXPERIMENT: entries reads must have taken from a block before the
     /// store holds it a second way, as a merged copy beside the cheap
     /// form, so that the reads ask for the shape rather than the writes
@@ -4163,7 +4092,8 @@ pub struct Options {
     /// ms of a drain of 8.5 at ten thousand keys on the buffered arm, whose
     /// seals leave pieces so that its reads take the piece path, and whose
     /// drain then promoted the one piece the load left. Off, the two
-    /// publishes, kept for pricing as `supdb-ingestdrainpromote`.
+    /// publishes: a seam for the tests that hold a drain's piece.
+    #[doc(hidden)]
     pub drain_names_partition: bool,
     /// Whether a manifest publish keeps the manifest it replaces linked
     /// under a spare name until the segment work's idle tick, or at open,
@@ -4232,18 +4162,6 @@ pub struct Options {
     /// it. On, `supdb-manifestpending` and `supdb-ingestmanifestpending`.
     /// Needs the slots; under the rename shape it does nothing.
     pub manifest_pending: bool,
-    /// A flush waits for the seal's manifest slot to be durable before it
-    /// returns. Off, the slot is written before the drain is answered and
-    /// fdatasynced after it, on the segment work's thread, with the WAL and
-    /// temp names it covers retired behind that sync: the segments are
-    /// durable either way, the slot's own round trip -- a quarter to half
-    /// a millisecond here, a tenth of a ten-thousand-key drain -- is off
-    /// the writer's wait, and a crash inside it leaves a torn or absent
-    /// newest slot, which the open ignores for the slot before it and
-    /// recovers the run from its temp name. `settle` and the close sync
-    /// the owed slot first. Kept for pricing as `supdb-waitmanifest` and
-    /// `supdb-ingestwaitmanifest`. Only with `manifest_slots`.
-    pub flush_waits_manifest: bool,
     /// A flush whose writes were all durable before it -- every commit
     /// synced, by `SyncPolicy::Always`, so that nothing is owed a sync
     /// (`Db::owes_sync`) and the drain's own run of ordered ingest, if it
@@ -4293,7 +4211,9 @@ pub struct Options {
     /// such a seal was a fsync of the whole log for nothing. Nor under
     /// `SyncPolicy::Explicit`, whose log is held in the process and a
     /// frameless drain writes to no file. On by default; off, a buffered
-    /// drain waits for its slot as before, `supdb-ingestsyncafter`.
+    /// drain waits for its slot as before: a seam for the tests that hold
+    /// a drain behind its slot.
+    #[doc(hidden)]
     pub drain_syncs_beside: bool,
     /// A direct run's writer path without the work its records need no
     /// longer: an ordered table's append takes no memtable hash for a key
@@ -4318,34 +4238,6 @@ pub struct Options {
     /// `supdb-directfull` and `supdb-ingestdirectfull`, the walk.
     #[doc(hidden)]
     pub direct_lean_append: bool,
-    /// A flush's commit of what is staged fsyncs the WAL whatever the
-    /// policy, before the seal is handed over: the buffered arm's drain
-    /// at ten thousand keys began with a 2.4 ms fdatasync of a log the
-    /// landing retires, a fifth of the shuffled load's drain, for frames
-    /// the segment makes durable before the flush is answered. Off, the
-    /// flush commits under the policy as a commit does, and a drain whose
-    /// WAL holds unsynced frames is answered only once its slot is
-    /// durable, as under `flush_waits_manifest`, since the log's
-    /// durability was what covered the window between the answer and the
-    /// slot's fdatasync. Kept for pricing as `supdb-walsync` and
-    /// `supdb-ingestwalsync`.
-    pub drain_syncs_wal: bool,
-    /// EXPERIMENT, refuted and kept as an arm: a flush's close of a direct
-    /// run composes the segment's trailer on the writer's own thread,
-    /// which waits for the drain anyway and is warm, while the records'
-    /// fdatasync (`close_presync`) runs on a thread of its own, and the
-    /// seal thread takes the rest once the trailer is written. The finish
-    /// at ten thousand keys took 1.1 to 1.3 ms on the seal thread, beside
-    /// a records' sync of the same length, and read as a fresh thread's
-    /// cold millisecond; on the writer it took 1.8 to 1.9, because the
-    /// trailer's write waits for the journal commit the records' fdatasync
-    /// forces, on whichever thread writes it -- the finish ends when the
-    /// sync ends in either shape -- and the seal thread, spawned after the
-    /// finish now, wrote the ordered index 0.3 ms later than before: the
-    /// drain read 3.5 ms against 2.8. Off, the default: the seal thread
-    /// composes the trailer while the writer syncs the records. On,
-    /// `supdb-closeinline` and `supdb-ingestcloseinline`.
-    pub close_finish_inline: bool,
     /// A drain's close of a direct run whose every commit is synced runs
     /// on the writer up to the segment being readable -- the trailer, the
     /// ordered index, the link, the readable signal -- with the seal's
@@ -4353,44 +4245,15 @@ pub struct Options {
     /// writer waits for the drain anyway, the run owes no records' sync to
     /// work beside, and the seal thread spawned at the hand-over cost the
     /// close its spawn and its first turn ahead of the finish, 120 µs of a
-    /// 1.2 ms drain at ten thousand keys, where the finish inline with the
-    /// thread spawned after it (`close_finish_inline`) moved the same cost
-    /// to between the finish and the ordered index. Its readable signal
+    /// 1.2 ms drain at ten thousand keys. Its readable signal
     /// comes before the flush's ask for the drain, so the seal carries the
     /// ask's early answer as a hint and the loop leaves its readable
     /// landing to the ask (`SealJob::early_hint`). The drain is answered
     /// 0.12 ms sooner at ten thousand keys, and the ordered load reads
-    /// 1.03-1.05x of the seal thread's in both orders. On; off,
-    /// `supdb-closeseal` and `supdb-ingestcloseseal`, the seal thread's.
+    /// 1.03-1.05x of the seal thread's in both orders. On; off, the seal
+    /// thread's: a seam for the tests that fail a presync.
     #[doc(hidden)]
     pub close_readable_inline: bool,
-    /// A seal composes the Bloom a landing's open takes only where it may
-    /// be named a piece: a seal its close can name the store's first
-    /// partition before the finish, by an upper bound on the finished
-    /// file's length (`SegmentWriter::finished_len_bound`), composes none,
-    /// since a partition's open takes no Bloom, and is named as before.
-    /// Every drain of a fresh store's load is such a seal, and its finish
-    /// had added every key to a filter the landing dropped: 56 of the
-    /// finish's 502 instructions a key at ten thousand keys, and the
-    /// durable ordered load's drain reads 1.03-1.05 ms against 1.09-1.12
-    /// for the arm in both orders. On; off, `supdb-bloomalways` and
-    /// `supdb-ingestbloomalways`, the Bloom for every seal.
-    #[doc(hidden)]
-    pub bloom_pieces_only: bool,
-    /// A landing makes the empty live table it installs only where the
-    /// table it retires is still the live one, the one branch that
-    /// installs it; a landing that retires the oldest frozen table, which
-    /// is a drain's after the writer's freeze, makes none. The table had
-    /// been made for every landing that retired one and dropped unused by
-    /// all of those, on the landing's path: its three slabs' and three
-    /// arenas' tables of blocks, a quarter megabyte zeroed and freed, 394
-    /// thousand of a drain's landing's 451 thousand instructions at ten
-    /// thousand keys, and the durable ordered load's drain reads 1.05-1.06
-    /// ms against 1.13-1.15 for the arm in both orders. On; off,
-    /// `supdb-landfresh` and `supdb-ingestlandfresh`, the table for every
-    /// landing.
-    #[doc(hidden)]
-    pub land_fresh_lazy: bool,
     /// A run of ordered ingest begins in a file made ahead of it: an empty
     /// file under the run's temp name whose entry in the directory is
     /// behind a sync before the run asks for it, so the run's first commit
@@ -4633,20 +4496,6 @@ pub struct Options {
     /// `supdb-landboundsalways`, and `supdb-boundsold` with the records.
     #[doc(hidden)]
     pub land_bounds_read: bool,
-    /// At a flush's close of a direct run, the writer fdatasyncs the run's
-    /// file -- the records committed to it so far, hinted to the page
-    /// cache as they were written and flushed to the device by nothing yet
-    /// below `SegmentOptions::sync_ahead` -- while the seal thread composes
-    /// the trailer, so the seal's own fsync flushes the trailer alone. The
-    /// drain at ten thousand keys was a millisecond of the seal thread's
-    /// CPU and then a millisecond of the device, in series, with the
-    /// writer idle through both; the device's flush here costs by the
-    /// bytes in its write-back cache, a third of a millisecond and then
-    /// about a millisecond a megabyte. Nothing of durability moves: the
-    /// fsync the landing waits for is still made, over less. Off, the one
-    /// fsync at the end, the arm `supdb-latesync` and
-    /// `supdb-ingestlatesync`.
-    pub close_presync: bool,
     /// Whether a segment's ordered index is fsynced when it is written. The
     /// index is a function of the segment's keys and nothing else, so a
     /// store that finds it missing, torn or describing another segment at
@@ -5290,18 +5139,6 @@ pub struct Options {
     /// sitting, the scans level: unresolved, so the two placements, the
     /// shape before, are the default and `supdb-zseekseed` is the arm.
     pub zpages_seek_seeds: bool,
-    /// The sweep at an operation's end that a pin holds remembers the pin
-    /// (`Readers::oldest_for`): the slot the last walk of the reader table
-    /// found pinned below every tag waiting, and the epoch it was pinned
-    /// at. While that slot still shows that epoch nothing retired since
-    /// can be freed -- a later pin is at a later epoch and a later
-    /// retirement has a later tag -- so the next end reads that one slot
-    /// and walks nothing. The walk was every slot of the table in
-    /// sequentially consistent loads at every operation's end for as long
-    /// as the pin stood, the upkeep thread's passes through E at ten
-    /// million keys under 1.25 GiB, 3% of its thread (`docs/engine.md`).
-    /// Off is the walk at every end; `supdb-sweepwalks` is the arm.
-    pub sweep_remembers_pin: bool,
     /// How many of a settle's keys ahead the header of the block form a
     /// key will be patched into is asked for, before the form's buffers
     /// are, one group ahead (0: the buffers alone, as it was). The patch
@@ -6011,8 +5848,6 @@ impl Options {
         self.share_on_write
             && !self.shared_writers
             && !self.held_frames
-            && !self.snapshot_keeper
-            && !self.snapshot_runs
             && !self.put_in_place
             && !self.adaptive_shape
     }
@@ -6084,14 +5919,12 @@ impl Default for Options {
             merge_read_ahead: 0,
             merge_read_ahead_cipher: MERGE_AHEAD_WINDOW,
             merge_ahead_shares: true,
-            merge_sync_ahead: 0,
             background_io: BackgroundIo::Normal,
             seal_sync_every: 0,
             inline_bytes: 256,
             partition_bytes: Some(64 << 20),
             promote: true,
             flush_schedules: true,
-            writer_pins: true,
             asym_pins: false,
             point_via_ord: false,
             zpages: ZPages::Auto,
@@ -6194,9 +6027,6 @@ impl Default for Options {
             commit_forms_build: true,
             share_snapshot: true,
             snapshot_adopt_behind: 0,
-            snapshot_runs: false,
-            snapshot_keeper: false,
-            snapshot_keeper_recent_pct: 100,
             promote_entries: 0,
             promote_starts: 0,
             build_ahead_on_commit: 0,
@@ -6256,15 +6086,10 @@ impl Default for Options {
             manifest_spare: true,
             manifest_slots: true,
             manifest_pending: false,
-            flush_waits_manifest: false,
             drain_answers_readable: true,
             drain_syncs_beside: true,
             direct_lean_append: true,
-            drain_syncs_wal: false,
-            close_finish_inline: false,
             close_readable_inline: true,
-            bloom_pieces_only: true,
-            land_fresh_lazy: true,
             run_spare: true,
             seal_snapshot_far: false,
             land_ranks_far: false,
@@ -6278,7 +6103,6 @@ impl Default for Options {
             boundary_keys_from_top: false,
             bounds_by_heads: true,
             land_bounds_read: true,
-            close_presync: true,
             ord_durable: false,
             direct_table_refs: false,
             direct_put_one: true,
@@ -6318,7 +6142,6 @@ impl Default for Options {
             zpages_hot_fill_quiet: false,
             zpages_hot_fill_resident_first: false,
             zpages_seek_seeds: false,
-            sweep_remembers_pin: true,
             settle_form_ahead: 6,
             settle_seek_ahead: 8,
             settle_patch_at_cut: true,
@@ -8282,8 +8105,8 @@ pub(crate) struct BlockedBloom {
     magic: u64,
 }
 
-/// A Bloom built from FNV words as they come: `add` takes each word and,
-/// with `lookahead`, hints the word's block to the core and sets the bits
+/// A Bloom built from FNV words as they come: `add` takes each word,
+/// hints the word's block to the core and sets the bits
 /// of the word taken `BLOOM_AHEAD` adds before, whose block has arrived
 /// meanwhile -- a block is a random line of a filter of three hundred and
 /// seventy kilobytes at three hundred thousand keys, and the first store
@@ -8291,7 +8114,6 @@ pub(crate) struct BlockedBloom {
 /// the same whatever order its bits are set in.
 pub(crate) struct BloomFill {
     bloom: BlockedBloom,
-    lookahead: bool,
     ring: [u64; BLOOM_AHEAD],
     n: usize,
 }
@@ -8300,10 +8122,9 @@ pub(crate) struct BloomFill {
 const BLOOM_AHEAD: usize = 16;
 
 impl BloomFill {
-    fn new(bloom: BlockedBloom, lookahead: bool) -> BloomFill {
+    fn new(bloom: BlockedBloom) -> BloomFill {
         BloomFill {
             bloom,
-            lookahead,
             ring: [0; BLOOM_AHEAD],
             n: 0,
         }
@@ -8312,10 +8133,6 @@ impl BloomFill {
     /// One key by its FNV word (`key_hash`).
     #[inline]
     fn add(&mut self, h: u64) {
-        if !self.lookahead {
-            self.bloom.add_fnv(h);
-            return;
-        }
         self.bloom.prefetch_fnv(h);
         let at = self.n % BLOOM_AHEAD;
         if self.n >= BLOOM_AHEAD {
@@ -8328,12 +8145,10 @@ impl BloomFill {
 
     /// The filter, every word added set.
     fn finish(mut self) -> BlockedBloom {
-        if self.lookahead {
-            let held = self.n.min(BLOOM_AHEAD);
-            for k in 0..held {
-                let h = self.ring[(self.n - held + k) % BLOOM_AHEAD];
-                self.bloom.add_fnv(h);
-            }
+        let held = self.n.min(BLOOM_AHEAD);
+        for k in 0..held {
+            let h = self.ring[(self.n - held + k) % BLOOM_AHEAD];
+            self.bloom.add_fnv(h);
         }
         self.bloom
     }
@@ -8414,9 +8229,9 @@ impl BlockedBloom {
     /// FNV words the segment writer kept for the index (`key_hash`): what
     /// the landing takes instead of walking the records it just wrote,
     /// which was three quarters of the segment work's time over an
-    /// ordered load. `lookahead` asks ahead (`BloomFill`) or not.
-    fn from_fnv(hashes: &[u64], lookahead: bool) -> BlockedBloom {
-        let mut f = BloomFill::new(BlockedBloom::with_capacity(hashes.len()), lookahead);
+    /// ordered load. The fill asks ahead (`BloomFill`).
+    fn from_fnv(hashes: &[u64]) -> BlockedBloom {
+        let mut f = BloomFill::new(BlockedBloom::with_capacity(hashes.len()));
         for &h in hashes {
             f.add(h);
         }
@@ -9566,8 +9381,8 @@ struct AlignedWriter {
     /// because every record written asks how far the boundary is, and
     /// worked out it is a divide a record.
     bound: u64,
-    /// Start the device on each piece as it lands
-    /// (`SegmentOptions::early_writeback`).
+    /// Start the device on each piece as it lands: not for a file of a
+    /// store's data file, which hands its writes to the device itself.
     writeback: bool,
     /// `SegmentOptions::sync_ahead`; the thread once the file is that
     /// long; how far the writer's own syncs reach, which the thread syncs
@@ -9595,7 +9410,7 @@ struct AlignedWriter {
     /// the section ends: a segment too small for the helper -- every
     /// segment the small rungs' drains close -- had every piece read back
     /// and hashed at its finish instead, 0.3 ms of a drain of 3 at ten
-    /// thousand keys (`SegmentOptions::row_on_write`). `own_from` is the
+    /// thousand keys. `own_from` is the
     /// first boundary, `own_row` the whole pieces' CRCs from it, `own_at`
     /// the next byte to hash and `own_crc` the piece in progress.
     own_on: bool,
@@ -9649,7 +9464,7 @@ struct HelperRow {
 }
 
 impl AlignedWriter {
-    fn new(file: vault::File, piece: usize, writeback: bool, ahead: u64) -> AlignedWriter {
+    fn new(file: vault::File, piece: usize, ahead: u64) -> AlignedWriter {
         let piece = piece.max(4096);
         // A file of a store's data file says so in the byte every write
         // and sync of the writer asks (`RUN_FILE_PLACED`), and hands its
@@ -9657,7 +9472,7 @@ impl AlignedWriter {
         // piece: its writes are made off the paths that hint.
         let placed = file.is_placed();
         if placed {
-            file.hint_writes(writeback);
+            file.hint_writes(true);
         }
         AlignedWriter {
             file,
@@ -9669,7 +9484,7 @@ impl AlignedWriter {
             stream_base: None,
             piece: piece as u64,
             bound: 0,
-            writeback: writeback && !placed,
+            writeback: !placed,
             ahead,
             helper: None,
             helper_done: false,
@@ -9928,13 +9743,6 @@ impl AlignedWriter {
     fn set_stream_source(&mut self, table: std::sync::Arc<MemTable>) {
         debug_assert!(table.stream, "a stream source streams");
         self.stream_src = Some(table);
-    }
-
-    /// Whether the writer hashes the section's pieces itself until the
-    /// helper runs (`SegmentOptions::row_on_write`); off, the finish reads
-    /// back whatever the helper did not hash.
-    fn set_row_on_write(&mut self, on: bool) {
-        self.own_on = on;
     }
 
     /// Bytes at file offset `at`, just buffered: the whole pieces they
@@ -11109,11 +10917,6 @@ pub struct SegmentWriter {
     /// what an ordered table keeps in place of the value
     /// (`Options::direct_table_refs`).
     last_value: (u64, u32),
-    /// `SegmentOptions::row_on_write`: whether the writer's own pass yields
-    /// the row, which decides at `set_marks` whether the helper hashes.
-    row_on_write: bool,
-    /// `SegmentOptions::lookahead`: the finish's fills ask ahead and hint.
-    lookahead: bool,
     /// `set_deferred_keys`: how many keys were taken in with no copy of
     /// them kept -- `key_arena`, `spans`, `rec_offs` and `hashes` stay
     /// empty and the finish is handed the keys (`finish_unsynced_from`)
@@ -11297,13 +11100,10 @@ impl SegmentWriter {
         // Read as well as write: `finish` reads the streamed records back to
         // compute the key section's checksum row.
         let file = vault::create_rw(path)?;
-        let mut out = AlignedWriter::new(
-            file,
-            opts.write_piece,
-            opts.early_writeback,
-            opts.sync_ahead,
-        );
-        out.set_row_on_write(opts.row_on_write);
+        let mut out = AlignedWriter::new(file, opts.write_piece, opts.sync_ahead);
+        // The writer hashes the section's pieces itself until the helper
+        // runs, as their bytes are buffered and hot.
+        out.own_on = true;
         out.fail_helper = opts.fail_helper_syncs.clone();
         if let Some(f) = &opts.helper_fault {
             out.helper_fault = Some(f.clone());
@@ -11324,8 +11124,6 @@ impl SegmentWriter {
             out,
             pos: crate::format::SUPER,
             last_value: (0, 0),
-            row_on_write: opts.row_on_write,
-            lookahead: opts.lookahead,
             deferred: None,
             last_key: Vec::new(),
             buffers_mapped: opts.maps(),
@@ -11413,7 +11211,7 @@ impl SegmentWriter {
     /// walks as before.
     pub(crate) fn landing_bloom(&self) -> Option<BlockedBloom> {
         (self.mode == Some(Layout::RecordsFirst) && !self.hashes.is_empty())
-            .then(|| BlockedBloom::from_fnv(&self.hashes, self.lookahead))
+            .then(|| BlockedBloom::from_fnv(&self.hashes))
     }
 
     /// A commit marker after the records so far, in the records-first
@@ -11964,7 +11762,7 @@ impl SegmentWriter {
         // No helper thread and no row kept as the bytes land: the records
         // were written by another process, so the finish reads the
         // section back for its checksum row (`row_for`).
-        let mut out = AlignedWriter::new(file, opts.write_piece, opts.early_writeback, 0);
+        let mut out = AlignedWriter::new(file, opts.write_piece, 0);
         out.written = run.end;
         let mut w = SegmentWriter::over(out, opts);
         w.pos = run.end;
@@ -11993,7 +11791,7 @@ impl SegmentWriter {
         // A marking writer hashes every record for its markers and folds
         // the row's pieces out of the same pass, so the helper only syncs;
         // where the row is left to the close, the helper hashes as before.
-        self.out.set_helper_hashes(!(on && self.row_on_write));
+        self.out.set_helper_hashes(!on);
     }
 
     /// The sequence number this segment's first record takes, for a run
@@ -12787,8 +12585,7 @@ impl SegmentWriter {
                 "segment writer: the key source holds a different count of keys than were written",
             ));
         }
-        let mut b =
-            want_bloom.then(|| BloomFill::new(BlockedBloom::with_capacity(n), self.lookahead));
+        let mut b = want_bloom.then(|| BloomFill::new(BlockedBloom::with_capacity(n)));
         let fence = flatindex::fence_blob_len(n, |i| src.key_at(i).len());
         let (header, trailer, total) = flatindex::stream_trailer_in(
             self.trailer_buf(n, fence),
@@ -12804,7 +12601,6 @@ impl SegmentWriter {
                 (off, h)
             },
             generation,
-            self.lookahead,
         )
         .ok_or_else(|| err("segment writer: key section exceeds the flat index's limits"))?;
         Ok((header, trailer, total, b.map(BloomFill::finish)))
@@ -12868,7 +12664,6 @@ impl SegmentWriter {
                             key_at,
                             |i| (rec_offs[i], hashes[i]),
                             generation,
-                            self.lookahead,
                         )
                         .ok_or_else(limits)?
                     }
@@ -13185,17 +12980,6 @@ pub struct SegmentOptions {
     /// write pays the host's fault for every page of it. `docs/engine.md`
     /// has the figures; `supdb-pmd` and `supdb-ingestpmd` price 2 MB.
     pub write_piece: usize,
-    /// Start the device writing each piece as it is handed to the file
-    /// (`sync_file_range` with the write flag, Linux; nothing elsewhere),
-    /// so the fsync that closes the segment finds most of it written. A
-    /// segment the writer streams is dirty in the page cache until that
-    /// fsync, which then writes all of it at once: forty megabytes at
-    /// three hundred thousand keys, forty milliseconds the load's sync
-    /// waited through while the comparator's sync wrote the same bytes.
-    /// Nothing waits here; the hint costs a syscall a piece. On by
-    /// default; `supdb-latewb` and `supdb-ingestlatewb` price the fsync
-    /// that writes everything at the end.
-    pub early_writeback: bool,
     /// A thread behind the writer, started once the file is this long
     /// (`WriterHelper`): it syncs the file for every this many bytes the
     /// writer has handed it past what is synced, and it hashes the key
@@ -13206,7 +12990,7 @@ pub struct SegmentOptions {
     /// finished, and the row's re-read of the section 11 ms more, both
     /// inside the sync a load ends with, while the writer's own pace
     /// leaves a thread time for both beside it. Zero leaves it all to the
-    /// close. On by default; the `latewb` arms turn it and the hint off.
+    /// close. On by default.
     /// Eight megabytes, and a run under that is synced whole at its
     /// close: a thirty-thousand-key load's close syncs 3 ms of records
     /// on the writer's path, and a lower threshold was priced to take
@@ -13220,22 +13004,6 @@ pub struct SegmentOptions {
     /// presence beside the writer's last pieces and the finish costs
     /// more at those sizes, by a mechanism the stamps did not name.
     pub sync_ahead: u64,
-    /// Whether the writer hashes the key section's checksum pieces itself,
-    /// as their bytes are buffered and hot, until the helper thread runs
-    /// (`sync_ahead`) or the section ends. Off, the finish reads back and
-    /// hashes every piece the helper did not, which for a segment too small
-    /// for the helper is every piece: 0.3 ms of a drain of 3 at ten
-    /// thousand keys, kept for pricing as `supdb-rowatclose` and
-    /// `supdb-ingestrowatclose`.
-    pub row_on_write: bool,
-    /// The finish's slot and Bloom fills ask for each key sixteen ahead of
-    /// placing it and hint its slot and its block to the core meanwhile
-    /// (`flatindex::fill_hash`, `BloomFill`): the probe of a random slot
-    /// in a table that outgrows the core's cache was four fifths of the
-    /// fill's time at three hundred thousand keys. Off, the plain fills,
-    /// the arm `supdb-fillplain` and `supdb-ingestfillplain`. The bytes
-    /// are the same either way.
-    pub lookahead: bool,
     /// A test's: every fdatasync the helper thread of a writer made with
     /// these options would issue is skipped and reported as `EIO`, as a
     /// device error the helper's fdatasync met would be, and each is
@@ -13382,10 +13150,7 @@ impl Default for SegmentOptions {
             parallel_index: true,
             compact_records: crate::reserve::COMPACT_RECORDS,
             write_piece: 1 << 20,
-            early_writeback: true,
             sync_ahead: 8 << 20,
-            row_on_write: true,
-            lookahead: true,
             fail_helper_syncs: None,
             helper_fault: None,
             buffers_mapped: false,
@@ -16003,9 +15768,6 @@ pub(crate) struct Readers {
     /// Barriers issued, for the suite: each is a system call and an
     /// interrupt of every core a thread of the process is on.
     barriers: AtomicU64,
-    /// Whether a sweep remembers the pin that held it
-    /// (`Options::sweep_remembers_pin`).
-    remember: bool,
     /// The slot the last walk found pinned below every tag the sweep had
     /// waiting, and the epoch it was pinned at; a slot index past the
     /// table when the last walk found none.
@@ -16311,7 +16073,7 @@ impl Readers {
     /// `asym`: the sweep fences for the pins where the kernel lets it
     /// (`Options::asym_pins`); otherwise every pin fences and no sweep
     /// does.
-    fn new(asym: bool, remember: bool) -> Readers {
+    fn new(asym: bool) -> Readers {
         Readers {
             epoch: AtomicU64::new(1),
             slots: (0..ENGINE_SLOTS + READER_SLOTS)
@@ -16319,7 +16081,6 @@ impl Readers {
                 .collect(),
             asym: asym && register_membarrier(),
             barriers: AtomicU64::new(0),
-            remember,
             block_slot: AtomicUsize::new(usize::MAX),
             block_epoch: AtomicU64::new(0),
             block_hits: AtomicU64::new(0),
@@ -16426,20 +16187,18 @@ impl Readers {
     /// trusted only to say no: a pin it sees may be gone, which frees
     /// nothing early; a pin it misses is the barrier's to find.
     fn oldest_for(&self, lowest: u64) -> u64 {
-        // The pin the last walk found below every tag, still there
-        // (`Options::sweep_remembers_pin`): no pin since is below it, no
-        // tag since is at or below it, so the answer is the one that walk
-        // gave and nothing it did not free is freed now. A slot read as
-        // still pinned that has left frees nothing early; one read as
-        // gone takes the walk below, which is the protocol's.
-        if self.remember {
-            let at = self.block_slot.load(AtomicOrdering::Relaxed);
-            if let Some(slot) = self.slots.get(at) {
-                let epoch = self.block_epoch.load(AtomicOrdering::Relaxed);
-                if epoch < lowest && slot.epoch.load(AtomicOrdering::Relaxed) == epoch {
-                    self.block_hits.fetch_add(1, AtomicOrdering::Relaxed);
-                    return epoch;
-                }
+        // The pin the last walk found below every tag, still there: no
+        // pin since is below it, no tag since is at or below it, so the
+        // answer is the one that walk gave and nothing it did not free is
+        // freed now. A slot read as still pinned that has left frees
+        // nothing early; one read as gone takes the walk below, which is
+        // the protocol's.
+        let at = self.block_slot.load(AtomicOrdering::Relaxed);
+        if let Some(slot) = self.slots.get(at) {
+            let epoch = self.block_epoch.load(AtomicOrdering::Relaxed);
+            if epoch < lowest && slot.epoch.load(AtomicOrdering::Relaxed) == epoch {
+                self.block_hits.fetch_add(1, AtomicOrdering::Relaxed);
+                return epoch;
             }
         }
         let (oldest, at) = if self.asym {
@@ -16454,17 +16213,15 @@ impl Readers {
             self.walk_pins_at()
         };
         self.block_walks.fetch_add(1, AtomicOrdering::Relaxed);
-        if self.remember {
-            // The lowest pin seen is remembered whether or not it is below
-            // this list's tags: a sweep of another list, whose tags are
-            // all above it, is answered by it next. Cleared only where no
-            // slot was pinned at all.
-            if oldest == u64::MAX {
-                self.block_slot.store(usize::MAX, AtomicOrdering::Relaxed);
-            } else {
-                self.block_epoch.store(oldest, AtomicOrdering::Relaxed);
-                self.block_slot.store(at, AtomicOrdering::Relaxed);
-            }
+        // The lowest pin seen is remembered whether or not it is below this
+        // list's tags: a sweep of another list, whose tags are all above
+        // it, is answered by it next. Cleared only where no slot was pinned
+        // at all.
+        if oldest == u64::MAX {
+            self.block_slot.store(usize::MAX, AtomicOrdering::Relaxed);
+        } else {
+            self.block_epoch.store(oldest, AtomicOrdering::Relaxed);
+            self.block_slot.store(at, AtomicOrdering::Relaxed);
         }
         oldest
     }
@@ -19578,13 +19335,11 @@ fn check_options(opts: &Options) -> Result<()> {
     if opts.put_in_place
         && (!matches!(opts.sync, SyncPolicy::Explicit)
             || opts.scan_block_cache
-            || opts.snapshot_keeper
             || opts.upkeep != Upkeep::Inline)
     {
         return Err(err(
             "put_in_place overwrites a live table's values under the writer alone: \
-             it needs SyncPolicy::Explicit, Upkeep::Inline, and scan_block_cache and \
-             snapshot_keeper off",
+             it needs SyncPolicy::Explicit, Upkeep::Inline, and scan_block_cache off",
         ));
     }
     if opts.one_file && (!opts.manifest_slots || opts.manifest_pending) {
@@ -19597,8 +19352,6 @@ fn check_options(opts: &Options) -> Result<()> {
         && (!matches!(opts.sync, SyncPolicy::Explicit)
             || opts.held_frames
             || opts.scan_block_cache
-            || opts.snapshot_keeper
-            || opts.snapshot_runs
             || opts.direct_ingest
             || opts.put_in_place
             || opts.adaptive_shape
@@ -19607,36 +19360,7 @@ fn check_options(opts: &Options) -> Result<()> {
         return Err(err(
             "shared_writers writes the live table from every thread with nothing logged: \
              it needs SyncPolicy::Explicit with held_frames off, Upkeep::Inline, and \
-             scan_block_cache, snapshot_keeper, snapshot_runs, \
-             direct_ingest, put_in_place and adaptive_shape off",
-        ));
-    }
-    if !opts.writer_pins && (opts.publish_in_background || opts.snapshot_keeper) {
-        return Err(err(
-            "writer_pins off needs every publish on the writer's thread: \
-             publish_in_background and snapshot_keeper off",
-        ));
-    }
-    // The cache a store under a cipher reads through gives a file's pages
-    // back once no reader pinned in the reader table could hold them
-    // (`pager`), and a writer that pins nothing is a reader it does not
-    // wait for: its reads, and the landings the segment work makes on its
-    // thread, would be of pages given back under them. The same rule as
-    // the one above, with the cache as the other party that frees.
-    if !opts.writer_pins && matches!(opts.encryption, Encryption::Cipher(_)) {
-        return Err(err(
-            "writer_pins off cannot run under a cipher: the store's cache gives a file's \
-             pages back once no pinned reader holds them, and an unpinned writer reads \
-             them unpinned",
-        ));
-    }
-    // The form file a read follows hangs on its segment and is freed with it,
-    // through the epoch like every state a publish replaces; a writer that
-    // pins nothing reads a segment nobody keeps alive for it.
-    if opts.zpages == ZPages::Always && !opts.writer_pins {
-        return Err(err(
-            "zpages Always needs writer_pins: a form file is freed with its segment \
-             under the epoch, and an unpinned writer reads it unpinned",
+             scan_block_cache, direct_ingest, put_in_place and adaptive_shape off",
         ));
     }
     Ok(())
@@ -21482,7 +21206,7 @@ struct Emitter<'a, R: MergeRest> {
     /// (`Options::zpages_build_at_finish`).
     zfinish: Option<std::sync::Arc<ZFinish>>,
     /// The syncs the outputs' writers made behind them
-    /// (`Options::merge_sync_ahead`).
+    /// (`SegmentOptions::sync_ahead`).
     syncs: u64,
     /// The outputs whose writers started a helper.
     helpers: u64,
@@ -24490,8 +24214,7 @@ fn z_drop_now(opts: &Options, shared: &Shared) -> bool {
 /// read follows is freed through the epoch, and the budget is read from
 /// the platform's files.
 fn z_auto_inert(opts: &Options) -> bool {
-    opts.zpages == ZPages::Auto
-        && (!opts.publish_in_background || !opts.writer_pins || !cfg!(target_os = "linux"))
+    opts.zpages == ZPages::Auto && (!opts.publish_in_background || !cfg!(target_os = "linux"))
 }
 
 struct Shared {
@@ -24743,7 +24466,7 @@ struct Shared {
     /// `Db::merge_ahead`).
     merge_ahead_asks: AtomicU64,
     merge_ahead_bytes: AtomicU64,
-    /// The syncs merge writers made behind them (`Options::merge_sync_ahead`).
+    /// The syncs merge writers made behind them (`SegmentOptions::sync_ahead`).
     merge_syncs: AtomicU64,
     /// The merge outputs whose writers started a helper.
     merge_helpers: AtomicU64,
@@ -24842,13 +24565,6 @@ struct Shared {
     /// Snapshots republished with their stale runs copied again
     /// (`Snapshot::refreshed`).
     snap_refreshes: AtomicU64,
-    /// PROTOTYPE: the run keeper's thread, for a publish and a settle
-    /// to wake; a commit and a scan wake nothing, since the keeper
-    /// polls for those -- see `Reader::keep`. The flush sequence a
-    /// settle raises and the keeper answers once the snapshot is
-    /// current; and what the keeper has published, for a test: versions
-    /// extended, and versions carried across a publish.
-    keeper_thread: std::sync::OnceLock<std::thread::Thread>,
     /// The next segment id: the writer's seals and the segment work's
     /// merges draw from one counter.
     next_seg: AtomicU64,
@@ -25003,10 +24719,6 @@ struct Shared {
     /// drop removes the one that waits, behind the segment work's join
     /// (`Db::close_inner`).
     spare_run_off: std::sync::atomic::AtomicBool,
-    keeper_seq: AtomicU64,
-    keeper_done: AtomicU64,
-    snap_kept: AtomicU64,
-    snap_carried: AtomicU64,
     /// PROTOTYPE: handles that took the published snapshot over their
     /// own under the keeper's rule; for a test.
     snap_switched: AtomicU64,
@@ -27041,8 +26753,6 @@ pub struct Db {
     /// it once it lands -- no piece, no merge -- and the drain can be
     /// answered at its readable landing (`Options::drain_syncs_beside`).
     drain_first: bool,
-    /// PROTOTYPE: the run keeper, once the first commit has started it.
-    keeper: Option<Keeper>,
     /// EXPERIMENT: the upkeep thread, once a commit has had something
     /// for it; see `Upkeep::Background`.
     upkeeper: Option<Upkeeper>,
@@ -28792,10 +28502,6 @@ impl Snapshot {
         self.ents.push(e);
     }
 
-    fn copy_run(&self, mem: &MemTable, e: Entry<'_>, scratch: &mut Vec<(u64, u32)>) -> u32 {
-        self.arena.copy_run(mem, e, scratch)
-    }
-
     /// PROTOTYPE: the run at `off` as a read under `wm` sees it, the way
     /// `MemTable::live_offs_into` sees a chain: chunks at or past the
     /// mark are not there, and everything older than the newest visible
@@ -28851,79 +28557,8 @@ impl Snapshot {
     }
 }
 
-/// LSD radix sort of `(key, a, b)` triples by the key, a byte a pass over
-/// the bytes the largest key has, with the counters on the stack. Stable,
-/// O(n), and what puts a hash table's entries back into the order their
-/// keys were appended so the copy that follows is sequential. It was two
-/// 16-bit passes, each over a histogram of 65,536 words zeroed for the
-/// call: 512 KB of fresh pages twice, whose faults were the first scan
-/// of every store, 400 us at ten thousand keys and at a hundred thousand,
-/// over a memtable that held nothing.
-fn radix_by_first(v: &mut Vec<(u32, u32, u32)>, scratch: &mut Vec<(u32, u32, u32)>) {
-    let max = v.iter().map(|t| t.0).max().unwrap_or(0);
-    scratch.clear();
-    scratch.resize(v.len(), (0, 0, 0));
-    let mut shift = 0u32;
-    while shift < 32 && (max >> shift) != 0 {
-        let mut counts = [0usize; 256];
-        for &(k, _, _) in v.iter() {
-            counts[((k >> shift) & 0xFF) as usize] += 1;
-        }
-        let mut sum = 0usize;
-        for c in counts.iter_mut() {
-            let n = *c;
-            *c = sum;
-            sum += n;
-        }
-        for &t in v.iter() {
-            let b = ((t.0 >> shift) & 0xFF) as usize;
-            scratch[counts[b]] = t;
-            counts[b] += 1;
-        }
-        std::mem::swap(v, scratch);
-        shift += 8;
-    }
-}
-
 #[cfg(test)]
 mod radix {
-    /// The radix pass orders by the first word and keeps the input order
-    /// among equal words, over keys of every width up to the full four
-    /// bytes, and over nothing.
-    #[test]
-    fn the_radix_pass_orders_as_a_stable_sort_by_the_first_word_does() {
-        let mut seed = 0x9E3779B97F4A7C15u64;
-        let mut rng = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        for (n, bits) in [
-            (0, 32),
-            (1, 0),
-            (7, 3),
-            (1000, 8),
-            (5000, 12),
-            (20000, 20),
-            (3000, 32),
-        ] {
-            let mask = if bits == 32 {
-                u32::MAX
-            } else {
-                (1u32 << bits) - 1
-            };
-            let mut v: Vec<(u32, u32, u32)> = (0..n)
-                .map(|i| ((rng() as u32) & mask, i as u32, rng() as u32))
-                .collect();
-            let mut want = v.clone();
-            want.sort_by_key(|t| t.0);
-            let mut scratch = Vec::new();
-            super::radix_by_first(&mut v, &mut scratch);
-            assert_eq!(v, want, "{n} keys of {bits} bits");
-        }
-    }
-
     /// The prefix radix orders as a stable sort by both words does: over
     /// prefixes that vary in a few low bytes (the suite's digits), in
     /// every byte, in the first word only, with ties, and over nothing.
@@ -29206,7 +28841,7 @@ impl Reader {
         if depth > 0 {
             return Entered { r: self };
         }
-        if let Some(slot) = self.pin_slot.filter(|_| self.opts.writer_pins) {
+        if let Some(slot) = self.pin_slot {
             // The writer's own: pinned and held, and read as its latest,
             // with no watermark and no log bound.
             self.shared.readers.pin(slot);
@@ -29287,7 +28922,7 @@ impl Reader {
         if depth > 0 {
             return;
         }
-        if let Some(slot) = self.pin_slot.filter(|_| self.opts.writer_pins) {
+        if let Some(slot) = self.pin_slot {
             self.held
                 .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
             self.shared.readers.unpin(slot);
@@ -29393,9 +29028,7 @@ impl Reader {
     #[cold]
     #[inline(never)]
     fn paged_begin(&self, p: &pager::Pager, snap: bool) {
-        let slot = self
-            .slot
-            .or(self.pin_slot.filter(|_| self.opts.writer_pins));
+        let slot = self.slot.or(self.pin_slot);
         let Some(slot) = slot else {
             return;
         };
@@ -30597,14 +30230,14 @@ impl Reader {
     }
 
     /// The syncs merge writers made behind them over the store's life
-    /// (`Options::merge_sync_ahead`).
+    /// (`SegmentOptions::sync_ahead`).
     #[doc(hidden)]
     pub fn merge_syncs(&self) -> u64 {
         self.shared.merge_syncs.load(AtomicOrdering::Relaxed)
     }
 
     /// The merge outputs whose writers started a helper thread, the first
-    /// time the output passed the stride (`Options::merge_sync_ahead`).
+    /// time the output passed the stride (`SegmentOptions::sync_ahead`).
     #[doc(hidden)]
     pub fn merge_helpers(&self) -> u64 {
         self.shared.merge_helpers.load(AtomicOrdering::Relaxed)
@@ -32876,21 +32509,14 @@ impl Reader {
     ) -> Snapshot {
         let live_len = live.map_or(0, |(_, n)| n);
         let n = live_len + frozen.map_or(0, |f| f.len());
-        let runs = self.opts.snapshot_runs;
         // The arena's first block sized to what the build appends: the
-        // keys, and with the runs the values and sixteen bytes a chunk.
-        let mut bytes =
-            live.map_or(0, |(m, _)| m.key_bytes()) + frozen.map_or(0, |f| f.key_bytes());
-        if runs {
-            bytes += live.map_or(0, |(m, _)| m.value_bytes())
-                + frozen.map_or(0, |f| f.value_bytes())
-                + 16 * n;
-        }
+        // keys.
+        let bytes = live.map_or(0, |(m, _)| m.key_bytes()) + frozen.map_or(0, |f| f.key_bytes());
         let mut snap = Snapshot {
             live_len,
             log_at,
             arena: std::sync::Arc::new(SnapArena::with_capacity(bytes, true)),
-            runs,
+            runs: false,
             bases: Vec::new(),
             ents: Vec::with_capacity(n),
             side: Vec::new(),
@@ -32898,217 +32524,101 @@ impl Reader {
             filed: 0,
             bounds: Default::default(),
         };
-        let mut rscratch: Vec<(u64, u32)> = Vec::new();
         // The tables in the order the build takes them, the frozen one's
         // entries first, and the key bytes each will copy.
         let tables = [
             (frozen, frozen.map_or(0, |f| f.len())),
             (live.map(|(m, _)| m), live_len),
         ];
-        let lean = !runs;
-        if lean {
-            let mut bytes = [0usize; 2];
-            for (t, &(m, upto)) in tables.iter().enumerate() {
-                if let Some(m) = m {
-                    bytes[t] = (0..upto).map(|i| m.entry(i).key_len() as usize).sum();
-                }
+        let mut bytes = [0usize; 2];
+        for (t, &(m, upto)) in tables.iter().enumerate() {
+            if let Some(m) = m {
+                bytes[t] = (0..upto).map(|i| m.entry(i).key_len() as usize).sum();
             }
-            self.shared
-                .snap_lean_builds
-                .fetch_add(1, AtomicOrdering::Relaxed);
-            // One offset a key, in the arena's order, the frozen table's
-            // keys and then the live one's, each table's back to back in
-            // a reservation of its own as the radix build copies them; a
-            // key's length is the next offset less its own.
-            let mut offs: Vec<u32> = Vec::with_capacity(n + 1);
-            let mut recs: Vec<(u64, u64, u32)> = Vec::with_capacity(n);
-            let mut ends: Vec<(usize, u32)> = Vec::with_capacity(2);
-            for (t, &(m, upto)) in tables.iter().enumerate() {
-                let Some(m) = m else { continue };
-                let (mut at, mut room) = snap.arena.reserve_bytes(bytes[t]);
-                for i in 0..upto {
-                    let e = m.entry(i);
-                    let k = m.key_at(e.key_off, e.key_len());
-                    let (a, b) = key_prefix(k);
-                    recs.push((a, b, offs.len() as u32));
-                    let (head, rest) = std::mem::take(&mut room).split_at_mut(k.len());
-                    head.copy_from_slice(k);
-                    room = rest;
-                    offs.push(at);
-                    at += k.len() as u32;
-                }
-                ends.push((offs.len(), at));
+        }
+        self.shared
+            .snap_lean_builds
+            .fetch_add(1, AtomicOrdering::Relaxed);
+        // One offset a key, in the arena's order, the frozen table's
+        // keys and then the live one's, each table's back to back in
+        // a reservation of its own as the radix build copies them; a
+        // key's length is the next offset less its own.
+        let mut offs: Vec<u32> = Vec::with_capacity(n + 1);
+        let mut recs: Vec<(u64, u64, u32)> = Vec::with_capacity(n);
+        let mut ends: Vec<(usize, u32)> = Vec::with_capacity(2);
+        for (t, &(m, upto)) in tables.iter().enumerate() {
+            let Some(m) = m else { continue };
+            let (mut at, mut room) = snap.arena.reserve_bytes(bytes[t]);
+            for i in 0..upto {
+                let e = m.entry(i);
+                let k = m.key_at(e.key_off, e.key_len());
+                let (a, b) = key_prefix(k);
+                recs.push((a, b, offs.len() as u32));
+                let (head, rest) = std::mem::take(&mut room).split_at_mut(k.len());
+                head.copy_from_slice(k);
+                room = rest;
+                offs.push(at);
+                at += k.len() as u32;
             }
-            // A key's place: its offset, its length to the next offset or
-            // to its table's end, and its slot in its table.
-            let fr_n = tables[0].1;
-            let key_of = |j: usize| -> SnapKey {
-                let off = offs[j];
-                let end = ends
-                    .iter()
-                    .find(|&&(upto, _)| j + 1 == upto)
-                    .map_or_else(|| offs[j + 1], |&(_, end)| end);
-                let (mem, frozen) = if frozen.is_some() && j < fr_n {
-                    (u32::MAX, j as u32)
-                } else {
-                    let i = if frozen.is_some() { j - fr_n } else { j };
-                    (i as u32, u32::MAX)
-                };
-                SnapKey {
-                    off,
-                    len: end - off,
-                    mem,
-                    frozen,
-                    lrun: NO_RUN,
-                    frun: NO_RUN,
-                }
+            ends.push((offs.len(), at));
+        }
+        // A key's place: its offset, its length to the next offset or
+        // to its table's end, and its slot in its table.
+        let fr_n = tables[0].1;
+        let key_of = |j: usize| -> SnapKey {
+            let off = offs[j];
+            let end = ends
+                .iter()
+                .find(|&&(upto, _)| j + 1 == upto)
+                .map_or_else(|| offs[j + 1], |&(_, end)| end);
+            let (mem, frozen) = if frozen.is_some() && j < fr_n {
+                (u32::MAX, j as u32)
+            } else {
+                let i = if frozen.is_some() { j - fr_n } else { j };
+                (i as u32, u32::MAX)
             };
-            let mut rscratch2: Vec<(u64, u64, u32)> = Vec::new();
-            radix_by_prefix(&mut recs, &mut rscratch2);
-            drop(rscratch2);
-            let arena = &snap.arena;
-            let mut i = 0;
-            while i < recs.len() {
-                let mut j = i + 1;
-                while j < recs.len() && (recs[j].0, recs[j].1) == (recs[i].0, recs[i].1) {
-                    j += 1;
-                }
-                if j - i > 1 {
-                    recs[i..j].sort_by(|x, y| {
-                        let (kx, ky) = (key_of(x.2 as usize), key_of(y.2 as usize));
-                        arena
-                            .slice(kx.off, kx.len)
-                            .cmp(arena.slice(ky.off, ky.len))
-                            .then(x.2.cmp(&y.2))
-                    });
-                }
-                i = j;
+            SnapKey {
+                off,
+                len: end - off,
+                mem,
+                frozen,
+                lrun: NO_RUN,
+                frun: NO_RUN,
             }
-            let mut last: Option<(u64, u64, u32)> = None;
-            for r in recs {
-                let e = key_of(r.2 as usize);
-                let same = last.is_some_and(|(a, b, len)| {
-                    (a, b, len) == (r.0, r.1, e.len)
-                        && (len <= 16
-                            || snap.ents.last().is_some_and(|l| {
-                                snap.arena.slice(l.off, l.len) == snap.arena.slice(e.off, e.len)
-                            }))
+        };
+        let mut rscratch2: Vec<(u64, u64, u32)> = Vec::new();
+        radix_by_prefix(&mut recs, &mut rscratch2);
+        drop(rscratch2);
+        let arena = &snap.arena;
+        let mut i = 0;
+        while i < recs.len() {
+            let mut j = i + 1;
+            while j < recs.len() && (recs[j].0, recs[j].1) == (recs[i].0, recs[i].1) {
+                j += 1;
+            }
+            if j - i > 1 {
+                recs[i..j].sort_by(|x, y| {
+                    let (kx, ky) = (key_of(x.2 as usize), key_of(y.2 as usize));
+                    arena
+                        .slice(kx.off, kx.len)
+                        .cmp(arena.slice(ky.off, ky.len))
+                        .then(x.2.cmp(&y.2))
                 });
-                snap.push_folded(e, same);
-                last = Some((r.0, r.1, e.len));
             }
-        } else {
-            // Arena build. The hash table is walked in slot order, which
-            // visits the key bytes in random order -- one cache miss a key,
-            // and at 428k keys that walk, not the sort, was most of the
-            // build. So the walk records (key offset, slot) without touching
-            // a key, a radix pass puts them in arena order, and the copy
-            // into the snapshot's arena is sequential. Then sort (prefix,
-            // prefix, index) records, touching the arena only on a tie.
-            let mut recs: Vec<(u64, u64, u32)> = Vec::with_capacity(n);
-            let mut pending: Vec<SnapKey> = Vec::with_capacity(n);
-            let mut order: Vec<(u32, u32, u32)> = Vec::with_capacity(n);
-            let mut scratch: Vec<(u32, u32, u32)> = Vec::with_capacity(n);
-            let mut take = |mem: &MemTable, live: bool| {
-                // (key offset, key length, slot): the copy below needs no
-                // slot access, since a slot in key order is a random one.
-                order.clear();
-                let upto = if live { live_len } else { mem.len() };
-                order.extend((0..upto).map(|i| {
-                    let e = mem.entry(i);
-                    (e.key_off, e.key_len(), i as u32)
-                }));
-                radix_by_first(&mut order, &mut scratch);
-                // Without runs the keys are the arena's only bytes here,
-                // so they take one reservation between them and are
-                // copied in back to back; with runs each key's chain
-                // follows it, and each takes its own.
-                let (mut at, mut room) = if runs {
-                    (0, &mut [][..])
-                } else {
-                    let total: usize = order.iter().map(|t| t.1 as usize).sum();
-                    snap.arena.reserve_bytes(total)
-                };
-                for &(off, len, i) in &order {
-                    let k = mem.key_at(off, len);
-                    let (a, b) = key_prefix(k);
-                    recs.push((a, b, pending.len() as u32));
-                    let (run, koff) = if runs {
-                        let koff = snap.arena.append(k);
-                        (
-                            snap.copy_run(mem, mem.entry(i as usize), &mut rscratch),
-                            koff,
-                        )
-                    } else {
-                        let (head, rest) = std::mem::take(&mut room).split_at_mut(k.len());
-                        head.copy_from_slice(k);
-                        room = rest;
-                        at += k.len() as u32;
-                        (NO_RUN, at - k.len() as u32)
-                    };
-                    pending.push(SnapKey {
-                        off: koff,
-                        len: k.len() as u32,
-                        mem: if live { i } else { u32::MAX },
-                        frozen: if live { u32::MAX } else { i },
-                        lrun: if live { run } else { NO_RUN },
-                        frun: if live { NO_RUN } else { run },
-                    });
-                }
-            };
-            if let Some(fr) = frozen {
-                take(fr, false);
-            }
-            if let Some((m, _)) = live {
-                take(m, true);
-            }
-            let arena = &snap.arena;
-            let key_of = |e: &SnapKey| arena.slice(e.off, e.len);
-            // Ordered by prefix, then key, then index -- frozen entries
-            // were pushed first, and on a tie the live one must come later
-            // so the fold sees it. A radix pass over the prefix bytes that
-            // vary is stable, which keeps the index order among equal
-            // prefixes; only a run of equal prefixes is then sorted by its
-            // keys. The comparison sort it replaced was most of a build:
-            // 2-4 ms of 4.4-10 over 34-42 thousand keys after the lag
-            // burst at three hundred thousand, where the radix takes a
-            // third of that.
-            let mut rscratch2: Vec<(u64, u64, u32)> = Vec::new();
-            radix_by_prefix(&mut recs, &mut rscratch2);
-            drop(rscratch2);
-            let mut i = 0;
-            while i < recs.len() {
-                let mut j = i + 1;
-                while j < recs.len() && (recs[j].0, recs[j].1) == (recs[i].0, recs[i].1) {
-                    j += 1;
-                }
-                if j - i > 1 {
-                    recs[i..j].sort_by(|x, y| {
-                        key_of(&pending[x.2 as usize])
-                            .cmp(key_of(&pending[y.2 as usize]))
-                            .then(x.2.cmp(&y.2))
-                    });
-                }
-                i = j;
-            }
-            // Two records with different prefixes hold different keys, and
-            // two whose prefixes and lengths agree hold the same key when
-            // it fits the prefix, so the fold reads the arena only for a
-            // longer key: the key-by-key compare `push_sorted` makes read
-            // two scattered arena slices a record.
-            let mut last: Option<(u64, u64, u32)> = None;
-            for r in recs {
-                let e = pending[r.2 as usize];
-                let same = last.is_some_and(|(a, b, len)| {
-                    (a, b, len) == (r.0, r.1, e.len)
-                        && (len <= 16
-                            || snap.ents.last().is_some_and(|l| {
-                                snap.arena.slice(l.off, l.len) == snap.arena.slice(e.off, e.len)
-                            }))
-                });
-                snap.push_folded(e, same);
-                last = Some((r.0, r.1, e.len));
-            }
+            i = j;
+        }
+        let mut last: Option<(u64, u64, u32)> = None;
+        for r in recs {
+            let e = key_of(r.2 as usize);
+            let same = last.is_some_and(|(a, b, len)| {
+                (a, b, len) == (r.0, r.1, e.len)
+                    && (len <= 16
+                        || snap.ents.last().is_some_and(|l| {
+                            snap.arena.slice(l.off, l.len) == snap.arena.slice(e.off, e.len)
+                        }))
+            });
+            snap.push_folded(e, same);
+            last = Some((r.0, r.1, e.len));
         }
         snap
     }
@@ -33134,9 +32644,7 @@ impl Reader {
     /// another thread's work is the one place it is safe to say of code
     /// that was not written to it. A plain store's wait is the wait.
     fn unlent<R>(&self, wait: impl FnOnce() -> R) -> R {
-        let slot = self
-            .slot
-            .or(self.pin_slot.filter(|_| self.opts.writer_pins));
+        let slot = self.slot.or(self.pin_slot);
         match (&self.shared.pager, slot) {
             (Some(_), Some(slot)) if self.depth.get() > 0 && !self.page_snap.get() => {
                 self.shared.readers.page_idle(slot);
@@ -33154,9 +32662,7 @@ impl Reader {
     /// (`pager::Pager::crowded`), for a walk that would rather stop than
     /// read on. Nothing, and false, for a plain store.
     fn rest(&self) -> bool {
-        let slot = self
-            .slot
-            .or(self.pin_slot.filter(|_| self.opts.writer_pins));
+        let slot = self.slot.or(self.pin_slot);
         match (&self.shared.pager, slot) {
             (Some(p), Some(slot)) if self.depth.get() > 0 && !self.page_snap.get() => {
                 self.shared.readers.page_pin(slot);
@@ -33203,9 +32709,7 @@ impl Reader {
         let Some(p) = self.shared.pager.as_ref() else {
             return false;
         };
-        let slot = self
-            .slot
-            .or(self.pin_slot.filter(|_| self.opts.writer_pins));
+        let slot = self.slot.or(self.pin_slot);
         let Some(slot) = slot.filter(|_| !self.page_snap.get()) else {
             return p.crowded();
         };
@@ -33224,9 +32728,7 @@ impl Reader {
     /// names unlinked. Each is a wait on the device, milliseconds, pinned
     /// throughout.
     fn unlend(&self) -> Unlent {
-        let slot = self
-            .slot
-            .or(self.pin_slot.filter(|_| self.opts.writer_pins));
+        let slot = self.slot.or(self.pin_slot);
         match (&self.shared.pager, slot) {
             (Some(_), Some(slot)) if self.depth.get() > 0 && !self.page_snap.get() => {
                 self.shared.readers.page_idle(slot);
@@ -33255,9 +32757,7 @@ impl Reader {
         limit: usize,
         mut f: F,
     ) -> Result<usize> {
-        let slot = self
-            .slot
-            .or(self.pin_slot.filter(|_| self.opts.writer_pins));
+        let slot = self.slot.or(self.pin_slot);
         // A rest left standing when the scan ends is at or before the pin
         // of whatever this handle does next, and read as that pin
         // (`Readers::oldest_lent`).
@@ -34230,9 +33730,7 @@ impl Reader {
     /// (`pager::Pager::swamped`), as a long scan does between two walks.
     #[cold]
     fn rest_ahead(&self) {
-        let slot = self
-            .slot
-            .or(self.pin_slot.filter(|_| self.opts.writer_pins));
+        let slot = self.slot.or(self.pin_slot);
         if let Some(slot) = slot.filter(|_| !self.page_snap.get()) {
             self.read_rest(slot);
         }
@@ -34640,7 +34138,7 @@ impl Reader {
                 self.shared
                     .snap_extends
                     .fetch_add(1, AtomicOrdering::Relaxed);
-                std::sync::Arc::new(s.extend(self.mem(), to, self.opts.snapshot_runs))
+                std::sync::Arc::new(s.extend(self.mem(), to, false))
             }
             None => std::sync::Arc::new(self.build_snapshot(to)),
         };
@@ -35124,7 +34622,7 @@ impl Reader {
     /// says it (`scan_blocks`): once a commit for a handle, at every scan
     /// for the writer.
     fn signal_scan(&self) {
-        if !(self.opts.commit_forms || self.opts.snapshot_keeper) {
+        if !self.opts.commit_forms {
             return;
         }
         let st = self.state();
@@ -35661,28 +35159,6 @@ impl Reader {
             // The log moved and the seal's snapshot is published: the
             // switch above asks only when nothing moved.
             stale = self.seal_snapshot_ahead(gen, cache.as_ref());
-        }
-        // PROTOTYPE: the published snapshot ahead of this handle's own
-        // by a share of what the handle holds -- the keeper has absorbed
-        // that many writes this one still reads from their chains, or
-        // holds in its added list -- is taken instead: the switch costs
-        // a merge of the run and the bounds walked again, and the share
-        // is where that is repaid by the reads.
-        if !stale && self.opts.snapshot_keeper {
-            if let Some((_, mine)) = cache.as_ref() {
-                let p = self.state().snap.load(AtomicOrdering::Acquire);
-                if !p.is_null() {
-                    // SAFETY: as in `adopt_snapshot`.
-                    let published = unsafe { &*p };
-                    let ahead = published.log_at.saturating_sub(mine.log_at);
-                    stale = ahead >= (mine.len() / 8).max(1024);
-                    if stale {
-                        self.shared
-                            .snap_switched
-                            .fetch_add(1, AtomicOrdering::Relaxed);
-                    }
-                }
-            }
         }
         if !stale && !use_cache {
             let (_, snap) = cache.as_mut().expect("not stale");
@@ -38579,7 +38055,7 @@ impl Reader {
         // handle says so once per commit -- the count is compared, not
         // read -- so four handles scanning do not bump one line a
         // thousand times a millisecond.
-        if self.opts.commit_forms || self.opts.snapshot_keeper {
+        if self.opts.commit_forms {
             let now = (st.gen, self.mem().committed_log());
             let signal = self.slot.is_none() || self.signalled.replace(now) != now;
             if signal {
@@ -40881,8 +40357,7 @@ impl Reader {
     }
 
     /// A test's: while `on`, the writer's presync of a closing run's
-    /// records (`Options::close_presync`, the arm off the writer's thread
-    /// excepted) waits before it syncs, so a handle on another thread can
+    /// records waits before it syncs, so a handle on another thread can
     /// hold the writer's flush there while the seal thread finishes.
     #[doc(hidden)]
     pub fn hold_presync(&self, on: bool) {
@@ -41759,16 +41234,6 @@ impl Db {
         s
     }
 
-    /// `segment_opts` for a merge's writers: the sync behind them every
-    /// `Options::merge_sync_ahead` bytes where that is set.
-    fn merge_segment_opts(opts: &Options) -> SegmentOptions {
-        let mut s = Db::segment_opts(opts);
-        if opts.merge_sync_ahead > 0 {
-            s.sync_ahead = opts.merge_sync_ahead;
-        }
-        s
-    }
-
     /// Never inlined: once a store, and inlined into a caller that also
     /// runs a loop an operation, the store's making -- the door, the lock,
     /// the log, the reader table and the run's spare -- took registers from
@@ -41916,7 +41381,7 @@ impl Db {
         let shared = std::sync::Arc::new(Shared {
             state: AtomicPtr::new(Box::into_raw(Box::new(state))),
             pager: held.as_ref().map(|h| h.vault().pager().clone()),
-            readers: Readers::new(opts.asym_pins, opts.sweep_remembers_pin),
+            readers: Readers::new(opts.asym_pins),
             retired: RetireList::new(),
             raw_ahead: std::sync::atomic::AtomicBool::new(raw_ahead_on(data_bytes)),
             settle_write: std::sync::atomic::AtomicBool::new(settle_write_on(&opts, data_bytes)),
@@ -42010,7 +41475,6 @@ impl Db {
             snap_extends: AtomicU64::new(0),
             snap_lean_builds: AtomicU64::new(0),
             snap_refreshes: AtomicU64::new(0),
-            keeper_thread: std::sync::OnceLock::new(),
             next_seg: AtomicU64::new(next_seg),
             seal_counts: SealCounts::default(),
             drain_steps: DrainSteps::new(),
@@ -42046,10 +41510,6 @@ impl Db {
             spare_run_first: std::sync::atomic::AtomicBool::new(spare_run_first),
             spare_named_hold: std::sync::atomic::AtomicBool::new(false),
             spare_run_off: std::sync::atomic::AtomicBool::new(false),
-            keeper_seq: AtomicU64::new(0),
-            keeper_done: AtomicU64::new(0),
-            snap_kept: AtomicU64::new(0),
-            snap_carried: AtomicU64::new(0),
             snap_switched: AtomicU64::new(0),
             snap_sealed: AtomicU64::new(0),
             snap_on_table: AtomicU64::new(0),
@@ -42197,7 +41657,6 @@ impl Db {
             wal_opened: None,
             run_fault_open: 0,
             wal_dir_unsynced: false,
-            keeper: None,
             upkeeper: None,
             upkeep_log: (0, 0),
             points_log: (0, 0),
@@ -42998,7 +42457,7 @@ impl Db {
         let mem = opts.live_table(&block_pool, opts.seal_bytes);
         // Replay's own table, for the index resizes a replayed delete
         // frees through; nothing reads beside it.
-        let readers = Readers::new(false, true);
+        let readers = Readers::new(false);
         let mut mem_bytes = 0usize;
         let mut from = sealed;
         let mut valid_len = 0u64;
@@ -43420,7 +42879,6 @@ impl Db {
             snap_extends: AtomicU64::new(0),
             snap_lean_builds: AtomicU64::new(0),
             snap_refreshes: AtomicU64::new(0),
-            keeper_thread: std::sync::OnceLock::new(),
             next_seg: AtomicU64::new(next_seg),
             seal_counts: SealCounts::default(),
             drain_steps: DrainSteps::new(),
@@ -43456,10 +42914,6 @@ impl Db {
             spare_run_first: std::sync::atomic::AtomicBool::new(spare_run_first),
             spare_named_hold: std::sync::atomic::AtomicBool::new(false),
             spare_run_off: std::sync::atomic::AtomicBool::new(false),
-            keeper_seq: AtomicU64::new(0),
-            keeper_done: AtomicU64::new(0),
-            snap_kept: AtomicU64::new(0),
-            snap_carried: AtomicU64::new(0),
             snap_switched: AtomicU64::new(0),
             snap_sealed: AtomicU64::new(0),
             snap_on_table: AtomicU64::new(0),
@@ -43607,7 +43061,6 @@ impl Db {
             wal_opened,
             run_fault_open: 0,
             wal_dir_unsynced: false,
-            keeper: None,
             upkeeper: None,
             upkeep_log: (0, 0),
             points_log: (0, 0),
@@ -44758,7 +44211,6 @@ impl Db {
         if lent && self.fs_home() {
             self.hand_over_upkeep(false);
         }
-        self.start_keeper();
         // The thread frees what it replaced at its own passes: freed here
         // while it is lent, a form it had just replaced could go under a
         // read of its own.
@@ -44822,10 +44274,9 @@ impl Db {
         if self.mem().ordered {
             self.commit_direct()
         } else {
-            // Under the policy, as `commit` is: the sync `Wal::commit`
-            // made whatever the policy was cost a buffered drain a
-            // fdatasync of the whole log before its seal began
-            // (`Options::drain_syncs_wal`). A sync owed and not yet paid
+            // Under the policy, as `commit` is: a sync `Wal::commit` made
+            // whatever the policy was cost a buffered drain a fdatasync of
+            // the whole log before its seal began. A sync owed and not yet paid
             // -- the staged frames under `Always`, or what an `EveryN`
             // left -- is paid here; one the log holds nothing for is
             // skipped. A failed one is never owed: it is kept
@@ -44836,12 +44287,11 @@ impl Db {
             if staged {
                 self.unsynced = self.unsynced.saturating_add(1);
             }
-            let due = self.opts.drain_syncs_wal
-                || match self.opts.sync {
-                    SyncPolicy::Always => true,
-                    SyncPolicy::EveryN(n) => self.unsynced >= n.max(1),
-                    SyncPolicy::Explicit => false,
-                };
+            let due = match self.opts.sync {
+                SyncPolicy::Always => true,
+                SyncPolicy::EveryN(n) => self.unsynced >= n.max(1),
+                SyncPolicy::Explicit => false,
+            };
             if due
                 && (self.log_unsynced()
                     || !self.loose_wals.is_empty()
@@ -45448,20 +44898,18 @@ impl Db {
         let tmp = d.tmp;
         let w = d.w;
         let inline_readable = self.draining && self.opts.close_readable_inline && synced && w.3;
-        let presync = (self.draining && self.opts.close_presync && !inline_readable)
+        let presync = (self.draining && !inline_readable)
             .then(|| w.file_clone().ok().map(|f| (f, w.file_written())))
             .flatten();
         let limit = self.partition_limit();
         // A seal the close can name the store's first partition before
         // its finish, by an upper bound on the finished file's length,
-        // composes no Bloom: a partition's open takes none
-        // (`Options::bloom_pieces_only`). Any other is named after the
-        // finish as before, with its Bloom.
+        // composes no Bloom: a partition's open takes none. Any other is
+        // named after the finish as before, with its Bloom.
         // The bound is taken in every checked build as well, and the
         // finished file held to it.
-        let bloom_pieces_only = self.opts.bloom_pieces_only;
         let partition_ahead = move |w: &PieceWriter, src: Option<&dyn KeySource>, tombs: bool| {
-            let wanted = bloom_pieces_only && first_partition && !tombs;
+            let wanted = first_partition && !tombs;
             let bound = (wanted || cfg!(debug_assertions))
                 .then(|| w.finished_len_bound(src))
                 .flatten();
@@ -45559,9 +45007,7 @@ impl Db {
         }
         // The finish: the trailer composed and written, the Bloom and the
         // ordered index with it, from the table where the writer kept no
-        // key copies and from its own copies otherwise. Run on the writer's
-        // thread under `Options::close_finish_inline` at a drain, on the
-        // seal thread otherwise.
+        // key copies and from its own copies otherwise, on the seal thread.
         let finish = {
             let shared = shared.clone();
             move |w: PieceWriter, keys: &MemTable| {
@@ -45592,14 +45038,10 @@ impl Db {
             }
         };
         // The rest, on the seal thread: the ordered index, the link, the
-        // readable signal and the fsyncs, with the records' sync joined
-        // before the trailer's fsync where a thread took it.
+        // readable signal and the fsyncs.
         let after = {
             let shared = shared.clone();
-            move |readable: &SealReadable,
-                  done: Result<DirectFinished>,
-                  presynced: Option<std::thread::JoinHandle<std::io::Result<()>>>|
-                  -> Result<Vec<String>> {
+            move |readable: &SealReadable, done: Result<DirectFinished>| -> Result<Vec<String>> {
                 let (tombs, ahead, seg, ord, fact) = done?;
                 let name = if ahead || (first_partition && !tombs && vault::len(&tmp)? <= limit) {
                     debug_assert!(
@@ -45628,10 +45070,6 @@ impl Db {
                     return Err(err("a test failed this seal's fsync"));
                 }
                 vault::persist(&dir, || Db::with_ords(&names))?;
-                if let Some(t) = presynced {
-                    t.join()
-                        .map_err(|_| err("the records' sync thread panicked"))??;
-                }
                 seg.sync_all()?;
                 shared.drain_steps.stamp(7);
                 if ord_durable {
@@ -45650,39 +45088,11 @@ impl Db {
         // and writes nothing to the log -- so its landing covers the
         // files a size rotation closed as a seal's does.
         let wals = std::mem::take(&mut self.closed_wals);
-        if self.draining && self.opts.close_finish_inline {
-            // The records' sync first, on a thread of its own, so the
-            // device works while this thread composes the trailer
-            // (`Options::close_presync`); a thread that cannot be spawned
-            // leaves the sync to the trailer's fsync, which covers the
-            // records as well. Its error is joined into the finish's
-            // answer, before the seal's own fsync.
-            let presynced = presync.and_then(|(f, upto)| {
-                let shared = self.shared.clone();
-                std::thread::Builder::new()
-                    .name("supdb-presync".into())
-                    .spawn(move || {
-                        let r = if shared.presync_seam.load(AtomicOrdering::Acquire) != 0 {
-                            Db::seamed_presync(&shared, &f, upto, false)
-                        } else {
-                            f.sync_data()
-                        };
-                        shared.drain_steps.stamp(14);
-                        r
-                    })
-                    .ok()
-            });
-            let done = finish(w, &keys);
-            let job = move |readable: &SealReadable| -> Result<Vec<String>> {
-                seal_hold_wait(&shared, SEAL_HOLD_LANDING);
-                after(readable, done, presynced)
-            };
-            self.hand_seal(job, table, wals, Some(retiring), false);
-        } else {
+        {
             let job = move |readable: &SealReadable| -> Result<Vec<String>> {
                 seal_hold_wait(&shared, SEAL_HOLD_LANDING);
                 let done = finish(w, &keys);
-                after(readable, done, None)
+                after(readable, done)
             };
             self.hand_seal(job, table, wals, Some(retiring), presync.is_some());
             // The records' sync, on this thread while the seal thread
@@ -45700,7 +45110,7 @@ impl Db {
                 // The seams' one byte, asked once: a presync no test
                 // armed loads it and syncs.
                 let r = if self.shared.presync_seam.load(AtomicOrdering::Acquire) != 0 {
-                    Db::seamed_presync(&self.shared, &f, upto, true)
+                    Db::seamed_presync(&self.shared, &f, upto)
                 } else {
                     f.sync_data()
                 };
@@ -46162,23 +45572,14 @@ impl Db {
         // The handle the seal thread publishes the table's snapshot
         // through, pinned for that touch of the state and nothing else:
         // the build reads only the table it writes, which the job holds.
-        // Only where the writer pins: without its pins the writer's own
-        // handle adopts a published snapshot under no pin, and a swap
-        // from another thread between its load and its clone would free
-        // what it took.
-        let snap_reader = if self.opts.writer_pins {
-            let r = self.seal_reader();
-            // Every engine slot has a claimant by name, and one more would
-            // take a seal's silently: the fast path would go, and no
-            // count would say so.
-            debug_assert!(
-                r.is_some(),
-                "the seal found no engine slot for its snapshot"
-            );
-            r
-        } else {
-            None
-        };
+        let snap_reader = self.seal_reader();
+        // Every engine slot has a claimant by name, and one more would
+        // take a seal's silently: the fast path would go, and no count
+        // would say so.
+        debug_assert!(
+            snap_reader.is_some(),
+            "the seal found no engine slot for its snapshot"
+        );
         // Reads around the table being sealed, by the writes of the
         // tables sealed since the store's scan count last moved: a seal
         // far from every scan builds no copy for scans that are not
@@ -46208,7 +45609,6 @@ impl Db {
             .reads_near
             .store(near || self.draining, AtomicOrdering::Release);
         let build_copy = self.draining || near || self.opts.seal_snapshot_far;
-        let bloom_pieces_only = self.opts.bloom_pieces_only;
         // As the seal's writer has them (`Shared::job_buffers`, above).
         let jobs_mapped = opts.maps();
         let job = move |readable: &SealReadable| -> Result<Vec<String>> {
@@ -46487,8 +45887,8 @@ impl Db {
                     // Named the store's first partition before the finish,
                     // by an upper bound on the finished file's length, a
                     // seal composes no Bloom, which a partition's open
-                    // takes none of (`Options::bloom_pieces_only`).
-                    let wanted = bloom_pieces_only && whole && first_partition && !tombs;
+                    // takes none of.
+                    let wanted = whole && first_partition && !tombs;
                     let bound = (wanted || cfg!(debug_assertions))
                         .then(|| w.finished_len_bound(None))
                         .flatten();
@@ -46654,7 +46054,6 @@ impl Db {
             self.build_ahead_if_due();
             self.join_ahead();
         }
-        self.settle_keeper();
         Ok(())
     }
 
@@ -47070,11 +46469,10 @@ impl Db {
     }
 
     /// The end of the writer's publish: `old` retired, the forms it
-    /// replaced swept, the keeper told, and the state organised.
+    /// replaced swept, and the state organised.
     fn published(&mut self, old: *const State) {
         retire_state(&self.shared, old as *mut State);
         self.sweep_retired_forms();
-        self.wake_keeper();
         self.build_ahead_if_due();
     }
 
@@ -47087,7 +46485,6 @@ impl Db {
             self.sweep_retired_forms();
             self.build_ahead_if_due();
         }
-        self.wake_keeper();
     }
 
     /// The live memtable frozen and a fresh one live, in one publish;
@@ -47861,7 +47258,7 @@ impl Db {
     }
 
     /// The sweeps at an operation's end answered from the remembered pin
-    /// without a walk of the reader table (`Options::sweep_remembers_pin`).
+    /// without a walk of the reader table (`Readers::oldest_for`).
     pub fn sweep_shortcuts(&self) -> u64 {
         self.r
             .shared
@@ -48107,8 +47504,7 @@ impl Reader {
 
     /// A handle for the seal thread, which publishes the frozen table's
     /// snapshot into the state (`Options::seal_snapshot`): a caller's
-    /// handle in shape -- it pins through its slot under `Dirty`,
-    /// whatever `Options::writer_pins` says of the engine's own -- on an
+    /// handle in shape -- it pins through its slot under `Dirty` -- on an
     /// engine slot, counted as nobody's. None when the engine's slots
     /// are taken, and the seal publishes nothing.
     fn seal_reader(&self) -> Option<Reader> {
@@ -48857,16 +48253,10 @@ impl Db {
         answered
     }
 
-    /// `f` run on the store's segment work, inline: the writer's upkeep
-    /// and builder brought home first where the writer does not pin
-    /// (`Options::writer_pins`), since without its pins every publish had
-    /// them home, and the state the writer's operation holds moved to
-    /// whatever `f` published, as the writer's own publishes move it.
+    /// `f` run on the store's segment work, inline: the state the writer's
+    /// operation holds moved to whatever `f` published, as the writer's
+    /// own publishes move it.
     fn with_maint<T>(&mut self, f: impl FnOnce(&mut Maint) -> T) -> T {
-        if !self.opts.writer_pins {
-            self.take_back_upkeep();
-            self.stop_ahead();
-        }
         let MaintHome::Here(m) = &mut self.maint else {
             unreachable!("the segment work is inline where the writer drives it")
         };
@@ -49116,20 +48506,15 @@ impl Db {
     }
 
     /// A presync a test armed (`Shared::presync_seam`): held while the
-    /// hold is on, where `holds` (the writer's presync; the thread's on the
-    /// inline arm is not held), saying it waits (`PRESYNC_WAITING`), then the injected failure if one is armed,
+    /// hold is on, saying it waits (`PRESYNC_WAITING`), then the injected
+    /// failure if one is armed,
     /// taken once, or the fdatasync: a store whose queue the failure
     /// stopped still closes runs while its frozen list has room, and their
     /// presyncs sync.
     #[cold]
     #[inline(never)]
-    fn seamed_presync(
-        shared: &Shared,
-        f: &vault::File,
-        upto: u64,
-        holds: bool,
-    ) -> std::io::Result<()> {
-        if holds && shared.presync_seam.load(AtomicOrdering::Acquire) & PRESYNC_HOLD != 0 {
+    fn seamed_presync(shared: &Shared, f: &vault::File, upto: u64) -> std::io::Result<()> {
+        if shared.presync_seam.load(AtomicOrdering::Acquire) & PRESYNC_HOLD != 0 {
             shared
                 .presync_seam
                 .fetch_or(PRESYNC_WAITING, AtomicOrdering::AcqRel);
@@ -50047,11 +49432,7 @@ impl Db {
             MaintHome::Away(a) => a.thread.as_ref(),
             MaintHome::Here(_) => None,
         };
-        me.shared.life.end([
-            maint,
-            me.shared.upkeep.thread.get(),
-            me.shared.keeper_thread.get(),
-        ]);
+        me.shared.life.end([maint, me.shared.upkeep.thread.get()]);
         // And the threads of an encrypted store's registration, which run
         // on past a forget where a dead process's do not.
         vault::crash(&me.dir);
@@ -51333,52 +50714,6 @@ impl Reader {
     }
 }
 
-/// PROTOTYPE: the run keeper in flight: its thread, and the flag that
-/// stops it.
-struct Keeper {
-    handle: Option<std::thread::JoinHandle<()>>,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
-
-/// How long the keeper sleeps between looks at the commits, from the
-/// shortest after a tick that did something, doubling while nothing is
-/// due, to the longest, which is also how often a dormant keeper looks
-/// for a scan.
-const KEEPER_POLL_MIN: std::time::Duration = std::time::Duration::from_micros(100);
-const KEEPER_POLL_MAX: std::time::Duration = std::time::Duration::from_millis(20);
-/// Retired snapshot versions still held by a pinned reader past which
-/// the keeper stops publishing; see `keep_tick`.
-const KEEPER_RETIRED_MAX: usize = 8;
-/// The fewest writes an extension is made for, below a sixteenth of
-/// the version's entries; see `keep_tick`.
-const KEEPER_MIN_BATCH: usize = 256;
-
-/// What the keeper holds between ticks: the version it last published,
-/// the generation and the memtables it is over, the committed log
-/// position it was extended to, and the store's scan count as it last
-/// saw it with the commit that count was seen at.
-#[derive(Default)]
-struct Kept {
-    snap: Option<std::sync::Arc<Snapshot>>,
-    gen: u64,
-    live: Option<std::sync::Arc<MemTable>>,
-    frozen: Vec<std::sync::Arc<MemTable>>,
-    seen_log: usize,
-    scans_seen: u64,
-    scan_at: (u64, usize),
-}
-
-/// What a keeper's tick asks for next.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Want {
-    /// Look again at once: something was done and more may have landed.
-    More,
-    /// Nothing until a commit.
-    Commit,
-    /// Nothing until a scan over the store, or a publish.
-    Scan,
-}
-
 /// Put the calling thread in the idle scheduling class, which runs only
 /// when nothing else wants the core. Linux only; elsewhere a no-op, and
 /// a failure is ignored on purpose, as `idle_io_priority` ignores its.
@@ -51409,165 +50744,6 @@ fn thread_cpu_ns() -> u64 {
 }
 
 impl Reader {
-    /// PROTOTYPE: the run keeper's loop, on a handle of its own. Each
-    /// tick pins the state, carries the snapshot across a publish if one
-    /// happened, extends it to the last commit once enough has landed
-    /// and publishes the result; then the keeper sleeps and looks again,
-    /// for as short as `KEEPER_POLL_MIN` after a tick that did
-    /// something and doubling while nothing is due, to
-    /// `KEEPER_POLL_MAX`, which is also how often a dormant keeper looks
-    /// for a scan. Nothing on the commit path or the read path wakes it:
-    /// the version before this one was unparked by every commit, and
-    /// the wake is a futex call and an interrupt to an idle core, on
-    /// this guest a VM exit paid by the thread that woke it -- ycsb-A's
-    /// commits at a hundred thousand keys read 12-23% slower for it. A
-    /// publish and a settle wake it at once, and a settle's tick brings
-    /// the snapshot current whatever the regime or the batch bound says,
-    /// and answers on `keeper_done`.
-    fn keep(&self, stop: &std::sync::atomic::AtomicBool) {
-        let _ = self.shared.keeper_thread.set(std::thread::current());
-        let mut k = Kept::default();
-        let mut idle = KEEPER_POLL_MIN;
-        loop {
-            if stop.load(AtomicOrdering::SeqCst) || self.shared.life.dead() {
-                break;
-            }
-            let flush = self.shared.keeper_seq.load(AtomicOrdering::SeqCst);
-            let forced = flush != self.shared.keeper_done.load(AtomicOrdering::Relaxed);
-            let want = self.keep_tick(&mut k, forced);
-            if forced && want != Want::More {
-                self.shared.keeper_done.store(flush, AtomicOrdering::SeqCst);
-            }
-            match want {
-                Want::More => idle = KEEPER_POLL_MIN,
-                Want::Commit => {
-                    std::thread::park_timeout(idle);
-                    idle = (idle * 2).min(KEEPER_POLL_MAX);
-                }
-                Want::Scan => std::thread::park_timeout(KEEPER_POLL_MAX),
-            }
-        }
-    }
-
-    /// One tick of the keeper: see `keep`.
-    fn keep_tick(&self, k: &mut Kept, forced: bool) -> Want {
-        let Some(slot) = self.slot else {
-            return Want::Scan;
-        };
-        if self.isolation.get() == Isolation::Snapshot {
-            self.release();
-        }
-        self.shared.readers.pin(slot);
-        let p = self.shared.state.load(AtomicOrdering::Acquire);
-        self.held.store(p, AtomicOrdering::Relaxed);
-        self.isolation.set(Isolation::Snapshot);
-        // SAFETY: pinned above, so not freed under this handle.
-        let st = unsafe { &*p };
-        let mem = &st.mem;
-        // A publish since the last tick: the snapshot carried across it
-        // where the memtables allow, and dropped otherwise.
-        if st.gen != k.gen {
-            let carried = k.snap.take().and_then(|s| {
-                let live = k.live.clone()?;
-                self.carry_snapshot(s, &live, &k.frozen, st, true)
-            });
-            k.gen = st.gen;
-            k.live = Some(mem.clone());
-            k.frozen = st.frozen.clone();
-            // The carried version's mark, so the next tick extends only
-            // for the commits past it; none, where nothing carried.
-            k.seen_log = carried.as_ref().map_or(0, |s| s.log_at);
-            if let Some(s) = &carried {
-                self.shared
-                    .snap_carried
-                    .fetch_add(1, AtomicOrdering::Relaxed);
-                self.publish_snapshot(s);
-            }
-            k.snap = carried;
-        }
-        // The regime: nothing before the first scan over the store, and
-        // past the bound of writes since the last one, nothing until the
-        // next. The scan's position is taken as the commit it was seen
-        // at, which is at or past where it happened.
-        let life = self.shared.scans_life.load(AtomicOrdering::SeqCst);
-        if life != k.scans_seen {
-            k.scans_seen = life;
-            k.scan_at = (st.gen, mem.committed_log());
-        }
-        if !forced {
-            let pct = self.opts.snapshot_keeper_recent_pct;
-            let far = life == 0
-                || (pct > 0 && {
-                    let keys: usize = st.segs.iter().map(|s| s.blob.keys()).sum();
-                    let since = if k.scan_at.0 == st.gen {
-                        mem.committed_log().saturating_sub(k.scan_at.1)
-                    } else {
-                        mem.committed_log()
-                    };
-                    since > keys / 100 * pct
-                });
-            if far {
-                self.release();
-                return Want::Scan;
-            }
-        }
-        // The position and the count of one commit.
-        let (log, len, _) = mem.committed_at();
-        // Current, or behind by less than a sixteenth of what the version
-        // holds: an extension merges the whole entry run, so one per
-        // commit over a mix of small batches is a copy of the run per
-        // hundred writes -- ycsb-A at a hundred thousand keys read 0.82x
-        // beside the runs with the keeper streaming that much -- and
-        // what a scan then finds behind is a sixteenth's copy, which it
-        // makes for itself. A settle brings it current whatever the lag.
-        let behind = k.snap.as_ref().map_or(usize::MAX, |s| {
-            len.saturating_sub(s.live_len) + log.saturating_sub(k.seen_log)
-        });
-        let held = k.snap.as_ref().map_or(0, |s| s.len());
-        let current = behind == 0 || (!forced && behind < (held / 16).max(KEEPER_MIN_BATCH));
-        if current {
-            self.release();
-            return Want::Commit;
-        }
-        // The base: the keeper's own version, or the published one when
-        // a scan carried it further and it stops at or before this
-        // commit -- the writer's own reads cover what it has staged, and
-        // a version past the commit is no base for one at it.
-        let published = self
-            .adopt_snapshot()
-            .filter(|s| s.live_len <= len && s.side.is_empty() && s.fresh.is_empty());
-        let base = match (k.snap.take(), published) {
-            (Some(a), Some(b)) if (b.live_len, b.log_at) > (a.live_len, a.log_at) => Some(b),
-            (Some(a), _) => Some(a),
-            (None, b) => b,
-        }
-        .or_else(|| self.frozen_base());
-        let next = match base {
-            Some(s) => {
-                self.shared
-                    .snap_extends
-                    .fetch_add(1, AtomicOrdering::Relaxed);
-                std::sync::Arc::new(s.extend(mem, len, self.opts.snapshot_runs))
-            }
-            None => std::sync::Arc::new(self.build_snapshot(len)),
-        };
-        self.shared.snap_kept.fetch_add(1, AtomicOrdering::Relaxed);
-        // A version is published only while the ones it replaced are
-        // being freed: a handle pinned under `Snapshot` across a burst
-        // holds every version retired since it pinned, a copy of the run
-        // per commit, and the keeper's own version is dropped here at
-        // the next tick instead. Whoever adopts the last published one
-        // carries it forward, so nothing is wrong, only later.
-        let retired = self.shared.retired_snaps.len();
-        if retired < KEEPER_RETIRED_MAX {
-            self.publish_snapshot(&next);
-        }
-        k.snap = Some(next);
-        k.seen_log = log;
-        self.release();
-        Want::More
-    }
-
     /// PROTOTYPE: the keeper's snapshot, over the memtables `k` names,
     /// carried into the state `st`: unchanged where the memtables are
     /// the same, which is a merge; at a freeze, brought current to the
@@ -53662,87 +52838,6 @@ impl Db {
 }
 
 impl Db {
-    /// PROTOTYPE: the run keeper started, on a handle of its own, if the
-    /// option asks and it is not running.
-    fn start_keeper(&mut self) {
-        if self.keeper.is_some() || !self.opts.snapshot_keeper {
-            return;
-        }
-        let Ok(r) = self.new_reader(false) else {
-            return;
-        };
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = stop.clone();
-        let live = self.shared.life.job();
-        let spawned = std::thread::Builder::new()
-            .name("supdb-keeper".into())
-            .spawn(move || {
-                let _live = live;
-                idle_cpu_priority();
-                r.keep(&flag);
-                if r.shared.life.dead() {
-                    std::mem::forget(r);
-                }
-            });
-        if let Ok(handle) = spawned {
-            self.keeper = Some(Keeper {
-                handle: Some(handle),
-                stop,
-            });
-        }
-    }
-
-    /// The keeper woken by a publish, so the snapshot is carried into
-    /// the new state before its first scan where it can be; a commit
-    /// wakes nothing, see `Reader::keep`.
-    fn wake_keeper(&self) {
-        if self.keeper.is_none() {
-            return;
-        }
-        if let Some(t) = self.shared.keeper_thread.get() {
-            t.unpark();
-        }
-    }
-
-    /// PROTOTYPE: the keeper's snapshot brought current to the last
-    /// commit and published, whatever its regime says, and waited for.
-    /// What `settle` does; for a test or an experiment that wants the
-    /// published snapshot as the keeper leaves it.
-    #[doc(hidden)]
-    pub fn settle_keeper(&mut self) {
-        let _op = self.op();
-        let Some(k) = self.keeper.as_ref() else {
-            return;
-        };
-        if k.handle.as_ref().is_none_or(|h| h.is_finished()) {
-            return;
-        }
-        let seq = self.shared.keeper_seq.fetch_add(1, AtomicOrdering::SeqCst) + 1;
-        while self.shared.keeper_done.load(AtomicOrdering::SeqCst) < seq {
-            if let Some(t) = self.shared.keeper_thread.get() {
-                t.unpark();
-            }
-            if k.handle.as_ref().is_none_or(|h| h.is_finished()) {
-                return;
-            }
-            // A sleep and not a yield: the keeper runs at idle priority,
-            // and a spinning waiter is what keeps it off the core.
-            std::thread::sleep(std::time::Duration::from_micros(50));
-        }
-    }
-
-    fn stop_keeper(&mut self) {
-        if let Some(mut k) = self.keeper.take() {
-            k.stop.store(true, AtomicOrdering::SeqCst);
-            if let Some(t) = self.shared.keeper_thread.get() {
-                t.unpark();
-            }
-            if let Some(h) = k.handle.take() {
-                let _ = h.join();
-            }
-        }
-    }
-
     /// The trim thread started at the open of a store that fits its forms
     /// from the start (`Options::forms_to_fit` with a stride), so that a
     /// handle's first request has a thread to wake. A store that fits them
@@ -53904,14 +52999,6 @@ impl Db {
     #[doc(hidden)]
     pub fn seal_table_snapshots(&self) -> u64 {
         self.shared.snap_on_table.load(AtomicOrdering::Acquire)
-    }
-
-    #[doc(hidden)]
-    pub fn snapshot_kept(&self) -> (u64, u64) {
-        (
-            self.shared.snap_kept.load(AtomicOrdering::Relaxed),
-            self.shared.snap_carried.load(AtomicOrdering::Relaxed),
-        )
     }
 }
 
@@ -56304,7 +55391,7 @@ impl Life {
     /// out. One that never ends is stuck, or waits on something only the
     /// store's writer would have given it, and is named rather than
     /// waited for without end.
-    fn end(&self, wake: [Option<&std::thread::Thread>; 3]) {
+    fn end(&self, wake: [Option<&std::thread::Thread>; 2]) {
         self.dead.store(true, AtomicOrdering::SeqCst);
         for t in wake.into_iter().flatten() {
             t.unpark();
@@ -57925,10 +57012,10 @@ impl Maint {
                 .is_some_and(|(inputs, _)| inputs.iter().any(|n| n == name))
     }
 
-    /// A merge's writers' options (`Db::merge_segment_opts`), their arrays
+    /// A merge's writers' options (`Db::segment_opts`), their arrays
     /// mapped where a job that starts now has them so (`Shared::jobs_map`).
     fn merge_opts(&self) -> SegmentOptions {
-        let mut s = Db::merge_segment_opts(&self.opts);
+        let mut s = Db::segment_opts(&self.opts);
         self.shared.job_buffers(&self.opts, &mut s);
         s
     }
@@ -58116,8 +57203,7 @@ impl Maint {
             }
             SealCounts::add(&self.shared.seal_counts.dir_owed_syncs, 1);
         }
-        let defer =
-            draining && !self.opts.flush_waits_manifest && !self.pending_on() && !wal_unsynced;
+        let defer = draining && !self.pending_on() && !wal_unsynced;
         let out = self.land_durable(t, wal, tmp, defer);
         self.shared.drain_steps.stamp(11);
         // Counted out once the manifest names the segments, or the landing
@@ -58673,7 +57759,7 @@ impl Maint {
         // One fresh table for every attempt: a landing that lost the swap
         // installs the same empty table on its retry. Made where an attempt
         // finds the table it retires still live, the one branch that
-        // installs it (`Options::land_fresh_lazy`): a landing that retires
+        // installs it: a landing that retires
         // the oldest frozen table installs none, and the table made for it
         // anyway was built and dropped on the landing's path, which is a
         // drain's.
@@ -58685,9 +57771,6 @@ impl Maint {
             ))
         };
         let mut fresh: Option<std::sync::Arc<MemTable>> = None;
-        if landed.is_some() && !self.opts.land_fresh_lazy {
-            fresh = Some(make_fresh(self));
-        }
         debug_assert!(
             Self::partitions_tile(&segs),
             "a segment publish left partitions that do not tile the key space: {:?}",
@@ -58820,9 +57903,6 @@ impl Maint {
             break;
         }
         self.sweep_retired_forms();
-        if let Some(t) = self.shared.keeper_thread.get() {
-            t.unpark();
-        }
     }
 
     /// Start a piece merge where a partition's range holds `tier_pieces`
@@ -65473,7 +64553,6 @@ impl Drop for Db {
             .spare_named_hold
             .store(false, AtomicOrdering::Release);
         self.stop_upkeep();
-        self.stop_keeper();
         self.stop_trimmer();
         self.stop_ahead();
         // The segment work's stop joins every seal and merge in flight,
@@ -65781,7 +64860,7 @@ mod streaming_writes {
     #[test]
     fn a_streamed_tables_keys_read_in_place_and_across_a_seam() {
         for (compact, lean) in [(false, false), (true, false), (false, true), (true, true)] {
-            let rd = Readers::new(false, true);
+            let rd = Readers::new(false);
             let mem = MemTable::new_ordered(
                 false,
                 BlockShape {
@@ -65940,14 +65019,17 @@ mod landing_facts {
             .iter()
             .map(|k| crate::flatindex::key_hash(k.as_bytes()))
             .collect();
-        let by_hash = BlockedBloom::from_fnv(&hashes, false);
+        let by_hash = BlockedBloom::from_fnv(&hashes);
         assert_eq!(
             by_key.blocks, by_hash.blocks,
             "inserted by key and by FNV word"
         );
         for n in [0usize, 1, 15, 16, 17, 40, 5000] {
-            let plain = BlockedBloom::from_fnv(&hashes[..n], false);
-            let ahead = BlockedBloom::from_fnv(&hashes[..n], true);
+            let mut plain = BlockedBloom::with_capacity(n);
+            for k in &keys[..n] {
+                plain.insert(k.as_bytes());
+            }
+            let ahead = BlockedBloom::from_fnv(&hashes[..n]);
             assert_eq!(plain.blocks, ahead.blocks, "{n} words, asked ahead");
         }
     }
@@ -66920,7 +66002,7 @@ mod threading {
     #[test]
     fn a_reader_takes_a_commit_whole() {
         use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-        let rd = super::Readers::new(false, true);
+        let rd = super::Readers::new(false);
         let key = |i: u64| format!("k{:06}", i % 5000).into_bytes();
         let fill = |mem: &super::MemTable, mut on_commit: Box<dyn FnMut(&super::MemTable) + '_>| {
             let mut i = 0u64;
@@ -67478,7 +66560,7 @@ mod shared_table {
     #[test]
     fn a_writers_state_of_a_freed_table_is_not_taken_for_one_at_its_address() {
         as_records(|| {
-            let rd = Readers::new(false, true);
+            let rd = Readers::new(false);
             let mut l = TableLocal::default();
             let put = |m: &MemTable, l: &mut TableLocal, k: &[u8], v: &[u8]| {
                 assert!(m.write_shared(l, Some(&rd), m.hash(k), k, SharedWrite::Put(v)));
@@ -67522,7 +66604,7 @@ mod shared_table {
     #[test]
     fn a_put_reuses_what_it_replaced_once_no_reader_can_hold_it() {
         let m = shaped(64 << 20, true);
-        let rd = Readers::new(false, true);
+        let rd = Readers::new(false);
         let mut l = TableLocal::default();
         let k = key(1);
         let put = |l: &mut TableLocal, b: usize| {
@@ -67615,7 +66697,7 @@ mod shared_table {
         const PUTS: u64 = 150_000;
         const WRITERS: u64 = 3;
         let m = shaped(256 << 20, true);
-        let rd = Readers::new(false, true);
+        let rd = Readers::new(false);
         let stop = std::sync::atomic::AtomicBool::new(false);
         let uniform = |v: &[u8]| v.iter().all(|&b| b == v[0]);
         std::thread::scope(|s| {
@@ -68507,7 +67589,7 @@ mod put_index {
     #[test]
     fn the_index_population_reaches_every_index_a_table_grows() {
         assert!(Options::default().index_populated, "the default");
-        let rd = Readers::new(false, true);
+        let rd = Readers::new(false);
         for on in [true, false] {
             let opts = Options {
                 index_populated: on,
@@ -68540,7 +67622,7 @@ mod put_index {
     /// fold hashes every key by FNV.
     #[test]
     fn a_folding_table_hashes_one_way_at_both_ends() {
-        let rd = Readers::new(false, true);
+        let rd = Readers::new(false);
         for fold in [true, false] {
             let m = MemTable::new(BlockShape {
                 index_populated: true,
@@ -68588,7 +67670,7 @@ mod put_index {
     /// overwrite appends every put.
     #[test]
     fn a_put_overwrites_a_put_of_its_length_and_appends_anything_else() {
-        let rd = Readers::new(false, true);
+        let rd = Readers::new(false);
         for in_place in [true, false] {
             let m = MemTable::new(BlockShape {
                 index_populated: true,
@@ -68658,7 +67740,7 @@ mod put_index {
     /// would fill the index and probe for a vacant slot for ever.
     #[test]
     fn a_table_of_puts_alone_grows_its_index_at_half_load() {
-        let rd = Readers::new(false, true);
+        let rd = Readers::new(false);
         let m = table();
         let key = |i: u32| format!("put-{i:011}").into_bytes();
         let mut grew = 0;
@@ -68719,7 +67801,7 @@ mod put_index {
         let (ka, kb) = (key(a), key(b));
         assert_ne!(ka, kb);
         assert_eq!(mem_hash(&ka) >> 32, mem_hash(&kb) >> 32, "one tag");
-        let rd = Readers::new(false, true);
+        let rd = Readers::new(false);
         let m = table();
         m.put(mem_hash(&ka), &ka, b"a1", &rd, false);
         m.put(mem_hash(&kb), &kb, b"b1", &rd, false);

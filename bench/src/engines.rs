@@ -651,10 +651,6 @@ pub struct Supdb {
     /// under any other policy, where the engine lends them
     /// (`Options::held_bursts_lend` off). `supdb-heldfiles`.
     heldfiles: bool,
-    /// A flush fsyncs the WAL before its seal whatever the policy, as
-    /// before (`Options::drain_syncs_wal`). `supdb-ingestwalsync`, and
-    /// `supdb-walsync` durable, where every commit synced already.
-    walsync: bool,
     /// A landing far from reads takes its pieces' ranks and bounds as any
     /// landing did (`Options::land_ranks_far`). `supdb-ingestranksfar`,
     /// and `supdb-ranksfar` durable.
@@ -814,11 +810,6 @@ pub struct Supdb {
     /// since its last look (`Options::merge_plan_idle` off).
     /// `supdb-ingestnoidleplan`, and `supdb-noidleplan` durable.
     noidleplan: bool,
-    /// A flush's close composes the trailer on the writer's thread while
-    /// a thread syncs the records (`Options::close_finish_inline`), the
-    /// refuted shape. `supdb-ingestcloseinline`, and `supdb-closeinline`
-    /// durable.
-    closeinline: bool,
     /// The scan phases timed on every scan, as before the clock reads
     /// were gated (`Options::scan_timers`). `supdb-timers`, and
     /// `supdb-ingesttimers` buffered.
@@ -857,10 +848,6 @@ pub struct Supdb {
     /// segments pending (`Options::manifest_pending`). `supdb-manifestpending`,
     /// and `supdb-ingestmanifestpending` buffered.
     manifestpending: bool,
-    /// A flush waiting for its manifest slot's fdatasync, the shape before
-    /// `Options::flush_waits_manifest` was off. `supdb-waitmanifest`, and
-    /// `supdb-ingestwaitmanifest` buffered.
-    waitmanifest: bool,
     /// Segments written in 256 KB pieces (`SegmentOptions::write_piece`),
     /// a quarter of the default's fresh pages for the piece buffer.
     /// `supdb-piece256`, and `supdb-ingestpiece256` buffered.
@@ -878,14 +865,6 @@ pub struct Supdb {
     /// before `Options::direct_derive_keys`. `supdb-keycopies`, and
     /// `supdb-ingestkeycopies` buffered.
     keycopies: bool,
-    /// The finish's slot and Bloom fills placing each key as it is asked
-    /// for, the shape before `SegmentOptions::lookahead`. `supdb-fillplain`,
-    /// and `supdb-ingestfillplain` buffered.
-    fillplain: bool,
-    /// A flush's close with the one fsync at the end, the shape before
-    /// `Options::close_presync`. `supdb-latesync`, and
-    /// `supdb-ingestlatesync` buffered.
-    latesync: bool,
     /// The install of the builder ahead's forms reads each block's bounds
     /// from the partition itself, `Options::ahead_sends_bounds` off.
     /// `supdb-installreads`.
@@ -900,9 +879,6 @@ pub struct Supdb {
     /// samples, its cut left for the build (`Options::settle_lazy_raw` on).
     /// `supdb-settlelazyraw`.
     settlelazyraw: bool,
-    /// A merge's writers syncing behind them every megabyte
-    /// (`Options::merge_sync_ahead` 1 MB). `supdb-mergesync1m`.
-    mergesync1m: bool,
     /// The hot-raw policy's way back attaching the form file at the look
     /// that decides it, its pages unasked (`Options::zpages_hot_back_ask`
     /// off). `supdb-zbacknow`.
@@ -929,30 +905,13 @@ pub struct Supdb {
     /// A flush over writes no sync has covered pays the sync it owes
     /// beside its seal and is answered at the seal's readable landing
     /// (`Options::drain_syncs_beside`), `None` for the engine's default:
-    /// `supdb-ingestsyncbeside` and `supdb-syncbeside` pin it on, and
-    /// `supdb-ingestsyncafter` is the buffered drain that waits for its
-    /// slot, the shape before.
+    /// `supdb-ingestsyncbeside` and `supdb-syncbeside` pin it on.
     syncbeside: Option<bool>,
     /// A direct run's append and commit without the per-record work the
     /// records no longer need (`Options::direct_lean_append`), `None` for
     /// the engine's default: `supdb-directfull` and
     /// `supdb-ingestdirectfull` are the walk, the shape before.
     directlean: Option<bool>,
-    /// A drain's close of a synced direct run on the writer up to the
-    /// segment being readable (`Options::close_readable_inline`), `None`
-    /// for the engine's default: `supdb-closeseal` and
-    /// `supdb-ingestcloseseal` leave it to the seal thread.
-    closereadable: Option<bool>,
-    /// A seal's Bloom composed only where it may be named a piece
-    /// (`Options::bloom_pieces_only`), `None` for the engine's default:
-    /// `supdb-bloomalways` and `supdb-ingestbloomalways` compose it for
-    /// every seal.
-    bloompieces: Option<bool>,
-    /// A landing's empty live table made only where the table it retires
-    /// is still live (`Options::land_fresh_lazy`), `None` for the
-    /// engine's default: `supdb-landfresh` and `supdb-ingestlandfresh`
-    /// make it at every landing that retires a table.
-    landfresh: Option<bool>,
     /// A run of ordered ingest begun in a file made ahead of it
     /// (`Options::run_spare`), `None` for the engine's default:
     /// `supdb-runcreate` and `supdb-ingestruncreate` make the file at the
@@ -1023,12 +982,6 @@ pub struct Supdb {
     /// piece, or none for the engine's own, which leaves them for the
     /// partition merge. `supdb-tier`.
     tier: Option<usize>,
-    /// The scan snapshot carries each unsealed key's chain, and a block
-    /// the runs cover is walked rather than copied. `supdb-runs`.
-    runs: bool,
-    /// The run keeper beside the runs: a thread at idle priority keeps
-    /// the published snapshot current from the commits. `supdb-keeper`.
-    keeper: bool,
     /// Whether a publish starts the builder and a commit installs its
     /// forms. `supdb-aheadpub`.
     aheadpub: bool,
@@ -1045,23 +998,12 @@ pub struct Supdb {
     /// The merge trigger this arm pins, or none for the engine's own.
     /// `supdb-l0`.
     l0: Option<usize>,
-    /// The writer's operations pin nothing and hold no state, as before
-    /// `Options::writer_pins`. `supdb-nopin`.
-    nopin: bool,
     /// The sweep fences for the pins and the pin does not
     /// (`Options::asym_pins`). `supdb-asympin`.
     asympin: bool,
-    /// The segment writer leaves every piece dirty and unsynced until the
-    /// closing fsync, as before `SegmentOptions::early_writeback` and
-    /// `sync_ahead`. `supdb-latewb`, and `supdb-ingestlatewb` buffered.
-    latewb: bool,
     /// The segment work driven inline by the writer, as before
     /// `Options::publish_in_background`. `supdb-inlinemaint`.
     inlinemaint: bool,
-    /// A drain landing its lone piece and promoting it under a second
-    /// manifest, as before `Options::drain_names_partition`:
-    /// `supdb-ingestdrainpromote`.
-    drainpromote: bool,
     /// A manifest publish that renames over the old manifest and frees it
     /// on the path, as before `Options::manifest_spare`. `supdb-manifestfree`,
     /// and `supdb-ingestmanifestfree` buffered.
@@ -1074,10 +1016,6 @@ pub struct Supdb {
     /// of its values (`Options::direct_table_refs`). `supdb-refvals`, and
     /// `supdb-ingestrefvals` buffered.
     refvals: bool,
-    /// The key section's checksum row hashed at the close from the file,
-    /// as before `SegmentOptions::row_on_write`. `supdb-rowatclose`, and
-    /// `supdb-ingestrowatclose` buffered.
-    rowatclose: bool,
     /// A piece's keys ranked over the partition's records, as before
     /// `Options::piece_ranks_by_heads`. `supdb-rankrecords`, and
     /// `supdb-ingestrankrecords` buffered.
@@ -1133,10 +1071,6 @@ pub struct Supdb {
     /// under the median partition's (`Options::zpages_hot_cold_back` on):
     /// `supdb-zhotcoldback`.
     zhotcoldback: bool,
-    /// The sweep at an operation's end walking the reader table at every
-    /// end a pin holds it, the shape before the sweep remembered the pin
-    /// (`Options::sweep_remembers_pin` off): `supdb-sweepwalks`.
-    sweepwalks: bool,
     /// The hot-raw policy's skew bar relaxed to the median where the
     /// candidate fits the room (`Options::zpages_hot_skew_room` on):
     /// `supdb-zhotskewroom`.
@@ -1698,10 +1632,6 @@ struct Policy {
     /// under any other policy, where the engine lends them
     /// (`Options::held_bursts_lend` off). `supdb-heldfiles`.
     heldfiles: bool,
-    /// A flush fsyncs the WAL before its seal whatever the policy, as
-    /// before (`Options::drain_syncs_wal`). `supdb-ingestwalsync`, and
-    /// `supdb-walsync` durable, where every commit synced already.
-    walsync: bool,
     /// A landing far from reads takes its pieces' ranks and bounds as any
     /// landing did (`Options::land_ranks_far`). `supdb-ingestranksfar`,
     /// and `supdb-ranksfar` durable.
@@ -1861,11 +1791,6 @@ struct Policy {
     /// since its last look (`Options::merge_plan_idle` off).
     /// `supdb-ingestnoidleplan`, and `supdb-noidleplan` durable.
     noidleplan: bool,
-    /// A flush's close composes the trailer on the writer's thread while
-    /// a thread syncs the records (`Options::close_finish_inline`), the
-    /// refuted shape. `supdb-ingestcloseinline`, and `supdb-closeinline`
-    /// durable.
-    closeinline: bool,
     /// The scan phases timed on every scan, as before the clock reads
     /// were gated (`Options::scan_timers`). `supdb-timers`, and
     /// `supdb-ingesttimers` buffered.
@@ -1904,10 +1829,6 @@ struct Policy {
     /// segments pending (`Options::manifest_pending`). `supdb-manifestpending`,
     /// and `supdb-ingestmanifestpending` buffered.
     manifestpending: bool,
-    /// A flush waiting for its manifest slot's fdatasync, the shape before
-    /// `Options::flush_waits_manifest` was off. `supdb-waitmanifest`, and
-    /// `supdb-ingestwaitmanifest` buffered.
-    waitmanifest: bool,
     /// Segments written in 256 KB pieces (`SegmentOptions::write_piece`),
     /// a quarter of the default's fresh pages for the piece buffer.
     /// `supdb-piece256`, and `supdb-ingestpiece256` buffered.
@@ -1925,14 +1846,6 @@ struct Policy {
     /// before `Options::direct_derive_keys`. `supdb-keycopies`, and
     /// `supdb-ingestkeycopies` buffered.
     keycopies: bool,
-    /// The finish's slot and Bloom fills placing each key as it is asked
-    /// for, the shape before `SegmentOptions::lookahead`. `supdb-fillplain`,
-    /// and `supdb-ingestfillplain` buffered.
-    fillplain: bool,
-    /// A flush's close with the one fsync at the end, the shape before
-    /// `Options::close_presync`. `supdb-latesync`, and
-    /// `supdb-ingestlatesync` buffered.
-    latesync: bool,
     /// The install of the builder ahead's forms reads each block's bounds
     /// from the partition itself, `Options::ahead_sends_bounds` off.
     /// `supdb-installreads`.
@@ -1947,9 +1860,6 @@ struct Policy {
     /// samples, its cut left for the build (`Options::settle_lazy_raw` on).
     /// `supdb-settlelazyraw`.
     settlelazyraw: bool,
-    /// A merge's writers syncing behind them every megabyte
-    /// (`Options::merge_sync_ahead` 1 MB). `supdb-mergesync1m`.
-    mergesync1m: bool,
     /// The hot-raw policy's way back attaching the form file at the look
     /// that decides it, its pages unasked (`Options::zpages_hot_back_ask`
     /// off). `supdb-zbacknow`.
@@ -1976,30 +1886,13 @@ struct Policy {
     /// A flush over writes no sync has covered pays the sync it owes
     /// beside its seal and is answered at the seal's readable landing
     /// (`Options::drain_syncs_beside`), `None` for the engine's default:
-    /// `supdb-ingestsyncbeside` and `supdb-syncbeside` pin it on, and
-    /// `supdb-ingestsyncafter` is the buffered drain that waits for its
-    /// slot, the shape before.
+    /// `supdb-ingestsyncbeside` and `supdb-syncbeside` pin it on.
     syncbeside: Option<bool>,
     /// A direct run's append and commit without the per-record work the
     /// records no longer need (`Options::direct_lean_append`), `None` for
     /// the engine's default: `supdb-directfull` and
     /// `supdb-ingestdirectfull` are the walk, the shape before.
     directlean: Option<bool>,
-    /// A drain's close of a synced direct run on the writer up to the
-    /// segment being readable (`Options::close_readable_inline`), `None`
-    /// for the engine's default: `supdb-closeseal` and
-    /// `supdb-ingestcloseseal` leave it to the seal thread.
-    closereadable: Option<bool>,
-    /// A seal's Bloom composed only where it may be named a piece
-    /// (`Options::bloom_pieces_only`), `None` for the engine's default:
-    /// `supdb-bloomalways` and `supdb-ingestbloomalways` compose it for
-    /// every seal.
-    bloompieces: Option<bool>,
-    /// A landing's empty live table made only where the table it retires
-    /// is still live (`Options::land_fresh_lazy`), `None` for the
-    /// engine's default: `supdb-landfresh` and `supdb-ingestlandfresh`
-    /// make it at every landing that retires a table.
-    landfresh: Option<bool>,
     /// A run of ordered ingest begun in a file made ahead of it
     /// (`Options::run_spare`), `None` for the engine's default:
     /// `supdb-runcreate` and `supdb-ingestruncreate` make the file at the
@@ -2070,12 +1963,6 @@ struct Policy {
     /// piece, or none for the engine's own, which leaves them for the
     /// partition merge. `supdb-tier`.
     tier: Option<usize>,
-    /// The scan snapshot carries each unsealed key's chain, and a block
-    /// the runs cover is walked rather than copied. `supdb-runs`.
-    runs: bool,
-    /// The run keeper beside the runs: a thread at idle priority keeps
-    /// the published snapshot current from the commits. `supdb-keeper`.
-    keeper: bool,
     /// Whether a publish starts the builder and a commit installs its
     /// forms. `supdb-aheadpub`.
     aheadpub: bool,
@@ -2091,23 +1978,12 @@ struct Policy {
     /// The merge trigger this arm pins, or none for the engine's own.
     /// `supdb-l0`.
     l0: Option<usize>,
-    /// The writer's operations pin nothing and hold no state, as before
-    /// `Options::writer_pins`. `supdb-nopin`.
-    nopin: bool,
     /// The sweep fences for the pins and the pin does not
     /// (`Options::asym_pins`). `supdb-asympin`.
     asympin: bool,
-    /// The segment writer leaves every piece dirty and unsynced until the
-    /// closing fsync, as before `SegmentOptions::early_writeback` and
-    /// `sync_ahead`. `supdb-latewb`, and `supdb-ingestlatewb` buffered.
-    latewb: bool,
     /// The segment work driven inline by the writer, as before
     /// `Options::publish_in_background`. `supdb-inlinemaint`.
     inlinemaint: bool,
-    /// A drain landing its lone piece and promoting it under a second
-    /// manifest, as before `Options::drain_names_partition`:
-    /// `supdb-ingestdrainpromote`.
-    drainpromote: bool,
     /// A manifest publish that renames over the old manifest and frees it
     /// on the path, as before `Options::manifest_spare`. `supdb-manifestfree`,
     /// and `supdb-ingestmanifestfree` buffered.
@@ -2120,10 +1996,6 @@ struct Policy {
     /// of its values (`Options::direct_table_refs`). `supdb-refvals`, and
     /// `supdb-ingestrefvals` buffered.
     refvals: bool,
-    /// The key section's checksum row hashed at the close from the file,
-    /// as before `SegmentOptions::row_on_write`. `supdb-rowatclose`, and
-    /// `supdb-ingestrowatclose` buffered.
-    rowatclose: bool,
     /// A piece's keys ranked over the partition's records, as before
     /// `Options::piece_ranks_by_heads`. `supdb-rankrecords`, and
     /// `supdb-ingestrankrecords` buffered.
@@ -2170,8 +2042,6 @@ struct Policy {
     zseekseed: bool,
     /// The cold way back: `supdb-zhotcoldback`.
     zhotcoldback: bool,
-    /// The reader table walked at every end: `supdb-sweepwalks`.
-    sweepwalks: bool,
     /// The skew bar relaxed where the room fits: `supdb-zhotskewroom`.
     zhotskewroom: bool,
     /// The room's bar under a margin: `supdb-zhotskewroomhyst`.
@@ -2507,19 +2377,14 @@ impl Default for Policy {
             settle: false,
             sealcap: None,
             l0: None,
-            nopin: false,
             asympin: false,
-            latewb: false,
             inlinemaint: false,
-            drainpromote: false,
             manifestfree: false,
             oidxsync: false,
             refvals: false,
-            rowatclose: false,
             paced: false,
             pacelends: false,
             heldfiles: false,
-            walsync: false,
             ranksfar: false,
             rankswhole: false,
             mergerecordkeys: false,
@@ -2559,7 +2424,6 @@ impl Default for Policy {
             zhotstarts: None,
             noland: false,
             noidleplan: false,
-            closeinline: false,
             timers: false,
             settlefar: false,
             tofit: false,
@@ -2568,18 +2432,14 @@ impl Default for Policy {
             nosweep: false,
             manifestrename: false,
             manifestpending: false,
-            waitmanifest: false,
             piece256: false,
             recordsteps: false,
             copyvals: false,
             keycopies: false,
-            fillplain: false,
-            latesync: false,
             installreads: false,
             noabandon: false,
             passyield: false,
             settlelazyraw: false,
-            mergesync1m: false,
             zbacknow: false,
             rewarmtrim: false,
             zrewarmturn: None,
@@ -2587,9 +2447,6 @@ impl Default for Policy {
             drainreadable: None,
             syncbeside: None,
             directlean: None,
-            closereadable: None,
-            bloompieces: None,
-            landfresh: None,
             runspare: None,
             formsoffbuilt: None,
             formson: false,
@@ -2623,7 +2480,6 @@ impl Default for Policy {
             zhotfillquiet: false,
             zseekseed: false,
             zhotcoldback: false,
-            sweepwalks: false,
             zhotskewroom: false,
             zhotskewroomhyst: false,
             aheadflat: false,
@@ -2722,8 +2578,6 @@ impl Default for Policy {
             settleall: false,
             upkeep: None,
             tier: None,
-            runs: false,
-            keeper: false,
             aheadpub: false,
             leave: false,
         }
@@ -3614,19 +3468,6 @@ impl Supdb {
             Policy {
                 zhotcoldback: true,
                 znohotfill: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` whose sweep at an operation's end walks the reader table at
-    /// every end a pin holds it (`Options::sweep_remembers_pin` off): the
-    /// shape before the sweep remembered the pin.
-    pub fn create_sweepwalks(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                sweepwalks: true,
                 ..Policy::default()
             },
         )
@@ -4536,29 +4377,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb` with the piece merge on at three pieces, so a range's
-    /// pieces fold into one beside the partition merge: what prices it.
-    pub fn create_runs(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                runs: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    pub fn create_keeper(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                runs: true,
-                keeper: true,
-                ..Policy::default()
-            },
-        )
-    }
-
     pub fn create_tier(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
             path,
@@ -4849,49 +4667,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb` with the writer's operations pinning nothing, as before
-    /// `Options::writer_pins`, and so with the segment work inline, since
-    /// an unpinned writer must be the one publisher: against
-    /// `supdb-inlinemaint` it prices the pins alone.
-    pub fn create_nopin(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                nopin: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` with the segment writer leaving every piece dirty and
-    /// unsynced until the closing fsync (`SegmentOptions::early_writeback`
-    /// off and `sync_ahead` zero): against `supdb` it prices the writeback
-    /// the writer starts early and the syncs its thread makes behind it.
-    pub fn create_latewb(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                latewb: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` whose drain lands its lone piece and promotes it
-    /// under a second manifest, as before `Options::drain_names_partition`:
-    /// against `supdb-ingest` it prices naming the partition at the close.
-    pub fn create_ingest_drainpromote(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                drainpromote: true,
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb` whose manifest publish frees the old manifest on its path,
     /// as before `Options::manifest_spare`: against `supdb` it prices the
     /// spare link and the deferred unlink.
@@ -4972,32 +4747,6 @@ impl Supdb {
         )
     }
 
-    /// The checksum row hashed at the close from the file rather than on
-    /// the writer as the bytes are buffered (`SegmentOptions::row_on_write`):
-    /// against `supdb` it prices the read-back on the drain's path.
-    pub fn create_rowatclose(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                rowatclose: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` hashing the row at the close, as `supdb-rowatclose`.
-    pub fn create_ingest_rowatclose(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                rowatclose: true,
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb-ingest` with the batches of a burst after its first lent to
     /// the upkeep thread and held for until it has filed each
     /// (`Options::upkeep_pace_pct` at one), where the engine files them
@@ -5024,34 +4773,6 @@ impl Supdb {
                 durable: false,
                 paced: true,
                 pacelends: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` whose flush fsyncs the WAL before its seal, as before. Its
-    /// commits sync, so the log holds nothing to sync at a flush: against
-    /// `supdb` it is a null pairing.
-    pub fn create_walsync(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                walsync: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` whose flush fsyncs the WAL before its seal, as
-    /// before a buffered drain was answered behind its slot instead:
-    /// against `supdb-ingest` it prices that fdatasync on the drain.
-    pub fn create_ingest_walsync(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                walsync: true,
                 ..Policy::default()
             },
         )
@@ -5323,35 +5044,6 @@ impl Supdb {
                 partition: false,
                 durable: false,
                 boundarytop: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` whose flush composes the trailer on the writer's thread
-    /// while a thread syncs the records: against `supdb` it prices the
-    /// finish on the writer, which read slower, since the trailer's write
-    /// waits for the records' sync on either thread.
-    pub fn create_closeinline(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                closeinline: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` whose flush composes the trailer on the writer's
-    /// thread while a thread syncs the records: against `supdb-ingest` it
-    /// prices the finish on the writer, which read slower.
-    pub fn create_ingest_closeinline(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                closeinline: true,
                 ..Policy::default()
             },
         )
@@ -5963,43 +5655,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb` with the finish's slot and Bloom fills placing each key as
-    /// it is asked for, the shape before `SegmentOptions::lookahead`.
-    pub fn create_fillplain(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                fillplain: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` as `supdb-fillplain`.
-    pub fn create_ingest_fillplain(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                fillplain: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` with a flush's close making the one fsync at the end, the
-    /// shape before `Options::close_presync`.
-    pub fn create_latesync(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                latesync: true,
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb` with the install of the builder ahead's forms reading
     /// each block's bounds itself.
     pub fn create_installreads(path: &Path) -> Res<Supdb> {
@@ -6042,18 +5697,6 @@ impl Supdb {
             path,
             Policy {
                 settlelazyraw: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` whose merges' writers sync behind them every megabyte
-    /// (`Options::merge_sync_ahead` 1 MB).
-    pub fn create_mergesync1m(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                mergesync1m: true,
                 ..Policy::default()
             },
         )
@@ -6131,8 +5774,8 @@ impl Supdb {
     /// `supdb` whose flush pays the sync it owes beside its seal and is
     /// answered at the seal's readable landing, the option pinned on
     /// (`Options::drain_syncs_beside`, the engine's default): a durable
-    /// store owes nothing, so against `supdb-syncafter` it prices the
-    /// option's cost where it does nothing. `supdb-syncbeside`.
+    /// store owes nothing, so it prices the option's cost where it does
+    /// nothing. `supdb-syncbeside`.
     pub fn create_syncbeside(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
             path,
@@ -6160,34 +5803,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb` whose drain never pays a sync beside its seal
-    /// (`Options::drain_syncs_beside` off), the shape before.
-    /// `supdb-syncafter`.
-    pub fn create_syncafter(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                syncbeside: Some(false),
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` whose buffered drain waits for its slot's fdatasync
-    /// (`Options::drain_syncs_beside` off), the shape before.
-    /// `supdb-ingestsyncafter`.
-    pub fn create_ingest_syncafter(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                syncbeside: Some(false),
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb` whose direct runs walk every record of a batch at the
     /// commit and take the memtable hash of every key
     /// (`Options::direct_lean_append` off), the shape before.
@@ -6197,84 +5812,6 @@ impl Supdb {
             path,
             Policy {
                 directlean: Some(false),
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` whose drain leaves a direct run's close to the seal thread
-    /// (`Options::close_readable_inline` off), the shape before.
-    /// `supdb-closeseal`.
-    pub fn create_closeseal(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                closereadable: Some(false),
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` as `supdb-closeseal`. `supdb-ingestcloseseal`.
-    pub fn create_ingest_closeseal(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                closereadable: Some(false),
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` whose every seal composes the Bloom a piece's open takes
-    /// (`Options::bloom_pieces_only` off), the shape before.
-    /// `supdb-bloomalways`.
-    pub fn create_bloomalways(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                bloompieces: Some(false),
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` as `supdb-bloomalways`. `supdb-ingestbloomalways`.
-    pub fn create_ingest_bloomalways(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                bloompieces: Some(false),
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` whose every landing that retires a table makes an empty
-    /// live one, installed or not (`Options::land_fresh_lazy` off), the
-    /// shape before. `supdb-landfresh`.
-    pub fn create_landfresh(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                landfresh: Some(false),
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` as `supdb-landfresh`. `supdb-ingestlandfresh`.
-    pub fn create_ingest_landfresh(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                landfresh: Some(false),
                 ..Policy::default()
             },
         )
@@ -6510,19 +6047,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb-ingest` as `supdb-latesync`.
-    pub fn create_ingest_latesync(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                latesync: true,
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb` with a direct run's record stream kept whole in its arena,
     /// the shape before `Options::direct_recycle`.
     pub fn create_norecycle(path: &Path) -> Res<Supdb> {
@@ -6648,31 +6172,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb` with a flush waiting for its manifest slot's fdatasync, the
-    /// shape before `Options::flush_waits_manifest` was off.
-    pub fn create_waitmanifest(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                waitmanifest: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` as `supdb-waitmanifest`.
-    pub fn create_ingest_waitmanifest(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                waitmanifest: true,
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb` ranking a piece's keys over the partition's records, as
     /// before `Options::piece_ranks_by_heads`: against `supdb` it prices
     /// the ranking over the index's heads, on the segment work's thread.
@@ -6694,20 +6193,6 @@ impl Supdb {
                 partition: false,
                 durable: false,
                 rankrecords: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` with the closing fsync writing everything, as
-    /// `supdb-latewb`.
-    pub fn create_ingest_latewb(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                latewb: true,
                 ..Policy::default()
             },
         )
@@ -7376,19 +6861,14 @@ impl Supdb {
             settle,
             sealcap,
             l0,
-            nopin,
             asympin,
-            latewb,
             inlinemaint,
-            drainpromote,
             manifestfree,
             oidxsync,
             refvals,
-            rowatclose,
             paced,
             pacelends,
             heldfiles,
-            walsync,
             ranksfar,
             rankswhole,
             mergerecordkeys,
@@ -7428,7 +6908,6 @@ impl Supdb {
             zhotstarts,
             noland,
             noidleplan,
-            closeinline,
             timers,
             settlefar,
             tofit,
@@ -7437,18 +6916,14 @@ impl Supdb {
             nosweep,
             manifestrename,
             manifestpending,
-            waitmanifest,
             piece256,
             recordsteps,
             copyvals,
             keycopies,
-            fillplain,
-            latesync,
             installreads,
             noabandon,
             passyield,
             settlelazyraw,
-            mergesync1m,
             zbacknow,
             rewarmtrim,
             zrewarmturn,
@@ -7456,9 +6931,6 @@ impl Supdb {
             drainreadable,
             syncbeside,
             directlean,
-            closereadable,
-            bloompieces,
-            landfresh,
             runspare,
             formsoffbuilt,
             formson,
@@ -7490,8 +6962,6 @@ impl Supdb {
             settleall,
             upkeep,
             tier,
-            runs,
-            keeper,
             aheadpub,
             leave,
             rotate,
@@ -7508,7 +6978,6 @@ impl Supdb {
             zhotfillquiet,
             zseekseed,
             zhotcoldback,
-            sweepwalks,
             zhotskewroom,
             zhotskewroomhyst,
             aheadflat,
@@ -7612,12 +7081,6 @@ impl Supdb {
             segment: supdb::SegmentOptions {
                 checksums: false,
                 compact_records: !fullrec,
-                early_writeback: !latewb,
-                sync_ahead: if latewb {
-                    0
-                } else {
-                    supdb::SegmentOptions::default().sync_ahead
-                },
                 write_piece: if pmd {
                     2 << 20
                 } else if piece256 {
@@ -7625,8 +7088,6 @@ impl Supdb {
                 } else {
                     supdb::SegmentOptions::default().write_piece
                 },
-                row_on_write: !rowatclose,
-                lookahead: !fillplain,
                 ..Default::default()
             },
             // The engine's own defaults: 32 MB seals over 64 MB partitions,
@@ -7690,7 +7151,6 @@ impl Supdb {
             // afresh at every publish as it was.
             forms_carry: carry,
             freeze_settles: settlefreeze,
-            drain_names_partition: !drainpromote,
             manifest_spare: !manifestfree,
             ord_durable: oidxsync,
             direct_table_refs: refvals,
@@ -7726,7 +7186,6 @@ impl Supdb {
             },
             upkeep_pace_holds: !pacelends,
             held_bursts_lend: !heldfiles,
-            drain_syncs_wal: walsync,
             land_ranks_far: ranksfar,
             piece_ranks_whole: rankswhole,
             merge_keys_by_heads: !mergerecordkeys,
@@ -7806,7 +7265,6 @@ impl Supdb {
             zpages_bulk_steps: !zbulksearch,
             promote_starts: zhotstarts.unwrap_or(supdb::Options::default().promote_starts),
             merge_plan_idle: !noidleplan,
-            close_finish_inline: closeinline,
             forms_settle_far: settlefar,
             forms_to_fit: tofit,
             forms_trim_bytes: if notrim {
@@ -7818,13 +7276,10 @@ impl Supdb {
             forms_fit_sweep: !nosweep,
             manifest_slots: !manifestrename,
             manifest_pending: manifestpending,
-            flush_waits_manifest: waitmanifest,
-            close_presync: !latesync,
             ahead_sends_bounds: !installreads,
             upkeep_abandons: !noabandon,
             upkeep_yields: passyield,
             settle_lazy_raw: settlelazyraw,
-            merge_sync_ahead: if mergesync1m { 1 << 20 } else { 0 },
             zpages_hot_back_ask: !zbacknow,
             zpages_rewarm_trims: rewarmtrim,
             zpages_rewarm_every_turn: zrewarmturn
@@ -7834,10 +7289,6 @@ impl Supdb {
                 .unwrap_or(supdb::Options::default().drain_answers_readable),
             drain_syncs_beside: syncbeside.unwrap_or(supdb::Options::default().drain_syncs_beside),
             direct_lean_append: directlean.unwrap_or(supdb::Options::default().direct_lean_append),
-            close_readable_inline: closereadable
-                .unwrap_or(supdb::Options::default().close_readable_inline),
-            bloom_pieces_only: bloompieces.unwrap_or(supdb::Options::default().bloom_pieces_only),
-            land_fresh_lazy: landfresh.unwrap_or(supdb::Options::default().land_fresh_lazy),
             run_spare: runspare.unwrap_or(supdb::Options::default().run_spare),
             scan_forms_off_counts_built: formsoffbuilt
                 .unwrap_or(supdb::Options::default().scan_forms_off_counts_built),
@@ -7874,8 +7325,6 @@ impl Supdb {
             // The pieces over a range merged into one piece beside the
             // partition merge, or left for it as the engine has it.
             tier_pieces: tier.unwrap_or(supdb::Options::default().tier_pieces),
-            snapshot_runs: runs,
-            snapshot_keeper: keeper,
             // The builder started by a publish and installed by a commit,
             // or started by a scan as it is.
             build_ahead_on_publish: aheadpub,
@@ -7889,7 +7338,6 @@ impl Supdb {
             // cannot hold the whole of a store smaller than the floor.
             seal_max_pct: sealcap.unwrap_or(base_seal_max_pct),
             l0_trigger: l0.unwrap_or(supdb::Options::default().l0_trigger),
-            writer_pins: !nopin,
             asym_pins: asympin,
             point_via_ord: ordread,
             // The second form forced on for the arm that prices it, and
@@ -7948,7 +7396,6 @@ impl Supdb {
             zpages_hot_fill_quiet: zhotfillquiet,
             zpages_seek_seeds: zseekseed,
             zpages_hot_cold_back: zhotcoldback,
-            sweep_remembers_pin: !sweepwalks,
             zpages_hot_skew_room: zhotskewroom || zhotskewroomhyst,
             zpages_hot_room_margin_pct: if zhotskewroomhyst { 5 } else { 0 },
             merge_ahead_shares: !aheadflat,
@@ -8044,7 +7491,7 @@ impl Supdb {
             },
             // Unpinned, the writer must be the one publisher, as it was
             // when the pins were priced: the store refuses the pair.
-            publish_in_background: !(inlinemaint || nopin),
+            publish_in_background: !inlinemaint,
             adaptive_shape: shape,
             seal_rotates_wal: rotate,
             seal_idle: idle,
@@ -8161,19 +7608,14 @@ impl Supdb {
             settle,
             sealcap,
             l0,
-            nopin,
             asympin,
-            latewb,
             inlinemaint,
-            drainpromote,
             manifestfree,
             oidxsync,
             refvals,
-            rowatclose,
             paced,
             pacelends,
             heldfiles,
-            walsync,
             ranksfar,
             rankswhole,
             mergerecordkeys,
@@ -8213,7 +7655,6 @@ impl Supdb {
             zhotstarts,
             noland,
             noidleplan,
-            closeinline,
             timers,
             settlefar,
             tofit,
@@ -8222,18 +7663,14 @@ impl Supdb {
             nosweep,
             manifestrename,
             manifestpending,
-            waitmanifest,
             piece256,
             recordsteps,
             copyvals,
             keycopies,
-            fillplain,
-            latesync,
             installreads,
             noabandon,
             passyield,
             settlelazyraw,
-            mergesync1m,
             zbacknow,
             rewarmtrim,
             zrewarmturn,
@@ -8241,9 +7678,6 @@ impl Supdb {
             drainreadable,
             syncbeside,
             directlean,
-            closereadable,
-            bloompieces,
-            landfresh,
             runspare,
             formsoffbuilt,
             formson,
@@ -8275,8 +7709,6 @@ impl Supdb {
             settleall,
             upkeep,
             tier,
-            runs,
-            keeper,
             aheadpub,
             leave,
             rotate,
@@ -8293,7 +7725,6 @@ impl Supdb {
             zhotfillquiet,
             zseekseed,
             zhotcoldback,
-            sweepwalks,
             zhotskewroom,
             zhotskewroomhyst,
             aheadflat,
@@ -8913,9 +8344,6 @@ impl Engine for Supdb {
         if self.zhotcoldback {
             return "supdb-zhotcoldback";
         }
-        if self.sweepwalks {
-            return "supdb-sweepwalks";
-        }
         if self.zhotskewroom {
             return "supdb-zhotskewroom";
         }
@@ -9124,12 +8552,6 @@ impl Engine for Supdb {
         if self.tier.is_some_and(|t| t > 0) {
             return "supdb-tier";
         }
-        if self.keeper {
-            return "supdb-keeper";
-        }
-        if self.runs {
-            return "supdb-runs";
-        }
         if self.aheadpub {
             return "supdb-aheadpub";
         }
@@ -9156,21 +8578,8 @@ impl Engine for Supdb {
         if self.l0.is_some() {
             return "supdb-l0";
         }
-        if self.nopin {
-            return "supdb-nopin";
-        }
         if self.asympin {
             return "supdb-asympin";
-        }
-        if self.latewb {
-            return if self.partition {
-                "supdb-latewb"
-            } else {
-                "supdb-ingestlatewb"
-            };
-        }
-        if self.drainpromote {
-            return "supdb-ingestdrainpromote";
         }
         if self.manifestfree {
             return if self.partition {
@@ -9191,13 +8600,6 @@ impl Engine for Supdb {
                 "supdb-refvals"
             } else {
                 "supdb-ingestrefvals"
-            };
-        }
-        if self.rowatclose {
-            return if self.partition {
-                "supdb-rowatclose"
-            } else {
-                "supdb-ingestrowatclose"
             };
         }
         if self.pacelends {
@@ -9269,13 +8671,6 @@ impl Engine for Supdb {
                 "supdb-settlebuildsfiled"
             } else {
                 "supdb-ingestsettlebuildsfiled"
-            };
-        }
-        if self.walsync {
-            return if self.partition {
-                "supdb-walsync"
-            } else {
-                "supdb-ingestwalsync"
             };
         }
         if self.ranksfar {
@@ -9489,13 +8884,6 @@ impl Engine for Supdb {
                 "supdb-ingestnoidleplan"
             };
         }
-        if self.closeinline {
-            return if self.partition {
-                "supdb-closeinline"
-            } else {
-                "supdb-ingestcloseinline"
-            };
-        }
         if self.timers {
             return if self.partition {
                 "supdb-timers"
@@ -9559,20 +8947,6 @@ impl Engine for Supdb {
                 "supdb-ingestkeycopies"
             };
         }
-        if self.fillplain {
-            return if self.partition {
-                "supdb-fillplain"
-            } else {
-                "supdb-ingestfillplain"
-            };
-        }
-        if self.latesync {
-            return if self.partition {
-                "supdb-latesync"
-            } else {
-                "supdb-ingestlatesync"
-            };
-        }
         if self.installreads {
             return "supdb-installreads";
         }
@@ -9584,9 +8958,6 @@ impl Engine for Supdb {
         }
         if self.settlelazyraw {
             return "supdb-settlelazyraw";
-        }
-        if self.mergesync1m {
-            return "supdb-mergesync1m";
         }
         if self.zbacknow {
             return "supdb-zbacknow";
@@ -9619,39 +8990,11 @@ impl Engine for Supdb {
                 "supdb-ingestsyncbeside"
             };
         }
-        if self.syncbeside == Some(false) {
-            return if self.partition {
-                "supdb-syncafter"
-            } else {
-                "supdb-ingestsyncafter"
-            };
-        }
         if self.directlean == Some(false) {
             return if self.partition {
                 "supdb-directfull"
             } else {
                 "supdb-ingestdirectfull"
-            };
-        }
-        if self.closereadable == Some(false) {
-            return if self.partition {
-                "supdb-closeseal"
-            } else {
-                "supdb-ingestcloseseal"
-            };
-        }
-        if self.bloompieces == Some(false) {
-            return if self.partition {
-                "supdb-bloomalways"
-            } else {
-                "supdb-ingestbloomalways"
-            };
-        }
-        if self.landfresh == Some(false) {
-            return if self.partition {
-                "supdb-landfresh"
-            } else {
-                "supdb-ingestlandfresh"
             };
         }
         if self.runspare == Some(false) {
@@ -9727,13 +9070,6 @@ impl Engine for Supdb {
                 "supdb-fatentries"
             } else {
                 "supdb-ingestfatentries"
-            };
-        }
-        if self.waitmanifest {
-            return if self.partition {
-                "supdb-waitmanifest"
-            } else {
-                "supdb-ingestwaitmanifest"
             };
         }
         if self.rankrecords {
@@ -10111,7 +9447,7 @@ impl Engine for Supdb {
             ("hot_starts", hs[0] as f64),
             ("hot_copy_starts", hs[1] as f64),
             // The sweeps answered from the remembered pin without a walk
-            // of the reader table (`Options::sweep_remembers_pin`).
+            // of the reader table (`Readers::oldest_for`).
             ("sweep_shortcuts", db.sweep_shortcuts() as f64),
             // The groups the walks decoded into their cursors' own buffers
             // (`Options::zpages_walk_owns_decodes`), over every form file.
@@ -12133,8 +11469,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-settleall"
         | "supdb-inline"
         | "supdb-tier"
-        | "supdb-runs"
-        | "supdb-keeper"
         | "supdb-aheadpub"
         | "supdb-nosnap"
         | "supdb-noadvice"
@@ -12216,15 +11550,11 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-nocacheautozpageseager"
         | "supdb-cache256"
         | "supdb-l0"
-        | "supdb-nopin"
         | "supdb-asympin"
-        | "supdb-latewb"
         | "supdb-manifestfree"
         | "supdb-oidxsync"
         | "supdb-refvals"
-        | "supdb-rowatclose"
         | "supdb-settlelate"
-        | "supdb-walsync"
         | "supdb-ranksfar"
         | "supdb-rankswhole"
         | "supdb-mergerecordkeys"
@@ -12271,7 +11601,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-zmemoplain"
         | "supdb-noland"
         | "supdb-noidleplan"
-        | "supdb-closeinline"
         | "supdb-timers"
         | "supdb-settlefar"
         | "supdb-tofit"
@@ -12285,13 +11614,10 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-recordsteps"
         | "supdb-copyvals"
         | "supdb-keycopies"
-        | "supdb-fillplain"
-        | "supdb-latesync"
         | "supdb-installreads"
         | "supdb-noabandon"
         | "supdb-passyield"
         | "supdb-settlelazyraw"
-        | "supdb-mergesync1m"
         | "supdb-zbacknow"
         | "supdb-rewarmtrim"
         | "supdb-zrewarmturn"
@@ -12316,7 +11642,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-noalert"
         | "supdb-ordlog"
         | "supdb-fatentries"
-        | "supdb-waitmanifest"
         | "supdb-inlinemaint"
         | "supdb-rotate"
         | "supdb-idle"
@@ -12354,7 +11679,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestpromote"
         | "supdb-zseekseed"
         | "supdb-zhotcoldback"
-        | "supdb-sweepwalks"
         | "supdb-zhotskewroom"
         | "supdb-zhotskewroomhyst"
         | "supdb-zstride"
@@ -12389,11 +11713,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-drainreadable"
         | "supdb-drainstrict"
         | "supdb-syncbeside"
-        | "supdb-syncafter"
         | "supdb-directfull"
-        | "supdb-closeseal"
-        | "supdb-bloomalways"
-        | "supdb-landfresh"
         | "supdb-runcreate"
         | "supdb-jobspooled"
         | "supdb-zslabjobs"
@@ -12432,17 +11752,13 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestsettlefreeze"
         | "supdb-ingestshortpass"
         | "supdb-ingestnoyield"
-        | "supdb-ingestlatewb"
-        | "supdb-ingestdrainpromote"
         | "supdb-ingestmanifestfree"
         | "supdb-ingestoidxsync"
         | "supdb-ingestrefvals"
-        | "supdb-ingestrowatclose"
         | "supdb-ingestpaced"
         | "supdb-ingestsettleconvertquiet"
         | "supdb-ingestpacelends"
         | "supdb-ingestsettlelate"
-        | "supdb-ingestwalsync"
         | "supdb-ingestranksfar"
         | "supdb-ingestrankswhole"
         | "supdb-ingestmergerecordkeys"
@@ -12453,14 +11769,9 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestaheadincore"
         | "supdb-ingestnoland"
         | "supdb-ingestnoidleplan"
-        | "supdb-ingestcloseinline"
         | "supdb-ingesttimers"
         | "supdb-ingestsyncbeside"
-        | "supdb-ingestsyncafter"
         | "supdb-ingestdirectfull"
-        | "supdb-ingestcloseseal"
-        | "supdb-ingestbloomalways"
-        | "supdb-ingestlandfresh"
         | "supdb-ingestruncreate"
         | "supdb-ingestsettlefar"
         | "supdb-ingesttofit"
@@ -12470,14 +11781,11 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestrecordsteps"
         | "supdb-ingestcopyvals"
         | "supdb-ingestkeycopies"
-        | "supdb-ingestfillplain"
-        | "supdb-ingestlatesync"
         | "supdb-ingestnorecycle"
         | "supdb-ingestkeysarena"
         | "supdb-ingestnoalert"
         | "supdb-ingestordlog"
         | "supdb-ingestfatentries"
-        | "supdb-ingestwaitmanifest"
         | "supdb-ingestrebuild"
         | "supdb-rankrecords"
         | "supdb-ingestrankrecords"
@@ -12610,8 +11918,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-hold" => supdb_arm(Supdb::create_hold, dir)?,
         "supdb-ingesthold" => supdb_arm(Supdb::create_ingest_hold, dir)?,
         "supdb-tier" => supdb_arm(Supdb::create_tier, dir)?,
-        "supdb-runs" => supdb_arm(Supdb::create_runs, dir)?,
-        "supdb-keeper" => supdb_arm(Supdb::create_keeper, dir)?,
         "supdb-aheadpub" => supdb_arm(Supdb::create_aheadpub, dir)?,
         "supdb-lazyforms" => supdb_arm(Supdb::create_lazyforms, dir)?,
         "supdb-ahead" => supdb_arm(Supdb::create_ahead, dir)?,
@@ -13080,21 +12386,15 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         )?,
         "supdb-ingestleave" => supdb_arm(Supdb::create_ingest_leave, dir)?,
         "supdb-l0" => supdb_arm(Supdb::create_l0, dir)?,
-        "supdb-nopin" => supdb_arm(Supdb::create_nopin, dir)?,
         "supdb-asympin" => supdb_arm(Supdb::create_asympin, dir)?,
-        "supdb-latewb" => supdb_arm(Supdb::create_latewb, dir)?,
         "supdb-manifestfree" => supdb_arm(Supdb::create_manifestfree, dir)?,
         "supdb-oidxsync" => supdb_arm(Supdb::create_oidxsync, dir)?,
         "supdb-refvals" => supdb_arm(Supdb::create_refvals, dir)?,
-        "supdb-rowatclose" => supdb_arm(Supdb::create_rowatclose, dir)?,
-        "supdb-ingestdrainpromote" => supdb_arm(Supdb::create_ingest_drainpromote, dir)?,
         "supdb-ingestmanifestfree" => supdb_arm(Supdb::create_ingest_manifestfree, dir)?,
         "supdb-ingestoidxsync" => supdb_arm(Supdb::create_ingest_oidxsync, dir)?,
         "supdb-ingestrefvals" => supdb_arm(Supdb::create_ingest_refvals, dir)?,
-        "supdb-ingestrowatclose" => supdb_arm(Supdb::create_ingest_rowatclose, dir)?,
         "supdb-rankrecords" => supdb_arm(Supdb::create_rankrecords, dir)?,
         "supdb-ingestrankrecords" => supdb_arm(Supdb::create_ingest_rankrecords, dir)?,
-        "supdb-ingestlatewb" => supdb_arm(Supdb::create_ingest_latewb, dir)?,
         "supdb-inlinemaint" => supdb_arm(Supdb::create_inlinemaint, dir)?,
         "supdb-ingestinline" => supdb_arm(Supdb::create_ingest_inline, dir)?,
         "supdb-ingestsync" => supdb_arm(Supdb::create_ingest_sync, dir)?,
@@ -13385,7 +12685,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         )?,
         "supdb-zseekseed" => supdb_arm(Supdb::create_zseekseed, dir)?,
         "supdb-zhotcoldback" => supdb_arm(Supdb::create_zhotcoldback, dir)?,
-        "supdb-sweepwalks" => supdb_arm(Supdb::create_sweepwalks, dir)?,
         "supdb-zhotskewroom" => supdb_arm(Supdb::create_zhotskewroom, dir)?,
         "supdb-zhotskewroomhyst" => supdb_arm(Supdb::create_zhotskewroomhyst, dir)?,
         "supdb-zstride" => supdb_arm(Supdb::create_zstride, dir)?,
@@ -13422,15 +12721,7 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-drainstrict" => supdb_arm(Supdb::create_drainstrict, dir)?,
         "supdb-syncbeside" => supdb_arm(Supdb::create_syncbeside, dir)?,
         "supdb-ingestsyncbeside" => supdb_arm(Supdb::create_ingest_syncbeside, dir)?,
-        "supdb-syncafter" => supdb_arm(Supdb::create_syncafter, dir)?,
-        "supdb-ingestsyncafter" => supdb_arm(Supdb::create_ingest_syncafter, dir)?,
         "supdb-directfull" => supdb_arm(Supdb::create_directfull, dir)?,
-        "supdb-closeseal" => supdb_arm(Supdb::create_closeseal, dir)?,
-        "supdb-ingestcloseseal" => supdb_arm(Supdb::create_ingest_closeseal, dir)?,
-        "supdb-bloomalways" => supdb_arm(Supdb::create_bloomalways, dir)?,
-        "supdb-ingestbloomalways" => supdb_arm(Supdb::create_ingest_bloomalways, dir)?,
-        "supdb-landfresh" => supdb_arm(Supdb::create_landfresh, dir)?,
-        "supdb-ingestlandfresh" => supdb_arm(Supdb::create_ingest_landfresh, dir)?,
         "supdb-runcreate" => supdb_arm(Supdb::create_runcreate, dir)?,
         "supdb-ingestruncreate" => supdb_arm(Supdb::create_ingest_runcreate, dir)?,
         "supdb-ingestdirectfull" => supdb_arm(Supdb::create_ingest_directfull, dir)?,
@@ -13459,8 +12750,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-ingestpacelends" => supdb_arm(Supdb::create_ingest_pacelends, dir)?,
         "supdb-settlelate" => supdb_arm(Supdb::create_settlelate, dir)?,
         "supdb-ingestsettlelate" => supdb_arm(Supdb::create_ingest_settlelate, dir)?,
-        "supdb-walsync" => supdb_arm(Supdb::create_walsync, dir)?,
-        "supdb-ingestwalsync" => supdb_arm(Supdb::create_ingest_walsync, dir)?,
         "supdb-ranksfar" => supdb_arm(Supdb::create_ranksfar, dir)?,
         "supdb-ingestranksfar" => supdb_arm(Supdb::create_ingest_ranksfar, dir)?,
         "supdb-rankswhole" => supdb_arm(Supdb::create_rankswhole, dir)?,
@@ -14009,8 +13298,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
             },
             dir,
         )?,
-        "supdb-closeinline" => supdb_arm(Supdb::create_closeinline, dir)?,
-        "supdb-ingestcloseinline" => supdb_arm(Supdb::create_ingest_closeinline, dir)?,
         "supdb-timers" => supdb_arm(Supdb::create_timers, dir)?,
         "supdb-ingesttimers" => supdb_arm(Supdb::create_ingest_timers, dir)?,
         "supdb-settlefar" => supdb_arm(Supdb::create_settlefar, dir)?,
@@ -14033,14 +13320,10 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-ingestcopyvals" => supdb_arm(Supdb::create_ingest_copyvals, dir)?,
         "supdb-keycopies" => supdb_arm(Supdb::create_keycopies, dir)?,
         "supdb-ingestkeycopies" => supdb_arm(Supdb::create_ingest_keycopies, dir)?,
-        "supdb-fillplain" => supdb_arm(Supdb::create_fillplain, dir)?,
-        "supdb-ingestfillplain" => supdb_arm(Supdb::create_ingest_fillplain, dir)?,
-        "supdb-latesync" => supdb_arm(Supdb::create_latesync, dir)?,
         "supdb-installreads" => supdb_arm(Supdb::create_installreads, dir)?,
         "supdb-noabandon" => supdb_arm(Supdb::create_noabandon, dir)?,
         "supdb-passyield" => supdb_arm(Supdb::create_passyield, dir)?,
         "supdb-settlelazyraw" => supdb_arm(Supdb::create_settlelazyraw, dir)?,
-        "supdb-mergesync1m" => supdb_arm(Supdb::create_mergesync1m, dir)?,
         "supdb-zbacknow" => supdb_arm(Supdb::create_zbacknow, dir)?,
         "supdb-rewarmtrim" => supdb_arm(Supdb::create_rewarmtrim, dir)?,
         "supdb-zrewarmturn" => supdb_arm(Supdb::create_zrewarmturn, dir)?,
@@ -14071,7 +13354,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
             },
             dir,
         )?,
-        "supdb-ingestlatesync" => supdb_arm(Supdb::create_ingest_latesync, dir)?,
         "supdb-norecycle" => supdb_arm(Supdb::create_norecycle, dir)?,
         "supdb-ingestnorecycle" => supdb_arm(Supdb::create_ingest_norecycle, dir)?,
         "supdb-keysarena" => supdb_arm(Supdb::create_keysarena, dir)?,
@@ -14082,8 +13364,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-ingestordlog" => supdb_arm(Supdb::create_ingest_ordlog, dir)?,
         "supdb-fatentries" => supdb_arm(Supdb::create_fatentries, dir)?,
         "supdb-ingestfatentries" => supdb_arm(Supdb::create_ingest_fatentries, dir)?,
-        "supdb-waitmanifest" => supdb_arm(Supdb::create_waitmanifest, dir)?,
-        "supdb-ingestwaitmanifest" => supdb_arm(Supdb::create_ingest_waitmanifest, dir)?,
         "supdb-ingestsettlefreeze" => supdb_arm(Supdb::create_ingest_settlefreeze, dir)?,
         "supdb-ingestshortpass" => supdb_arm(Supdb::create_ingest_shortpass, dir)?,
         "supdb-ingestnoyield" => supdb_arm(Supdb::create_ingest_noyield, dir)?,
@@ -15481,7 +14761,6 @@ mod tests {
         assert_eq!(a.promote, b.promote);
         assert_eq!(a.sync, b.sync);
         assert_eq!(a.upkeep, b.upkeep);
-        assert_eq!(a.writer_pins, b.writer_pins);
         assert_eq!(a.publish_in_background, b.publish_in_background);
         // The default is untouched: the shipping arm reads as it always did.
         assert!(!supdb::Options::default().point_via_ord);
@@ -15623,11 +14902,6 @@ mod tests {
         assert_eq!(a.promote, b.promote);
         assert_eq!(a.sync, b.sync);
         assert_eq!(a.upkeep, b.upkeep);
-        assert_eq!(a.writer_pins, b.writer_pins);
-        assert!(
-            a.writer_pins,
-            "the form is refused beside an unpinned writer"
-        );
         assert_eq!(a.publish_in_background, b.publish_in_background);
         // The default is the controller's, and the shipping arm carries it.
         assert_eq!(supdb::Options::default().zpages, supdb::ZPages::Auto);
@@ -16490,13 +15764,6 @@ mod tests {
                 assert!(o.settle_lazy_raw && !b.settle_lazy_raw);
             }
             {
-                let z = Supdb::create_mergesync1m(&dir("mergesync1m")).unwrap();
-                assert_eq!(z.name(), "supdb-mergesync1m");
-                assert_eq!(z.features(), base.features());
-                let o = z.db.as_ref().unwrap().options();
-                assert_eq!((o.merge_sync_ahead, b.merge_sync_ahead), (1 << 20, 0));
-            }
-            {
                 let z = Supdb::create_zbacknow(&dir("zbacknow")).unwrap();
                 assert_eq!(z.name(), "supdb-zbacknow");
                 assert_eq!(z.features(), base.features());
@@ -16569,9 +15836,6 @@ mod tests {
                     assert_eq!(o.drain_answers_readable, on);
                     let drain = |o: &supdb::Options| {
                         (
-                            o.flush_waits_manifest,
-                            o.close_presync,
-                            o.drain_syncs_wal,
                             o.manifest_slots,
                             o.drain_names_partition,
                             o.zpages_buy_crosses,
@@ -16587,8 +15851,8 @@ mod tests {
                     assert_eq!(guarantee(arm), guarantee("supdb"), "{arm}");
                 }
                 // A drain that pays the sync it owes beside its seal, pinned
-                // on, and the shape before, durable and buffered, each
-                // differing from its sibling by that alone.
+                // on, durable and buffered, each differing from its sibling
+                // by that alone.
                 let sib = Supdb::create_ingest(&dir("ingestsib")).unwrap();
                 for (z, s, arm, on) in [
                     (
@@ -16603,18 +15867,6 @@ mod tests {
                         "supdb-ingestsyncbeside",
                         true,
                     ),
-                    (
-                        Supdb::create_syncafter(&dir("syncafter")).unwrap(),
-                        &base,
-                        "supdb-syncafter",
-                        false,
-                    ),
-                    (
-                        Supdb::create_ingest_syncafter(&dir("ingestsyncafter")).unwrap(),
-                        &sib,
-                        "supdb-ingestsyncafter",
-                        false,
-                    ),
                 ] {
                     assert_eq!(z.name(), arm);
                     assert_eq!(z.features(), s.features(), "{arm}");
@@ -16622,15 +15874,7 @@ mod tests {
                     let so = s.db.as_ref().unwrap().options();
                     assert_eq!(o.drain_syncs_beside, on, "{arm}");
                     assert!(so.drain_syncs_beside, "the engine's default pays beside");
-                    assert_eq!(
-                        (o.drain_answers_readable, o.close_presync, o.drain_syncs_wal),
-                        (
-                            so.drain_answers_readable,
-                            so.close_presync,
-                            so.drain_syncs_wal
-                        ),
-                        "{arm}"
-                    );
+                    assert_eq!(o.drain_answers_readable, so.drain_answers_readable, "{arm}");
                     assert_eq!(
                         open(arm, &dir(&format!("{arm}-open")), 1).unwrap().name(),
                         arm
@@ -16654,20 +15898,6 @@ mod tests {
                         "supdb-ingestdirectfull",
                         false,
                         true,
-                    ),
-                    (
-                        Supdb::create_closeseal(&dir("closeseal")).unwrap(),
-                        &base,
-                        "supdb-closeseal",
-                        true,
-                        false,
-                    ),
-                    (
-                        Supdb::create_ingest_closeseal(&dir("ingestcloseseal")).unwrap(),
-                        &sib,
-                        "supdb-ingestcloseseal",
-                        true,
-                        false,
                     ),
                 ] {
                     assert_eq!(z.name(), arm);
@@ -16698,55 +15928,6 @@ mod tests {
                     );
                     assert_eq!(guarantee(arm), guarantee(s.name()), "{arm}");
                 }
-                for (z, s, arm, bloom, fresh) in [
-                    (
-                        Supdb::create_bloomalways(&dir("bloomalways")).unwrap(),
-                        &base,
-                        "supdb-bloomalways",
-                        false,
-                        true,
-                    ),
-                    (
-                        Supdb::create_ingest_bloomalways(&dir("ingestbloomalways")).unwrap(),
-                        &sib,
-                        "supdb-ingestbloomalways",
-                        false,
-                        true,
-                    ),
-                    (
-                        Supdb::create_landfresh(&dir("landfresh")).unwrap(),
-                        &base,
-                        "supdb-landfresh",
-                        true,
-                        false,
-                    ),
-                    (
-                        Supdb::create_ingest_landfresh(&dir("ingestlandfresh")).unwrap(),
-                        &sib,
-                        "supdb-ingestlandfresh",
-                        true,
-                        false,
-                    ),
-                ] {
-                    assert_eq!(z.name(), arm);
-                    assert_eq!(z.features(), s.features(), "{arm}");
-                    let o = z.db.as_ref().unwrap().options();
-                    let so = s.db.as_ref().unwrap().options();
-                    assert_eq!(
-                        (o.bloom_pieces_only, o.land_fresh_lazy),
-                        (bloom, fresh),
-                        "{arm}"
-                    );
-                    assert!(
-                        so.bloom_pieces_only && so.land_fresh_lazy,
-                        "the engine's defaults"
-                    );
-                    assert_eq!(
-                        open(arm, &dir(&format!("{arm}-open")), 1).unwrap().name(),
-                        arm
-                    );
-                    assert_eq!(guarantee(arm), guarantee(s.name()), "{arm}");
-                }
                 for (z, s, arm) in [
                     (
                         Supdb::create_runcreate(&dir("runcreate")).unwrap(),
@@ -16766,16 +15947,7 @@ mod tests {
                     assert!(!o.run_spare, "{arm}");
                     assert!(so.run_spare, "the engine's default");
                     assert_eq!(
-                        (
-                            o.bloom_pieces_only,
-                            o.land_fresh_lazy,
-                            o.close_readable_inline
-                        ),
-                        (
-                            so.bloom_pieces_only,
-                            so.land_fresh_lazy,
-                            so.close_readable_inline
-                        ),
+                        o.close_readable_inline, so.close_readable_inline,
                         "{arm}: the arm differs in the run's file alone"
                     );
                     assert_eq!(
@@ -16963,13 +16135,6 @@ mod tests {
                 let o = z.db.as_ref().unwrap().options();
                 assert!(o.wal_ahead_beside && !b.wal_ahead_beside);
                 assert!(o.wal_ahead_small_runs);
-            }
-            {
-                let z = Supdb::create_sweepwalks(&dir("sweepwalks")).unwrap();
-                assert_eq!(z.name(), "supdb-sweepwalks");
-                assert_eq!(z.features(), base.features());
-                let o = z.db.as_ref().unwrap().options();
-                assert!(!o.sweep_remembers_pin && b.sweep_remembers_pin);
             }
             {
                 let z = Supdb::create_zhotskewroom(&dir("zhotskewroom")).unwrap();
@@ -18134,7 +17299,6 @@ mod tests {
             assert_eq!(a.promote, b.promote);
             assert_eq!(a.sync, b.sync);
             assert_eq!(a.upkeep, b.upkeep);
-            assert_eq!(a.writer_pins, b.writer_pins);
             assert_eq!(a.publish_in_background, b.publish_in_background);
             drop(arm);
             let opened = root.join(format!("open-{arm_dir}"));
@@ -18553,7 +17717,6 @@ mod tests {
         assert_eq!(a.promote, b.promote);
         assert_eq!(a.sync, b.sync);
         assert_eq!(a.upkeep, b.upkeep);
-        assert_eq!(a.writer_pins, b.writer_pins);
         assert_eq!(a.publish_in_background, b.publish_in_background);
         // The engine's own default is the drop on, so an arm that pins
         // nothing has it.
