@@ -417,10 +417,6 @@ struct Cfg {
     /// under `ZFUZZ_OPTVARY`, the side generator's next draw, and on
     /// otherwise, as the engine has it.
     merge_quiet: bool,
-    /// That room at any gate of the controller and not only where the
-    /// compact form is installed (`Options::merge_quiet_any_gate`): in half
-    /// the seeds that draw the third merge.
-    merge_quiet_any: bool,
     /// The log held in the process (`SyncPolicy::Explicit`, which `sync`
     /// then is) in a quarter of the seeds under `ZFUZZ_OPTVARY`, and in
     /// half of those to a cap of two kibibytes (`Options::wal_hold_bytes`),
@@ -775,7 +771,9 @@ fn pick_cfg(rng: &mut Rng, want_cache: bool) -> Cfg {
     let (steps_on, direct_on) = (side.chance(50), side.chance(50));
     let (heads_on, land_on) = (side.chance(50), side.chance(50));
     let quiet_on = side.chance(50);
-    let quiet_any = side.chance(50);
+    // The draw `merge_quiet_any_gate` took, kept so that the draws after
+    // it stand.
+    let _ = side.chance(50);
     // The draws `point_fixed` and `point_lone` took, kept so that the
     // draws after them stand.
     let _ = side.chance(25);
@@ -883,7 +881,6 @@ fn pick_cfg(rng: &mut Rng, want_cache: bool) -> Cfg {
         bounds_heads: !(vary && heads_on),
         land_bounds: !(vary && land_on),
         merge_quiet: !(vary && quiet_on),
-        merge_quiet_any: vary && !quiet_on && quiet_any,
         hold_small: vary && explicit_on && hold_small,
         held_frames: !(vary && explicit_on && no_frames),
         mem_fold: !(vary && mem_fnv),
@@ -928,7 +925,6 @@ fn opts(c: &Cfg) -> Options {
         bounds_by_heads: c.bounds_heads,
         land_bounds_read: c.land_bounds,
         merge_parallel_quiet: if c.merge_quiet { 3 } else { 0 },
-        merge_quiet_any_gate: c.merge_quiet_any,
         held_frames: c.held_frames,
         mem_hash_fold: c.mem_fold,
         wal_hold_bytes: if c.hold_small {
