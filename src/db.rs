@@ -390,8 +390,8 @@ pub struct WalHeld {
     pub spills: u64,
 }
 
-/// The window the merge asks ahead of its second pass where
-/// `Options::merge_read_ahead` is set by the arm: four mebibytes, the
+/// The window a merge under a cipher asks ahead of its second pass
+/// (`Options::merge_read_ahead_cipher`): four mebibytes, the
 /// device's largest request here and the window the controller's build asks
 /// ahead of its walk (`Options::zpages_build_ahead`).
 pub const MERGE_AHEAD_WINDOW: usize = 4 << 20;
@@ -1549,27 +1549,18 @@ pub struct Options {
     /// syscalls, and two megabytes is a few hundred records a page. A
     /// test lowers it to reach a drop over a store of kilobytes.
     pub merge_drop_chunk: u64,
-    /// A merge asks the kernel for each input's key section this many
-    /// bytes ahead of the walk that reads it, a window at a time (the next
-    /// window asked as the walk comes within half a window of the asks'
-    /// frontier, `blob::ahead_span`), each window only where its first page
-    /// is not resident, so in core a merge costs a residency probe a window
-    /// and no advice. The walk is the open's verification of the section's
-    /// checksum row (`BlobOptions::read_ahead`), which over a mapping is
-    /// the merge's one sequential read of its inputs -- the record region
-    /// lies inside the section -- and the second pass over the records
-    /// asks the same way behind it (`MergeAhead`, `Blob::willneed_at`)
-    /// where a bound has taken the pages back by then. Under a bound each
-    /// input was read one kernel readahead window a wait, each wait a
-    /// device round trip behind the readers' faults: the shape the
-    /// controller's build had before `zpages_build_ahead`. Zero asks
-    /// nothing; `supdb-mergeahead` is the arm with a window of
-    /// `MERGE_AHEAD_WINDOW`; the asks are counted (`Db::merge_ahead`).
-    /// A plain store's: a store under a cipher's merges ask by
-    /// `merge_read_ahead_cipher`.
-    pub merge_read_ahead: usize,
-    /// `merge_read_ahead` for a store under a cipher: on, at
-    /// `MERGE_AHEAD_WINDOW`. A merge there reads its inputs through the
+    /// A merge under a cipher asks the kernel for each input's key section
+    /// this many bytes ahead of the walk that reads it, a window at a time
+    /// (the next window asked as the walk comes within half a window of
+    /// the asks' frontier, `blob::ahead_span`), each window only where its
+    /// first page is not resident, so in core a merge costs a residency
+    /// probe a window and no advice. The walk is the open's verification of
+    /// the section's checksum row (`BlobOptions::read_ahead`), and the
+    /// second pass over the records asks the same way behind it
+    /// (`MergeAhead`, `Blob::willneed_at`); the asks are counted
+    /// (`Db::merge_ahead`). On, at `MERGE_AHEAD_WINDOW`. A plain store's
+    /// merge asks nothing: it maps its inputs afresh at the kernel's
+    /// readahead. A merge under a cipher reads its inputs through the
     /// store's cache, which fills a chunk from the envelope's mapping, and
     /// the mapping is advised for reads far apart, so with nothing asked
     /// each page of ciphertext a merge read that the kernel did not hold
@@ -1582,7 +1573,7 @@ pub struct Options {
     /// 39 pieces. Zero asks nothing; `supdb-cipherautomergeapart` is the
     /// shape before.
     pub merge_read_ahead_cipher: usize,
-    /// A merge's asks ahead (`merge_read_ahead`, `merge_read_ahead_cipher`)
+    /// A merge's asks ahead (`merge_read_ahead_cipher`)
     /// by each input's share of the walk and over its directory as well as
     /// its records (`MergeAhead`). The walk takes the inputs in key order,
     /// so each moves at its share of the merge's pace, and one window for
@@ -7205,7 +7196,6 @@ impl Default for Options {
             merge_drops_covered: false,
             same_blocks_from_index: true,
             merge_drop_chunk: 2 << 20,
-            merge_read_ahead: 0,
             merge_read_ahead_cipher: MERGE_AHEAD_WINDOW,
             merge_ahead_shares: true,
             background_io: BackgroundIo::Normal,
@@ -21334,7 +21324,7 @@ struct MergePlan {
     drop_covered: Vec<bool>,
     drop_chunk: u64,
     /// The window the second pass asks ahead of its walk of each input
-    /// (`Options::merge_read_ahead`); zero asks nothing.
+    /// (`Options::merge_read_ahead_cipher`); zero asks nothing.
     read_ahead: usize,
     /// The window split by the inputs' shares and the directories asked
     /// (`Options::merge_ahead_shares`).
@@ -21349,7 +21339,7 @@ struct MergePlan {
     zfinish: Option<std::sync::Arc<ZFinish>>,
 }
 
-/// The merge's second pass asked ahead of itself (`Options::merge_read_ahead`):
+/// The merge's second pass asked ahead of itself (`Options::merge_read_ahead_cipher`):
 /// for each input the file offset its asks have reached, moved a window at a
 /// time as the walk's record offset comes within half a window of it
 /// (`blob::ahead_span`), the window asked only where its first page is not
@@ -22643,7 +22633,7 @@ struct TierPlan {
     /// Each input's key section verified again (`MergePlan::verify_inputs`).
     verify_inputs: bool,
     /// The window the second pass asks ahead of its walk
-    /// (`Options::merge_read_ahead`), and where its asks are counted.
+    /// (`Options::merge_read_ahead_cipher`), and where its asks are counted.
     read_ahead: usize,
     /// The window split by the inputs' shares and the directories asked
     /// (`Options::merge_ahead_shares`).
@@ -25449,7 +25439,7 @@ struct Shared {
     merge_head_inputs: AtomicU64,
     merge_record_inputs: AtomicU64,
     /// The windows a merge's second pass asked the kernel for ahead of
-    /// its walk, and their bytes (`Options::merge_read_ahead`;
+    /// its walk, and their bytes (`Options::merge_read_ahead_cipher`;
     /// `Db::merge_ahead`).
     merge_ahead_asks: AtomicU64,
     merge_ahead_bytes: AtomicU64,
@@ -31356,7 +31346,7 @@ impl Reader {
 
     /// The windows the merges' second passes asked the kernel for ahead of
     /// their walks over the store's life, and their bytes
-    /// (`Options::merge_read_ahead`).
+    /// (`Options::merge_read_ahead_cipher`).
     pub fn merge_ahead(&self) -> (u64, u64) {
         (
             self.shared.merge_ahead_asks.load(AtomicOrdering::Relaxed),
@@ -59425,14 +59415,14 @@ impl Maint {
         Ok(())
     }
 
-    /// The window a merge asks ahead of its walk of each input: the plain
-    /// store's (`Options::merge_read_ahead`) or a store under a cipher's
-    /// (`Options::merge_read_ahead_cipher`).
+    /// The window a merge asks ahead of its walk of each input: a store
+    /// under a cipher's (`Options::merge_read_ahead_cipher`), and none for
+    /// a plain store's.
     fn merge_window(&self) -> usize {
         if self.shared.pager.is_some() {
             self.opts.merge_read_ahead_cipher
         } else {
-            self.opts.merge_read_ahead
+            0
         }
     }
 
