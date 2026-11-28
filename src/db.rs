@@ -2361,21 +2361,6 @@ pub struct Options {
     /// never touch them. `supdb-cache64tofitautozpagesraw` is that arm.
     #[doc(hidden)]
     pub zpages_block_cache: bool,
-    /// EXPERIMENT: under the form file, a block that reads have walked
-    /// `promote_entries` entries' worth is held as a merged copy in place
-    /// of its form, a clean block included, with the copy the block's one
-    /// form -- listed and shed under the budget like any other, patched by
-    /// the writes into it -- rather than a second way beside the cheap
-    /// form (`promote_entries` alone, which copies a block walked as
-    /// deltas and leaves a clean one, since a clean block's raw walk
-    /// streams the records and has nothing to gain). Under the form a
-    /// clean block's walk is a group decoded a walk, five microseconds a
-    /// page here, and the E mix's hot head at five million keys is walked
-    /// as sparse and clean forms through the form file, 0.96 groups opened
-    /// a scan; a copy is walked without one. Off as shipped; the arm is
-    /// `supdb-cache64tofitautozpagespromote`.
-    #[doc(hidden)]
-    pub zpages_promote_copies: bool,
     /// Whether the form's own threads -- the build and the warm, and the
     /// sampler where `zpages_sample_idle` says -- take the device at the
     /// idle I/O class, served only when nothing else is waiting on it; off,
@@ -3685,50 +3670,6 @@ pub struct Options {
     /// written, and a load with no read in sight is not worth doubling
     /// in memory. Zero follows every write.
     pub snapshot_keeper_recent_pct: usize,
-    /// EXPERIMENT: entries reads must have taken from a block before the
-    /// store holds it a second way, as a merged copy beside the cheap
-    /// form, so that the reads ask for the shape rather than the writes
-    /// implying it. Zero holds every block one way, which is the cache
-    /// as it was, with `CACHE_DENSE` choosing that way from the
-    /// overlay's size. The number is a measured crossover and nothing
-    /// else: walking a copy saves about twenty-two cycles an entry over
-    /// walking deltas over the partition, and building one costs three
-    /// to five thousand, so a block repays a copy after a few hundred
-    /// entries of reading. A write to a block drops its copy and halves
-    /// its count, which is the hysteresis: a block the writes own never
-    /// holds one, and a block the reads own has it back after half the
-    /// entries. Priced again in core on the scrambled E, whose scans walk
-    /// the write mixes' few-delta blocks as sparse forms over the raw
-    /// records (6,900 sparse walks to 1,300 copies at thirty thousand
-    /// keys, where the unscrambled E walks copies): at 256 entries the
-    /// buffered arm read the scrambled E 0.69x and 0.77x at thirty thousand
-    /// keys and 0.64x and 0.61x at a hundred thousand, and E 0.83-0.92x
-    /// (`pair.sh supdb-ingest supdb-ingestpromote 100000 --reps 8`, at
-    /// `577c932`). Zero, and `supdb-ingestpromote` is the buffered arm.
-    pub promote_entries: usize,
-    /// EXPERIMENT: under the form file, a scan that starts in a block scans
-    /// have started in this many times holds the blocks it walks as merged
-    /// copies in their slots, as `zpages_promote_copies` holds a block
-    /// read `promote_entries` entries' worth, and a scan that starts in a
-    /// block held so walks the copy from its key with no seek through the
-    /// form; zero is off. The start's block is read off the ordered
-    /// index's samples, in memory (`OrdIndex::floor_stride`), and counted
-    /// in the handle's table, a byte a block, the counts halved every
-    /// window of starts in the partition (`PROMOTE_STARTS_WINDOW`), so the
-    /// line is a rate against the partition's mean and not a count a long
-    /// enough pass reaches everywhere; and a copy is taken only into the
-    /// cache's spare room, under three quarters of its budget.
-    ///
-    /// A block's walk through the form is its groups decoded, and a copy
-    /// repays its build only where the block is walked again. Entries read
-    /// do not say that: a uniform pass reads every block a block's worth
-    /// and none twice, and `promote_entries` copied each of them. Scans
-    /// that keep starting in one block do: a Zipfian's hot keys, wherever
-    /// they lie -- the scrambled Zipfian's are scattered one to a block,
-    /// no partition of them hot enough to be served raw, and its scans
-    /// decoded four groups each from starts half of which a scan had
-    /// started at before (`docs/engine.md`).
-    pub promote_starts: u32,
     /// EXPERIMENT: the canonical forms published only while a handle the
     /// caller made is live to take them, and all at once when one is
     /// claimed. A publish is an `Arc` clone of the writer's own form, so
@@ -5411,7 +5352,7 @@ pub struct Options {
     /// before the scrambled E, which itself fills nothing, its commits each
     /// filed inline after a scan; converted on the scan's own path at a
     /// count of entries read (`forms_convert_at_walk`) the scrambled E read
-    /// 0.85x, as the promotion did (`promote_entries`). `supdb-convert16`
+    /// 0.85x, as the promotion did. `supdb-convert16`
     /// and `supdb-ingestconvert16` keep the dense count.
     pub forms_convert_from: usize,
     /// EXPERIMENT: entries the walks must have taken from a light sparse
@@ -5432,7 +5373,7 @@ pub struct Options {
     /// thousand keys -- and the conversions on the scan's path cost more
     /// than the walks they shortened: the scrambled E read 0.85x and E
     /// 0.90x in twenty pairs at a hundred thousand keys, as the promotion
-    /// did (`promote_entries`). Off, the walk marks the tables for the next
+    /// did. Off, the walk marks the tables for the next
     /// fill.
     pub forms_convert_at_walk: bool,
     /// EXPERIMENT, refuted: light conversions (`forms_convert_from` under
@@ -6892,7 +6833,6 @@ impl Default for Options {
             zpages_scan_prefetch: false,
             zpages_walk_cursor: true,
             zpages_block_cache: true,
-            zpages_promote_copies: false,
             zpages_io_idle: true,
             zpages_sample_idle: false,
             zpages_attach_first: true,
@@ -6973,8 +6913,6 @@ impl Default for Options {
             seal_from_snapshot: true,
             snapshot_keeper: false,
             snapshot_keeper_recent_pct: 100,
-            promote_entries: 0,
-            promote_starts: 0,
             forms_publish_lazily: true,
             forms_max_unsealed_pct: 0,
             forms_settle_backlog_pct: 2,
@@ -24446,22 +24384,6 @@ struct Keep {
 /// one or two.
 const CACHE_BLOCK: usize = 64;
 
-/// `Options::promote_starts`: the blocks of a partition a start for which
-/// makes a window of its start counts, after which they are halved. Four:
-/// a block the scans start in at the partition's mean rate holds a count
-/// of half a start, and the line of `promote_starts` is that many times
-/// eight over the mean. A bare count over a mix was the first shape, and
-/// the scrambled E mix at ten million keys, 158,000 scans over 156,000
-/// blocks, put a start a block on the tail and three on one block in
-/// twelve by chance: 17,800 copies built for blocks scanned a third time
-/// and not again, the cache past its budget and 33,000 forms shed and
-/// built again, the pass 1.8x longer.
-const PROMOTE_STARTS_WINDOW: usize = 4;
-/// What a block's copy is taken to cost the cache before it is built, for
-/// the room a hot scan's copies need: a block of records of the suite's
-/// size and their entries.
-const PROMOTE_STARTS_COPY: usize = CACHE_BLOCK * 256;
-
 /// PROTOTYPE: one key of a block's overlay, the sources above the
 /// partition that hold it: the memtables (`sk`, folded from the
 /// snapshot's runs) and
@@ -24517,23 +24439,13 @@ struct BlockTable {
     /// forms table (`SharedForms`) and made this handle's own by a
     /// copy-on-write the first time a settle touches it.
     slots: Vec<Option<std::sync::Arc<Cached>>>,
-    /// EXPERIMENT: the same block held a second way, as a merged copy,
-    /// for as long as the reads pay for it. A read walks this when it is
-    /// here and the cheap form when it is not, so the block is two
-    /// shapes at once and the choice is the read's; see
-    /// `Options::promote_entries`.
+    /// EXPERIMENT: the same block held a second way, as a merged copy. No
+    /// path promotes a block to one now; the writes and the census that
+    /// drop and count them read it empty.
     dense: Vec<Option<std::sync::Arc<Cached>>>,
     /// EXPERIMENT: entries reads have taken from each block since it was
     /// last written, which is what pays for a copy.
     reads: Vec<u32>,
-    /// EXPERIMENT: scans that started in each block, saturating and halved
-    /// every `nblocks / PROMOTE_STARTS_WINDOW` starts in the partition
-    /// (`Options::promote_starts`): what says a block's scans recur, as a
-    /// rate against the partition's own. Kept for the table's life, a
-    /// merge's new table starting at none.
-    starts: Vec<u8>,
-    /// Starts counted in the partition since the counts were last halved.
-    starts_n: u32,
     /// The scan count when each block was last walked.
     touched: Vec<u32>,
     /// Each block's index in `Db::built`, or `u32::MAX` when unlisted.
@@ -27379,9 +27291,6 @@ struct FormsState {
     /// Scans whose start seek seeded the partition's reader with its cursor
     /// (`Options::zpages_seek_seeds`).
     seek_seeds: std::cell::Cell<u64>,
-    /// Scans that started in a block scans keep starting in, and scans
-    /// that started on a copy with no seek (`Options::promote_starts`).
-    hot_starts: Counts<2>,
     /// Scans whose first block was a copy walked from the start key with
     /// the rank never sought (`Options::zpages_seek_span`).
     span_starts: std::cell::Cell<u64>,
@@ -27566,7 +27475,6 @@ impl FormsState {
             copy_patches: Counts::new(),
             copy_packs: Counts::new(),
             seek_seeds: std::cell::Cell::new(0),
-            hot_starts: Counts::new(),
             span_starts: std::cell::Cell::new(0),
             start_cache: std::cell::RefCell::new(StartCache::new()),
             lazy_cuts: Counts::new(),
@@ -36436,14 +36344,6 @@ impl Reader {
         self.fs().choices.get()
     }
 
-    /// This handle's scans that started in a block its scans keep starting
-    /// in, and those that started on a copy with no seek through the form
-    /// (`Options::promote_starts`).
-    #[doc(hidden)]
-    pub fn hot_start_counts(&self) -> [u64; 2] {
-        self.fs().hot_starts.get()
-    }
-
     /// EXPERIMENT: the settles' backlog density: settles, keys, the
     /// blocks those keys fall in, and the blocks at or past
     /// `Options::forms_settle_rebuild_from`. Keys over blocks is what
@@ -39772,8 +39672,6 @@ impl Reader {
             slots: vec![None; nblocks],
             dense: vec![None; nblocks],
             reads: vec![0; nblocks],
-            starts: vec![0; nblocks],
-            starts_n: 0,
             touched: vec![0; nblocks],
             listed: vec![u32::MAX; nblocks],
             last_key: {
@@ -39972,12 +39870,6 @@ impl Reader {
         // an allocation of its own, so reading one is a cold line of its
         // own on a scan that streams past the cache.
         let bookkeep = self.cache_binds();
-        let promoting = self.opts.promote_entries > 0;
-        // `Options::promote_starts`: whether this scan started in a block
-        // scans keep starting in, found at its first partition and held
-        // for the blocks it walks.
-        let hot_n = self.opts.promote_starts;
-        let mut hot = false;
         let mut seen = 0usize;
         let mut cursor: &[u8] = from;
         // The partitions tile the key space in order, so the first that
@@ -40021,33 +39913,8 @@ impl Reader {
             } else {
                 None
             };
-            // The start's block by the ordered index's samples, in memory
-            // (`Options::promote_starts`): counted below, and where this
-            // handle holds it as a copy the copy is walked from the key by
-            // its own search, the seek through the form not made. A key
-            // whose head ties a sample names no block, and is sought.
-            let hot_on = hot_n > 0 && !lazy && self.zc(seg).is_some();
-            let hot_b = if hot_on && scan_start {
-                seg.ord.floor_stride(cursor)
-            } else {
-                None
-            };
-            let hot_copy = hot_b.is_some_and(|b| {
-                let tables = self.fs().tables.borrow();
-                let held = tables[pi].borrow();
-                held.as_ref().is_some_and(|t| {
-                    matches!(
-                        t.slots.get(b).and_then(|s| s.as_deref()),
-                        Some(Cached::Block(_))
-                    )
-                })
-            });
             let span_b = if cached_b.is_some() {
                 cached_b
-            } else if hot_copy {
-                let fs = self.fs();
-                fs.hot_starts.add(1, 1);
-                hot_b
             } else if self.opts.zpages_seek_span {
                 self.zc(seg)
                     .and_then(|z| z.owner_span(cursor))
@@ -40090,63 +39957,13 @@ impl Reader {
                     table.resnap(seg, unsealed, self.fs().snap_gen.get());
                 }
             }
-            // The start counted against its block, and the scan hot from
-            // the `promote_starts`-th on: the block the samples named, or
-            // the one the seek found where the key's head tied a sample --
-            // a block's first key, one start in sixty-four.
-            let count_b = if hot_on && scan_start {
-                hot_b.or((rank != usize::MAX).then_some(owner / CACHE_BLOCK))
-            } else {
-                None
-            };
-            if let Some(b) = count_b {
-                if let Some(n) = table.starts.get_mut(b) {
-                    *n = n.saturating_add(1);
-                    hot = u32::from(*n) >= hot_n;
-                }
-                // The window: the counts halved once the partition has
-                // taken a start for every few of its blocks, so a count is
-                // a rate against the partition's mean and a block the
-                // starts pass over at that mean never reaches the line,
-                // however long the store is scanned.
-                table.starts_n += 1;
-                if table.starts_n as usize >= (table.starts.len() / PROMOTE_STARTS_WINDOW).max(16) {
-                    table.starts_n = 0;
-                    for n in table.starts.iter_mut() {
-                        *n >>= 1;
-                    }
-                }
-                // A copy is taken into the cache's spare room and never
-                // into room the forms the walks need would be shed for:
-                // where a block's worth more would pass three quarters of
-                // the budget a hot scan copies nothing, and walks what
-                // copies there are.
-                let budget = self.cache_budget();
-                let with_copy = self.fs().cache_bytes.get() + PROMOTE_STARTS_COPY;
-                if hot && budget > 0 && with_copy / 3 > budget / 4 {
-                    hot = false;
-                }
-                let fs = self.fs();
-                fs.hot_starts.add(0, u64::from(hot));
-            }
             // Clean throughout is a statement about the snapshot's span
             // over the partition, which is re-taken above only with a
             // snapshot in hand: a carry leaves the span empty, so without
             // one the shortcut would walk the partition past every
             // unsealed key over it. The blocks below answer rightly
             // either way.
-            // Not under the form file with the promotion on: the bulk
-            // walk decodes a group a page every time, and only the walk
-            // through the blocks promotes the blocks read again to
-            // copies, which decode nothing (`Options::zpages_promote_copies`).
-            // Nor for a scan that started in a block scans keep starting
-            // in, or on a copy (`Options::promote_starts`): its blocks are
-            // the ones to copy, and a copy is walked through the blocks.
-            let promote_copies = (self.opts.zpages_promote_copies
-                && self.opts.promote_entries > 0
-                && self.zc(seg).is_some())
-                || (hot_on && (hot || hot_copy));
-            if unsealed.is_some() && table.clean_throughout() && !canonical && !promote_copies {
+            if unsealed.is_some() && table.clean_throughout() && !canonical {
                 // The suite's scan workload, and any store between a flush
                 // and its next write: one walk from the seek, as the bulk
                 // walk makes it. Measured through the blocks it was a
@@ -40337,25 +40154,10 @@ impl Reader {
                 // not. Both are current -- a write drops the copy and
                 // patches the cheap form -- so the pick costs one load
                 // and a branch.
-                // Under the form file a copy this handle promoted stands in
-                // its own slot and is read before the canonical form, which
-                // a handle at the writer's commit otherwise takes as the
-                // block (`Options::zpages_promote_copies`): the copy is
-                // current to this handle's own position, which its settle
-                // keeps, and the canonical form would cost a group decoded.
-                let in_slot = (self.opts.zpages_promote_copies || hot_on) && self.zc(seg).is_some();
-                let own_copy =
-                    in_slot && matches!(table.slots[b].as_deref(), Some(Cached::Block(_)));
-                let cheap: &Cached = match canon {
-                    Some(f) if !own_copy => f,
-                    _ => table.slots[b].as_deref().expect("just built"),
+                let form: &Cached = match canon {
+                    Some(f) => f,
+                    None => table.slots[b].as_deref().expect("just built"),
                 };
-                let dense: Option<&Cached> = if promoting {
-                    table.dense[b].as_deref()
-                } else {
-                    None
-                };
-                let form: &Cached = dense.unwrap_or(cheap);
                 // The rank the span left unsought, sought now for a form
                 // walked by rank; a copy needs none.
                 if first && rank == usize::MAX && !matches!(form, Cached::Block(_)) {
@@ -40390,18 +40192,15 @@ impl Reader {
                         }
                     }
                 }
-                // The kind the walk reads, for the promotion after it,
-                // which judges what was walked -- the canonical form as
-                // much as this handle's own.
+                // The kind the walk reads, for the conversion's credit after
+                // it, which judges what was walked.
                 let walked_kind: u8 = match form {
                     Cached::Block(_) => 0,
                     Cached::Sparse(_) => 1,
                     Cached::Clean => 2,
                     Cached::Wide(_) => 3,
                 };
-                self.fs()
-                    .choices
-                    .add(if dense.is_some() { 2 } else { 3 }, 1);
+                self.fs().choices.add(3, 1);
                 self.fs().walk_kinds.add(
                     match form {
                         Cached::Block(_) => 0,
@@ -40412,8 +40211,8 @@ impl Reader {
                 );
                 let took_from = seen;
                 // The first block this turn walks: the clean run below may
-                // take several, and the promotion after the walk credits
-                // each with what the run took from it.
+                // take several, and the conversion's credit after the walk
+                // is for a turn of one.
                 let run_b0 = b;
                 // Under `pieces_only` the memtables' keys over this block,
                 // from the scan's cursor on, slipped into whatever form
@@ -40676,105 +40475,6 @@ impl Reader {
                                     self.convert_walked(&ctx, src, table, pi, b, Some(unsealed))?;
                                 } else {
                                     self.fs().tables_complete.set(false);
-                                }
-                            }
-                        }
-                    }
-                }
-                // What this read took from the block is what pays for a
-                // copy of it; past the crossover the store holds it both
-                // ways from here on. Only a block walked as deltas has
-                // anything to gain: a clean one is already the bulk
-                // walk's, and a dense cheap form is a copy already.
-                // Under `Options::promote_starts` a hot scan's blocks are
-                // copied at once, whatever it took from each, and no other
-                // scan's.
-                let promote = if hot_on {
-                    usize::from(hot)
-                } else {
-                    self.opts.promote_entries
-                };
-                // Under the form file the copy stands in this handle's slot
-                // as the block's one form (`Options::zpages_promote_copies`);
-                // a block walked as a copy has nothing to promote.
-                // A copy is built from the snapshot; a walk without one
-                // leaves the promotion to the next.
-                if promote > 0 && !lazy && !(in_slot && walked_kind == 0) {
-                    // The blocks this turn walked -- one, or the clean run's
-                    // several -- each credited with the keys the walk took
-                    // from it, and each judged on its own ranks: a run's
-                    // keys credited to its last block, and that block copied
-                    // from the first block's ranks, answered a later scan
-                    // from the wrong block's records.
-                    let took_all = seen - took_from;
-                    for k in run_b0..=b {
-                        if table.dense[k].is_some() {
-                            continue;
-                        }
-                        let (klo, khi) = (k * CACHE_BLOCK, ((k + 1) * CACHE_BLOCK).min(keys));
-                        let took = if run_b0 == b {
-                            took_all
-                        } else {
-                            // The run's records are the ranks from its
-                            // start, one a key.
-                            (start + took_all).min(khi).saturating_sub(start.max(klo))
-                        };
-                        if took == 0 {
-                            continue;
-                        }
-                        table.reads[k] = table.reads[k].saturating_add(took as u32);
-                        // A walked block is copied only below the wide bound:
-                        // past it the block holds more than a copy should. Under
-                        // the form file the walked form is judged, the canonical
-                        // one included, and a clean block repays a copy, since
-                        // its walk is a group decoded a walk; the raw walk
-                        // streams its records, and the copy beside the cheap
-                        // form is for a block walked as deltas.
-                        let repays = if in_slot {
-                            match walked_kind {
-                                1 | 2 => true,
-                                3 => BuildCtx::overlay_count(table, k) <= WIDE,
-                                _ => false,
-                            }
-                        } else {
-                            match table.slots[k].as_deref() {
-                                Some(Cached::Sparse(_)) => true,
-                                Some(Cached::Wide(_)) => BuildCtx::overlay_count(table, k) <= WIDE,
-                                _ => false,
-                            }
-                        };
-                        if table.reads[k] as usize >= promote && repays {
-                            let ctx = BuildCtx {
-                                dense_from: 1,
-                                copy_dense: true,
-                                ..self.build_ctx()
-                            };
-                            // `materialize` leaves a block with nothing over
-                            // it clean, so a clean block's copy is the records
-                            // between the overlay's keys, all of them.
-                            let copied = if in_slot && walked_kind == 2 {
-                                let ov = ctx.overlay_all(src, table, k, unsealed)?;
-                                let mut own = PartReader::new(self, seg);
-                                Cached::Block(ctx.copy_block(src, &mut own, klo..khi, &ov)?)
-                            } else {
-                                ctx.materialize(src, None, table, k, unsealed)?
-                            };
-                            if matches!(copied, Cached::Block(_)) {
-                                let bytes = self.fbytes(&copied);
-                                self.fs().choices.add(0, 1);
-                                self.fs().choices.add(4, bytes as u64);
-                                if in_slot {
-                                    self.unlist(pi, k, table);
-                                    let built = self.share_form(copied);
-                                    self.count_built_kind(&built);
-                                    table.slots[k] = Some(built);
-                                    self.list_built_bytes(pi, k, table, bytes);
-                                    self.shed(pi, k, table);
-                                } else {
-                                    self.fs()
-                                        .cache_bytes
-                                        .set(self.fs().cache_bytes.get() + bytes);
-                                    table.dense[k] = Some(std::sync::Arc::new(copied));
                                 }
                             }
                         }
@@ -41379,7 +41079,6 @@ impl Reader {
             aux += (t.slots.capacity() * 8
                 + t.dense.capacity() * 8
                 + t.reads.capacity() * 4
-                + t.starts.capacity()
                 + t.touched.capacity() * 4
                 + t.listed.capacity() * 4
                 + t.dirty.capacity()
@@ -49090,14 +48789,6 @@ impl Db {
         self.r.fs().seek_seeds.get()
     }
 
-    /// The writer's scans that started in a block its scans keep starting
-    /// in, and those that started on a copy with no seek through the form
-    /// (`Options::promote_starts`).
-    pub fn hot_starts(&self) -> [u64; 2] {
-        self.take_back_upkeep();
-        self.r.fs().hot_starts.get()
-    }
-
     /// The sweeps at an operation's end answered from the remembered pin
     /// without a walk of the reader table (`Options::sweep_remembers_pin`).
     pub fn sweep_shortcuts(&self) -> u64 {
@@ -52501,8 +52192,6 @@ impl Reader {
                 slots: (0..nblocks).map(|_| None).collect(),
                 dense: (0..nblocks).map(|_| None).collect(),
                 reads: vec![0; nblocks],
-                starts: vec![0; nblocks],
-                starts_n: 0,
                 touched: vec![0; nblocks],
                 listed: vec![u32::MAX; nblocks],
                 last_key: Vec::new(),

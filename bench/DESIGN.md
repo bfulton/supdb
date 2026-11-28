@@ -787,11 +787,7 @@ bound at five million keys: the cgroup killed the harness in the shuffled
 load), and `supdb-cache64tofitautozpagesraw` is that arm with the cache's
 reads of a partition through the raw records rather than the form file
 (`Options::zpages_block_cache` off), the shape the combined arm was first
-priced in, and `supdb-cache64tofitautozpagespromote` is the combined arm
-with a block that reads have walked a block's worth of entries held as a
-merged copy in its slot under the form, a clean block included
-(`Options::zpages_promote_copies`), so the hot blocks are walked without
-a group decoded. The form's page is a container of groups, each
+priced in. The form's page is a container of groups, each
 compressed on its own and cut at `Options::zpages_group_bytes` of
 records, so that a point read decodes the group its record is in and not
 the page: `supdb-cache64tofitautozpagesonegroup` is the combined arm with
@@ -958,9 +954,7 @@ partitions' data passes the last-level cache
 (`Options::forms_settle_past_llc`); `supdb-settlebuildsfiled` and
 `supdb-ingestsettlebuildsfiled` are `supdb` and `supdb-ingest` with a
 burst's batch filed in the commit building the forms its settle filed into
-(`Options::forms_settle_builds_filed`); `supdb-ingestpromote` is
-`supdb-ingest` with a block the reads have taken 256 entries from held as a
-merged copy beside its cheap form (`Options::promote_entries`);
+(`Options::forms_settle_builds_filed`);
 `supdb-convert16` and `supdb-ingestconvert16` are `supdb` and
 `supdb-ingest` with the upkeep thread's fill converting a sparse form to a
 copy only at the dense count, the shape before a light form of four deltas
@@ -983,16 +977,6 @@ rewarm due, so the form files short of resident are asked for at once
 (`Options::zpages_rewarm_at_install`); `supdb-zhotfillquiet` is `supdb` with
 the hot-raw fill's quiet looks taking the growth share into their room
 (`Options::zpages_hot_fill_quiet`);
-`supdb-zpromote` is `supdb`
-with a block that scans have walked a block's worth of entries held as a
-merged copy in its slot under the form file (`Options::promote_entries` at
-sixty-four with `zpages_promote_copies`), and `supdb-zpromotestarts` the
-same with the scan start cache beside it (`Options::scan_start_cache`), so
-that a scan from a key scanned from before finds its block's copy with no
-seek through the form; `supdb-zhotstarts2` and `supdb-zhotstarts3` are
-`supdb` with a scan that starts in a block scans have started in twice,
-or three times, holding the blocks it walks as copies under the form
-(`Options::promote_starts`), and `supdb-nohotstarts` with none held so;
 `supdb-formsoffkept` is `supdb` whose writer, its block forms given up on a
 reading of its scans, keeps them off until its next scan whatever it
 commits meanwhile (`Options::scan_forms_off_stale_writes` at zero), and
