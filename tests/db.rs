@@ -524,26 +524,6 @@ fn the_oracle_holds_with_the_carry_left_to_the_next_look() {
     );
 }
 
-/// And with the background work as the cost model orders it: no dense
-/// form rebuilt while nothing reads, the thread's lag bounded with
-/// commits holding past it, and its passes begun only for a batch. The
-/// bound and the batch are small here so the holds and the waits for a
-/// batch happen inside the oracle's few thousand operations.
-#[test]
-fn the_oracle_holds_with_the_lag_bounded_and_the_passes_batched() {
-    let _ = oracle_in(
-        "oracle-bglag",
-        Options {
-            freeze_settles: false,
-            forms_convert_unread: false,
-            upkeep_lag_pct: 50,
-            upkeep_batch_pct: 50,
-            upkeep: supdb::Upkeep::Background(1),
-            ..common::options()
-        },
-    );
-}
-
 /// And on a buffered store, whose commits near reads file a burst's
 /// batch themselves (`Options::upkeep_inline_bursts`) and lend the thread
 /// only the batches too small to wake it for.
@@ -780,8 +760,8 @@ fn a_look_over_a_state_a_landing_replaced_drops_its_tables_from_the_state_that_s
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A thread the writes have outrun gives its forms up until the next scan
-/// (`Options::upkeep_abandons`): with one table kept for its look and the
+/// A thread the writes have outrun gives its forms up until the next scan:
+/// with one table kept for its look and the
 /// thread held before its pass while the writer freezes tables past it, the
 /// publish asks, the thread gives the forms up as its pass begins, the store
 /// is far from reads until it is scanned, and the scan reads every key's
@@ -1176,7 +1156,7 @@ fn a_pass_the_writer_wants_its_upkeep_back_from_yields_at_its_next_step() {
 }
 
 /// The builder ahead builds a partition's blocks only where the page cache
-/// holds at least `Options::ahead_resident_pct` of the pages a build reads
+/// holds at least nine tenths of the pages a build reads
 /// (the kernel's answer, or the test's seam `ZInject::set_records_resident`):
 /// out of core a partition the bound has pushed out is read from the
 /// device, a round trip a page, for scans that read a few of its blocks.
@@ -1269,8 +1249,7 @@ fn a_fill_the_writer_wants_its_upkeep_back_from_stops_at_its_next_block() {
             &d,
             Options {
                 upkeep: supdb::Upkeep::Background(1),
-                // The fill is the commit's where no builder ahead runs, as
-                // out of core (`Options::ahead_out_of_core`).
+                // The fill is the commit's where no builder ahead runs.
                 scan_cache_ahead: false,
                 partition_bytes: Some(256 << 10),
                 seal_max_pct: 0,
@@ -11756,10 +11735,8 @@ fn a_held_logs_burst_is_lent_and_never_waited_for() {
 
 /// As the options stand, a buffered burst's batches are filed by their
 /// commits, the ones after the first as the first is: none is lent to the
-/// upkeep thread and no commit holds for it, where a share of the store
-/// paced (`Options::upkeep_pace_pct` above zero) lends each batch within
-/// the share and holds for its filing. The batches here are within a
-/// hundredth of the store's keys, which a pace of one would lend.
+/// upkeep thread and no commit holds for it. The batches here are within a
+/// hundredth of the store's keys.
 #[test]
 fn a_default_burst_is_filed_by_its_commits() {
     let d = dir("default-burst-filed");
@@ -14174,198 +14151,24 @@ fn the_forms_survive_a_direct_runs_start() {
     std::hint::black_box(sink);
 }
 
-/// EXPERIMENT: a publish starts the builder and the next commit installs
-/// what it posted, with no scan asking: after a seal the table is empty,
-/// and with `build_ahead_on_publish` a commit with no scan before it
-/// fills it. Held to the model through a handle and the writer.
-#[test]
-fn a_publish_starts_the_builder_and_a_commit_installs_its_forms() {
-    a_publish_starts_the_builder_and_a_commit_installs_its_forms_with(supdb::Upkeep::Inline);
-}
-
-/// The same with the commit's upkeep lent to the thread, which installs
-/// the builder's forms at its pass: the builder's check at the commit
-/// takes the upkeep home, and the commit it dropped is handed back.
-#[test]
-fn a_publish_starts_the_builder_and_the_upkeep_thread_installs_its_forms() {
-    a_publish_starts_the_builder_and_a_commit_installs_its_forms_with(supdb::Upkeep::Background(1));
-}
-
-fn a_publish_starts_the_builder_and_a_commit_installs_its_forms_with(upkeep: supdb::Upkeep) {
-    let d = dir(&format!("ahead-publish-{upkeep:?}"));
-    let opts = Options {
-        seal_bytes: 1 << 20,
-        partition_bytes: Some(2 << 10),
-        l0_trigger: 64,
-        scan_block_cache: true,
-        // The builder on a store this small.
-        scan_cache_ahead_min_blocks: 0,
-        forms_settle_backlog_pct: 0,
-        commit_forms: true,
-        build_ahead_on_publish: true,
-        upkeep,
-        // In memory, as `a_builder_ahead_of_the_reader_fills_the_cache`.
-        zpages: supdb::ZPages::Auto,
-        ..common::options()
-    };
-    let mut db = Db::create(&d, opts).unwrap();
-    let mut m = ScanModel::default();
-    let key = |k: u32| format!("key-{k:05}");
-    for k in 0..1500u32 {
-        m.append(&mut db, &key(k), "v0");
-    }
-    db.commit().unwrap();
-    db.flush().unwrap();
-    m.flushed();
-    db.settle().unwrap();
-    assert!(db.levels().0 > 1, "several partitions");
-    for k in (0..1500u32).step_by(5) {
-        m.append(&mut db, &key(k), "v1");
-    }
-    db.commit().unwrap();
-    // A handle the forms are published for. The seal: a publish, and
-    // `settle` joins the builder it started.
-    let _handle = db.reader().unwrap();
-    db.seal().unwrap();
-    db.settle().unwrap();
-    assert_eq!(db.canonical_forms().0, 0, "the seal emptied the table");
-    // A commit with no scan before it: the builder's forms installed and
-    // published, the batch settled into them.
-    for k in (1..1500u32).step_by(11) {
-        m.append(&mut db, &key(k), "v2");
-    }
-    let passes = db.upkeep_counts()[0];
-    db.commit().unwrap();
-    if upkeep != supdb::Upkeep::Inline {
-        db.settle().unwrap();
-        assert!(
-            db.upkeep_counts()[0] > passes,
-            "the thread made no pass, so nothing here tested it"
-        );
-    }
-    let (forms, _, _, _) = db.canonical_forms();
-    assert!(
-        forms > 0,
-        "the commit installed the builder's forms: {forms}"
-    );
-    assert_ne!(db.forms_position(), usize::MAX, "and published them");
-    let r = db.reader().unwrap();
-    m.check(&r, "a reader over the installed forms");
-    m.check(&db, "the writer over its own");
-}
-
-/// A block boundary's key -- a partition's key at a block's first rank,
-/// which the builder ahead and its install bound every block they splice
-/// by (`Reader::block_bounds`) -- is read off the ordered index's top level
-/// in memory where the heads are whole keys
-/// (`Options::boundary_keys_from_top`), where it is a record read, a page
-/// of its own out of core. Two stores of the same writes, one with the
-/// option and one without, answer the same bounds for every block of every
-/// partition, over keys of one length and over keys of two, and only the
-/// option reads the top, and only where the heads are whole keys.
-#[test]
-fn the_splice_bounds_off_the_top_level_are_the_records_bounds() {
-    for (shape, key) in [
-        (
-            "one length",
-            Box::new(|k: u32| format!("key-{k:05}")) as Box<dyn Fn(u32) -> String>,
-        ),
-        (
-            "two lengths",
-            Box::new(|k: u32| {
-                if k.is_multiple_of(3) {
-                    format!("key-{k:05}-long")
-                } else {
-                    format!("key-{k:05}")
-                }
-            }),
-        ),
-    ] {
-        let stores: Vec<(Db, std::path::PathBuf)> = [true, false]
-            .into_iter()
-            .map(|on| {
-                let d = dir(&format!("splice-bounds-{on}-{}", shape.replace(' ', "-")));
-                let mut db = Db::create(
-                    &d,
-                    Options {
-                        partition_bytes: Some(32 << 10),
-                        scan_block_cache: true,
-                        boundary_keys_from_top: on,
-                        ..common::options()
-                    },
-                )
-                .unwrap();
-                for k in 0..6000u32 {
-                    db.append(key(k).as_bytes(), b"v0");
-                }
-                db.commit().unwrap();
-                db.flush().unwrap();
-                db.settle().unwrap();
-                (db, d)
-            })
-            .collect();
-        let (on, off) = (&stores[0].0, &stores[1].0);
-        let mut blocks = 0usize;
-        for part in 0.. {
-            if on.splice_bounds(part, 0).is_none() {
-                assert!(
-                    off.splice_bounds(part, 0).is_none(),
-                    "{shape}: the partitions differ"
-                );
-                break;
-            }
-            for b in 0.. {
-                let a = on.splice_bounds(part, b);
-                assert_eq!(
-                    a,
-                    off.splice_bounds(part, b),
-                    "{shape}: partition {part} block {b}"
-                );
-                if a.is_none() {
-                    break;
-                }
-                blocks += 1;
-            }
-        }
-        assert!(blocks > 20, "{shape}: the bounds of {blocks} blocks");
-        let (top_on, top_off) = (on.zpage_counts().top_keys, off.zpage_counts().top_keys);
-        assert_eq!(
-            top_off, 0,
-            "{shape}: nothing read off the top without the option"
-        );
-        assert_eq!(
-            top_on > 0,
-            shape == "one length",
-            "{shape}: the top read only where heads are whole keys: {top_on}"
-        );
-        for (db, _) in stores {
-            db.close().unwrap();
-        }
-    }
-}
-
 /// The builder ahead starts while the store is in core, the controller's
-/// gate at the raw form, and out of core only under the option
-/// (`Options::ahead_out_of_core`, on as shipped for the partitions whose
-/// pages are in memory; off is the shape before, `supdb-aheadincore`) and
-/// once the state has been scanned `Options::ahead_out_of_core_scans`
-/// times: a burst out of core dirties every block, and the builder built
-/// each from pages the bound pushed out for scans that read a few. A
-/// publish over a piece starts the builder and the next
-/// commit installs its forms with the gate at raw, installs nothing with
-/// the gate away from it, installs them again under the option where the
-/// scans are counted enough, and nothing where they are not; the model
-/// holds through a handle and the writer in every case.
+/// gate at the raw form, and out of core once the state has been scanned
+/// `Options::ahead_out_of_core_scans` times: a burst out of core dirties
+/// every block, and the builder built each from pages the bound pushed out
+/// for scans that read a few. A scan of the state a seal over a piece
+/// publishes starts the builder with the gate at raw, and out of core
+/// where the scans are counted enough, and none where they are not; the
+/// next commit installs its forms, and the model holds through a handle
+/// and the writer in every case.
 #[test]
-fn the_builder_ahead_starts_in_core_and_out_of_core_only_under_the_option() {
-    for (gate, ooc, scans, builds) in [
-        (0u8, false, 0u64, true),
-        (1, false, 0, false),
-        (1, true, 0, true),
-        (1, true, 3, true),
-        (1, true, u64::MAX, false),
+fn the_builder_ahead_starts_out_of_core_once_the_state_is_scanned() {
+    for (gate, scans, builds) in [
+        (0u8, 0u64, true),
+        (1, 0, true),
+        (1, 3, true),
+        (1, u64::MAX, false),
     ] {
-        let d = dir(&format!("ahead-gate-{gate}-{ooc}-{scans}"));
+        let d = dir(&format!("ahead-gate-{gate}-{scans}"));
         let opts = Options {
             seal_bytes: 1 << 20,
             partition_bytes: Some(2 << 10),
@@ -14374,11 +14177,11 @@ fn the_builder_ahead_starts_in_core_and_out_of_core_only_under_the_option() {
             scan_cache_ahead_min_blocks: 0,
             forms_settle_backlog_pct: 0,
             commit_forms: true,
-            build_ahead_on_publish: true,
             upkeep: supdb::Upkeep::Inline,
             zpages: supdb::ZPages::Off,
-            ahead_out_of_core: ooc,
             ahead_out_of_core_scans: scans,
+            // In core, the builder at the state's first scan.
+            ahead_in_core_scans_div: 0,
             ..common::options()
         };
         let mut db = Db::create(&d, opts).unwrap();
@@ -14401,24 +14204,28 @@ fn the_builder_ahead_starts_in_core_and_out_of_core_only_under_the_option() {
         db.settle().unwrap();
         assert_eq!(db.canonical_forms().0, 0, "the seal emptied the table");
         // Scans over the published state, one more than the count the
-        // builder waits for where it waits for one it can reach.
-        if scans > 0 && scans < u64::MAX {
-            let mut sink = 0usize;
-            for _ in 0..=scans {
-                db.scan(key(7).as_bytes(), 1, kv(&mut |_k, v| sink += v.len()))
-                    .unwrap();
-            }
-            db.settle().unwrap();
+        // builder waits for where it waits for one it can reach, and four
+        // where it never starts.
+        let started = db.forms_events()[2];
+        let mut sink = 0usize;
+        for _ in 0..=scans.min(3) {
+            db.scan(key(7).as_bytes(), 1, kv(&mut |_k, v| sink += v.len()))
+                .unwrap();
         }
+        db.settle().unwrap();
+        assert_eq!(
+            db.forms_events()[2] > started,
+            builds,
+            "gate {gate}, scans {scans}: the scans started the builder"
+        );
         for k in (1..1500u32).step_by(11) {
             m.append(&mut db, &key(k), "v2");
         }
         db.commit().unwrap();
         let forms = db.canonical_forms().0;
-        assert_eq!(
-            forms > 0,
-            builds,
-            "gate {gate}, out of core {ooc}, scans {scans}: the builder's forms installed: {forms}"
+        assert!(
+            !builds || forms > 0,
+            "gate {gate}, scans {scans}: the builder's forms installed: {forms}"
         );
         let r = db.reader().unwrap();
         m.check(&r, "a reader");
@@ -15909,9 +15716,9 @@ fn a_seal_far_from_reads_builds_no_copy() {
         drop(r);
         db.close().unwrap();
     }
-    // The block path's count, and the landings' ranks: a store with
+    // The block path's count, and the landings' bounds: a store with
     // partitions, sealed once with no scan and once after one, under the
-    // default and under both arms.
+    // default and under the seam.
     for far in [false, true] {
         let d = dir(&format!("seal-copy-far-blocks-{far}"));
         let mut db = Db::create(
@@ -15922,7 +15729,6 @@ fn a_seal_far_from_reads_builds_no_copy() {
                 // One seal's pieces stand until the test is done with them.
                 l0_trigger: 1 << 20,
                 seal_snapshot_far: far,
-                land_ranks_far: far,
                 ..common::options()
             },
         )
@@ -15957,8 +15763,7 @@ fn a_seal_far_from_reads_builds_no_copy() {
             "no scan in the store's life: a copy only under the arm"
         );
         assert_eq!(
-            ranked,
-            if far { pieces } else { 0 },
+            ranked, 0,
             "the landing far from reads published its pieces unranked"
         );
         // The first scan takes what the landing left, and answers right.
@@ -16013,86 +15818,74 @@ fn a_seal_far_from_reads_builds_no_copy() {
 /// sorting the table again. The seal sorted it once and nobody else does.
 /// The seal is held after its publish until the settle, since the commit
 /// that opens the run lands a seal that has finished.
-// The pieces' ranks are taken whole only under the arm
-// (`Options::piece_ranks_whole`): a landing near reads and the first scan
-// over pieces landed far from reads take every piece's bounds and leave
-// the ranks, and a build finds each piece key's cut where its walk stops
-// at the key. The model holds every read, count and scan to the same
-// answer either way, through the writer and through a handle.
+// No piece is ranked whole: a landing near reads and the first scan over
+// pieces landed far from reads take every piece's bounds and leave the
+// ranks, and a build finds each piece key's cut where its walk stops at
+// the key. The model holds every read, count and scan, through the writer
+// and through a handle.
 #[test]
-fn the_pieces_are_ranked_whole_only_under_the_arm() {
-    for whole in [false, true] {
-        let d = dir(&format!("ranks-whole-{whole}"));
-        let mut db = Db::create(
-            &d,
-            Options {
-                seal_bytes: 1 << 30,
-                partition_bytes: Some(2 << 10),
-                // One seal's pieces stand until the test is done with them.
-                l0_trigger: 1 << 20,
-                piece_ranks_whole: whole,
-                ..common::options()
-            },
-        )
-        .unwrap();
-        let mut m = ScanModel::default();
-        let key = |k: u32| format!("key-{k:06}");
-        for k in (0..6000u32).step_by(3) {
-            m.append(&mut db, &key(k), "p");
-        }
-        db.commit().unwrap();
-        db.flush().unwrap();
-        m.flushed();
-        assert!(db.levels().0 > 1, "several partitions");
-        // A seal with no scan in the store's life lands far from reads and
-        // takes neither ranks nor bounds, under either shape.
-        for k in (0..6000u32).step_by(7) {
-            m.append(&mut db, &key(k), "far");
-        }
-        db.commit().unwrap();
-        db.seal().unwrap();
-        db.settle().unwrap();
-        let (ranks, bounds, pieces) = db.pieces_with_ranks();
-        assert!(pieces > 0, "the seal's pieces stand");
-        assert_eq!(
-            (ranks, bounds),
-            (0, 0),
-            "a landing far from reads published its pieces bare"
-        );
-        // The first scan makes every partition's table: the bounds for
-        // every piece, and the ranks only under the arm.
-        m.check(&db, "the writer over pieces landed bare");
-        let (ranks, bounds, pieces) = db.pieces_with_ranks();
-        assert_eq!(bounds, pieces, "the scan took every piece's bounds");
-        assert_eq!(
-            ranks,
-            if whole { pieces } else { 0 },
-            "the scan ranked the pieces whole only under the arm"
-        );
-        // A seal after a scan lands near reads: its landing takes the
-        // bounds, and the ranks only under the arm, before anything scans.
-        for k in (0..6000u32).step_by(11) {
-            m.append(&mut db, &key(k), "near");
-        }
-        db.commit().unwrap();
-        db.seal().unwrap();
-        db.settle().unwrap();
-        let (ranks, bounds, pieces) = db.pieces_with_ranks();
-        assert_eq!(
-            bounds, pieces,
-            "a landing near reads took its pieces' bounds"
-        );
-        assert_eq!(
-            ranks,
-            if whole { pieces } else { 0 },
-            "a landing near reads ranked its pieces whole only under the arm"
-        );
-        m.check(&db, "the writer after both seals");
-        let r = db.reader().unwrap();
-        m.check(&r, "a handle after both seals");
-        drop(r);
-        db.close().unwrap();
+fn the_pieces_are_never_ranked_whole() {
+    let d = dir("ranks-whole");
+    let mut db = Db::create(
+        &d,
+        Options {
+            seal_bytes: 1 << 30,
+            partition_bytes: Some(2 << 10),
+            // One seal's pieces stand until the test is done with them.
+            l0_trigger: 1 << 20,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let mut m = ScanModel::default();
+    let key = |k: u32| format!("key-{k:06}");
+    for k in (0..6000u32).step_by(3) {
+        m.append(&mut db, &key(k), "p");
     }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    m.flushed();
+    assert!(db.levels().0 > 1, "several partitions");
+    // A seal with no scan in the store's life lands far from reads and
+    // takes neither ranks nor bounds.
+    for k in (0..6000u32).step_by(7) {
+        m.append(&mut db, &key(k), "far");
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.settle().unwrap();
+    let (ranks, bounds, pieces) = db.pieces_with_ranks();
+    assert!(pieces > 0, "the seal's pieces stand");
+    assert_eq!(
+        (ranks, bounds),
+        (0, 0),
+        "a landing far from reads published its pieces bare"
+    );
+    // The first scan makes every partition's table: the bounds for
+    // every piece, and no ranks.
+    m.check(&db, "the writer over pieces landed bare");
+    let (ranks, bounds, pieces) = db.pieces_with_ranks();
+    assert_eq!(bounds, pieces, "the scan took every piece's bounds");
+    assert_eq!(ranks, 0, "the scan ranked no piece whole");
+    // A seal after a scan lands near reads: its landing takes the
+    // bounds, and no ranks, before anything scans.
+    for k in (0..6000u32).step_by(11) {
+        m.append(&mut db, &key(k), "near");
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.settle().unwrap();
+    let (ranks, bounds, pieces) = db.pieces_with_ranks();
+    assert_eq!(
+        bounds, pieces,
+        "a landing near reads took its pieces' bounds"
+    );
+    assert_eq!(ranks, 0, "a landing near reads ranked no piece whole");
+    m.check(&db, "the writer after both seals");
+    let r = db.reader().unwrap();
+    m.check(&r, "a handle after both seals");
+    drop(r);
+    db.close().unwrap();
 }
 
 #[test]
@@ -18952,61 +18745,6 @@ fn a_commit_that_freezes_leaves_the_carry_to_the_upkeep_thread() {
     std::hint::black_box(sink);
 }
 
-/// A commit that finds the upkeep thread more than the bound of
-/// `Options::upkeep_lag_pct` behind, with reads around, holds until the
-/// thread trails by half the bound, and the thread begins a pass only
-/// for `Options::upkeep_batch_pct` of the store's keys or a holding
-/// commit. The holds happen,
-/// and every answer after the burst is the model's through a handle and
-/// through the writer.
-#[test]
-fn a_commit_past_the_bound_holds_for_the_thread() {
-    let d = dir("upkeep-lag");
-    let opts = Options {
-        partition_bytes: Some(2 << 10),
-        l0_trigger: 64,
-        scan_block_cache: true,
-        scan_cache_ahead: false,
-        forms_settle_backlog_pct: 0,
-        freeze_settles: false,
-        forms_convert_unread: false,
-        upkeep_lag_pct: 7,
-        upkeep_batch_pct: 3,
-        upkeep: supdb::Upkeep::Background(1),
-        ..common::options()
-    };
-    let mut db = Db::create(&d, opts).unwrap();
-    let mut m = ScanModel::default();
-    let key = |k: u32| format!("key-{k:05}");
-    for k in 0..1500u32 {
-        m.append(&mut db, &key(k), "v0");
-    }
-    db.commit().unwrap();
-    db.flush().unwrap();
-    m.flushed();
-    db.settle().unwrap();
-    // A scan, so the burst after it has reads around.
-    let mut sink = 0usize;
-    db.scan(key(0).as_bytes(), 10, kv(&mut |_k, v| sink += v.len()))
-        .unwrap();
-    let holds = db.upkeep_counts()[4];
-    for round in 0..10u32 {
-        let value = format!("v{}", round + 1);
-        for k in (round..1500u32).step_by(7) {
-            m.append(&mut db, &key(k), &value);
-        }
-        db.commit().unwrap();
-    }
-    assert!(
-        db.upkeep_counts()[4] > holds,
-        "a commit held for the thread"
-    );
-    let r = db.reader().unwrap();
-    m.check(&r, "a handle after the bounded burst");
-    m.check(&db, "the writer after the bounded burst");
-    std::hint::black_box(sink);
-}
-
 /// Under the arm whose manifest rides the seal's fsync
 /// (`Options::manifest_pending`), the slot naming the seal's segment as
 /// pending is written at the readable landing, while the seal thread's
@@ -20427,31 +20165,21 @@ fn the_oracle_holds_with_loose_rotations() {
 }
 
 /// A buffered commit near reads whose batch is worth waking the thread for
-/// files it in the commit only where a scan preceded the commit; the
-/// batches after that one, up to a share of the store's keys each, are
-/// lent and paced behind the thread (`Options::upkeep_pace_pct`): after
-/// every such commit the thread trails by at most the share, every paced
-/// commit held for that, the scan after the burst finds nothing left to
-/// settle, and every key reads as written through the writer and through
-/// a handle. A batch over the share, or every batch at zero, is filed in
-/// the commit: nothing is lent and the thread makes no pass. Held for its
-/// filing (`Options::upkeep_pace_holds`), a paced commit returns with the
-/// thread trailing by nothing, where lent within the share it returns
-/// with its own batch unfiled.
+/// files it in the commit, the first after a scan and every one after it:
+/// nothing is lent and the thread makes no pass, no commit holds for it,
+/// the scan after the burst finds nothing left to settle, and every key
+/// reads as written through the writer and through a handle.
 #[test]
-fn a_bursts_batches_after_the_first_are_lent_a_batch_behind_the_thread() {
+fn a_bursts_batches_are_filed_in_their_commits() {
     // Batches of a thousand over twenty thousand keys: five percent of
-    // the store, paced at a share of ten and filed at one.
-    let run = |name: &str, pace_pct: usize, hold: bool| {
-        let pace = pace_pct >= 5;
+    // the store.
+    let run = |name: &str| {
         let d = dir(name);
         let mut db = Db::create(
             &d,
             Options {
                 sync: supdb::SyncPolicy::EveryN(u32::MAX),
                 upkeep: supdb::Upkeep::Background(1),
-                upkeep_pace_pct: pace_pct,
-                upkeep_pace_holds: hold,
                 partition_bytes: Some(256 << 10),
                 seal_max_pct: 0,
                 ..common::options()
@@ -20485,9 +20213,8 @@ fn a_bursts_batches_after_the_first_are_lent_a_batch_behind_the_thread() {
         // Reads around: a scan over the store.
         check(&db, &want, "before the burst");
         let before = db.upkeep_counts();
-        // The burst: eight commits of a thousand random puts. The first is
-        // the commit after the scan, filed in the commit; the rest are
-        // paced, or filed too with the pace off.
+        // The burst: eight commits of a thousand random puts, each filed in
+        // its commit.
         let mut x = 0x2545_F491_4F6C_DD1Du64;
         for round in 0..8u32 {
             for _ in 0..1000 {
@@ -20499,24 +20226,6 @@ fn a_bursts_batches_after_the_first_are_lent_a_batch_behind_the_thread() {
                 want.insert(k, format!("b{round}"));
             }
             db.commit().unwrap();
-            // The count is of writes lent and not filed by the thread's
-            // report, meaningful once a commit has lent: the first commit
-            // files in the commit and lends nothing.
-            if pace && round > 0 {
-                let behind = db.upkeep_behind_writes();
-                let share = keys as u64 * pace_pct as u64 / 100;
-                if hold {
-                    assert_eq!(
-                        behind, 0,
-                        "commit {round}: held, the thread trails by nothing"
-                    );
-                } else {
-                    assert!(
-                        behind <= share,
-                        "commit {round}: the thread trails by at most the share {share}, not {behind}"
-                    );
-                }
-            }
         }
         let after = db.upkeep_counts();
         let (passes, holds) = (after[0] - before[0], after[4] - before[4]);
@@ -20530,140 +20239,28 @@ fn a_bursts_batches_after_the_first_are_lent_a_batch_behind_the_thread() {
         check(&h, &want, "through a handle after the burst");
         (passes, holds, by_scan)
     };
-    for (name, hold) in [("paced-burst", false), ("held-burst", true)] {
-        let (passes, holds, by_scan) = run(name, 10, hold);
-        assert!(
-            passes >= 1,
-            "{name}: the thread filed the lent batches: {passes} passes"
-        );
-        assert_eq!(
-            holds, 7,
-            "{name}: every commit after the first held for the thread"
-        );
-        assert_eq!(
-            by_scan, 0,
-            "{name}: the scan after the burst found nothing left to settle"
-        );
-    }
-    let (passes, holds, by_scan) = run("unpaced-burst", 0, false);
+    let (passes, holds, by_scan) = run("unpaced-burst");
     assert_eq!(
         (passes, holds, by_scan),
         (0, 0, 0),
         "filed in the commits: no pass, no hold, nothing for the scan"
     );
-    let (passes, holds, by_scan) = run("over-the-share-burst", 1, false);
-    assert_eq!(
-        (passes, holds, by_scan),
-        (0, 0, 0),
-        "a batch over the share is filed in the commit"
-    );
 }
 
-/// A syncing commit's paced batch of at least a twentieth of the store is
-/// held until the thread trails by the share alone, so the first scan after
-/// the burst meets nothing of it (`Options::upkeep_pace_syncs_to_share`);
-/// a smaller batch, and every batch with the option off, may leave the
-/// thread up to the batch behind. Every key reads as written after.
-#[test]
-fn a_syncing_commits_large_batch_is_held_to_the_share() {
-    let run = |name: &str, to_share: bool, batch: u32| {
-        let d = dir(name);
-        let mut db = Db::create(
-            &d,
-            Options {
-                upkeep: supdb::Upkeep::Background(1),
-                upkeep_pace_syncs_model: false,
-                upkeep_pace_syncs_to_share: to_share,
-                zpages: supdb::ZPages::Off,
-                partition_bytes: Some(256 << 10),
-                seal_max_pct: 0,
-                ..common::options()
-            },
-        )
-        .unwrap();
-        assert!(matches!(db.options().sync, supdb::SyncPolicy::Always));
-        let keys = 10_000u32;
-        let key = |k: u32| format!("key-{k:06}").into_bytes();
-        let mut want: HashMap<u32, String> = HashMap::new();
-        for k in 0..keys {
-            db.append(&key(k), b"0");
-        }
-        db.commit().unwrap();
-        db.flush().unwrap();
-        let check = |db: &Reader, want: &HashMap<u32, String>, when: &str| {
-            let mut seen = 0u32;
-            db.scan(
-                &key(0),
-                keys as usize,
-                kv(&mut |k, v| {
-                    let kn: u32 = std::str::from_utf8(&k[4..]).unwrap().parse().unwrap();
-                    let expect = want.get(&kn).map_or("0", |s| s.as_str());
-                    assert_eq!(
-                        std::str::from_utf8(v).unwrap(),
-                        expect,
-                        "{name}: key {kn} {when}"
-                    );
-                    seen += 1;
-                }),
-            )
-            .unwrap();
-            assert_eq!(seen, keys, "{name}: every key {when}");
-        };
-        check(&db, &want, "before the burst");
-        let share = keys as u64 * db.options().upkeep_pace_syncs_bp as u64 / 10_000;
-        let held_to_share = to_share && batch as u64 * 20 >= keys as u64 && batch <= 2048;
-        let mut x = 0x9E37_79B9_7F4A_7C15u64;
-        let mut over = 0u32;
-        for round in 0..6u32 {
-            for _ in 0..batch {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                let k = (x % keys as u64) as u32;
-                db.put(&key(k), format!("b{round}").as_bytes());
-                want.insert(k, format!("b{round}"));
-            }
-            db.commit().unwrap();
-            let behind = db.upkeep_behind_writes();
-            let bound = if held_to_share {
-                share
-            } else {
-                share.max(batch as u64)
-            };
-            assert!(
-                behind <= bound,
-                "{name}: commit {round}: the thread trails by at most {bound}, not {behind}"
-            );
-            over += u32::from(behind > share);
-        }
-        db.settle().unwrap();
-        check(&db, &want, "after the burst");
-        over
-    };
-    assert_eq!(run("pace-share-large", true, 1000), 0, "held to the share");
-    run("pace-share-small", true, 400);
-    run("pace-share-huge", true, 3000);
-    run("pace-share-off", false, 1000);
-}
-
-/// Under `Options::upkeep_pace_syncs_model` a syncing commit holds for its
-/// batch's filing where a scan is the likelier next operation, by the
+/// A syncing commit holds for its batch's filing where a scan is the likelier next operation, by the
 /// store's own runs of commits between scans: once a burst of one commit
 /// followed by a scan is on record, each such commit returns with the
 /// thread caught up, so the scan after it meets nothing to file, and a
-/// small batch is paced as a large one is. With the model off, the commit
-/// returns as soon as the batch is lent and the thread is still filing it.
-/// Every key reads as written after each scan.
+/// small batch is paced as a large one is. Every key reads as written
+/// after each scan.
 #[test]
 fn a_syncing_commit_a_scan_follows_holds_for_its_filing() {
-    let run = |name: &str, model: bool, batch: u32| -> (u32, u32) {
+    let run = |name: &str, batch: u32| -> (u32, u32) {
         let d = dir(name);
         let mut db = Db::create(
             &d,
             Options {
                 upkeep: supdb::Upkeep::Background(1),
-                upkeep_pace_syncs_model: model,
-                upkeep_pace_syncs_to_share: false,
                 zpages: supdb::ZPages::Off,
                 partition_bytes: Some(256 << 10),
                 seal_max_pct: 0,
@@ -20711,17 +20308,6 @@ fn a_syncing_commit_a_scan_follows_holds_for_its_filing() {
                 db.put(&key(k), format!("b{round}").as_bytes());
                 want.insert(k, format!("b{round}"));
             }
-            // With the model off the commit does not wait for the thread,
-            // and the thread is held before its pass here so that "still
-            // filing" is a state the test holds and not a turn it bets on:
-            // unheld, a host whose fsync outlasts the thread's pass found
-            // every batch filed at the commit's return, and the whole
-            // binary failed two runs in five there. A commit that did
-            // wait would never return, which the watchdog says.
-            let held = (!model).then(|| {
-                db.hold_upkeep_pass(true);
-                Watchdog::arm("a commit with the model off waited for the held thread")
-            });
             db.commit().unwrap();
             // The first burst has no run on record; from the second on, a
             // burst of one commit has one.
@@ -20732,30 +20318,13 @@ fn a_syncing_commit_a_scan_follows_holds_for_its_filing() {
                     behind_any += 1;
                 }
             }
-            if held.is_some() {
-                db.hold_upkeep_pass(false);
-            }
-            drop(held);
             check(&db, &want, &format!("after burst {round}"));
         }
         db.settle().unwrap();
         (caught_up, behind_any)
     };
-    assert_eq!(
-        run("pace-model-large", true, 1000),
-        (5, 0),
-        "held, large batches"
-    );
-    assert_eq!(
-        run("pace-model-small", true, 100),
-        (5, 0),
-        "held, small batches"
-    );
-    assert_eq!(
-        run("pace-model-off", false, 1000),
-        (0, 5),
-        "with the model off a commit returns with its batch unfiled"
-    );
+    assert_eq!(run("pace-model-large", 1000), (5, 0), "held, large batches");
+    assert_eq!(run("pace-model-small", 100), (5, 0), "held, small batches");
 }
 
 /// A syncing commit lends every batch to the upkeep thread, which files
@@ -20765,23 +20334,21 @@ fn a_syncing_commit_a_scan_follows_holds_for_its_filing() {
 /// trails by at most the share of the store's keys, every commit of the
 /// burst held for that, and every key reads as written through the
 /// writer and through a handle. Off, the commits lend unpaced and hold
-/// for nothing. In core is every gate but the compact form's
-/// (`Options::upkeep_pace_syncs_census`): the burst holds at the census's
-/// gate as at the raw form's, and at the compact form's holds for nothing;
-/// with the option off the census's gate holds for nothing too. The gate
+/// for nothing. In core is every gate but the compact form's: the burst
+/// holds at the census's gate as at the raw form's, and at the compact
+/// form's holds for nothing. The gate
 /// is set by hand, the controller off so that nothing moves it.
 #[test]
 fn a_syncing_commits_burst_batches_are_paced_behind_the_thread() {
     // Batches of a thousand over twenty thousand keys, paced within a
     // tenth of the store: two thousand writes, two batches.
-    let run = |name: &str, bp: usize, gate: u8, census: bool| {
+    let run = |name: &str, bp: usize, gate: u8| {
         let d = dir(name);
         let mut db = Db::create(
             &d,
             Options {
                 upkeep: supdb::Upkeep::Background(1),
                 upkeep_pace_syncs_bp: bp,
-                upkeep_pace_syncs_census: census,
                 zpages: supdb::ZPages::Off,
                 partition_bytes: Some(256 << 10),
                 seal_max_pct: 0,
@@ -20821,7 +20388,7 @@ fn a_syncing_commits_burst_batches_are_paced_behind_the_thread() {
         // Reads around: a scan over the store.
         check(&db, &want, "before the burst");
         db.zgate_set(gate);
-        let paced = bp > 0 && if census { gate != 2 } else { gate == 0 };
+        let paced = bp > 0 && gate != 2;
         let before = db.upkeep_counts();
         let share = keys as u64 * bp as u64 / 10_000;
         let mut x = 0x2545_F491_4F6C_DD1Du64;
@@ -20852,22 +20419,20 @@ fn a_syncing_commits_burst_batches_are_paced_behind_the_thread() {
         check(&h, &want, "through a handle after the burst");
         (passes, holds)
     };
-    for (name, bp, gate, census, want_holds) in [
-        ("paced-sync-burst", 1000, 0u8, true, 8u64),
-        ("paced-sync-burst-census", 1000, 1, true, 8),
-        ("paced-sync-burst-compact", 1000, 2, true, 0),
-        ("paced-sync-burst-raw-only", 1000, 0, false, 8),
-        ("paced-sync-burst-census-raw-only", 1000, 1, false, 0),
-        ("unpaced-sync-burst", 0, 0, true, 0),
+    for (name, bp, gate, want_holds) in [
+        ("paced-sync-burst", 1000, 0u8, 8u64),
+        ("paced-sync-burst-census", 1000, 1, 8),
+        ("paced-sync-burst-compact", 1000, 2, 0),
+        ("unpaced-sync-burst", 0, 0, 0),
     ] {
-        let (passes, holds) = run(name, bp, gate, census);
+        let (passes, holds) = run(name, bp, gate);
         assert!(
             passes >= 1,
             "{name}: the thread filed the lent batches: {passes} passes"
         );
         assert_eq!(
             holds, want_holds,
-            "{name}: gate {gate}, census {census}: the commits that held for the thread"
+            "{name}: gate {gate}: the commits that held for the thread"
         );
     }
 }

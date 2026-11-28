@@ -8,6 +8,10 @@ Branch `claude/supdb-pretag-p1-a`, from `8e3f9d71`. Times are UTC.
 |---|---|---|---|
 | PR5: point-read-layers, heads, upkeep-burst | 1fa6ec6, f1fce69, bc0fb20 | green: build, test, stride and onefile on the tree before a lifetime fix in 1fa6ec6; build, lint, wasm, bench and lists after it | `sh scripts/cost.sh 8e3f9d7`: RED, `Reader::settle_each` +13.9 an op on `land` (net +13.48), spills and reloads over the whole function after `heads_look_ms`'s `asked_of` went (f1fce69). Taken as reported: the coordinator fixes `settle_each` once on the merged tree, after track B's PR11. |
 | PR6: memory-blocks, shared-table | 17676c4, db68a9b, fac7f89, 11d426f | 11d426f: `all checks passed: build test stride onefile lint wasm bench lists` (fac7f89's lint was red on an unused `mut`, which 11d426f removes) | at db68a9b against bc0fb20: `Db::append_pinned` +0.27 on `work` (a spill and reload of `%rbx`, net -6.86) passes, by the coordinator's reading of a layout change; `supdb_get` +2 on `read` (net +2) is fixed by fac7f89, which takes the shared table's lean read out of line: `read` -23 and `read_s` -10 an op under bc0fb20 (`COST_HEAD=<tree at fac7f89> sh scripts/cost.sh bc0fb20 read read_s`). The whole count at 11d426f (`sh scripts/cost.sh bc0fb20`): its one red is `append_pinned`, passed; read -23, read_s -10, read_z -9.7, land -16.1 an op. |
+| PR7: memory-jobs (+zpages_buy_crosses), ranks-bounds | 2df676b, 9c97dee | 9c97dee: `all checks passed: build test stride onefile lint wasm bench lists` | `sh scripts/cost.sh edd45a6`: RED, two functions, each reproduced to the instruction on a second count. `Db::seal_table::{closure#4}` +0.499 on `merge` (2df676b): one more register copy a step, the BigVec's pool field gone, with the loop's padding `nopl` turned `data16 nopw` at the same count; the probe nets +8.97, then +3.86, swung by the bounded `sweep_retired_states`. `Reader::complete_forms` +0.491 on `land` (9c97dee): eight more stack loads, stores and copies a partition of its loop (5,474 passes), the rank calls gone from it; the probe nets +2.76, then +0.92. Both register allocation in a function whose source the commit changed, both with the probe's net above zero: HELD, reported. |
+| PR8: pace, builder-ahead, upkeep-bounds | dcaeaa6, 968dcd2, df96ce6 | df96ce6: `all checks passed: build test stride onefile lint wasm bench lists` | `sh scripts/cost.sh c359590`: RED, one function. `Db::finish_hand` +100 instructions over the run (0.001 an op) on `commit_durable` and `commit_buffered`, both probes netting -0.01: one `jmp` a call more, the epilogue reached by a jump since the removed `Hand::Hold` arm under `Background(1)` went (df96ce6); every other instruction the same at shifted offsets. Block layout from the removed arm, at 100 calls, with every probe's net below zero: passed by the coordinator. Every other probe down or flat (scan -7, scan_s -7, scan_long_z -11, land -4). |
+
+The PR7 reds (`seal_table`'s closure on `merge`, `complete_forms` on `land`) go to the spill pass on the merged tree with `settle_each`, as the coordinator decided.
 
 ## Held back, and why
 
@@ -47,28 +51,40 @@ the names array beside them in the same function. Nothing else qualifies:
 the counters and arrays that went went whole or are named fields, and
 `forms_events`, `upkeep_counts` and `form_choices` keep their indices.
 
-## In progress
+## PR19: written, none of it gated
 
-PR7, PR8 and PR19 are written, built under `--profile checked` commit by
-commit, and their touched tests, `tests/source.rs`, the suite's `engines::`
-tests and `bench/scripts/policy_defaults.py` pass at each. They sit in the
-worktree `/home/user/supdb-wt`, branch `wt-pr6`, on top of 11d426f:
+PR19 is kept as patch files, not commits, so that nothing ungated reaches
+the working branch. Each was built under `--profile checked` with its
+touched tests, `tests/source.rs`, the suite's `engines::` tests and
+`bench/scripts/policy_defaults.py` green, in order, on top of df96ce6. None
+has had the whole gate or the count.
 
-| group | commits (worktree) |
-|---|---|
-| PR7: memory-jobs (+zpages_buy_crosses), ranks-bounds | 16d860a, 74050d6 |
-| PR8: pace, builder-ahead, upkeep-bounds | 9acf11a, ea4712d, 2fd98e3 |
-| PR19: promote, zpages-scan-seek, the windows' shape, compaction | 5b8363e, 27e19e7, 5d8964f, 5518bcf |
+- `p1-a-pr19/0001-No-block-is-promoted-to-a-copy-by-its-reads-or-its-s.patch`:
+  `promote_entries`, `zpages_promote_copies` and `promote_starts` go, with
+  the starts' counts and their seams, seven arms and three tests.
+- `p1-a-pr19/0002-A-scan-seeks-its-start-through-the-fence-and-a-group.patch`:
+  `zpages_seek_ord`, `zpages_seek_span` and `scan_start_cache` go, with
+  `db::StartCache`, the span and start-cache counts and their seams, three
+  arms and two tests; the fuzz keeps the start cache's draw, and
+  `ZFile::owner_span` stays for its test under `cfg(test)`.
+- `p1-a-pr19/0003-The-windows-test-takes-its-shape-by-name.patch`:
+  `tests/zpages.rs`'s window tests take a `Windows` of named fields, with an
+  assert that each reaches the store (the positional check).
+- `p1-a-pr19/0004-No-piece-merge-runs-beside-the-partition-merge-as-sh.patch`:
+  `tier_pieces` goes with the piece merge (`TierPlan`, `tier_run`,
+  `tier_walk`, `maybe_tier`, `start_tier`, `join_tier`, the Maint's slot,
+  the `Compaction` alias, `publish_segs_with`'s `tier` flag), the arm
+  `supdb-tier`, two tests and the merge walk's piece-merge round;
+  `couplings.txt` loses six rows and `door.txt` two waits.
 
 ## Next step
 
-For each group in turn (PR7's base 11d426f, PR8's 74050d6, PR19's 2fd98e3):
+From a branch at this branch's head, before the patch files are removed:
 
-    cd /home/user/supdb
-    git merge --ff-only <the group's head in wt-pr6>
-    sh scripts/check.sh            # to its last line
-    sh scripts/cost.sh <base>      # alone on the machine
-    git push origin claude/supdb-pretag-p1-a
+    git am release/handoff/p1-a-pr19/*.patch
+    sh scripts/check.sh                  # to its last line
+    sh scripts/cost.sh <the head before the patches>   # alone on the machine
 
-read each red by function and by instruction under phase1.md's rule,
-update this file, push, and report to the coordinator.
+read each red by function and by instruction under phase1.md's rule, then
+take the patch files out of `release/handoff/` in the commit that lands
+them.

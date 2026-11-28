@@ -630,31 +630,10 @@ pub struct Supdb {
     /// Who keeps the writer's upkeep, where not the engine's own choice:
     /// the writer itself, as before the thread. `supdb-inline`.
     upkeep: Option<supdb::Upkeep>,
-    /// A buffered commit near reads lends the batches of a burst after
-    /// its first, each at most a hundredth of the store's keys, and holds
-    /// until the thread has filed each, where the engine files them in
-    /// the commit (`Options::upkeep_pace_pct` at one).
-    /// `supdb-ingestpaced`, and `supdb-heldpaced` under the held log; a
-    /// durable store's commits lend either way, so it has no durable
-    /// twin.
-    paced: bool,
-    /// With `paced`, a paced batch lent within the share and not held
-    /// for (`Options::upkeep_pace_holds` off). `supdb-ingestpacelends`,
-    /// `supdb-heldpacelends`.
-    pacelends: bool,
     /// Under the held log, a burst's batches filed by their commits as
     /// under any other policy, where the engine lends them
     /// (`Options::held_bursts_lend` off). `supdb-heldfiles`.
     heldfiles: bool,
-    /// A landing far from reads takes its pieces' ranks and bounds as any
-    /// landing did (`Options::land_ranks_far`). `supdb-ingestranksfar`,
-    /// and `supdb-ranksfar` durable.
-    ranksfar: bool,
-    /// The pieces ranked whole against their partitions, by the segment
-    /// work near reads and by a reader that meets a piece without ranks
-    /// (`Options::piece_ranks_whole`). `supdb-ingestrankswhole`, and
-    /// `supdb-rankswhole` durable.
-    rankswhole: bool,
     /// A merge's first pass reads its inputs' keys off the records, as
     /// before the heads carried them (`Options::merge_keys_by_heads` off).
     /// `supdb-ingestmergerecordkeys`, and `supdb-mergerecordkeys` durable.
@@ -690,27 +669,6 @@ pub struct Supdb {
     /// window ahead of its walk (`Options::merge_read_ahead` at
     /// `MERGE_AHEAD_WINDOW`). `supdb-mergeahead`, durable.
     mergeahead: bool,
-    /// The block cache reads a block boundary's key off the ordered index's
-    /// top level in memory, where the default reads the partition's record
-    /// (`Options::boundary_keys_from_top`). `supdb-ingestboundarytop`, and
-    /// `supdb-boundarytop` durable.
-    boundarytop: bool,
-    /// The builder ahead starts in core alone, the shape before it ran out
-    /// of core for the partitions in memory (`Options::ahead_out_of_core`
-    /// off). `supdb-ingestaheadincore`, and `supdb-aheadincore` durable.
-    aheadincore: bool,
-    /// The builder ahead out of core builds a partition whatever share of
-    /// its pages the cache holds (`Options::ahead_resident_pct` zero): the
-    /// shape refuted on the lag sweep. `supdb-aheadcold`.
-    aheadcold: bool,
-    /// The builder ahead out of core starting at a state's first scan
-    /// (`Options::ahead_out_of_core_scans` zero), the shape the lag sweep
-    /// priced against: `supdb-aheadeager`.
-    aheadeager: bool,
-    /// The builder ahead in core starting at a state's first scan
-    /// (`Options::ahead_in_core_scans_div` zero), the shape before it
-    /// waited for a state that is being scanned: `supdb-aheadfirst`.
-    aheadfirst: bool,
     /// The fills' forms shed where their room goes while the cache's
     /// budget is not bound, for the commit's fill to build again
     /// (`Options::forms_settle_sheds_unbound`): `supdb-settleshedunbound`.
@@ -827,13 +785,6 @@ pub struct Supdb {
     /// before `Options::direct_derive_keys`. `supdb-keycopies`, and
     /// `supdb-ingestkeycopies` buffered.
     keycopies: bool,
-    /// The install of the builder ahead's forms reads each block's bounds
-    /// from the partition itself, `Options::ahead_sends_bounds` off.
-    /// `supdb-installreads`.
-    installreads: bool,
-    /// The upkeep thread files on however far the writes have outrun it,
-    /// `Options::upkeep_abandons` off. `supdb-noabandon`.
-    noabandon: bool,
     /// A pass on the upkeep thread gives the writer its upkeep back at
     /// its next step, `Options::upkeep_yields` on. `supdb-passyield`.
     passyield: bool,
@@ -849,11 +800,6 @@ pub struct Supdb {
     /// default: `supdb-zrewarmturn` looks at every turn, `supdb-zrewarmtick`
     /// at the controller's step alone.
     zrewarmturn: Option<bool>,
-    /// The selector's first buy makes the crossing where the land look
-    /// has not (`Options::zpages_buy_crosses`), `None` for the engine's
-    /// default: `supdb-zbuycross`, and beside the jobs' mapped arrays
-    /// `supdb-jobsmappedbuycross` and `supdb-jobspooledbuycross`.
-    zbuycross: Option<bool>,
     /// A flush whose writes were all durable before it answered once its
     /// seal is readable, the seal's fsync and its manifest left to the
     /// segment work's loop (`Options::drain_answers_readable`), `None` for
@@ -891,9 +837,6 @@ pub struct Supdb {
     /// A syncing commit's batches of a burst lent unpaced, the shape before
     /// `Options::upkeep_pace_syncs_bp`. `supdb-nopacesyncs`.
     nopacesyncs: bool,
-    /// The syncing pace stopped at any gate but the raw form's, the shape
-    /// before `Options::upkeep_pace_syncs_census`. `supdb-pacesyncsraw`.
-    pacesyncsraw: bool,
     /// The syncing pace at five basis points of the store's keys where
     /// `Options::upkeep_pace_syncs_bp` ships 25. `supdb-pacesyncs5`.
     pacesyncs5: bool,
@@ -940,15 +883,9 @@ pub struct Supdb {
     /// piece, or none for the engine's own, which leaves them for the
     /// partition merge. `supdb-tier`.
     tier: Option<usize>,
-    /// Whether a publish starts the builder and a commit installs its
-    /// forms. `supdb-aheadpub`.
-    aheadpub: bool,
     /// A flush that does not partition leaves its pieces as they are,
     /// as before `Options::flush_schedules`. `supdb-ingestleave`.
     leave: bool,
-    /// The partitions' blocks below which no builder starts, or none for
-    /// the engine's own. `supdb-ahead`.
-    aheadmin: Option<usize>,
     /// The seal cap this arm pins, or none for the engine's own;
     /// `supdb-noseal` pins zero. `Option` and not a number, because the
     /// shipping arm must inherit a default rather than restate it.
@@ -974,10 +911,6 @@ pub struct Supdb {
     /// of its values (`Options::direct_table_refs`). `supdb-refvals`, and
     /// `supdb-ingestrefvals` buffered.
     refvals: bool,
-    /// A piece's keys ranked over the partition's records, as before
-    /// `Options::piece_ranks_by_heads`. `supdb-rankrecords`, and
-    /// `supdb-ingestrankrecords` buffered.
-    rankrecords: bool,
     /// A store with no partitions partitioned once it is read,
     /// `Options::adaptive_shape`. `supdb-ingestshape`.
     shape: bool,
@@ -986,10 +919,6 @@ pub struct Supdb {
     /// Segments written in 2 MB pieces, `SegmentOptions::write_piece`.
     /// `supdb-pmd`, and `supdb-ingestpmd` buffered.
     pmd: bool,
-    /// The upkeep thread's pass bounded at `SHORT_PASS_PCT` of the
-    /// store's keys (`Options::upkeep_pass_pct`). `supdb-shortpass`, and
-    /// `supdb-ingestshortpass` buffered.
-    shortpass: bool,
     /// The upkeep thread's fill converting every dense form it meets
     /// rather than yielding to a newer commit (`Options::forms_convert_yield`
     /// off), the shape before. `supdb-noyield`, and `supdb-ingestnoyield`
@@ -1033,14 +962,6 @@ pub struct Supdb {
     /// before light forms converted (`Options::forms_convert_from`):
     /// `supdb-convert16` and `supdb-ingestconvert16`.
     convert16: bool,
-    /// A syncing commit's paced batch held within the share or the batch,
-    /// the larger (`Options::upkeep_pace_syncs_model` and
-    /// `upkeep_pace_syncs_to_share` off): `supdb-pacesyncsbatch`.
-    pacesyncsbatch: bool,
-    /// A syncing commit's pace by the cut-offs on the batch and the store
-    /// (`Options::upkeep_pace_syncs_model` off):
-    /// `supdb-pacesyncsthresholds`.
-    pacesyncsthresholds: bool,
     /// EXPERIMENT: the deltas from which the upkeep thread converts a sparse
     /// form the walks have read `CONVREADS` entries of to a copy
     /// (`Options::forms_convert_from`, `forms_convert_reads`), from
@@ -1050,15 +971,6 @@ pub struct Supdb {
     /// filed into (`Options::forms_settle_builds_filed` on):
     /// `supdb-settlebuildsfiled` and `supdb-ingestsettlebuildsfiled`.
     settlebuildsfiled: bool,
-    /// The background work as the cost model in `docs/engine.md` orders
-    /// it: no dense form rebuilt while nothing reads
-    /// (`Options::forms_convert_unread` off). `supdb-bg`, and
-    /// `supdb-ingestbg` buffered.
-    bg: bool,
-    /// `bg` with the thread's lag bounded and its passes batched
-    /// (`Options::upkeep_lag_pct`, `Options::upkeep_batch_pct`):
-    /// `supdb-bglag`, and `supdb-ingestbglag` buffered.
-    bglag: bool,
     /// A point read of a partition through its ordered index rather than
     /// its hash (`Options::point_via_ord`). `supdb-nocacheordread`, the
     /// nocache policy alone: the form is for a store that does not fit.
@@ -1243,25 +1155,10 @@ pub struct Supdb {
     /// (`Options::zpages_stride_step_direct`): `supdb-zsparsebuildstep`;
     /// the engine's where `None`.
     zstridestep: Option<bool>,
-    /// A job's large per-key arrays mapped by the engine and unmapped at
-    /// the job's end (`Options::jobs_mapped`): `supdb-jobsmapped`,
-    /// `supdb-zstridealldropagainjobs`.
-    jobsmapped: bool,
-    /// The jobs' arrays mapped only while the store is short of memory
-    /// (`Options::jobs_mapped_when_short`, with `jobsmapped`):
-    /// `supdb-jobsshort`, `supdb-zslabjobs`, `supdb-zstrideallslabjobs`.
-    jobsshort: bool,
-    /// The jobs' arrays from the allocator, the engine's shape before
-    /// (`Options::jobs_mapped` off): `supdb-jobsheap`.
-    jobsheap: bool,
     /// The store's segments, their ordered indexes and their form files
     /// kept in one data file (`Options::one_file`): `supdb-onefile`, and
     /// `supdb-ingestonefile` buffered.
     onefile: bool,
-    /// The jobs' mapped arrays kept in a pool between jobs while the
-    /// store has room and given back where it reads short
-    /// (`Options::jobs_pooled`, with `jobsmapped`): `supdb-jobspooled`.
-    jobspooled: bool,
     /// A handle's memo of decoded groups in a slab of its own, mapped by
     /// the engine and unmapped with the handle
     /// (`Options::zpages_memo_slab`): `supdb-zmemoslab`,
@@ -1290,10 +1187,6 @@ pub struct Supdb {
     /// block cache off and the upkeep the writer's: `supdb-heldinplace`,
     /// beside `supdb-heldnfinline`, which differs in the overwrite alone.
     inplace: bool,
-    /// The upkeep thread's passes batched to this percentage of the
-    /// store's keys (`Options::upkeep_batch_pct`) under the held log with
-    /// no frames: `supdb-heldbatch1`.
-    upkeepbatch: Option<usize>,
     /// EXPERIMENT: the live table written by every thread's handle at once
     /// (`Options::shared_writers`), under the held log with no frames, the
     /// block cache off, the upkeep the writer's and ordered ingest off,
@@ -1467,31 +1360,10 @@ struct Policy {
     /// Who keeps the writer's upkeep, where not the engine's own choice:
     /// the writer itself, as before the thread. `supdb-inline`.
     upkeep: Option<supdb::Upkeep>,
-    /// A buffered commit near reads lends the batches of a burst after
-    /// its first, each at most a hundredth of the store's keys, and holds
-    /// until the thread has filed each, where the engine files them in
-    /// the commit (`Options::upkeep_pace_pct` at one).
-    /// `supdb-ingestpaced`, and `supdb-heldpaced` under the held log; a
-    /// durable store's commits lend either way, so it has no durable
-    /// twin.
-    paced: bool,
-    /// With `paced`, a paced batch lent within the share and not held
-    /// for (`Options::upkeep_pace_holds` off). `supdb-ingestpacelends`,
-    /// `supdb-heldpacelends`.
-    pacelends: bool,
     /// Under the held log, a burst's batches filed by their commits as
     /// under any other policy, where the engine lends them
     /// (`Options::held_bursts_lend` off). `supdb-heldfiles`.
     heldfiles: bool,
-    /// A landing far from reads takes its pieces' ranks and bounds as any
-    /// landing did (`Options::land_ranks_far`). `supdb-ingestranksfar`,
-    /// and `supdb-ranksfar` durable.
-    ranksfar: bool,
-    /// The pieces ranked whole against their partitions, by the segment
-    /// work near reads and by a reader that meets a piece without ranks
-    /// (`Options::piece_ranks_whole`). `supdb-ingestrankswhole`, and
-    /// `supdb-rankswhole` durable.
-    rankswhole: bool,
     /// A merge's first pass reads its inputs' keys off the records, as
     /// before the heads carried them (`Options::merge_keys_by_heads` off).
     /// `supdb-ingestmergerecordkeys`, and `supdb-mergerecordkeys` durable.
@@ -1527,27 +1399,6 @@ struct Policy {
     /// window ahead of its walk (`Options::merge_read_ahead` at
     /// `MERGE_AHEAD_WINDOW`). `supdb-mergeahead`, durable.
     mergeahead: bool,
-    /// The block cache reads a block boundary's key off the ordered index's
-    /// top level in memory, where the default reads the partition's record
-    /// (`Options::boundary_keys_from_top`). `supdb-ingestboundarytop`, and
-    /// `supdb-boundarytop` durable.
-    boundarytop: bool,
-    /// The builder ahead starts in core alone, the shape before it ran out
-    /// of core for the partitions in memory (`Options::ahead_out_of_core`
-    /// off). `supdb-ingestaheadincore`, and `supdb-aheadincore` durable.
-    aheadincore: bool,
-    /// The builder ahead out of core builds a partition whatever share of
-    /// its pages the cache holds (`Options::ahead_resident_pct` zero): the
-    /// shape refuted on the lag sweep. `supdb-aheadcold`.
-    aheadcold: bool,
-    /// The builder ahead out of core starting at a state's first scan
-    /// (`Options::ahead_out_of_core_scans` zero), the shape the lag sweep
-    /// priced against: `supdb-aheadeager`.
-    aheadeager: bool,
-    /// The builder ahead in core starting at a state's first scan
-    /// (`Options::ahead_in_core_scans_div` zero), the shape before it
-    /// waited for a state that is being scanned: `supdb-aheadfirst`.
-    aheadfirst: bool,
     /// The fills' forms shed where their room goes while the cache's
     /// budget is not bound, for the commit's fill to build again
     /// (`Options::forms_settle_sheds_unbound`): `supdb-settleshedunbound`.
@@ -1664,13 +1515,6 @@ struct Policy {
     /// before `Options::direct_derive_keys`. `supdb-keycopies`, and
     /// `supdb-ingestkeycopies` buffered.
     keycopies: bool,
-    /// The install of the builder ahead's forms reads each block's bounds
-    /// from the partition itself, `Options::ahead_sends_bounds` off.
-    /// `supdb-installreads`.
-    installreads: bool,
-    /// The upkeep thread files on however far the writes have outrun it,
-    /// `Options::upkeep_abandons` off. `supdb-noabandon`.
-    noabandon: bool,
     /// A pass on the upkeep thread gives the writer its upkeep back at
     /// its next step, `Options::upkeep_yields` on. `supdb-passyield`.
     passyield: bool,
@@ -1686,11 +1530,6 @@ struct Policy {
     /// default: `supdb-zrewarmturn` looks at every turn, `supdb-zrewarmtick`
     /// at the controller's step alone.
     zrewarmturn: Option<bool>,
-    /// The selector's first buy makes the crossing where the land look
-    /// has not (`Options::zpages_buy_crosses`), `None` for the engine's
-    /// default: `supdb-zbuycross`, and beside the jobs' mapped arrays
-    /// `supdb-jobsmappedbuycross` and `supdb-jobspooledbuycross`.
-    zbuycross: Option<bool>,
     /// A flush whose writes were all durable before it answered once its
     /// seal is readable, the seal's fsync and its manifest left to the
     /// segment work's loop (`Options::drain_answers_readable`), `None` for
@@ -1728,9 +1567,6 @@ struct Policy {
     /// A syncing commit's batches of a burst lent unpaced, the shape before
     /// `Options::upkeep_pace_syncs_bp`. `supdb-nopacesyncs`.
     nopacesyncs: bool,
-    /// The syncing pace stopped at any gate but the raw form's, the shape
-    /// before `Options::upkeep_pace_syncs_census`. `supdb-pacesyncsraw`.
-    pacesyncsraw: bool,
     /// The syncing pace at five basis points of the store's keys where
     /// `Options::upkeep_pace_syncs_bp` ships 25. `supdb-pacesyncs5`.
     pacesyncs5: bool,
@@ -1777,15 +1613,9 @@ struct Policy {
     /// piece, or none for the engine's own, which leaves them for the
     /// partition merge. `supdb-tier`.
     tier: Option<usize>,
-    /// Whether a publish starts the builder and a commit installs its
-    /// forms. `supdb-aheadpub`.
-    aheadpub: bool,
     /// A flush that does not partition leaves its pieces as they are,
     /// as before `Options::flush_schedules`. `supdb-ingestleave`.
     leave: bool,
-    /// The builder's minimum blocks, or none for the engine's own.
-    /// `supdb-ahead`.
-    aheadmin: Option<usize>,
     /// The seal cap this arm pins, or none for the engine's own.
     /// `supdb-noseal`.
     sealcap: Option<usize>,
@@ -1810,10 +1640,6 @@ struct Policy {
     /// of its values (`Options::direct_table_refs`). `supdb-refvals`, and
     /// `supdb-ingestrefvals` buffered.
     refvals: bool,
-    /// A piece's keys ranked over the partition's records, as before
-    /// `Options::piece_ranks_by_heads`. `supdb-rankrecords`, and
-    /// `supdb-ingestrankrecords` buffered.
-    rankrecords: bool,
     /// A store with no partitions partitioned once it is read,
     /// `Options::adaptive_shape`. `supdb-ingestshape`.
     shape: bool,
@@ -1829,9 +1655,6 @@ struct Policy {
     /// `SegmentOptions::write_piece`. `supdb-pmd`, and `supdb-ingestpmd`
     /// buffered.
     pmd: bool,
-    /// The upkeep thread's pass bounded: `supdb-shortpass`, and
-    /// `supdb-ingestshortpass` buffered.
-    shortpass: bool,
     /// The upkeep thread's fill never yielding its conversions:
     /// `supdb-noyield`, and `supdb-ingestnoyield` buffered.
     noyield: bool,
@@ -1859,19 +1682,8 @@ struct Policy {
     densefrom: usize,
     /// Conversions at the dense count alone: `...convert16`.
     convert16: bool,
-    /// Syncing batches held within the batch: `supdb-pacesyncsbatch`.
-    pacesyncsbatch: bool,
-    /// The syncing pace by cut-offs: `supdb-pacesyncsthresholds`.
-    pacesyncsthresholds: bool,
     /// A filed burst's builds in the commit: `...settlebuildsfiled`.
     settlebuildsfiled: bool,
-    /// The background work as the cost model orders it: `supdb-bg`, and
-    /// `supdb-ingestbg` buffered.
-    bg: bool,
-    /// `bg` with the thread's lag bounded and its passes batched
-    /// (`Options::upkeep_lag_pct`, `Options::upkeep_batch_pct`):
-    /// `supdb-bglag`, and `supdb-ingestbglag` buffered.
-    bglag: bool,
     /// A point read of a partition through its ordered index
     /// (`Options::point_via_ord`): `supdb-nocacheordread`.
     ordread: bool,
@@ -2020,27 +1832,9 @@ struct Policy {
     /// lies (`Options::zpages_stride_step_direct`):
     /// `supdb-zsparsebuildstep` beside `supdb-zsparsebuild`.
     zstridestep: Option<bool>,
-    /// The seals', merges' and closes' large per-key arrays as the
-    /// engine's own mappings (`Options::jobs_mapped`): `supdb-jobsmapped`
-    /// beside `supdb`, and `supdb-zstridealldropagainjobs` beside
-    /// `supdb-zstridealldropagain`.
-    jobsmapped: bool,
-    /// The jobs' arrays mapped only while the store is short of memory
-    /// (`Options::jobs_mapped_when_short`): `supdb-jobsshort` beside
-    /// `supdb-jobsmapped`, and with the memos' slabs in `supdb-zslabjobs`
-    /// and `supdb-zstrideallslabjobs`.
-    jobsshort: bool,
-    /// The jobs' arrays from the allocator (`Options::jobs_mapped` off):
-    /// `supdb-jobsheap` beside `supdb`.
-    jobsheap: bool,
     /// The store kept in one file (`Options::one_file`): `supdb-onefile`
     /// beside `supdb`, `supdb-ingestonefile` beside `supdb-ingest`.
     onefile: bool,
-    /// The jobs' mapped arrays from a pool that keeps them between jobs
-    /// while the store has room and gives them back where it reads short
-    /// of memory (`Options::jobs_pooled`): `supdb-jobspooled` beside
-    /// `supdb-jobsmapped` and `supdb`.
-    jobspooled: bool,
     /// The handles' memos in slabs of their own
     /// (`Options::zpages_memo_slab`): `supdb-zmemoslab` beside `supdb`, and
     /// `supdb-zstrideallslab` beside `supdb-zstridealldropagain`.
@@ -2067,9 +1861,6 @@ struct Policy {
     /// Puts overwritten in place (`Options::put_in_place`):
     /// `supdb-heldinplace`.
     inplace: bool,
-    /// The upkeep's passes batched (`Options::upkeep_batch_pct`):
-    /// `supdb-heldbatch1`.
-    upkeepbatch: Option<usize>,
     /// Every thread's handle writing the live table
     /// (`Options::shared_writers`): `supdb-heldshared`.
     shared: bool,
@@ -2098,11 +1889,6 @@ struct Policy {
     /// time and no batch behind a commit, which is FASTER's one level.
     ownhandle: bool,
 }
-
-/// The share of the store's keys a pass of `supdb-shortpass` files at
-/// most: the square-root rule's pass size at the quick ladder's rungs
-/// (`docs/engine.md`, the cost model).
-const SHORT_PASS_PCT: usize = 2;
 
 impl Default for Policy {
     /// `supdb`: the shipping configuration.
@@ -2135,11 +1921,7 @@ impl Default for Policy {
             manifestfree: false,
             oidxsync: false,
             refvals: false,
-            paced: false,
-            pacelends: false,
             heldfiles: false,
-            ranksfar: false,
-            rankswhole: false,
             mergerecordkeys: false,
             mergewalkrescan: false,
             mergenoverify: false,
@@ -2148,11 +1930,6 @@ impl Default for Policy {
             walkeep: false,
             bgidle: false,
             mergeahead: false,
-            boundarytop: false,
-            aheadincore: false,
-            aheadcold: false,
-            aheadeager: false,
-            aheadfirst: false,
             settleshedunbound: false,
             settleformnear: false,
             settlegallop: false,
@@ -2181,13 +1958,10 @@ impl Default for Policy {
             recordsteps: false,
             copyvals: false,
             keycopies: false,
-            installreads: false,
-            noabandon: false,
             passyield: false,
             settlelazyraw: false,
             rewarmtrim: false,
             zrewarmturn: None,
-            zbuycross: None,
             drainreadable: None,
             syncbeside: None,
             directlean: None,
@@ -2196,7 +1970,6 @@ impl Default for Policy {
             formson: false,
             settleroomstill: false,
             nopacesyncs: false,
-            pacesyncsraw: false,
             pacesyncs5: false,
             oocz: false,
             walappend: false,
@@ -2208,12 +1981,10 @@ impl Default for Policy {
             noalert: false,
             ordlog: false,
             fatentries: false,
-            rankrecords: false,
             shape: false,
             rotate: false,
             idle: false,
             pmd: false,
-            shortpass: false,
             noyield: false,
             zhotline: false,
             zhotgrowth5: false,
@@ -2226,11 +1997,7 @@ impl Default for Policy {
             frozencount: false,
             densefrom: 0,
             convert16: false,
-            pacesyncsbatch: false,
-            pacesyncsthresholds: false,
             settlebuildsfiled: false,
-            bg: false,
-            bglag: false,
             ordread: false,
             zpages: false,
             zpages_nodrop: false,
@@ -2268,11 +2035,7 @@ impl Default for Policy {
             landboundsread: None,
             mergequiet: None,
             zstridestep: None,
-            jobsmapped: false,
-            jobsshort: false,
-            jobsheap: false,
             onefile: false,
-            jobspooled: false,
             zmemoslab: false,
             held: false,
             holdcap: None,
@@ -2280,14 +2043,12 @@ impl Default for Policy {
             noframes: false,
             indexzeropage: false,
             inplace: false,
-            upkeepbatch: None,
             shared: false,
             sharedbig: false,
             sharedcapindex: false,
             sharedfallalways: false,
             noshare: false,
             ownhandle: false,
-            aheadmin: None,
             lazyforms: false,
             eager: None,
             recent: None,
@@ -2297,7 +2058,6 @@ impl Default for Policy {
             settleall: false,
             upkeep: None,
             tier: None,
-            aheadpub: false,
             leave: false,
         }
     }
@@ -2950,31 +2710,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb` whose upkeep thread files at most a share of the store's
-    /// keys in one pass and re-posts the rest.
-    pub fn create_shortpass(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                shortpass: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` with the bounded pass, as `supdb-shortpass`.
-    pub fn create_ingest_shortpass(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                shortpass: true,
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb` whose upkeep thread converts every dense form a fill
     /// meets, yielding to no commit: the shape before the yield.
     pub fn create_noyield(path: &Path) -> Res<Supdb> {
@@ -3119,19 +2854,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb` whose jobs' large per-key arrays are the engine's own
-    /// mappings, unmapped as each job ends (`Options::jobs_mapped`):
-    /// `supdb-jobsmapped`.
-    pub fn create_jobsmapped(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                jobsmapped: true,
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb` whose handles keep their memos of decoded groups in slabs
     /// of their own, a cell a group, unmapped as each handle drops
     /// (`Options::zpages_memo_slab`): `supdb-zmemoslab`.
@@ -3140,33 +2862,6 @@ impl Supdb {
             path,
             Policy {
                 zmemoslab: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-jobsmapped` only while the store is short of memory
-    /// (`Options::jobs_mapped_when_short`): `supdb-jobsshort`.
-    pub fn create_jobsshort(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                jobsmapped: true,
-                jobsshort: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` whose jobs' large per-key arrays come from the allocator,
-    /// the engine's shape before (`Options::jobs_mapped` off): the arenas
-    /// of the jobs' threads keep what the jobs held, a hundred megabytes
-    /// and more under a bound. `supdb-jobsheap`.
-    pub fn create_jobsheap(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                jobsheap: true,
                 ..Policy::default()
             },
         )
@@ -3243,74 +2938,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb` whose crossing is left to the land look
-    /// (`Options::zpages_buy_crosses` off): a store bought under the
-    /// look's line has its form files attached cold. `supdb-nobuycross`.
-    pub fn create_nobuycross(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                zbuycross: Some(false),
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-jobsmapped` with the mappings kept in a pool between jobs
-    /// while the store has room, and the pool emptied and held off where
-    /// it reads short of memory (`Options::jobs_pooled`):
-    /// `supdb-jobspooled`.
-    pub fn create_jobspooled(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                jobsmapped: true,
-                jobspooled: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` with both of what its threads leave in the allocator given
-    /// back: the handles' memos in slabs (`Options::zpages_memo_slab`) and
-    /// the jobs' arrays mapped while the store is short of memory
-    /// (`Options::jobs_mapped`, `Options::jobs_mapped_when_short`):
-    /// `supdb-zslabjobs`. An arena a seal's sort filled and one a reader's
-    /// memo filled stay resident alike, and each option gives back one.
-    pub fn create_zslabjobs(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                zmemoslab: true,
-                jobsmapped: true,
-                jobsshort: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-zstridealldropagain` with the same two:
-    /// `supdb-zstrideallslabjobs`.
-    pub fn create_zstride_all_slab_jobs(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                zstride: Some(supdb::ZStride::Forced),
-                zstride_room: Some(true),
-                zstride_convert: Some(true),
-                zaskdropped: Some(true),
-                zhotbeside: Some(true),
-                zdriveend: Some(true),
-                zcrossraw: Some(true),
-                zdropagain: Some(true),
-                zmemoslab: true,
-                jobsmapped: true,
-                jobsshort: true,
-                ..Policy::zblock()
-            },
-        )
-    }
-
     /// `supdb-zstridealldropagain` with the same
     /// (`Options::zpages_memo_slab`): `supdb-zstrideallslab`, the stride
     /// form's arm with what its readers' handles held given back as they
@@ -3328,28 +2955,6 @@ impl Supdb {
                 zcrossraw: Some(true),
                 zdropagain: Some(true),
                 zmemoslab: true,
-                ..Policy::zblock()
-            },
-        )
-    }
-
-    /// `supdb-zstridealldropagain` with the same (`Options::jobs_mapped`):
-    /// `supdb-zstridealldropagainjobs`, the stride form's arm with what
-    /// its jobs' threads held given back, under a bound where that is the
-    /// room its files are short of.
-    pub fn create_zstride_all_dropagain_jobs(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                zstride: Some(supdb::ZStride::Forced),
-                zstride_room: Some(true),
-                zstride_convert: Some(true),
-                zaskdropped: Some(true),
-                zhotbeside: Some(true),
-                zdriveend: Some(true),
-                zcrossraw: Some(true),
-                zdropagain: Some(true),
-                jobsmapped: true,
                 ..Policy::zblock()
             },
         )
@@ -3738,55 +3343,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb` with the background work the cost model orders.
-    pub fn create_bg(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                bg: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` with the background work the cost model orders.
-    pub fn create_ingest_bg(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                bg: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-bg` with the thread's lag bounded and its passes batched.
-    pub fn create_bglag(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                bglag: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingestbg` with the thread's lag bounded and its passes
-    /// batched.
-    pub fn create_ingest_bglag(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                bglag: true,
-                ..Policy::default()
-            },
-        )
-    }
-
     /// EXPERIMENT: `supdb` whose commits seal whenever no seal is writing
     /// (`Options::seal_idle`).
     pub fn create_idle(path: &Path) -> Res<Supdb> {
@@ -4022,20 +3578,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb` with the builder started at the first commit after a
-    /// publish and its forms installed at the commits they arrive at.
-    /// Against `supdb` it prices what a table filled before the first
-    /// read is worth against the filing the posting commits do.
-    pub fn create_aheadpub(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                aheadpub: true,
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb` settling by its backlog only within `RECENT` percent of
     /// the store's keys written since the last scan (ten unless set), at
     /// `BACKLOG` percent of the store's keys or the engine's own bound.
@@ -4085,36 +3627,6 @@ impl Supdb {
             path,
             Policy {
                 lazyforms: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` with no builder ahead at any size
-    /// (`Options::scan_cache_ahead_min_blocks` past every store): against
-    /// `supdb` under a bound it prices the forms the builder posts against
-    /// the scanning thread's install of them.
-    pub fn create_noahead(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                aheadmin: Some(usize::MAX),
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` with the builder starting on any store. Below
-    /// `scan_cache_ahead_min_blocks` the builder declines and the writer
-    /// fills the forms inline at the commit instead; the threshold was
-    /// measured as the builder against no builder at all, never against
-    /// that inline fill, and at ten and thirty thousand keys the inline
-    /// fill is what ycsb-E pays for.
-    pub fn create_ahead(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                aheadmin: Some(0),
                 ..Policy::default()
             },
         )
@@ -4234,93 +3746,6 @@ impl Supdb {
                 partition: false,
                 durable: false,
                 refvals: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` with the batches of a burst after its first lent to
-    /// the upkeep thread and held for until it has filed each
-    /// (`Options::upkeep_pace_pct` at one), where the engine files them
-    /// in the commit: against `supdb-ingest` it prices the hand-over.
-    pub fn create_ingest_paced(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                paced: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingestpaced` lending a paced batch within the share, the
-    /// thread left to trail by it (`Options::upkeep_pace_holds` off).
-    pub fn create_ingest_pacelends(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                paced: true,
-                pacelends: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` whose landings take their pieces' ranks and bounds far from
-    /// reads as well: against `supdb` it prices the walk on a load nobody
-    /// reads, which a bound turns into faults on the segment work's thread.
-    pub fn create_ranksfar(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                ranksfar: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` whose landings take their pieces' ranks and bounds
-    /// far from reads as well: against `supdb-ingest` it prices the walk on
-    /// the buffered loads.
-    pub fn create_ingest_ranksfar(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                ranksfar: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` whose pieces are ranked whole against their partitions --
-    /// by the segment work near reads and by a reader that meets a piece
-    /// without ranks -- as every arm's were before the cuts were found at
-    /// the builds (`Options::piece_ranks_whole`): against `supdb` it
-    /// prices the whole ranking.
-    pub fn create_rankswhole(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                rankswhole: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` whose pieces are ranked whole, as `supdb-rankswhole`.
-    pub fn create_ingest_rankswhole(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                rankswhole: true,
                 ..Policy::default()
             },
         )
@@ -4477,34 +3902,6 @@ impl Supdb {
             Policy {
                 zpages_off: true,
                 nofitshort: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` whose block cache reads its boundary keys off the ordered
-    /// index's top level, where the default reads the partition's records
-    /// (`Options::boundary_keys_from_top`): against `supdb` under a bound
-    /// it prices the records' pages.
-    pub fn create_boundarytop(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                boundarytop: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` reading its boundary keys off the top level, as
-    /// `supdb-boundarytop`.
-    pub fn create_ingest_boundarytop(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                boundarytop: true,
                 ..Policy::default()
             },
         )
@@ -4943,30 +4340,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb` with the install of the builder ahead's forms reading
-    /// each block's bounds itself.
-    pub fn create_installreads(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                installreads: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` with the upkeep thread filing on however far the writes
-    /// have outrun it.
-    pub fn create_noabandon(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                noabandon: true,
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb` whose upkeep passes yield to the writer at their next step.
     pub fn create_passyield(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
@@ -4997,22 +4370,6 @@ impl Supdb {
             path,
             Policy {
                 rewarmtrim: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// A probe's arm: `supdb-nozpages` with a job's arrays mapped
-    /// (`Options::zpages` off and `Options::jobs_mapped`), for what the
-    /// store reads at three million keys under 1 GiB with neither the
-    /// controller's preparations for the compact form nor the arenas the
-    /// jobs' threads leave. `supdb-nozjobs`.
-    pub fn create_nozjobs(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                zpages_off: true,
-                jobsmapped: true,
                 ..Policy::default()
             },
         )
@@ -5172,48 +4529,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb` whose selector makes the crossing at its first buy where
-    /// the land look has not by then (`Options::zpages_buy_crosses`): the
-    /// form files built ahead are asked back before they are attached,
-    /// where the default attaches them cold in a store bought under the
-    /// look's line.
-    pub fn create_zbuycross(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                zbuycross: Some(true),
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-jobsmapped` with the crossing made at the buy
-    /// (`Options::zpages_buy_crosses`): `supdb-jobsmappedbuycross`.
-    pub fn create_jobsmapped_buycross(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                jobsmapped: true,
-                zbuycross: Some(true),
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-jobspooled` with the crossing made at the buy
-    /// (`Options::zpages_buy_crosses`): `supdb-jobspooledbuycross`.
-    pub fn create_jobspooled_buycross(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                jobsmapped: true,
-                jobspooled: true,
-                zbuycross: Some(true),
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb` whose fills' room is closed by any growth of the group's
     /// refaults (`Options::forms_settle_room_pressure` off).
     pub fn create_settleroomstill(path: &Path) -> Res<Supdb> {
@@ -5305,18 +4620,6 @@ impl Supdb {
             path,
             Policy {
                 pacesyncs5: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` whose syncing pace stops at any gate but the raw form's
-    /// (`Options::upkeep_pace_syncs_census` off).
-    pub fn create_pacesyncsraw(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                pacesyncsraw: true,
                 ..Policy::default()
             },
         )
@@ -5442,32 +4745,6 @@ impl Supdb {
                 partition: false,
                 durable: false,
                 fatentries: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` ranking a piece's keys over the partition's records, as
-    /// before `Options::piece_ranks_by_heads`: against `supdb` it prices
-    /// the ranking over the index's heads, on the segment work's thread.
-    pub fn create_rankrecords(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                rankrecords: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` ranking over the records, as `supdb-rankrecords`.
-    pub fn create_ingest_rankrecords(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                rankrecords: true,
                 ..Policy::default()
             },
         )
@@ -6104,11 +5381,7 @@ impl Supdb {
             manifestfree,
             oidxsync,
             refvals,
-            paced,
-            pacelends,
             heldfiles,
-            ranksfar,
-            rankswhole,
             mergerecordkeys,
             mergewalkrescan,
             mergenoverify,
@@ -6117,11 +5390,6 @@ impl Supdb {
             walkeep,
             bgidle,
             mergeahead,
-            boundarytop,
-            aheadincore,
-            aheadcold,
-            aheadeager,
-            aheadfirst,
             settleshedunbound,
             settleformnear,
             settlegallop,
@@ -6150,13 +5418,10 @@ impl Supdb {
             recordsteps,
             copyvals,
             keycopies,
-            installreads,
-            noabandon,
             passyield,
             settlelazyraw,
             rewarmtrim,
             zrewarmturn,
-            zbuycross,
             drainreadable,
             syncbeside,
             directlean,
@@ -6165,7 +5430,6 @@ impl Supdb {
             formson,
             settleroomstill,
             nopacesyncs,
-            pacesyncsraw,
             pacesyncs5,
             oocz,
             walappend,
@@ -6177,9 +5441,7 @@ impl Supdb {
             noalert,
             ordlog,
             fatentries,
-            rankrecords,
             shape,
-            aheadmin,
             lazyforms,
             eager,
             recent,
@@ -6189,12 +5451,10 @@ impl Supdb {
             settleall,
             upkeep,
             tier,
-            aheadpub,
             leave,
             rotate,
             idle,
             pmd,
-            shortpass,
             noyield,
             zhotline,
             zhotgrowth5,
@@ -6207,11 +5467,7 @@ impl Supdb {
             frozencount,
             densefrom,
             convert16,
-            pacesyncsbatch,
-            pacesyncsthresholds,
             settlebuildsfiled,
-            bg,
-            bglag,
             ordread,
             zpages,
             zpages_nodrop,
@@ -6249,11 +5505,7 @@ impl Supdb {
             landboundsread,
             mergequiet,
             zstridestep,
-            jobsmapped,
-            jobsshort,
-            jobsheap,
             onefile,
-            jobspooled,
             zmemoslab,
             held,
             holdcap,
@@ -6261,7 +5513,6 @@ impl Supdb {
             noframes,
             indexzeropage,
             inplace,
-            upkeepbatch,
             shared,
             sharedbig,
             sharedcapindex,
@@ -6356,39 +5607,12 @@ impl Supdb {
             manifest_spare: !manifestfree,
             ord_durable: oidxsync,
             direct_table_refs: refvals,
-            piece_ranks_by_heads: !rankrecords,
-            forms_convert_unread: !(bg || bglag),
             forms_convert_yield: !noyield,
-            // The bounded pass, at the share the square-root rule of the
-            // cost model gives at these rungs.
-            upkeep_pass_pct: if shortpass {
-                SHORT_PASS_PCT
-            } else {
-                supdb::Options::default().upkeep_pass_pct
-            },
-            // The thread trails a burst by at most a sixth of the store's
-            // keys with reads around, and begins a pass for no fewer than
-            // a twelfth: the bound and the batch of the cost model, as
-            // the shares the sweep at a hundred thousand keys settled on.
-            upkeep_lag_pct: if bglag { 16 } else { 0 },
-            upkeep_batch_pct: if bglag {
-                8
-            } else {
-                upkeepbatch.unwrap_or(supdb::Options::default().upkeep_batch_pct)
-            },
             // The settle bound on every segment's keys, as it was.
             forms_settle_keys_all: settleall,
             // The upkeep where the arm puts it, or where the engine does.
             upkeep: upkeep.unwrap_or(supdb::Options::default().upkeep),
-            upkeep_pace_pct: if paced {
-                1
-            } else {
-                supdb::Options::default().upkeep_pace_pct
-            },
-            upkeep_pace_holds: !pacelends,
             held_bursts_lend: !heldfiles,
-            land_ranks_far: ranksfar,
-            piece_ranks_whole: rankswhole,
             merge_keys_by_heads: !mergerecordkeys,
             merge_walk_cached: !mergewalkrescan,
             merge_verifies_inputs: !mergenoverify,
@@ -6408,23 +5632,6 @@ impl Supdb {
                 0
             } else {
                 supdb::Options::default().wal_drop_bytes
-            },
-            boundary_keys_from_top: boundarytop,
-            ahead_out_of_core: !aheadincore,
-            ahead_resident_pct: if aheadcold {
-                0
-            } else {
-                supdb::Options::default().ahead_resident_pct
-            },
-            ahead_out_of_core_scans: if aheadeager {
-                0
-            } else {
-                supdb::Options::default().ahead_out_of_core_scans
-            },
-            ahead_in_core_scans_div: if aheadfirst {
-                0
-            } else {
-                supdb::Options::default().ahead_in_core_scans_div
             },
             forms_settle_sheds_unbound: settleshedunbound,
             settle_form_ahead: if settleformnear {
@@ -6468,14 +5675,11 @@ impl Supdb {
             forms_fit_sweep: !nosweep,
             manifest_slots: !manifestrename,
             manifest_pending: manifestpending,
-            ahead_sends_bounds: !installreads,
-            upkeep_abandons: !noabandon,
             upkeep_yields: passyield,
             settle_lazy_raw: settlelazyraw,
             zpages_rewarm_trims: rewarmtrim,
             zpages_rewarm_every_turn: zrewarmturn
                 .unwrap_or(supdb::Options::default().zpages_rewarm_every_turn),
-            zpages_buy_crosses: zbuycross.unwrap_or(supdb::Options::default().zpages_buy_crosses),
             drain_answers_readable: drainreadable
                 .unwrap_or(supdb::Options::default().drain_answers_readable),
             drain_syncs_beside: syncbeside.unwrap_or(supdb::Options::default().drain_syncs_beside),
@@ -6492,7 +5696,6 @@ impl Supdb {
             } else {
                 supdb::Options::default().upkeep_pace_syncs_bp
             },
-            upkeep_pace_syncs_census: !pacesyncsraw,
             out_of_core_installed: oocz,
             recycle_wal: !walappend,
             wal_ahead_bytes: if walprefill { 0 } else { 1 << 20 },
@@ -6518,7 +5721,6 @@ impl Supdb {
             tier_pieces: tier.unwrap_or(supdb::Options::default().tier_pieces),
             // The builder started by a publish and installed by a commit,
             // or started by a scan as it is.
-            build_ahead_on_publish: aheadpub,
             // The forms published for a handle, or at every maintained
             // commit as they were.
             flush_schedules: !leave,
@@ -6591,8 +5793,6 @@ impl Supdb {
             },
             forms_convert_reads: if densefrom > 0 { conv_reads_env() } else { 0 },
             forms_convert_at_walk: densefrom > 0 && std::env::var("CONVWALK").as_deref() == Ok("1"),
-            upkeep_pace_syncs_to_share: !pacesyncsbatch,
-            upkeep_pace_syncs_model: !pacesyncsbatch && !pacesyncsthresholds,
             forms_settle_builds_filed: settlebuildsfiled,
             scan_start_cache: if zstartcache { 4096 } else { 0 },
             // The stride form follows the engine, but for an arm that
@@ -6630,10 +5830,7 @@ impl Supdb {
                 .unwrap_or(supdb::Options::default().merge_parallel_quiet),
             zpages_stride_step_direct: zstridestep
                 .unwrap_or(supdb::Options::default().zpages_stride_step_direct),
-            jobs_mapped: !jobsheap && (jobsmapped || supdb::Options::default().jobs_mapped),
             one_file: onefile,
-            jobs_mapped_when_short: jobsshort,
-            jobs_pooled: jobspooled,
             zpages_memo_slab: zmemoslab,
             zpages_seek_ord: if zpages_heads {
                 true
@@ -6659,8 +5856,6 @@ impl Supdb {
             // Below this the builder declines and the writer fills the
             // forms inline on the commit path instead, which is the
             // comparison the threshold was never measured against.
-            scan_cache_ahead_min_blocks: aheadmin
-                .unwrap_or(supdb::Options::default().scan_cache_ahead_min_blocks),
             // The guarantee the arm's row names, not the engine's default:
             // durable per batch, or frames written per commit and fsynced
             // at `sync`, which is how `lmdb-nosync` and `rocksdb-nosync`
@@ -6774,11 +5969,7 @@ impl Supdb {
             manifestfree,
             oidxsync,
             refvals,
-            paced,
-            pacelends,
             heldfiles,
-            ranksfar,
-            rankswhole,
             mergerecordkeys,
             mergewalkrescan,
             mergenoverify,
@@ -6787,11 +5978,6 @@ impl Supdb {
             walkeep,
             bgidle,
             mergeahead,
-            boundarytop,
-            aheadincore,
-            aheadcold,
-            aheadeager,
-            aheadfirst,
             settleshedunbound,
             settleformnear,
             settlegallop,
@@ -6820,13 +6006,10 @@ impl Supdb {
             recordsteps,
             copyvals,
             keycopies,
-            installreads,
-            noabandon,
             passyield,
             settlelazyraw,
             rewarmtrim,
             zrewarmturn,
-            zbuycross,
             drainreadable,
             syncbeside,
             directlean,
@@ -6835,7 +6018,6 @@ impl Supdb {
             formson,
             settleroomstill,
             nopacesyncs,
-            pacesyncsraw,
             pacesyncs5,
             oocz,
             walappend,
@@ -6847,9 +6029,7 @@ impl Supdb {
             noalert,
             ordlog,
             fatentries,
-            rankrecords,
             shape,
-            aheadmin,
             lazyforms,
             eager,
             recent,
@@ -6859,12 +6039,10 @@ impl Supdb {
             settleall,
             upkeep,
             tier,
-            aheadpub,
             leave,
             rotate,
             idle,
             pmd,
-            shortpass,
             noyield,
             zhotline,
             zhotgrowth5,
@@ -6877,11 +6055,7 @@ impl Supdb {
             frozencount,
             densefrom,
             convert16,
-            pacesyncsbatch,
-            pacesyncsthresholds,
             settlebuildsfiled,
-            bg,
-            bglag,
             ordread,
             zpages,
             zpages_nodrop,
@@ -6918,11 +6092,7 @@ impl Supdb {
             landboundsread,
             mergequiet,
             zstridestep,
-            jobsmapped,
-            jobsshort,
-            jobsheap,
             onefile,
-            jobspooled,
             zmemoslab,
             held,
             holdcap,
@@ -6930,7 +6100,6 @@ impl Supdb {
             noframes,
             indexzeropage,
             inplace,
-            upkeepbatch,
             shared,
             sharedbig,
             sharedcapindex,
@@ -7256,10 +6425,6 @@ impl Engine for Supdb {
             if self.noframes {
                 return if self.noshare {
                     "supdb-heldnoshare"
-                } else if self.heldfiles && self.pacelends {
-                    "supdb-heldpacelends"
-                } else if self.heldfiles && self.paced {
-                    "supdb-heldpaced"
                 } else if self.heldfiles {
                     "supdb-heldfiles"
                 } else if self.ownhandle {
@@ -7282,8 +6447,6 @@ impl Engine for Supdb {
                     "supdb-heldnfnocache"
                 } else if self.indexzeropage {
                     "supdb-heldindexzeropage"
-                } else if self.upkeepbatch.is_some() {
-                    "supdb-heldbatch1"
                 } else if self.noalert {
                     "supdb-heldnoalert"
                 } else if self.upkeep == Some(supdb::Upkeep::Inline) {
@@ -7307,11 +6470,6 @@ impl Engine for Supdb {
         }
         if self.indexzeropage {
             return "supdb-indexzeropage";
-        }
-        // The probe's combinations first, which the single fields below
-        // would name by one of their parts.
-        if self.zpages_off && self.jobsmapped {
-            return "supdb-nozjobs";
         }
         // Before the budget branch, which would name the policy the cache
         // arm whatever else it carries.
@@ -7400,13 +6558,6 @@ impl Engine for Supdb {
                 "supdb-ingestpmd"
             };
         }
-        if self.shortpass {
-            return if self.partition {
-                "supdb-shortpass"
-            } else {
-                "supdb-ingestshortpass"
-            };
-        }
         if self.noyield {
             return if self.partition {
                 "supdb-noyield"
@@ -7458,13 +6609,6 @@ impl Engine for Supdb {
                 "supdb-zstrideallcdrop"
             };
         }
-        if self.zmemoslab && self.jobsmapped {
-            return if self.zstride == Some(supdb::ZStride::Forced) {
-                "supdb-zstrideallslabjobs"
-            } else {
-                "supdb-zslabjobs"
-            };
-        }
         if self.zmemoslab {
             return if self.zstride == Some(supdb::ZStride::Forced) {
                 "supdb-zstrideallslab"
@@ -7472,37 +6616,11 @@ impl Engine for Supdb {
                 "supdb-zmemoslab"
             };
         }
-        if self.jobsheap {
-            return "supdb-jobsheap";
-        }
         if self.onefile {
             return if self.partition {
                 "supdb-onefile"
             } else {
                 "supdb-ingestonefile"
-            };
-        }
-        if self.jobsshort {
-            return "supdb-jobsshort";
-        }
-        if self.jobspooled {
-            return if self.zbuycross == Some(true) {
-                "supdb-jobspooledbuycross"
-            } else {
-                "supdb-jobspooled"
-            };
-        }
-        if self.jobsmapped
-            && self.zbuycross == Some(true)
-            && self.zstride != Some(supdb::ZStride::Forced)
-        {
-            return "supdb-jobsmappedbuycross";
-        }
-        if self.jobsmapped {
-            return if self.zstride == Some(supdb::ZStride::Forced) {
-                "supdb-zstridealldropagainjobs"
-            } else {
-                "supdb-jobsmapped"
             };
         }
         if self.zdropagain == Some(true) {
@@ -7553,20 +6671,6 @@ impl Engine for Supdb {
                 (false, _) => "supdb-zstride",
             };
         }
-        if self.bg {
-            return if self.partition {
-                "supdb-bg"
-            } else {
-                "supdb-ingestbg"
-            };
-        }
-        if self.bglag {
-            return if self.partition {
-                "supdb-bglag"
-            } else {
-                "supdb-ingestbglag"
-            };
-        }
         if self.rotate {
             return if self.shape {
                 "supdb-shaperotate"
@@ -7607,9 +6711,6 @@ impl Engine for Supdb {
         if self.tier.is_some_and(|t| t > 0) {
             return "supdb-tier";
         }
-        if self.aheadpub {
-            return "supdb-aheadpub";
-        }
         if self.leave {
             return "supdb-ingestleave";
         }
@@ -7623,12 +6724,6 @@ impl Engine for Supdb {
         }
         if self.lazyforms {
             return "supdb-lazyforms";
-        }
-        if self.aheadmin == Some(usize::MAX) {
-            return "supdb-noahead";
-        }
-        if self.aheadmin.is_some() {
-            return "supdb-ahead";
         }
         if self.l0.is_some() {
             return "supdb-l0";
@@ -7657,12 +6752,6 @@ impl Engine for Supdb {
                 "supdb-ingestrefvals"
             };
         }
-        if self.pacelends {
-            return "supdb-ingestpacelends";
-        }
-        if self.paced {
-            return "supdb-ingestpaced";
-        }
         if self.settlebuilds == Some(false) {
             return if self.partition {
                 "supdb-settlelate"
@@ -7676,12 +6765,6 @@ impl Engine for Supdb {
             } else {
                 "supdb-ingestsettlegated"
             };
-        }
-        if self.pacesyncsbatch {
-            return "supdb-pacesyncsbatch";
-        }
-        if self.pacesyncsthresholds {
-            return "supdb-pacesyncsthresholds";
         }
         if self.convert16 {
             return if self.partition {
@@ -7728,20 +6811,6 @@ impl Engine for Supdb {
                 "supdb-ingestsettlebuildsfiled"
             };
         }
-        if self.ranksfar {
-            return if self.partition {
-                "supdb-ranksfar"
-            } else {
-                "supdb-ingestranksfar"
-            };
-        }
-        if self.rankswhole {
-            return if self.partition {
-                "supdb-rankswhole"
-            } else {
-                "supdb-ingestrankswhole"
-            };
-        }
         if self.mergerecordkeys {
             return if self.partition {
                 "supdb-mergerecordkeys"
@@ -7785,29 +6854,6 @@ impl Engine for Supdb {
             } else {
                 "supdb-nofitshort"
             };
-        }
-        if self.boundarytop {
-            return if self.partition {
-                "supdb-boundarytop"
-            } else {
-                "supdb-ingestboundarytop"
-            };
-        }
-        if self.aheadincore {
-            return if self.partition {
-                "supdb-aheadincore"
-            } else {
-                "supdb-ingestaheadincore"
-            };
-        }
-        if self.aheadcold {
-            return "supdb-aheadcold";
-        }
-        if self.aheadeager {
-            return "supdb-aheadeager";
-        }
-        if self.aheadfirst {
-            return "supdb-aheadfirst";
         }
         if self.settleshedunbound {
             return "supdb-settleshedunbound";
@@ -7963,12 +7009,6 @@ impl Engine for Supdb {
                 "supdb-ingestkeycopies"
             };
         }
-        if self.installreads {
-            return "supdb-installreads";
-        }
-        if self.noabandon {
-            return "supdb-noabandon";
-        }
         if self.passyield {
             return "supdb-passyield";
         }
@@ -7983,12 +7023,6 @@ impl Engine for Supdb {
         }
         if self.zrewarmturn == Some(false) {
             return "supdb-zrewarmtick";
-        }
-        if self.zbuycross == Some(true) {
-            return "supdb-zbuycross";
-        }
-        if self.zbuycross == Some(false) {
-            return "supdb-nobuycross";
         }
         if self.drainreadable == Some(true) {
             return "supdb-drainreadable";
@@ -8028,9 +7062,6 @@ impl Engine for Supdb {
         }
         if self.nopacesyncs {
             return "supdb-nopacesyncs";
-        }
-        if self.pacesyncsraw {
-            return "supdb-pacesyncsraw";
         }
         if self.pacesyncs5 {
             return "supdb-pacesyncs5";
@@ -8083,13 +7114,6 @@ impl Engine for Supdb {
                 "supdb-fatentries"
             } else {
                 "supdb-ingestfatentries"
-            };
-        }
-        if self.rankrecords {
-            return if self.partition {
-                "supdb-rankrecords"
-            } else {
-                "supdb-ingestrankrecords"
             };
         }
         if self.shape {
@@ -8377,7 +7401,7 @@ impl Engine for Supdb {
             ("upkeep_passes", db.upkeep_counts()[0] as f64),
             ("upkeep_skipped", db.upkeep_counts()[7] as f64),
             // The times the upkeep thread gave its forms up, and of those
-            // the ones its own pin decided (`Options::upkeep_abandons`).
+            // the ones its own pin decided.
             ("upkeep_abandons", db.upkeep_abandons() as f64),
             ("upkeep_abandons_pinned", db.upkeep_abandons_pinned() as f64),
             // The times the cache's own budget bound
@@ -8491,14 +7515,6 @@ impl Engine for Supdb {
             ("heads_owned_mb", (db.heads_owned_counts().2 >> 20) as f64),
             ("heads_beside_copies", db.heads_beside_copies() as f64),
             ("heads_past_fill", db.heads_past_fill() as f64),
-            // The jobs' pool, process-wide and ever (`Options::jobs_pooled`).
-            ("job_pool_takes", supdb::Db::job_pool_counts()[0] as f64),
-            ("job_pool_keeps", supdb::Db::job_pool_counts()[1] as f64),
-            ("job_pool_unmaps", supdb::Db::job_pool_counts()[2] as f64),
-            (
-                "job_pool_mb",
-                (supdb::Db::job_pool_counts()[3] >> 20) as f64,
-            ),
             ("form_heads_ahead", db.settle_ahead_asks()[0] as f64),
             ("table_lines_ahead", db.settle_ahead_asks()[1] as f64),
             // The writer's settles: see `Db::settle_density`.
@@ -8629,7 +7645,6 @@ impl Engine for Supdb {
             ("willneed_asks", z.willneed_asks as f64),
             ("head_asks", z.head_asks as f64),
             ("head_submitted", z.head_submitted as f64),
-            ("top_keys", z.top_keys as f64),
             ("dir_willneeds", z.dir_willneeds as f64),
             ("dir_asks", z.dir_asks as f64),
             ("bounds_head_asks", z.bounds_head_asks as f64),
@@ -10460,8 +9475,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-forms"
         | "supdb-settle"
         | "supdb-noseal"
-        | "supdb-ahead"
-        | "supdb-noahead"
         | "supdb-lazyforms"
         | "supdb-eager"
         | "supdb-nosettle"
@@ -10472,7 +9485,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-settleall"
         | "supdb-inline"
         | "supdb-tier"
-        | "supdb-aheadpub"
         | "supdb-nosnap"
         | "supdb-noadvice"
         | "supdb-advicerandom"
@@ -10545,8 +9557,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-oidxsync"
         | "supdb-refvals"
         | "supdb-settlelate"
-        | "supdb-ranksfar"
-        | "supdb-rankswhole"
         | "supdb-mergerecordkeys"
         | "supdb-mergewalkrescan"
         | "supdb-mergenoverify"
@@ -10556,11 +9566,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-bgidle"
         | "supdb-mergeahead"
         | "supdb-nozpagesnofitshort"
-        | "supdb-boundarytop"
-        | "supdb-aheadincore"
-        | "supdb-aheadcold"
-        | "supdb-aheadeager"
-        | "supdb-aheadfirst"
         | "supdb-settleshedunbound"
         | "supdb-settleformnear"
         | "supdb-settlegallop"
@@ -10593,22 +9598,15 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-recordsteps"
         | "supdb-copyvals"
         | "supdb-keycopies"
-        | "supdb-installreads"
-        | "supdb-noabandon"
         | "supdb-passyield"
         | "supdb-settlelazyraw"
         | "supdb-rewarmtrim"
         | "supdb-zrewarmturn"
         | "supdb-zrewarmtick"
-        | "supdb-zbuycross"
-        | "supdb-jobsmappedbuycross"
-        | "supdb-jobspooledbuycross"
         | "supdb-formsoffbuilt"
-        | "supdb-nozjobs"
         | "supdb-formson"
         | "supdb-settleroomstill"
         | "supdb-nopacesyncs"
-        | "supdb-pacesyncsraw"
         | "supdb-pacesyncs5"
         | "supdb-oocz"
         | "supdb-walappend"
@@ -10625,7 +9623,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-idle"
         | "supdb-pmd"
         | "supdb-hold"
-        | "supdb-shortpass"
         | "supdb-noyield"
         | "supdb-notrim"
         | "supdb-zhotline"
@@ -10644,8 +9641,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestdensefrom"
         | "supdb-convert16"
         | "supdb-ingestconvert16"
-        | "supdb-pacesyncsbatch"
-        | "supdb-pacesyncsthresholds"
         | "supdb-settlebuildsfiled"
         | "supdb-ingestsettlebuildsfiled"
         | "supdb-ingestpromote"
@@ -10669,23 +9664,15 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-landboundsalways"
         | "supdb-boundsold"
         | "supdb-quiet0"
-        | "supdb-jobsmapped"
-        | "supdb-zstridealldropagainjobs"
         | "supdb-zmemoslab"
         | "supdb-zstrideallslab"
-        | "supdb-jobsshort"
-        | "supdb-jobsheap"
         | "supdb-onefile"
         | "supdb-ingestonefile"
-        | "supdb-nobuycross"
         | "supdb-drainreadable"
         | "supdb-drainstrict"
         | "supdb-syncbeside"
         | "supdb-directfull"
         | "supdb-runcreate"
-        | "supdb-jobspooled"
-        | "supdb-zslabjobs"
-        | "supdb-zstrideallslabjobs"
         | "supdb-zdriveend"
         | "supdb-zcrossraw"
         | "supdb-zloadend"
@@ -10693,8 +9680,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-znodriveend"
         | "supdb-znocrossraw"
         | "supdb-zaskdropped"
-        | "supdb-bg"
-        | "supdb-bglag"
         | "lmdb"
         | "lmdb-nordahead"
         | "lmdb3"
@@ -10712,23 +9697,16 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-shaperotate"
         | "supdb-shapeidle"
         | "supdb-ingestpmd"
-        | "supdb-ingestshortpass"
         | "supdb-ingestnoyield"
         | "supdb-ingestmanifestfree"
         | "supdb-ingestoidxsync"
         | "supdb-ingestrefvals"
-        | "supdb-ingestpaced"
         | "supdb-ingestsettleconvertquiet"
-        | "supdb-ingestpacelends"
         | "supdb-ingestsettlelate"
-        | "supdb-ingestranksfar"
-        | "supdb-ingestrankswhole"
         | "supdb-ingestmergerecordkeys"
         | "supdb-ingestmergewalkrescan"
         | "supdb-ingestmergenoverify"
         | "supdb-ingestmmapthr"
-        | "supdb-ingestboundarytop"
-        | "supdb-ingestaheadincore"
         | "supdb-ingestnoland"
         | "supdb-ingestnoidleplan"
         | "supdb-ingesttimers"
@@ -10749,10 +9727,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestordlog"
         | "supdb-ingestfatentries"
         | "supdb-ingestrebuild"
-        | "supdb-rankrecords"
-        | "supdb-ingestrankrecords"
-        | "supdb-ingestbg"
-        | "supdb-ingestbglag"
         | "supdb-ingesthold"
         | "lmdb-nosync"
         | "lmdb3-nosync"
@@ -10798,9 +9772,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-heldnoshare"
         | "supdb-heldhandle"
         | "supdb-heldfiles"
-        | "supdb-heldpaced"
-        | "supdb-heldpacelends"
-        | "supdb-heldbatch1"
         | "proto-shared"
         | "faster" => Guarantee::Memory,
         _ => return None,
@@ -10878,10 +9849,7 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-hold" => supdb_arm(Supdb::create_hold, dir)?,
         "supdb-ingesthold" => supdb_arm(Supdb::create_ingest_hold, dir)?,
         "supdb-tier" => supdb_arm(Supdb::create_tier, dir)?,
-        "supdb-aheadpub" => supdb_arm(Supdb::create_aheadpub, dir)?,
         "supdb-lazyforms" => supdb_arm(Supdb::create_lazyforms, dir)?,
-        "supdb-ahead" => supdb_arm(Supdb::create_ahead, dir)?,
-        "supdb-noahead" => supdb_arm(Supdb::create_noahead, dir)?,
         "supdb-noseal" => supdb_arm(Supdb::create_noseal, dir)?,
         "supdb-nosnap" => supdb_arm(Supdb::create_nosnap, dir)?,
         "supdb-noadvice" => supdb_arm(Supdb::create_noadvice, dir)?,
@@ -11027,22 +9995,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
                         durable: false,
                         held: true,
                         noframes: true,
-                        ..Policy::default()
-                    },
-                )
-            },
-            dir,
-        )?,
-        "supdb-heldbatch1" => supdb_arm(
-            |d| {
-                Supdb::with_policy(
-                    d,
-                    Policy {
-                        partition: false,
-                        durable: false,
-                        held: true,
-                        noframes: true,
-                        upkeepbatch: Some(1),
                         ..Policy::default()
                     },
                 )
@@ -11201,46 +10153,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
             },
             dir,
         )?,
-        // `supdb-heldfiles` with the batches of a burst after its first
-        // lent and held for until the thread has filed each
-        // (`Options::upkeep_pace_pct` at one).
-        "supdb-heldpaced" => supdb_arm(
-            |d| {
-                Supdb::with_policy(
-                    d,
-                    Policy {
-                        partition: false,
-                        durable: false,
-                        held: true,
-                        noframes: true,
-                        heldfiles: true,
-                        paced: true,
-                        ..Policy::default()
-                    },
-                )
-            },
-            dir,
-        )?,
-        // `supdb-heldpaced` with a paced batch lent within the share and
-        // not held for (`Options::upkeep_pace_holds` off).
-        "supdb-heldpacelends" => supdb_arm(
-            |d| {
-                Supdb::with_policy(
-                    d,
-                    Policy {
-                        partition: false,
-                        durable: false,
-                        held: true,
-                        noframes: true,
-                        heldfiles: true,
-                        paced: true,
-                        pacelends: true,
-                        ..Policy::default()
-                    },
-                )
-            },
-            dir,
-        )?,
         "supdb-heldsharedbig" => supdb_arm(
             |d| {
                 Supdb::create_held_shared(
@@ -11318,8 +10230,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-ingestmanifestfree" => supdb_arm(Supdb::create_ingest_manifestfree, dir)?,
         "supdb-ingestoidxsync" => supdb_arm(Supdb::create_ingest_oidxsync, dir)?,
         "supdb-ingestrefvals" => supdb_arm(Supdb::create_ingest_refvals, dir)?,
-        "supdb-rankrecords" => supdb_arm(Supdb::create_rankrecords, dir)?,
-        "supdb-ingestrankrecords" => supdb_arm(Supdb::create_ingest_rankrecords, dir)?,
         "supdb-inlinemaint" => supdb_arm(Supdb::create_inlinemaint, dir)?,
         "supdb-ingestinline" => supdb_arm(Supdb::create_ingest_inline, dir)?,
         "supdb-ingestsync" => supdb_arm(Supdb::create_ingest_sync, dir)?,
@@ -11328,7 +10238,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-shaperotate" => supdb_arm(Supdb::create_shape_rotate, dir)?,
         "supdb-pmd" => supdb_arm(Supdb::create_pmd, dir)?,
         "supdb-ingestpmd" => supdb_arm(Supdb::create_ingest_pmd, dir)?,
-        "supdb-shortpass" => supdb_arm(Supdb::create_shortpass, dir)?,
         "supdb-noyield" => supdb_arm(Supdb::create_noyield, dir)?,
         "supdb-notrim" => supdb_arm(Supdb::create_notrim, dir)?,
         "supdb-zhotline" => supdb_arm(Supdb::create_zhotline, dir)?,
@@ -11367,30 +10276,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
                         partition: false,
                         durable: false,
                         settlebuildsfiled: true,
-                        ..Policy::default()
-                    },
-                )
-            },
-            dir,
-        )?,
-        "supdb-pacesyncsthresholds" => supdb_arm(
-            |d| {
-                Supdb::with_policy(
-                    d,
-                    Policy {
-                        pacesyncsthresholds: true,
-                        ..Policy::default()
-                    },
-                )
-            },
-            dir,
-        )?,
-        "supdb-pacesyncsbatch" => supdb_arm(
-            |d| {
-                Supdb::with_policy(
-                    d,
-                    Policy {
-                        pacesyncsbatch: true,
                         ..Policy::default()
                     },
                 )
@@ -11613,14 +10498,10 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-zstridealldropagaincdrop" => {
             supdb_arm(Supdb::create_zstride_all_dropagain_cdrop, dir)?
         }
-        "supdb-jobsmapped" => supdb_arm(Supdb::create_jobsmapped, dir)?,
         "supdb-zmemoslab" => supdb_arm(Supdb::create_zmemoslab, dir)?,
         "supdb-zstrideallslab" => supdb_arm(Supdb::create_zstride_all_slab, dir)?,
-        "supdb-jobsshort" => supdb_arm(Supdb::create_jobsshort, dir)?,
-        "supdb-jobsheap" => supdb_arm(Supdb::create_jobsheap, dir)?,
         "supdb-onefile" => supdb_arm(Supdb::create_onefile, dir)?,
         "supdb-ingestonefile" => supdb_arm(Supdb::create_ingest_onefile, dir)?,
-        "supdb-nobuycross" => supdb_arm(Supdb::create_nobuycross, dir)?,
         "supdb-drainreadable" => supdb_arm(Supdb::create_drainreadable, dir)?,
         "supdb-drainstrict" => supdb_arm(Supdb::create_drainstrict, dir)?,
         "supdb-syncbeside" => supdb_arm(Supdb::create_syncbeside, dir)?,
@@ -11629,12 +10510,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-runcreate" => supdb_arm(Supdb::create_runcreate, dir)?,
         "supdb-ingestruncreate" => supdb_arm(Supdb::create_ingest_runcreate, dir)?,
         "supdb-ingestdirectfull" => supdb_arm(Supdb::create_ingest_directfull, dir)?,
-        "supdb-jobspooled" => supdb_arm(Supdb::create_jobspooled, dir)?,
-        "supdb-zslabjobs" => supdb_arm(Supdb::create_zslabjobs, dir)?,
-        "supdb-zstrideallslabjobs" => supdb_arm(Supdb::create_zstride_all_slab_jobs, dir)?,
-        "supdb-zstridealldropagainjobs" => {
-            supdb_arm(Supdb::create_zstride_all_dropagain_jobs, dir)?
-        }
         "supdb-zdriveend" => supdb_arm(Supdb::create_zdriveend, dir)?,
         "supdb-zcrossraw" => supdb_arm(Supdb::create_zcrossraw, dir)?,
         "supdb-znoaskdropped" => supdb_arm(Supdb::create_znoaskdropped, dir)?,
@@ -11642,18 +10517,8 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-znocrossraw" => supdb_arm(Supdb::create_znocrossraw, dir)?,
         "supdb-zloadend" => supdb_arm(Supdb::create_zloadend, dir)?,
         "supdb-zaskdropped" => supdb_arm(Supdb::create_zaskdropped, dir)?,
-        "supdb-bg" => supdb_arm(Supdb::create_bg, dir)?,
-        "supdb-ingestbg" => supdb_arm(Supdb::create_ingest_bg, dir)?,
-        "supdb-bglag" => supdb_arm(Supdb::create_bglag, dir)?,
-        "supdb-ingestbglag" => supdb_arm(Supdb::create_ingest_bglag, dir)?,
-        "supdb-ingestpaced" => supdb_arm(Supdb::create_ingest_paced, dir)?,
-        "supdb-ingestpacelends" => supdb_arm(Supdb::create_ingest_pacelends, dir)?,
         "supdb-settlelate" => supdb_arm(Supdb::create_settlelate, dir)?,
         "supdb-ingestsettlelate" => supdb_arm(Supdb::create_ingest_settlelate, dir)?,
-        "supdb-ranksfar" => supdb_arm(Supdb::create_ranksfar, dir)?,
-        "supdb-ingestranksfar" => supdb_arm(Supdb::create_ingest_ranksfar, dir)?,
-        "supdb-rankswhole" => supdb_arm(Supdb::create_rankswhole, dir)?,
-        "supdb-ingestrankswhole" => supdb_arm(Supdb::create_ingest_rankswhole, dir)?,
         "supdb-mergerecordkeys" => supdb_arm(Supdb::create_mergerecordkeys, dir)?,
         "supdb-ingestmergerecordkeys" => supdb_arm(Supdb::create_ingest_mergerecordkeys, dir)?,
         "supdb-mergewalkrescan" => supdb_arm(Supdb::create_mergewalkrescan, dir)?,
@@ -11691,56 +10556,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-bgidle" => supdb_arm(Supdb::create_bgidle, dir)?,
         "supdb-mergeahead" => supdb_arm(Supdb::create_mergeahead, dir)?,
         "supdb-nozpagesnofitshort" => supdb_arm(Supdb::create_nozpages_nofitshort, dir)?,
-        "supdb-boundarytop" => supdb_arm(Supdb::create_boundarytop, dir)?,
-        "supdb-ingestboundarytop" => supdb_arm(Supdb::create_ingest_boundarytop, dir)?,
-        "supdb-aheadincore" => supdb_arm(
-            |d| {
-                Supdb::with_policy(
-                    d,
-                    Policy {
-                        aheadincore: true,
-                        ..Policy::default()
-                    },
-                )
-            },
-            dir,
-        )?,
-        "supdb-aheadcold" => supdb_arm(
-            |d| {
-                Supdb::with_policy(
-                    d,
-                    Policy {
-                        aheadcold: true,
-                        ..Policy::default()
-                    },
-                )
-            },
-            dir,
-        )?,
-        "supdb-aheadeager" => supdb_arm(
-            |d| {
-                Supdb::with_policy(
-                    d,
-                    Policy {
-                        aheadeager: true,
-                        ..Policy::default()
-                    },
-                )
-            },
-            dir,
-        )?,
-        "supdb-aheadfirst" => supdb_arm(
-            |d| {
-                Supdb::with_policy(
-                    d,
-                    Policy {
-                        aheadfirst: true,
-                        ..Policy::default()
-                    },
-                )
-            },
-            dir,
-        )?,
         "supdb-settleshedunbound" => supdb_arm(
             |d| {
                 Supdb::with_policy(
@@ -12000,20 +10815,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
             },
             dir,
         )?,
-        "supdb-ingestaheadincore" => supdb_arm(
-            |d| {
-                Supdb::with_policy(
-                    d,
-                    Policy {
-                        partition: false,
-                        durable: false,
-                        aheadincore: true,
-                        ..Policy::default()
-                    },
-                )
-            },
-            dir,
-        )?,
         "supdb-noland" => supdb_arm(
             |d| {
                 Supdb::with_policy(
@@ -12088,22 +10889,15 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-ingestcopyvals" => supdb_arm(Supdb::create_ingest_copyvals, dir)?,
         "supdb-keycopies" => supdb_arm(Supdb::create_keycopies, dir)?,
         "supdb-ingestkeycopies" => supdb_arm(Supdb::create_ingest_keycopies, dir)?,
-        "supdb-installreads" => supdb_arm(Supdb::create_installreads, dir)?,
-        "supdb-noabandon" => supdb_arm(Supdb::create_noabandon, dir)?,
         "supdb-passyield" => supdb_arm(Supdb::create_passyield, dir)?,
         "supdb-settlelazyraw" => supdb_arm(Supdb::create_settlelazyraw, dir)?,
         "supdb-rewarmtrim" => supdb_arm(Supdb::create_rewarmtrim, dir)?,
         "supdb-zrewarmturn" => supdb_arm(Supdb::create_zrewarmturn, dir)?,
         "supdb-zrewarmtick" => supdb_arm(Supdb::create_zrewarmtick, dir)?,
-        "supdb-zbuycross" => supdb_arm(Supdb::create_zbuycross, dir)?,
-        "supdb-jobsmappedbuycross" => supdb_arm(Supdb::create_jobsmapped_buycross, dir)?,
-        "supdb-jobspooledbuycross" => supdb_arm(Supdb::create_jobspooled_buycross, dir)?,
         "supdb-formsoffbuilt" => supdb_arm(Supdb::create_formsoffbuilt, dir)?,
-        "supdb-nozjobs" => supdb_arm(Supdb::create_nozjobs, dir)?,
         "supdb-formson" => supdb_arm(Supdb::create_formson, dir)?,
         "supdb-settleroomstill" => supdb_arm(Supdb::create_settleroomstill, dir)?,
         "supdb-nopacesyncs" => supdb_arm(Supdb::create_nopacesyncs, dir)?,
-        "supdb-pacesyncsraw" => supdb_arm(Supdb::create_pacesyncsraw, dir)?,
         "supdb-pacesyncs5" => supdb_arm(Supdb::create_pacesyncs5, dir)?,
         "supdb-oocz" => supdb_arm(Supdb::create_oocz, dir)?,
         "supdb-walappend" => supdb_arm(Supdb::create_walappend, dir)?,
@@ -12131,7 +10925,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-ingestordlog" => supdb_arm(Supdb::create_ingest_ordlog, dir)?,
         "supdb-fatentries" => supdb_arm(Supdb::create_fatentries, dir)?,
         "supdb-ingestfatentries" => supdb_arm(Supdb::create_ingest_fatentries, dir)?,
-        "supdb-ingestshortpass" => supdb_arm(Supdb::create_ingest_shortpass, dir)?,
         "supdb-ingestnoyield" => supdb_arm(Supdb::create_ingest_noyield, dir)?,
         "supdb-idle" => supdb_arm(Supdb::create_idle, dir)?,
         "supdb-shapeidle" => supdb_arm(Supdb::create_shape_idle, dir)?,
@@ -12556,7 +11349,6 @@ mod tests {
             ("supdb-heldnoalert", |a| !a.upkeep_alert),
             ("supdb-heldinline", |a| a.upkeep == supdb::Upkeep::Inline),
             ("supdb-heldindexzeropage", |a| !a.index_populated),
-            ("supdb-heldbatch1", |a| a.upkeep_batch_pct == 1),
             ("supdb-heldnoshare", |a| !a.share_on_write),
         ] {
             let e = open(arm, &root.join(arm), 1).unwrap();
@@ -12575,10 +11367,6 @@ mod tests {
                 },
                 "supdb-heldindexzeropage" => Policy {
                     indexzeropage: true,
-                    ..Policy::default()
-                },
-                "supdb-heldbatch1" => Policy {
-                    upkeepbatch: Some(1),
                     ..Policy::default()
                 },
                 "supdb-heldnoshare" => Policy {
@@ -14395,36 +13183,6 @@ mod tests {
             }
             {
                 let z = Supdb::with_policy(
-                    &dir("pacesyncsthresholds"),
-                    Policy {
-                        pacesyncsthresholds: true,
-                        ..Policy::default()
-                    },
-                )
-                .unwrap();
-                assert_eq!(z.name(), "supdb-pacesyncsthresholds");
-                assert_eq!(z.features(), base.features());
-                let o = z.db.as_ref().unwrap().options();
-                assert!(!o.upkeep_pace_syncs_model && b.upkeep_pace_syncs_model);
-                assert!(o.upkeep_pace_syncs_to_share);
-            }
-            {
-                let z = Supdb::with_policy(
-                    &dir("pacesyncsbatch"),
-                    Policy {
-                        pacesyncsbatch: true,
-                        ..Policy::default()
-                    },
-                )
-                .unwrap();
-                assert_eq!(z.name(), "supdb-pacesyncsbatch");
-                assert_eq!(z.features(), base.features());
-                let o = z.db.as_ref().unwrap().options();
-                assert!(!o.upkeep_pace_syncs_to_share && b.upkeep_pace_syncs_to_share);
-                assert!(!o.upkeep_pace_syncs_model);
-            }
-            {
-                let z = Supdb::with_policy(
                     &dir("settlebuildsfiled"),
                     Policy {
                         settlebuildsfiled: true,
@@ -14466,14 +13224,6 @@ mod tests {
                 assert!(o.zpages_rewarm_trims && !b.zpages_rewarm_trims);
             }
             {
-                // The crossing made at the buy, alone and beside the jobs'
-                // mapped and pooled arrays.
-                assert!(b.zpages_buy_crosses && b.jobs_mapped);
-                let z = Supdb::create_nobuycross(&dir("nobuycross")).unwrap();
-                assert_eq!(z.name(), "supdb-nobuycross");
-                assert_eq!(z.features(), base.features());
-                let o = z.db.as_ref().unwrap().options();
-                assert!(!o.zpages_buy_crosses && o.jobs_mapped && !o.jobs_pooled);
                 let z = Supdb::create_onefile(&dir("onefile")).unwrap();
                 assert_eq!(z.name(), "supdb-onefile");
                 assert_eq!(z.features(), base.features());
@@ -14522,14 +13272,7 @@ mod tests {
                     assert_eq!(z.features(), base.features());
                     let o = z.db.as_ref().unwrap().options();
                     assert_eq!(o.drain_answers_readable, on);
-                    let drain = |o: &supdb::Options| {
-                        (
-                            o.manifest_slots,
-                            o.drain_names_partition,
-                            o.zpages_buy_crosses,
-                            o.jobs_mapped,
-                        )
-                    };
+                    let drain = |o: &supdb::Options| (o.manifest_slots, o.drain_names_partition);
                     assert_eq!(drain(o), drain(b));
                     let arm = z.name();
                     assert_eq!(
@@ -14644,26 +13387,6 @@ mod tests {
                     );
                     assert_eq!(guarantee(arm), guarantee(s.name()), "{arm}");
                 }
-                let z = Supdb::create_jobsheap(&dir("jobsheap")).unwrap();
-                assert_eq!(z.name(), "supdb-jobsheap");
-                assert_eq!(z.features(), base.features());
-                let o = z.db.as_ref().unwrap().options();
-                assert!(o.zpages_buy_crosses && !o.jobs_mapped && !o.jobs_pooled);
-                let z = Supdb::create_zbuycross(&dir("zbuycross")).unwrap();
-                assert_eq!(z.name(), "supdb-zbuycross");
-                assert_eq!(z.features(), base.features());
-                let o = z.db.as_ref().unwrap().options();
-                assert!(o.zpages_buy_crosses && o.jobs_mapped && !o.jobs_pooled);
-                let z = Supdb::create_jobsmapped_buycross(&dir("jobsmappedbuycross")).unwrap();
-                assert_eq!(z.name(), "supdb-jobsmappedbuycross");
-                assert_eq!(z.features(), base.features());
-                let o = z.db.as_ref().unwrap().options();
-                assert!(o.zpages_buy_crosses && o.jobs_mapped && !o.jobs_pooled);
-                let z = Supdb::create_jobspooled_buycross(&dir("jobspooledbuycross")).unwrap();
-                assert_eq!(z.name(), "supdb-jobspooledbuycross");
-                assert_eq!(z.features(), base.features());
-                let o = z.db.as_ref().unwrap().options();
-                assert!(o.zpages_buy_crosses && o.jobs_mapped && o.jobs_pooled);
             }
             {
                 let z = Supdb::create_formsoffbuilt(&dir("formsoffbuilt")).unwrap();
@@ -14721,13 +13444,6 @@ mod tests {
                 assert_eq!(z.features(), base.features());
                 let o = z.db.as_ref().unwrap().options();
                 assert!(o.upkeep_pace_syncs_bp == 0 && b.upkeep_pace_syncs_bp > 0);
-            }
-            {
-                let z = Supdb::create_pacesyncsraw(&dir("pacesyncsraw")).unwrap();
-                assert_eq!(z.name(), "supdb-pacesyncsraw");
-                assert_eq!(z.features(), base.features());
-                let o = z.db.as_ref().unwrap().options();
-                assert!(!o.upkeep_pace_syncs_census && b.upkeep_pace_syncs_census);
             }
             {
                 let z = Supdb::create_pacesyncs5(&dir("pacesyncs5")).unwrap();
@@ -14916,7 +13632,7 @@ mod tests {
                 assert_eq!(z.name(), "supdb-zstridealldropagain");
                 assert_eq!(z.features(), base.features());
                 let o = z.db.as_ref().unwrap().options();
-                assert!(o.zpages_drop_again && o.jobs_mapped == b.jobs_mapped);
+                assert!(o.zpages_drop_again);
                 assert_eq!(seven(o), (Forced, true, true, true, true, true, true));
                 assert!(!o.zpages_convert_drops_output);
                 // A conversion's file dropped as it is written and asked
@@ -15041,21 +13757,6 @@ mod tests {
                         d.zpages_stride_step_direct
                     )
                 );
-                // The jobs' large arrays as the engine's mappings, on the
-                // engine's arm and on the stride form's with the second
-                // drop.
-                let z = Supdb::create_jobsmapped(&dir("jobsmapped")).unwrap();
-                assert_eq!(z.name(), "supdb-jobsmapped");
-                assert_eq!(z.features(), base.features());
-                let o = z.db.as_ref().unwrap().options();
-                assert!(o.jobs_mapped && two(o) == two(b) && seven(o) == seven(b));
-                let z = Supdb::create_zstride_all_dropagain_jobs(&dir("zstridealldropagainjobs"))
-                    .unwrap();
-                assert_eq!(z.name(), "supdb-zstridealldropagainjobs");
-                assert_eq!(z.features(), base.features());
-                let o = z.db.as_ref().unwrap().options();
-                assert!(o.jobs_mapped && o.zpages_drop_again && !o.zpages_memo_slab);
-                assert_eq!(seven(o), (Forced, true, true, true, true, true, true));
                 // The handles' memos in slabs, on the engine's arm and on
                 // the stride form's with the second drop.
                 assert!(!b.zpages_memo_slab);
@@ -15063,47 +13764,13 @@ mod tests {
                 assert_eq!(z.name(), "supdb-zmemoslab");
                 assert_eq!(z.features(), base.features());
                 let o = z.db.as_ref().unwrap().options();
-                assert!(o.zpages_memo_slab && o.jobs_mapped == b.jobs_mapped && two(o) == two(b));
+                assert!(o.zpages_memo_slab && two(o) == two(b));
                 assert_eq!(seven(o), seven(b));
                 let z = Supdb::create_zstride_all_slab(&dir("zstrideallslab")).unwrap();
                 assert_eq!(z.name(), "supdb-zstrideallslab");
                 assert_eq!(z.features(), base.features());
                 let o = z.db.as_ref().unwrap().options();
-                assert!(
-                    o.zpages_memo_slab && o.zpages_drop_again && o.jobs_mapped == b.jobs_mapped
-                );
-                assert_eq!(seven(o), (Forced, true, true, true, true, true, true));
-                // The jobs' arrays mapped only while the store is short,
-                // alone and with the memos' slabs, on both arms.
-                assert!(!b.jobs_mapped_when_short);
-                let z = Supdb::create_jobsshort(&dir("jobsshort")).unwrap();
-                assert_eq!(z.name(), "supdb-jobsshort");
-                assert_eq!(z.features(), base.features());
-                let o = z.db.as_ref().unwrap().options();
-                assert!(o.jobs_mapped && o.jobs_mapped_when_short && !o.zpages_memo_slab);
-                assert!(!o.jobs_pooled);
-                assert_eq!(seven(o), seven(b));
-                // The jobs' mapped arrays from the pool, on the default.
-                assert!(!b.jobs_pooled);
-                let z = Supdb::create_jobspooled(&dir("jobspooled")).unwrap();
-                assert_eq!(z.name(), "supdb-jobspooled");
-                assert_eq!(z.features(), base.features());
-                let o = z.db.as_ref().unwrap().options();
-                assert!(o.jobs_mapped && o.jobs_pooled && !o.jobs_mapped_when_short);
-                assert!(!o.zpages_memo_slab);
-                assert_eq!(seven(o), seven(b));
-                let z = Supdb::create_zslabjobs(&dir("zslabjobs")).unwrap();
-                assert_eq!(z.name(), "supdb-zslabjobs");
-                assert_eq!(z.features(), base.features());
-                let o = z.db.as_ref().unwrap().options();
-                assert!(o.jobs_mapped && o.jobs_mapped_when_short && o.zpages_memo_slab);
-                assert!(two(o) == two(b) && seven(o) == seven(b));
-                let z = Supdb::create_zstride_all_slab_jobs(&dir("zstrideallslabjobs")).unwrap();
-                assert_eq!(z.name(), "supdb-zstrideallslabjobs");
-                assert_eq!(z.features(), base.features());
-                let o = z.db.as_ref().unwrap().options();
-                assert!(o.jobs_mapped && o.jobs_mapped_when_short && o.zpages_memo_slab);
-                assert!(o.zpages_drop_again);
+                assert!(o.zpages_memo_slab && o.zpages_drop_again);
                 assert_eq!(seven(o), (Forced, true, true, true, true, true, true));
             }
             let w = Supdb::create_walkeep(&dir("walkeep")).unwrap();
