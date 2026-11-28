@@ -146,3 +146,14 @@ Same C0 binaries (`/home/user/c0/bench/target`, stamp `b3a043dc`, clean).
 - 2026-11-28T13:10:06Z to 15:03:09Z (`QUEUE DONE`), about 1 h 53 m. Every
   pairing exit 0, both sittings whole; no kill. Times in `measure/logs/floor-bounded.log`.
 - Tables: `measure/pairs/floor-supdb-b{1024m,1280m}-{numbered,ids}-$SIZE-{1,2}.{out,err}` and `-head.txt`.
+
+## 10. Full row, numbered keys, 2.30GHz class
+
+- Command: `cd /home/user/c0/bench && TMPDIR=/home/user/base/tmp/full-num ./target/release/bench run --scale full --reps 7 --top 3000000 --arms supdb,lmdb,rocksdb-tuned,supdb-ingest,lmdb-nosync,rocksdb-tuned-nosync --out /home/user/base/rows`
+- Start 2026-11-28T15:03:35Z, row written by 19:37:52Z; the run's own clock
+  16,446 s (4 h 34 m), one sitting. No kill.
+- Row: `measure/rows/full/20261128T150335Z-b3a043d.json`.
+- Gate: `measure/logs/full-num-gate.txt` (summary in the report to the coordinator).
+  - gate: class x86_64/intel-r-xeon-r-processor-2.30ghz/4c/16g/hypervisor scale full -- 0 prior rows (window 10)
+  - host: no floor in band yet (4 floor quantities); the verdict stands on the engine's alone
+  -   no band yet: fewer than 3 prior rows for every quantity (1336 quantities)
