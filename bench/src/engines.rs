@@ -539,18 +539,12 @@ pub struct Supdb {
     cipher_cache: u64,
     /// `Policy::cipher_log`.
     cipher_log: bool,
-    /// `Policy::cipher_apart`.
-    cipher_apart: bool,
-    /// `Policy::cipher_half`.
-    cipher_half: bool,
     /// `Policy::cipher_land_model`.
     cipher_land_model: bool,
     /// `Policy::cipher_merge_apart`.
     cipher_merge_apart: bool,
     /// `Policy::cipher_merge_stream`.
     cipher_merge_stream: bool,
-    /// `Policy::cipher_drops_keep`.
-    cipher_drops_keep: bool,
     /// False for the ingest-first arm: a flush stops partitioning what it
     /// sealed and leaves that to the background -- promotion at once, a
     /// merge for the rest (`Options::flush_schedules`). Both arms exist so
@@ -1910,18 +1904,6 @@ struct Policy {
     /// `supdb-ingestciphernoauto`, the shape before, a store under a
     /// cipher left in the raw form.
     cipher_auto: Option<bool>,
-    /// The store under a cipher with each chunk's ciphertext left to its
-    /// own read of the device (`StoreCipher::chunks_apart`), where the
-    /// store as shipped asks for the ciphertext of an ask's chunks
-    /// together: `supdb-cipherzstrideapart`, beside `supdb-cipherzstride`,
-    /// whose every page is two chunks.
-    cipher_apart: bool,
-    /// The store under a cipher with its cache of plaintext half of what
-    /// the process may use as the store opens, read once
-    /// (`StoreCipher::cache_half_at_open`), where the store as shipped
-    /// follows the room as the process runs: `supdb-cipherzstridehalf`,
-    /// beside `supdb-cipherzstride`.
-    cipher_half: bool,
     /// The store under a cipher with the controller on and its builds
     /// ahead at landing started by the controller's budget alone
     /// (`Options::zpages_land_cache_pct` at zero), where the engine starts
@@ -1940,12 +1922,6 @@ struct Policy {
     /// (`StoreCipher::merges_beside_cache`): `supdb-cipherautomergestream`,
     /// beside `supdb-cipherauto`, which reads them through it.
     cipher_merge_stream: bool,
-    /// The store under a cipher with the controller on and a drop of a
-    /// file's pages leaving the plaintext it covers in the store's cache
-    /// (`StoreCipher::drops_keep_plaintext`), where the store as shipped
-    /// gives the units it covers back: `supdb-cipherautodropskeep`, beside
-    /// `supdb-cipherauto`, the shape before.
-    cipher_drops_keep: bool,
     partition: bool,
     drain: bool,
     advice: Option<supdb::ReadAdvice>,
@@ -3038,12 +3014,9 @@ impl Default for Policy {
             cipher_auto: None,
             cipher_cache: 0,
             cipher_log: false,
-            cipher_apart: false,
-            cipher_half: false,
             cipher_land_model: false,
             cipher_merge_apart: false,
             cipher_merge_stream: false,
-            cipher_drops_keep: false,
             partition: true,
             drain: true,
             advice: None,
@@ -3464,10 +3437,7 @@ impl Policy {
 /// (`StoreCipher`), each the policy's field of the same name.
 #[derive(Clone, Copy, Default)]
 struct CipherShape {
-    apart: bool,
-    half: bool,
     merge_stream: bool,
-    drops_keep: bool,
 }
 
 /// The encryption an arm's store is under: the kernel's key for the arm
@@ -3484,10 +3454,7 @@ fn encryption_of(
         (true, _) => supdb::Encryption::Kernel(supdb::DirKey::new([0x5a; 32])),
         (false, true) => {
             let c = supdb::StoreCipher::new(Gcm::new(), Gcm::of)
-                .chunks_apart(shape.apart)
-                .cache_half_at_open(shape.half)
-                .merges_beside_cache(shape.merge_stream)
-                .drops_keep_plaintext(shape.drops_keep);
+                .merges_beside_cache(shape.merge_stream);
             supdb::Encryption::Cipher(match cipher_cache {
                 0 => c,
                 bytes => c.cache_bytes(bytes),
@@ -3671,21 +3638,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb-cipherauto` with a drop of a file's pages leaving its
-    /// plaintext in the store's cache (`Policy::cipher_drops_keep`):
-    /// `supdb-cipherautodropskeep`.
-    pub fn create_cipherauto_dropskeep(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                cipher: true,
-                cipher_auto: Some(true),
-                cipher_drops_keep: true,
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb-cipherauto` whose rewarm is made beside merges in flight
     /// (`Options::zpages_rewarm_beside_merges` on, `Policy::zrewarmbeside`):
     /// `supdb-cipherautorewarmbeside`.
@@ -3761,58 +3713,6 @@ impl Supdb {
                 cipher: true,
                 zpages: true,
                 zstride: Some(supdb::ZStride::Forced),
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-cipherzstride` with each chunk's ciphertext left to its own
-    /// read (`StoreCipher::chunks_apart`): `supdb-cipherzstrideapart`. A
-    /// stride page lies across two chunks of its envelope, so the pair
-    /// prices the one read of both against two, read by the cache's count
-    /// of asks made together (`cipher_asked_together`) and the passes'
-    /// major faults before their rates.
-    pub fn create_cipher_zstride_apart(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                cipher: true,
-                cipher_apart: true,
-                zpages: true,
-                zstride: Some(supdb::ZStride::Forced),
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-cipherzstride` with its cache half of what the process may
-    /// use at the open (`StoreCipher::cache_half_at_open`):
-    /// `supdb-cipherzstridehalf`, the cache as it was before it followed
-    /// the room, read by the cache's budget and its readings of the room
-    /// (`cipher_budget_at_end`, `cipher_room_readings`) before its rates.
-    pub fn create_cipher_zstride_half(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                cipher: true,
-                cipher_half: true,
-                zpages: true,
-                zstride: Some(supdb::ZStride::Forced),
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-cipher` with its cache half of what the process may use at
-    /// the open (`StoreCipher::cache_half_at_open`): `supdb-cipherhalf`,
-    /// the store under a cipher as it was before its cache followed the
-    /// room.
-    pub fn create_cipher_half(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                cipher: true,
-                cipher_half: true,
                 ..Policy::default()
             },
         )
@@ -8944,12 +8844,9 @@ impl Supdb {
             cipher_auto,
             cipher_cache,
             cipher_log,
-            cipher_apart,
-            cipher_half,
             cipher_land_model,
             cipher_merge_apart,
             cipher_merge_stream,
-            cipher_drops_keep,
             partition,
             drain,
             advice,
@@ -9898,10 +9795,7 @@ impl Supdb {
             cipher,
             cipher_cache,
             CipherShape {
-                apart: cipher_apart,
-                half: cipher_half,
                 merge_stream: cipher_merge_stream,
-                drops_keep: cipher_drops_keep,
             },
         );
         let db = if REOPEN.with(|r| r.get()) {
@@ -9918,12 +9812,9 @@ impl Supdb {
             cipher_auto,
             cipher_cache,
             cipher_log,
-            cipher_apart,
-            cipher_half,
             cipher_land_model,
             cipher_merge_apart,
             cipher_merge_stream,
-            cipher_drops_keep,
             partition,
             drain,
             advice,
@@ -10490,9 +10381,6 @@ impl Engine for Supdb {
                     "supdb-ingestcipherautoonefile"
                 }
                 true if self.onefile => "supdb-cipheronefile",
-                true if self.zpages && zstride && self.cipher_apart => "supdb-cipherzstrideapart",
-                true if self.zpages && zstride && self.cipher_half => "supdb-cipherzstridehalf",
-                true if self.cipher_half => "supdb-cipherhalf",
                 true if self.zpages && zstride => "supdb-cipherzstride",
                 true if self.zpages => "supdb-cipherzpages",
                 true if self.cipher_log => "supdb-cipherlog",
@@ -10505,9 +10393,6 @@ impl Engine for Supdb {
                 }
                 true if self.cipher_auto == Some(true) && self.cipher_merge_stream => {
                     "supdb-cipherautomergestream"
-                }
-                true if self.cipher_auto == Some(true) && self.cipher_drops_keep => {
-                    "supdb-cipherautodropskeep"
                 }
                 true if self.cipher_auto == Some(true) && self.zrewarmbeside => {
                     "supdb-cipherautorewarmbeside"
@@ -14286,14 +14171,10 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-cipherautolandmodel"
         | "supdb-cipherautomergeapart"
         | "supdb-cipherautomergestream"
-        | "supdb-cipherautodropskeep"
         | "supdb-cipherautorewarmbeside"
         | "supdb-cipherautoaheadflat"
         | "supdb-cipherzpages"
         | "supdb-cipherzstride"
-        | "supdb-cipherzstrideapart"
-        | "supdb-cipherzstridehalf"
-        | "supdb-cipherhalf"
         | "supdb-nocacheordread"
         | "supdb-nocachezpages"
         | "supdb-nocachezpagesnodrop"
@@ -14868,14 +14749,10 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-cipherautolandmodel" => supdb_arm(Supdb::create_cipherauto_landmodel, dir)?,
         "supdb-cipherautomergeapart" => supdb_arm(Supdb::create_cipherauto_mergeapart, dir)?,
         "supdb-cipherautomergestream" => supdb_arm(Supdb::create_cipherauto_mergestream, dir)?,
-        "supdb-cipherautodropskeep" => supdb_arm(Supdb::create_cipherauto_dropskeep, dir)?,
         "supdb-cipherautorewarmbeside" => supdb_arm(Supdb::create_cipherauto_rewarmbeside, dir)?,
         "supdb-cipherautoaheadflat" => supdb_arm(Supdb::create_cipherauto_aheadflat, dir)?,
         "supdb-cipherzpages" => supdb_arm(Supdb::create_cipher_zpages, dir)?,
         "supdb-cipherzstride" => supdb_arm(Supdb::create_cipher_zstride, dir)?,
-        "supdb-cipherzstrideapart" => supdb_arm(Supdb::create_cipher_zstride_apart, dir)?,
-        "supdb-cipherzstridehalf" => supdb_arm(Supdb::create_cipher_zstride_half, dir)?,
-        "supdb-cipherhalf" => supdb_arm(Supdb::create_cipher_half, dir)?,
         "supdb-ingestcipher" => supdb_arm(Supdb::create_ingest_cipher, dir)?,
         "supdb-ingestcipherauto" => supdb_arm(Supdb::create_ingest_cipherauto, dir)?,
         "supdb-ingestciphernoauto" => supdb_arm(Supdb::create_ingest_ciphernoauto, dir)?,
@@ -18206,46 +18083,6 @@ mod tests {
         // where the options do not (`Db::cipher_counts` answers for it).
         let under = |a: &Supdb| a.db.as_ref().unwrap().cipher_counts().is_some();
         assert!(!under(&plain), "supdb is in the clear");
-        // The arm that keeps its chunks apart is the stride arm in every
-        // option: what it changes is the cipher's, which the options hand
-        // to the store.
-        let apart = arm(
-            "supdb-cipherzstrideapart",
-            Supdb::create_cipher_zstride_apart,
-        );
-        assert!(under(&apart), "supdb-cipherzstrideapart: under a cipher");
-        let za = o(&apart);
-        assert_eq!(za.zpages, zs.zpages, "supdb-cipherzstrideapart");
-        assert_eq!(
-            za.zpages_stride, zs.zpages_stride,
-            "supdb-cipherzstrideapart"
-        );
-        assert_eq!(
-            guarantee("supdb-cipherzstrideapart"),
-            guarantee("supdb-cipher")
-        );
-        drop(apart);
-        // The two with the cache as it was: each its sibling in every
-        // option, the cache's size being the cipher's.
-        for (name, f, sib) in [
-            (
-                "supdb-cipherhalf",
-                Supdb::create_cipher_half as fn(&Path) -> Res<Supdb>,
-                &c,
-            ),
-            (
-                "supdb-cipherzstridehalf",
-                Supdb::create_cipher_zstride_half,
-                &zs,
-            ),
-        ] {
-            let half = arm(name, f);
-            assert!(under(&half), "{name}: under a cipher");
-            let h = o(&half);
-            assert_eq!(h.zpages, sib.zpages, "{name}");
-            assert_eq!(h.zpages_stride, sib.zpages_stride, "{name}");
-            assert_eq!(guarantee(name), guarantee("supdb-cipher"), "{name}");
-        }
         for (name, a) in [
             ("supdb-cipher", &cipher),
             ("supdb-cipherlog", &log),
@@ -18356,23 +18193,6 @@ mod tests {
             guarantee("supdb-cipher")
         );
         drop(stream);
-        let keep = arm(
-            "supdb-cipherautodropskeep",
-            Supdb::create_cipherauto_dropskeep,
-        );
-        assert!(under(&keep), "supdb-cipherautodropskeep: under a cipher");
-        let k = o(&keep);
-        assert!(k.zpages_under_cipher, "supdb-cipherautodropskeep");
-        assert!(
-            !auto.cipher_drops_keep && keep.cipher_drops_keep,
-            "supdb-cipherautodropskeep leaves a drop's plaintext in the cache"
-        );
-        assert_eq!(k.zpages_drop_raw, z.zpages_drop_raw);
-        assert_eq!(
-            guarantee("supdb-cipherautodropskeep"),
-            guarantee("supdb-cipher")
-        );
-        drop(keep);
         let beside = arm(
             "supdb-cipherautorewarmbeside",
             Supdb::create_cipherauto_rewarmbeside,
@@ -18449,32 +18269,9 @@ mod tests {
             false,
             true,
             0,
-            CipherShape {
-                merge_stream: true,
-                ..CipherShape::default()
-            }
+            CipherShape { merge_stream: true }
         )));
         assert!(!beside(encryption_of(
-            false,
-            true,
-            0,
-            CipherShape::default()
-        )));
-        // And a drop's plaintext kept is the cipher's knob too.
-        let keeps = |e: Encryption| match e {
-            Encryption::Cipher(c) => c.drops_keep_plaintext_set(),
-            _ => false,
-        };
-        assert!(keeps(encryption_of(
-            false,
-            true,
-            0,
-            CipherShape {
-                drops_keep: true,
-                ..CipherShape::default()
-            }
-        )));
-        assert!(!keeps(encryption_of(
             false,
             true,
             0,

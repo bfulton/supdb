@@ -532,9 +532,6 @@ its merges asking nothing ahead of their walks of their inputs
 (`Options::merge_read_ahead_cipher` at zero), the shape before, and
 `supdb-cipherautomergestream` the same with its merges reading their
 inputs beside the store's cache (`StoreCipher::merges_beside_cache`), and
-`supdb-cipherautodropskeep` the same with a drop of a file's pages leaving
-the plaintext it covers in the store's cache
-(`StoreCipher::drops_keep_plaintext`), the shape before, and
 `supdb-cipherautorewarmbeside` the same with its rewarm made beside the
 merges in flight (`Options::zpages_rewarm_beside_merges`), and
 `supdb-cipherautoaheadflat` the same with its merges asking ahead in one
@@ -550,16 +547,10 @@ plain store kept so is `supdb-onefile` beside `supdb`, and
 two that force the compact form
 there, each coding priced by itself: `supdb-cipherzpages`, every
 partition's form file in the block coding, and `supdb-cipherzstride`,
-every build asking for the stride form; `supdb-cipherzstrideapart` is the
-second with each chunk's ciphertext read from the device by itself
-(`StoreCipher::chunks_apart`), where the store asks for the chunks of one
-ask together. That
+every build asking for the stride form. That
 cache follows the room the process has, read as the store runs, unless an
 arm says otherwise, which at the suite's in-core rungs is a store that
-fits it; `supdb-cipherhalf` and `supdb-cipherzstridehalf` are
-`supdb-cipher` and `supdb-cipherzstride` with the cache as it was before,
-half of what the process may use as the store opens
-(`StoreCipher::cache_half_at_open`);
+fits it;
 `supdb-cipher64` is the same store with a cache of sixty-four mebibytes,
 which from a million keys up is a store several times its cache, read by
 the chunk it decrypts and gives back. The suite does not reopen a store,

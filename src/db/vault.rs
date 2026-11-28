@@ -209,8 +209,6 @@ pub struct StoreCipher {
     data: Arc<Maker>,
     key_id: u64,
     cache: Option<u64>,
-    apart: bool,
-    half: bool,
     beside: bool,
     drops_keep: bool,
     room: Option<Arc<RoomFn>>,
@@ -235,8 +233,6 @@ impl StoreCipher {
             data: Arc::new(move |k| Box::new(data(k)) as Box<DynAead>),
             key_id: 0,
             cache: None,
-            apart: false,
-            half: false,
             beside: false,
             drops_keep: false,
             room: None,
@@ -281,16 +277,6 @@ impl StoreCipher {
         self.cache
     }
 
-    /// The cache as it was before it followed the room: half of what the
-    /// process may use as its store opens, read once, the other half left
-    /// to the kernel's cache of the store's files. The shape the room is
-    /// priced against; nothing where `cache_bytes` is set.
-    #[doc(hidden)]
-    pub fn cache_half_at_open(mut self, half: bool) -> StoreCipher {
-        self.half = half;
-        self
-    }
-
     /// A room in the platform's place, for a test: what the store's
     /// plaintext may hold, given what it holds, asked as the platform is
     /// asked. Nothing where `cache_bytes` is set.
@@ -300,19 +286,6 @@ impl StoreCipher {
         room: impl Fn(u64) -> Option<u64> + Send + Sync + 'static,
     ) -> StoreCipher {
         self.room = Some(Arc::new(room));
-        self
-    }
-
-    /// Whether a read that wants several chunks of a file at once leaves
-    /// each chunk's ciphertext to be read from the device as that chunk is
-    /// decrypted. As shipped, off: where two or more of the chunks are not
-    /// in the cache, the store asks the kernel for the ciphertext of all
-    /// of them before it decrypts the first, so chunks that lie side by
-    /// side on the device come in one read (`CipherCounts`' cache counts
-    /// them, `together`). On is the shape that is priced against.
-    #[doc(hidden)]
-    pub fn chunks_apart(mut self, apart: bool) -> StoreCipher {
-        self.apart = apart;
         self
     }
 
@@ -337,17 +310,11 @@ impl StoreCipher {
     /// kernel's cache of the envelope alone. As shipped, off: the units
     /// wholly inside the range are given back at the evictor's next turn,
     /// whatever the budget, as a plain store's drop gives back its pages.
-    /// On is the shape that is priced against.
+    /// On is a test's control (`tests/zpages.rs`).
     #[doc(hidden)]
     pub fn drops_keep_plaintext(mut self, keep: bool) -> StoreCipher {
         self.drops_keep = keep;
         self
-    }
-
-    /// Whether `drops_keep_plaintext` is set: a test's look at an arm.
-    #[doc(hidden)]
-    pub fn drops_keep_plaintext_set(&self) -> bool {
-        self.drops_keep
     }
 
     /// Whether `merges_beside_cache` is set: a test's look at an arm.
@@ -1019,20 +986,8 @@ fn trace_room(slack: i64) {
 }
 
 /// The least a cache that follows the platform's room is given: sixty-four
-/// mebibytes, as a cache of half the room at the open had at least.
+/// mebibytes.
 const ROOM_FLOOR: u64 = 64 << 20;
-
-/// The cache of a store whose cipher asks for the shape before the room
-/// (`StoreCipher::cache_half_at_open`): half of what `zfile::read_budget`
-/// says the process may use, the other half being the kernel's cache of
-/// the envelopes a miss is read from.
-fn default_cache() -> u64 {
-    #[cfg(target_os = "linux")]
-    if let Some(b) = super::zfile::read_budget() {
-        return (b.budget / 2).max(64 << 20);
-    }
-    1 << 30
-}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -1311,17 +1266,15 @@ impl Vault {
             nonces: Mutex::new(Nonces::new()?),
             persisting: Mutex::new(()),
             mapped: Mutex::new(Vec::new()),
-            follows: cipher.cache.is_none() && !cipher.half && cipher.room.is_none(),
+            follows: cipher.cache.is_none() && cipher.room.is_none(),
             pager: {
-                let pager = match (cipher.cache, cipher.half) {
-                    (Some(bytes), _) => Pager::new(bytes),
-                    (None, true) => Pager::new(default_cache()),
-                    (None, false) => Pager::following(Box::new(PlatformRoom(
+                let pager = match cipher.cache {
+                    Some(bytes) => Pager::new(bytes),
+                    None => Pager::following(Box::new(PlatformRoom(
                         cipher.room.clone(),
                         coming.clone(),
                     ))),
                 };
-                pager.keep_apart(cipher.apart);
                 pager.merge_beside(cipher.beside);
                 pager.drops_keep(cipher.drops_keep);
                 pager
