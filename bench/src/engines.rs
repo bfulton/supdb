@@ -1367,12 +1367,6 @@ pub struct Supdb {
     /// prices the memo, a decode saved on every read of a page the thread
     /// decoded before.
     zpages_nomemo: bool,
-    /// A scan's seek of a covered partition by the ordered index's heads
-    /// (`Options::zpages_seek_ord` on): the pair `supdb-nocachezpagesheads`
-    /// against `supdb-nocachezpages` prices the seek by the form file's
-    /// fence and one group against the one by the heads and the raw
-    /// records.
-    zpages_heads: bool,
     /// A scan's prefetch of the pages it will cross after its first
     /// (`Options::zpages_scan_prefetch` on): the pair
     /// `supdb-nocachezpagesprefetch` against `supdb-nocachezpages` prices
@@ -1443,12 +1437,6 @@ pub struct Supdb {
     /// (`Options::zpages_prebuild`): `supdb-cache64tofitautozpagesprebuild`,
     /// the pair against `supdb-cache64tofitautozpages`.
     zprebuild: bool,
-    /// The combined arm with a block-cache scan's block taken from the
-    /// fence and the directory and its rank sought only for a form walked
-    /// by rank (`Options::zpages_seek_span`):
-    /// `supdb-cache64tofitautozpagesspan`, the pair against
-    /// `supdb-cache64tofitautozpages`.
-    zspan: bool,
     /// The combined arm with the memo's slot the group's number plus a
     /// multiple of the identity (`Options::zpages_memo_hash` off):
     /// `supdb-cache64tofitautozpagesmemolinear`, the pair against
@@ -1606,11 +1594,6 @@ pub struct Supdb {
     /// `supdb-cache64tofitautozpagesmemonoahead`, the pair against
     /// `supdb-cache64tofitautozpages`.
     zmemonoahead: bool,
-    /// The combined arm with a scan's start key kept with its block
-    /// (`Options::scan_start_cache` at 4,096 entries, a repeated start
-    /// skipping the seek): `supdb-cache64tofitautozpagesstartcache`, the
-    /// pair against `supdb-cache64tofitautozpages`, which seeks every start.
-    zstartcache: bool,
     /// The combined arm with a block read through a cursor a run, a seek a
     /// cut and a read by rank a replaced record
     /// (`Options::zpages_block_cursor` off): `supdb-cache64tofitautozpagesperrun`,
@@ -2585,9 +2568,6 @@ struct Policy {
     /// Its memo of decoded groups off (`Options::zpages_memo` off):
     /// `supdb-nocachezpagesnomemo`.
     zpages_nomemo: bool,
-    /// Its seeks by the ordered index's heads (`Options::zpages_seek_ord`
-    /// on): `supdb-nocachezpagesheads`.
-    zpages_heads: bool,
     /// Its scans asking ahead for their pages
     /// (`Options::zpages_scan_prefetch` on): `supdb-nocachezpagesprefetch`.
     zpages_prefetch: bool,
@@ -2628,9 +2608,6 @@ struct Policy {
     /// The form files built ahead past the budget
     /// (`Options::zpages_prebuild`): `supdb-cache64tofitautozpagesprebuild`.
     zprebuild: bool,
-    /// The scan's rank skipped for a copy (`Options::zpages_seek_span`):
-    /// `supdb-cache64tofitautozpagesspan`.
-    zspan: bool,
     /// The memo's slot unhashed (`Options::zpages_memo_hash` off):
     /// `supdb-cache64tofitautozpagesmemolinear`.
     zmemolinear: bool,
@@ -2733,9 +2710,6 @@ struct Policy {
     /// Nothing asked ahead for the memo entry a decode's put displaces
     /// (`Options::zpages_memo_ahead` off): `supdb-cache64tofitautozpagesmemonoahead`.
     zmemonoahead: bool,
-    /// A scan's start key kept with its block (`Options::scan_start_cache`
-    /// at 4,096 entries): `supdb-cache64tofitautozpagesstartcache`.
-    zstartcache: bool,
     /// A block read through a cursor a run, a seek a cut and a read by rank
     /// a replaced record (`Options::zpages_block_cursor` off):
     /// `supdb-cache64tofitautozpagesperrun`.
@@ -3095,7 +3069,6 @@ impl Default for Policy {
             zpages_nodrop: false,
             zpages_nowarm: false,
             zpages_nomemo: false,
-            zpages_heads: false,
             zpages_prefetch: false,
             zpages_rankwalk: false,
             zpages_settle: false,
@@ -3122,7 +3095,6 @@ impl Default for Policy {
             zcoldskip: false,
             zgroup: None,
             zprebuild: false,
-            zspan: false,
             zmemolinear: false,
             zexactcut: false,
             zcheckedviews: false,
@@ -3140,7 +3112,6 @@ impl Default for Policy {
             zmemofirst: false,
             zfencetree: false,
             zmemonoahead: false,
-            zstartcache: false,
             zperrun: false,
             zmemo_mib: 0,
             zstride: None,
@@ -6383,26 +6354,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb-cache64tofitautozpages` with a block-cache scan's block taken
-    /// from the form file's fence and the page's directory, and its rank
-    /// sought only for a form walked by rank (`Options::zpages_seek_span`):
-    /// the pair against `supdb-cache64tofitautozpages` prices the seek a
-    /// copy walked from its start key does not need, and read level.
-    pub fn create_cache64_tofit_auto_zpages_span(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                budget: 64 << 20,
-                tofit: true,
-                zpages_auto: true,
-                zspan: true,
-                zdropraw: Some(false),
-                zlandpct: Some(0),
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb-cache64tofitautozpages` with the memo's slot the group's
     /// number plus a multiple of the identity (`Options::zpages_memo_hash`
     /// off), the shape before the hash: the pair against
@@ -6534,25 +6485,6 @@ impl Supdb {
                 tofit: true,
                 zpages_auto: true,
                 zmemonoahead: true,
-                zdropraw: Some(false),
-                zlandpct: Some(0),
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-cache64tofitautozpages` with a scan's start key kept with its
-    /// block (`Options::scan_start_cache` at 4,096 entries), a scan starting
-    /// where a scan started skipping the partition's seek: the pair against
-    /// `supdb-cache64tofitautozpages` prices the cache on those starts.
-    pub fn create_cache64_tofit_auto_zpages_startcache(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                budget: 64 << 20,
-                tofit: true,
-                zpages_auto: true,
-                zstartcache: true,
                 zdropraw: Some(false),
                 zlandpct: Some(0),
                 ..Policy::default()
@@ -8620,26 +8552,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb-nocachezpages` with a scan's seek of a covered partition by
-    /// the ordered index's heads (`Options::zpages_seek_ord` on): the pair
-    /// against `supdb-nocachezpages` differs by that one option and prices
-    /// the seek by the form file's fence and one group, which touches no raw
-    /// page, against the seek by the heads and a key read of the raw
-    /// records at each probe. Chosen by hand, as
-    /// `ab --arms supdb-nocachezpages,supdb-nocachezpagesheads`, on the
-    /// scan passes and the E mix, in core and under a bound.
-    pub fn create_nocache_zpages_heads(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                block_cache: false,
-                zpages: true,
-                zpages_heads: true,
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb-nocachezpages` with a scan's prefetch of the pages it will
     /// cross (`Options::zpages_scan_prefetch` on): the pair against
     /// `supdb-nocachezpages` differs by that one option and prices the
@@ -9121,7 +9033,6 @@ impl Supdb {
             zpages_nodrop,
             zpages_nowarm,
             zpages_nomemo,
-            zpages_heads,
             zpages_prefetch,
             zpages_rankwalk,
             zpages_settle,
@@ -9134,7 +9045,6 @@ impl Supdb {
             zcodingfixed,
             zgroup,
             zprebuild,
-            zspan,
             zmemolinear,
             zexactcut,
             zcheckedviews,
@@ -9166,7 +9076,6 @@ impl Supdb {
             zmemofirst,
             zfencetree,
             zmemonoahead,
-            zstartcache,
             zperrun,
             zmemo_mib,
             zstride,
@@ -9579,7 +9488,6 @@ impl Supdb {
             zpages_own_decoder: !zflexdec,
             zpages_group_bytes: zgroup.unwrap_or(supdb::Options::default().zpages_group_bytes),
             zpages_prebuild: zprebuild,
-            zpages_seek_span: zspan,
             zpages_memo_hash: !zmemolinear,
             zpages_settle_span: !zexactcut,
             zpages_trusted_views: !zcheckedviews,
@@ -9657,7 +9565,6 @@ impl Supdb {
             scan_run_builds: !norunbuilds,
             zpages_scan_cursor: !blockcursors,
             zpages_memo_ahead: !zmemonoahead,
-            scan_start_cache: if zstartcache { 4096 } else { 0 },
             zpages_block_cursor: !zperrun,
             zpages_memo_bytes: if zmemo_mib > 0 {
                 zmemo_mib << 20
@@ -9704,11 +9611,6 @@ impl Supdb {
                 .unwrap_or(supdb::Options::default().zpages_stride_step_direct),
             one_file: onefile,
             zpages_memo_slab: zmemoslab,
-            zpages_seek_ord: if zpages_heads {
-                true
-            } else {
-                supdb::Options::default().zpages_seek_ord
-            },
             zpages_scan_prefetch: if zpages_prefetch {
                 true
             } else {
@@ -10035,7 +9937,6 @@ impl Supdb {
             zpages_nodrop,
             zpages_nowarm,
             zpages_nomemo,
-            zpages_heads,
             zpages_prefetch,
             zpages_rankwalk,
             zpages_settle,
@@ -10048,7 +9949,6 @@ impl Supdb {
             zcodingfixed,
             zgroup,
             zprebuild,
-            zspan,
             zmemolinear,
             zexactcut,
             zcheckedviews,
@@ -10080,7 +9980,6 @@ impl Supdb {
             zmemofirst,
             zfencetree,
             zmemonoahead,
-            zstartcache,
             zperrun,
             zmemo_mib,
             zstride,
@@ -10545,8 +10444,6 @@ impl Engine for Supdb {
                 "supdb-cache64tofitautozpagesraw"
             } else if self.zprebuild {
                 "supdb-cache64tofitautozpagesprebuild"
-            } else if self.zspan {
-                "supdb-cache64tofitautozpagesspan"
             } else if self.zmemolinear {
                 "supdb-cache64tofitautozpagesmemolinear"
             } else if self.zexactcut {
@@ -10563,8 +10460,6 @@ impl Engine for Supdb {
                 "supdb-cache64tofitautozpagesfencetree"
             } else if self.zmemonoahead {
                 "supdb-cache64tofitautozpagesmemonoahead"
-            } else if self.zstartcache {
-                "supdb-cache64tofitautozpagesstartcache"
             } else if self.zperrun {
                 "supdb-cache64tofitautozpagesperrun"
             } else if self.zmemo_mib == 4 {
@@ -11729,8 +11624,6 @@ impl Engine for Supdb {
                 "supdb-nocachezpagesnowarm"
             } else if self.zpages_nomemo {
                 "supdb-nocachezpagesnomemo"
-            } else if self.zpages_heads {
-                "supdb-nocachezpagesheads"
             } else if self.zpages_prefetch {
                 "supdb-nocachezpagesprefetch"
             } else if self.zpages_rankwalk {
@@ -12075,11 +11968,6 @@ impl Engine for Supdb {
             ("wal_ahead_writes", db.wal_ahead_counts().0 as f64),
             ("wal_ahead_wait_us", db.wal_ahead_counts().1 as f64 / 1e3),
             ("sheds", bk.2 as f64),
-            ("span_starts", db.span_starts() as f64),
-            // The scans' start blocks the start cache named, and the
-            // starts it kept: see `Db::start_cache_counts`.
-            ("start_cache_hits", db.start_cache_counts().0 as f64),
-            ("start_cache_puts", db.start_cache_counts().1 as f64),
             ("lazy_cuts_filed", db.lazy_cuts()[0] as f64),
             ("lazy_cuts_resolved", db.lazy_cuts()[1] as f64),
             ("seeks_planned", db.seeks_planned() as f64),
@@ -14125,7 +14013,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-cache64tofitzpagesrecodekeepdrop"
         | "supdb-cache64tofitzpagesrecordrawdrop"
         | "supdb-cache64tofitzpagesrecordrawdecode"
-        | "supdb-nocachezpagesheads"
         | "supdb-nocachezpagesprefetch"
         | "supdb-nocachezstride"
         | "supdb-nocachezstrideprefetch"
@@ -14169,7 +14056,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-cache64tofitautozpagesonegroup"
         | "supdb-cache64tofitautozpagesgroup1k"
         | "supdb-cache64tofitautozpagesprebuild"
-        | "supdb-cache64tofitautozpagesspan"
         | "supdb-cache64tofitautozpagesmemolinear"
         | "supdb-cache64tofitautozpagesexactcut"
         | "supdb-cache64tofitautozpagescheckedviews"
@@ -14177,7 +14063,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-cache64tofitautozpagesmemofirst"
         | "supdb-cache64tofitautozpagesfencetree"
         | "supdb-cache64tofitautozpagesmemonoahead"
-        | "supdb-cache64tofitautozpagesstartcache"
         | "supdb-cache64tofitautozpagesperrun"
         | "supdb-cache64tofitautozpagesmemo4"
         | "supdb-cache64tofitautozpagesmemo16"
@@ -14723,7 +14608,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-cache64tofitzpagesstored" => {
             supdb_arm(Supdb::create_cache64_tofit_zpages_stored, dir)?
         }
-        "supdb-nocachezpagesheads" => supdb_arm(Supdb::create_nocache_zpages_heads, dir)?,
         "supdb-nocachezpagesprefetch" => supdb_arm(Supdb::create_nocache_zpages_prefetch, dir)?,
         "supdb-nocachezstride" => supdb_arm(Supdb::create_nocache_zstride, dir)?,
         "supdb-nocachezstrideprefetch" => supdb_arm(Supdb::create_nocache_zstride_prefetch, dir)?,
@@ -14825,9 +14709,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-cache64tofitautozpagesprebuild" => {
             supdb_arm(Supdb::create_cache64_tofit_auto_zpages_prebuild, dir)?
         }
-        "supdb-cache64tofitautozpagesspan" => {
-            supdb_arm(Supdb::create_cache64_tofit_auto_zpages_span, dir)?
-        }
         "supdb-cache64tofitautozpagesmemolinear" => {
             supdb_arm(Supdb::create_cache64_tofit_auto_zpages_memolinear, dir)?
         }
@@ -14848,9 +14729,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         }
         "supdb-cache64tofitautozpagesmemonoahead" => {
             supdb_arm(Supdb::create_cache64_tofit_auto_zpages_memonoahead, dir)?
-        }
-        "supdb-cache64tofitautozpagesstartcache" => {
-            supdb_arm(Supdb::create_cache64_tofit_auto_zpages_startcache, dir)?
         }
         "supdb-cache64tofitautozpagesperrun" => {
             supdb_arm(Supdb::create_cache64_tofit_auto_zpages_perrun, dir)?
@@ -20423,31 +20301,6 @@ mod tests {
         // The prebuild arm: the combined arm with the builds ahead on and
         // nothing else moved; off is the engine's default.
         assert!(!supdb::Options::default().zpages_prebuild && !b.zpages_prebuild);
-        assert!(!supdb::Options::default().zpages_seek_span && !b.zpages_seek_span);
-        let span = new(
-            "supdb-cache64tofitautozpagesspan",
-            Supdb::create_cache64_tofit_auto_zpages_span,
-        );
-        assert_eq!(span.name(), "supdb-cache64tofitautozpagesspan");
-        assert_eq!(guarantee(span.name()), guarantee(base.name()));
-        assert_eq!(span.features(), base.features());
-        let g = span.db.as_ref().unwrap().options();
-        assert!(g.zpages_seek_span, "the one option");
-        assert_eq!(
-            (
-                g.zpages,
-                g.scan_cache_bytes,
-                g.forms_to_fit,
-                g.zpages_prebuild
-            ),
-            (
-                b.zpages,
-                b.scan_cache_bytes,
-                b.forms_to_fit,
-                b.zpages_prebuild
-            )
-        );
-        drop(span);
         assert!(supdb::Options::default().zpages_memo_hash && b.zpages_memo_hash);
         let linear = new(
             "supdb-cache64tofitautozpagesmemolinear",
@@ -20459,18 +20312,8 @@ mod tests {
         let g = linear.db.as_ref().unwrap().options();
         assert!(!g.zpages_memo_hash, "the one option");
         assert_eq!(
-            (
-                g.zpages,
-                g.zpages_memo,
-                g.zpages_seek_span,
-                g.scan_cache_bytes
-            ),
-            (
-                b.zpages,
-                b.zpages_memo,
-                b.zpages_seek_span,
-                b.scan_cache_bytes
-            )
+            (g.zpages, g.zpages_memo, g.scan_cache_bytes),
+            (b.zpages, b.zpages_memo, b.scan_cache_bytes)
         );
         drop(linear);
         assert!(supdb::Options::default().zpages_settle_span && b.zpages_settle_span);
@@ -20484,18 +20327,8 @@ mod tests {
         let g = exact.db.as_ref().unwrap().options();
         assert!(!g.zpages_settle_span, "the one option");
         assert_eq!(
-            (
-                g.zpages,
-                g.zpages_memo_hash,
-                g.zpages_seek_span,
-                g.scan_cache_bytes
-            ),
-            (
-                b.zpages,
-                b.zpages_memo_hash,
-                b.zpages_seek_span,
-                b.scan_cache_bytes
-            )
+            (g.zpages, g.zpages_memo_hash, g.scan_cache_bytes),
+            (b.zpages, b.zpages_memo_hash, b.scan_cache_bytes)
         );
         drop(exact);
         assert!(supdb::Options::default().zpages_trusted_views && b.zpages_trusted_views);
@@ -20513,14 +20346,12 @@ mod tests {
                 g.zpages,
                 g.zpages_memo_hash,
                 g.zpages_settle_span,
-                g.zpages_seek_span,
                 g.scan_cache_bytes
             ),
             (
                 b.zpages,
                 b.zpages_memo_hash,
                 b.zpages_settle_span,
-                b.zpages_seek_span,
                 b.scan_cache_bytes
             )
         );
@@ -20540,14 +20371,12 @@ mod tests {
                 g.zpages,
                 g.zpages_trusted_views,
                 g.zpages_settle_span,
-                g.zpages_seek_span,
                 g.scan_cache_bytes
             ),
             (
                 b.zpages,
                 b.zpages_trusted_views,
                 b.zpages_settle_span,
-                b.zpages_seek_span,
                 b.scan_cache_bytes
             )
         );
@@ -20567,14 +20396,12 @@ mod tests {
                 g.zpages,
                 g.zpages_memo_ahead,
                 g.zpages_trusted_views,
-                g.zpages_seek_span,
                 g.scan_cache_bytes
             ),
             (
                 b.zpages,
                 b.zpages_memo_ahead,
                 b.zpages_trusted_views,
-                b.zpages_seek_span,
                 b.scan_cache_bytes
             )
         );
@@ -20594,45 +20421,16 @@ mod tests {
                 g.zpages,
                 g.zpages_fence_tree,
                 g.zpages_trusted_views,
-                g.zpages_seek_span,
                 g.scan_cache_bytes
             ),
             (
                 b.zpages,
                 b.zpages_fence_tree,
                 b.zpages_trusted_views,
-                b.zpages_seek_span,
                 b.scan_cache_bytes
             )
         );
         drop(noahead);
-        assert!(supdb::Options::default().scan_start_cache == 0 && b.scan_start_cache == 0);
-        let startc = new(
-            "supdb-cache64tofitautozpagesstartcache",
-            Supdb::create_cache64_tofit_auto_zpages_startcache,
-        );
-        assert_eq!(startc.name(), "supdb-cache64tofitautozpagesstartcache");
-        assert_eq!(guarantee(startc.name()), guarantee(base.name()));
-        assert_eq!(startc.features(), base.features());
-        let g = startc.db.as_ref().unwrap().options();
-        assert_eq!(g.scan_start_cache, 4096, "the one option");
-        assert_eq!(
-            (
-                g.zpages,
-                g.zpages_memo_ahead,
-                g.zpages_trusted_views,
-                g.zpages_seek_span,
-                g.scan_cache_bytes
-            ),
-            (
-                b.zpages,
-                b.zpages_memo_ahead,
-                b.zpages_trusted_views,
-                b.zpages_seek_span,
-                b.scan_cache_bytes
-            )
-        );
-        drop(startc);
         assert_eq!(b.scan_cache_bytes, 64 << 20);
         for (name, make, budget) in [
             (
@@ -20661,14 +20459,12 @@ mod tests {
                     g.forms_to_fit,
                     g.zpages_memo_ahead,
                     g.zpages_block_cursor,
-                    g.scan_start_cache
                 ),
                 (
                     b.zpages,
                     b.forms_to_fit,
                     b.zpages_memo_ahead,
                     b.zpages_block_cursor,
-                    b.scan_start_cache
                 ),
                 "{name}: the rest as the default's"
             );
@@ -21016,7 +20812,6 @@ mod tests {
                 g.zpages_trusted_views,
                 g.zpages_memo_first,
                 g.zpages_settle_span,
-                g.zpages_seek_span,
                 g.scan_cache_bytes
             ),
             (
@@ -21024,7 +20819,6 @@ mod tests {
                 b.zpages_trusted_views,
                 b.zpages_memo_first,
                 b.zpages_settle_span,
-                b.zpages_seek_span,
                 b.scan_cache_bytes
             )
         );
@@ -21060,7 +20854,6 @@ mod tests {
                     g.zpages_memo,
                     g.zpages_trusted_views,
                     g.zpages_block_cursor,
-                    g.zpages_seek_span,
                     g.scan_cache_bytes
                 ),
                 (
@@ -21068,7 +20861,6 @@ mod tests {
                     b.zpages_memo,
                     b.zpages_trusted_views,
                     b.zpages_block_cursor,
-                    b.zpages_seek_span,
                     b.scan_cache_bytes
                 )
             );
@@ -21115,12 +20907,11 @@ mod tests {
     }
 
     /// `supdb-nocachezpagesnowarm`, `supdb-nocachezpagessettle`,
-    /// `supdb-nocachezpagesnomemo`, `supdb-nocachezpagesheads`,
+    /// `supdb-nocachezpagesnomemo`,
     /// `supdb-nocachezpagesprefetch` and `supdb-nocachezpagesrankwalk` are
     /// each `supdb-nocachezpages` with one option moved -- the warm of a
     /// form file after its attach off, every build left to the settle,
-    /// the memo of decoded groups off, the seeks by the ordered index's
-    /// heads, a scan's prefetch of its pages on, the overlay walk cut by
+    /// the memo of decoded groups off, a scan's prefetch of its pages on, the overlay walk cut by
     /// rank -- and nothing else: named, durable like it, opened
     /// under their names by the dispatch, on options that differ from the
     /// arm's in that option alone, and forced like it.
@@ -21142,12 +20933,11 @@ mod tests {
         assert!(supdb::Options::default().zpages_warm);
         assert!(supdb::Options::default().zpages_eager);
         assert!(supdb::Options::default().zpages_memo);
-        assert!(!supdb::Options::default().zpages_seek_ord);
         assert!(!supdb::Options::default().zpages_scan_prefetch);
         assert!(supdb::Options::default().zpages_walk_cursor);
         assert!(supdb::Options::default().zpages_trusted_views && b.zpages_trusted_views);
         assert!(b.zpages_warm && b.zpages_eager && b.zpages_memo && b.zpages_walk_cursor);
-        assert!(!b.zpages_seek_ord && !b.zpages_scan_prefetch);
+        assert!(!b.zpages_scan_prefetch);
         for (name, make, arm_dir) in [
             (
                 "supdb-nocachezpagesnowarm",
@@ -21163,11 +20953,6 @@ mod tests {
                 "supdb-nocachezpagesnomemo",
                 Supdb::create_nocache_zpages_nomemo,
                 "nomemo",
-            ),
-            (
-                "supdb-nocachezpagesheads",
-                Supdb::create_nocache_zpages_heads,
-                "heads",
             ),
             (
                 "supdb-nocachezpagesprefetch",
@@ -21238,7 +21023,6 @@ mod tests {
             assert_eq!(arm.zpages_nowarm, arm_dir == "nowarm");
             assert_eq!(arm.zpages_settle, arm_dir == "settle");
             assert_eq!(arm.zpages_nomemo, arm_dir == "nomemo");
-            assert_eq!(arm.zpages_heads, arm_dir == "heads");
             assert_eq!(arm.zpages_prefetch, arm_dir == "prefetch");
             assert_eq!(arm.zpages_rankwalk, arm_dir == "rankwalk");
             assert_eq!(arm.zcheckedviews, arm_dir == "checkedviews");
@@ -21285,11 +21069,6 @@ mod tests {
             assert_eq!(
                 a.zpages_trusted_views,
                 arm_dir != "checkedviews",
-                "{name}: the one option"
-            );
-            assert_eq!(
-                a.zpages_seek_ord,
-                arm_dir == "heads",
                 "{name}: the one option"
             );
             assert_eq!(

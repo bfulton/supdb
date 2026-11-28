@@ -387,11 +387,6 @@ struct Cfg {
     /// (`Options::zpages_memo_ahead`); off in some seeds under
     /// `ZFUZZ_OPTVARY`.
     memo_ahead: bool,
-    /// The scans' start keys kept with their blocks
-    /// (`Options::scan_start_cache`, off); on in some seeds under
-    /// `ZFUZZ_OPTVARY`, so a scan that takes its block from the cache is
-    /// read against the model too.
-    start_cache: bool,
     /// Every group of the form stored verbatim (`Options::zpages_store_all`,
     /// off); on in some seeds under `ZFUZZ_OPTVARY`, so the stored form is
     /// read against the model too.
@@ -892,8 +887,12 @@ fn pick_cfg(rng: &mut Rng, want_cache: bool) -> Cfg {
         record_coding: std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25),
         fence_tree: std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25),
         memo_ahead: !(std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(15)),
-        start_cache: std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25),
-        store_all: std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25),
+        store_all: {
+            // The start cache's draw, discarded so that the draws after
+            // it stand.
+            let _ = std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25);
+            std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25)
+        },
         raw_tails: std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25),
         point_part: !(vary && part_off),
         point_keys: !(vary && keys_off),
@@ -965,7 +964,6 @@ fn opts(c: &Cfg) -> Options {
             Options::default().wal_hold_bytes
         },
         zpages_store_all: c.store_all,
-        scan_start_cache: if c.start_cache { 4096 } else { 0 },
         // The block form unless the seed draws the other (`opts_z`,
         // `ZFUZZ_STRIDE`), whichever the engine ships: the pair is read
         // through both by the two draws, and a re-code policy, which the

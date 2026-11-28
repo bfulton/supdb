@@ -2272,52 +2272,6 @@ pub struct Options {
     /// its thread. `supdb-blockcursors` is the arm.
     #[doc(hidden)]
     pub zpages_scan_cursor: bool,
-    /// EXPERIMENT: a scan's seek of a covered partition, and the cut where
-    /// an unsealed key falls inside its walk, by the ordered index's heads
-    /// and the raw records, as before the form served scans, instead of by
-    /// the form file's fence and one group (`ZFile::seek`, `ZFile::cut_in`);
-    /// the walk after the seek stays the form file's. `supdb-nocachezpagesheads`
-    /// prices the seek by the fence against it. Off.
-    #[doc(hidden)]
-    pub zpages_seek_ord: bool,
-    /// A block-cache scan of a covered partition takes the block its start
-    /// falls in from the form file's fence and the page's directory where
-    /// they name one block (`ZFile::owner_span`), and seeks the rank only
-    /// where the block's form is not a merged copy: a copy is walked from
-    /// the start key by its own search and needs the block and not the
-    /// rank, and the seek for the rank decoded a group for nothing -- a
-    /// fifth of the E mix's thread at five million keys under 640 MiB in
-    /// a profile, where the Zipfian head's blocks are copies. Priced there
-    /// against the seek for every scan it cut E's group decodes by 7% and
-    /// its memo looks by 12% and read E 2-3% slower in both orders, the
-    /// other cells position-bound: the seeks it skipped were mostly memo
-    /// hits, and its own fence and directory lookup, with a second seek for
-    /// the blocks that are not copies, cost what they saved. Off, the
-    /// default; `supdb-cache64tofitautozpagesspan` is the arm.
-    #[doc(hidden)]
-    pub zpages_seek_span: bool,
-    /// EXPERIMENT: a scan's start key kept with the block its partition
-    /// holds it in, so that a scan starting at a key a scan started at
-    /// before skips the partition's seek -- the form file's fence, the
-    /// page's view, a group opened and sought. A hit names the block alone;
-    /// a block held as a copy walks from the key by its own search, as it
-    /// does under `zpages_seek_span`, and a block held any other way seeks
-    /// the rank where that option seeks it. The block of a key in a
-    /// partition is a function of the two, kept against the partition's
-    /// blob identity, so a partition replaced or re-opened is a miss
-    /// (`db::StartCache`); a key over sixteen bytes is never kept. The
-    /// entries, in a direct-mapped table of thirty-two bytes each made at
-    /// the handle's first scan, rounded up to a power of two; zero is off.
-    /// Off: built for the E mix's Zipfian starts at five million keys under
-    /// 640 MiB, half of them among four thousand keys, it hit a fifth of
-    /// the starts -- 63,000 puts a pass churn 4,096 slots -- and every seek
-    /// it skipped was a memo hit, the cheapest fifth: in the arm pair's
-    /// profile the seek's subtree lost 4% of its samples and the scan's
-    /// own gained as much in the cache's lookups, the decodes unchanged
-    /// and the pairing level. `supdb-cache64tofitautozpagesstartcache` is
-    /// the arm, at 4,096 entries.
-    #[doc(hidden)]
-    pub scan_start_cache: usize,
     /// EXPERIMENT: a scan of a covered partition that wants more keys than
     /// its first page holds asks the kernel for the pages it will cross
     /// after it, at once (`MADV_WILLNEED`, `zfile::ZPREFETCH_PAGES` of them
@@ -6795,9 +6749,6 @@ impl Default for Options {
             zpages_eager: true,
             zpages_warm: true,
             zpages_memo: true,
-            zpages_seek_ord: false,
-            zpages_seek_span: false,
-            scan_start_cache: 0,
             zpages_memo_hash: true,
             zpages_settle_span: true,
             settle_lazy_raw: false,
@@ -26912,117 +26863,6 @@ impl ZWindow {
     }
 }
 
-/// A handle's upkeep for its range reads: its block tables, its scan
-/// snapshot, the writes it has read from the log and not yet filed,
-/// and the positions all of them are current to. Apart from the
-/// `Reader` that holds it because the writer's can be lent: see
-/// `FormsCell`.
-/// EXPERIMENT: a scan's start key mapped to the block its partition holds
-/// it in, for the keys a workload starts at again (`Options::scan_start_cache`,
-/// off, with the verdict: the starts that repeat are the seeks that were
-/// cheap).
-/// A scan's first step is the partition's seek of its start key -- the
-/// form file's fence, the page's view, a group opened and sought, a
-/// microsecond and a half and a fifth of the E mix's thread at five million
-/// keys under 640 MiB -- and two thirds of E's scans start in a block the
-/// cache holds as a copy, which answers the start by its own search and
-/// needs the block alone. The block of a key in a partition is a function
-/// of the two, so it is kept here against the partition's blob identity, a
-/// number no other open blob has: a partition a merge replaced or a
-/// promotion re-opened is a miss and never a stale block. Direct-mapped;
-/// an entry holds the whole key, up to sixteen bytes, and a longer key is
-/// never kept, since a hit has to be exact -- a wrong block walks the wrong
-/// records with nothing raised. The slots are made at the first put, so a
-/// handle that never scans pays nothing for them.
-struct StartCache {
-    slots: Vec<StartSlot>,
-    hits: u64,
-    puts: u64,
-}
-
-#[derive(Clone, Copy)]
-struct StartSlot {
-    blob: u64,
-    /// `u32::MAX` for an empty slot.
-    block: u32,
-    len: u8,
-    key: [u8; 16],
-}
-
-impl StartCache {
-    fn new() -> StartCache {
-        StartCache {
-            slots: Vec::new(),
-            hits: 0,
-            puts: 0,
-        }
-    }
-
-    /// The slot for `key` in `blob`: the key's two prefix words, its length
-    /// and the identity mixed, over a power of two of slots.
-    fn slot(&self, blob: u64, key: &[u8]) -> usize {
-        let (a, b) = key_prefix(key);
-        let h = a.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ b.rotate_left(29).wrapping_mul(0xD6E8_FEB8_6659_FD93)
-            ^ blob.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
-            ^ (key.len() as u64).wrapping_mul(0x1656_67B1_9E37_79F9);
-        ((h ^ (h >> 32)) as usize) & (self.slots.len() - 1)
-    }
-
-    /// The block kept for `key` in `blob`, counted a hit.
-    fn get(&mut self, blob: u64, key: &[u8]) -> Option<u32> {
-        if self.slots.is_empty() || key.len() > 16 {
-            return None;
-        }
-        let s = &self.slots[self.slot(blob, key)];
-        if s.block != u32::MAX
-            && s.blob == blob
-            && usize::from(s.len) == key.len()
-            && s.key[..key.len()] == *key
-        {
-            self.hits += 1;
-            return Some(s.block);
-        }
-        None
-    }
-
-    /// `block` kept for `key` in `blob`, over whatever the slot held; the
-    /// slots made at `entries` rounded up to a power of two on the first.
-    /// A key over sixteen bytes is not kept.
-    fn put(&mut self, entries: usize, blob: u64, key: &[u8], block: u32) {
-        if key.len() > 16 || entries == 0 {
-            return;
-        }
-        if self.slots.is_empty() {
-            let n = entries.next_power_of_two();
-            self.slots = vec![
-                StartSlot {
-                    blob: 0,
-                    block: u32::MAX,
-                    len: 0,
-                    key: [0; 16],
-                };
-                n
-            ];
-        }
-        let i = self.slot(blob, key);
-        let mut k = [0u8; 16];
-        k[..key.len()].copy_from_slice(key);
-        self.slots[i] = StartSlot {
-            blob,
-            block,
-            len: key.len() as u8,
-            key: k,
-        };
-        self.puts += 1;
-    }
-
-    /// The slots' bytes, for the census.
-    fn bytes(&self) -> usize {
-        self.slots.capacity() * std::mem::size_of::<StartSlot>()
-    }
-}
-
 /// Whether a commit's fill may build forms for the blocks its settle filed
 /// into (`Options::forms_settle_builds`): the forms it builds stay in the
 /// process's memory from the write until a scan reads them, and under a
@@ -27136,6 +26976,11 @@ impl<const N: usize> Counts<N> {
     }
 }
 
+/// A handle's upkeep for its range reads: its block tables, its scan
+/// snapshot, the writes it has read from the log and not yet filed,
+/// and the positions all of them are current to. Apart from the
+/// `Reader` that holds it because the writer's can be lent: see
+/// `FormsCell`.
 struct FormsState {
     /// PROTOTYPE: the block cache's table for each segment, by position
     /// in `segs`, made on first use and dropped whenever the segments
@@ -27291,11 +27136,6 @@ struct FormsState {
     /// Scans whose start seek seeded the partition's reader with its cursor
     /// (`Options::zpages_seek_seeds`).
     seek_seeds: std::cell::Cell<u64>,
-    /// Scans whose first block was a copy walked from the start key with
-    /// the rank never sought (`Options::zpages_seek_span`).
-    span_starts: std::cell::Cell<u64>,
-    /// The scans' start keys and their blocks (`Options::scan_start_cache`).
-    start_cache: std::cell::RefCell<StartCache>,
     /// Writes a settle filed with their cut unresolved, and filed cuts a
     /// build resolved by a seek (`Options::zpages_settle_span`); a build
     /// under `Options::zpages_block_cursor` resolves them where its walk
@@ -27475,8 +27315,6 @@ impl FormsState {
             copy_patches: Counts::new(),
             copy_packs: Counts::new(),
             seek_seeds: std::cell::Cell::new(0),
-            span_starts: std::cell::Cell::new(0),
-            start_cache: std::cell::RefCell::new(StartCache::new()),
             lazy_cuts: Counts::new(),
             settle_short: Counts::new(),
             seeks_planned: std::cell::Cell::new(0),
@@ -29696,53 +29534,6 @@ mod radix {
                     "run of {n}, answer {at}"
                 );
             }
-        }
-    }
-
-    /// The start cache answers a key kept under its blob and nothing else:
-    /// not the same key under another blob, a longer or shorter key, or a
-    /// key over sixteen bytes, which it never keeps; a put over a slot's
-    /// occupant replaces it; the slots are made at the first put, at the
-    /// power of two above the entries asked for; and the empty key is a
-    /// key like any other.
-    #[test]
-    fn the_start_cache_answers_the_key_it_kept_and_no_other() {
-        let mut c = super::StartCache::new();
-        assert_eq!(c.bytes(), 0);
-        assert_eq!(c.get(7, b"key"), None);
-        c.put(100, 7, b"key", 5);
-        assert_eq!(c.slots.len(), 128);
-        assert_eq!(c.bytes(), 128 * std::mem::size_of::<super::StartSlot>());
-        assert_eq!(c.get(7, b"key"), Some(5));
-        assert_eq!(c.get(8, b"key"), None, "another blob");
-        assert_eq!(c.get(7, b"ke"), None, "a prefix");
-        assert_eq!(c.get(7, b"key\0"), None, "an extension");
-        c.put(100, 7, b"", 0);
-        assert_eq!(c.get(7, b""), Some(0), "the empty key");
-        assert_eq!(c.get(7, b"key"), Some(5));
-        let long = [b'x'; 17];
-        c.put(100, 7, &long, 9);
-        assert_eq!(
-            c.get(7, &long),
-            None,
-            "a key over sixteen bytes is never kept"
-        );
-        let sixteen = [b'y'; 16];
-        c.put(100, 7, &sixteen, 11);
-        assert_eq!(c.get(7, &sixteen), Some(11));
-        c.put(100, 7, b"key", 6);
-        assert_eq!(c.get(7, b"key"), Some(6), "the newer put stands");
-        assert_eq!((c.hits, c.puts), (5, 4));
-        // Many keys over few slots: every key asked answers its own block
-        // or nothing, never another's.
-        let mut small = super::StartCache::new();
-        for i in 0..64u32 {
-            small.put(8, 1, format!("{i:016}").as_bytes(), i);
-        }
-        assert_eq!(small.slots.len(), 8);
-        for i in 0..64u32 {
-            let got = small.get(1, format!("{i:016}").as_bytes());
-            assert!(got.is_none() || got == Some(i), "key {i}: {got:?}");
         }
     }
 }
@@ -32154,7 +31945,7 @@ impl Reader {
     /// form where it holds none or the form file cannot say.
     fn part_seek_z(&self, seg: &Seg, key: &[u8]) -> usize {
         let raw = || seg.ord.seek(key, |r| seg.raw().key_at(r));
-        if !self.z_on() || self.opts.zpages_seek_ord {
+        if !self.z_on() {
             return raw();
         }
         let Some(z) = seg.z.get() else {
@@ -32181,7 +31972,7 @@ impl Reader {
     /// (`ZFile::cut_in`) where the cell holds one in service, over the
     /// ordered index's heads and the raw records otherwise.
     fn part_cut_z(&self, seg: &Seg, rank: usize, end: usize, uk: &[u8]) -> (usize, Ordering) {
-        if !self.z_on() || self.opts.zpages_seek_ord {
+        if !self.z_on() {
             return self.cut_raw(seg, rank, end, uk);
         }
         let Some(z) = seg.z.get() else {
@@ -32659,10 +32450,6 @@ impl Reader {
     /// fallback counted where a check failed.
     fn pwalk_seek<'a>(&'a self, seg: &'a Seg, key: &[u8]) -> PWalk<'a> {
         if let Some(z) = seg.z.get().filter(|_| self.z_on()) {
-            if self.opts.zpages_seek_ord {
-                let rank = seg.ord.seek(key, |r| seg.raw().key_at(r));
-                return self.pwalk_at(seg, rank);
-            }
             match zfile::ZCursor::seek(&self.zmemo, z, seg.blob.for_zfile(), key) {
                 Ok(c) => return PWalk::Z(c),
                 Err(zfile::ZSeek::Fallback) => self.zbump(|s| &s.zfallbacks),
@@ -36362,14 +36149,6 @@ impl Reader {
         self.fs().settle_density.get()
     }
 
-    /// This handle's scans whose start block the start cache named, and
-    /// the starts it kept (`Options::scan_start_cache`).
-    #[doc(hidden)]
-    pub fn start_cache_counts(&self) -> (u64, u64) {
-        let c = self.fs().start_cache.borrow();
-        (c.hits, c.puts)
-    }
-
     /// EXPERIMENT: the canonical forms table's size: forms held, their
     /// bytes, how many walks took one, and whether the table is complete.
     pub fn canonical_forms(&self) -> (usize, usize, usize, bool) {
@@ -39886,60 +39665,14 @@ impl Reader {
             // (`Options::zpages_scan_cursor`); under the arm each block
             // places its own below.
             let mut shared = PartReader::new(self, seg);
-            // The scan's first partition: the one whose start is the
-            // scan's own key, which the start cache answers for.
-            let scan_start = pi == first;
             cursor = seg.cursor_from(cursor);
             // An empty partition has one block, over no record and
             // whatever the memtables and the pieces hold in its range:
             // the seek answers rank zero, the table's one block is
             // walked as the overlay alone.
             let keys = seg.blob.keys();
-            // The block the start falls in: from the start cache, where a
-            // scan started at this key before (`Options::scan_start_cache`);
-            // else by the fence and the page's directory where they name one
-            // (`Options::zpages_seek_span`). Either way the rank is sought
-            // below only where the block's form is not a copy, which is
-            // walked from the start key by its own search. `usize::MAX`
-            // stands for the rank not sought yet.
-            let start_cached = self.opts.scan_start_cache > 0 && scan_start;
-            let blob_id = seg.blob.id();
-            let cached_b = if start_cached {
-                self.fs()
-                    .start_cache
-                    .borrow_mut()
-                    .get(blob_id, cursor)
-                    .map(|b| b as usize)
-            } else {
-                None
-            };
-            let span_b = if cached_b.is_some() {
-                cached_b
-            } else if self.opts.zpages_seek_span {
-                self.zc(seg)
-                    .and_then(|z| z.owner_span(cursor))
-                    .and_then(|(lo, hi)| {
-                        (hi > lo && lo / CACHE_BLOCK == (hi - 1) / CACHE_BLOCK)
-                            .then_some(lo / CACHE_BLOCK)
-                    })
-            } else {
-                None
-            };
-            let (mut rank, mut same, mut seed) = match span_b {
-                Some(_) => (usize::MAX, false, None),
-                None => self.scan_seek_seeded(seg, cursor, shared.on),
-            };
+            let (rank, same, mut seed) = self.scan_seek_seeded(seg, cursor, shared.on);
             let owner = if same { rank } else { rank.saturating_sub(1) };
-            // The block the seek found, kept for the next scan from this
-            // key; a seek deferred below finds a block the cache named.
-            if start_cached && cached_b.is_none() && rank != usize::MAX {
-                self.fs().start_cache.borrow_mut().put(
-                    self.opts.scan_start_cache,
-                    blob_id,
-                    cursor,
-                    (owner / CACHE_BLOCK) as u32,
-                );
-            }
             let nblocks = seg.blocks();
             let tables = self.fs().tables.borrow();
             let mut held = tables[pi].borrow_mut();
@@ -39968,9 +39701,6 @@ impl Reader {
                 // and its next write: one walk from the seek, as the bulk
                 // walk makes it. Measured through the blocks it was a
                 // tenth slower, in first touches and bookkeeping.
-                if rank == usize::MAX {
-                    (rank, _) = self.scan_seek(seg, cursor);
-                }
                 if rank < keys {
                     let want = (keys - rank).min(limit - seen);
                     if self.blocks_willneed(seg) {
@@ -40003,7 +39733,7 @@ impl Reader {
                     None => break,
                 }
             }
-            let mut b = span_b.unwrap_or(owner / CACHE_BLOCK);
+            let mut b = owner / CACHE_BLOCK;
             let mut first = true;
             // Whether the block this iteration walks was fetched by the
             // one before, as the next block it would cross into: the
@@ -40158,21 +39888,7 @@ impl Reader {
                     Some(f) => f,
                     None => table.slots[b].as_deref().expect("just built"),
                 };
-                // The rank the span left unsought, sought now for a form
-                // walked by rank; a copy needs none.
-                if first && rank == usize::MAX && !matches!(form, Cached::Block(_)) {
-                    (rank, same) = self.scan_seek(seg, cursor);
-                    debug_assert_eq!(
-                        (if same { rank } else { rank.saturating_sub(1) }) / CACHE_BLOCK,
-                        b,
-                        "the span named another block than the seek"
-                    );
-                }
-                let start = if !first || rank == usize::MAX {
-                    lo
-                } else {
-                    rank.max(lo)
-                };
+                let start = if !first { lo } else { rank.max(lo) };
                 // The seek's cursor, seeded into the reader where this first
                 // block walks through it -- a sparse block, a clean run --
                 // and let go where it does not, a copy or a wide block, its
@@ -40224,8 +39940,7 @@ impl Reader {
                 };
                 // The entry a copy's walk starts at, where the walk takes
                 // it by rank: this block's start less its first rank.
-                let copy_at =
-                    (self.opts.copy_prefetch_span && rank != usize::MAX).then(|| start - lo);
+                let copy_at = self.opts.copy_prefetch_span.then(|| start - lo);
                 let copy_span = self.opts.copy_prefetch_span;
                 // The entry a packed copy's walk starts at: the first of a
                 // block after the scan's first, and in the first the
@@ -40234,7 +39949,7 @@ impl Reader {
                 let packed_at = if !first {
                     Some((0, false))
                 } else {
-                    (rank != usize::MAX).then(|| (start - lo, true))
+                    Some((start - lo, true))
                 };
                 if !fetched {
                     prefetch_block(
@@ -40388,7 +40103,7 @@ impl Reader {
                         // entries are the block's records; the cursor is
                         // above record `start - 1` and not above `start`,
                         // so no entry between them is skipped.
-                        let at_rank = blk.identity_for(src.seg.keyseq) && rank != usize::MAX;
+                        let at_rank = blk.identity_for(src.seg.keyseq);
                         let i = if !first {
                             0
                         } else if at_rank {
@@ -40404,10 +40119,6 @@ impl Reader {
                         };
                         if first {
                             self.fs().copy_starts.add(usize::from(!at_rank), 1);
-                            if rank == usize::MAX {
-                                let fs = self.fs();
-                                fs.span_starts.set(fs.span_starts.get() + 1);
-                            }
                         }
                         if let Some((kl, vl)) = blk.fixed {
                             // One stream of records, key then value: no
@@ -41113,7 +40824,6 @@ impl Reader {
             + fs.settle_offs.borrow().capacity() * 8
             + fs.emit_offs.borrow().capacity() * 8
             + fs.resume_key.borrow().capacity()
-            + fs.start_cache.borrow().bytes()
             + fs.pending_frozen
                 .borrow()
                 .iter()
@@ -41367,11 +41077,7 @@ impl Reader {
             // group across the unsealed keys it meets
             // (`Options::zpages_walk_cursor`); the heads arm and the walk
             // cut by rank take the loop below.
-            if self.opts.zpages_walk_cursor
-                && !self.opts.zpages_seek_ord
-                && self.z_on()
-                && seg.z.get().is_some()
-            {
+            if self.opts.zpages_walk_cursor && self.z_on() && seg.z.get().is_some() {
                 if let PWalk::Z(c) = self.pwalk_seek(seg, cursor) {
                     seen = self.scan_partition_cursor(
                         seg,
@@ -48857,21 +48563,6 @@ impl Db {
         self.shared
             .settle_sheds_declined
             .load(AtomicOrdering::Relaxed)
-    }
-
-    /// The writer's own scans whose first block was a copy walked with the
-    /// rank never sought (`Options::zpages_seek_span`).
-    pub fn span_starts(&self) -> u64 {
-        self.take_back_upkeep();
-        self.r.fs().span_starts.get()
-    }
-
-    /// The writer's own scans whose start block the start cache named,
-    /// and the starts it kept (`Options::scan_start_cache`).
-    pub fn start_cache_counts(&self) -> (u64, u64) {
-        self.take_back_upkeep();
-        let c = self.r.fs().start_cache.borrow();
-        (c.hits, c.puts)
     }
 
     /// The writer's own writes a settle filed with their cut unresolved,

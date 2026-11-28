@@ -5628,6 +5628,7 @@ impl ZFile {
     /// or at all: out of service, an entry of several records no page
     /// holds, a page whose view does not check (taken out of service, as
     /// `group_of_key` takes it).
+    #[cfg(test)]
     pub(super) fn owner_span(&self, key: &[u8]) -> Option<(usize, usize)> {
         let mut none = usize::MAX;
         self.owner_span_from(key, &mut none)

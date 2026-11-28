@@ -2441,17 +2441,6 @@ fn scans_with_the_block_cache_agree_with_the_model_over_every_window_of_a_covere
 }
 
 #[test]
-fn scans_with_the_block_cache_skipping_a_copys_rank_agree_with_the_model_over_every_window() {
-    // The block cache with a scan's block taken from the fence and the
-    // directory and its rank sought only for a form walked by rank
-    // (`Options::zpages_seek_span`, off as shipped): both shapes answer
-    // every window alike. The upkeep inline, so the dense blocks are the
-    // writer's copies when its windows reach them: lent, a pass of the
-    // thread's built them another way in one full run of four.
-    windows_over("windows-cache-span", true, true, true);
-}
-
-#[test]
 fn scans_with_the_block_cache_resolving_every_filed_cut_agree_with_the_model_over_every_window() {
     // The block cache with a settle resolving every written key's cut
     // through a seek (`Options::zpages_settle_span` off), the shape before
@@ -2645,112 +2634,6 @@ fn the_block_cache_with_its_reads_raw_touches_the_raw_form() {
     }
     let touched = no_raw_touches("rawtouches-cacheraw", true, false);
     assert!(touched > 0, "the cache's reads through the door: {touched}");
-}
-
-/// A scan that starts where a scan started before takes its block from the
-/// start cache (`Options::scan_start_cache`) and answers as the model does
-/// and as the same store with the cache off does: over the drained store,
-/// with unsealed keys inside the windows -- inserts between records,
-/// appends, deletes -- and with the same keys sealed into a piece, from
-/// starts drawn from a small head so that most repeat, and from keys the
-/// cache never sees: between records, below the first, past the last. The
-/// writer and a handle each hit on their repeated starts, the store with the
-/// cache off keeps nothing, and a key over sixteen bytes is sought as before.
-#[test]
-fn a_scan_from_a_key_a_scan_started_at_takes_its_block_from_the_start_cache() {
-    let mut stores: Vec<(Db, Model)> = Vec::new();
-    for (name, entries) in [("startcache-on", 4096usize), ("startcache-off", 0)] {
-        let dir = scratch(name);
-        let mut db = Db::create(
-            &dir,
-            forced(|o| {
-                o.partition_bytes = Some(160 << 10);
-                o.inline_bytes = 1 << 16;
-                o.scan_block_cache = true;
-                o.scan_start_cache = entries;
-            }),
-        )
-        .unwrap();
-        let model = ordered_load(&mut db, 5000, 0x5CA7);
-        db.zpages_settle().unwrap();
-        db.settle().unwrap();
-        stores.push((db, model));
-    }
-    let keys: Vec<Vec<u8>> = stores[0].1.keys().cloned().collect();
-    let mut rng = Rng(0x5CA71);
-    let starts: Vec<Vec<u8>> = (0..400).map(|_| keys[rng.below(40)].clone()).collect();
-    let mut probes: Vec<Vec<u8>> = vec![b"".to_vec(), b"a".to_vec(), vec![0xff; 8], vec![b'5'; 24]];
-    probes.extend(keys.iter().step_by(97).flat_map(|k| around(k)));
-    let limits = [1usize, 7, 64, 130];
-    let round = |stores: &[(Db, Model)], what: &str| {
-        for (db, model) in stores {
-            let r = db.reader().unwrap();
-            let w: &Reader = db;
-            for who in [w, &r] {
-                for start in starts.iter().chain(&probes) {
-                    for &limit in &limits {
-                        same_window(
-                            &scanned(who, start, limit),
-                            &window(model, start, limit),
-                            &format!(
-                                "{what}, from {:?} for {limit}",
-                                String::from_utf8_lossy(start)
-                            ),
-                        );
-                    }
-                }
-            }
-            let (hits, puts) = db.start_cache_counts();
-            let (rh, rp) = r.start_cache_counts();
-            if db.options().scan_start_cache > 0 {
-                assert!(
-                    puts > 0 && hits > puts && rp > 0 && rh > rp,
-                    "{what}: the repeated starts hit: writer {hits}/{puts}, handle {rh}/{rp}"
-                );
-            } else {
-                assert_eq!((hits, puts, rh, rp), (0, 0, 0, 0), "{what}: nothing kept");
-            }
-        }
-    };
-    round(&stores, "drained");
-    // Unsealed keys over the windows, the same in both stores.
-    let mut ops: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
-    for i in 0..300 {
-        let k = keys[rng.below(keys.len())].clone();
-        match i % 3 {
-            0 => ops.push((k, Some(suite_value(&mut rng)))),
-            1 => {
-                let mut between = k.clone();
-                between.push(b'~');
-                ops.push((between, Some(suite_value(&mut rng))));
-            }
-            _ => ops.push((k, None)),
-        }
-    }
-    for (db, model) in stores.iter_mut() {
-        for (k, v) in &ops {
-            match v {
-                Some(v) => {
-                    db.append(k, v);
-                    model.entry(k.clone()).or_default().push(v.clone());
-                }
-                None => {
-                    db.delete(k);
-                    model.insert(k.clone(), Vec::new());
-                }
-            }
-        }
-        db.commit().unwrap();
-    }
-    round(&stores, "with unsealed keys");
-    // The same keys sealed into a piece: the merge path beside the cache.
-    for (db, _) in stores.iter_mut() {
-        db.seal().unwrap();
-        db.zpages_settle().unwrap();
-        db.settle().unwrap();
-        assert!(db.levels().1 >= 1, "a piece landed: {:?}", db.levels());
-    }
-    round(&stores, "sealed into a piece");
 }
 
 /// A merge drops behind its second pass the raw records of an input
@@ -3255,10 +3138,6 @@ fn a_point_read_decodes_a_first_touch_in_part_and_goes_straight_to_a_key_read_be
     }
 }
 
-/// The heads arm (`Options::zpages_seek_ord`): a scan's seek and cut by
-/// the ordered index and the raw records, the walk after them the
-/// form file's. The windows agree with the model as the fence's do, the walks
-/// are served, and the seeks touch the raw form, which the door counts.
 /// A scan over a run of unsealed keys dense in the partition's keys, the
 /// E mix's hot head: through the cursor (`Options::zpages_walk_cursor`)
 /// a scan of fifty opens a group once a group it crosses, and cut by rank
@@ -3340,91 +3219,6 @@ fn the_overlay_walk_through_the_cursor_opens_a_group_a_group_where_the_walk_by_r
         "{cursor:.1} opens a scan through the cursor: {opens:?}"
     );
     assert!(rank >= 20.0, "{rank:.1} opens a scan by rank: {opens:?}");
-}
-
-#[test]
-fn the_heads_arm_seeks_through_the_raw_form_and_scans_the_same() {
-    let dir = scratch("heads");
-    let mut db = Db::create(
-        &dir,
-        forced(|o| {
-            o.partition_bytes = Some(160 << 10);
-            o.zpages_seek_ord = true;
-        }),
-    )
-    .unwrap();
-    let mut model = ordered_load(&mut db, 4000, 0x4EAD);
-    db.zpages_settle().unwrap();
-    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
-    let mut rng = Rng(0x4EAD1);
-    for _ in 0..200 {
-        let k = keys[rng.below(keys.len())].clone();
-        match rng.below(3) {
-            0 => {
-                db.delete(&k);
-                model.insert(k, Vec::new());
-            }
-            1 => {
-                let new = [k.as_slice(), b"+"].concat();
-                let v = suite_value(&mut rng);
-                db.append(&new, &v);
-                model.entry(new).or_default().push(v);
-            }
-            _ => {
-                let v = suite_value(&mut rng);
-                db.append(&k, &v);
-                model.entry(k).or_default().push(v);
-            }
-        }
-    }
-    db.commit().unwrap();
-    let mut starts: Vec<Vec<u8>> = vec![b"".to_vec(), vec![0xff; 8]];
-    for f in form_files(&dir) {
-        for fk in fence_keys(&f).into_iter().step_by(9) {
-            starts.extend(around(&fk));
-        }
-    }
-    let before = db.zpage_counts();
-    let r = db.reader().unwrap();
-    for start in &starts {
-        for limit in [1usize, 5, 57, 300] {
-            let want = window(&model, start, limit);
-            let what = format!("from {:?} for {limit}", String::from_utf8_lossy(start));
-            same_window(
-                &scanned(&db, start, limit),
-                &want,
-                &format!("writer, {what}"),
-            );
-            same_window(
-                &scanned(&r, start, limit),
-                &want,
-                &format!("handle, {what}"),
-            );
-        }
-    }
-    let after = db.zpage_counts();
-    assert!(
-        after.scans > before.scans,
-        "the walks are the form files': {after:?}"
-    );
-    assert_eq!(
-        (after.raw_scans, after.fallbacks),
-        (before.raw_scans, 0),
-        "{after:?}"
-    );
-    // The seeks went to the raw form's heads, and read no record: every
-    // key of the partition is one length, so a head is a whole key and
-    // the compare is the heads' too (`OrdIndex::seek_in_exact`); before
-    // that the cut read the record at the rank for the compare.
-    assert!(
-        after.cuts > before.cuts,
-        "the seeks went to the raw form's heads: {after:?}"
-    );
-    assert_eq!(
-        after.cut_records, before.cut_records,
-        "the seeks read no record: {after:?}"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Out of core a block's build asks the kernel for every piece's records
@@ -4526,15 +4320,15 @@ fn the_prefetch_arm_scans_the_same_and_asks_once_a_walk() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn windows_over(name: &str, cache: bool, span: bool, lazy: bool) {
-    windows_over_with(name, cache, span, lazy, true, false, true);
+fn windows_over(name: &str, cache: bool, inline: bool, lazy: bool) {
+    windows_over_with(name, cache, inline, lazy, true, false, true);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn windows_over_with(
     name: &str,
     cache: bool,
-    span: bool,
+    inline: bool,
     lazy: bool,
     trusted: bool,
     memo_first: bool,
@@ -4557,12 +4351,11 @@ fn windows_over_with(
         forced(|o| {
             o.partition_bytes = Some(160 << 10);
             o.scan_block_cache = cache;
-            o.zpages_seek_span = span;
             o.zpages_settle_span = lazy;
             o.zpages_trusted_views = trusted;
             o.zpages_memo_first = memo_first;
             o.zpages_block_cursor = block_cursor;
-            if span {
+            if inline {
                 o.upkeep = supdb::Upkeep::Inline;
             }
         }),
@@ -4625,10 +4418,8 @@ fn windows_over_with(
             // boundary at rank 2048: both blocks hold more overlay keys
             // than a sparse form takes (`CACHE_DENSE`) and are built as
             // merged copies, which a scan starting in one walks from its
-            // start key -- with the span on, without its rank sought
-            // (`Options::zpages_seek_span`) -- and the group across the
-            // boundary is the span that names two blocks, where the rank is
-            // sought.
+            // start key, and the group across the boundary names two
+            // blocks.
             for k in &keys[2020..2076] {
                 let v = suite_value(&mut rng);
                 db.put(k, &v);
@@ -4656,7 +4447,6 @@ fn windows_over_with(
     let limits = [1usize, 2, 3, 5, 17, 56, 57, 58, 114, usize::MAX];
     let latest = db.reader().unwrap();
     let before = db.zpage_counts();
-    let spans = db.span_starts();
     let touches = (db.raw_touches(), latest.raw_touches());
     let mut windows = 0u64;
     for start in &starts {
@@ -4673,9 +4463,6 @@ fn windows_over_with(
             windows += 1;
         }
     }
-    // The span is taken where a window starts in a block held as a copy,
-    // with the cache on and the option on, and never otherwise.
-    let spanned = db.span_starts() - spans;
     // The writes' cuts left to the builds where their blocks held no form,
     // and resolved by the builds that read them, with the cache on and
     // the option on, and never otherwise.
@@ -4695,11 +4482,6 @@ fn windows_over_with(
         );
     } else {
         assert_eq!((filed_lazy, resolved_lazy), (0, 0), "lazy cuts with it off");
-    }
-    if cache && span {
-        assert!(spanned > 0, "no window took the span");
-    } else if !span || !cache {
-        assert_eq!(spanned, 0, "a window took the span with it off");
     }
     assert!(
         !counts || (db.raw_touches(), latest.raw_touches()) == touches,

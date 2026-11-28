@@ -757,13 +757,12 @@ form file out of service refuses the pass),
 counts (a pass refuses it unless every partition has its form file and the
 reads went through the form files), and `supdb-nocachezpagesnodrop`,
 `supdb-nocachezpagesnowarm`, `supdb-nocachezpagessettle`,
-`supdb-nocachezpagesnomemo`, `supdb-nocachezpagesheads`,
+`supdb-nocachezpagesnomemo`,
 `supdb-nocachezpagesprefetch` and `supdb-nocachezpagesrankwalk` are that
 arm with one of its options moved: the build's release of the raw
 records off, the warm of a form file after its attach off, every
 build left to the settle of the form rather than started as its
-partition lands, the memo of decoded groups off, a scan's seeks by the
-ordered index's heads instead of the form file's fence, a scan's prefetch
+partition lands, the memo of decoded groups off, a scan's prefetch
 of the pages it will cross on, and the overlay walk of a covered
 partition cut by rank rather than carried through a cursor; and
 `supdb-nocacheautozpagesfairio` is `supdb-nocacheautozpages` with the
@@ -800,11 +799,7 @@ combined arm with the form files built ahead of the controller's
 decision once the store outgrows its budget and left dormant on disk
 (`Options::zpages_prebuild`), so that the shift to the form is an attach
 and not a build under the readers' faults; a store that fits builds
-nothing. `supdb-cache64tofitautozpagesspan` is the combined arm with a
-block-cache scan's block taken from the fence and the page's directory
-and its rank sought only for a block not held as a copy
-(`Options::zpages_seek_span`), where the default seeks every scan's rank
-through a group. `supdb-cache64tofitautozpagesmemolinear` is the combined arm with the
+nothing. `supdb-cache64tofitautozpagesmemolinear` is the combined arm with the
 memo's slot the group's number plus a multiple of the form file's
 identity (`Options::zpages_memo_hash` off), where the default hashes the
 two over every slot. `supdb-cache64tofitautozpagesexactcut` is the combined arm with a
@@ -830,11 +825,7 @@ the attach (`Options::zpages_fence_tree`), where the default searches the
 keys; `supdb-cache64tofitautozpagesmemonoahead` is the combined arm
 with a decode asking nothing ahead for the memo entry its put displaces
 (`Options::zpages_memo_ahead` off), where the default asks for its line
-before the decode; `supdb-cache64tofitautozpagesstartcache` is the
-combined arm with a scan's start key kept with its block
-(`Options::scan_start_cache` at 4,096 entries), a scan starting where a
-scan started skipping the partition's seek, where the default seeks every
-start; `supdb-cache128tofitautozpages` and `supdb-cache256tofitautozpages`
+before the decode; `supdb-cache128tofitautozpages` and `supdb-cache256tofitautozpages`
 are the combined arm with the block cache's budget at 128 and 256 MB
 (`Options::scan_cache_bytes`), where the combined arm's is 64;
 `supdb-nocachezpagesstored` is the forced form with every group stored
