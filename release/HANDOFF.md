@@ -54,7 +54,7 @@ removed one on each side. Hold every such hunk to three checks: the lines
 that remain are ours + theirs - base; the delimiter balance changes by the
 sum of the two sides' changes; each file's line count matches outside the
 hunks resolved by hand. `62ad4f9c` was made so; `72f77695` and `0d6a3309`
-were not, and are being re-checked (they compile and pass).
+were not; re-checked with the three checks (`603f2034`), they hold no stray.
 
 | branch | what | state | hand-off |
 |---|---|---|---|
