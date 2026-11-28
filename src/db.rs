@@ -34327,8 +34327,10 @@ impl Reader {
         }
         shared.upkeep_holding.store(true, AtomicOrdering::Release);
         while shared.upkeep_hold_at.load(AtomicOrdering::Acquire) & bit != 0 {
-            // The upkeep thread's, a counted one (`Life::held`).
-            shared.life.held();
+            // The upkeep thread's, a counted one (`Life::held_while`).
+            shared
+                .life
+                .held_while(|| shared.upkeep_hold_at.load(AtomicOrdering::Acquire) & bit != 0);
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         shared.upkeep_holding.store(false, AtomicOrdering::Release);
@@ -56290,7 +56292,20 @@ impl Life {
     /// leaves the count and parks for the process's life, and the work the
     /// hold kept it from is never done. Only a counted thread calls this.
     pub(crate) fn held(&self) {
-        if !self.dead() {
+        self.held_while(|| true);
+    }
+
+    /// `held` for a wait on a hold `holds` reads: the hold is read again
+    /// once the store is found dead, and a hold lifted before the crash is
+    /// honoured -- the thread goes on, and the crash waits for it as for
+    /// any thread at work. Read once before the store's death, a hold the
+    /// test lifted in the moment before its crash parked the thread for
+    /// good with its work undone: a merge let go as the crash was called
+    /// wrote no outputs, once beside a gate under the stride switch. Only
+    /// tests set the holds, through `#[doc(hidden)]` seams, and a store's
+    /// drop clears them.
+    pub(crate) fn held_while(&self, holds: impl Fn() -> bool) {
+        if !self.dead() || !holds() {
             return;
         }
         self.jobs.fetch_sub(1, AtomicOrdering::SeqCst);
@@ -56355,7 +56370,9 @@ fn zbuild_hold_wait(hold: &std::sync::atomic::AtomicU8, bit: u8, life: Option<&L
 /// in a store that was crashed it stays (`Life::held`).
 fn seal_hold_wait(shared: &Shared, bit: u8) {
     while shared.seal_hold.load(AtomicOrdering::Acquire) & bit != 0 {
-        shared.life.held();
+        shared
+            .life
+            .held_while(|| shared.seal_hold.load(AtomicOrdering::Acquire) & bit != 0);
         std::thread::park_timeout(MAINT_LAND_POLL);
     }
 }
@@ -65265,7 +65282,9 @@ impl Maint {
             // (`Db::hold_merge_start`): its inputs are named already. In
             // a store that was crashed the hold stands (`Life::held`).
             while held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_START != 0 {
-                held.life.held();
+                held.life.held_while(|| {
+                    held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_START != 0
+                });
                 std::thread::park_timeout(MAINT_LAND_POLL);
             }
             let out = compact_job(MergePlan {
@@ -65296,7 +65315,9 @@ impl Maint {
                 held.merge_hold
                     .fetch_or(MERGE_HOLD_WAITING, AtomicOrdering::AcqRel);
                 while held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0 {
-                    held.life.held();
+                    held.life.held_while(|| {
+                        held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0
+                    });
                     std::thread::park_timeout(MAINT_LAND_POLL);
                 }
                 held.merge_hold
