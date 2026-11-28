@@ -6003,20 +6003,6 @@ pub struct Options {
     /// `forms_to_fit` or a bound budget; `supdb-nofitshort` is that shape,
     /// and `supdb-nozpagesnofitshort` beside `supdb-nozpages`.
     pub forms_fit_when_short: bool,
-    /// The WAL's frames dropped from the page cache once a sync has
-    /// covered them, this many bytes at a time (0: never). A
-    /// frame is read again only by a replay at the open, and a synced
-    /// page is clean, so the drop costs no write; under a bound the log's
-    /// pages are page cache the store's reads cannot use, 99-102 MiB of
-    /// it beside a form 0-64 MiB short of whole in E at ten million keys
-    /// under 1.25 GiB. The page that holds the log's tail is never
-    /// dropped, since the next append writes into it and a partial page
-    /// the cache no longer holds is read back first. A drop costs about
-    /// 0.13 ms a megabyte of log. Under 1.25 GiB at ten million keys it
-    /// took E's major faults to none and E 1.53x and 1.22x in two
-    /// sittings, with the write mixes' commits 2-3% slower in both
-    /// (`docs/engine.md`). Off is `supdb-walkeep`.
-    pub wal_drop_bytes: usize,
     /// Under `SyncPolicy::Explicit`, the most bytes of committed frames
     /// the log keeps in the process before it writes them to its file,
     /// unsynced: the bound on the memory a store that never calls `sync`
@@ -6026,24 +6012,6 @@ pub struct Options {
     /// up with its writes reaches the cap in a burst alone. Nothing under
     /// the other policies.
     pub wal_hold_bytes: usize,
-    /// A holding log closes the gap its dropped batches leave whenever the
-    /// gap is at least as large as what it still holds behind it, and the
-    /// commits after write over pages already touched (`Wal::drop_covered`,
-    /// `SyncPolicy::Explicit`). Off, it closes the gap only where less
-    /// than `HOLD_COMPACT` is held behind it, and otherwise leaves the
-    /// dropped bytes where they lay until the buffer empties, so new
-    /// frames go on into the buffer's untouched reservation. A seal's
-    /// landing leaves held behind it what was committed while the seal
-    /// ran, which at a hundred thousand keys and up is more than that,
-    /// and the buffer went through fresh pages for the whole of a run: a
-    /// page every two dozen updates of the suite's, half of the held
-    /// arm's writer faults in the write mixes, and half of an update's
-    /// time, the kernel's fault path, by samples of the update phase
-    /// (`docs/engine.md`, a log held in the process). Moving a byte costs
-    /// a tenth of a nanosecond, a fresh page's byte here four tenths, and
-    /// a frame is moved about once in its life, since a seal's landing
-    /// comes about once a frame's. Off: `supdb-heldmarch`.
-    pub wal_hold_reuses: bool,
     /// Under `SyncPolicy::Explicit`, whether a commit builds the frames the
     /// log holds. Off, it builds none: the records take their sequence
     /// numbers as they would, a `sync` is a `flush`, and what no drain has
@@ -7630,9 +7598,7 @@ impl Default for Options {
             forms_fit_sweep: true,
             forms_trim_bytes: 32 << 20,
             forms_fit_when_short: true,
-            wal_drop_bytes: 1 << 20,
             wal_hold_bytes: 64 << 20,
-            wal_hold_reuses: true,
             held_frames: true,
             zpages_ahead_builders: 2,
             zpages_cover_resident: true,
@@ -7788,9 +7754,6 @@ struct Wal {
     /// them out (`Options::wal_hold_bytes`); none under a policy that
     /// writes every commit.
     hold: Option<usize>,
-    /// Whether a drop closes its gap whenever the gap is the larger
-    /// (`Options::wal_hold_reuses`).
-    hold_reuses: bool,
     /// Whether the log builds no frames (`Options::held_frames` off): a
     /// record and a commit take their sequence numbers and write nothing.
     frameless: bool,
@@ -7824,7 +7787,7 @@ struct Wal {
     /// loose before the file's first frame rewrites nothing.
     after_run: bool,
     /// How far from the file's start its pages have been dropped from
-    /// the page cache (`Options::wal_drop_bytes`), a page boundary.
+    /// the page cache (`WAL_DROP_BYTES`), a page boundary.
     dropped: u64,
     /// The file's header length: `WAL_MAGIC`'s, or under a cipher that and
     /// the file's wrapped key.
@@ -7902,6 +7865,13 @@ fn wal_ahead(opts: &Options) -> Option<(u64, bool, u64)> {
     ))
 }
 
+/// The WAL's frames a sync has covered dropped from the page cache this
+/// many bytes at a time (`Wal::drop_synced`). A frame is read again only
+/// by a replay at the open, and a synced page is clean, so the drop costs
+/// no write; under a bound the log's pages are page cache the store's
+/// reads cannot use. A drop costs about 0.13 ms a megabyte of log.
+const WAL_DROP_BYTES: u64 = 1 << 20;
+
 /// The most a holding log reserves for its buffer at once, whatever its
 /// cap (`Wal::set_hold`), and the room past the cap for the batch that
 /// crosses it; a buffer past either grows as any vector does.
@@ -7921,12 +7891,8 @@ const HOLD_COMPACT: usize = 64 << 10;
 /// the policy is to hold them (`SyncPolicy::Explicit`,
 /// `Options::wal_hold_bytes`); none under a policy that writes every
 /// commit.
-fn wal_hold(opts: &Options) -> Option<(usize, bool, bool)> {
-    matches!(opts.sync, SyncPolicy::Explicit).then_some((
-        opts.wal_hold_bytes,
-        opts.wal_hold_reuses,
-        opts.held_frames,
-    ))
+fn wal_hold(opts: &Options) -> Option<(usize, bool)> {
+    matches!(opts.sync, SyncPolicy::Explicit).then_some((opts.wal_hold_bytes, opts.held_frames))
 }
 
 /// The largest commit that pre-writes, and that counts toward a run
@@ -8262,7 +8228,6 @@ impl Wal {
             touched: 0,
             marks: std::collections::VecDeque::new(),
             hold: None,
-            hold_reuses: false,
             frameless: false,
             unframed_staged: false,
             held_dropped: 0,
@@ -8403,7 +8368,6 @@ impl Wal {
                 touched: 0,
                 marks: std::collections::VecDeque::new(),
                 hold: None,
-                hold_reuses: false,
                 frameless: false,
                 unframed_staged: false,
                 held_dropped: 0,
@@ -8450,7 +8414,6 @@ impl Wal {
             touched: 0,
             marks: std::collections::VecDeque::new(),
             hold: None,
-            hold_reuses: false,
             frameless: false,
             unframed_staged: false,
             held_dropped: 0,
@@ -8589,7 +8552,6 @@ impl Wal {
             touched: 0,
             marks: std::collections::VecDeque::new(),
             hold: None,
-            hold_reuses: false,
             frameless: false,
             unframed_staged: false,
             held_dropped: 0,
@@ -8697,9 +8659,8 @@ impl Wal {
     /// buffer left to grow copied everything it held each time it
     /// doubled, fourteen megabytes inside one mix of the suite's, whose
     /// commits ran a third longer for it than with the log written.
-    fn set_hold(&mut self, cap: usize, reuses: bool, frames: bool) {
+    fn set_hold(&mut self, cap: usize, frames: bool) {
         self.hold = Some(cap);
-        self.hold_reuses = reuses;
         self.frameless = !frames;
         if frames {
             self.pending.reserve(cap.min(HOLD_RESERVE_MAX) + HOLD_ROOM);
@@ -8785,12 +8746,12 @@ impl Wal {
         self.held_from = cut;
         self.held_dropped += dropped as u64;
         // What is left behind the dropped batches goes to the buffer's
-        // head where it is little, or no more than the gap
-        // (`Options::wal_hold_reuses`), and the commits to come write over
+        // head where it is little, or no more than the gap, and the
+        // commits to come write over
         // pages already touched; where it is much, it stays, and the
         // dropped bytes with it (`HOLD_COMPACT`).
         let behind = self.pending.len() - cut;
-        if behind <= HOLD_COMPACT || (self.hold_reuses && behind <= cut) {
+        if behind <= HOLD_COMPACT || behind <= cut {
             self.pending.drain(..cut);
             for m in &mut self.marks {
                 m.1 -= cut;
@@ -9110,15 +9071,12 @@ impl Wal {
 
     /// The pages of the frames a sync has covered dropped from the page
     /// cache once `stride` bytes of them have gathered, up to the page that
-    /// holds the tail (`Options::wal_drop_bytes`): that page takes the next
+    /// holds the tail (`WAL_DROP_BYTES`): that page takes the next
     /// append, and a partial page the cache no longer holds is read from
     /// the device before the write lands in it.
-    fn drop_synced(&mut self, stride: u64) {
-        if stride == 0 {
-            return;
-        }
+    fn drop_synced(&mut self) {
         let floor = self.synced & !(zselect::PAGE - 1);
-        if floor >= self.dropped.saturating_add(stride) {
+        if floor >= self.dropped.saturating_add(WAL_DROP_BYTES) {
             self.file.drop_range(self.dropped, floor - self.dropped);
             self.dropped = floor;
         }
@@ -43107,7 +43065,7 @@ impl Db {
         if let Some(t) = &mut self.wal_trace {
             t.push((vault::real(&self.wal.path), Some(self.wal.synced)));
         }
-        self.wal.drop_synced(self.opts.wal_drop_bytes as u64);
+        self.wal.drop_synced();
         self.unsynced = 0;
         Ok(())
     }
@@ -43393,8 +43351,8 @@ impl Db {
     /// which a create would truncate and a retirement would delete.
     fn next_wal(&mut self, id: u64, kind: u8) -> Result<Wal> {
         let mut wal = self.next_wal_file(id, kind)?;
-        if let Some((cap, reuses, frames)) = wal_hold(&self.opts) {
-            wal.set_hold(cap, reuses, frames);
+        if let Some((cap, frames)) = wal_hold(&self.opts) {
+            wal.set_hold(cap, frames);
         }
         Ok(wal)
     }
@@ -43642,8 +43600,8 @@ impl Db {
         let decoy = held.as_ref().map(vault::Held::dir);
         let dir = decoy.as_deref().unwrap_or(dir);
         let mut wal = Wal::create(&Db::wal_path(dir, 0), 0, WAL_CHAINED)?;
-        if let Some((cap, reuses, frames)) = wal_hold(&opts) {
-            wal.set_hold(cap, reuses, frames);
+        if let Some((cap, frames)) = wal_hold(&opts) {
+            wal.set_hold(cap, frames);
         }
         let mut spare_wal: *mut PathBuf = std::ptr::null_mut();
         let mut next_seg = 0u64;
@@ -45067,8 +45025,8 @@ impl Db {
         };
         let settled = cut || !applied.get(live_wal).copied().unwrap_or(false);
         let mut wal = Wal::open_append(&wal_path, wal_id, from, kind, settled)?;
-        if let Some((cap, reuses, frames)) = wal_hold(&opts) {
-            wal.set_hold(cap, reuses, frames);
+        if let Some((cap, frames)) = wal_hold(&opts) {
+            wal.set_hold(cap, frames);
         }
         if let Some((ahead, runs, cap)) = wal_ahead(&opts) {
             wal.set_ahead(
@@ -71704,7 +71662,7 @@ mod wal_frames {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("wal-00000007");
         let mut w = Wal::create(&path, 7, WAL_CHAINED).unwrap();
-        w.set_hold(16 << 20, true, true);
+        w.set_hold(16 << 20, true);
         (path, w)
     }
 
@@ -71822,7 +71780,7 @@ mod wal_frames {
     fn a_holding_log_spills_at_its_cap_and_at_its_drop() {
         let (path, mut w) = held_log("wal-cap");
         let header = WAL_MAGIC.len() as u64;
-        w.set_hold(64, true, true);
+        w.set_hold(64, true);
         w.append(b"a", b"1");
         w.mark_commit();
         w.write().unwrap();
@@ -71854,7 +71812,7 @@ mod wal_frames {
             "the drop wrote what was held"
         );
         let mut w = Wal::open_append(&path, 7, seq, WAL_CHAINED, false).unwrap();
-        w.set_hold(16 << 20, true, true);
+        w.set_hold(16 << 20, true);
         w.append(b"d", b"4");
         w.mark_commit();
         w.write().unwrap();
@@ -71867,85 +71825,10 @@ mod wal_frames {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
-    /// Under the rule before `Options::wal_hold_reuses`: a batch dropped
-    /// with much still held behind it is left where it lay and nothing is
-    /// moved: the held batches begin past it, a second drop counts from
-    /// the first, a spill writes from where they begin and no byte of what
-    /// was dropped, and the buffer starts over at its head once it is
-    /// empty, in the memory it reserved at the start, which it never
-    /// outgrew.
-    #[test]
-    fn a_holding_log_leaves_a_large_drop_where_it_lay() {
-        let (path, mut w) = held_log("wal-dead");
-        w.hold_reuses = false;
-        let header = WAL_MAGIC.len() as u64;
-        let (at, cap) = (w.pending.as_ptr(), w.pending.capacity());
-        assert!(cap >= 16 << 20, "the buffer is reserved at its cap");
-        // Each batch more than the log moves to close a gap.
-        let big = vec![b'v'; HOLD_COMPACT];
-        let mut ends = Vec::new();
-        for k in [b"a", b"b", b"c"] {
-            w.append(k, &big);
-            w.mark_commit();
-            w.write().unwrap();
-            ends.push((w.seq, w.batch_at));
-        }
-        let (held, len) = (w.batch_at, w.pending.len());
-        let (one, two) = (ends[0].1, ends[1].1);
-        assert_eq!(w.drop_covered(ends[0].0), one);
-        assert_eq!(
-            (w.held_from, w.batch_at, w.pending.len()),
-            (one, held, len),
-            "the batches behind a large drop were moved"
-        );
-        assert!(w.frames_unsynced() && !w.holds_no_frame());
-        assert_eq!(
-            w.drop_covered(ends[1].0),
-            two - one,
-            "counted from the drop before"
-        );
-        assert_eq!((w.held_from, w.held_dropped), (two, two as u64));
-        // A batch staged behind them, and the spill: the third batch
-        // alone reaches the file.
-        w.append(b"d", &big);
-        let staged = w.pending.len() - len;
-        w.spill().unwrap();
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().len(),
-            header + (held - two) as u64,
-            "a spill wrote what the log had dropped"
-        );
-        assert_eq!((w.held_from, w.batch_at), (0, 0));
-        assert!(
-            w.staged() && w.pending.len() == staged,
-            "the staged batch is at the head"
-        );
-        assert_eq!(replayed(&path, ends[1].0).unwrap().len(), 1);
-        // Committed, covered and dropped with nothing behind it: the
-        // buffer is empty and starts over.
-        w.mark_commit();
-        w.write().unwrap();
-        assert!(w.drop_covered(w.seq) > 0);
-        assert_eq!((w.held_from, w.batch_at, w.pending.len()), (0, 0, 0));
-        assert!(!w.staged() && w.marks.is_empty());
-        assert_eq!(
-            (w.pending.as_ptr(), w.pending.capacity()),
-            (at, cap),
-            "the buffer was allocated again"
-        );
-        assert!(
-            w.touched >= held,
-            "what the buffer was written into is counted"
-        );
-        drop(w);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
     /// A drop that leaves no more held behind it than it dropped moves
-    /// what is held to the buffer's head, whatever its size
-    /// (`Options::wal_hold_reuses`), so the commits after it write over
+    /// what is held to the buffer's head, whatever its size, so the commits after it write over
     /// pages the dropped batches touched; one that leaves more holds it
-    /// where it lay, as the rule before did. The marks, the batch and the
+    /// where it lay. The marks, the batch and the
     /// counts follow the move, the spill writes exactly the held batches,
     /// and a replay reads them, the buffer never reallocated.
     #[test]

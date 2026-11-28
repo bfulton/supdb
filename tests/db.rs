@@ -7427,22 +7427,21 @@ fn the_store_is_short_of_memory_while_its_raw_form_exceeds_the_budget() {
     }
 }
 
-/// The WAL's synced frames leave the page cache a stride at a time
-/// (`wal_drop_bytes`), and the page that holds the log's tail stays for
-/// the next append; without the option every page of the log stays
-/// cached. Writes go through the log (`direct_ingest` off), each commit
+/// The WAL's synced frames leave the page cache a megabyte at a time,
+/// and the page that holds the log's tail stays for the next append.
+/// Writes go through the log (`direct_ingest` off), each commit
 /// synced, and no seal comes near.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_wal_drops_its_synced_frames_from_the_page_cache() {
-    let stride = 256usize << 10;
-    for on in [true, false] {
-        let d = dir(if on { "wal-drop" } else { "wal-keep" });
+    // The drop's stride (`WAL_DROP_BYTES`).
+    let stride = 1usize << 20;
+    {
+        let d = dir("wal-drop");
         let opts = Options {
             sync: supdb::SyncPolicy::Always,
             direct_ingest: false,
             seal_bytes: 256 << 20,
-            wal_drop_bytes: if on { stride } else { 0 },
             ..common::options()
         };
         let mut db = Db::create(&d, opts).unwrap();
@@ -7473,16 +7472,8 @@ fn the_wal_drops_its_synced_frames_from_the_page_cache() {
         let below = len - stride - 4096;
         let cached = cached_pages(&wal, 0, below);
         let tail = cached_pages(&wal, len - 1, 1);
-        if on {
-            assert_eq!(cached, 0, "{cached} synced pages left cached");
-        } else {
-            assert_eq!(
-                cached,
-                below.div_ceil(4096),
-                "pages dropped without the option"
-            );
-        }
-        assert_eq!(tail, 1, "on={on}: the tail's page dropped");
+        assert_eq!(cached, 0, "{cached} synced pages left cached");
+        assert_eq!(tail, 1, "the tail's page dropped");
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }

@@ -724,10 +724,6 @@ pub struct Supdb {
     /// (`Options::forms_fit_when_short` off). `supdb-nofitshort`, and
     /// `supdb-nozpagesnofitshort` beside `supdb-nozpages`, durable.
     nofitshort: bool,
-    /// The WAL's synced frames kept in the page cache, where the default
-    /// drops them a megabyte at a time (`Options::wal_drop_bytes` zero).
-    /// `supdb-walkeep`, durable.
-    walkeep: bool,
     /// The controller's re-code of its hottest partitions to the raw tails
     /// once the form is installed (`Options::zpages_recode_auto`).
     /// `supdb-zrecodeauto`, durable.
@@ -1764,13 +1760,10 @@ pub struct Supdb {
     /// checkpoints, and the one supdb arm of its guarantee, `supdb-held`;
     /// and the cap its log spills at where the arm pins one
     /// (`Options::wal_hold_bytes`), `supdb-held1m` and `supdb-held8m`;
-    /// and the held log that leaves a drop where it lay whenever much is
-    /// held behind it (`Options::wal_hold_reuses` off), `supdb-heldmarch`;
     /// and the held log that builds no frames (`Options::held_frames`
     /// off), `supdb-heldnoframes`.
     held: bool,
     holdcap: Option<usize>,
-    holdmarch: bool,
     noframes: bool,
     /// A memtable's hash index left to fault as it is probed, its pages'
     /// first touches loads of the zero page (`Options::index_populated`
@@ -2107,10 +2100,6 @@ struct Policy {
     /// (`Options::forms_fit_when_short` off). `supdb-nofitshort`, and
     /// `supdb-nozpagesnofitshort` beside `supdb-nozpages`, durable.
     nofitshort: bool,
-    /// The WAL's synced frames kept in the page cache, where the default
-    /// drops them a megabyte at a time (`Options::wal_drop_bytes` zero).
-    /// `supdb-walkeep`, durable.
-    walkeep: bool,
     /// The controller's re-code of its hottest partitions to the raw tails
     /// once the form is installed (`Options::zpages_recode_auto`).
     /// `supdb-zrecodeauto`, durable.
@@ -2988,10 +2977,6 @@ struct Policy {
     /// The bytes the held log spills at (`Options::wal_hold_bytes`), the
     /// engine's where the arm pins none: `supdb-held1m`, `supdb-held8m`.
     holdcap: Option<usize>,
-    /// The held log's dropped bytes left where they lay whenever much is
-    /// held behind them (`Options::wal_hold_reuses` off):
-    /// `supdb-heldmarch`.
-    holdmarch: bool,
     /// The held log with no frames (`Options::held_frames` off): a commit
     /// builds none, and the arm's `sync`, its drain, is the store's.
     /// `supdb-heldnoframes`.
@@ -3147,7 +3132,6 @@ impl Default for Policy {
             mergeuncapped: false,
             mergeone: false,
             nofitshort: false,
-            walkeep: false,
             zrecodeauto: false,
             zreparse: false,
             zaheadscans: false,
@@ -3376,7 +3360,6 @@ impl Default for Policy {
             zmemoslab: false,
             held: false,
             holdcap: None,
-            holdmarch: false,
             noframes: false,
             indexzeropage: false,
             memfnv: false,
@@ -6412,19 +6395,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb` whose WAL keeps its synced frames in the page cache
-    /// (`Options::wal_drop_bytes` zero): against `supdb` it prices the
-    /// log's pages given back to the reads under a bound.
-    pub fn create_walkeep(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                walkeep: true,
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb-nozpages` whose forms are never fitted for want of memory, as
     /// `supdb-nofitshort`: the pair with `supdb-nozpages` prices the fit on
     /// the lag sweep under a bound with no controller in either arm, whose
@@ -9195,7 +9165,6 @@ impl Supdb {
             mergeuncapped,
             mergeone,
             nofitshort,
-            walkeep,
             zrecodeauto,
             zreparse,
             zaheadscans,
@@ -9440,7 +9409,6 @@ impl Supdb {
             zmemoslab,
             held,
             holdcap,
-            holdmarch,
             noframes,
             indexzeropage,
             memfnv,
@@ -9645,11 +9613,6 @@ impl Supdb {
                 supdb::MERGE_AHEAD_WINDOW
             } else {
                 0
-            },
-            wal_drop_bytes: if walkeep {
-                0
-            } else {
-                supdb::Options::default().wal_drop_bytes
             },
             boundary_keys_from_top: boundarytop,
             ahead_out_of_core: !aheadincore,
@@ -10060,7 +10023,6 @@ impl Supdb {
                 supdb::SyncPolicy::EveryN(u32::MAX)
             },
             wal_hold_bytes: holdcap.unwrap_or(supdb::Options::default().wal_hold_bytes),
-            wal_hold_reuses: !holdmarch,
             held_frames: !noframes,
             index_populated: !indexzeropage,
             mem_hash_fold: !memfnv,
@@ -10195,7 +10157,6 @@ impl Supdb {
             mergeuncapped,
             mergeone,
             nofitshort,
-            walkeep,
             zrecodeauto,
             zreparse,
             zaheadscans,
@@ -10440,7 +10401,6 @@ impl Supdb {
             zmemoslab,
             held,
             holdcap,
-            holdmarch,
             noframes,
             indexzeropage,
             memfnv,
@@ -10774,9 +10734,6 @@ impl Engine for Supdb {
         // The guarantee first: an arm that holds its log is no shape of
         // `supdb-ingest`, whose name the fields below would give it.
         if self.held {
-            if self.holdmarch {
-                return "supdb-heldmarch";
-            }
             if self.settleconvertquiet {
                 return if self.partition {
                     "supdb-heldpartsettleconvertquiet"
@@ -11626,9 +11583,6 @@ impl Engine for Supdb {
             } else {
                 "supdb-ingestmergeuncapped"
             };
-        }
-        if self.walkeep {
-            return "supdb-walkeep";
         }
         if self.zrecodeauto {
             return "supdb-zrecodeauto";
@@ -14688,7 +14642,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-mergeone"
         | "supdb-cacheraw"
         | "supdb-nofitshort"
-        | "supdb-walkeep"
         | "supdb-zrecodeauto"
         | "supdb-zreparse"
         | "supdb-zaheadscans"
@@ -15014,7 +14967,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         "supdb-held"
         | "supdb-held1m"
         | "supdb-held8m"
-        | "supdb-heldmarch"
         | "supdb-heldpart"
         | "supdb-heldpartfrozencount"
         | "supdb-heldpartsettleconvertquiet"
@@ -15391,21 +15343,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-heldpart" => supdb_arm(Supdb::create_held_part, dir)?,
         "supdb-held1m" => supdb_arm(|d| Supdb::create_held(d, Some(1 << 20)), dir)?,
         "supdb-held8m" => supdb_arm(|d| Supdb::create_held(d, Some(8 << 20)), dir)?,
-        "supdb-heldmarch" => supdb_arm(
-            |d| {
-                Supdb::with_policy(
-                    d,
-                    Policy {
-                        partition: false,
-                        durable: false,
-                        held: true,
-                        holdmarch: true,
-                        ..Policy::default()
-                    },
-                )
-            },
-            dir,
-        )?,
         "supdb-heldnoframes" => supdb_arm(
             |d| {
                 Supdb::with_policy(
@@ -16462,7 +16399,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-mergeone" => supdb_arm(Supdb::create_mergeone, dir)?,
         "supdb-cacheraw" => supdb_arm(Supdb::create_cacheraw, dir)?,
         "supdb-nofitshort" => supdb_arm(Supdb::create_nofitshort, dir)?,
-        "supdb-walkeep" => supdb_arm(Supdb::create_walkeep, dir)?,
         "supdb-zrecodeauto" => supdb_arm(Supdb::create_zrecodeauto, dir)?,
         "supdb-zreparse" => supdb_arm(Supdb::create_zreparse, dir)?,
         "supdb-zaheadscans" => supdb_arm(Supdb::create_zaheadscans, dir)?,
@@ -17679,7 +17615,6 @@ mod tests {
             let o = z.db.as_ref().unwrap().options().clone();
             assert!(matches!(o.sync, supdb::SyncPolicy::Explicit), "{arm}");
             assert_eq!(o.wal_hold_bytes, cap.unwrap_or(b.wal_hold_bytes), "{arm}");
-            assert!(o.wal_hold_reuses && b.wal_hold_reuses, "{arm}");
             // The sibling's shape otherwise, on the options a commit's and
             // a drain's paths turn on.
             assert_eq!(
@@ -17738,8 +17673,8 @@ mod tests {
         assert!(matches!(po.sync, supdb::SyncPolicy::Explicit));
         assert!(po.partition_on_flush && f.partition_on_flush && !ho.partition_on_flush);
         assert_eq!(
-            (po.wal_hold_bytes, po.wal_hold_reuses, po.seal_bytes),
-            (ho.wal_hold_bytes, ho.wal_hold_reuses, ho.seal_bytes)
+            (po.wal_hold_bytes, po.seal_bytes),
+            (ho.wal_hold_bytes, ho.seal_bytes)
         );
         #[cfg(faster)]
         {
@@ -17748,27 +17683,8 @@ mod tests {
             let pair = ["supdb-heldpart".to_string(), "faster".to_string()];
             assert_eq!(check_matched(&pair, &root.join("matched")), Ok(()));
         }
-        // The held arm with the drop left where it lay: the one option.
-        let dir = root.join("heldmarch");
-        let z = open("supdb-heldmarch", &dir, 1).unwrap();
-        assert_eq!(z.name(), "supdb-heldmarch");
-        assert_eq!(guarantee("supdb-heldmarch"), Some(Guarantee::Memory));
-        assert_eq!(z.features(), base.features());
         let held = Supdb::create_held(&root.join("held-again"), None).unwrap();
         let o = held.db.as_ref().unwrap().options().clone();
-        let m = Supdb::with_policy(
-            &root.join("heldmarch-policy"),
-            Policy {
-                partition: false,
-                durable: false,
-                held: true,
-                holdmarch: true,
-                ..Policy::default()
-            },
-        )
-        .unwrap();
-        let mo = m.db.as_ref().unwrap().options().clone();
-        assert!(o.wal_hold_reuses && !mo.wal_hold_reuses);
         // The held log with no frames: the one option, under the same
         // policy, and a commit holds nothing.
         let mut n = open("supdb-heldnoframes", &root.join("heldnoframes"), 1).unwrap();
@@ -17796,10 +17712,7 @@ mod tests {
         let no = np.db.as_ref().unwrap().options().clone();
         assert!(o.held_frames && !no.held_frames);
         assert!(matches!(no.sync, supdb::SyncPolicy::Explicit));
-        assert_eq!(
-            (no.wal_hold_reuses, no.wal_hold_bytes),
-            (o.wal_hold_reuses, o.wal_hold_bytes)
-        );
+        assert_eq!(no.wal_hold_bytes, o.wal_hold_bytes);
         drop((n, np));
         // The arms beside the held log with no frames, each that arm but for
         // its one option: by name, its guarantee, and the options it opened
@@ -17910,10 +17823,6 @@ mod tests {
         drop(mf);
         let e = open("supdb", &root.join("supdb"), 1).unwrap();
         drop((e, nof));
-        assert!(
-            matches!(mo.sync, supdb::SyncPolicy::Explicit) && mo.wal_hold_bytes == o.wal_hold_bytes
-        );
-        drop((z, held, m));
         drop(base);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -19926,7 +19835,6 @@ mod tests {
         for arm in [
             "supdb-cacheraw",
             "supdb-nofitshort",
-            "supdb-walkeep",
             "supdb-zrecodeauto",
             "supdb-zparse",
             "supdb-zreparse",
@@ -19984,8 +19892,8 @@ mod tests {
                 assert!(o.zpages_recode_auto && !b.zpages_recode_auto);
                 assert!(!o.zpages_recode && !o.zpages_both);
                 assert_eq!(
-                    (o.zpages, o.zpages_cover_resident, o.wal_drop_bytes),
-                    (b.zpages, b.zpages_cover_resident, b.wal_drop_bytes)
+                    (o.zpages, o.zpages_cover_resident),
+                    (b.zpages, b.zpages_cover_resident)
                 );
             }
             {
@@ -21396,14 +21304,6 @@ mod tests {
                     (b.zpages, b.zpages_cover_resident, b.zpages_recode_auto)
                 );
             }
-            let w = Supdb::create_walkeep(&dir("walkeep")).unwrap();
-            assert_eq!(w.features(), base.features());
-            let o = w.db.as_ref().unwrap().options();
-            assert!(o.wal_drop_bytes == 0 && b.wal_drop_bytes > 0);
-            assert_eq!(
-                (o.forms_fit_when_short, o.forms_to_fit, o.zpages, o.sync),
-                (b.forms_fit_when_short, b.forms_to_fit, b.zpages, b.sync)
-            );
         }
         assert_eq!(short.features(), base.features());
         {
