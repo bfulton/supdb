@@ -47,12 +47,21 @@ tracks is two removals side by side: keep both removals, and read the lines
 after the hunk, since a hunk can end inside a block whose brace is common
 (`abeecbdd` fixed one that did not).
 
+A rule that keeps, in a hunk where both sides only delete, the base lines
+both sides kept, matched line by line, can keep the tails of removed
+functions (`..Policy::default()`, `},`, `)`, `}`) when adjacent arms are
+removed one on each side. Hold every such hunk to three checks: the lines
+that remain are ours + theirs - base; the delimiter balance changes by the
+sum of the two sides' changes; each file's line count matches outside the
+hunks resolved by hand. `62ad4f9c` was made so; `72f77695` and `0d6a3309`
+were not, and are being re-checked (they compile and pass).
+
 | branch | what | state | hand-off |
 |---|---|---|---|
-| `claude/supdb-pretag-p1-a` | PR5 to PR8, PR19 | stopped, session archived. PR5 and PR6 merged (`fdeeb878`); PR7 and PR8 gated and counted at `df96ce6` and being merged on `merge-3`; PR19 written and **not gated**, kept as four patch files in `release/handoff/p1-a-pr19/` (`git am`, gate, count, then take the patches out) | `release/handoff/p1-a.md` |
+| `claude/supdb-pretag-p1-a` | PR5 to PR8, PR19 | stopped, session archived. PR5 and PR6 merged (`fdeeb878`); PR7 and PR8 merged (`603f2034`); PR19 written and **not gated**, kept as four patch files in `release/handoff/p1-a-pr19/` (`git am`, gate, count, then take the patches out) | `release/handoff/p1-a.md` |
 | `claude/supdb-pretag-p1-b` | PR9 to PR12, PR20, PR21 | done, session archived; all merged (`0e0ec88d`, `e109b2b8`) | `release/handoff/p1-b.md` |
-| `claude/supdb-pretag-p1-c` | PR13 to PR18 | stopped, session archived. PR13 and PR14 merged; PR15 to PR17 gated at `ea77faf` and being merged on `merge-3`; PR18 not started, its steps in the hand-off file | `release/handoff/p1-c.md` |
-| `claude/supdb-pretag-p1-d` | PR22 to PR29 | PR22 merged; PR23 to PR25 gated at `dd711a8` and being merged on `merge-3`; PR26 in progress, then the session stops; PR27 to PR29 to be written up in its hand-off file | `release/handoff/p1-d.md` |
+| `claude/supdb-pretag-p1-c` | PR13 to PR18 | stopped, session archived. PR13 and PR14 merged; PR15 to PR17 merged (`603f2034`); PR18 not started, its steps in the hand-off file | `release/handoff/p1-c.md` |
+| `claude/supdb-pretag-p1-d` | PR22 to PR29 | PR22 merged; PR23 to PR25 merged (`603f2034`); PR26 gated at `c881215`, to merge; PR27 kept as patch files, PR28 and PR29 written up in the hand-off file | `release/handoff/p1-d.md` |
 | `claude/supdb-pretag-hostile-fixes` | the six highs of `release/findings/hostile-input.md` and `unsafe.md`, and a key's values past 4 GiB in total | done and merged at `68c68ad0` and `f9f267e8` (the writer cuts a run past an extent's 32-bit length into several extents; the real case of 66 appends of 64 MiB answers `Ok` through flush, close, reopen and `read_all`): gate green twice, fuzz past the ranges green; the browser reader opens all 14,364 crafted cases with no trap and no misread; the wasm module grows to 133,566 bytes (cap 131,556 at C0: the reason is the new refusals' checks and their messages); the count is red by those checks on the write and open paths, read paths unmoved | `release/handoff/hostile-fixes.md` |
 | `claude/supdb-pretag-flakes` | the known flakes | stopped, session archived, all merged (`586864a3`). Five fixed in their tests; the pager's placeholder debt fixed in the engine (`58810f2`). Open, each with its exact next step in the file: the cipher cache's adoption overshoot (direction chosen: bound the backed bytes, `peak_backed`, a give-back at `Paged::back`; not written), the builders' rest test, `cipher_looks` close test (reproduces under qemu; no bytes counted without a chunk; next, catch a wait that stands 3 s), `a_reads_rest_waits_for_a_cache_another_reader_holds` | `release/findings/flakes.md` |
 | `claude/supdb-pretag-flake-settle` | the settle copy's abandon | done and merged (`64ee887b`, `f79beb25`): a writer's freeze judged the upkeep by a position read before its publish; `keeps_short` reads the kept list, then the position, at all three sites; the seam `Db::look_inside_a_freeze`; the mutant red; the gate green twice on `4485fca`. The read-order test `cb7a9f9c` was merged before its own count and gates finished (the session was archived mid-check), so its first verdicts are the round's | `release/findings/flake-settle.md` |
