@@ -1,0 +1,1606 @@
+From 5eec4147467a99cdcb60990ce7456b189714bd10 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 28 Nov 2026 10:54:15 +0000
+Subject: [PATCH 2/4] A scan seeks its start through the fence and a group, as
+ shipped
+
+Options::zpages_seek_ord, zpages_seek_span and scan_start_cache, off,
+go: a scan of a covered partition seeks its start and cuts its unsealed
+keys by the form file's fence and one group, and a block-cache scan
+seeks its start's rank through a group whatever form its block holds,
+as shipped. The start cache (db::StartCache), the copies' span starts
+and their counts
+(Db::span_starts, Db::start_cache_counts, Reader::start_cache_counts and
+their lines of tests/data/cost-entries.txt) go with them. The arms go:
+supdb-nocachezpagesheads, supdb-cache64tofitautozpagesspan and
+supdb-cache64tofitautozpagesstartcache. The start cache's test and the
+heads arm's go, the windows' test loses its span variant and keeps the
+upkeep inline where that variant set it, and the fuzz keeps the start
+cache's draw, its value discarded.
+
+The options' rustdoc: against the seek for every scan the span cut E's
+group decodes by 7% and read E 2-3% slower in both orders; the start
+cache hit a fifth of E's starts, every seek it skipped a memo hit, and
+its pairing read level.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GEwcAMqteFgfWRNvBXqj8e
+---
+ bench/DESIGN.md             |  17 +-
+ bench/src/engines.rs        | 235 +------------------------
+ bench/src/run.rs            |   4 -
+ src/db.rs                   | 337 ++----------------------------------
+ src/db/zfile.rs             |   1 +
+ tests/data/cost-entries.txt |   3 -
+ tests/fuzz.rs               |  14 +-
+ tests/zpages.rs             | 230 +-----------------------
+ 8 files changed, 38 insertions(+), 803 deletions(-)
+
+diff --git a/bench/DESIGN.md b/bench/DESIGN.md
+index 321e665..5144194 100644
+--- a/bench/DESIGN.md
++++ b/bench/DESIGN.md
+@@ -757,13 +757,12 @@ form file out of service refuses the pass),
+ counts (a pass refuses it unless every partition has its form file and the
+ reads went through the form files), and `supdb-nocachezpagesnodrop`,
+ `supdb-nocachezpagesnowarm`, `supdb-nocachezpagessettle`,
+-`supdb-nocachezpagesnomemo`, `supdb-nocachezpagesheads`,
++`supdb-nocachezpagesnomemo`,
+ `supdb-nocachezpagesprefetch` and `supdb-nocachezpagesrankwalk` are that
+ arm with one of its options moved: the build's release of the raw
+ records off, the warm of a form file after its attach off, every
+ build left to the settle of the form rather than started as its
+-partition lands, the memo of decoded groups off, a scan's seeks by the
+-ordered index's heads instead of the form file's fence, a scan's prefetch
++partition lands, the memo of decoded groups off, a scan's prefetch
+ of the pages it will cross on, and the overlay walk of a covered
+ partition cut by rank rather than carried through a cursor; and
+ `supdb-nocacheautozpagesfairio` is `supdb-nocacheautozpages` with the
+@@ -800,11 +799,7 @@ combined arm with the form files built ahead of the controller's
+ decision once the store outgrows its budget and left dormant on disk
+ (`Options::zpages_prebuild`), so that the shift to the form is an attach
+ and not a build under the readers' faults; a store that fits builds
+-nothing. `supdb-cache64tofitautozpagesspan` is the combined arm with a
+-block-cache scan's block taken from the fence and the page's directory
+-and its rank sought only for a block not held as a copy
+-(`Options::zpages_seek_span`), where the default seeks every scan's rank
+-through a group. `supdb-cache64tofitautozpagesmemolinear` is the combined arm with the
++nothing. `supdb-cache64tofitautozpagesmemolinear` is the combined arm with the
+ memo's slot the group's number plus a multiple of the form file's
+ identity (`Options::zpages_memo_hash` off), where the default hashes the
+ two over every slot. `supdb-cache64tofitautozpagesexactcut` is the combined arm with a
+@@ -830,11 +825,7 @@ the attach (`Options::zpages_fence_tree`), where the default searches the
+ keys; `supdb-cache64tofitautozpagesmemonoahead` is the combined arm
+ with a decode asking nothing ahead for the memo entry its put displaces
+ (`Options::zpages_memo_ahead` off), where the default asks for its line
+-before the decode; `supdb-cache64tofitautozpagesstartcache` is the
+-combined arm with a scan's start key kept with its block
+-(`Options::scan_start_cache` at 4,096 entries), a scan starting where a
+-scan started skipping the partition's seek, where the default seeks every
+-start; `supdb-cache128tofitautozpages` and `supdb-cache256tofitautozpages`
++before the decode; `supdb-cache128tofitautozpages` and `supdb-cache256tofitautozpages`
+ are the combined arm with the block cache's budget at 128 and 256 MB
+ (`Options::scan_cache_bytes`), where the combined arm's is 64;
+ `supdb-nocachezpagesstored` is the forced form with every group stored
+diff --git a/bench/src/engines.rs b/bench/src/engines.rs
+index 8d2ced0..06b2634 100644
+--- a/bench/src/engines.rs
++++ b/bench/src/engines.rs
+@@ -1367,12 +1367,6 @@ pub struct Supdb {
+     /// prices the memo, a decode saved on every read of a page the thread
+     /// decoded before.
+     zpages_nomemo: bool,
+-    /// A scan's seek of a covered partition by the ordered index's heads
+-    /// (`Options::zpages_seek_ord` on): the pair `supdb-nocachezpagesheads`
+-    /// against `supdb-nocachezpages` prices the seek by the form file's
+-    /// fence and one group against the one by the heads and the raw
+-    /// records.
+-    zpages_heads: bool,
+     /// A scan's prefetch of the pages it will cross after its first
+     /// (`Options::zpages_scan_prefetch` on): the pair
+     /// `supdb-nocachezpagesprefetch` against `supdb-nocachezpages` prices
+@@ -1443,12 +1437,6 @@ pub struct Supdb {
+     /// (`Options::zpages_prebuild`): `supdb-cache64tofitautozpagesprebuild`,
+     /// the pair against `supdb-cache64tofitautozpages`.
+     zprebuild: bool,
+-    /// The combined arm with a block-cache scan's block taken from the
+-    /// fence and the directory and its rank sought only for a form walked
+-    /// by rank (`Options::zpages_seek_span`):
+-    /// `supdb-cache64tofitautozpagesspan`, the pair against
+-    /// `supdb-cache64tofitautozpages`.
+-    zspan: bool,
+     /// The combined arm with the memo's slot the group's number plus a
+     /// multiple of the identity (`Options::zpages_memo_hash` off):
+     /// `supdb-cache64tofitautozpagesmemolinear`, the pair against
+@@ -1606,11 +1594,6 @@ pub struct Supdb {
+     /// `supdb-cache64tofitautozpagesmemonoahead`, the pair against
+     /// `supdb-cache64tofitautozpages`.
+     zmemonoahead: bool,
+-    /// The combined arm with a scan's start key kept with its block
+-    /// (`Options::scan_start_cache` at 4,096 entries, a repeated start
+-    /// skipping the seek): `supdb-cache64tofitautozpagesstartcache`, the
+-    /// pair against `supdb-cache64tofitautozpages`, which seeks every start.
+-    zstartcache: bool,
+     /// The combined arm with a block read through a cursor a run, a seek a
+     /// cut and a read by rank a replaced record
+     /// (`Options::zpages_block_cursor` off): `supdb-cache64tofitautozpagesperrun`,
+@@ -2585,9 +2568,6 @@ struct Policy {
+     /// Its memo of decoded groups off (`Options::zpages_memo` off):
+     /// `supdb-nocachezpagesnomemo`.
+     zpages_nomemo: bool,
+-    /// Its seeks by the ordered index's heads (`Options::zpages_seek_ord`
+-    /// on): `supdb-nocachezpagesheads`.
+-    zpages_heads: bool,
+     /// Its scans asking ahead for their pages
+     /// (`Options::zpages_scan_prefetch` on): `supdb-nocachezpagesprefetch`.
+     zpages_prefetch: bool,
+@@ -2628,9 +2608,6 @@ struct Policy {
+     /// The form files built ahead past the budget
+     /// (`Options::zpages_prebuild`): `supdb-cache64tofitautozpagesprebuild`.
+     zprebuild: bool,
+-    /// The scan's rank skipped for a copy (`Options::zpages_seek_span`):
+-    /// `supdb-cache64tofitautozpagesspan`.
+-    zspan: bool,
+     /// The memo's slot unhashed (`Options::zpages_memo_hash` off):
+     /// `supdb-cache64tofitautozpagesmemolinear`.
+     zmemolinear: bool,
+@@ -2733,9 +2710,6 @@ struct Policy {
+     /// Nothing asked ahead for the memo entry a decode's put displaces
+     /// (`Options::zpages_memo_ahead` off): `supdb-cache64tofitautozpagesmemonoahead`.
+     zmemonoahead: bool,
+-    /// A scan's start key kept with its block (`Options::scan_start_cache`
+-    /// at 4,096 entries): `supdb-cache64tofitautozpagesstartcache`.
+-    zstartcache: bool,
+     /// A block read through a cursor a run, a seek a cut and a read by rank
+     /// a replaced record (`Options::zpages_block_cursor` off):
+     /// `supdb-cache64tofitautozpagesperrun`.
+@@ -3095,7 +3069,6 @@ impl Default for Policy {
+             zpages_nodrop: false,
+             zpages_nowarm: false,
+             zpages_nomemo: false,
+-            zpages_heads: false,
+             zpages_prefetch: false,
+             zpages_rankwalk: false,
+             zpages_settle: false,
+@@ -3122,7 +3095,6 @@ impl Default for Policy {
+             zcoldskip: false,
+             zgroup: None,
+             zprebuild: false,
+-            zspan: false,
+             zmemolinear: false,
+             zexactcut: false,
+             zcheckedviews: false,
+@@ -3140,7 +3112,6 @@ impl Default for Policy {
+             zmemofirst: false,
+             zfencetree: false,
+             zmemonoahead: false,
+-            zstartcache: false,
+             zperrun: false,
+             zmemo_mib: 0,
+             zstride: None,
+@@ -6383,26 +6354,6 @@ impl Supdb {
+         )
+     }
+ 
+-    /// `supdb-cache64tofitautozpages` with a block-cache scan's block taken
+-    /// from the form file's fence and the page's directory, and its rank
+-    /// sought only for a form walked by rank (`Options::zpages_seek_span`):
+-    /// the pair against `supdb-cache64tofitautozpages` prices the seek a
+-    /// copy walked from its start key does not need, and read level.
+-    pub fn create_cache64_tofit_auto_zpages_span(path: &Path) -> Res<Supdb> {
+-        Supdb::with_policy(
+-            path,
+-            Policy {
+-                budget: 64 << 20,
+-                tofit: true,
+-                zpages_auto: true,
+-                zspan: true,
+-                zdropraw: Some(false),
+-                zlandpct: Some(0),
+-                ..Policy::default()
+-            },
+-        )
+-    }
+-
+     /// `supdb-cache64tofitautozpages` with the memo's slot the group's
+     /// number plus a multiple of the identity (`Options::zpages_memo_hash`
+     /// off), the shape before the hash: the pair against
+@@ -6541,25 +6492,6 @@ impl Supdb {
+         )
+     }
+ 
+-    /// `supdb-cache64tofitautozpages` with a scan's start key kept with its
+-    /// block (`Options::scan_start_cache` at 4,096 entries), a scan starting
+-    /// where a scan started skipping the partition's seek: the pair against
+-    /// `supdb-cache64tofitautozpages` prices the cache on those starts.
+-    pub fn create_cache64_tofit_auto_zpages_startcache(path: &Path) -> Res<Supdb> {
+-        Supdb::with_policy(
+-            path,
+-            Policy {
+-                budget: 64 << 20,
+-                tofit: true,
+-                zpages_auto: true,
+-                zstartcache: true,
+-                zdropraw: Some(false),
+-                zlandpct: Some(0),
+-                ..Policy::default()
+-            },
+-        )
+-    }
+-
+     /// `supdb-cache64tofitautozpages` with a block read through a cursor a
+     /// run, a seek a cut and a read by rank a replaced record
+     /// (`Options::zpages_block_cursor` off), the shape before a block was
+@@ -8620,26 +8552,6 @@ impl Supdb {
+         )
+     }
+ 
+-    /// `supdb-nocachezpages` with a scan's seek of a covered partition by
+-    /// the ordered index's heads (`Options::zpages_seek_ord` on): the pair
+-    /// against `supdb-nocachezpages` differs by that one option and prices
+-    /// the seek by the form file's fence and one group, which touches no raw
+-    /// page, against the seek by the heads and a key read of the raw
+-    /// records at each probe. Chosen by hand, as
+-    /// `ab --arms supdb-nocachezpages,supdb-nocachezpagesheads`, on the
+-    /// scan passes and the E mix, in core and under a bound.
+-    pub fn create_nocache_zpages_heads(path: &Path) -> Res<Supdb> {
+-        Supdb::with_policy(
+-            path,
+-            Policy {
+-                block_cache: false,
+-                zpages: true,
+-                zpages_heads: true,
+-                ..Policy::default()
+-            },
+-        )
+-    }
+-
+     /// `supdb-nocachezpages` with a scan's prefetch of the pages it will
+     /// cross (`Options::zpages_scan_prefetch` on): the pair against
+     /// `supdb-nocachezpages` differs by that one option and prices the
+@@ -9121,7 +9033,6 @@ impl Supdb {
+             zpages_nodrop,
+             zpages_nowarm,
+             zpages_nomemo,
+-            zpages_heads,
+             zpages_prefetch,
+             zpages_rankwalk,
+             zpages_settle,
+@@ -9134,7 +9045,6 @@ impl Supdb {
+             zcodingfixed,
+             zgroup,
+             zprebuild,
+-            zspan,
+             zmemolinear,
+             zexactcut,
+             zcheckedviews,
+@@ -9166,7 +9076,6 @@ impl Supdb {
+             zmemofirst,
+             zfencetree,
+             zmemonoahead,
+-            zstartcache,
+             zperrun,
+             zmemo_mib,
+             zstride,
+@@ -9579,7 +9488,6 @@ impl Supdb {
+             zpages_own_decoder: !zflexdec,
+             zpages_group_bytes: zgroup.unwrap_or(supdb::Options::default().zpages_group_bytes),
+             zpages_prebuild: zprebuild,
+-            zpages_seek_span: zspan,
+             zpages_memo_hash: !zmemolinear,
+             zpages_settle_span: !zexactcut,
+             zpages_trusted_views: !zcheckedviews,
+@@ -9657,7 +9565,6 @@ impl Supdb {
+             scan_run_builds: !norunbuilds,
+             zpages_scan_cursor: !blockcursors,
+             zpages_memo_ahead: !zmemonoahead,
+-            scan_start_cache: if zstartcache { 4096 } else { 0 },
+             zpages_block_cursor: !zperrun,
+             zpages_memo_bytes: if zmemo_mib > 0 {
+                 zmemo_mib << 20
+@@ -9704,11 +9611,6 @@ impl Supdb {
+                 .unwrap_or(supdb::Options::default().zpages_stride_step_direct),
+             one_file: onefile,
+             zpages_memo_slab: zmemoslab,
+-            zpages_seek_ord: if zpages_heads {
+-                true
+-            } else {
+-                supdb::Options::default().zpages_seek_ord
+-            },
+             zpages_scan_prefetch: if zpages_prefetch {
+                 true
+             } else {
+@@ -10035,7 +9937,6 @@ impl Supdb {
+             zpages_nodrop,
+             zpages_nowarm,
+             zpages_nomemo,
+-            zpages_heads,
+             zpages_prefetch,
+             zpages_rankwalk,
+             zpages_settle,
+@@ -10048,7 +9949,6 @@ impl Supdb {
+             zcodingfixed,
+             zgroup,
+             zprebuild,
+-            zspan,
+             zmemolinear,
+             zexactcut,
+             zcheckedviews,
+@@ -10080,7 +9980,6 @@ impl Supdb {
+             zmemofirst,
+             zfencetree,
+             zmemonoahead,
+-            zstartcache,
+             zperrun,
+             zmemo_mib,
+             zstride,
+@@ -10545,8 +10444,6 @@ impl Engine for Supdb {
+                 "supdb-cache64tofitautozpagesraw"
+             } else if self.zprebuild {
+                 "supdb-cache64tofitautozpagesprebuild"
+-            } else if self.zspan {
+-                "supdb-cache64tofitautozpagesspan"
+             } else if self.zmemolinear {
+                 "supdb-cache64tofitautozpagesmemolinear"
+             } else if self.zexactcut {
+@@ -10563,8 +10460,6 @@ impl Engine for Supdb {
+                 "supdb-cache64tofitautozpagesfencetree"
+             } else if self.zmemonoahead {
+                 "supdb-cache64tofitautozpagesmemonoahead"
+-            } else if self.zstartcache {
+-                "supdb-cache64tofitautozpagesstartcache"
+             } else if self.zperrun {
+                 "supdb-cache64tofitautozpagesperrun"
+             } else if self.zmemo_mib == 4 {
+@@ -11729,8 +11624,6 @@ impl Engine for Supdb {
+                 "supdb-nocachezpagesnowarm"
+             } else if self.zpages_nomemo {
+                 "supdb-nocachezpagesnomemo"
+-            } else if self.zpages_heads {
+-                "supdb-nocachezpagesheads"
+             } else if self.zpages_prefetch {
+                 "supdb-nocachezpagesprefetch"
+             } else if self.zpages_rankwalk {
+@@ -12075,11 +11968,6 @@ impl Engine for Supdb {
+             ("wal_ahead_writes", db.wal_ahead_counts().0 as f64),
+             ("wal_ahead_wait_us", db.wal_ahead_counts().1 as f64 / 1e3),
+             ("sheds", bk.2 as f64),
+-            ("span_starts", db.span_starts() as f64),
+-            // The scans' start blocks the start cache named, and the
+-            // starts it kept: see `Db::start_cache_counts`.
+-            ("start_cache_hits", db.start_cache_counts().0 as f64),
+-            ("start_cache_puts", db.start_cache_counts().1 as f64),
+             ("lazy_cuts_filed", db.lazy_cuts()[0] as f64),
+             ("lazy_cuts_resolved", db.lazy_cuts()[1] as f64),
+             ("seeks_planned", db.seeks_planned() as f64),
+@@ -14125,7 +14013,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
+         | "supdb-cache64tofitzpagesrecodekeepdrop"
+         | "supdb-cache64tofitzpagesrecordrawdrop"
+         | "supdb-cache64tofitzpagesrecordrawdecode"
+-        | "supdb-nocachezpagesheads"
+         | "supdb-nocachezpagesprefetch"
+         | "supdb-nocachezstride"
+         | "supdb-nocachezstrideprefetch"
+@@ -14169,7 +14056,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
+         | "supdb-cache64tofitautozpagesonegroup"
+         | "supdb-cache64tofitautozpagesgroup1k"
+         | "supdb-cache64tofitautozpagesprebuild"
+-        | "supdb-cache64tofitautozpagesspan"
+         | "supdb-cache64tofitautozpagesmemolinear"
+         | "supdb-cache64tofitautozpagesexactcut"
+         | "supdb-cache64tofitautozpagescheckedviews"
+@@ -14177,7 +14063,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
+         | "supdb-cache64tofitautozpagesmemofirst"
+         | "supdb-cache64tofitautozpagesfencetree"
+         | "supdb-cache64tofitautozpagesmemonoahead"
+-        | "supdb-cache64tofitautozpagesstartcache"
+         | "supdb-cache64tofitautozpagesperrun"
+         | "supdb-cache64tofitautozpagesmemo4"
+         | "supdb-cache64tofitautozpagesmemo16"
+@@ -14723,7 +14608,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
+         "supdb-cache64tofitzpagesstored" => {
+             supdb_arm(Supdb::create_cache64_tofit_zpages_stored, dir)?
+         }
+-        "supdb-nocachezpagesheads" => supdb_arm(Supdb::create_nocache_zpages_heads, dir)?,
+         "supdb-nocachezpagesprefetch" => supdb_arm(Supdb::create_nocache_zpages_prefetch, dir)?,
+         "supdb-nocachezstride" => supdb_arm(Supdb::create_nocache_zstride, dir)?,
+         "supdb-nocachezstrideprefetch" => supdb_arm(Supdb::create_nocache_zstride_prefetch, dir)?,
+@@ -14825,9 +14709,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
+         "supdb-cache64tofitautozpagesprebuild" => {
+             supdb_arm(Supdb::create_cache64_tofit_auto_zpages_prebuild, dir)?
+         }
+-        "supdb-cache64tofitautozpagesspan" => {
+-            supdb_arm(Supdb::create_cache64_tofit_auto_zpages_span, dir)?
+-        }
+         "supdb-cache64tofitautozpagesmemolinear" => {
+             supdb_arm(Supdb::create_cache64_tofit_auto_zpages_memolinear, dir)?
+         }
+@@ -14849,9 +14730,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
+         "supdb-cache64tofitautozpagesmemonoahead" => {
+             supdb_arm(Supdb::create_cache64_tofit_auto_zpages_memonoahead, dir)?
+         }
+-        "supdb-cache64tofitautozpagesstartcache" => {
+-            supdb_arm(Supdb::create_cache64_tofit_auto_zpages_startcache, dir)?
+-        }
+         "supdb-cache64tofitautozpagesperrun" => {
+             supdb_arm(Supdb::create_cache64_tofit_auto_zpages_perrun, dir)?
+         }
+@@ -20423,31 +20301,6 @@ mod tests {
+         // The prebuild arm: the combined arm with the builds ahead on and
+         // nothing else moved; off is the engine's default.
+         assert!(!supdb::Options::default().zpages_prebuild && !b.zpages_prebuild);
+-        assert!(!supdb::Options::default().zpages_seek_span && !b.zpages_seek_span);
+-        let span = new(
+-            "supdb-cache64tofitautozpagesspan",
+-            Supdb::create_cache64_tofit_auto_zpages_span,
+-        );
+-        assert_eq!(span.name(), "supdb-cache64tofitautozpagesspan");
+-        assert_eq!(guarantee(span.name()), guarantee(base.name()));
+-        assert_eq!(span.features(), base.features());
+-        let g = span.db.as_ref().unwrap().options();
+-        assert!(g.zpages_seek_span, "the one option");
+-        assert_eq!(
+-            (
+-                g.zpages,
+-                g.scan_cache_bytes,
+-                g.forms_to_fit,
+-                g.zpages_prebuild
+-            ),
+-            (
+-                b.zpages,
+-                b.scan_cache_bytes,
+-                b.forms_to_fit,
+-                b.zpages_prebuild
+-            )
+-        );
+-        drop(span);
+         assert!(supdb::Options::default().zpages_memo_hash && b.zpages_memo_hash);
+         let linear = new(
+             "supdb-cache64tofitautozpagesmemolinear",
+@@ -20459,18 +20312,8 @@ mod tests {
+         let g = linear.db.as_ref().unwrap().options();
+         assert!(!g.zpages_memo_hash, "the one option");
+         assert_eq!(
+-            (
+-                g.zpages,
+-                g.zpages_memo,
+-                g.zpages_seek_span,
+-                g.scan_cache_bytes
+-            ),
+-            (
+-                b.zpages,
+-                b.zpages_memo,
+-                b.zpages_seek_span,
+-                b.scan_cache_bytes
+-            )
++            (g.zpages, g.zpages_memo, g.scan_cache_bytes),
++            (b.zpages, b.zpages_memo, b.scan_cache_bytes)
+         );
+         drop(linear);
+         assert!(supdb::Options::default().zpages_settle_span && b.zpages_settle_span);
+@@ -20484,18 +20327,8 @@ mod tests {
+         let g = exact.db.as_ref().unwrap().options();
+         assert!(!g.zpages_settle_span, "the one option");
+         assert_eq!(
+-            (
+-                g.zpages,
+-                g.zpages_memo_hash,
+-                g.zpages_seek_span,
+-                g.scan_cache_bytes
+-            ),
+-            (
+-                b.zpages,
+-                b.zpages_memo_hash,
+-                b.zpages_seek_span,
+-                b.scan_cache_bytes
+-            )
++            (g.zpages, g.zpages_memo_hash, g.scan_cache_bytes),
++            (b.zpages, b.zpages_memo_hash, b.scan_cache_bytes)
+         );
+         drop(exact);
+         assert!(supdb::Options::default().zpages_trusted_views && b.zpages_trusted_views);
+@@ -20513,14 +20346,12 @@ mod tests {
+                 g.zpages,
+                 g.zpages_memo_hash,
+                 g.zpages_settle_span,
+-                g.zpages_seek_span,
+                 g.scan_cache_bytes
+             ),
+             (
+                 b.zpages,
+                 b.zpages_memo_hash,
+                 b.zpages_settle_span,
+-                b.zpages_seek_span,
+                 b.scan_cache_bytes
+             )
+         );
+@@ -20540,14 +20371,12 @@ mod tests {
+                 g.zpages,
+                 g.zpages_trusted_views,
+                 g.zpages_settle_span,
+-                g.zpages_seek_span,
+                 g.scan_cache_bytes
+             ),
+             (
+                 b.zpages,
+                 b.zpages_trusted_views,
+                 b.zpages_settle_span,
+-                b.zpages_seek_span,
+                 b.scan_cache_bytes
+             )
+         );
+@@ -20567,14 +20396,12 @@ mod tests {
+                 g.zpages,
+                 g.zpages_memo_ahead,
+                 g.zpages_trusted_views,
+-                g.zpages_seek_span,
+                 g.scan_cache_bytes
+             ),
+             (
+                 b.zpages,
+                 b.zpages_memo_ahead,
+                 b.zpages_trusted_views,
+-                b.zpages_seek_span,
+                 b.scan_cache_bytes
+             )
+         );
+@@ -20594,45 +20421,16 @@ mod tests {
+                 g.zpages,
+                 g.zpages_fence_tree,
+                 g.zpages_trusted_views,
+-                g.zpages_seek_span,
+                 g.scan_cache_bytes
+             ),
+             (
+                 b.zpages,
+                 b.zpages_fence_tree,
+                 b.zpages_trusted_views,
+-                b.zpages_seek_span,
+                 b.scan_cache_bytes
+             )
+         );
+         drop(noahead);
+-        assert!(supdb::Options::default().scan_start_cache == 0 && b.scan_start_cache == 0);
+-        let startc = new(
+-            "supdb-cache64tofitautozpagesstartcache",
+-            Supdb::create_cache64_tofit_auto_zpages_startcache,
+-        );
+-        assert_eq!(startc.name(), "supdb-cache64tofitautozpagesstartcache");
+-        assert_eq!(guarantee(startc.name()), guarantee(base.name()));
+-        assert_eq!(startc.features(), base.features());
+-        let g = startc.db.as_ref().unwrap().options();
+-        assert_eq!(g.scan_start_cache, 4096, "the one option");
+-        assert_eq!(
+-            (
+-                g.zpages,
+-                g.zpages_memo_ahead,
+-                g.zpages_trusted_views,
+-                g.zpages_seek_span,
+-                g.scan_cache_bytes
+-            ),
+-            (
+-                b.zpages,
+-                b.zpages_memo_ahead,
+-                b.zpages_trusted_views,
+-                b.zpages_seek_span,
+-                b.scan_cache_bytes
+-            )
+-        );
+-        drop(startc);
+         assert_eq!(b.scan_cache_bytes, 64 << 20);
+         for (name, make, budget) in [
+             (
+@@ -20661,14 +20459,12 @@ mod tests {
+                     g.forms_to_fit,
+                     g.zpages_memo_ahead,
+                     g.zpages_block_cursor,
+-                    g.scan_start_cache
+                 ),
+                 (
+                     b.zpages,
+                     b.forms_to_fit,
+                     b.zpages_memo_ahead,
+                     b.zpages_block_cursor,
+-                    b.scan_start_cache
+                 ),
+                 "{name}: the rest as the default's"
+             );
+@@ -21016,7 +20812,6 @@ mod tests {
+                 g.zpages_trusted_views,
+                 g.zpages_memo_first,
+                 g.zpages_settle_span,
+-                g.zpages_seek_span,
+                 g.scan_cache_bytes
+             ),
+             (
+@@ -21024,7 +20819,6 @@ mod tests {
+                 b.zpages_trusted_views,
+                 b.zpages_memo_first,
+                 b.zpages_settle_span,
+-                b.zpages_seek_span,
+                 b.scan_cache_bytes
+             )
+         );
+@@ -21060,7 +20854,6 @@ mod tests {
+                     g.zpages_memo,
+                     g.zpages_trusted_views,
+                     g.zpages_block_cursor,
+-                    g.zpages_seek_span,
+                     g.scan_cache_bytes
+                 ),
+                 (
+@@ -21068,7 +20861,6 @@ mod tests {
+                     b.zpages_memo,
+                     b.zpages_trusted_views,
+                     b.zpages_block_cursor,
+-                    b.zpages_seek_span,
+                     b.scan_cache_bytes
+                 )
+             );
+@@ -21115,12 +20907,11 @@ mod tests {
+     }
+ 
+     /// `supdb-nocachezpagesnowarm`, `supdb-nocachezpagessettle`,
+-    /// `supdb-nocachezpagesnomemo`, `supdb-nocachezpagesheads`,
++    /// `supdb-nocachezpagesnomemo`,
+     /// `supdb-nocachezpagesprefetch` and `supdb-nocachezpagesrankwalk` are
+     /// each `supdb-nocachezpages` with one option moved -- the warm of a
+     /// form file after its attach off, every build left to the settle,
+-    /// the memo of decoded groups off, the seeks by the ordered index's
+-    /// heads, a scan's prefetch of its pages on, the overlay walk cut by
++    /// the memo of decoded groups off, a scan's prefetch of its pages on, the overlay walk cut by
+     /// rank -- and nothing else: named, durable like it, opened
+     /// under their names by the dispatch, on options that differ from the
+     /// arm's in that option alone, and forced like it.
+@@ -21142,12 +20933,11 @@ mod tests {
+         assert!(supdb::Options::default().zpages_warm);
+         assert!(supdb::Options::default().zpages_eager);
+         assert!(supdb::Options::default().zpages_memo);
+-        assert!(!supdb::Options::default().zpages_seek_ord);
+         assert!(!supdb::Options::default().zpages_scan_prefetch);
+         assert!(supdb::Options::default().zpages_walk_cursor);
+         assert!(supdb::Options::default().zpages_trusted_views && b.zpages_trusted_views);
+         assert!(b.zpages_warm && b.zpages_eager && b.zpages_memo && b.zpages_walk_cursor);
+-        assert!(!b.zpages_seek_ord && !b.zpages_scan_prefetch);
++        assert!(!b.zpages_scan_prefetch);
+         for (name, make, arm_dir) in [
+             (
+                 "supdb-nocachezpagesnowarm",
+@@ -21164,11 +20954,6 @@ mod tests {
+                 Supdb::create_nocache_zpages_nomemo,
+                 "nomemo",
+             ),
+-            (
+-                "supdb-nocachezpagesheads",
+-                Supdb::create_nocache_zpages_heads,
+-                "heads",
+-            ),
+             (
+                 "supdb-nocachezpagesprefetch",
+                 Supdb::create_nocache_zpages_prefetch,
+@@ -21238,7 +21023,6 @@ mod tests {
+             assert_eq!(arm.zpages_nowarm, arm_dir == "nowarm");
+             assert_eq!(arm.zpages_settle, arm_dir == "settle");
+             assert_eq!(arm.zpages_nomemo, arm_dir == "nomemo");
+-            assert_eq!(arm.zpages_heads, arm_dir == "heads");
+             assert_eq!(arm.zpages_prefetch, arm_dir == "prefetch");
+             assert_eq!(arm.zpages_rankwalk, arm_dir == "rankwalk");
+             assert_eq!(arm.zcheckedviews, arm_dir == "checkedviews");
+@@ -21287,11 +21071,6 @@ mod tests {
+                 arm_dir != "checkedviews",
+                 "{name}: the one option"
+             );
+-            assert_eq!(
+-                a.zpages_seek_ord,
+-                arm_dir == "heads",
+-                "{name}: the one option"
+-            );
+             assert_eq!(
+                 a.zpages_scan_prefetch,
+                 arm_dir == "prefetch",
+diff --git a/bench/src/run.rs b/bench/src/run.rs
+index 08e6eb8..a8da772 100644
+--- a/bench/src/run.rs
++++ b/bench/src/run.rs
+@@ -928,10 +928,6 @@ fn counters_line(
+             // (`Db::heads_owned_counts`).
+             "heads_owned",
+             "heads_disowned",
+-            // The scans' start blocks the start cache named, and the
+-            // starts it kept (`Db::start_cache_counts`).
+-            "start_cache_hits",
+-            "start_cache_puts",
+             // The scans that started in a block scans keep starting in,
+             // and on a copy with no seek (`Db::hot_starts`).
+             "hot_starts",
+diff --git a/src/db.rs b/src/db.rs
+index 89dc7cd..f3504ef 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -2272,52 +2272,6 @@ pub struct Options {
+     /// its thread. `supdb-blockcursors` is the arm.
+     #[doc(hidden)]
+     pub zpages_scan_cursor: bool,
+-    /// EXPERIMENT: a scan's seek of a covered partition, and the cut where
+-    /// an unsealed key falls inside its walk, by the ordered index's heads
+-    /// and the raw records, as before the form served scans, instead of by
+-    /// the form file's fence and one group (`ZFile::seek`, `ZFile::cut_in`);
+-    /// the walk after the seek stays the form file's. `supdb-nocachezpagesheads`
+-    /// prices the seek by the fence against it. Off.
+-    #[doc(hidden)]
+-    pub zpages_seek_ord: bool,
+-    /// A block-cache scan of a covered partition takes the block its start
+-    /// falls in from the form file's fence and the page's directory where
+-    /// they name one block (`ZFile::owner_span`), and seeks the rank only
+-    /// where the block's form is not a merged copy: a copy is walked from
+-    /// the start key by its own search and needs the block and not the
+-    /// rank, and the seek for the rank decoded a group for nothing -- a
+-    /// fifth of the E mix's thread at five million keys under 640 MiB in
+-    /// a profile, where the Zipfian head's blocks are copies. Priced there
+-    /// against the seek for every scan it cut E's group decodes by 7% and
+-    /// its memo looks by 12% and read E 2-3% slower in both orders, the
+-    /// other cells position-bound: the seeks it skipped were mostly memo
+-    /// hits, and its own fence and directory lookup, with a second seek for
+-    /// the blocks that are not copies, cost what they saved. Off, the
+-    /// default; `supdb-cache64tofitautozpagesspan` is the arm.
+-    #[doc(hidden)]
+-    pub zpages_seek_span: bool,
+-    /// EXPERIMENT: a scan's start key kept with the block its partition
+-    /// holds it in, so that a scan starting at a key a scan started at
+-    /// before skips the partition's seek -- the form file's fence, the
+-    /// page's view, a group opened and sought. A hit names the block alone;
+-    /// a block held as a copy walks from the key by its own search, as it
+-    /// does under `zpages_seek_span`, and a block held any other way seeks
+-    /// the rank where that option seeks it. The block of a key in a
+-    /// partition is a function of the two, kept against the partition's
+-    /// blob identity, so a partition replaced or re-opened is a miss
+-    /// (`db::StartCache`); a key over sixteen bytes is never kept. The
+-    /// entries, in a direct-mapped table of thirty-two bytes each made at
+-    /// the handle's first scan, rounded up to a power of two; zero is off.
+-    /// Off: built for the E mix's Zipfian starts at five million keys under
+-    /// 640 MiB, half of them among four thousand keys, it hit a fifth of
+-    /// the starts -- 63,000 puts a pass churn 4,096 slots -- and every seek
+-    /// it skipped was a memo hit, the cheapest fifth: in the arm pair's
+-    /// profile the seek's subtree lost 4% of its samples and the scan's
+-    /// own gained as much in the cache's lookups, the decodes unchanged
+-    /// and the pairing level. `supdb-cache64tofitautozpagesstartcache` is
+-    /// the arm, at 4,096 entries.
+-    #[doc(hidden)]
+-    pub scan_start_cache: usize,
+     /// EXPERIMENT: a scan of a covered partition that wants more keys than
+     /// its first page holds asks the kernel for the pages it will cross
+     /// after it, at once (`MADV_WILLNEED`, `zfile::ZPREFETCH_PAGES` of them
+@@ -6795,9 +6749,6 @@ impl Default for Options {
+             zpages_eager: true,
+             zpages_warm: true,
+             zpages_memo: true,
+-            zpages_seek_ord: false,
+-            zpages_seek_span: false,
+-            scan_start_cache: 0,
+             zpages_memo_hash: true,
+             zpages_settle_span: true,
+             settle_lazy_raw: false,
+@@ -26912,117 +26863,6 @@ impl ZWindow {
+     }
+ }
+ 
+-/// A handle's upkeep for its range reads: its block tables, its scan
+-/// snapshot, the writes it has read from the log and not yet filed,
+-/// and the positions all of them are current to. Apart from the
+-/// `Reader` that holds it because the writer's can be lent: see
+-/// `FormsCell`.
+-/// EXPERIMENT: a scan's start key mapped to the block its partition holds
+-/// it in, for the keys a workload starts at again (`Options::scan_start_cache`,
+-/// off, with the verdict: the starts that repeat are the seeks that were
+-/// cheap).
+-/// A scan's first step is the partition's seek of its start key -- the
+-/// form file's fence, the page's view, a group opened and sought, a
+-/// microsecond and a half and a fifth of the E mix's thread at five million
+-/// keys under 640 MiB -- and two thirds of E's scans start in a block the
+-/// cache holds as a copy, which answers the start by its own search and
+-/// needs the block alone. The block of a key in a partition is a function
+-/// of the two, so it is kept here against the partition's blob identity, a
+-/// number no other open blob has: a partition a merge replaced or a
+-/// promotion re-opened is a miss and never a stale block. Direct-mapped;
+-/// an entry holds the whole key, up to sixteen bytes, and a longer key is
+-/// never kept, since a hit has to be exact -- a wrong block walks the wrong
+-/// records with nothing raised. The slots are made at the first put, so a
+-/// handle that never scans pays nothing for them.
+-struct StartCache {
+-    slots: Vec<StartSlot>,
+-    hits: u64,
+-    puts: u64,
+-}
+-
+-#[derive(Clone, Copy)]
+-struct StartSlot {
+-    blob: u64,
+-    /// `u32::MAX` for an empty slot.
+-    block: u32,
+-    len: u8,
+-    key: [u8; 16],
+-}
+-
+-impl StartCache {
+-    fn new() -> StartCache {
+-        StartCache {
+-            slots: Vec::new(),
+-            hits: 0,
+-            puts: 0,
+-        }
+-    }
+-
+-    /// The slot for `key` in `blob`: the key's two prefix words, its length
+-    /// and the identity mixed, over a power of two of slots.
+-    fn slot(&self, blob: u64, key: &[u8]) -> usize {
+-        let (a, b) = key_prefix(key);
+-        let h = a.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+-            ^ b.rotate_left(29).wrapping_mul(0xD6E8_FEB8_6659_FD93)
+-            ^ blob.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+-            ^ (key.len() as u64).wrapping_mul(0x1656_67B1_9E37_79F9);
+-        ((h ^ (h >> 32)) as usize) & (self.slots.len() - 1)
+-    }
+-
+-    /// The block kept for `key` in `blob`, counted a hit.
+-    fn get(&mut self, blob: u64, key: &[u8]) -> Option<u32> {
+-        if self.slots.is_empty() || key.len() > 16 {
+-            return None;
+-        }
+-        let s = &self.slots[self.slot(blob, key)];
+-        if s.block != u32::MAX
+-            && s.blob == blob
+-            && usize::from(s.len) == key.len()
+-            && s.key[..key.len()] == *key
+-        {
+-            self.hits += 1;
+-            return Some(s.block);
+-        }
+-        None
+-    }
+-
+-    /// `block` kept for `key` in `blob`, over whatever the slot held; the
+-    /// slots made at `entries` rounded up to a power of two on the first.
+-    /// A key over sixteen bytes is not kept.
+-    fn put(&mut self, entries: usize, blob: u64, key: &[u8], block: u32) {
+-        if key.len() > 16 || entries == 0 {
+-            return;
+-        }
+-        if self.slots.is_empty() {
+-            let n = entries.next_power_of_two();
+-            self.slots = vec![
+-                StartSlot {
+-                    blob: 0,
+-                    block: u32::MAX,
+-                    len: 0,
+-                    key: [0; 16],
+-                };
+-                n
+-            ];
+-        }
+-        let i = self.slot(blob, key);
+-        let mut k = [0u8; 16];
+-        k[..key.len()].copy_from_slice(key);
+-        self.slots[i] = StartSlot {
+-            blob,
+-            block,
+-            len: key.len() as u8,
+-            key: k,
+-        };
+-        self.puts += 1;
+-    }
+-
+-    /// The slots' bytes, for the census.
+-    fn bytes(&self) -> usize {
+-        self.slots.capacity() * std::mem::size_of::<StartSlot>()
+-    }
+-}
+-
+ /// Whether a commit's fill may build forms for the blocks its settle filed
+ /// into (`Options::forms_settle_builds`): the forms it builds stay in the
+ /// process's memory from the write until a scan reads them, and under a
+@@ -27136,6 +26976,11 @@ impl<const N: usize> Counts<N> {
+     }
+ }
+ 
++/// A handle's upkeep for its range reads: its block tables, its scan
++/// snapshot, the writes it has read from the log and not yet filed,
++/// and the positions all of them are current to. Apart from the
++/// `Reader` that holds it because the writer's can be lent: see
++/// `FormsCell`.
+ struct FormsState {
+     /// PROTOTYPE: the block cache's table for each segment, by position
+     /// in `segs`, made on first use and dropped whenever the segments
+@@ -27291,11 +27136,6 @@ struct FormsState {
+     /// Scans whose start seek seeded the partition's reader with its cursor
+     /// (`Options::zpages_seek_seeds`).
+     seek_seeds: std::cell::Cell<u64>,
+-    /// Scans whose first block was a copy walked from the start key with
+-    /// the rank never sought (`Options::zpages_seek_span`).
+-    span_starts: std::cell::Cell<u64>,
+-    /// The scans' start keys and their blocks (`Options::scan_start_cache`).
+-    start_cache: std::cell::RefCell<StartCache>,
+     /// Writes a settle filed with their cut unresolved, and filed cuts a
+     /// build resolved by a seek (`Options::zpages_settle_span`); a build
+     /// under `Options::zpages_block_cursor` resolves them where its walk
+@@ -27475,8 +27315,6 @@ impl FormsState {
+             copy_patches: Counts::new(),
+             copy_packs: Counts::new(),
+             seek_seeds: std::cell::Cell::new(0),
+-            span_starts: std::cell::Cell::new(0),
+-            start_cache: std::cell::RefCell::new(StartCache::new()),
+             lazy_cuts: Counts::new(),
+             settle_short: Counts::new(),
+             seeks_planned: std::cell::Cell::new(0),
+@@ -29698,53 +29536,6 @@ mod radix {
+             }
+         }
+     }
+-
+-    /// The start cache answers a key kept under its blob and nothing else:
+-    /// not the same key under another blob, a longer or shorter key, or a
+-    /// key over sixteen bytes, which it never keeps; a put over a slot's
+-    /// occupant replaces it; the slots are made at the first put, at the
+-    /// power of two above the entries asked for; and the empty key is a
+-    /// key like any other.
+-    #[test]
+-    fn the_start_cache_answers_the_key_it_kept_and_no_other() {
+-        let mut c = super::StartCache::new();
+-        assert_eq!(c.bytes(), 0);
+-        assert_eq!(c.get(7, b"key"), None);
+-        c.put(100, 7, b"key", 5);
+-        assert_eq!(c.slots.len(), 128);
+-        assert_eq!(c.bytes(), 128 * std::mem::size_of::<super::StartSlot>());
+-        assert_eq!(c.get(7, b"key"), Some(5));
+-        assert_eq!(c.get(8, b"key"), None, "another blob");
+-        assert_eq!(c.get(7, b"ke"), None, "a prefix");
+-        assert_eq!(c.get(7, b"key\0"), None, "an extension");
+-        c.put(100, 7, b"", 0);
+-        assert_eq!(c.get(7, b""), Some(0), "the empty key");
+-        assert_eq!(c.get(7, b"key"), Some(5));
+-        let long = [b'x'; 17];
+-        c.put(100, 7, &long, 9);
+-        assert_eq!(
+-            c.get(7, &long),
+-            None,
+-            "a key over sixteen bytes is never kept"
+-        );
+-        let sixteen = [b'y'; 16];
+-        c.put(100, 7, &sixteen, 11);
+-        assert_eq!(c.get(7, &sixteen), Some(11));
+-        c.put(100, 7, b"key", 6);
+-        assert_eq!(c.get(7, b"key"), Some(6), "the newer put stands");
+-        assert_eq!((c.hits, c.puts), (5, 4));
+-        // Many keys over few slots: every key asked answers its own block
+-        // or nothing, never another's.
+-        let mut small = super::StartCache::new();
+-        for i in 0..64u32 {
+-            small.put(8, 1, format!("{i:016}").as_bytes(), i);
+-        }
+-        assert_eq!(small.slots.len(), 8);
+-        for i in 0..64u32 {
+-            let got = small.get(1, format!("{i:016}").as_bytes());
+-            assert!(got.is_none() || got == Some(i), "key {i}: {got:?}");
+-        }
+-    }
+ }
+ 
+ /// Records ordered by their two prefix words as `(a, b)` compare, stably:
+@@ -32154,7 +31945,7 @@ impl Reader {
+     /// form where it holds none or the form file cannot say.
+     fn part_seek_z(&self, seg: &Seg, key: &[u8]) -> usize {
+         let raw = || seg.ord.seek(key, |r| seg.raw().key_at(r));
+-        if !self.z_on() || self.opts.zpages_seek_ord {
++        if !self.z_on() {
+             return raw();
+         }
+         let Some(z) = seg.z.get() else {
+@@ -32181,7 +31972,7 @@ impl Reader {
+     /// (`ZFile::cut_in`) where the cell holds one in service, over the
+     /// ordered index's heads and the raw records otherwise.
+     fn part_cut_z(&self, seg: &Seg, rank: usize, end: usize, uk: &[u8]) -> (usize, Ordering) {
+-        if !self.z_on() || self.opts.zpages_seek_ord {
++        if !self.z_on() {
+             return self.cut_raw(seg, rank, end, uk);
+         }
+         let Some(z) = seg.z.get() else {
+@@ -32659,10 +32450,6 @@ impl Reader {
+     /// fallback counted where a check failed.
+     fn pwalk_seek<'a>(&'a self, seg: &'a Seg, key: &[u8]) -> PWalk<'a> {
+         if let Some(z) = seg.z.get().filter(|_| self.z_on()) {
+-            if self.opts.zpages_seek_ord {
+-                let rank = seg.ord.seek(key, |r| seg.raw().key_at(r));
+-                return self.pwalk_at(seg, rank);
+-            }
+             match zfile::ZCursor::seek(&self.zmemo, z, seg.blob.for_zfile(), key) {
+                 Ok(c) => return PWalk::Z(c),
+                 Err(zfile::ZSeek::Fallback) => self.zbump(|s| &s.zfallbacks),
+@@ -36362,14 +36149,6 @@ impl Reader {
+         self.fs().settle_density.get()
+     }
+ 
+-    /// This handle's scans whose start block the start cache named, and
+-    /// the starts it kept (`Options::scan_start_cache`).
+-    #[doc(hidden)]
+-    pub fn start_cache_counts(&self) -> (u64, u64) {
+-        let c = self.fs().start_cache.borrow();
+-        (c.hits, c.puts)
+-    }
+-
+     /// EXPERIMENT: the canonical forms table's size: forms held, their
+     /// bytes, how many walks took one, and whether the table is complete.
+     pub fn canonical_forms(&self) -> (usize, usize, usize, bool) {
+@@ -39886,60 +39665,14 @@ impl Reader {
+             // (`Options::zpages_scan_cursor`); under the arm each block
+             // places its own below.
+             let mut shared = PartReader::new(self, seg);
+-            // The scan's first partition: the one whose start is the
+-            // scan's own key, which the start cache answers for.
+-            let scan_start = pi == first;
+             cursor = seg.cursor_from(cursor);
+             // An empty partition has one block, over no record and
+             // whatever the memtables and the pieces hold in its range:
+             // the seek answers rank zero, the table's one block is
+             // walked as the overlay alone.
+             let keys = seg.blob.keys();
+-            // The block the start falls in: from the start cache, where a
+-            // scan started at this key before (`Options::scan_start_cache`);
+-            // else by the fence and the page's directory where they name one
+-            // (`Options::zpages_seek_span`). Either way the rank is sought
+-            // below only where the block's form is not a copy, which is
+-            // walked from the start key by its own search. `usize::MAX`
+-            // stands for the rank not sought yet.
+-            let start_cached = self.opts.scan_start_cache > 0 && scan_start;
+-            let blob_id = seg.blob.id();
+-            let cached_b = if start_cached {
+-                self.fs()
+-                    .start_cache
+-                    .borrow_mut()
+-                    .get(blob_id, cursor)
+-                    .map(|b| b as usize)
+-            } else {
+-                None
+-            };
+-            let span_b = if cached_b.is_some() {
+-                cached_b
+-            } else if self.opts.zpages_seek_span {
+-                self.zc(seg)
+-                    .and_then(|z| z.owner_span(cursor))
+-                    .and_then(|(lo, hi)| {
+-                        (hi > lo && lo / CACHE_BLOCK == (hi - 1) / CACHE_BLOCK)
+-                            .then_some(lo / CACHE_BLOCK)
+-                    })
+-            } else {
+-                None
+-            };
+-            let (mut rank, mut same, mut seed) = match span_b {
+-                Some(_) => (usize::MAX, false, None),
+-                None => self.scan_seek_seeded(seg, cursor, shared.on),
+-            };
++            let (rank, same, mut seed) = self.scan_seek_seeded(seg, cursor, shared.on);
+             let owner = if same { rank } else { rank.saturating_sub(1) };
+-            // The block the seek found, kept for the next scan from this
+-            // key; a seek deferred below finds a block the cache named.
+-            if start_cached && cached_b.is_none() && rank != usize::MAX {
+-                self.fs().start_cache.borrow_mut().put(
+-                    self.opts.scan_start_cache,
+-                    blob_id,
+-                    cursor,
+-                    (owner / CACHE_BLOCK) as u32,
+-                );
+-            }
+             let nblocks = seg.blocks();
+             let tables = self.fs().tables.borrow();
+             let mut held = tables[pi].borrow_mut();
+@@ -39968,9 +39701,6 @@ impl Reader {
+                 // and its next write: one walk from the seek, as the bulk
+                 // walk makes it. Measured through the blocks it was a
+                 // tenth slower, in first touches and bookkeeping.
+-                if rank == usize::MAX {
+-                    (rank, _) = self.scan_seek(seg, cursor);
+-                }
+                 if rank < keys {
+                     let want = (keys - rank).min(limit - seen);
+                     if self.blocks_willneed(seg) {
+@@ -40003,7 +39733,7 @@ impl Reader {
+                     None => break,
+                 }
+             }
+-            let mut b = span_b.unwrap_or(owner / CACHE_BLOCK);
++            let mut b = owner / CACHE_BLOCK;
+             let mut first = true;
+             // Whether the block this iteration walks was fetched by the
+             // one before, as the next block it would cross into: the
+@@ -40158,21 +39888,7 @@ impl Reader {
+                     Some(f) => f,
+                     None => table.slots[b].as_deref().expect("just built"),
+                 };
+-                // The rank the span left unsought, sought now for a form
+-                // walked by rank; a copy needs none.
+-                if first && rank == usize::MAX && !matches!(form, Cached::Block(_)) {
+-                    (rank, same) = self.scan_seek(seg, cursor);
+-                    debug_assert_eq!(
+-                        (if same { rank } else { rank.saturating_sub(1) }) / CACHE_BLOCK,
+-                        b,
+-                        "the span named another block than the seek"
+-                    );
+-                }
+-                let start = if !first || rank == usize::MAX {
+-                    lo
+-                } else {
+-                    rank.max(lo)
+-                };
++                let start = if !first { lo } else { rank.max(lo) };
+                 // The seek's cursor, seeded into the reader where this first
+                 // block walks through it -- a sparse block, a clean run --
+                 // and let go where it does not, a copy or a wide block, its
+@@ -40224,8 +39940,7 @@ impl Reader {
+                 };
+                 // The entry a copy's walk starts at, where the walk takes
+                 // it by rank: this block's start less its first rank.
+-                let copy_at =
+-                    (self.opts.copy_prefetch_span && rank != usize::MAX).then(|| start - lo);
++                let copy_at = self.opts.copy_prefetch_span.then(|| start - lo);
+                 let copy_span = self.opts.copy_prefetch_span;
+                 // The entry a packed copy's walk starts at: the first of a
+                 // block after the scan's first, and in the first the
+@@ -40234,7 +39949,7 @@ impl Reader {
+                 let packed_at = if !first {
+                     Some((0, false))
+                 } else {
+-                    (rank != usize::MAX).then(|| (start - lo, true))
++                    Some((start - lo, true))
+                 };
+                 if !fetched {
+                     prefetch_block(
+@@ -40388,7 +40103,7 @@ impl Reader {
+                         // entries are the block's records; the cursor is
+                         // above record `start - 1` and not above `start`,
+                         // so no entry between them is skipped.
+-                        let at_rank = blk.identity_for(src.seg.keyseq) && rank != usize::MAX;
++                        let at_rank = blk.identity_for(src.seg.keyseq);
+                         let i = if !first {
+                             0
+                         } else if at_rank {
+@@ -40404,10 +40119,6 @@ impl Reader {
+                         };
+                         if first {
+                             self.fs().copy_starts.add(usize::from(!at_rank), 1);
+-                            if rank == usize::MAX {
+-                                let fs = self.fs();
+-                                fs.span_starts.set(fs.span_starts.get() + 1);
+-                            }
+                         }
+                         if let Some((kl, vl)) = blk.fixed {
+                             // One stream of records, key then value: no
+@@ -41113,7 +40824,6 @@ impl Reader {
+             + fs.settle_offs.borrow().capacity() * 8
+             + fs.emit_offs.borrow().capacity() * 8
+             + fs.resume_key.borrow().capacity()
+-            + fs.start_cache.borrow().bytes()
+             + fs.pending_frozen
+                 .borrow()
+                 .iter()
+@@ -41367,11 +41077,7 @@ impl Reader {
+             // group across the unsealed keys it meets
+             // (`Options::zpages_walk_cursor`); the heads arm and the walk
+             // cut by rank take the loop below.
+-            if self.opts.zpages_walk_cursor
+-                && !self.opts.zpages_seek_ord
+-                && self.z_on()
+-                && seg.z.get().is_some()
+-            {
++            if self.opts.zpages_walk_cursor && self.z_on() && seg.z.get().is_some() {
+                 if let PWalk::Z(c) = self.pwalk_seek(seg, cursor) {
+                     seen = self.scan_partition_cursor(
+                         seg,
+@@ -48859,21 +48565,6 @@ impl Db {
+             .load(AtomicOrdering::Relaxed)
+     }
+ 
+-    /// The writer's own scans whose first block was a copy walked with the
+-    /// rank never sought (`Options::zpages_seek_span`).
+-    pub fn span_starts(&self) -> u64 {
+-        self.take_back_upkeep();
+-        self.r.fs().span_starts.get()
+-    }
+-
+-    /// The writer's own scans whose start block the start cache named,
+-    /// and the starts it kept (`Options::scan_start_cache`).
+-    pub fn start_cache_counts(&self) -> (u64, u64) {
+-        self.take_back_upkeep();
+-        let c = self.r.fs().start_cache.borrow();
+-        (c.hits, c.puts)
+-    }
+-
+     /// The writer's own writes a settle filed with their cut unresolved,
+     /// and the filed cuts its builds resolved by a seek
+     /// (`Options::zpages_settle_span`); under `Options::zpages_block_cursor`
+diff --git a/src/db/zfile.rs b/src/db/zfile.rs
+index 1233866..b9f5698 100644
+--- a/src/db/zfile.rs
++++ b/src/db/zfile.rs
+@@ -5628,6 +5628,7 @@ impl ZFile {
+     /// or at all: out of service, an entry of several records no page
+     /// holds, a page whose view does not check (taken out of service, as
+     /// `group_of_key` takes it).
++    #[cfg(test)]
+     pub(super) fn owner_span(&self, key: &[u8]) -> Option<(usize, usize)> {
+         let mut none = usize::MAX;
+         self.owner_span_from(key, &mut none)
+diff --git a/tests/data/cost-entries.txt b/tests/data/cost-entries.txt
+index f0bfd4a..1722257 100644
+--- a/tests/data/cost-entries.txt
++++ b/tests/data/cost-entries.txt
+@@ -51,7 +51,6 @@ Reader::published_kind	-	a test seam or a counter: reads or sets the store's boo
+ Reader::form_choices	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+ Reader::lazy_scans	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+ Reader::settle_density	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+-Reader::start_cache_counts	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+ Reader::canonical_forms	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+ Reader::published_form_bytes	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+ Reader::debug_key	-	a debug accessor naming a key's sources, for a failing test
+@@ -136,8 +135,6 @@ Db::settle_built	-	a test seam or a counter: reads or sets the store's bookkeepi
+ Db::settle_built_listed	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+ Db::settle_shed	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+ Db::settle_sheds_declined	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+-Db::span_starts	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+-Db::start_cache_counts	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+ Db::lazy_cuts	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+ Db::seeks_planned	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+ Db::patch_asks	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+diff --git a/tests/fuzz.rs b/tests/fuzz.rs
+index 18ab2f1..8e8c628 100644
+--- a/tests/fuzz.rs
++++ b/tests/fuzz.rs
+@@ -387,11 +387,6 @@ struct Cfg {
+     /// (`Options::zpages_memo_ahead`); off in some seeds under
+     /// `ZFUZZ_OPTVARY`.
+     memo_ahead: bool,
+-    /// The scans' start keys kept with their blocks
+-    /// (`Options::scan_start_cache`, off); on in some seeds under
+-    /// `ZFUZZ_OPTVARY`, so a scan that takes its block from the cache is
+-    /// read against the model too.
+-    start_cache: bool,
+     /// Every group of the form stored verbatim (`Options::zpages_store_all`,
+     /// off); on in some seeds under `ZFUZZ_OPTVARY`, so the stored form is
+     /// read against the model too.
+@@ -892,8 +887,12 @@ fn pick_cfg(rng: &mut Rng, want_cache: bool) -> Cfg {
+         record_coding: std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25),
+         fence_tree: std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25),
+         memo_ahead: !(std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(15)),
+-        start_cache: std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25),
+-        store_all: std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25),
++        store_all: {
++            // The start cache's draw, discarded so that the draws after
++            // it stand.
++            let _ = std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25);
++            std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25)
++        },
+         raw_tails: std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25),
+         point_part: !(vary && part_off),
+         point_keys: !(vary && keys_off),
+@@ -965,7 +964,6 @@ fn opts(c: &Cfg) -> Options {
+             Options::default().wal_hold_bytes
+         },
+         zpages_store_all: c.store_all,
+-        scan_start_cache: if c.start_cache { 4096 } else { 0 },
+         // The block form unless the seed draws the other (`opts_z`,
+         // `ZFUZZ_STRIDE`), whichever the engine ships: the pair is read
+         // through both by the two draws, and a re-code policy, which the
+diff --git a/tests/zpages.rs b/tests/zpages.rs
+index 304fb35..9c18083 100644
+--- a/tests/zpages.rs
++++ b/tests/zpages.rs
+@@ -2440,17 +2440,6 @@ fn scans_with_the_block_cache_agree_with_the_model_over_every_window_of_a_covere
+     windows_over("windows-cache", true, false, true);
+ }
+ 
+-#[test]
+-fn scans_with_the_block_cache_skipping_a_copys_rank_agree_with_the_model_over_every_window() {
+-    // The block cache with a scan's block taken from the fence and the
+-    // directory and its rank sought only for a form walked by rank
+-    // (`Options::zpages_seek_span`, off as shipped): both shapes answer
+-    // every window alike. The upkeep inline, so the dense blocks are the
+-    // writer's copies when its windows reach them: lent, a pass of the
+-    // thread's built them another way in one full run of four.
+-    windows_over("windows-cache-span", true, true, true);
+-}
+-
+ #[test]
+ fn scans_with_the_block_cache_resolving_every_filed_cut_agree_with_the_model_over_every_window() {
+     // The block cache with a settle resolving every written key's cut
+@@ -2647,112 +2636,6 @@ fn the_block_cache_with_its_reads_raw_touches_the_raw_form() {
+     assert!(touched > 0, "the cache's reads through the door: {touched}");
+ }
+ 
+-/// A scan that starts where a scan started before takes its block from the
+-/// start cache (`Options::scan_start_cache`) and answers as the model does
+-/// and as the same store with the cache off does: over the drained store,
+-/// with unsealed keys inside the windows -- inserts between records,
+-/// appends, deletes -- and with the same keys sealed into a piece, from
+-/// starts drawn from a small head so that most repeat, and from keys the
+-/// cache never sees: between records, below the first, past the last. The
+-/// writer and a handle each hit on their repeated starts, the store with the
+-/// cache off keeps nothing, and a key over sixteen bytes is sought as before.
+-#[test]
+-fn a_scan_from_a_key_a_scan_started_at_takes_its_block_from_the_start_cache() {
+-    let mut stores: Vec<(Db, Model)> = Vec::new();
+-    for (name, entries) in [("startcache-on", 4096usize), ("startcache-off", 0)] {
+-        let dir = scratch(name);
+-        let mut db = Db::create(
+-            &dir,
+-            forced(|o| {
+-                o.partition_bytes = Some(160 << 10);
+-                o.inline_bytes = 1 << 16;
+-                o.scan_block_cache = true;
+-                o.scan_start_cache = entries;
+-            }),
+-        )
+-        .unwrap();
+-        let model = ordered_load(&mut db, 5000, 0x5CA7);
+-        db.zpages_settle().unwrap();
+-        db.settle().unwrap();
+-        stores.push((db, model));
+-    }
+-    let keys: Vec<Vec<u8>> = stores[0].1.keys().cloned().collect();
+-    let mut rng = Rng(0x5CA71);
+-    let starts: Vec<Vec<u8>> = (0..400).map(|_| keys[rng.below(40)].clone()).collect();
+-    let mut probes: Vec<Vec<u8>> = vec![b"".to_vec(), b"a".to_vec(), vec![0xff; 8], vec![b'5'; 24]];
+-    probes.extend(keys.iter().step_by(97).flat_map(|k| around(k)));
+-    let limits = [1usize, 7, 64, 130];
+-    let round = |stores: &[(Db, Model)], what: &str| {
+-        for (db, model) in stores {
+-            let r = db.reader().unwrap();
+-            let w: &Reader = db;
+-            for who in [w, &r] {
+-                for start in starts.iter().chain(&probes) {
+-                    for &limit in &limits {
+-                        same_window(
+-                            &scanned(who, start, limit),
+-                            &window(model, start, limit),
+-                            &format!(
+-                                "{what}, from {:?} for {limit}",
+-                                String::from_utf8_lossy(start)
+-                            ),
+-                        );
+-                    }
+-                }
+-            }
+-            let (hits, puts) = db.start_cache_counts();
+-            let (rh, rp) = r.start_cache_counts();
+-            if db.options().scan_start_cache > 0 {
+-                assert!(
+-                    puts > 0 && hits > puts && rp > 0 && rh > rp,
+-                    "{what}: the repeated starts hit: writer {hits}/{puts}, handle {rh}/{rp}"
+-                );
+-            } else {
+-                assert_eq!((hits, puts, rh, rp), (0, 0, 0, 0), "{what}: nothing kept");
+-            }
+-        }
+-    };
+-    round(&stores, "drained");
+-    // Unsealed keys over the windows, the same in both stores.
+-    let mut ops: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+-    for i in 0..300 {
+-        let k = keys[rng.below(keys.len())].clone();
+-        match i % 3 {
+-            0 => ops.push((k, Some(suite_value(&mut rng)))),
+-            1 => {
+-                let mut between = k.clone();
+-                between.push(b'~');
+-                ops.push((between, Some(suite_value(&mut rng))));
+-            }
+-            _ => ops.push((k, None)),
+-        }
+-    }
+-    for (db, model) in stores.iter_mut() {
+-        for (k, v) in &ops {
+-            match v {
+-                Some(v) => {
+-                    db.append(k, v);
+-                    model.entry(k.clone()).or_default().push(v.clone());
+-                }
+-                None => {
+-                    db.delete(k);
+-                    model.insert(k.clone(), Vec::new());
+-                }
+-            }
+-        }
+-        db.commit().unwrap();
+-    }
+-    round(&stores, "with unsealed keys");
+-    // The same keys sealed into a piece: the merge path beside the cache.
+-    for (db, _) in stores.iter_mut() {
+-        db.seal().unwrap();
+-        db.zpages_settle().unwrap();
+-        db.settle().unwrap();
+-        assert!(db.levels().1 >= 1, "a piece landed: {:?}", db.levels());
+-    }
+-    round(&stores, "sealed into a piece");
+-}
+-
+ /// A merge drops behind its second pass the raw records of an input
+ /// partition its form file serves (`Options::merge_drops_covered`), and only
+ /// there: the gate at the form and a form file in the partition's cell. A
+@@ -3255,10 +3138,6 @@ fn a_point_read_decodes_a_first_touch_in_part_and_goes_straight_to_a_key_read_be
+     }
+ }
+ 
+-/// The heads arm (`Options::zpages_seek_ord`): a scan's seek and cut by
+-/// the ordered index and the raw records, the walk after them the
+-/// form file's. The windows agree with the model as the fence's do, the walks
+-/// are served, and the seeks touch the raw form, which the door counts.
+ /// A scan over a run of unsealed keys dense in the partition's keys, the
+ /// E mix's hot head: through the cursor (`Options::zpages_walk_cursor`)
+ /// a scan of fifty opens a group once a group it crosses, and cut by rank
+@@ -3342,91 +3221,6 @@ fn the_overlay_walk_through_the_cursor_opens_a_group_a_group_where_the_walk_by_r
+     assert!(rank >= 20.0, "{rank:.1} opens a scan by rank: {opens:?}");
+ }
+ 
+-#[test]
+-fn the_heads_arm_seeks_through_the_raw_form_and_scans_the_same() {
+-    let dir = scratch("heads");
+-    let mut db = Db::create(
+-        &dir,
+-        forced(|o| {
+-            o.partition_bytes = Some(160 << 10);
+-            o.zpages_seek_ord = true;
+-        }),
+-    )
+-    .unwrap();
+-    let mut model = ordered_load(&mut db, 4000, 0x4EAD);
+-    db.zpages_settle().unwrap();
+-    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+-    let mut rng = Rng(0x4EAD1);
+-    for _ in 0..200 {
+-        let k = keys[rng.below(keys.len())].clone();
+-        match rng.below(3) {
+-            0 => {
+-                db.delete(&k);
+-                model.insert(k, Vec::new());
+-            }
+-            1 => {
+-                let new = [k.as_slice(), b"+"].concat();
+-                let v = suite_value(&mut rng);
+-                db.append(&new, &v);
+-                model.entry(new).or_default().push(v);
+-            }
+-            _ => {
+-                let v = suite_value(&mut rng);
+-                db.append(&k, &v);
+-                model.entry(k).or_default().push(v);
+-            }
+-        }
+-    }
+-    db.commit().unwrap();
+-    let mut starts: Vec<Vec<u8>> = vec![b"".to_vec(), vec![0xff; 8]];
+-    for f in form_files(&dir) {
+-        for fk in fence_keys(&f).into_iter().step_by(9) {
+-            starts.extend(around(&fk));
+-        }
+-    }
+-    let before = db.zpage_counts();
+-    let r = db.reader().unwrap();
+-    for start in &starts {
+-        for limit in [1usize, 5, 57, 300] {
+-            let want = window(&model, start, limit);
+-            let what = format!("from {:?} for {limit}", String::from_utf8_lossy(start));
+-            same_window(
+-                &scanned(&db, start, limit),
+-                &want,
+-                &format!("writer, {what}"),
+-            );
+-            same_window(
+-                &scanned(&r, start, limit),
+-                &want,
+-                &format!("handle, {what}"),
+-            );
+-        }
+-    }
+-    let after = db.zpage_counts();
+-    assert!(
+-        after.scans > before.scans,
+-        "the walks are the form files': {after:?}"
+-    );
+-    assert_eq!(
+-        (after.raw_scans, after.fallbacks),
+-        (before.raw_scans, 0),
+-        "{after:?}"
+-    );
+-    // The seeks went to the raw form's heads, and read no record: every
+-    // key of the partition is one length, so a head is a whole key and
+-    // the compare is the heads' too (`OrdIndex::seek_in_exact`); before
+-    // that the cut read the record at the rank for the compare.
+-    assert!(
+-        after.cuts > before.cuts,
+-        "the seeks went to the raw form's heads: {after:?}"
+-    );
+-    assert_eq!(
+-        after.cut_records, before.cut_records,
+-        "the seeks read no record: {after:?}"
+-    );
+-    let _ = std::fs::remove_dir_all(&dir);
+-}
+-
+ /// Out of core a block's build asks the kernel for every piece's records
+ /// over the block before it reads any (`Reader::pieces_willneed`). With
+ /// no form published (`commit_forms` off) a handle builds every block its
+@@ -4526,15 +4320,15 @@ fn the_prefetch_arm_scans_the_same_and_asks_once_a_walk() {
+     let _ = std::fs::remove_dir_all(&dir);
+ }
+ 
+-fn windows_over(name: &str, cache: bool, span: bool, lazy: bool) {
+-    windows_over_with(name, cache, span, lazy, true, false, true);
++fn windows_over(name: &str, cache: bool, inline: bool, lazy: bool) {
++    windows_over_with(name, cache, inline, lazy, true, false, true);
+ }
+ 
+ #[allow(clippy::too_many_arguments)]
+ fn windows_over_with(
+     name: &str,
+     cache: bool,
+-    span: bool,
++    inline: bool,
+     lazy: bool,
+     trusted: bool,
+     memo_first: bool,
+@@ -4557,12 +4351,11 @@ fn windows_over_with(
+         forced(|o| {
+             o.partition_bytes = Some(160 << 10);
+             o.scan_block_cache = cache;
+-            o.zpages_seek_span = span;
+             o.zpages_settle_span = lazy;
+             o.zpages_trusted_views = trusted;
+             o.zpages_memo_first = memo_first;
+             o.zpages_block_cursor = block_cursor;
+-            if span {
++            if inline {
+                 o.upkeep = supdb::Upkeep::Inline;
+             }
+         }),
+@@ -4625,10 +4418,8 @@ fn windows_over_with(
+             // boundary at rank 2048: both blocks hold more overlay keys
+             // than a sparse form takes (`CACHE_DENSE`) and are built as
+             // merged copies, which a scan starting in one walks from its
+-            // start key -- with the span on, without its rank sought
+-            // (`Options::zpages_seek_span`) -- and the group across the
+-            // boundary is the span that names two blocks, where the rank is
+-            // sought.
++            // start key, and the group across the boundary names two
++            // blocks.
+             for k in &keys[2020..2076] {
+                 let v = suite_value(&mut rng);
+                 db.put(k, &v);
+@@ -4656,7 +4447,6 @@ fn windows_over_with(
+     let limits = [1usize, 2, 3, 5, 17, 56, 57, 58, 114, usize::MAX];
+     let latest = db.reader().unwrap();
+     let before = db.zpage_counts();
+-    let spans = db.span_starts();
+     let touches = (db.raw_touches(), latest.raw_touches());
+     let mut windows = 0u64;
+     for start in &starts {
+@@ -4673,9 +4463,6 @@ fn windows_over_with(
+             windows += 1;
+         }
+     }
+-    // The span is taken where a window starts in a block held as a copy,
+-    // with the cache on and the option on, and never otherwise.
+-    let spanned = db.span_starts() - spans;
+     // The writes' cuts left to the builds where their blocks held no form,
+     // and resolved by the builds that read them, with the cache on and
+     // the option on, and never otherwise.
+@@ -4696,11 +4483,6 @@ fn windows_over_with(
+     } else {
+         assert_eq!((filed_lazy, resolved_lazy), (0, 0), "lazy cuts with it off");
+     }
+-    if cache && span {
+-        assert!(spanned > 0, "no window took the span");
+-    } else if !span || !cache {
+-        assert_eq!(spanned, 0, "a window took the span with it off");
+-    }
+     assert!(
+         !counts || (db.raw_touches(), latest.raw_touches()) == touches,
+         "the windows touched the raw form: {} on the writer, {} on the handle",
+-- 
+2.43.0
+
