@@ -1,0 +1,1211 @@
+From ba707181a7c34942f891f968100295b3d23fee2a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 28 Nov 2026 15:45:07 +0000
+Subject: [PATCH 4/4] No piece merge runs beside the partition merge, as
+ shipped
+
+Options::tier_pieces, zero, goes: a partition's pieces wait for the
+partition merge, as shipped. The piece merge goes with it: its plan and
+walk (TierPlan, tier_run, tier_walk), the Maint's slot for it and its
+start and collection (maybe_tier, start_tier, join_tier), the planner's
+rule that no partition merge starts beside one, and the landing's
+`tier` flag on publish_segs_with, which every remaining caller passed
+false. The zland and zselect trace lines lose their piece-merge field.
+The arm goes: supdb-tier. The piece merge's test and its case go, the
+merge walk's test loses its piece-merge round, and the three tests that
+spelled tier_pieces at zero lose the line. tests/data/couplings.txt
+loses the piece merge's six rows and tests/data/door.txt counts two
+waits fewer in src/db.rs, its join's.
+
+The option's rustdoc and docs/engine.md: at three pieces the point reads
+read 1.11-1.13x and nothing else on the ladder moved, the pieces it made
+counted toward l0_trigger so the partition merge waited for a flush, and
+the merged piece was rewritten every few seals.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GEwcAMqteFgfWRNvBXqj8e
+---
+ bench/src/engines.rs     |  27 ---
+ src/db.rs                | 438 +++------------------------------------
+ tests/data/couplings.txt |   6 -
+ tests/data/door.txt      |   2 +-
+ tests/db.rs              | 103 ---------
+ tests/fences.rs          |  45 ++--
+ 6 files changed, 47 insertions(+), 574 deletions(-)
+
+diff --git a/bench/src/engines.rs b/bench/src/engines.rs
+index 06b2634..96072fc 100644
+--- a/bench/src/engines.rs
++++ b/bench/src/engines.rs
+@@ -1115,10 +1115,6 @@ pub struct Supdb {
+     /// before `Options::direct_slim_entries`. `supdb-fatentries`, and
+     /// `supdb-ingestfatentries` buffered.
+     fatentries: bool,
+-    /// Aligned pieces over a range at which they are merged into one
+-    /// piece, or none for the engine's own, which leaves them for the
+-    /// partition merge. `supdb-tier`.
+-    tier: Option<usize>,
+     /// The scan snapshot carries each unsealed key's chain, and a block
+     /// the runs cover is walked rather than copied. `supdb-runs`.
+     runs: bool,
+@@ -2377,10 +2373,6 @@ struct Policy {
+     /// before `Options::direct_slim_entries`. `supdb-fatentries`, and
+     /// `supdb-ingestfatentries` buffered.
+     fatentries: bool,
+-    /// Aligned pieces over a range at which they are merged into one
+-    /// piece, or none for the engine's own, which leaves them for the
+-    /// partition merge. `supdb-tier`.
+-    tier: Option<usize>,
+     /// The scan snapshot carries each unsealed key's chain, and a block
+     /// the runs cover is walked rather than copied. `supdb-runs`.
+     runs: bool,
+@@ -3158,7 +3150,6 @@ impl Default for Policy {
+             sealfile: false,
+             settleall: false,
+             upkeep: None,
+-            tier: None,
+             runs: false,
+             keeper: false,
+             pubalways: false,
+@@ -5007,16 +4998,6 @@ impl Supdb {
+         )
+     }
+ 
+-    pub fn create_tier(path: &Path) -> Res<Supdb> {
+-        Supdb::with_policy(
+-            path,
+-            Policy {
+-                tier: Some(3),
+-                ..Policy::default()
+-            },
+-        )
+-    }
+-
+     /// `supdb` with the canonical forms dropped at every seal, the shape
+     /// before they were carried. Against `supdb` it prices the carry:
+     /// what a table that survives the seal is worth to the reads after
+@@ -8981,7 +8962,6 @@ impl Supdb {
+             sealfile,
+             settleall,
+             upkeep,
+-            tier,
+             runs,
+             keeper,
+             pubalways,
+@@ -9415,7 +9395,6 @@ impl Supdb {
+             scan_lazy_snapshot: lazysnap,
+             // The pieces over a range merged into one piece beside the
+             // partition merge, or left for it as the engine has it.
+-            tier_pieces: tier.unwrap_or(supdb::Options::default().tier_pieces),
+             snapshot_runs: runs,
+             snapshot_keeper: keeper,
+             // The builder started by a publish and installed by a commit,
+@@ -9885,7 +9864,6 @@ impl Supdb {
+             sealfile,
+             settleall,
+             upkeep,
+-            tier,
+             runs,
+             keeper,
+             pubalways,
+@@ -10817,9 +10795,6 @@ impl Engine for Supdb {
+             Some(_) => return "supdb-inline",
+             None => {}
+         }
+-        if self.tier.is_some_and(|t| t > 0) {
+-            return "supdb-tier";
+-        }
+         if self.keeper {
+             return "supdb-keeper";
+         }
+@@ -13959,7 +13934,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
+         | "supdb-sealfile"
+         | "supdb-settleall"
+         | "supdb-inline"
+-        | "supdb-tier"
+         | "supdb-runs"
+         | "supdb-keeper"
+         | "supdb-pubalways"
+@@ -14511,7 +14485,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
+         "supdb-inline" => supdb_arm(Supdb::create_inline, dir)?,
+         "supdb-hold" => supdb_arm(Supdb::create_hold, dir)?,
+         "supdb-ingesthold" => supdb_arm(Supdb::create_ingest_hold, dir)?,
+-        "supdb-tier" => supdb_arm(Supdb::create_tier, dir)?,
+         "supdb-runs" => supdb_arm(Supdb::create_runs, dir)?,
+         "supdb-keeper" => supdb_arm(Supdb::create_keeper, dir)?,
+         "supdb-pubalways" => supdb_arm(Supdb::create_pubalways, dir)?,
+diff --git a/src/db.rs b/src/db.rs
+index f3504ef..5f8fb16 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -1428,23 +1428,6 @@ pub struct Options {
+     /// merge. The brief's open "partitioned compaction policy" question in
+     /// one number; it was chosen by sweeping it.
+     pub l0_trigger: usize,
+-    /// EXPERIMENT: aligned pieces over one partition's range at which they
+-    /// are merged into one piece on a thread of their own, so a read meets
+-    /// fewer pieces while the partition merge lags; zero, the default,
+-    /// leaves the pieces for the partition merge. `supdb-tier` prices it
+-    /// at three. What a read pays over an unmerged range is the pieces --
+-    /// a block's build at the sweep's fully-unmerged point is 74,000
+-    /// instructions at seven or eight pieces and 18,000 at two -- and the
+-    /// merge takes them from seven or eight to one or two there, but the
+-    /// point reads 1.11x-1.13x for it and nothing else on the ladder
+-    /// moves, and the pieces it makes count one each toward `l0_trigger`,
+-    /// so a range that keeps folding never reaches it and the partition
+-    /// merge waits for a flush while the merged piece is rewritten every
+-    /// few seals; `docs/engine.md` has the measurement and what a version
+-    /// worth turning on would count. A piece merge carries the tombstones
+-    /// its inputs held, since the partition below still holds what they
+-    /// mask, and no partition merge starts while one runs.
+-    pub tier_pieces: usize,
+     /// The measurement instrument: false keeps every segment in the
+     /// unrouted L0 fan, which is milestone 3's behaviour exactly.
+     pub compact: bool,
+@@ -4844,7 +4827,7 @@ pub struct Options {
+     /// merge at a time, each a few seconds of the thread's CPU in ten of
+     /// wall, through the first third of the pass after it. The first
+     /// partitioning, which takes every segment, runs alone whatever this
+-    /// says, and a piece merge still waits for every partition merge. Two
++    /// says. Two
+     /// was first priced level, its pass after the merges moved by the cold
+     /// form files and the settle's decodes as much as by the merges; with
+     /// those fixed, at ten million keys under 1.25 GiB the full rewrite's
+@@ -6707,7 +6690,6 @@ impl Default for Options {
+             direct_ingest: true,
+             segment: SegmentOptions::default(),
+             l0_trigger: 4,
+-            tier_pieces: 0,
+             compact: true,
+             partition_on_flush: true,
+             cursor_merge: true,
+@@ -9205,10 +9187,6 @@ impl BlockedBloom {
+     }
+ }
+ 
+-/// A merge in flight: the input names it will retire, and the thread
+-/// producing the outputs that replace them.
+-type Compaction = (Vec<String>, std::thread::JoinHandle<Result<Vec<String>>>);
+-
+ /// A partition merge in flight (`Maint::compacting`): the input names it
+ /// will retire, the fences it rewrites (`None` for the first
+ /// partitioning, which takes every segment), the thread producing the
+@@ -22213,8 +22191,7 @@ impl<R: MergeRest> Emitter<'_, R> {
+     fn key(&mut self, k: &[u8], pull: impl FnOnce(&mut PieceWriter) -> Result<()>) -> Result<()> {
+         // A partition merge writes the bottom level, so no output extent
+         // carries the tombstone flag: there is nothing older left for it
+-        // to mask. A piece merge carries it, since the partition below
+-        // still holds what it masks.
++        // to mask.
+         self.key_with(k, false, pull)
+     }
+ 
+@@ -22574,36 +22551,6 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
+     Ok(out)
+ }
+ 
+-/// A piece merge: the aligned pieces over one partition's range, oldest
+-/// first, into one piece over the same range.
+-struct TierPlan {
+-    dir: PathBuf,
+-    inputs: Vec<String>,
+-    id: u64,
+-    end_seq: u64,
+-    lo: Vec<u8>,
+-    hi: Option<Vec<u8>>,
+-    opts: SegmentOptions,
+-    background_io: BackgroundIo,
+-    sync_every: usize,
+-    inline_max: usize,
+-    ord_durable: bool,
+-    /// Each input's key kept across the steps it does not advance in
+-    /// (`Options::merge_walk_cached`).
+-    walk_cached: bool,
+-    /// Each input's key section verified again (`MergePlan::verify_inputs`).
+-    verify_inputs: bool,
+-    /// The window the second pass asks ahead of its walk
+-    /// (`Options::merge_read_ahead`), and where its asks are counted.
+-    read_ahead: usize,
+-    /// The window split by the inputs' shares and the directories asked
+-    /// (`Options::merge_ahead_shares`).
+-    ahead_shares: bool,
+-    counts: Option<std::sync::Arc<Shared>>,
+-    /// The builds at each output's finish (`Options::zpages_build_at_finish`).
+-    zfinish: Option<std::sync::Arc<ZFinish>>,
+-}
+-
+ /// A merge's inputs, each mapped by name for the merge's own walk. With
+ /// `verify` each key section is verified against its checksum row as it
+ /// opens, which reads the whole section (`Options::merge_verifies_inputs`);
+@@ -22652,144 +22599,6 @@ fn merge_open_inputs<R: MergeRest>(
+     Ok(blobs)
+ }
+ 
+-/// The piece merge's body: the inputs' keys walked once for their count
+-/// and once for their values, as the partition merge walks them, into one
+-/// piece named by a fresh id and the newest input's covered sequence, so
+-/// it sorts among the range's pieces where that input did. For each key
+-/// the inputs older than its newest flagged extent are dropped as the
+-/// partition merge drops them, and the flag is carried when any input
+-/// held it: the partition below, and pieces older than the inputs, still
+-/// hold what it masks. A key whose inputs hold nothing live and a
+-/// tombstone is written as the tombstone alone, which is what a seal
+-/// writes for a deleted key.
+-fn tier_run(plan: TierPlan) -> Result<Vec<String>> {
+-    // As `compact_job` holds the store's cache for a partition merge.
+-    match vault::hold(&plan.dir) {
+-        Some(held) => tier_walk(plan, &held),
+-        None => tier_walk(plan, NoRest),
+-    }
+-}
+-
+-fn tier_walk<R: MergeRest>(plan: TierPlan, rest: R) -> Result<Vec<String>> {
+-    let TierPlan {
+-        dir,
+-        inputs,
+-        id,
+-        end_seq,
+-        lo,
+-        hi,
+-        opts,
+-        background_io,
+-        sync_every,
+-        inline_max,
+-        ord_durable,
+-        walk_cached,
+-        verify_inputs,
+-        read_ahead,
+-        ahead_shares,
+-        counts,
+-        zfinish,
+-    } = plan;
+-    if background_io == BackgroundIo::Idle {
+-        idle_io_priority();
+-    }
+-    let opened = merge_open_inputs(
+-        &dir,
+-        &inputs,
+-        &opts,
+-        verify_inputs,
+-        read_ahead,
+-        counts.as_deref(),
+-        "tier",
+-        rest,
+-    )?;
+-    let blobs: Vec<&Blob<MmapBytes>> = opened.iter().collect();
+-    let mut total = 0usize;
+-    merge_ranks(&blobs, walk_cached, rest, |_, _| {
+-        total += 1;
+-        Ok(())
+-    })?;
+-    if total == 0 {
+-        return Ok(Vec::new());
+-    }
+-    let name = format!(
+-        "pcs-{id:08}-{end_seq:016}-{}-{}.sup",
+-        hex(&lo),
+-        hi.as_deref().map(hex).unwrap_or_default()
+-    );
+-    let tmp = dir.join(format!("tier-{id:08}.tmp"));
+-    let mut em = Emitter {
+-        rest,
+-        dir: &dir,
+-        opts: &opts,
+-        sync_every,
+-        inline_max,
+-        ord_durable,
+-        index_first: vault::one_under(&dir).is_some(),
+-        pieces: vec![Piece {
+-            from: 0,
+-            to: total,
+-            lo,
+-            hi,
+-            name,
+-            tmp,
+-            bytes: announced_inputs(&dir, &inputs),
+-        }],
+-        pi: 0,
+-        r: 0,
+-        w: None,
+-        out: Vec::new(),
+-        fresh: 0,
+-        kept_keys: Vec::new(),
+-        zfinish: zfinish.clone(),
+-        syncs: 0,
+-        helpers: 0,
+-    };
+-    let mut ahead = MergeAhead::new(&blobs, read_ahead, ahead_shares, counts.clone());
+-    merge_ranks(&blobs, walk_cached, rest, |k, tied| {
+-        let mut start = 0usize;
+-        let mut live = 0u64;
+-        let mut tomb = false;
+-        for (j, &(i, rank)) in tied.iter().enumerate() {
+-            if let Some(a) = ahead.as_mut() {
+-                a.at(&blobs, i, rank);
+-            }
+-            let Some((_, exts)) = blobs[i].exts_at(rank) else {
+-                return Err(err("segment key walk: a rank the index does not have"));
+-            };
+-            if exts.iter().any(|e| e.is_tombstone()) {
+-                start = j;
+-                live = 0;
+-                tomb = true;
+-            }
+-            live += exts.iter().map(|e| u64::from(e.records())).sum::<u64>();
+-        }
+-        if live == 0 && !tomb {
+-            return em.skip();
+-        }
+-        em.key_with(k, tomb, |w| {
+-            for &(i, rank) in &tied[start..] {
+-                blobs[i]
+-                    .values_at(rank, |v| w.value(v))
+-                    .map_err(|e| err(&format!("tier read: {e}")))?;
+-            }
+-            Ok(())
+-        })
+-    })?;
+-    if let Some(c) = &counts {
+-        c.merge_syncs.fetch_add(em.syncs, AtomicOrdering::Relaxed);
+-        c.merge_helpers
+-            .fetch_add(em.helpers, AtomicOrdering::Relaxed);
+-    }
+-    let out = em.finish(total)?.names;
+-    // As `compact_run` refuses outputs written from a file that did not
+-    // read.
+-    vault::check(&dir)?;
+-    vault::persist(&dir, || Db::with_ords(&out))?;
+-    vault::sync_dir(&dir)?;
+-    Ok(out)
+-}
+-
+ impl Db {}
+ 
+ /// Where the commit thread's seal time goes. `phase_ns().1` is the sum of
+@@ -23145,7 +22954,7 @@ pub struct SealWaits {
+     pub joins: u64,
+     /// Manifests written: every publish of the live set.
+     pub publishes: u64,
+-    /// Looks at a finished merge or piece merge that found a seal between
++    /// Looks at a finished merge that found a seal between
+     /// its phases -- its segments published, their fsyncs not yet paid --
+     /// and left the merge unlanded until the seal was durable, since the
+     /// landing writes the manifest. One per look, so a merge held across
+@@ -34210,7 +34019,7 @@ impl Reader {
+ 
+     /// The writer's tables carried to `st`, a state published over the
+     /// same live memtable since this handle last read its log -- a
+-    /// seal's landing, a merge, a promotion, a piece merge -- where a
++    /// seal's landing, a merge, a promotion -- where a
+     /// handle drops them. A publish no longer carries them itself, since
+     /// the thread that publishes may not be the writer's: the forms it
+     /// published are copied into the new state by the publish
+@@ -57533,10 +57342,6 @@ struct Maint {
+     /// names its outputs instead, which is what makes the swap atomic
+     /// across a crash.
+     compacting: Vec<Merging>,
+-    /// A piece merge in flight: its inputs' names and its thread. Its
+-    /// inputs and a partition merge's are disjoint, each excluding the
+-    /// other's at its start, so the two run beside each other.
+-    tiering: Option<Compaction>,
+     /// The seals in flight, landed in the order they were handed: a seal's
+     /// WAL is retired only after its own manifest, and the manifest's
+     /// covered sequence is a maximum, so a later seal landed first would
+@@ -58004,7 +57809,6 @@ impl Maint {
+             MaintAsk::Settle => {
+                 self.join_seal(false)?;
+                 self.join_compact()?;
+-                self.join_tier()?;
+                 z_finish_wait(&self.shared);
+                 self.z_rewarm_join();
+                 self.z_join_asks();
+@@ -58026,7 +57830,6 @@ impl Maint {
+             MaintAsk::ZSettle => {
+                 self.join_seal(false)?;
+                 self.join_compact()?;
+-                self.join_tier()?;
+                 z_finish_wait(&self.shared);
+                 self.z_rewarm_join();
+                 self.z_join_asks();
+@@ -58038,9 +57841,7 @@ impl Maint {
+                 loop {
+                     self.collect();
+                     self.z_step();
+-                    let quiet = self.compacting.is_empty()
+-                        && self.tiering.is_none()
+-                        && self.sealing.is_empty();
++                    let quiet = self.compacting.is_empty() && self.sealing.is_empty();
+                     if quiet && !self.z_pending() {
+                         break;
+                     }
+@@ -58070,14 +57871,13 @@ impl Maint {
+     }
+ 
+     /// Whatever finished, landed: a seal's phase as its thread signals it,
+-    /// a merge, a piece merge. On the thread of its own, nothing else
++    /// a merge. On the thread of its own, nothing else
+     /// would; inline, the next seal or the commit that finds a seal
+     /// finished does the same through `Db::commit`.
+     fn collect(&mut self) {
+         let (readable, sealed) = self.seal_phases_due();
+         let merged = self.merge_finished();
+-        let tiered = self.tiering.as_ref().is_some_and(|(_, h)| h.is_finished());
+-        if !(readable || sealed || merged || tiered) {
++        if !(readable || sealed || merged) {
+             return;
+         }
+         // A test's hold, asked where the landings' syscalls follow.
+@@ -58095,15 +57895,12 @@ impl Maint {
+         // or replays the WAL over a whole one. The landing waits for phase
+         // D, two fsyncs at most.
+         let between = self.seal_between_phases();
+-        if between && (merged || tiered) {
++        if between && merged {
+             SealCounts::add(&self.shared.seal_counts.held_landings, 1);
+         }
+         if merged && done.is_ok() && !between {
+             done = self.join_finished();
+         }
+-        if tiered && done.is_ok() && !between {
+-            done = self.join_tier();
+-        }
+         // The merges the landed set makes due, planned here as a seal's
+         // durable landing plans them (`Options::merge_chains`), while reads
+         // are around -- the store's scan life moved since the last landing.
+@@ -58115,7 +57912,7 @@ impl Maint {
+         // plans, since merges chained through a burst ran beside its
+         // writes; a settle joins the merge in flight itself and plans
+         // nothing, as before.
+-        if (merged || tiered) && done.is_ok() && !between {
++        if merged && done.is_ok() && !between {
+             let life = self.scan_life();
+             let reads = life != self.chain_life;
+             self.chain_life = life;
+@@ -58281,7 +58078,6 @@ impl Maint {
+         // either; the seal's durable landing looks again.
+         if !(self.opts.adaptive_shape && self.opts.compact)
+             || !self.compacting.is_empty()
+-            || self.tiering.is_some()
+             || self.seal_between_phases()
+         {
+             return;
+@@ -58386,9 +58182,6 @@ impl Maint {
+         for m in self.compacting.drain(..) {
+             let _ = m.handle.join();
+         }
+-        if let Some((_, h)) = self.tiering.take() {
+-            let _ = h.join();
+-        }
+         if self.pending_on()
+             && !self.pending.is_empty()
+             && !self.shared.seal_wedged.load(AtomicOrdering::Acquire)
+@@ -58431,7 +58224,6 @@ impl Maint {
+         }
+         if !self.sealing.is_empty()
+             || !self.compacting.is_empty()
+-            || self.tiering.is_some()
+             || self.seal_between_phases()
+             || self.shared.seal_wedged.load(AtomicOrdering::Acquire)
+         {
+@@ -58516,7 +58308,6 @@ impl Maint {
+             retiring_tmps: Vec::new(),
+             spares: Vec::new(),
+             compacting: Vec::new(),
+-            tiering: None,
+             sealing: std::collections::VecDeque::new(),
+             seals_stopped: false,
+             flush_merge: false,
+@@ -58669,8 +58460,7 @@ impl Maint {
+         hi.is_none()
+     }
+ 
+-    /// Whether `name` is an input of the merge or the piece merge in
+-    /// flight. A promotion renames what it promotes, and a merge's landing
++    /// Whether `name` is an input of a merge in flight. A promotion renames what it promotes, and a merge's landing
+     /// replaces its inputs by name, so a partition promoted under a merge
+     /// survived its landing beside the outputs that replaced it: two
+     /// generations of partitions over one range, and the next merge over
+@@ -58680,10 +58470,6 @@ impl Maint {
+         self.compacting
+             .iter()
+             .any(|m| m.inputs.iter().any(|n| n == name))
+-            || self
+-                .tiering
+-                .as_ref()
+-                .is_some_and(|(inputs, _)| inputs.iter().any(|n| n == name))
+     }
+ 
+     /// A merge's writers' options (`Db::merge_segment_opts`), their arrays
+@@ -58752,8 +58538,8 @@ impl Maint {
+     /// left the queue, where the drain still has work, where the seal's
+     /// thread returned before it was readable, and where a seal handed
+     /// before the drain's is still in flight. The work is what `drain`
+-    /// does, named as it names it: a merge or a piece merge to join, and a
+-    /// level-0 piece to partition. Either merge holds a level-0 input
++    /// does, named as it names it: a merge to join, and a
++    /// level-0 piece to partition. A merge holds a level-0 input
+     /// while it runs, so the piece is what a store reaching here shows,
+     /// and the two are asked apart all the same, as the joins they are.
+     fn drain_readable(&mut self) -> Result<bool> {
+@@ -58783,7 +58569,6 @@ impl Maint {
+         }
+         if !self.sealing.front().is_some_and(|f| f.landed)
+             || !self.compacting.is_empty()
+-            || self.tiering.is_some()
+             || self.segs().iter().any(|s| s.level == 0)
+         {
+             return Ok(false);
+@@ -58994,7 +58779,7 @@ impl Maint {
+             )?));
+         }
+         self.rank_before_publish(&segs)?;
+-        self.publish_segs_with(segs, false, Some(table));
++        self.publish_segs_with(segs, Some(table));
+         self.shared.drain_steps.stamp(17);
+         // What the manifests on the device cover as this landing begins:
+         // the seal before this one's end, durable before this one landed.
+@@ -59226,7 +59011,6 @@ impl Maint {
+     fn landed_decisions(&mut self) -> Result<()> {
+         if self.opts.compact {
+             self.maybe_compact()?;
+-            self.maybe_tier()?;
+         }
+         self.chain_life = self.scan_life();
+         SealCounts::add(&self.shared.seal_counts.plans, 1);
+@@ -59249,15 +59033,11 @@ impl Maint {
+         if !(self.opts.merge_plan_idle && self.opts.merge_chains && self.opts.compact) {
+             return;
+         }
+-        // As the landing's chain: no plan while a merge or a piece merge
+-        // runs, and none while a seal is between its phases, since a
++        // As the landing's chain: no plan while a merge runs, and none while a seal is between its phases, since a
+         // promotion the plan makes publishes a manifest that would name
+         // the seal's segments before they are durable; the count is left
+         // as it was, so the next turn of the loop looks again.
+-        if self.compacting.len() >= self.merges_room()
+-            || self.tiering.is_some()
+-            || self.seal_between_phases()
+-        {
++        if self.compacting.len() >= self.merges_room() || self.seal_between_phases() {
+             return;
+         }
+         let life = self.scan_life();
+@@ -59306,7 +59086,7 @@ impl Maint {
+     }
+ 
+     fn publish_segs(&mut self, segs: Vec<std::sync::Arc<Seg>>) {
+-        self.publish_segs_with(segs, false, None)
++        self.publish_segs_with(segs, None)
+     }
+ 
+     /// What a flush does once its seal has landed: the merges in flight
+@@ -59314,7 +59094,6 @@ impl Maint {
+     /// scheduled where the flush does not partition; see `Db::flush`.
+     fn drain(&mut self) -> Result<()> {
+         self.join_compact()?;
+-        self.join_tier()?;
+         // Leave the store routed. A flush is a caller saying it has
+         // stopped writing, and what it leaves behind otherwise is a set of
+         // OVERLAPPING full-range segments -- each one costing every
+@@ -59384,7 +59163,6 @@ impl Maint {
+                 }
+             }
+             self.join_compact()?;
+-            self.join_tier()?;
+             rounds += 1;
+             if rounds > 64 {
+                 return Err(err("flush: level 0 did not drain in 64 merge rounds"));
+@@ -59406,8 +59184,7 @@ impl Maint {
+     /// and the retry finds it there, at the front once the seals before it
+     /// have landed. The published forms are carried by the publish
+     /// (`State::carry_published`), and the writer carries its own at its
+-    /// next look at the log (`Reader::rebase_tables`); with `tier`, a
+-    /// piece merge's, no partition is rewritten. Not where the landing
++    /// next look at the log (`Reader::rebase_tables`). Not where the landing
+     /// replaces the live table: a freeze files the writer's backlog first,
+     /// so every form of the state it replaces is current to the frozen
+     /// table's whole log, but a hand-off files nothing, and a form copied
+@@ -59423,7 +59200,6 @@ impl Maint {
+     fn publish_segs_with(
+         &mut self,
+         mut segs: Vec<std::sync::Arc<Seg>>,
+-        tier: bool,
+         landed: Option<&std::sync::Arc<MemTable>>,
+     ) {
+         let l0_aligned = sort_segs(&mut segs);
+@@ -59473,7 +59249,7 @@ impl Maint {
+             let layout = Db::layout_of(
+                 cur,
+                 &segs,
+-                !tier && self.opts.forms_rebase,
++                self.opts.forms_rebase,
+                 self.opts.same_blocks_from_index,
+                 &self.shared.same_blocks_asked,
+                 Some(&self.r),
+@@ -59589,126 +59365,6 @@ impl Maint {
+         }
+     }
+ 
+-    /// Start a piece merge where a partition's range holds `tier_pieces`
+-    /// aligned pieces that no partition merge holds as inputs, one range
+-    /// at a time; collect a finished one first, since the pieces it
+-    /// replaced are what the decision counts.
+-    fn maybe_tier(&mut self) -> Result<()> {
+-        let n = self.opts.tier_pieces;
+-        if n == 0 {
+-            return Ok(());
+-        }
+-        if let Some((_, h)) = &self.tiering {
+-            if !h.is_finished() {
+-                return Ok(());
+-            }
+-            self.join_tier()?;
+-        }
+-        let busy: Vec<String> = self
+-            .compacting
+-            .iter()
+-            .flat_map(|m| m.inputs.iter().cloned())
+-            .collect();
+-        let parts: Vec<Fence> = self
+-            .segs()
+-            .iter()
+-            .filter(|s| s.level > 0)
+-            .map(|s| (s.lo.clone(), s.hi.clone()))
+-            .collect();
+-        for (lo, hi) in parts {
+-            let pieces: Vec<String> = self
+-                .segs()
+-                .iter()
+-                .filter(|s| s.level == 0 && s.lo == lo && s.hi == hi && !busy.contains(&s.name))
+-                .map(|s| s.name.clone())
+-                .collect();
+-            if pieces.len() >= n {
+-                return self.start_tier(lo, hi, pieces);
+-            }
+-        }
+-        Ok(())
+-    }
+-
+-    /// `inputs` are the range's pieces oldest first, as the live set
+-    /// orders them; the output takes the newest one's covered sequence.
+-    fn start_tier(&mut self, lo: Vec<u8>, hi: Option<Vec<u8>>, inputs: Vec<String>) -> Result<()> {
+-        let end_seq = inputs
+-            .iter()
+-            .filter_map(|n| Db::name_end_seq(n))
+-            .max()
+-            .unwrap_or(self.covered_seq);
+-        let id = self.alloc_segs(1);
+-        let plan = TierPlan {
+-            dir: self.dir.clone(),
+-            inputs: inputs.clone(),
+-            id,
+-            end_seq,
+-            lo,
+-            hi,
+-            opts: self.merge_opts(),
+-            background_io: self.opts.background_io,
+-            sync_every: self.opts.seal_sync_every,
+-            inline_max: self.opts.inline_bytes,
+-            ord_durable: self.opts.ord_durable,
+-            walk_cached: self.opts.merge_walk_cached,
+-            verify_inputs: self.opts.merge_verifies_inputs,
+-            read_ahead: self.merge_window(),
+-            ahead_shares: self.opts.merge_ahead_shares,
+-            counts: Some(self.shared.clone()),
+-            zfinish: self.z_finish_plan_repicked(),
+-        };
+-        let wake = self.wake.clone();
+-        let live = self.shared.life.job();
+-        let handle = std::thread::spawn(move || {
+-            let _live = live;
+-            let out = tier_run(plan);
+-            if let Some(t) = wake {
+-                t.unpark();
+-            }
+-            out
+-        });
+-        self.tiering = Some((inputs, handle));
+-        Ok(())
+-    }
+-
+-    /// Collect a piece merge as a partition merge is collected: the
+-    /// output in for the inputs, the manifest naming it, then the inputs
+-    /// deleted; a crash on either side of the manifest leaves one
+-    /// complete set and an orphan the open sweeps.
+-    fn join_tier(&mut self) -> Result<()> {
+-        let Some((inputs, handle)) = self.tiering.take() else {
+-            return Ok(());
+-        };
+-        self.z_cancel_inputs(&inputs);
+-        let outputs = self
+-            .r
+-            .unlent(|| handle.join())
+-            .map_err(|_| err("tier thread panicked"))??;
+-        let mut merged: Vec<std::sync::Arc<Seg>> = self
+-            .segs()
+-            .iter()
+-            .filter(|seg| !inputs.contains(&seg.name))
+-            .cloned()
+-            .collect();
+-        for name in &outputs {
+-            merged.push(std::sync::Arc::new(Seg::open(
+-                &self.dir,
+-                name,
+-                self.advice_random(),
+-                self.opts.read_advice != ReadAdvice::Normal,
+-                self.opts.segment.checksums,
+-                true,
+-            )?));
+-        }
+-        self.rank_before_publish(&merged)?;
+-        self.publish_segs_with(merged, true, None);
+-        self.publish()?;
+-        for name in &inputs {
+-            self.retire_seg(name);
+-        }
+-        Ok(())
+-    }
+-
+     /// Unlink a retired segment, and the ordered index named after it when
+     /// no live segment still claims that index.
+     ///
+@@ -59812,21 +59468,7 @@ impl Maint {
+         self.join_finished()?;
+         // Level 0 is newer than the level below it, every piece of it, so
+         // a partition merge may take only a prefix of a range's pieces by
+-        // age: the pieces present when it starts. A piece merge in flight
+-        // holds some of them, and a partition merge started beside it took
+-        // the piece sealed after them and folded it under them -- the
+-        // oracle read a key's values out of order, and lost a deleted
+-        // key's older values to a tombstone the merge had dropped. So no
+-        // partition merge starts while a piece merge runs; a finished one
+-        // is collected first, since the piece it made is what the count
+-        // below sees. The other way round is safe: a partition merge's
+-        // inputs are the range's oldest pieces, so the pieces a merge
+-        // beside it takes are all newer.
+-        match &self.tiering {
+-            Some((_, h)) if h.is_finished() => self.join_tier()?,
+-            Some(_) => return Ok(()),
+-            None => {}
+-        }
++        // age: the pieces present when it starts.
+         // One selection rule for both schedulers, so they cannot drift: a
+         // range is due when it holds `l0_trigger` pieces, a piece not
+         // aligned to the live ranges selects every range it overlaps, and
+@@ -59899,7 +59541,7 @@ impl Maint {
+ 
+     /// The landing's chain and the idle plan: merges planned at `trigger`
+     /// until as many run as may (`Options::merge_parallel`) or a plan
+-    /// starts none, then a piece merge.
++    /// starts none.
+     fn plan_merges(&mut self, trigger: usize) -> Result<()> {
+         loop {
+             let before = self.compacting.len();
+@@ -59909,7 +59551,7 @@ impl Maint {
+                 break;
+             }
+         }
+-        self.maybe_tier()
++        Ok(())
+     }
+ 
+     /// The due ranges one merge takes under the landing's plan
+@@ -60452,7 +60094,7 @@ impl Maint {
+         // durable, and nothing here asks: the paths that write a manifest
+         // are held where they already hold one while a seal is between its
+         // phases, which a stopped queue is for good
+-        // (`seal_between_phases`): a merge's and a tier's landing
++        // (`seal_between_phases`): a merge's landing
+         // (`collect`, and inline the commit's look), a promotion
+         // (`shape_if_read`) and the idle plan; the writer's asks (a drain,
+         // a settle) end at `join_seal`, which answers the stopped queue
+@@ -60745,7 +60387,7 @@ impl Maint {
+     /// first by key order among equals, none while a seal or a merge is
+     /// rewriting the partitions.
+     fn z_next_spare(&self) -> Option<std::sync::Arc<Seg>> {
+-        if !self.compacting.is_empty() || self.tiering.is_some() || !self.sealing.is_empty() {
++        if !self.compacting.is_empty() || !self.sealing.is_empty() {
+             return None;
+         }
+         let mut best: Option<(f64, std::sync::Arc<Seg>)> = None;
+@@ -60929,8 +60571,7 @@ impl Maint {
+         }
+         self.z_recode_seen = seen;
+         self.z_recode_heat = heats;
+-        let rewriting =
+-            !self.compacting.is_empty() || self.tiering.is_some() || !self.sealing.is_empty();
++        let rewriting = !self.compacting.is_empty() || !self.sealing.is_empty();
+         let (Some(budget), Some(_)) = (budget, dt) else {
+             return;
+         };
+@@ -61515,8 +61156,7 @@ impl Maint {
+         }
+         self.z_conv_seen = seen;
+         self.z_conv_heat = heats;
+-        let rewriting =
+-            !self.compacting.is_empty() || self.tiering.is_some() || !self.sealing.is_empty();
++        let rewriting = !self.compacting.is_empty() || !self.sealing.is_empty();
+         let (Some(budget), Some(dt)) = (budget, dt) else {
+             return None;
+         };
+@@ -62258,7 +61898,7 @@ impl Maint {
+                 (self.state().lives, self.mem().committed_len())
+             };
+             let wrote = self.z_hot_fill_writes.replace(writes) != Some(writes);
+-            let quiet = !wrote && self.compacting.is_empty() && self.tiering.is_none();
++            let quiet = !wrote && self.compacting.is_empty();
+             // A quiet look's room with the growth share in it
+             // (`Options::zpages_hot_fill_quiet`): the share is kept for a
+             // write mix's growth, and a stretch with no writes has none to
+@@ -62680,7 +62320,7 @@ impl Maint {
+                 self.z_rewarm_due = true;
+             }
+         }
+-        let merging = !self.compacting.is_empty() || self.tiering.is_some();
++        let merging = !self.compacting.is_empty();
+         if !self.z_rewarm_due
+             || self.z_rewarm.is_some()
+             || (merging && !self.opts.zpages_rewarm_beside_merges)
+@@ -63282,9 +62922,7 @@ impl Maint {
+             census,
+             build,
+             footprint,
+-            rewriting: !self.compacting.is_empty()
+-                || self.tiering.is_some()
+-                || !self.sealing.is_empty(),
++            rewriting: !self.compacting.is_empty() || !self.sealing.is_empty(),
+         };
+         let d = self.zsel.step(&input);
+         // The buy before the crossing: the crossing made now, ahead of the
+@@ -64943,29 +64581,26 @@ impl Maint {
+             3
+         } else if !self.compacting.is_empty() {
+             4
+-        } else if self.tiering.is_some() {
+-            5
+         } else if !land && !self.sealing.is_empty() {
+-            6
++            5
+         } else if land
+             && self.opts.zpages_land_scans_far
+             && self.scans_near()
+             && !(self.opts.zpages_ahead_past_scans && self.z_land_past)
+         {
+-            7
++            6
+         } else {
+             0
+         };
+         if self.z_trace && land && self.z_land_reason.replace(held_by) != held_by {
+             eprintln!(
+-                "zland t={:.1} held_by {} due {} past_budget {} past_line {} compacting {} tiering {} sealing {} partitions {}",
++                "zland t={:.1} held_by {} due {} past_budget {} past_line {} compacting {} sealing {} partitions {}",
+                 self.z_epoch.elapsed().as_secs_f64(),
+-                ["none", "off", "under the line", "installed", "a merge", "a piece merge", "a seal", "scans near"][held_by as usize],
++                ["none", "off", "under the line", "installed", "a merge", "a seal", "scans near"][held_by as usize],
+                 self.z_land_due,
+                 self.z_past_budget,
+                 self.z_land_past,
+                 !self.compacting.is_empty(),
+-                self.tiering.is_some(),
+                 self.sealing.len(),
+                 self.segs().iter().filter(|s| s.level > 0).count(),
+             );
+@@ -65613,7 +65248,7 @@ impl Maint {
+             let (saving, vanished) = self.zsel.evidence_state();
+             let buy = self.zsel.buy_state(input.now);
+             eprintln!(
+-                "zselect t={:.2} {:?} gate {} census {} build {} sample {} event {:?} rewriting {} ops {} model {:?} e2 {:?} costs {:?} win r {}/{} s {}/{} refaults {:?} saving {:?} vanished {} theta {:.4}/{:.4} foot {}/{} gen {:x} inflight {}{}{} buy {:?}",
++                "zselect t={:.2} {:?} gate {} census {} build {} sample {} event {:?} rewriting {} ops {} model {:?} e2 {:?} costs {:?} win r {}/{} s {}/{} refaults {:?} saving {:?} vanished {} theta {:.4}/{:.4} foot {}/{} gen {:x} inflight {}{} buy {:?}",
+                 self.z_epoch.elapsed().as_secs_f64(),
+                 d.phase,
+                 d.gate,
+@@ -65639,7 +65274,6 @@ impl Maint {
+                 ev.model_records.load(AtomicOrdering::Relaxed),
+                 input.generation,
+                 u8::from(!self.compacting.is_empty()),
+-                u8::from(self.tiering.is_some()),
+                 self.sealing.len(),
+                 buy,
+             );
+@@ -66712,12 +66346,6 @@ impl Maint {
+                 return Ok(());
+             }
+         }
+-        // No piece merge runs when a partition merge starts, so the pieces
+-        // taken here are every piece of the ranges, the oldest included.
+-        debug_assert!(
+-            self.tiering.is_none(),
+-            "a partition merge started beside a piece merge"
+-        );
+         let fences = fences.map(|fs| self.cover_inputs(fs));
+         let inputs: Vec<String> = match &fences {
+             None => self.live_names(),
+diff --git a/tests/data/couplings.txt b/tests/data/couplings.txt
+index 0c784c5..1d0af9c 100644
+--- a/tests/data/couplings.txt
++++ b/tests/data/couplings.txt
+@@ -129,7 +129,6 @@ src/db.rs	Hold::open_input	vault::stream	code	1	stays	the hold opens a merge's i
+ src/db.rs	Maint::answer	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
+ src/db.rs	Maint::join_merge	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
+ src/db.rs	Maint::join_seal	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
+-src/db.rs	Maint::join_tier	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
+ src/db.rs	Maint::land_front	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
+ src/db.rs	Maint::merge_window	cipher	code	1	stays	the window a merge asks ahead of its inputs, the plain store's option or the cipher's (merge_read_ahead_cipher), chosen once a merge by whether the store has a cache
+ src/db.rs	Maint::merge_window	pager	code	1	stays	the same: whether the store has a cache, once a merge
+@@ -274,11 +273,6 @@ src/db.rs	the_forms_word_under_a_cipher_is_a_rest_and_stays_one	attn/rest word	t
+ src/db.rs	the_forms_word_under_a_cipher_is_a_rest_and_stays_one	cipher	test	4	stays	cipher_looks: the plain/cipher look words of the plumbing
+ src/db.rs	the_forms_word_under_a_cipher_is_a_rest_and_stays_one	crypt	test	3	stays	cipher_looks: the plain/cipher look words of the plumbing
+ src/db.rs	the_forms_word_under_a_cipher_is_a_rest_and_stays_one	vault::tests	test	1	stays	cipher_looks: the plain/cipher look words of the plumbing
+-src/db.rs	tier_run	MergeRest/NoRest	code	1	R4	the hold picks MergeRest: the lease
+-src/db.rs	tier_run	vault::hold	code	1	S1	vault::hold -> pin::hold; the MergeRest it picks falls at R4
+-src/db.rs	tier_walk	MergeRest/NoRest	code	1	R4	R: MergeRest
+-src/db.rs	tier_walk	vault::check	code	1	S1	vault::check -> pin::verify (R8)
+-src/db.rs	tier_walk	vault::persist	code	1	S6	a merge output's envelope
+ src/db.rs	wal_set_aside	vault::under	code	1	S6	a log's lost first sector set aside, plain stores only; the log goes behind the door at S6
+ src/db/onefile.rs	One::head_page	path out of the encryption modules	code	1	stays	the data file's head is checked by the format's CRC (block::crc32)
+ src/db/onefile.rs	One::head_sum	path out of the encryption modules	code	1	stays	the checksum of a file's first page is the format's CRC (block::crc32), one definition
+diff --git a/tests/data/door.txt b/tests/data/door.txt
+index aff3399..1557e96 100644
+--- a/tests/data/door.txt
++++ b/tests/data/door.txt
+@@ -59,7 +59,7 @@ literal	src/db.rs	thread_runq	1	/proc/thread-self/schedstat (G3: Memory)
+ literal	src/db/zfile.rs	budget_from	4	/proc meminfo, cgroup, mounts and status, read through read_budget's closure (G3: Memory)
+ # Threads, until S1.
+ thread	src/crypt.rs	*	1	a reader yields while another thread decrypts its chunk (S1: pin::)
+-thread	src/db.rs	*	117	the engine's threads, waits and sleeps (S1: pin::)
++thread	src/db.rs	*	115	the engine's threads, waits and sleeps (S1: pin::)
+ thread	src/db/pager.rs	*	9	the cache's evictor and the waits for it (R1 lets the pager spawn and wait)
+ thread	src/flatindex.rs	*	3	the writer's helper thread (S1: pin::)
+ # Code the door's build compiles out.
+diff --git a/tests/db.rs b/tests/db.rs
+index 03a1b22..468b536 100644
+--- a/tests/db.rs
++++ b/tests/db.rs
+@@ -8871,7 +8871,6 @@ fn a_key_held_by_many_pieces_counts_once_toward_a_wide_block() {
+         l0_trigger: 64,
+         scan_block_cache: true,
+         // The premise is sixteen pieces over every range, so none merge.
+-        tier_pieces: 0,
+         // What is counted is the wide form: the block stays wide.
+         forms_copy_hot_wide: false,
+         ..common::options()
+@@ -8933,7 +8932,6 @@ fn a_wide_blocks_window_stops_at_the_scans_limit() {
+         l0_trigger: 64,
+         scan_block_cache: true,
+         // Four pieces over the last range, none merged.
+-        tier_pieces: 0,
+         // The window is what is tested: the block stays wide.
+         forms_copy_hot_wide: false,
+         ..common::options()
+@@ -9508,7 +9506,6 @@ fn an_ordered_load_goes_straight_into_segments() {
+             partition_bytes: Some(256 << 10),
+             scan_block_cache: block_cache,
+             // The segments as the threshold left them, none merged.
+-            tier_pieces: 0,
+             ..common::options()
+         };
+         let mut db = Db::create(&d, opts.clone()).unwrap();
+@@ -15069,106 +15066,6 @@ fn a_burst_is_settled_by_its_backlog_only_near_a_scan() {
+     m.check(&db, "after the burst");
+ }
+ 
+-/// Pieces over one partition's range are merged into one piece beside the
+-/// partition merge, carrying their tombstones: a store that tiers and one
+-/// that does not, driven identically -- a load, then rounds of appends and
+-/// deletes each sealed with no partition merge due -- answer every key and
+-/// every scan alike, the tiering store holds fewer pieces, and a reopen of
+-/// it answers the same.
+-#[test]
+-fn pieces_merge_into_a_piece_and_carry_their_tombstones() {
+-    // Once with the partition merge out of the way, so every seal's piece
+-    // waits for the piece merge, and once with both merges due every few
+-    // seals, since a partition merge that took a piece sealed after a
+-    // piece merge's inputs folded newer values under older ones.
+-    for (tier, l0) in [(2usize, 1000usize), (2, 3)] {
+-        pieces_merge_case(tier, l0);
+-    }
+-}
+-
+-fn pieces_merge_case(tier_pieces: usize, l0_trigger: usize) {
+-    let opts = |tier: usize, l0: usize| Options {
+-        seal_bytes: 1 << 20,
+-        partition_on_flush: true,
+-        l0_trigger: l0,
+-        tier_pieces: tier,
+-        scan_block_cache: true,
+-        commit_forms: true,
+-        ..common::options()
+-    };
+-    let key = |i: u64| format!("{i:016}");
+-    let (da, dbd) = (
+-        dir(&format!("tier-a-{l0_trigger}")),
+-        dir(&format!("tier-b-{l0_trigger}")),
+-    );
+-    let mut a = Db::create(&da, opts(tier_pieces, l0_trigger)).unwrap();
+-    let mut b = Db::create(&dbd, opts(0, 1000)).unwrap();
+-    let n = 3000u64;
+-    for db in [&mut a, &mut b] {
+-        for i in 0..n {
+-            db.append(key(i).as_bytes(), format!("v0-{i}").as_bytes());
+-        }
+-        db.flush().unwrap();
+-        assert_eq!(db.levels(), (1, 0));
+-    }
+-    // The rounds' operations decided once, applied to both.
+-    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+-    let mut next = move || {
+-        x ^= x << 13;
+-        x ^= x >> 7;
+-        x ^= x << 17;
+-        x
+-    };
+-    for round in 1..=6 {
+-        let ops: Vec<(u64, bool)> = (0..400).map(|j| (next() % n, j % 5 == 0)).collect();
+-        for db in [&mut a, &mut b] {
+-            for &(k, delete) in &ops {
+-                if delete {
+-                    db.delete(key(k).as_bytes());
+-                } else {
+-                    db.append(key(k).as_bytes(), format!("v{round}-{k}").as_bytes());
+-                }
+-            }
+-            db.seal().unwrap();
+-        }
+-    }
+-    a.settle().unwrap();
+-    b.settle().unwrap();
+-    assert_eq!(b.levels(), (1, 6), "every seal left a piece");
+-    assert!(a.levels().1 < 6, "the pieces were merged: {:?}", a.levels());
+-    let opts = |tier: usize| opts(tier, l0_trigger);
+-    let scan_all = |db: &Db| {
+-        let mut out = Vec::new();
+-        db.scan(
+-            b"",
+-            usize::MAX,
+-            kv(&mut |k, v| out.push((k.to_vec(), v.to_vec()))),
+-        )
+-        .unwrap();
+-        out
+-    };
+-    let want = scan_all(&b);
+-    assert!(want.len() > n as usize, "appends kept: {}", want.len());
+-    assert_eq!(scan_all(&a), want);
+-    for i in 0..n {
+-        assert_eq!(
+-            read_vec(&a, key(i).as_bytes()),
+-            read_vec(&b, key(i).as_bytes()),
+-            "key {i}"
+-        );
+-    }
+-    drop(a);
+-    let a = Db::open(&da, opts(2)).unwrap();
+-    assert_eq!(scan_all(&a), want, "after a reopen");
+-    for i in 0..n {
+-        assert_eq!(
+-            read_vec(&a, key(i).as_bytes()),
+-            read_vec(&b, key(i).as_bytes()),
+-            "key {i} after a reopen"
+-        );
+-    }
+-}
+-
+ /// The scan snapshot carries each unsealed key's chain as a run in key
+ /// order, and a read of a run answers as a read of the chain does: a
+ /// tombstone in it cuts every older source, a chunk past a handle's
+diff --git a/tests/fences.rs b/tests/fences.rs
+index 90f0c75..bc87418 100644
+--- a/tests/fences.rs
++++ b/tests/fences.rs
+@@ -564,28 +564,26 @@ fn a_merges_first_pass_over_the_heads_writes_what_the_records_write() {
+ /// input's key again at every step without it. Two stores fed the same
+ /// operations, one each way, write the same files byte for byte, the
+ /// superblock's clock aside: through a partition merge, with keys of one
+-/// length (the first pass off the heads) and of two (off the records), and
+-/// through a piece merge, with values appended to a key across pieces and
+-/// keys deleted between them.
++/// length (the first pass off the heads) and of two (off the records), with
++/// values appended to a key across pieces and keys deleted between them.
+ #[test]
+ fn a_merges_walk_with_its_keys_kept_writes_what_a_walk_reading_every_input_writes() {
+-    // (piece merges, the partition merge's trigger, keys of two lengths)
+-    for (tier, l0, mixed) in [(0usize, 2usize, false), (0, 2, true), (2, 1000, true)] {
++    // Keys of one length, and of two.
++    for mixed in [false, true] {
+         let mut dirs = Vec::new();
+         let mut merged = Vec::new();
+         for cached in [true, false] {
+-            let d = scratch(&format!("merge-walk-{tier}-{mixed}-{cached}"));
++            let d = scratch(&format!("merge-walk-{mixed}-{cached}"));
+             let mut db = Db::create(
+                 &d,
+                 Options {
+                     seal_bytes: 32 << 10,
+                     partition_bytes: Some(32 << 10),
+-                    l0_trigger: l0,
+-                    tier_pieces: tier,
++                    l0_trigger: 2,
+                     merge_walk_cached: cached,
+                     // The scan that reads the answers below has the segment
+                     // work's loop plan a merge with none in flight
+-                    // (`Options::merge_plan_idle`), and the piece merge it
++                    // (`Options::merge_plan_idle`), and the merge it
+                     // starts lands before the close's drain or not by the
+                     // loop's timing, which the forced form's builds, turning
+                     // the loop, make a race.
+@@ -623,23 +621,12 @@ fn a_merges_walk_with_its_keys_kept_writes_what_a_walk_reading_every_input_write
+                 db.seal().unwrap();
+                 // Each round's merges joined before the next, so both
+                 // stores merge the same inputs in the same order and
+-                // allocate the same segment ids: a piece merge started at
+-                // a landing otherwise runs or not by the thread's timing.
++                // allocate the same segment ids: a merge started at a
++                // landing otherwise runs or not by the thread's timing.
+                 db.settle().unwrap();
+             }
+             let (by_heads, by_records) = db.merge_key_sources();
+-            if tier == 0 {
+-                assert!(by_heads + by_records > 0, "a partition merge ran");
+-            } else {
+-                // Each seal cut a piece over every partition; the piece
+-                // merges leave fewer.
+-                let parts = partition_fences(&d).len();
+-                assert!(
+-                    db.levels().1 < 3 * parts,
+-                    "a piece merge ran: {:?} over {parts} partitions",
+-                    db.levels()
+-                );
+-            }
++            assert!(by_heads + by_records > 0, "a partition merge ran");
+             let mut all = Vec::new();
+             db.scan(
+                 b"",
+@@ -651,22 +638,16 @@ fn a_merges_walk_with_its_keys_kept_writes_what_a_walk_reading_every_input_write
+             db.close().unwrap();
+             dirs.push(d);
+         }
+-        assert_eq!(
+-            merged[0], merged[1],
+-            "the same answers (tier {tier}, mixed {mixed})"
+-        );
++        assert_eq!(merged[0], merged[1], "the same answers (mixed {mixed})");
+         let names: Vec<Vec<String>> = dirs.iter().map(|d| seg_names(d)).collect();
+-        assert_eq!(
+-            names[0], names[1],
+-            "the same segments (tier {tier}, mixed {mixed})"
+-        );
++        assert_eq!(names[0], names[1], "the same segments (mixed {mixed})");
+         for n in &names[0] {
+             let a = std::fs::read(dirs[0].join(n)).unwrap();
+             let b = std::fs::read(dirs[1].join(n)).unwrap();
+             assert_eq!(
+                 without_the_clock(&a),
+                 without_the_clock(&b),
+-                "{n} differs between the kept keys' walk and the rescan (tier {tier}, mixed {mixed})"
++                "{n} differs between the kept keys' walk and the rescan (mixed {mixed})"
+             );
+         }
+         for d in &dirs {
+-- 
+2.43.0
+

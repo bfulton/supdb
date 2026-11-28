@@ -481,66 +481,6 @@ fn idle_io_priority() {
     }
 }
 
-/// `f` run with the calling thread's I/O priority at the idle class and the
-/// priority it had given back after, whatever `f` does: for a readahead
-/// the thread asks for beside a writer whose commits sync, so that the
-/// requests wait behind the syncs at the device and not ahead of them
-/// (`Options::zpages_hot_ask_idle`). Linux only; elsewhere `f` runs as it
-/// is.
-// The door (tests/data/door.txt): not a file: a thread's I/O class.
-#[allow(clippy::disallowed_methods)]
-fn with_idle_io<T>(f: impl FnOnce() -> T) -> T {
-    #[cfg(target_os = "linux")]
-    {
-        // SAFETY: two syscalls on this thread's own I/O priority, read and
-        // set, with no pointer passed; a failure of either is ignored on
-        // purpose, as `idle_io_priority` ignores one.
-        let before =
-            unsafe { libc::syscall(libc::SYS_ioprio_get, 1 as libc::c_int, 0 as libc::c_int) };
-        idle_io_priority();
-        let out = f();
-        if before >= 0 {
-            unsafe {
-                let _ = libc::syscall(
-                    libc::SYS_ioprio_set,
-                    1 as libc::c_int,
-                    0 as libc::c_int,
-                    before as libc::c_int,
-                );
-            }
-        }
-        out
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        f()
-    }
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod io_class_tests {
-    /// The idle class holds for the call and the thread's own priority is
-    /// given back after it, class none included.
-    #[test]
-    fn the_idle_class_is_held_for_the_call_and_given_back() {
-        let before = super::io_priority_class();
-        let inside = super::with_idle_io(super::io_priority_class);
-        assert_eq!(inside, 3, "idle inside the call");
-        assert_eq!(
-            super::io_priority_class(),
-            before,
-            "the thread's class after"
-        );
-        let twice = super::with_idle_io(|| super::with_idle_io(super::io_priority_class));
-        assert_eq!(twice, 3);
-        assert_eq!(
-            super::io_priority_class(),
-            before,
-            "given back through a nested call"
-        );
-    }
-}
-
 /// The calling thread's I/O class as the kernel reports it: 3 idle, 2 best
 /// effort, 1 real time, 0 none, which the kernel serves as best effort at
 /// the thread's nice level. Zero where the call is not had or fails.
@@ -704,9 +644,7 @@ pub enum ZPages {
     Off,
     /// Every partition has a form file, and every point read and count of a
     /// partition is answered from it. Built on demand by
-    /// `Db::zpages_settle`, attached at open, and refused beside
-    /// `writer_pins` off, since the cell it is read through is freed with
-    /// its segment under the epoch. A partition that has none -- being
+    /// `Db::zpages_settle` and attached at open. A partition that has none -- being
     /// built, declined, damaged -- is read from the raw form and counted.
     /// Scans of a covered partition are walked over the raw form, and
     /// counted, so a form file's mapping is advised `MADV_RANDOM` in every
@@ -802,10 +740,6 @@ pub struct ZCounts {
     /// that seek them, and those submitted (`OrdIndex::willneed_heads`).
     pub head_asks: u64,
     pub head_submitted: u64,
-    /// Block-boundary keys the block cache read off an ordered index's top
-    /// level, in memory, where it read a record before
-    /// (`Options::boundary_keys_from_top`).
-    pub top_keys: u64,
     /// Piece runs whose directory words a block's build asked for ahead of
     /// its record asks, and those submitted (`Blob::willneed_dir`).
     pub dir_willneeds: u64,
@@ -1006,8 +940,8 @@ pub struct ZCounts {
     /// (`Options::zpages_cross_asks_raw`).
     pub cross_raw_asks: u64,
     /// Crossings made at the selector's buy, the land look not having
-    /// found the store past its line by then
-    /// (`Options::zpages_buy_crosses`): one a store at most.
+    /// found the store past its line by then:
+    /// one a store at most.
     pub buy_crosses: u64,
     /// Served partitions whose ordered index was dropped a second time
     /// (`Options::zpages_drop_again`), and the bytes of those indexes the
@@ -1172,7 +1106,7 @@ pub struct ZCounts {
     pub hot_asks: u64,
     pub hot_dropped: u64,
     /// Its asks for a raw partition's form file pages ahead of the way back
-    /// (`Options::zpages_hot_back_ask`), and the backs taken at the wait's
+    /// (`Maint::z_hot_back_or_ask`), and the backs taken at the wait's
     /// end with the pages short of the share.
     pub hot_back_asks: u64,
     pub hot_back_waited: u64,
@@ -1565,24 +1499,6 @@ pub struct Options {
     /// the records alone: `supdb-cipherautoaheadflat`.
     #[doc(hidden)]
     pub merge_ahead_shares: bool,
-    /// A merge's writer syncs its output behind it every this many bytes
-    /// (`SegmentOptions::sync_ahead` for the merge's writers alone), zero
-    /// for the segment's own. The writer's hint moves a piece to the
-    /// device and only an fsync makes the device flush its write-back
-    /// cache, so between two of the merge's syncs the cache fills with
-    /// its output and the next commit's fdatasync flushes it: through the
-    /// scrambled E mix at three million keys in core, beside the merges
-    /// of the scrambled write mixes' debt, the commits' fdatasync took
-    /// 2.85 ms where the unscrambled E's took 0.81, a third of them past
-    /// 3 ms, with the merges' helpers syncing 8 MB every 20 ms beside them
-    /// (`docs/engine.md`). A megabyte made seven times the merges' syncs
-    /// and moved the scrambled E's commits nothing in two sittings (638
-    /// ms against 631, 520 against 597), while the lag sweep at three
-    /// million keys read 12% worse by its weighted sum in both reps, the
-    /// merges paying the bursts down slower for the syncs: refuted, so
-    /// zero, the segment's own, is the default and `supdb-mergesync1m` is
-    /// the arm.
-    pub merge_sync_ahead: u64,
     /// I/O priority of the seal and merge threads.
     pub background_io: BackgroundIo,
     /// Have the segment writer fdatasync every this many bytes as it
@@ -1608,17 +1524,6 @@ pub struct Options {
     /// cache, which caches partition blocks, had nothing to hold. `false`
     /// is that shape, kept as an arm.
     pub flush_schedules: bool,
-    /// EXPERIMENT: the writer pins its slot in the reader table and holds
-    /// the state for the length of each of its operations, as a handle
-    /// does for each read. Nothing needs it while the writer is the only
-    /// thread that publishes; it is what lets another thread publish
-    /// without freeing or swapping a state under the writer. `false` is
-    /// the shape before it, kept to price it, and a store refuses it
-    /// beside another publisher -- `publish_in_background` or
-    /// `snapshot_keeper` -- since the segment work would free a state the
-    /// writer is reading, and under a cipher (`Encryption::Cipher`), whose
-    /// cache gives back the pages of a file no pinned reader holds.
-    pub writer_pins: bool,
     /// EXPERIMENT: the pin is a plain store and a load, and the sweep
     /// that frees fences for it, once, through `membarrier` (`Readers`);
     /// off, every pin fences -- a sequentially consistent store of the
@@ -1655,7 +1560,7 @@ pub struct Options {
     /// load of this field and one branch not taken. `Always` is the arm
     /// that prices the form (`supdb-nocachezpages`): a point read and a
     /// count of a partition is answered from its form file, a scan of one
-    /// is not. Refused beside `writer_pins` off.
+    /// is not.
     pub zpages: ZPages,
     /// The record bytes below which `ZPages::Always` declines a partition
     /// and writes no file. A test's: it lowers the floor to build form files
@@ -1755,15 +1660,6 @@ pub struct Options {
     /// `memo_misses`). `supdb-nocachezpagesnomemo` is the arm with it off.
     #[doc(hidden)]
     pub zpages_memo: bool,
-    /// The memo's slot for a group by a Fibonacci hash of the group's
-    /// number and the form file's identity (`zfile::Memo::slot`), over
-    /// every slot. Off is the group's number plus a multiple of the
-    /// identity, the shape before: a page's groups take sixteen numbers and
-    /// the shipped cut puts about four groups on a page, so a form file's
-    /// groups reached a quarter of the slots and pages 256 apart collided.
-    /// `supdb-cache64tofitautozpagesmemolinear` is the arm.
-    #[doc(hidden)]
-    pub zpages_memo_hash: bool,
     /// A partition served raw files a written
     /// key the same way, under the block the ordered index's top level
     /// names (`OrdIndex::floor_stride`, a sample every block's first rank)
@@ -1816,53 +1712,13 @@ pub struct Options {
     /// `supdb-copythree` and `supdb-ingestcopythree`.
     #[doc(hidden)]
     pub copy_packed: bool,
-    /// A verified page of a form file is read with its directory trusted
-    /// (`zpages::view_trusted`, `ZFile::view`), and a read takes a page's
-    /// view once, for the group it wants and the open of it. The checked
-    /// view (`view_checked`) re-made the directory's cross-checks at every
-    /// group open, two or three times a group between the view that found
-    /// the group, the view the open took and a miss's decode: 8.5% of the E
-    /// mix's time and 15% of D's on the main thread at five million keys
-    /// under 640 MiB, beside the decode's 27%; by callgrind the views are
-    /// 437 instructions of a point read's 5,315 checked and 144 trusted.
-    /// What those checks catch on a page a first decode has passed is a
-    /// directory changed under the mapping since, which the decode's length
-    /// check or the record parse catches where they would catch it by
-    /// chance too, and the page leaves service there as before. Off is
-    /// every view checked, the shape before;
-    /// `supdb-cache64tofitautozpagescheckedviews` and the forced
-    /// `supdb-nocachezpagescheckedviews` are the arms.
-    #[doc(hidden)]
-    pub zpages_trusted_views: bool,
-    /// The decoded bytes a handle's memo of groups holds at most
-    /// (`zfile::ZMemo`), its slots scaled with it: eight mebibytes as
-    /// shipped, which E's Zipfian head outgrows at five million keys under
-    /// 640 MiB (a 42% hit rate over 2.4 asks a scan, the block read through
-    /// one cursor). A larger memo trades the page cache a bound leaves the
-    /// form files for decodes saved: by count, sixteen mebibytes decode 8%
-    /// fewer groups in E and 12% fewer in C, thirty-two 14% and 16% fewer,
-    /// four 5.5% and 12% more, with the point reads' major faults level.
-    /// Paired, none of the three moves E or C for the better: sixteen reads
-    /// D slower in both orders, thirty-two reads C a tenth slower in both,
-    /// and four reads E slower in both -- the memo pays for the groups that
-    /// come back while still warm in the last-level cache, the Zipfian
-    /// head's, and a hit on a cold group costs the walk its lines from
-    /// memory, about what the decode would have. Eight is at the knee for
-    /// the suite's shape; `supdb-cache64tofitautozpagesmemo4`, `...memo16`
-    /// and `...memo32` are the arms, paired against the default by
-    /// `bench/scripts/pair.sh supdb-cache64tofitautozpages
-    /// supdb-cache64tofitautozpagesmemo4 5000000 --reps 5 --bound 671088640
-    /// --passes read,read-threaded,scan,scan-threaded,mixes --ops-div 10` and
-    /// the same with the others, at `89e309d`.
-    #[doc(hidden)]
-    pub zpages_memo_bytes: usize,
     /// EXPERIMENT: a handle's memo keeps its decoded groups in the cells of
     /// a slab of its own, one block mapped by the engine and unmapped when
     /// the handle drops (`blocks::Slab`, `zfile::memo_cell_bytes`), each
     /// cell the bytes a group is cut at and the decoder's room past them.
     /// From the allocator a group's buffer is a chunk of its own in whole
-    /// pages, 4 KB for a group of two, so a memo budgeted at
-    /// `zpages_memo_bytes`, which counts the groups' bytes, held twice
+    /// pages, 4 KB for a group of two, so a memo budgeted at eight
+    /// mebibytes (`zfile::ZMEMO_BYTES`), which counts the groups' bytes, held twice
     /// that: a thread reading through the block form held 18 MB at its
     /// most at six hundred thousand keys, by an allocator that counts by
     /// thread (`tests/alloc_peaks.rs`), and when the thread ended its
@@ -1874,70 +1730,6 @@ pub struct Options {
     /// `supdb-zmemoslab` turns it on.
     #[doc(hidden)]
     pub zpages_memo_slab: bool,
-    /// EXPERIMENT: a verified page's group asked of the handle's memo before
-    /// any view of the page, the memo's entry carrying the group's first
-    /// record and count, so a hit reads nothing of the page
-    /// (`ZFile::open_group`). Off, the memo is asked after the view, which
-    /// says whether the group is compressed, the order the shape before
-    /// had. Paired on with the trusted views in four sittings of two
-    /// pairings at five million keys under 640 MiB, the pair read 1-4%
-    /// slower in time on every mix, in 44 of 72 pairs, for 2-6% fewer
-    /// instructions by callgrind: a cost the count does not show, read as
-    /// the memo slot's miss serialized ahead of the page's where the view's
-    /// work had overlapped them, and not resolved, since this guest has no
-    /// cycle counters. Off; `supdb-cache64tofitautozpagesmemofirst` is the
-    /// arm.
-    #[doc(hidden)]
-    pub zpages_memo_first: bool,
-    /// EXPERIMENT: a form file's fence searched through a tree over the
-    /// entries' words (`zpages::ZFence::index`, built at the attach): a
-    /// balanced tree over the entries in key order laid out breadth first,
-    /// one word a level, the line three levels down asked for before it is
-    /// read, and the whole key compared only where entries tie on the word.
-    /// Built for the fence's search, a twentieth of the E mix's thread at
-    /// five million keys under 640 MiB, read as a binary search whose every
-    /// probe below the top missed on a line of the offsets and a line of
-    /// the keys. Profiled arm against arm, the tree's search took more of
-    /// the thread, not less (4.2% against 3.4%), and the pairing read level
-    /// everywhere: that store's fences are nineteen of some 4,900 entries,
-    /// a hundred kilobytes each and in the second-level cache for the
-    /// partitions a Zipfian reads, so the search was never miss-bound and
-    /// the tree's prefetches, bounds and word compares are instructions
-    /// added to a search that had none to lose. Off;
-    /// `supdb-cache64tofitautozpagesfencetree` is the arm, for a store
-    /// whose fence does not fit a cache -- one partition of millions of
-    /// pages -- where the tree's reading of one line a level would count.
-    /// Twelve bytes an entry beside the fence's sixteen and the keys.
-    #[doc(hidden)]
-    pub zpages_fence_tree: bool,
-    /// A form file's fence searched over the entries' words laid flat
-    /// (`zpages::ZFence::index_words`, built at the attach), by a binary
-    /// search whose every step moves by arithmetic on the compare and not
-    /// by a branch, and the whole key compared only where entries tie on
-    /// the word. The search over the keys (the shape before) read a line
-    /// of the offsets and a line of the key blob a probe and mispredicted
-    /// half its probes, thirteen a search over a partition's fence of
-    /// some five thousand entries: at ten million keys under 1.25 GiB it
-    /// was 7% of ycsb-E's thread, 5% of C's and 8% of D's, a search a scan
-    /// and one or more a point read (`docs/engine.md`); the tree over the
-    /// words (`zpages_fence_tree`) took more, since a search of instructions
-    /// and cache hits had no misses for a tree to save. Eight bytes an
-    /// entry. On; `supdb-fencekeys` is the shape before. Where the tree is
-    /// asked for it is built instead.
-    #[doc(hidden)]
-    pub zpages_fence_words: bool,
-    /// A group's decode asks for the line of the memo entry its put will
-    /// displace before it begins (`zfile::Memo::prefetch_victim`): the put
-    /// tries the displaced group's `Arc` for its last reference, a load of
-    /// a line last touched when that entry was made, thousands of decodes
-    /// ago, and a cold miss a decode -- `Memo::recycle` was 2.9% of the E
-    /// mix's thread at five million keys under 640 MiB, on no instruction
-    /// worth the name. Profiled arm against arm the recycle's samples go
-    /// from 2.0% of the thread to 0.25%, the miss gone; paired, the
-    /// memo-heavy mixes read 3-6% for the hint in two thirds of the pairs
-    /// and no cell against it, inside the band. On;
-    /// `supdb-cache64tofitautozpagesmemonoahead` is the shape before.
-    pub zpages_memo_ahead: bool,
     /// EXPERIMENT: a point read's first touch of a block-coded group of a
     /// verified page decodes the group into the read's own buffer only as
     /// far as the walk for its key reads (`zpages::seek_group_partly`,
@@ -1947,8 +1739,9 @@ pub struct Options {
     /// of the memo decoded its group whole, into a buffer of the memo's
     /// last written thousands of decodes ago, and displaced a group that
     /// may have been read again -- and a store larger than its caches
-    /// reads most of its groups once. `supdb-zpointwhole` is the whole
-    /// decode into the memo at every miss.
+    /// reads most of its groups once. A test's seam off: the whole decode
+    /// into the memo at every miss, the shape before.
+    #[doc(hidden)]
     pub zpages_point_part: bool,
     /// EXPERIMENT: a handle keeps where the keys it read through the memo
     /// lie -- the form file, the page, the group and the record's offset,
@@ -1981,29 +1774,6 @@ pub struct Options {
     /// default.
     #[doc(hidden)]
     pub zpages_filter_ahead: bool,
-    /// EXPERIMENT: a walk's first touch of a group through a form file is
-    /// decoded into its cursor's own buffer and put nowhere, and the
-    /// handle's memo takes a group at its second touch while the first's
-    /// tag stands (`zfile::Memo::admit`), the rule a point read's first
-    /// touch has (`zpages_point_part`). Every open of a group the memo did
-    /// not hold decoded it into a buffer of the memo's and displaced
-    /// another, so scans that read their groups once turned the memo's
-    /// slots over under the scans that start where others did.
-    /// `supdb-zscanputs` puts every decode of a walk in the memo.
-    pub zpages_scan_admit: bool,
-    /// The bulk walk through a form file (`zfile::ZFile::scan_at`, what a
-    /// scan of a partition with no unsealed key over it takes) gives a
-    /// group's first touch the rule a cursor's has (`zpages_scan_admit`):
-    /// decoded into the thread's own buffer and put nowhere, the memo
-    /// taking a group at its second touch while the first's tag stands.
-    /// The walk put every decode in the memo: a buffer of the memo's
-    /// written thousands of decodes before, the group's `Arc` allocated
-    /// and the displaced group's freed, for groups a scan over a store
-    /// larger than the memo reads once, and the decoder's hottest
-    /// instructions in a profile of the threaded scans at ten million keys
-    /// under 1.25 GiB were its stores into that buffer.
-    /// `supdb-zbulkmemo` memoises every decode, the shape before.
-    pub zpages_bulk_admit: bool,
     /// The bulk walk asks for the head of the next entry's page at the
     /// last group of a page it walks on past (`zfile::ZFile::ask_next_group`),
     /// the cursor's ask (`zpages_group_ahead`) on the path the cursor's was
@@ -2017,16 +1787,6 @@ pub struct Options {
     /// bytes following the one being walked, which the core's prefetcher
     /// already fetches. `supdb-zbulkaheadwithin` is the arm.
     pub zpages_bulk_ahead_within: bool,
-    /// The bulk walk takes the fence's next entry where it ran to the end
-    /// of one, and asks the memo for a group once: the entry after a page's
-    /// last record is the next one in the fence, found before by a binary
-    /// search over the fence's first ranks at every page, and a group the
-    /// memo was just found not to hold (`ZMemo::holds`) was asked for again
-    /// at its open. The search's dependent loads were a sixth of the walk's
-    /// own time in a profile of the threaded scans at ten million keys under
-    /// 1.25 GiB. `supdb-zbulksearch` searches and asks twice, the shape
-    /// before.
-    pub zpages_bulk_steps: bool,
     /// EXPERIMENT: the block path's cursor over a form file
     /// (`zfile::ZCursor`) steps the fence to the next entry where its walk
     /// ran off the end of one, as the bulk walk does (`zpages_bulk_steps`):
@@ -2055,77 +1815,6 @@ pub struct Options {
     /// 1.5 GiB. Off; `supdb-zsparsestep` is the arm.
     #[doc(hidden)]
     pub zpages_stride_step_direct: bool,
-    /// EXPERIMENT: the bulk walk's own decode of the group it ends inside
-    /// -- a first touch, decoded into the thread's buffer
-    /// (`zpages_bulk_admit`) -- goes only as far as the records it reads,
-    /// and on a step at a time where the guess fell short
-    /// (`zfile::ZFile::walk_last_part`), as a cursor's last group does
-    /// (`zpages_walk_part`). It fired four and a half million times in a
-    /// pairing at ten million keys under 1.25 GiB and read the
-    /// single-thread scan 0.99x in two sittings and the threaded scans
-    /// 1.01-1.05x, under what the pairing resolves: it decodes less and
-    /// asks whether each record lies whole, so the count is no verdict.
-    /// Off; `supdb-zbulkpart` is the arm.
-    pub zpages_bulk_part: bool,
-    /// EXPERIMENT: a walk's own decode of a group through a form file -- a
-    /// first touch under `zpages_scan_admit`, any under
-    /// `zpages_walk_owns_decodes` -- goes only as far as the walk reads.
-    /// Where the walk wants fewer records of the group than it holds, the
-    /// decode is begun and taken to their share of the group's bytes and a
-    /// record more (`zpages::open_group_partly`), and on from there where
-    /// a record the walk reaches is not decoded yet
-    /// (`zpages::decode_group_more`); the group the walk reads to its end
-    /// is decoded whole in one call, as before. A scan's last group is read
-    /// half way at the mean and was decoded to its end, by a decoder that
-    /// is sequential and whose cost is its tokens. For a page already
-    /// verified, as the point read's partial decode is
-    /// (`zpages_point_part`), for the engine's own decoder, and for a cursor that holds its page's view
-    /// across the page's groups (`zpages_cursor_view`).
-    /// `supdb-zwalkwhole` decodes every group a walk opens whole.
-    pub zpages_walk_part: bool,
-    /// EXPERIMENT: the block path's cursor over a form file
-    /// (`zfile::ZCursor`) keeps the page's view across the page's groups,
-    /// and where `zpages_memo_first` asks the memo before any view it builds
-    /// none for a group the memo holds: a view was built at every open --
-    /// the header parsed and checked, the directory's keys walked -- and
-    /// twice more where the cursor was placed by rank, for a page the cursor
-    /// had the view of already, a tenth of a covered scan's time beside the
-    /// decodes in E at ten million keys under 1.25 GiB; paired in the row's
-    /// shape the views over the row fell by half and E read 1.07x in both
-    /// reps (`docs/engine.md`). Off is a view an open, the shape before;
-    /// `supdb-zviewperopen` is the arm.
-    pub zpages_cursor_view: bool,
-    /// EXPERIMENT: at a group's open the cursor asks for the lines of the
-    /// group the walk reaches next -- the next group of the page by the
-    /// directory, else the first `zfile::ZGROUP_AHEAD` bytes of the next
-    /// entry's page, its header, directory and the start of its first
-    /// group -- so the decode after finds its input in the cache: the
-    /// decoder's copy of its compressed input took half the decode's
-    /// samples in E's covered scans, the input's lines cold at every
-    /// group, where a group's walk is lead enough to bring the next's;
-    /// paired in the row's shape E read 1.21x in both reps
-    /// (`docs/engine.md`). Off asks for nothing; `supdb-znogroupahead` is
-    /// the arm.
-    pub zpages_group_ahead: bool,
-    /// A block's reads of its covered partition through one cursor
-    /// (`PartReader`, `zfile::ZCursor`): a build or a walk reads the
-    /// records between the overlay's keys, each key's cut where the walk
-    /// stops at it or where the cursor moved to it from the group it holds
-    /// stands (`ZCursor::skip_to`), and the record an overlay key replaces
-    /// from the cursor standing on it, so a block opens each group it
-    /// crosses once; the cuts of its memtable keys are left to it
-    /// (`SnapBounds::cuts_of` and `BuildCtx::filed_cuts` resolve nothing
-    /// under it). Off is the shape before: a cursor opened for every run
-    /// between two keys (`Reader::cache_scan`), a seek from the fence for
-    /// every cut (`cache_cut`, the cuts of a block's snapshot keys taken by
-    /// the first build and the filed keys' by each) and a read by rank for
-    /// every replaced record (`cache_values`), each opening the key's group
-    /// again -- on the E mix's main thread at five million keys under
-    /// 640 MiB the cuts alone were 5.9%, and the builds' walks and the
-    /// replaced records' reads opened a group a run and a key besides.
-    /// `supdb-cache64tofitautozpagesperrun` is the arm.
-    #[doc(hidden)]
-    pub zpages_block_cursor: bool,
     /// A scan's blocks over a covered partition read through one cursor
     /// held across the blocks the scan walks in that partition
     /// (`PartReader`): the clean runs, the sparse blocks' runs between
@@ -2140,7 +1829,8 @@ pub struct Options {
     /// crossed a sparse block in two of three and placed 2.5 cursors or
     /// dispatches, 66,000 for 26,000 scans, and opened 7.5 groups where it
     /// spans 2.7 -- the decode of the groups opened twice was a tenth of
-    /// its thread. `supdb-blockcursors` is the arm.
+    /// its thread. On; off is a test's seam, for counting a scan's
+    /// dispatches a block (`tests/zpages.rs`).
     #[doc(hidden)]
     pub zpages_scan_cursor: bool,
     /// EXPERIMENT: a scan's seek of a covered partition, and the cut where
@@ -2203,35 +1893,6 @@ pub struct Options {
     /// reads ahead of its walk but the ask (`zfile::ZFile::attach`).
     #[doc(hidden)]
     pub zpages_scan_prefetch: bool,
-    /// The overlay walk of a covered partition (`scan_partitions`) through
-    /// a cursor that keeps its group and position across the unsealed keys
-    /// it meets (`zfile::ZCursor::walk_until`): the cut at an unsealed key
-    /// is a forward walk from where the cursor stands and the emit's
-    /// values are the record under it, one group open a group crossed.
-    /// Off, the walk is cut by rank as it first was: a seek, a fresh walk
-    /// and a values read at every unsealed key, each opening the group
-    /// again, which at the E mix's hot head of unsealed keys was most of a
-    /// scan's time. `supdb-nocachezpagesrankwalk` is that arm.
-    #[doc(hidden)]
-    pub zpages_walk_cursor: bool,
-    /// The block cache's reads of a covered partition through its form file
-    /// while the gate serves the form: a block's merged form is built from
-    /// the form file's records, the walks between a form's keys and over a
-    /// clean block go through it, and a block's boundary keys, the cuts of
-    /// the unsealed keys and the block a written key belongs to are
-    /// answered by its fence and one group (`Reader::cache_scan`,
-    /// `cache_values`, `cache_cut`, `cache_seek_exact`, `cache_key_at`),
-    /// so that with the cache on no path of the store touches the raw
-    /// records under the bound but a piece's side of a join and a record
-    /// no page holds. Off, the cache's machinery reads the raw records
-    /// through the door whatever the gate says: its scans dragged the raw
-    /// records through the page cache and evicted the form the point reads
-    /// needed, 0.21 faults a read in the C mix against 0.001 under the
-    /// controller's arm without the cache (`docs/engine.md`), which is why
-    /// a second form may sit beside the records only when the other paths
-    /// never touch them. `supdb-cache64tofitautozpagesraw` is that arm.
-    #[doc(hidden)]
-    pub zpages_block_cache: bool,
     /// EXPERIMENT: under the form file, a block that reads have walked
     /// `promote_entries` entries' worth is held as a merged copy in place
     /// of its form, a clean block included, with the copy the block's one
@@ -2413,36 +2074,6 @@ pub struct Options {
     /// On; `supdb-znocrossraw` asks for the form files alone.
     #[doc(hidden)]
     pub zpages_cross_asks_raw: bool,
-    /// The selector's first buy makes the crossing where the
-    /// land look has not (`Maint::z_cross`),
-    /// before the buy attaches anything. The crossing is what turns the
-    /// partitions built ahead under the line -- records kept, form files
-    /// dropped as they were written -- into what the form's install
-    /// needs, the records dropped and the files asked back, and it runs
-    /// where the land look's model reads the store past the line to
-    /// enter. The selector buys by its own rule, on what the reads
-    /// measured or on the prediction priced with the reading's costs,
-    /// and a store whose model sits at that line is bought under it: at
-    /// ten million keys under 1.25 GiB the model reads 0.133 faults a
-    /// read at the load's end and the line was crossed half a second
-    /// before the buy, and with thirty megabytes less in the process
-    /// (`supdb-jobsmapped`) it reads 0.121-0.124, the selector suspected,
-    /// read its files and bought in a third of a second, and the land
-    /// look crossed a quarter second after the attach, where it found
-    /// five partitions without a form file and none of the twenty-four
-    /// attached to swap. Their files, dropped at their builds, came in
-    /// through the warm job one at a time and through the reads' own
-    /// faults, 0.06 major faults a read against 0.005 and the one-thread
-    /// read pass at 255,000 reads a second against 980,000 in the slow
-    /// shape (`SUPDB_ZPAGES_TRACE=1 SUPDB_LAG_MARK=1 bench/scripts/pair.sh
-    /// supdb-jobsmapped supdb 10000000 --bound 1342177280 --reps 2
-    /// --ops-div 10 --passes load,read,read-threaded`, at `ca2306e`). A
-    /// buy is the selector's own word that the store is past the line,
-    /// whatever the look's model reads. Counted
-    /// (`ZCounts::buy_crosses`). On; `supdb-nobuycross` leaves the
-    /// crossing to the look.
-    #[doc(hidden)]
-    pub zpages_buy_crosses: bool,
     /// The drop of a served partition's ordered index from the
     /// page cache (`zpages_drop_raw`) is made again a second later, for the
     /// pages that were dirty at the first. The index is written unsynced
@@ -2940,38 +2571,8 @@ pub struct Options {
     /// 598k-699k ops/s; at thirty thousand, 470 blocks, 588k-635k against
     /// 529k-772k; at a hundred thousand, 1,560 blocks, 702k-773k against
     /// 682k-758k. A test that wants the builder on a small store sets 0.
+    #[doc(hidden)]
     pub scan_cache_ahead_min_blocks: usize,
-    /// The builder ahead starts while the store is out of core too -- the
-    /// controller's gate away from the raw form -- for the partitions
-    /// whose pages the cache holds (`ahead_resident_pct`). Off, it starts
-    /// in core alone, the shape before: a burst out of core dirties every
-    /// block of the store, and the builder built every one of them from
-    /// partition pages the bound had pushed out, for scans that read a few
-    /// of them -- at ten million keys under 1.25 GiB the ten-percent lag
-    /// pass took 69,000-83,000 major faults with the builder and 31,000
-    /// without, and the scanning thread paid its install of the forms
-    /// besides. That is the shape the residency gate is for; where the
-    /// pages are in memory the builder's work is what it is in core, and
-    /// at ten million keys under 1.25 GiB E, the one mix that scans, had
-    /// built its whole block cache inside its own window, 137,000 forms:
-    /// with the builder it found 100,000 of them built on the builder's
-    /// thread and read 1.07-1.10x in two sittings (`docs/engine.md`). On;
-    /// `supdb-aheadincore` and `supdb-ingestaheadincore` start it in core
-    /// alone.
-    pub ahead_out_of_core: bool,
-    /// The share of a partition's pages, percent, the page cache must hold
-    /// for the builder ahead to build its blocks: the form file's where
-    /// one serves, else the record region's, read by `mincore` at the
-    /// builder's turn to the partition (the test's seam
-    /// `ZInject::set_records_resident` stands in for the kernel). A build
-    /// reads every block's records, and out of core a partition the bound
-    /// has pushed out is read from the device, a round trip a page, for
-    /// scans that read a few of its blocks -- the shape that refuted the
-    /// builder out of core (`ahead_out_of_core`); a partition in memory is
-    /// built from memory. A partition under the share is left to the scans
-    /// that want its blocks, counted (`Db::ahead_cold`). Zero builds
-    /// whatever the cache holds; `supdb-aheadcold` is that arm.
-    pub ahead_resident_pct: u32,
     /// Out of core the builder ahead starts only once this many scans have
     /// been made over the state it would build for; in core it starts at
     /// the first, as before. Its forms repay their build through the
@@ -2984,7 +2585,8 @@ pub struct Options {
     /// while E, 1.6 million scans over one state, read 1.07-1.10x. A state
     /// scanned a hundred thousand times is one being scanned, and the
     /// builder's bet is placed where the scans that pay it are
-    /// (`docs/engine.md`). `supdb-aheadeager` starts it at the first scan.
+    /// (`docs/engine.md`). A test sets zero to start it at the first scan.
+    #[doc(hidden)]
     pub ahead_out_of_core_scans: u64,
     /// In core the builder ahead starts at a scan once the scans over the
     /// state number its blocks over this: by then the scans have walked
@@ -3001,9 +2603,8 @@ pub struct Options {
     /// the builder moved no lag pass either way, and what it buys is E,
     /// a hundred thousand scans over one state and 1.22x at a million
     /// keys (`docs/engine.md`). Out of core `ahead_out_of_core_scans` is
-    /// the count, and a commit that starts the builder starts it as
-    /// before. Zero starts it at a state's first scan;
-    /// `supdb-aheadfirst` is that arm.
+    /// the count. Zero starts it at a state's first scan, a seam the tests
+    /// start the builder with.
     #[doc(hidden)]
     pub ahead_in_core_scans_div: u64,
     /// EXPERIMENT: the range-read structure written at ingest. The writer
@@ -3085,46 +2686,6 @@ pub struct Options {
     /// into the block it overlays: adopting saves the sort and buys that
     /// list. See the sweep in the pull request for where the two cross.
     pub snapshot_adopt_behind: usize,
-    /// EXPERIMENT: the scan snapshot carries each unsealed key's chain,
-    /// copied in key order when the snapshot is built, so a read of an
-    /// overlaid key streams the copy instead of chasing the memtable's
-    /// entry, chain and value; and a block those runs cover -- three
-    /// quarters of its keys or more, counting every source's run over
-    /// it -- is walked on a read's first touch rather than copied,
-    /// since every partition record under such a run is masked by its
-    /// update's tombstone and the copy would be a copy of the run, and
-    /// copied on its second, since a block read over and over wants
-    /// the copy.
-    /// `docs/engine.md` has the pricing: on the lag sweep's last point at
-    /// ten thousand keys the handle passes read 8.0 µs a scan against
-    /// 9.7 without, level at thirty thousand where the pieces' keys are
-    /// read per window either way, and the writer's own pass reads
-    /// slower by the copy, which lands in the first scan after a burst
-    /// -- at ten thousand keys 1.5 ms over ten thousand chains, half the
-    /// pass. Off, and `supdb-runs` prices it; `snapshot_keeper` pays the
-    /// copy at the commit instead, on a thread of the store's own, and
-    /// is the write-time structure this is the read half of.
-    pub snapshot_runs: bool,
-    /// EXPERIMENT: the run keeper, a thread of the store's own at idle
-    /// priority that keeps the published scan snapshot current to the
-    /// commits. Polling them once a scan has happened over the store,
-    /// it appends the batches' keys and runs to the snapshot's shared
-    /// arena and publishes the extended version, so the first scan
-    /// after a burst adopts a snapshot that has the burst instead of
-    /// sorting it and copying its runs -- the copy that landed in the
-    /// writer's first scan under `snapshot_runs` alone, or inline at
-    /// each commit where the forms are maintained there. It carries the
-    /// snapshot across a seal, the live entries becoming frozen ones at
-    /// the freeze and leaving when the seal lands, and across a merge
-    /// unchanged. Off, and `supdb-keeper` prices it beside `supdb-runs`;
-    /// `docs/engine.md` has the figures.
-    pub snapshot_keeper: bool,
-    /// EXPERIMENT: how far past the last scan over the store the keeper
-    /// follows the writes, as a percentage of the store's sealed keys,
-    /// before it waits for a scan: its copy is a copy of every value
-    /// written, and a load with no read in sight is not worth doubling
-    /// in memory. Zero follows every write.
-    pub snapshot_keeper_recent_pct: usize,
     /// EXPERIMENT: entries reads must have taken from a block before the
     /// store holds it a second way, as a merged copy beside the cheap
     /// form, so that the reads ask for the shape rather than the writes
@@ -3169,40 +2730,6 @@ pub struct Options {
     /// decoded four groups each from starts half of which a scan had
     /// started at before (`docs/engine.md`).
     pub promote_starts: u32,
-    /// EXPERIMENT: unsealed entries written since the last builder that
-    /// start another from a commit, rather than waiting for a scan to
-    /// ask. The builder organises what the writes left -- a snapshot of
-    /// the unsealed keys and a form for every block they overlay -- and
-    /// that work is what the first read after a write burst pays for
-    /// today: measured on the lag sweep at a hundred thousand keys, a
-    /// scan pass over a store with every key rewritten costs 33 µs a
-    /// scan the first time and 1.3 µs after, and the fault count goes
-    /// from five to five thousand with it. Zero waits for the scan,
-    /// which is where the builder started before. A builder already
-    /// running is left alone.
-    pub build_ahead_on_commit: usize,
-    /// EXPERIMENT: a builder started at the first commit after a publish
-    /// -- a seal, a join, a merge -- whether or not a scan has asked,
-    /// and its forms installed at the commits they arrive at rather than
-    /// at the first scan after; a commit a builder has posted forms to
-    /// installs them and settles its batch as a scan-preceded commit
-    /// does. Built for the fully-unmerged lag point, where a publish
-    /// empties the table and the first reads after the burst build every
-    /// block they walk: nine hundred blocks at 13-20 µs each across a
-    /// thousand scans at a hundred thousand keys, a tenth of LMDB.
-    ///
-    /// Off, because the burst outruns the builder. That point seals a
-    /// dozen times and merges between, every publish restarts the
-    /// builder over the whole overlay, and the commits it posts to file
-    /// their batches: 63,000 of the burst's 100,000 writes were filed at
-    /// the commits, the writes ran 2.7x slower, and the scans still met
-    /// an empty table, since the last seal restarted the builder just
-    /// before them -- the point read 1.16x at a hundred thousand keys
-    /// and 0.92x at three hundred thousand. In the mixes the builder
-    /// restarted at each of F's seals reads ycsb-E at 0.84x-0.87x and F
-    /// at 0.80x-0.97x. `supdb-aheadpub` prices it. The count above,
-    /// which restarts by writes, is the other trigger and is also off.
-    pub build_ahead_on_publish: bool,
     /// EXPERIMENT: unfiled writes, as a share of the partitions' keys,
     /// past which a commit settles into the forms whether or not a scan
     /// has preceded it; zero never does.
@@ -3406,18 +2933,6 @@ pub struct Options {
     /// around, and `supdb-inline` the writer keeping it; `docs/engine.md`
     /// has the figures.
     pub upkeep: Upkeep,
-    /// How far the upkeep thread may trail the writer, with reads
-    /// around, before a commit at level 1 holds until it is within half
-    /// of it: a percentage of the store's keys, the partitions', as the
-    /// settle bound is; zero never holds. Holding for every batch (level
-    /// 2) puts the thread's whole work on the writer, which waits through
-    /// each pass in turn; a bound lets the two run side by side and
-    /// costs the writer only what the thread cannot keep up with, while
-    /// a read that follows a burst finds at most the bound left to file.
-    /// A share and not a count, since a count that is a few commits at
-    /// one rung is the whole burst at the rung below. `supdb-bglag` and
-    /// `supdb-ingestbglag` set it.
-    pub upkeep_lag_pct: usize,
     /// The upkeep thread stays alert after work: for `UPKEEP_ALERT` after
     /// its last pass or hand-over it parks for at most `UPKEEP_ALERT_POLL`
     /// at a time, and climbs its back-off to `UPKEEP_POLL_MAX` only once
@@ -3460,91 +2975,9 @@ pub struct Options {
     /// the share the thread filed beside the burst, which a durable
     /// commit keeps because its thread works through the fsync. Off,
     /// every commit lends, a seam the tests hold that shape with
-    /// (`docs/engine.md`). With `upkeep_pace_pct`, only the first
-    /// such batch after a scan is filed in the commit and the rest, up to
-    /// a share of the store, are lent a batch behind the thread.
+    /// (`docs/engine.md`).
     #[doc(hidden)]
     pub upkeep_inline_bursts: bool,
-    /// Of the batches `upkeep_inline_bursts` would file in the commit,
-    /// one of at most this percentage of the store's keys is instead
-    /// lent to the thread and paced, unless it is the first after a scan:
-    /// the commit returns once the thread trails by at most that share
-    /// of the store (`Hand::Pace`), so the thread's core files a burst
-    /// behind the writer's commits, the writer waits only where the
-    /// thread has fallen the share behind, and the first scan after the
-    /// burst meets at most the share and the pass in flight. Filing every
-    /// batch in the commit put the whole fill on the writer: paired
-    /// against lending every batch at five rungs, the inline fill read
-    /// the lag sweep's burst plus twice its pass at 1.1-1.4x of lending's
-    /// from a hundred thousand keys up and 2.3x at three million, while
-    /// lending left the scans after a burst 1.8-3.5x slower, the thread's
-    /// pass in flight and its residue the first scan's to wait out and
-    /// settle. The share is what the first scan's wait is measured
-    /// against: the scan waits for the pass in flight, a fill of a
-    /// microsecond or two a write, and a pass over the store is a
-    /// hundredth of its keys in scans of a hundred entries at tens of
-    /// nanoseconds each, so a share of a hundredth is a wait of a third
-    /// of the pass at most, and a batch over the share -- a tenth of the
-    /// store at ten thousand keys -- would be several passes: paced
-    /// there, the burst gained a third and its scans after lost two
-    /// thirds. The share is the pipeline's depth as well: paced a batch
-    /// deep, every batch was a pass of the thread's, and a pass has a
-    /// fixed part -- the log read, the snapshot moved, the bounds walked
-    /// -- that doubled the thread's cost a batch at three million keys
-    /// and read the sweep's weighted sum a third worse than lending at a
-    /// million. The thread gathering half the share before a pass, for
-    /// longer passes while the writer ran ahead, read level and is not
-    /// kept: the thread trails the writer and takes what it finds, so
-    /// its passes over a full rewrite held four batches at a million
-    /// keys and fourteen at three million already, the gather made them
-    /// five and fifteen, and a gather of the whole share would idle the
-    /// thread while the writer fills to it and then hold the writer for
-    /// the pass. The trail the share bounds is what lending's passes of
-    /// hundreds of batches amortise -- the fixed part, and a visit a
-    /// block a pass -- and only a longer trail, which is the first
-    /// scan's wait, buys it (`docs/engine.md`). The first batch after a
-    /// scan stays in the commit because
-    /// a burst of one commit with scans at once behind it, the lag
-    /// sweep's bursts at the small rungs, gains nothing from a thread
-    /// that has to be woken and whose pass the first scan then waits
-    /// out. A paced batch is held for its filing by default
-    /// (`upkeep_pace_holds`), the trail the share allows read as the first
-    /// scan's to pay, so the share draws which batches the thread files
-    /// while the commit waits and which the commit files itself.
-    /// Zero, the default, files every such batch in the commit. A batch
-    /// held for its filing is the commit's own filing with a hand-over to
-    /// another core in front of it and the batch's lines read from that
-    /// core: the writer waits for all of it and nothing runs beside it.
-    /// Paired against the share at a hundredth with the hold, the inline
-    /// fill read the bursts faster and the passes after them level or
-    /// faster at every rung from a hundred thousand keys to three
-    /// million, in both orders (`docs/engine.md`, what a burst costs
-    /// under the held log). `supdb-ingestpaced` is the share at a
-    /// hundredth, held, and `supdb-ingestpacelends` it with the trail.
-    pub upkeep_pace_pct: usize,
-    /// A buffered commit's batch that `upkeep_pace_pct` paces is held
-    /// until the thread has filed it (`Hand::Pace(0)`), where the share
-    /// lets the thread trail by the batch and the pass before it. The
-    /// trail is a linear trade: every write of it saves the burst its
-    /// filing at every batch and costs the first scan after the burst its
-    /// filing once, so a sum over the burst and the pass (the suite's
-    /// `weighted_ms`) reads lending ahead at any depth, while the pass,
-    /// read against its comparator, is where the trail lands: at a
-    /// hundred thousand keys the share is one batch, the first scan after
-    /// the full rewrite waited out the pass in flight and settled the
-    /// batch after it, 0.6-1.1 ms of a pass of 4.5-6, and the pass read
-    /// 0.89-0.92x of `lmdb-nosync` with the burst 2.0x. Held, the first
-    /// scan settles nothing and takes 20 µs, the pass reads 1.2-1.3x and
-    /// the burst 1.5-1.6x; at three hundred thousand keys the passes gain
-    /// a tenth and the bursts, 2-5x of the comparator's, a third to a half. The
-    /// thread still files, so the forms stand built where the inline fill
-    /// (`upkeep_pace_pct` at zero) leaves them to the scans. A syncing
-    /// commit's pace is its own (`upkeep_pace_syncs_bp`). Off is the batch
-    /// lent within the share; `supdb-ingestpacelends` is the arm. Nothing
-    /// is paced at the default share of zero, so the option acts only
-    /// where `upkeep_pace_pct` is set.
-    #[doc(hidden)]
-    pub upkeep_pace_holds: bool,
     /// Under the held log (`SyncPolicy::Explicit`), a burst's batches --
     /// the commits `upkeep_inline_bursts` would file themselves -- are
     /// lent to the upkeep thread and never filed by the commit or waited
@@ -3564,9 +2997,9 @@ pub struct Options {
     /// policy. Off: a burst under the held log filed by its commits, as
     /// under any other; `supdb-heldfiles` is the arm.
     pub held_bursts_lend: bool,
-    /// A syncing commit's batch of a burst lent and paced as
-    /// `upkeep_pace_pct` paces a buffered one, within this share of the
-    /// store's keys in basis points, while the store is in core: the
+    /// A syncing commit's batch of a burst lent and paced, within this
+    /// share of the store's keys in basis points, while the store is in
+    /// core: the
     /// commit returns, after its fsync, once the upkeep thread trails by
     /// at most the share or the batch, whichever is larger. A syncing
     /// commit lends every batch, since the thread works through the
@@ -3587,73 +3020,6 @@ pub struct Options {
     /// lends unpaced, the shape before: `supdb-nopacesyncs`.
     #[doc(hidden)]
     pub upkeep_pace_syncs_bp: usize,
-    /// A syncing commit's paced batch held until the thread trails by the
-    /// share alone, where it was the share or the batch, whichever is
-    /// larger: the batch term lets a writer run a batch ahead of a thread
-    /// that has no barrier to file beside, and a syncing commit's thread
-    /// files through the fsync. Where a batch is more than the share --
-    /// stores under about four hundred thousand keys, whose share is under
-    /// the suite's thousand-write batch -- the last batch of a burst was the
-    /// first scan's to wait out: the ten-percent burst at ten thousand keys
-    /// is one commit of a thousand, filed in one pass of 0.6-0.9 ms beside
-    /// an fsync of a few tenths, and the first scan waited up to half a
-    /// millisecond of it in a pass LMDB runs in a quarter of one. Held to
-    /// the share, that pass read 1.50x and 1.77x in two orders and the
-    /// burst 0.78x, ahead of both comparators still; at a hundred thousand
-    /// keys, where a batch is a hundredth of the store and the pass after a
-    /// burst ten times as long, the bursts paid 11-25% for passes won
-    /// already. So the hold is to the share only for a batch of at least a
-    /// twentieth of the store's keys (`PACE_SYNCS_SHARE_FROM`), where the
-    /// leftover is the pass after it, and of at most a couple of thousand
-    /// writes (`PACE_SYNCS_SHARE_MAX_BATCH`), so the writer waits out a
-    /// millisecond or two of filing and never a large batch's whole. Off
-    /// holds within the batch, the shape before (`supdb-pacesyncsbatch`).
-    #[doc(hidden)]
-    pub upkeep_pace_syncs_to_share: bool,
-    /// A syncing commit's pace decided by what it costs and saves, in
-    /// place of `upkeep_pace_syncs_to_share`'s cut-offs on the batch and
-    /// the store. Holding a commit until the upkeep thread has filed its
-    /// batch moves that filing from the next scan to the commit, and buys
-    /// nothing when a commit comes next instead, since the thread files it
-    /// beside the next batch anyway; so the hold pays, by the suite's own
-    /// trade between a burst and the pass after it (`weighted_ms`, the
-    /// burst plus twice the pass: `PACE_READ_WEIGHT`), where twice the
-    /// probability that a scan comes before the next commit passes one.
-    /// That probability is read off the store's own history: the runs of
-    /// commits between scans, each begun while reads were around, give
-    /// for the run's commit `k` the share of the runs that reached `k` and
-    /// ended there, under the uniform prior (`PaceRuns`). A burst of one
-    /// commit between scans holds; the later commits of a longer burst,
-    /// and the commits of a mix with no scan between them, hold only to
-    /// the backlog bound (the share or the batch, the larger), whatever
-    /// the batch's size, with no cut-off on the batch or the store -- a
-    /// batch under `UPKEEP_WAKE_WRITES` was not paced before. Priced
-    /// against the cut-offs in the row's whole order from ten to three
-    /// hundred thousand keys, in both orders: at ten thousand keys the
-    /// full rewrite's burst read 1.14-1.18x, since the cut-offs held every
-    /// one of its commits, and its first scan waited for nothing in either
-    /// arm, the thread having built every block of the store by then in
-    /// both; elsewhere nothing moved by more than the cells neither arm
-    /// treats differently, and the small batches now paced waited at most
-    /// two milliseconds a mix, in the scrambled write mixes at a hundred
-    /// thousand keys. Off, `upkeep_pace_syncs_to_share` decides as it did:
-    /// `supdb-pacesyncsthresholds`.
-    #[doc(hidden)]
-    pub upkeep_pace_syncs_model: bool,
-    /// "In core" for `upkeep_pace_syncs_bp` is every gate but the compact
-    /// form's: the pace holds through the controller's census and stops
-    /// once the form is installed. The census is entered on the group's
-    /// refault rate, and a full rewrite raises it itself: at three million
-    /// keys under 1.25 GiB the lag sweep's full rewrite went SUSPECT four
-    /// seconds into its burst with the store still read from memory, the
-    /// pace stopped there, and the first scan after the burst settled
-    /// 40-130 ms of the trail the rest of the burst left, in passes of
-    /// 99-245 ms where LMDB's took 28. Where the hold cost the writer, at
-    /// ten million keys, the form was installed during the load and every
-    /// burst ran at its gate. Off, the pace stops at any gate but the raw
-    /// form's, the shape before: `supdb-pacesyncsraw`.
-    #[doc(hidden)]
-    pub upkeep_pace_syncs_census: bool,
     /// EXPERIMENT: the head asks that are for a store out of core -- the
     /// settle's ahead of its resolves (`OrdIndex::willneed_heads`) and the
     /// bounds' ahead of their walk (`ask_bounds_heads`) -- made where the
@@ -3682,35 +3048,6 @@ pub struct Options {
     /// asks under `SUPDB_LAG_COUNTERS` and `SUPDB_MIX_COUNTERS`, and
     /// `supdb-timers` and `supdb-ingesttimers` price the asking.
     pub scan_timers: bool,
-    /// Writes the upkeep thread lets gather before it begins a pass, as
-    /// a percentage of the store's keys, unless a commit holds for it or
-    /// the writes have stopped for `UPKEEP_BATCH_WAIT`; zero begins one
-    /// at every commit. A pass costs a fixed part -- the log read, the
-    /// snapshot moved and the tables' bounds walked again -- besides a
-    /// part per write, so a thread that begins a pass for every commit
-    /// spends the fixed part per commit. As a count of eight thousand it
-    /// was most of a burst at ten thousand keys, and the thread's pass
-    /// ran under the scans after it instead of beside the writes.
-    pub upkeep_batch_pct: usize,
-    /// The most writes one pass of the upkeep thread files, as a
-    /// percentage of the store's keys, the rest re-posted for its next
-    /// pass at once; zero, the default, files everything lent in one
-    /// pass. A pass files whatever was lent since the one before, and at
-    /// the end of a dense burst that was the last frozen table's whole
-    /// tail: the first scan after the buffered arm's fully rewritten
-    /// burst waited 13.7 ms for the pass in flight in one run of two,
-    /// most of its 17.9 ms. A reader waits for at most one pass, so the
-    /// bound is what a reader may wait for, and bounded at two percent
-    /// the wait fell to 1-5 ms -- and the same writes were settled by
-    /// the first scan itself, 27 ms at a hundred thousand keys and
-    /// 86-102 at three hundred thousand. The thread's deficit over the
-    /// burst lands on the first read whichever of the two files it, and
-    /// the bound only moves it; priced in one process, the bounded pass
-    /// read the fully rewritten point's burst plus twice its pass at
-    /// 1.07x and 1.23x of the unbounded one's at those rungs on the
-    /// buffered arm. `supdb-shortpass` and `supdb-ingestshortpass` keep
-    /// the two-percent bound (`docs/engine.md`).
-    pub upkeep_pass_pct: usize,
     /// Out of core -- the compact form installed -- the writer whose scans
     /// start in the blocks recent scans started in under an eighth of the
     /// time keeps no block forms and takes the merge path, as the arm with
@@ -3820,29 +3157,6 @@ pub struct Options {
     /// built, the rebuilt block being the one the reads want -- so zero
     /// is the default and `supdb-rebuild` prices it.
     pub forms_settle_rebuild_from: usize,
-    /// Whether a sparse form the patches have grown past `CACHE_DENSE`
-    /// deltas is rebuilt as a copy at the next fill even when nothing has
-    /// read since the last one. The copy repays its build only through
-    /// the walks it makes cheaper, and a stretch of writes nobody reads
-    /// patches the copy again before anything walks it, so off, the fill
-    /// rebuilds a dense form only where a scan has come since the fill
-    /// before, and the write-driven rebuilds a burst made, one per block,
-    /// wait for a read to ask. `supdb-bg` and `supdb-ingestbg` turn it off.
-    pub forms_convert_unread: bool,
-    /// Whether the builder ahead sends each form with the keys that bound
-    /// its block -- the block's first record's key and the next block's,
-    /// or the partition's fences at the ends -- read on its own thread
-    /// beside the records the build has just walked, so that the install
-    /// splices the keys written since the builder's commit by them and
-    /// reads nothing of the partition. Off: the install reads the two
-    /// keys from the partition's records itself, as it did. Out of core
-    /// those were two cold pages a form: at ten million keys under 2 GiB
-    /// the install of a builder's forms was one pass of the upkeep thread
-    /// of twelve seconds and eighty thousand major faults, pinned, and
-    /// every table a publish retired meanwhile waited behind the pin with
-    /// its snapshot copy until the process was killed. `supdb-installreads`
-    /// is the arm that reads them at the install.
-    pub ahead_sends_bounds: bool,
     /// The bytes the live tables kept for the writer's upkeep's next look
     /// (`State::replaced`) may take, each counted at twice its capacity,
     /// the table and the snapshot copy a seal near reads makes of it; the
@@ -3873,31 +3187,13 @@ pub struct Options {
     /// arms bounded by the count alone.
     #[doc(hidden)]
     pub frozen_bytes: usize,
-    /// Whether the upkeep thread gives its forms up when the writes have
-    /// outrun it: it drops its tables wherever it is in its pass, and
-    /// nothing is filed into forms, no seal makes a snapshot copy for
-    /// scans and no landing takes its pieces' ranks until the store is
-    /// scanned again, as far from reads. Two things say the writes have
-    /// outrun it: a publish that keeps fewer tables for its look than the
-    /// look is behind, and its own pass, once the tables landed since it
-    /// pinned -- held by nobody but the pin -- cost more than
-    /// `upkeep_keep_bytes`. Out of core every key a pass resolves is a
-    /// major fault on a partition's page, so a pass runs for seconds while
-    /// the writer freezes and the seals land: at ten million keys under
-    /// 2 GiB the tables that landed behind one pass's pin, each with its
-    /// snapshot copy, were what the group killed the process for, with the
-    /// look current throughout. Off: the thread files on and the look
-    /// drops the tables when it falls behind. `supdb-noabandon` is the arm
-    /// that files on.
-    pub upkeep_abandons: bool,
     /// Whether a pass on the upkeep thread gives the writer its upkeep
     /// back at the pass's next step once the writer wants it: the log is
     /// read and settled `UPKEEP_YIELD_ENTRIES` entries at a time and the
     /// frozen tables' carried tails `UPKEEP_YIELD_WRITES` writes at a
     /// time, the fill stops at its next sixty-four blocks, the pass is
     /// marked short -- nothing of it published, the commit re-posted --
-    /// and the rest is the writer's own to file at its look, as a pass
-    /// bounded by `upkeep_pass_pct` leaves it. The writer takes
+    /// and the rest is the writer's own to file at its look. The writer takes
     /// its upkeep back at every scan and at most of its publishes, waiting
     /// for the pass in flight, and with the thread filing a burst's
     /// batches that pass covers whatever was lent
@@ -4025,82 +3321,6 @@ pub struct Options {
     /// nothing of a store no handle writes. Off:
     /// `supdb-heldnoshare`, whose threads take the one writer in turn.
     pub share_on_write: bool,
-    /// A job's large per-key arrays -- a seal's sort of its
-    /// table, a segment writer's copy of every key with its span, its
-    /// record's offset and its hash, the ordered index builder's keys, a
-    /// merge's key list and the trailer a finish composes -- are mapped
-    /// from the kernel once they are `blocks::MAP_FROM` bytes and unmapped
-    /// when the job drops them (`blocks::BigVec`), as the memtables'
-    /// blocks are. From the allocator they are a
-    /// hundred and thirty bytes for each key a merge writes and a hundred
-    /// for each a seal does, on a thread that ends with the job, and the
-    /// allocator keeps the top of that thread's arena up to twice the
-    /// largest chunk the process has mapped and freed: at ten million
-    /// keys under 1 GiB the arenas of threads that had ended held 57-68 MB
-    /// free and resident through the mixes, one free chunk of 10 to 25 MB
-    /// each, beside a group at its limit whose form files' pages then
-    /// faulted (`docs/engine.md`, which form a workload calls for). A
-    /// mapping's pages are fresh at every job, where the arena's were
-    /// touched by the job before, and priced in memory that costs
-    /// nothing a pairing resolves: loads 0.98-1.08x at three hundred
-    /// thousand and three million keys, where the default beside itself
-    /// stood 0.83-1.19x apart cell by cell. Under 1 GiB at ten million
-    /// keys the scan passes after the ten-percent burst and after the
-    /// full rewrite read 1.3-1.6x and 1.2-1.6x with a quarter and two
-    /// thirds of the scanning thread's major faults, and at three million
-    /// the process holds 21-30 MB after its load for the allocator's
-    /// 45-108, which is what keeps that store under the line the builds
-    /// ahead start at (`zpages_land_pct`; `docs/engine.md` has the
-    /// pairings). On; `supdb-jobsheap` keeps the allocator's.
-    #[doc(hidden)]
-    pub jobs_mapped: bool,
-    /// EXPERIMENT: `jobs_mapped` only while the store is short of memory,
-    /// its partitions' raw bytes over the budget the memory available
-    /// leaves (`Shared::forms_short`, the look `forms_fit_when_short`
-    /// reads): a job that starts while it is has its arrays mapped, and
-    /// one that starts while it is not has them from the allocator. What
-    /// an arena keeps of a job costs a store nothing where memory is
-    /// spare, and a mapping's fresh pages at every job cost the ordered
-    /// load a fourteenth at ten to three hundred thousand keys in both
-    /// orders (`docs/engine.md`); under a bound the arena's bytes are the
-    /// page cache's. Off, and nothing without `jobs_mapped`;
-    /// `supdb-jobsshort` turns both on.
-    #[doc(hidden)]
-    pub jobs_mapped_when_short: bool,
-    /// EXPERIMENT: with `jobs_mapped`, a job's mapped buffer goes to a
-    /// pool at the job's end and the next job's array of the same kind
-    /// takes it (`blocks::Maps::Pooled`, `blocks::Pool`), for as long as
-    /// the store does not read short of memory; the look that finds it
-    /// short empties the pool and holds it off (`Maint::short_look`), and
-    /// from then a job maps its arrays and unmaps them, as `jobs_mapped`
-    /// alone has every job do. The pool keeps of each array no more than
-    /// the jobs have held of it at once, and no buffer longer than the
-    /// allocator itself keeps warm (`blocks::KEEP_MAX`). The allocator's arena keeps a job's arrays warm
-    /// for the next job and keeps them when the store has no room for
-    /// them, a hundred megabytes and more of a bound of a thousand at ten
-    /// million keys, which nothing a library can call gives back; a
-    /// mapping of the job's own is fresh at every job, a fourteenth of an
-    /// ordered load in memory; and mapping only once the store reads
-    /// short (`jobs_mapped_when_short`) leaves in the arenas what the
-    /// jobs before then kept. The pool is the arena's warmth where memory
-    /// is spare and the mapping's return where it is not, with what was
-    /// kept before returned at the crossing. Refuted on both counts.
-    /// The fresh mappings' cost in memory, which the pool was built to
-    /// buy back, is none a pairing resolves (`jobs_mapped`), and the pool
-    /// read no better there. And "the raw form fits the budget" is no
-    /// word on memory to spare while a load has the group at its limit:
-    /// at three million keys under 1 GiB the pool held 110-140 MB after
-    /// the load, the store sat over the line the builds ahead start at,
-    /// and the one-percent burst ran 78-97 ms in nine reps of twelve
-    /// where the mapped arrays alone ran 40-65 in twelve of twelve
-    /// (`SUPDB_LAG_COUNTERS=1 bench/scripts/pair.sh
-    /// supdb-jobspooledbuycross supdb 3000000 --bound 1073741824 --reps 6
-    /// --ops-div 10 --passes load,lag`, at `c7570a9`). At ten million
-    /// keys, where the store reads short from the middle of its load, it
-    /// is the mapped arrays and no more. Off, and nothing without
-    /// `jobs_mapped`; `supdb-jobspooled` is the arm.
-    #[doc(hidden)]
-    pub jobs_pooled: bool,
     /// EXPERIMENT: a new store's segments kept in one file. A seal's and a
     /// merge's outputs, their ordered indexes and their form files are
     /// extents of the store's data file (`store.one`) and no file of the
@@ -4150,9 +3370,9 @@ pub struct Options {
     /// each delta's cut again against the partition as it stands -- the
     /// block is the same one, since the boundaries are -- and keeps the
     /// form with the runs it holds, which are the keys' whole runs and
-    /// newer than anything the merge folded in. Off, the drop; a fix of
-    /// neither a wrong answer nor a format, so the arm stays for pricing
-    /// as `supdb-rebasedrops`.
+    /// newer than anything the merge folded in. Off, the drop: a test's
+    /// seam, for a store whose rewrites drop their sparse forms.
+    #[doc(hidden)]
     pub rebase_recuts_sparse: bool,
     /// Whether a drain that does not partition on flush names its first
     /// seal's piece as the partition at the close, where it fits one and
@@ -4163,7 +3383,8 @@ pub struct Options {
     /// ms of a drain of 8.5 at ten thousand keys on the buffered arm, whose
     /// seals leave pieces so that its reads take the piece path, and whose
     /// drain then promoted the one piece the load left. Off, the two
-    /// publishes, kept for pricing as `supdb-ingestdrainpromote`.
+    /// publishes: a seam for the tests that hold a drain's piece.
+    #[doc(hidden)]
     pub drain_names_partition: bool,
     /// Whether a manifest publish keeps the manifest it replaces linked
     /// under a spare name until the segment work's idle tick, or at open,
@@ -4232,18 +3453,6 @@ pub struct Options {
     /// it. On, `supdb-manifestpending` and `supdb-ingestmanifestpending`.
     /// Needs the slots; under the rename shape it does nothing.
     pub manifest_pending: bool,
-    /// A flush waits for the seal's manifest slot to be durable before it
-    /// returns. Off, the slot is written before the drain is answered and
-    /// fdatasynced after it, on the segment work's thread, with the WAL and
-    /// temp names it covers retired behind that sync: the segments are
-    /// durable either way, the slot's own round trip -- a quarter to half
-    /// a millisecond here, a tenth of a ten-thousand-key drain -- is off
-    /// the writer's wait, and a crash inside it leaves a torn or absent
-    /// newest slot, which the open ignores for the slot before it and
-    /// recovers the run from its temp name. `settle` and the close sync
-    /// the owed slot first. Kept for pricing as `supdb-waitmanifest` and
-    /// `supdb-ingestwaitmanifest`. Only with `manifest_slots`.
-    pub flush_waits_manifest: bool,
     /// A flush whose writes were all durable before it -- every commit
     /// synced, by `SyncPolicy::Always`, so that nothing is owed a sync
     /// (`Db::owes_sync`) and the drain's own run of ordered ingest, if it
@@ -4293,7 +3502,9 @@ pub struct Options {
     /// such a seal was a fsync of the whole log for nothing. Nor under
     /// `SyncPolicy::Explicit`, whose log is held in the process and a
     /// frameless drain writes to no file. On by default; off, a buffered
-    /// drain waits for its slot as before, `supdb-ingestsyncafter`.
+    /// drain waits for its slot as before: a seam for the tests that hold
+    /// a drain behind its slot.
+    #[doc(hidden)]
     pub drain_syncs_beside: bool,
     /// A direct run's writer path without the work its records need no
     /// longer: an ordered table's append takes no memtable hash for a key
@@ -4318,34 +3529,6 @@ pub struct Options {
     /// `supdb-directfull` and `supdb-ingestdirectfull`, the walk.
     #[doc(hidden)]
     pub direct_lean_append: bool,
-    /// A flush's commit of what is staged fsyncs the WAL whatever the
-    /// policy, before the seal is handed over: the buffered arm's drain
-    /// at ten thousand keys began with a 2.4 ms fdatasync of a log the
-    /// landing retires, a fifth of the shuffled load's drain, for frames
-    /// the segment makes durable before the flush is answered. Off, the
-    /// flush commits under the policy as a commit does, and a drain whose
-    /// WAL holds unsynced frames is answered only once its slot is
-    /// durable, as under `flush_waits_manifest`, since the log's
-    /// durability was what covered the window between the answer and the
-    /// slot's fdatasync. Kept for pricing as `supdb-walsync` and
-    /// `supdb-ingestwalsync`.
-    pub drain_syncs_wal: bool,
-    /// EXPERIMENT, refuted and kept as an arm: a flush's close of a direct
-    /// run composes the segment's trailer on the writer's own thread,
-    /// which waits for the drain anyway and is warm, while the records'
-    /// fdatasync (`close_presync`) runs on a thread of its own, and the
-    /// seal thread takes the rest once the trailer is written. The finish
-    /// at ten thousand keys took 1.1 to 1.3 ms on the seal thread, beside
-    /// a records' sync of the same length, and read as a fresh thread's
-    /// cold millisecond; on the writer it took 1.8 to 1.9, because the
-    /// trailer's write waits for the journal commit the records' fdatasync
-    /// forces, on whichever thread writes it -- the finish ends when the
-    /// sync ends in either shape -- and the seal thread, spawned after the
-    /// finish now, wrote the ordered index 0.3 ms later than before: the
-    /// drain read 3.5 ms against 2.8. Off, the default: the seal thread
-    /// composes the trailer while the writer syncs the records. On,
-    /// `supdb-closeinline` and `supdb-ingestcloseinline`.
-    pub close_finish_inline: bool,
     /// A drain's close of a direct run whose every commit is synced runs
     /// on the writer up to the segment being readable -- the trailer, the
     /// ordered index, the link, the readable signal -- with the seal's
@@ -4353,44 +3536,15 @@ pub struct Options {
     /// writer waits for the drain anyway, the run owes no records' sync to
     /// work beside, and the seal thread spawned at the hand-over cost the
     /// close its spawn and its first turn ahead of the finish, 120 µs of a
-    /// 1.2 ms drain at ten thousand keys, where the finish inline with the
-    /// thread spawned after it (`close_finish_inline`) moved the same cost
-    /// to between the finish and the ordered index. Its readable signal
+    /// 1.2 ms drain at ten thousand keys. Its readable signal
     /// comes before the flush's ask for the drain, so the seal carries the
     /// ask's early answer as a hint and the loop leaves its readable
     /// landing to the ask (`SealJob::early_hint`). The drain is answered
     /// 0.12 ms sooner at ten thousand keys, and the ordered load reads
-    /// 1.03-1.05x of the seal thread's in both orders. On; off,
-    /// `supdb-closeseal` and `supdb-ingestcloseseal`, the seal thread's.
+    /// 1.03-1.05x of the seal thread's in both orders. On; off, the seal
+    /// thread's: a seam for the tests that fail a presync.
     #[doc(hidden)]
     pub close_readable_inline: bool,
-    /// A seal composes the Bloom a landing's open takes only where it may
-    /// be named a piece: a seal its close can name the store's first
-    /// partition before the finish, by an upper bound on the finished
-    /// file's length (`SegmentWriter::finished_len_bound`), composes none,
-    /// since a partition's open takes no Bloom, and is named as before.
-    /// Every drain of a fresh store's load is such a seal, and its finish
-    /// had added every key to a filter the landing dropped: 56 of the
-    /// finish's 502 instructions a key at ten thousand keys, and the
-    /// durable ordered load's drain reads 1.03-1.05 ms against 1.09-1.12
-    /// for the arm in both orders. On; off, `supdb-bloomalways` and
-    /// `supdb-ingestbloomalways`, the Bloom for every seal.
-    #[doc(hidden)]
-    pub bloom_pieces_only: bool,
-    /// A landing makes the empty live table it installs only where the
-    /// table it retires is still the live one, the one branch that
-    /// installs it; a landing that retires the oldest frozen table, which
-    /// is a drain's after the writer's freeze, makes none. The table had
-    /// been made for every landing that retired one and dropped unused by
-    /// all of those, on the landing's path: its three slabs' and three
-    /// arenas' tables of blocks, a quarter megabyte zeroed and freed, 394
-    /// thousand of a drain's landing's 451 thousand instructions at ten
-    /// thousand keys, and the durable ordered load's drain reads 1.05-1.06
-    /// ms against 1.13-1.15 for the arm in both orders. On; off,
-    /// `supdb-landfresh` and `supdb-ingestlandfresh`, the table for every
-    /// landing.
-    #[doc(hidden)]
-    pub land_fresh_lazy: bool,
     /// A run of ordered ingest begins in a file made ahead of it: an empty
     /// file under the run's temp name whose entry in the directory is
     /// behind a sync before the run asks for it, so the run's first commit
@@ -4438,42 +3592,6 @@ pub struct Options {
     /// seal's copy.
     #[doc(hidden)]
     pub seal_snapshot_far: bool,
-    /// A landing far from reads takes its pieces' bounds -- and their
-    /// ranks, under `piece_ranks_whole` -- against their partitions before
-    /// it publishes, as every landing does near them
-    /// (`Maint::rank_before_publish`). Off, the default, a
-    /// landing while the writer's last seal was far from every scan
-    /// (`reads_around`, as `seal_snapshot_far` asks it; a drain's seal
-    /// counts as near, since a flush is a writer saying it has stopped
-    /// and reads come next) publishes the pieces without them, and a
-    /// reader that comes takes them for itself, as it does for a piece
-    /// opened from disk. The walk reads the partition's keys, and under a
-    /// bound those are pages the load has pushed out: in a shuffled load
-    /// of five million keys under 640 MiB the segment work's thread took
-    /// three times the no-cache arm's time, its landings fell behind the
-    /// freezes, the writer waited 1.3 to 2.4 s for room and three frozen
-    /// tables stood beside the live one; the next merge folds the pieces
-    /// away before anything reads them. On, `supdb-ranksfar` and
-    /// `supdb-ingestranksfar`.
-    pub land_ranks_far: bool,
-    /// A level-0 piece's keys ranked against its partition whole -- every
-    /// key's cut in one forward walk, kept on the piece under the
-    /// partition's identity (`Seg::ranks`) -- by the segment work before
-    /// it publishes the piece near reads (`Maint::rank_before_publish`)
-    /// and by a reader that meets a piece without them
-    /// (`BuildCtx::rank_pieces`). Off, the default, nobody does: a build
-    /// finds each piece key's cut where its walk of the partition stops at
-    /// the key, or by one seek over the block's heads where it does not
-    /// walk, as it always did for a piece holding none. Under a bound the
-    /// whole ranking was the first scan after the full rewrite at ten
-    /// million keys: the burst's landings were far from reads and took
-    /// none, so the writer's rebase ranked every piece standing -- three
-    /// to four hundred of them, the store's records once more -- through
-    /// major faults for twenty seconds before the scan that asked walked
-    /// a block, and the scans after it read every piece key's cut from a
-    /// rank the walk was about to reach anyway. On, `supdb-rankswhole`
-    /// and `supdb-ingestrankswhole`.
-    pub piece_ranks_whole: bool,
     /// A merge's landing plans the next merge while reads are around -- a
     /// scan since the last landing -- as a seal's durable landing plans
     /// one (`Maint::collect`): the planner ran at a seal's landing alone,
@@ -4584,21 +3702,6 @@ pub struct Options {
     /// `supdb-ingestnoidleplan`.
     #[doc(hidden)]
     pub merge_plan_idle: bool,
-    /// The block cache reads a block boundary's key -- a partition's key at
-    /// a block's first rank, which every table's bounds, splice and resumed
-    /// walk asks for -- off the partition's ordered index's top level,
-    /// which holds every sixty-fourth head in memory, where the heads are
-    /// whole keys (`OrdIndex::top_key_at`); the record otherwise. Out of
-    /// core each boundary's record is a page of its own, and those reads,
-    /// the builder ahead's bounds of every block it built, were over half
-    /// the major faults of the ten-percent lag pass at ten million keys
-    /// under 1.25 GiB; read off the top they fell by twenty-five thousand
-    /// and the pass ran slower in both rounds of a pairing, the builder,
-    /// freed of its faults, posting its forms faster and the scanning
-    /// thread paying their install, 133 and 148 ms against 25 and 21. Off
-    /// for that: `supdb-boundarytop` and `supdb-ingestboundarytop` read the
-    /// top.
-    pub boundary_keys_from_top: bool,
     /// A walk of a source's keys against a partition's block boundaries
     /// (`block_bounds_of`) places a boundary by its head where the head is
     /// not the whole of its key, and reads the boundary's record only
@@ -4633,20 +3736,6 @@ pub struct Options {
     /// `supdb-landboundsalways`, and `supdb-boundsold` with the records.
     #[doc(hidden)]
     pub land_bounds_read: bool,
-    /// At a flush's close of a direct run, the writer fdatasyncs the run's
-    /// file -- the records committed to it so far, hinted to the page
-    /// cache as they were written and flushed to the device by nothing yet
-    /// below `SegmentOptions::sync_ahead` -- while the seal thread composes
-    /// the trailer, so the seal's own fsync flushes the trailer alone. The
-    /// drain at ten thousand keys was a millisecond of the seal thread's
-    /// CPU and then a millisecond of the device, in series, with the
-    /// writer idle through both; the device's flush here costs by the
-    /// bytes in its write-back cache, a third of a millisecond and then
-    /// about a millisecond a megabyte. Nothing of durability moves: the
-    /// fsync the landing waits for is still made, over less. Off, the one
-    /// fsync at the end, the arm `supdb-latesync` and
-    /// `supdb-ingestlatesync`.
-    pub close_presync: bool,
     /// Whether a segment's ordered index is fsynced when it is written. The
     /// index is a function of the segment's keys and nothing else, so a
     /// store that finds it missing, torn or describing another segment at
@@ -4832,42 +3921,9 @@ pub struct Options {
     /// one-gibibyte bound where the arm that filed nothing ran in a
     /// third of the memory, and the scans after the drain settling
     /// stale forms. `supdb-settlefar` and `supdb-ingestsettlefar` are
-    /// the shape that filed; `build_ahead_on_publish`, which asks for
-    /// the forms before any read by design, files as it did too.
+    /// the shape that filed.
     pub forms_settle_far: bool,
-    /// EXPERIMENT: the canonical forms carried across a seal. A form is
-    /// the merged content of a partition's block and everything unsealed
-    /// above it, and a seal changes none of that content: the memtable's
-    /// values move into a piece. What a seal changes is the bookkeeping
-    /// a form was resolved with -- the memtable's slots, the pieces'
-    /// ranks, the snapshot's bounds -- and every publish makes a fresh,
-    /// empty table and drops the writer's own tables with it, so
-    /// everything filed since the last seal is filed for nobody. With
-    /// this the writer files the backlog at the freeze, so the forms are
-    /// current to the whole log, carries the state's pointers into the
-    /// state the freeze publishes and again into the two the piece's
-    /// join publishes, keeps its own tables' forms and remakes only
-    /// their bookkeeping. A merge changes the partitions and starts
-    /// afresh as before.
-    ///
-    /// On. As first built it lost the mixes, and the loss was the arm's
-    /// own, four costs found in the commit-by-commit profile and taken
-    /// out: it published the carried forms whether or not a handle was
-    /// there to read them, so every patch after a carry cloned its
-    /// block first; it read the log from its start again across a
-    /// landing and settled the whole log twice; a form the patches alone
-    /// had made stayed deltas past the dense bound, where a build makes
-    /// a copy; and the carried tables took the new piece's bounds before
-    /// its ranks, so a build through them sought the partition once per
-    /// piece key. What it costs is the burst's writes: the forms stay
-    /// whole through a write-only stretch, so its commits file every
-    /// batch, where the default regime had dropped the tables at each
-    /// freeze and, between one landing and the next freeze, never
-    /// refilled them. `supdb-nocarry` prices it, `docs/engine.md` has
-    /// the rows, and the test holds it to the model through two seals
-    /// and a merge.
-    pub forms_carry: bool,
-    /// Whether the freeze carries the forms itself, as `forms_carry` first
+    /// Whether the freeze carries the forms itself, as the carry first
     /// did: it takes the upkeep home, waiting for a pass in flight, files
     /// the backlog and publishes it, and only then swaps the tables --
     /// every part of it work for the reads on the writer's path. Off, the
@@ -4881,18 +3937,10 @@ pub struct Options {
     /// times a burst, so every form the thread had made was thrown away
     /// and the pass after built the store; and its wait for the pass in
     /// flight was the one place the writer still waited on work done for
-    /// the reads. `supdb-settlefreeze` and `supdb-ingestsettlefreeze`
-    /// keep the settling freeze to price it (`docs/engine.md`).
+    /// the reads. On, a test's seam: the settling freeze stands a scan over
+    /// carried forms with no snapshot of its state.
+    #[doc(hidden)]
     pub freeze_settles: bool,
-    /// The carry across a merge that rewrote a partition over the same
-    /// keys -- the same fences, key count and key at every block's first
-    /// rank -- keeps the partition's copies and drops its sparse forms,
-    /// where it drops every form. The partition merge that folds a burst
-    /// of updates is that merge, and whether it published during the
-    /// burst decided the fully-unmerged lag point: the pass after it
-    /// rebuilt every block. On by default; `supdb-norebase` is the carry
-    /// that drops them, and `docs/engine.md` has the figures.
-    pub forms_rebase: bool,
     /// EXPERIMENT: a copy's prefetch asks for the lines its walk reads and
     /// no others: the entries from the one the walk starts at, as many as
     /// the scan still wants, and the keys and the first kilobyte of values
@@ -4909,15 +3957,6 @@ pub struct Options {
     /// entries. A copy the walk searches is asked for whole as before.
     /// Off; `supdb-copyspan` and `supdb-ingestcopyspan` are the arms.
     pub copy_prefetch_span: bool,
-    /// A piece's keys are ranked against their partition over the ordered
-    /// index's heads, galloping from the rank the key before reached, as
-    /// the settle resolves a batch -- instead of over the partition's
-    /// records, a cold record read a probe. The ranking is taken once per
-    /// piece before its publish, on the segment work's thread, where it
-    /// was two fifths of that thread's time over the buffered arm's
-    /// rewritten burst. `supdb-rankrecords` and `supdb-ingestrankrecords`
-    /// rank over the records; `docs/engine.md` has the figures.
-    pub piece_ranks_by_heads: bool,
     /// The deltas a sparse form the patches grew must hold before a fill
     /// converts it to a merged copy; zero is `CACHE_DENSE`. A copy is walked
     /// as one buffer, where a sparse form alternates the partition's
@@ -5203,11 +4242,12 @@ pub struct Options {
     /// of its reads on one partition of twenty-nine at ten million keys, so
     /// under a bound LMDB's B-tree fits whole the form that fits the bound
     /// lost the mixes to the decode (`docs/engine.md`). On as shipped;
-    /// `supdb-znohotraw` is the shape with every covered partition served
-    /// from its form file. Stands down beside the stride form
+    /// off, every covered partition served from its form file, is a test's
+    /// seam. Stands down beside the stride form
     /// (`zpages_stride`), whose files count no decode or open: rated at no
     /// heat, each was a partition of the median a block file's skew is read
     /// against at nothing, until the heat and the median are counted by form.
+    #[doc(hidden)]
     pub zpages_hot_raw: bool,
     /// EXPERIMENT: with the hot-raw policy, a release's room is the group's
     /// unused memory -- its limit less its anonymous memory and its page
@@ -5230,47 +4270,6 @@ pub struct Options {
     /// hot, and E's half second is too short for the asks to land. On;
     /// `supdb-zhotline` is the line and the look's own window.
     pub zpages_hot_raw_slack: bool,
-    /// Under `zpages_hot_raw_slack`, a partition's skew is read over the
-    /// shortest run of the latest looks whose sampled events reach
-    /// `HOT_RAW_MIN_SAMPLES`, as events a key a look, where it was read
-    /// over the whole window of `HOT_RAW_WINDOW` looks: the floor is what
-    /// keeps a look's noise from reading as heat, and a partition that
-    /// passes it in one look has its heat measured in that look, where the
-    /// window's earlier looks -- a uniform pass before a Zipfian mix --
-    /// held its skew under `HOT_RAW_SKEW` until the mix was nearly over. A
-    /// partition read thinly still sums as many looks as it needs, up to
-    /// the window. Off: the whole window, the shape before;
-    /// `supdb-zhotfast` prices it with `zpages_hot_release_resident`.
-    /// Priced on C at ten million keys under 1.25 GiB it asked for the
-    /// Zipfian head a look sooner and read C level (1.02x in three pairs
-    /// of three): C divided is a third of a second, the head's raw pages
-    /// are not resident at its start, and a look to see the skew and a
-    /// device read of the partition land the release at C's end in every
-    /// rep (`bench ab --arms supdb,supdb-zhotfast --size 10000000 --bound
-    /// 1342177280 --passes
-    /// load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled
-    /// --ops-div 10 --reps 3` with `SUPDB_ZPAGES_TRACE=1`, at `96cb2af`).
-    #[doc(hidden)]
-    pub zpages_hot_raw_evidence: bool,
-    /// A fill's ask for a partition whose raw records the cache already
-    /// holds to `HOT_RAW_RESIDENT` releases it in the same look, where it
-    /// waited a look for pages that were there.
-    #[doc(hidden)]
-    pub zpages_hot_release_resident: bool,
-    /// EXPERIMENT: the hot-raw policy's ask -- the raw pages of a partition
-    /// it will release, asked of the kernel at the look before the release
-    /// (`MADV_WILLNEED`, 42 MB a partition at ten million keys) -- is issued
-    /// under the idle I/O class, the segment work's thread lowered for the
-    /// call and given back after (`with_idle_io`), so that the readahead's
-    /// requests wait behind the writer's fdatasyncs at the device and not
-    /// ahead of them: mq-deadline serves reads first, and three asks inside
-    /// A at ten million keys under 1.25 GiB took A's 833 durable commits
-    /// from 0.48-0.54 s to 0.59-0.60 s in both reps of a sitting. Paired in
-    /// the row's shape the class moved nothing the pairing resolves (E
-    /// 1.05x in both reps, D 0.95x in both, A split), so the ask keeps the
-    /// thread's own class and the idle class is the arm,
-    /// `supdb-zhotaskidle` (`docs/engine.md`).
-    pub zpages_hot_ask_idle: bool,
     /// With `zpages_hot_raw_slack`, the share of the budget a release leaves
     /// of the group's unused memory for the process's growth through a
     /// write mix, in percent: ten as shipped (`HOT_RAW_GROWTH`), what the
@@ -5278,30 +4277,6 @@ pub struct Options {
     /// under 1.25 GiB. `supdb-zhotgrowth5` leaves five, a release more
     /// where the room allows.
     pub zpages_hot_growth_pct: u8,
-    /// EXPERIMENT: a block-cache scan's start over a covered partition
-    /// (`zpages_scan_cursor`) is placed once: the seek for the start key
-    /// goes through the form file's cursor (`zfile::ZCursor::seek`), which
-    /// the partition's reader then keeps as its own, where before the seek
-    /// found the rank through the fence and a group and the reader placed
-    /// a second cursor at that rank -- a second fence search, a view and a
-    /// walk of the group's records to the rank, over cold lines for the
-    /// Zipfian's tail (`docs/engine.md`). Paired in the row's shape through
-    /// the scrambled mixes it read E 1.20x, 0.91x, 0.89x and 0.97x by
-    /// sitting, the scans level: unresolved, so the two placements, the
-    /// shape before, are the default and `supdb-zseekseed` is the arm.
-    pub zpages_seek_seeds: bool,
-    /// The sweep at an operation's end that a pin holds remembers the pin
-    /// (`Readers::oldest_for`): the slot the last walk of the reader table
-    /// found pinned below every tag waiting, and the epoch it was pinned
-    /// at. While that slot still shows that epoch nothing retired since
-    /// can be freed -- a later pin is at a later epoch and a later
-    /// retirement has a later tag -- so the next end reads that one slot
-    /// and walks nothing. The walk was every slot of the table in
-    /// sequentially consistent loads at every operation's end for as long
-    /// as the pin stood, the upkeep thread's passes through E at ten
-    /// million keys under 1.25 GiB, 3% of its thread (`docs/engine.md`).
-    /// Off is the walk at every end; `supdb-sweepwalks` is the arm.
-    pub sweep_remembers_pin: bool,
     /// How many of a settle's keys ahead the header of the block form a
     /// key will be patched into is asked for, before the form's buffers
     /// are, one group ahead (0: the buffers alone, as it was). The patch
@@ -5404,80 +4379,6 @@ pub struct Options {
     /// through its own cache (`OrdIndex::mapped_heads`).
     /// `supdb-headsmapped` reads the mapping throughout.
     pub heads_owned: bool,
-    /// The hot-raw policy's skew bar read against the room
-    /// (`Maint::z_hot_look`): the candidate partition is asked for where its
-    /// raw bytes fit the group's unused memory and it is read more a key
-    /// than the median partition at all, and over the median by
-    /// `HOT_RAW_SKEW` only where it would not fit and a swap is the move.
-    /// The bar held the Zipfian's sixth partition back at 1.1x the median
-    /// with two partitions' worth of room unused at ten million keys under
-    /// 1.25 GiB, five releases in one rep and eight in another, and E's
-    /// covered scans, eight group decodes each, are what the room buys
-    /// back (`docs/engine.md`). Priced again with the bound on each pass
-    /// alone, in the row's order at ten million keys under 1.25 GiB, it
-    /// released seven or eight partitions a rep in the uniform read pass
-    /// and gave some back at every pass that grew the process, and read
-    /// the threaded point reads 1.15x, the scans on three threads 1.07x and
-    /// C 1.25x and 1.58x in both orders, against E at 0.83x and 0.75x, the
-    /// hot partitions bought by swaps inside it, and the mixed scans at
-    /// 0.89-0.98x (`pair.sh supdb supdb-zhotskewroom 10000000 --bound
-    /// 1342177280 --passes
-    /// load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled
-    /// --ops-div 10 --reps 2` at `c9599c2`): a trade. Off, the bar whatever
-    /// the room, is the default; `supdb-zhotskewroom` is the arm.
-    pub zpages_hot_skew_room: bool,
-    /// EXPERIMENT: with `zpages_hot_skew_room`, a release the room alone
-    /// buys -- a candidate under `HOT_RAW_SKEW` of the median -- is asked
-    /// only where the form files and the raw partitions after it stay this
-    /// share of the budget, in percent, under the fill line the way back
-    /// is taken at; a candidate over the skew bar keeps the line itself.
-    /// The room's releases otherwise filled the line and went back at the
-    /// next pass that grew the process -- three threads' handles took the
-    /// budget down by a share of it -- and were asked for again when they
-    /// left, a device read each way, and left no room for the hot
-    /// partition the mixes then wanted, which a swap inside the mix bought.
-    /// With five the room's releases stood through the read and scan
-    /// passes, E read level and C 1.38x and 1.18x, the scans on two and
-    /// three threads 1.06-1.12x, in both orders, and scrambled D 0.87x and
-    /// 0.85x with no fault in either arm, so the margin turned the room's
-    /// trade into a smaller one and not into a gain (`pair.sh supdb
-    /// supdb-zhotskewroomhyst 10000000 --bound 1342177280 --passes
-    /// load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled
-    /// --ops-div 10 --reps 2`). Zero, the line itself, is the default;
-    /// `supdb-zhotskewroomhyst` is the room's bar with five.
-    pub zpages_hot_room_margin_pct: u8,
-    /// EXPERIMENT: a cursor's walk decodes the groups after its first into
-    /// the cursor's own buffer (`ZCursor::buf`), the memo asked for each
-    /// and given none; the first group and every other open keep the memo
-    /// as before. A walk reads a group once, and the memo took every one:
-    /// a buffer recycled thousands of decodes ago and cold, an `Arc`
-    /// allocated for it and the displaced entry's freed -- E at ten million
-    /// keys under 1.25 GiB decoded 144,000 groups for 17,000 covered scans
-    /// with the memo answering 7% (`docs/engine.md`). Paired in the row's
-    /// shape the scan pass read 1.02-1.05x for it in three reps of four and
-    /// E both ways by a few percent, unresolved, so the memo's path is the
-    /// default and `supdb-zwalkowns` is the arm.
-    pub zpages_walk_owns_decodes: bool,
-    /// The hot-raw policy sends a raw partition back to its form file once
-    /// its reads a key over the look's window fall under the median
-    /// partition's by `HOT_RAW_BACK_SKEW`, coldest first and one a look,
-    /// whatever the room (`Maint::z_hot_look`); without it a raw partition
-    /// goes back only once the files and the raw partitions together pass
-    /// the fill. Released on a skew of `HOT_RAW_SKEW`, a partition is held
-    /// raw down to the median, the gap between the two bars the hysteresis.
-    /// The partitions the unscrambled Zipfian's head made raw stayed raw
-    /// into the scrambled mixes, where no partition is hot and a raw one
-    /// holds its records in a cache the form files need, and went back one
-    /// a look under pressure in the middle of the scrambled E: at ten
-    /// million keys under 1.25 GiB that E took 0.077 major faults an
-    /// operation against 0.021 with the line's three releases
-    /// (`docs/engine.md`). With the scans counted in the groups a form walk
-    /// would open, paired in the row's shape against the shape before, the
-    /// cold way back made 15-19 moves back a sitting and read the
-    /// unscrambled E 0.73x in one sitting and level in the next, the
-    /// scrambled E 1.42x and 1.12x: a trade, so off keeps a raw partition
-    /// raw until the fill and `supdb-zhotcoldback` is the arm.
-    pub zpages_hot_cold_back: bool,
     /// Under the hot-raw policy with its room read from the
     /// group (`zpages_hot_raw`, `zpages_hot_raw_slack`), the policy fills
     /// the room with raw partitions whatever their skew: at each look the
@@ -5520,28 +4421,9 @@ pub struct Options {
     /// fewer major faults in every one; under 1 GiB, where the room holds a
     /// partition or two, B 1.17x and the rest level; no cell behind in both
     /// orders by more than the loads, which it cannot reach, leaned. On;
-    /// `supdb-znohotfill` is the shape before it.
+    /// off, the shape before it, is a test's seam.
     #[doc(hidden)]
     pub zpages_hot_fill: bool,
-    /// EXPERIMENT: under the fill (`zpages_hot_fill`), the candidates the
-    /// reads have not skewed are asked for by how much of their records the
-    /// cache holds, most first, after the skewed ones by heat. Under the
-    /// uniform read pass every partition's heat is the same but for noise,
-    /// so the fill released seven to nine partitions as the noise ranked
-    /// them, at ten million keys under 1.25 GiB, most of each read from the
-    /// device inside the pass -- the background threads read about a
-    /// gigabyte in the slow read passes and 0.4 in the fast -- while the
-    /// load had left a few hundred megabytes of raw records in the cache.
-    /// Run beside the default in one process (`bench ab --arms
-    /// supdb,supdb-zhotresident --size 10000000 --bound 1342177280 --passes
-    /// load,read,read-threaded,scan,scan-threaded,mixes --ops-div 10 --reps
-    /// 6`, at `84d4ce4`) the read pass read in two shapes under both arms,
-    /// 3.1-3.3 s or 4.4-5.4, the default in its fast shape once in six and
-    /// the arm three times, with the same seven to ten partitions released
-    /// a pass: the order of the asks does not decide the shape. Off;
-    /// `supdb-zhotresident` turns it on.
-    #[doc(hidden)]
-    pub zpages_hot_fill_resident_first: bool,
     /// EXPERIMENT: under the fill (`zpages_hot_fill`), a quiet look --
     /// nothing committed since the last and no merge in flight -- fills
     /// the room with the growth share in it (`zpages_hot_growth_pct`), the
@@ -5565,21 +4447,6 @@ pub struct Options {
     /// `supdb-zhotfillquiet` turns it on.
     #[doc(hidden)]
     pub zpages_hot_fill_quiet: bool,
-    /// The hot-raw policy's way back -- a raw partition's form file attached
-    /// again, at the fill, a swap or the cold way back -- in the release's
-    /// two steps: the form file's pages asked of the kernel at one look
-    /// (`MADV_WILLNEED` over the file, under the ask's I/O class) while
-    /// the raw form serves, and the file attached at a later one, once
-    /// `HOT_RAW_RESIDENT` of its pages are resident or `HOT_RAW_ASK_WAIT`
-    /// has passed. The form file is advised random from its attach, so a
-    /// file attached cold was read a page a fault by the reads it served:
-    /// every mix with major faults at ten million keys under 1.25 GiB was
-    /// one with a back move in it, two in the scrambled E as its block
-    /// cache took the budget down, about two form files' pages in faults,
-    /// and the mixes with releases alone, whose pages are asked ahead,
-    /// took none. Off attaches the file at the look that decides it,
-    /// `supdb-zbacknow`.
-    pub zpages_hot_back_ask: bool,
     /// EXPERIMENT: the rewarm gives the allocator's free pages back to the
     /// system (`malloc_trim`) before it asks for the cold form files, so
     /// the pages it brings in have the room the process's resident free
@@ -5945,19 +4812,15 @@ impl Options {
     /// here and nowhere else, so an option of the memo's is every
     /// handle's or none's.
     fn handle_memo(&self) -> zfile::ZMemo {
-        zfile::ZMemo::sized(self.zpages_memo_bytes)
+        zfile::ZMemo::sized(zfile::ZMEMO_BYTES)
             .slab(self.memo_cell())
             .point(self.zpages_point_part, self.zpages_point_keys)
             .point_filter(self.zpages_point_filter)
             .filter_ahead(self.zpages_filter_ahead)
-            .scans(self.zpages_scan_admit, self.zpages_walk_part)
-            .bulk(
-                self.zpages_bulk_admit,
-                self.zpages_bulk_ahead,
-                self.zpages_bulk_part,
-            )
+            .scans(true, true)
+            .bulk(true, self.zpages_bulk_ahead)
             .bulk_within(self.zpages_bulk_ahead_within)
-            .bulk_steps(self.zpages_bulk_steps)
+            .bulk_steps(true)
             .cursor_steps(self.zpages_cursor_steps)
             .stride_direct(self.zpages_stride_step_direct)
     }
@@ -6011,8 +4874,6 @@ impl Options {
         self.share_on_write
             && !self.shared_writers
             && !self.held_frames
-            && !self.snapshot_keeper
-            && !self.snapshot_runs
             && !self.put_in_place
             && !self.adaptive_shape
     }
@@ -6084,14 +4945,12 @@ impl Default for Options {
             merge_read_ahead: 0,
             merge_read_ahead_cipher: MERGE_AHEAD_WINDOW,
             merge_ahead_shares: true,
-            merge_sync_ahead: 0,
             background_io: BackgroundIo::Normal,
             seal_sync_every: 0,
             inline_bytes: 256,
             partition_bytes: Some(64 << 20),
             promote: true,
             flush_schedules: true,
-            writer_pins: true,
             asym_pins: false,
             point_via_ord: false,
             zpages: ZPages::Auto,
@@ -6112,37 +4971,20 @@ impl Default for Options {
             zpages_seek_ord: false,
             zpages_seek_span: false,
             scan_start_cache: 0,
-            zpages_memo_hash: true,
             settle_lazy_raw: false,
             identity_by_keys: true,
             copy_packed: true,
-            zpages_trusted_views: true,
-            zpages_memo_bytes: 8 << 20,
             zpages_memo_slab: false,
-            zpages_memo_first: false,
-            zpages_fence_tree: false,
-            zpages_fence_words: true,
-            zpages_memo_ahead: true,
             zpages_point_part: true,
             zpages_point_keys: true,
             zpages_point_filter: true,
             zpages_filter_ahead: false,
-            zpages_scan_admit: true,
-            zpages_bulk_admit: true,
             zpages_bulk_ahead: true,
-            zpages_bulk_part: false,
             zpages_bulk_ahead_within: false,
-            zpages_bulk_steps: true,
             zpages_cursor_steps: false,
             zpages_stride_step_direct: false,
-            zpages_walk_part: true,
-            zpages_cursor_view: true,
-            zpages_group_ahead: true,
-            zpages_block_cursor: true,
             zpages_scan_cursor: true,
             zpages_scan_prefetch: false,
-            zpages_walk_cursor: true,
-            zpages_block_cache: true,
             zpages_promote_copies: false,
             zpages_writer_census: true,
             zpages_attach_eager: true,
@@ -6154,7 +4996,6 @@ impl Default for Options {
             zpages_hot_raw_beside_stride: true,
             zpages_drive_at_job_end: true,
             zpages_cross_asks_raw: true,
-            zpages_buy_crosses: true,
             zpages_drop_again: true,
             zpages_build_at_finish: true,
             zpages_raw_tails: false,
@@ -6185,8 +5026,6 @@ impl Default for Options {
             forms_convert_at_walk: false,
             forms_copy_hot_wide: true,
             scan_cache_ahead_min_blocks: 1024,
-            ahead_out_of_core: true,
-            ahead_resident_pct: 90,
             ahead_out_of_core_scans: 100_000,
             ahead_in_core_scans_div: 8,
             commit_forms: true,
@@ -6194,13 +5033,8 @@ impl Default for Options {
             commit_forms_build: true,
             share_snapshot: true,
             snapshot_adopt_behind: 0,
-            snapshot_runs: false,
-            snapshot_keeper: false,
-            snapshot_keeper_recent_pct: 100,
             promote_entries: 0,
             promote_starts: 0,
-            build_ahead_on_commit: 0,
-            build_ahead_on_publish: false,
             forms_settle_backlog_pct: 2,
             forms_settle_every: true,
             forms_settle_builds: true,
@@ -6210,21 +5044,13 @@ impl Default for Options {
             forms_settle_sheds_unbound: false,
             forms_settle_keys_all: false,
             upkeep: Upkeep::default(),
-            upkeep_lag_pct: 0,
             upkeep_alert: true,
             upkeep_alert_poll_us: 200,
             upkeep_inline_bursts: true,
-            upkeep_pace_pct: 0,
-            upkeep_pace_holds: true,
             held_bursts_lend: true,
             upkeep_pace_syncs_bp: 25,
-            upkeep_pace_syncs_to_share: true,
-            upkeep_pace_syncs_model: true,
-            upkeep_pace_syncs_census: true,
             out_of_core_installed: false,
             scan_timers: false,
-            upkeep_batch_pct: 0,
-            upkeep_pass_pct: 0,
             snapshot_carry: false,
             scan_forms_off_unreused: true,
             scan_forms_off_counts_built: false,
@@ -6233,11 +5059,8 @@ impl Default for Options {
             scan_forms_off_ghost_bits: 10,
             scan_forms_off_flip: false,
             forms_settle_rebuild_from: 0,
-            forms_convert_unread: true,
-            ahead_sends_bounds: true,
             upkeep_keep_bytes: 0,
             frozen_bytes: 0,
-            upkeep_abandons: true,
             upkeep_yields: false,
             index_populated: true,
             put_in_place: false,
@@ -6246,9 +5069,6 @@ impl Default for Options {
             shared_index_slots: 0,
             shared_fall_always: false,
             share_on_write: true,
-            jobs_mapped: true,
-            jobs_mapped_when_short: false,
-            jobs_pooled: false,
             one_file: false,
             forms_convert_yield: true,
             rebase_recuts_sparse: true,
@@ -6256,29 +5076,20 @@ impl Default for Options {
             manifest_spare: true,
             manifest_slots: true,
             manifest_pending: false,
-            flush_waits_manifest: false,
             drain_answers_readable: true,
             drain_syncs_beside: true,
             direct_lean_append: true,
-            drain_syncs_wal: false,
-            close_finish_inline: false,
             close_readable_inline: true,
-            bloom_pieces_only: true,
-            land_fresh_lazy: true,
             run_spare: true,
             seal_snapshot_far: false,
-            land_ranks_far: false,
-            piece_ranks_whole: false,
             merge_chains: true,
             merge_chains_writes: true,
             merge_plan_idle: true,
             merge_bytes_cap: 64 << 20,
             merge_parallel: 2,
             merge_parallel_quiet: 3,
-            boundary_keys_from_top: false,
             bounds_by_heads: true,
             land_bounds_read: true,
-            close_presync: true,
             ord_durable: false,
             direct_table_refs: false,
             direct_put_one: true,
@@ -6291,11 +5102,8 @@ impl Default for Options {
             direct_map_bytes: 0,
             forms_settle_recent_pct: 0,
             forms_settle_far: false,
-            forms_carry: true,
             freeze_settles: false,
-            forms_rebase: true,
             copy_prefetch_span: false,
-            piece_ranks_by_heads: true,
             forms_to_fit: false,
             forms_fit_shed: true,
             forms_fit_sweep: true,
@@ -6311,14 +5119,8 @@ impl Default for Options {
             zpages_suspect_at_crossing: true,
             zpages_hot_raw: true,
             zpages_hot_raw_slack: true,
-            zpages_hot_raw_evidence: false,
-            zpages_hot_release_resident: false,
-            zpages_hot_ask_idle: false,
             zpages_hot_growth_pct: 10,
             zpages_hot_fill_quiet: false,
-            zpages_hot_fill_resident_first: false,
-            zpages_seek_seeds: false,
-            sweep_remembers_pin: true,
             settle_form_ahead: 6,
             settle_seek_ahead: 8,
             settle_patch_at_cut: true,
@@ -6326,12 +5128,7 @@ impl Default for Options {
             settle_table_ahead: 12,
             settle_convert_fills: true,
             heads_owned: true,
-            zpages_hot_skew_room: false,
-            zpages_hot_room_margin_pct: 0,
-            zpages_walk_owns_decodes: false,
-            zpages_hot_cold_back: false,
             zpages_hot_fill: true,
-            zpages_hot_back_ask: true,
             zpages_rewarm_trims: false,
             zpages_rewarm_every_turn: false,
             zpages_stride: ZStride::Forced,
@@ -8282,8 +7079,8 @@ pub(crate) struct BlockedBloom {
     magic: u64,
 }
 
-/// A Bloom built from FNV words as they come: `add` takes each word and,
-/// with `lookahead`, hints the word's block to the core and sets the bits
+/// A Bloom built from FNV words as they come: `add` takes each word,
+/// hints the word's block to the core and sets the bits
 /// of the word taken `BLOOM_AHEAD` adds before, whose block has arrived
 /// meanwhile -- a block is a random line of a filter of three hundred and
 /// seventy kilobytes at three hundred thousand keys, and the first store
@@ -8291,7 +7088,6 @@ pub(crate) struct BlockedBloom {
 /// the same whatever order its bits are set in.
 pub(crate) struct BloomFill {
     bloom: BlockedBloom,
-    lookahead: bool,
     ring: [u64; BLOOM_AHEAD],
     n: usize,
 }
@@ -8300,10 +7096,9 @@ pub(crate) struct BloomFill {
 const BLOOM_AHEAD: usize = 16;
 
 impl BloomFill {
-    fn new(bloom: BlockedBloom, lookahead: bool) -> BloomFill {
+    fn new(bloom: BlockedBloom) -> BloomFill {
         BloomFill {
             bloom,
-            lookahead,
             ring: [0; BLOOM_AHEAD],
             n: 0,
         }
@@ -8312,10 +7107,6 @@ impl BloomFill {
     /// One key by its FNV word (`key_hash`).
     #[inline]
     fn add(&mut self, h: u64) {
-        if !self.lookahead {
-            self.bloom.add_fnv(h);
-            return;
-        }
         self.bloom.prefetch_fnv(h);
         let at = self.n % BLOOM_AHEAD;
         if self.n >= BLOOM_AHEAD {
@@ -8328,12 +7119,10 @@ impl BloomFill {
 
     /// The filter, every word added set.
     fn finish(mut self) -> BlockedBloom {
-        if self.lookahead {
-            let held = self.n.min(BLOOM_AHEAD);
-            for k in 0..held {
-                let h = self.ring[(self.n - held + k) % BLOOM_AHEAD];
-                self.bloom.add_fnv(h);
-            }
+        let held = self.n.min(BLOOM_AHEAD);
+        for k in 0..held {
+            let h = self.ring[(self.n - held + k) % BLOOM_AHEAD];
+            self.bloom.add_fnv(h);
         }
         self.bloom
     }
@@ -8414,9 +7203,9 @@ impl BlockedBloom {
     /// FNV words the segment writer kept for the index (`key_hash`): what
     /// the landing takes instead of walking the records it just wrote,
     /// which was three quarters of the segment work's time over an
-    /// ordered load. `lookahead` asks ahead (`BloomFill`) or not.
-    fn from_fnv(hashes: &[u64], lookahead: bool) -> BlockedBloom {
-        let mut f = BloomFill::new(BlockedBloom::with_capacity(hashes.len()), lookahead);
+    /// ordered load. The fill asks ahead (`BloomFill`).
+    fn from_fnv(hashes: &[u64]) -> BlockedBloom {
+        let mut f = BloomFill::new(BlockedBloom::with_capacity(hashes.len()));
         for &h in hashes {
             f.add(h);
         }
@@ -8931,7 +7720,7 @@ fn z_dead_rename(shared: &Shared, dir: &Path, seg: &Seg) -> Option<PathBuf> {
 /// (`Reader::cache_scan`, `cache_values`, `cache_cut`, `cache_seek_exact`,
 /// `cache_key_at`), which the form file's dispatch serves under
 /// `Options::zpages_block_cache` and the door serves with it off, and the
-/// piece's side of every join the cache makes (`table_bounds`, `ranks_over`,
+/// piece's side of every join the cache makes (`table_bounds`,
 /// `patch_block`'s piece reads); and the segment work's own passes at a
 /// landing, a promotion or the open
 /// (a piece's ranks and bounds against its partition, `same_blocks` one key
@@ -9022,9 +7811,10 @@ struct Seg {
     /// shared vector and reads it at every block build after: a lookup
     /// per block build and piece, when it was a lock, bounced the lock's
     /// word between a builder's thread and the scan's, twenty-two pieces
-    /// a block at three million keys. Taken at all only under
-    /// `Options::piece_ranks_whole`; a piece without them has each key's
-    /// cut found at the build, where the walk stops at the key.
+    /// a block at three million keys. No path ranks a piece whole now, the
+    /// shape that stalled the first scan after a full rewrite; a piece
+    /// without them has each key's cut found at the build, where the walk
+    /// stops at the key.
     ranks: IdCache<Vec<u32>>,
     /// Where this piece's positions fall against a partition's block
     /// boundaries, by the partition's blob id: a function of two sealed
@@ -9566,8 +8356,8 @@ struct AlignedWriter {
     /// because every record written asks how far the boundary is, and
     /// worked out it is a divide a record.
     bound: u64,
-    /// Start the device on each piece as it lands
-    /// (`SegmentOptions::early_writeback`).
+    /// Start the device on each piece as it lands: not for a file of a
+    /// store's data file, which hands its writes to the device itself.
     writeback: bool,
     /// `SegmentOptions::sync_ahead`; the thread once the file is that
     /// long; how far the writer's own syncs reach, which the thread syncs
@@ -9595,7 +8385,7 @@ struct AlignedWriter {
     /// the section ends: a segment too small for the helper -- every
     /// segment the small rungs' drains close -- had every piece read back
     /// and hashed at its finish instead, 0.3 ms of a drain of 3 at ten
-    /// thousand keys (`SegmentOptions::row_on_write`). `own_from` is the
+    /// thousand keys. `own_from` is the
     /// first boundary, `own_row` the whole pieces' CRCs from it, `own_at`
     /// the next byte to hash and `own_crc` the piece in progress.
     own_on: bool,
@@ -9649,7 +8439,7 @@ struct HelperRow {
 }
 
 impl AlignedWriter {
-    fn new(file: vault::File, piece: usize, writeback: bool, ahead: u64) -> AlignedWriter {
+    fn new(file: vault::File, piece: usize, ahead: u64) -> AlignedWriter {
         let piece = piece.max(4096);
         // A file of a store's data file says so in the byte every write
         // and sync of the writer asks (`RUN_FILE_PLACED`), and hands its
@@ -9657,7 +8447,7 @@ impl AlignedWriter {
         // piece: its writes are made off the paths that hint.
         let placed = file.is_placed();
         if placed {
-            file.hint_writes(writeback);
+            file.hint_writes(true);
         }
         AlignedWriter {
             file,
@@ -9669,7 +8459,7 @@ impl AlignedWriter {
             stream_base: None,
             piece: piece as u64,
             bound: 0,
-            writeback: writeback && !placed,
+            writeback: !placed,
             ahead,
             helper: None,
             helper_done: false,
@@ -9928,13 +8718,6 @@ impl AlignedWriter {
     fn set_stream_source(&mut self, table: std::sync::Arc<MemTable>) {
         debug_assert!(table.stream, "a stream source streams");
         self.stream_src = Some(table);
-    }
-
-    /// Whether the writer hashes the section's pieces itself until the
-    /// helper runs (`SegmentOptions::row_on_write`); off, the finish reads
-    /// back whatever the helper did not hash.
-    fn set_row_on_write(&mut self, on: bool) {
-        self.own_on = on;
     }
 
     /// Bytes at file offset `at`, just buffered: the whole pieces they
@@ -11109,11 +9892,6 @@ pub struct SegmentWriter {
     /// what an ordered table keeps in place of the value
     /// (`Options::direct_table_refs`).
     last_value: (u64, u32),
-    /// `SegmentOptions::row_on_write`: whether the writer's own pass yields
-    /// the row, which decides at `set_marks` whether the helper hashes.
-    row_on_write: bool,
-    /// `SegmentOptions::lookahead`: the finish's fills ask ahead and hint.
-    lookahead: bool,
     /// `set_deferred_keys`: how many keys were taken in with no copy of
     /// them kept -- `key_arena`, `spans`, `rec_offs` and `hashes` stay
     /// empty and the finish is handed the keys (`finish_unsynced_from`)
@@ -11121,7 +9899,7 @@ pub struct SegmentWriter {
     /// the arrays, as a seal's writer does.
     deferred: Option<usize>,
     last_key: Vec<u8>,
-    /// `SegmentOptions::buffers_mapped` and `buffers_pooled`: where the
+    /// `SegmentOptions::buffers_mapped`: where the
     /// per-key arrays above and the finish's trailer live once they are
     /// large.
     buffers_mapped: blocks::Maps,
@@ -11297,13 +10075,10 @@ impl SegmentWriter {
         // Read as well as write: `finish` reads the streamed records back to
         // compute the key section's checksum row.
         let file = vault::create_rw(path)?;
-        let mut out = AlignedWriter::new(
-            file,
-            opts.write_piece,
-            opts.early_writeback,
-            opts.sync_ahead,
-        );
-        out.set_row_on_write(opts.row_on_write);
+        let mut out = AlignedWriter::new(file, opts.write_piece, opts.sync_ahead);
+        // The writer hashes the section's pieces itself until the helper
+        // runs, as their bytes are buffered and hot.
+        out.own_on = true;
         out.fail_helper = opts.fail_helper_syncs.clone();
         if let Some(f) = &opts.helper_fault {
             out.helper_fault = Some(f.clone());
@@ -11324,8 +10099,6 @@ impl SegmentWriter {
             out,
             pos: crate::format::SUPER,
             last_value: (0, 0),
-            row_on_write: opts.row_on_write,
-            lookahead: opts.lookahead,
             deferred: None,
             last_key: Vec::new(),
             buffers_mapped: opts.maps(),
@@ -11413,7 +10186,7 @@ impl SegmentWriter {
     /// walks as before.
     pub(crate) fn landing_bloom(&self) -> Option<BlockedBloom> {
         (self.mode == Some(Layout::RecordsFirst) && !self.hashes.is_empty())
-            .then(|| BlockedBloom::from_fnv(&self.hashes, self.lookahead))
+            .then(|| BlockedBloom::from_fnv(&self.hashes))
     }
 
     /// A commit marker after the records so far, in the records-first
@@ -11964,7 +10737,7 @@ impl SegmentWriter {
         // No helper thread and no row kept as the bytes land: the records
         // were written by another process, so the finish reads the
         // section back for its checksum row (`row_for`).
-        let mut out = AlignedWriter::new(file, opts.write_piece, opts.early_writeback, 0);
+        let mut out = AlignedWriter::new(file, opts.write_piece, 0);
         out.written = run.end;
         let mut w = SegmentWriter::over(out, opts);
         w.pos = run.end;
@@ -11993,7 +10766,7 @@ impl SegmentWriter {
         // A marking writer hashes every record for its markers and folds
         // the row's pieces out of the same pass, so the helper only syncs;
         // where the row is left to the close, the helper hashes as before.
-        self.out.set_helper_hashes(!(on && self.row_on_write));
+        self.out.set_helper_hashes(!on);
     }
 
     /// The sequence number this segment's first record takes, for a run
@@ -12787,8 +11560,7 @@ impl SegmentWriter {
                 "segment writer: the key source holds a different count of keys than were written",
             ));
         }
-        let mut b =
-            want_bloom.then(|| BloomFill::new(BlockedBloom::with_capacity(n), self.lookahead));
+        let mut b = want_bloom.then(|| BloomFill::new(BlockedBloom::with_capacity(n)));
         let fence = flatindex::fence_blob_len(n, |i| src.key_at(i).len());
         let (header, trailer, total) = flatindex::stream_trailer_in(
             self.trailer_buf(n, fence),
@@ -12804,7 +11576,6 @@ impl SegmentWriter {
                 (off, h)
             },
             generation,
-            self.lookahead,
         )
         .ok_or_else(|| err("segment writer: key section exceeds the flat index's limits"))?;
         Ok((header, trailer, total, b.map(BloomFill::finish)))
@@ -12868,7 +11639,6 @@ impl SegmentWriter {
                             key_at,
                             |i| (rec_offs[i], hashes[i]),
                             generation,
-                            self.lookahead,
                         )
                         .ok_or_else(limits)?
                     }
@@ -13185,17 +11955,6 @@ pub struct SegmentOptions {
     /// write pays the host's fault for every page of it. `docs/engine.md`
     /// has the figures; `supdb-pmd` and `supdb-ingestpmd` price 2 MB.
     pub write_piece: usize,
-    /// Start the device writing each piece as it is handed to the file
-    /// (`sync_file_range` with the write flag, Linux; nothing elsewhere),
-    /// so the fsync that closes the segment finds most of it written. A
-    /// segment the writer streams is dirty in the page cache until that
-    /// fsync, which then writes all of it at once: forty megabytes at
-    /// three hundred thousand keys, forty milliseconds the load's sync
-    /// waited through while the comparator's sync wrote the same bytes.
-    /// Nothing waits here; the hint costs a syscall a piece. On by
-    /// default; `supdb-latewb` and `supdb-ingestlatewb` price the fsync
-    /// that writes everything at the end.
-    pub early_writeback: bool,
     /// A thread behind the writer, started once the file is this long
     /// (`WriterHelper`): it syncs the file for every this many bytes the
     /// writer has handed it past what is synced, and it hashes the key
@@ -13206,7 +11965,7 @@ pub struct SegmentOptions {
     /// finished, and the row's re-read of the section 11 ms more, both
     /// inside the sync a load ends with, while the writer's own pace
     /// leaves a thread time for both beside it. Zero leaves it all to the
-    /// close. On by default; the `latewb` arms turn it and the hint off.
+    /// close. On by default.
     /// Eight megabytes, and a run under that is synced whole at its
     /// close: a thirty-thousand-key load's close syncs 3 ms of records
     /// on the writer's path, and a lower threshold was priced to take
@@ -13220,22 +11979,6 @@ pub struct SegmentOptions {
     /// presence beside the writer's last pieces and the finish costs
     /// more at those sizes, by a mechanism the stamps did not name.
     pub sync_ahead: u64,
-    /// Whether the writer hashes the key section's checksum pieces itself,
-    /// as their bytes are buffered and hot, until the helper thread runs
-    /// (`sync_ahead`) or the section ends. Off, the finish reads back and
-    /// hashes every piece the helper did not, which for a segment too small
-    /// for the helper is every piece: 0.3 ms of a drain of 3 at ten
-    /// thousand keys, kept for pricing as `supdb-rowatclose` and
-    /// `supdb-ingestrowatclose`.
-    pub row_on_write: bool,
-    /// The finish's slot and Bloom fills ask for each key sixteen ahead of
-    /// placing it and hint its slot and its block to the core meanwhile
-    /// (`flatindex::fill_hash`, `BloomFill`): the probe of a random slot
-    /// in a table that outgrows the core's cache was four fifths of the
-    /// fill's time at three hundred thousand keys. Off, the plain fills,
-    /// the arm `supdb-fillplain` and `supdb-ingestfillplain`. The bytes
-    /// are the same either way.
-    pub lookahead: bool,
     /// A test's: every fdatasync the helper thread of a writer made with
     /// these options would issue is skipped and reported as `EIO`, as a
     /// device error the helper's fdatasync met would be, and each is
@@ -13248,22 +11991,17 @@ pub struct SegmentOptions {
     pub helper_fault: Option<std::sync::Arc<HelperFault>>,
     /// EXPERIMENT: the writer's per-key arrays, the ordered index
     /// builder's and the trailer's buffer are the engine's mappings once
-    /// they are large (`blocks::BigVec`); see `Options::jobs_mapped`,
-    /// which a `Db` sets this from. Off.
+    /// they are large (`blocks::BigVec`), as a `Db` sets it for its jobs.
+    /// Off.
     #[doc(hidden)]
     pub buffers_mapped: bool,
-    /// EXPERIMENT: with `buffers_mapped`, those mappings come from the
-    /// engine's pool and go back to it (`Options::jobs_pooled`, which a
-    /// `Db` sets this from). Off.
-    #[doc(hidden)]
-    pub buffers_pooled: bool,
 }
 
 impl SegmentOptions {
     /// Where this writer's large arrays get their buffers
-    /// (`buffers_mapped`, `buffers_pooled`).
+    /// (`buffers_mapped`).
     fn maps(&self) -> blocks::Maps {
-        blocks::Maps::of(self.buffers_mapped, self.buffers_pooled)
+        self.buffers_mapped.into()
     }
 }
 
@@ -13382,14 +12120,10 @@ impl Default for SegmentOptions {
             parallel_index: true,
             compact_records: crate::reserve::COMPACT_RECORDS,
             write_piece: 1 << 20,
-            early_writeback: true,
             sync_ahead: 8 << 20,
-            row_on_write: true,
-            lookahead: true,
             fail_helper_syncs: None,
             helper_fault: None,
             buffers_mapped: false,
-            buffers_pooled: false,
         }
     }
 }
@@ -16003,9 +14737,6 @@ pub(crate) struct Readers {
     /// Barriers issued, for the suite: each is a system call and an
     /// interrupt of every core a thread of the process is on.
     barriers: AtomicU64,
-    /// Whether a sweep remembers the pin that held it
-    /// (`Options::sweep_remembers_pin`).
-    remember: bool,
     /// The slot the last walk found pinned below every tag the sweep had
     /// waiting, and the epoch it was pinned at; a slot index past the
     /// table when the last walk found none.
@@ -16311,7 +15042,7 @@ impl Readers {
     /// `asym`: the sweep fences for the pins where the kernel lets it
     /// (`Options::asym_pins`); otherwise every pin fences and no sweep
     /// does.
-    fn new(asym: bool, remember: bool) -> Readers {
+    fn new(asym: bool) -> Readers {
         Readers {
             epoch: AtomicU64::new(1),
             slots: (0..ENGINE_SLOTS + READER_SLOTS)
@@ -16319,7 +15050,6 @@ impl Readers {
                 .collect(),
             asym: asym && register_membarrier(),
             barriers: AtomicU64::new(0),
-            remember,
             block_slot: AtomicUsize::new(usize::MAX),
             block_epoch: AtomicU64::new(0),
             block_hits: AtomicU64::new(0),
@@ -16426,20 +15156,18 @@ impl Readers {
     /// trusted only to say no: a pin it sees may be gone, which frees
     /// nothing early; a pin it misses is the barrier's to find.
     fn oldest_for(&self, lowest: u64) -> u64 {
-        // The pin the last walk found below every tag, still there
-        // (`Options::sweep_remembers_pin`): no pin since is below it, no
-        // tag since is at or below it, so the answer is the one that walk
-        // gave and nothing it did not free is freed now. A slot read as
-        // still pinned that has left frees nothing early; one read as
-        // gone takes the walk below, which is the protocol's.
-        if self.remember {
-            let at = self.block_slot.load(AtomicOrdering::Relaxed);
-            if let Some(slot) = self.slots.get(at) {
-                let epoch = self.block_epoch.load(AtomicOrdering::Relaxed);
-                if epoch < lowest && slot.epoch.load(AtomicOrdering::Relaxed) == epoch {
-                    self.block_hits.fetch_add(1, AtomicOrdering::Relaxed);
-                    return epoch;
-                }
+        // The pin the last walk found below every tag, still there: no
+        // pin since is below it, no tag since is at or below it, so the
+        // answer is the one that walk gave and nothing it did not free is
+        // freed now. A slot read as still pinned that has left frees
+        // nothing early; one read as gone takes the walk below, which is
+        // the protocol's.
+        let at = self.block_slot.load(AtomicOrdering::Relaxed);
+        if let Some(slot) = self.slots.get(at) {
+            let epoch = self.block_epoch.load(AtomicOrdering::Relaxed);
+            if epoch < lowest && slot.epoch.load(AtomicOrdering::Relaxed) == epoch {
+                self.block_hits.fetch_add(1, AtomicOrdering::Relaxed);
+                return epoch;
             }
         }
         let (oldest, at) = if self.asym {
@@ -16454,17 +15182,15 @@ impl Readers {
             self.walk_pins_at()
         };
         self.block_walks.fetch_add(1, AtomicOrdering::Relaxed);
-        if self.remember {
-            // The lowest pin seen is remembered whether or not it is below
-            // this list's tags: a sweep of another list, whose tags are
-            // all above it, is answered by it next. Cleared only where no
-            // slot was pinned at all.
-            if oldest == u64::MAX {
-                self.block_slot.store(usize::MAX, AtomicOrdering::Relaxed);
-            } else {
-                self.block_epoch.store(oldest, AtomicOrdering::Relaxed);
-                self.block_slot.store(at, AtomicOrdering::Relaxed);
-            }
+        // The lowest pin seen is remembered whether or not it is below this
+        // list's tags: a sweep of another list, whose tags are all above
+        // it, is answered by it next. Cleared only where no slot was pinned
+        // at all.
+        if oldest == u64::MAX {
+            self.block_slot.store(usize::MAX, AtomicOrdering::Relaxed);
+        } else {
+            self.block_epoch.store(oldest, AtomicOrdering::Relaxed);
+            self.block_slot.store(at, AtomicOrdering::Relaxed);
         }
         oldest
     }
@@ -18128,7 +16854,7 @@ impl MemTable {
     /// hundred thousand keys, and was a fifth of the seal.
     ///
     /// `mapped` is where the sort's two arrays of a record a key and the
-    /// order it answers live (`Options::jobs_mapped`): fifty-two bytes a
+    /// order it answers live: fifty-two bytes a
     /// key between them, on the seal's thread, for the length of the sort.
     fn slots_in_key_order(&self, mapped: blocks::Maps) -> blocks::BigVec<u32> {
         let n = self.len();
@@ -19578,13 +18304,11 @@ fn check_options(opts: &Options) -> Result<()> {
     if opts.put_in_place
         && (!matches!(opts.sync, SyncPolicy::Explicit)
             || opts.scan_block_cache
-            || opts.snapshot_keeper
             || opts.upkeep != Upkeep::Inline)
     {
         return Err(err(
             "put_in_place overwrites a live table's values under the writer alone: \
-             it needs SyncPolicy::Explicit, Upkeep::Inline, and scan_block_cache and \
-             snapshot_keeper off",
+             it needs SyncPolicy::Explicit, Upkeep::Inline, and scan_block_cache off",
         ));
     }
     if opts.one_file && (!opts.manifest_slots || opts.manifest_pending) {
@@ -19597,8 +18321,6 @@ fn check_options(opts: &Options) -> Result<()> {
         && (!matches!(opts.sync, SyncPolicy::Explicit)
             || opts.held_frames
             || opts.scan_block_cache
-            || opts.snapshot_keeper
-            || opts.snapshot_runs
             || opts.direct_ingest
             || opts.put_in_place
             || opts.adaptive_shape
@@ -19607,36 +18329,7 @@ fn check_options(opts: &Options) -> Result<()> {
         return Err(err(
             "shared_writers writes the live table from every thread with nothing logged: \
              it needs SyncPolicy::Explicit with held_frames off, Upkeep::Inline, and \
-             scan_block_cache, snapshot_keeper, snapshot_runs, \
-             direct_ingest, put_in_place and adaptive_shape off",
-        ));
-    }
-    if !opts.writer_pins && (opts.publish_in_background || opts.snapshot_keeper) {
-        return Err(err(
-            "writer_pins off needs every publish on the writer's thread: \
-             publish_in_background and snapshot_keeper off",
-        ));
-    }
-    // The cache a store under a cipher reads through gives a file's pages
-    // back once no reader pinned in the reader table could hold them
-    // (`pager`), and a writer that pins nothing is a reader it does not
-    // wait for: its reads, and the landings the segment work makes on its
-    // thread, would be of pages given back under them. The same rule as
-    // the one above, with the cache as the other party that frees.
-    if !opts.writer_pins && matches!(opts.encryption, Encryption::Cipher(_)) {
-        return Err(err(
-            "writer_pins off cannot run under a cipher: the store's cache gives a file's \
-             pages back once no pinned reader holds them, and an unpinned writer reads \
-             them unpinned",
-        ));
-    }
-    // The form file a read follows hangs on its segment and is freed with it,
-    // through the epoch like every state a publish replaces; a writer that
-    // pins nothing reads a segment nobody keeps alive for it.
-    if opts.zpages == ZPages::Always && !opts.writer_pins {
-        return Err(err(
-            "zpages Always needs writer_pins: a form file is freed with its segment \
-             under the epoch, and an unpinned writer reads it unpinned",
+             scan_block_cache, direct_ingest, put_in_place and adaptive_shape off",
         ));
     }
     Ok(())
@@ -20998,7 +19691,7 @@ struct KeyList {
 
 impl KeyList {
     /// An empty list; `mapped` is where its buffers live once they are
-    /// large (`Options::jobs_mapped`).
+    /// large.
     fn new(mapped: blocks::Maps) -> KeyList {
         let mut offs = blocks::BigVec::new(blocks::Site::ListOffs, mapped);
         offs.push(0);
@@ -21067,7 +19760,7 @@ struct Slicer<'a> {
     from: usize,
     /// Its keys cut to the fence's length; every key, with no fences.
     held: KeyList,
-    /// `Options::jobs_mapped` and `jobs_pooled`, for the lists it makes.
+    /// Where the lists it makes get their buffers (`blocks::Maps`).
     mapped: blocks::Maps,
     total: usize,
     slices: Vec<(usize, usize)>,
@@ -21482,7 +20175,7 @@ struct Emitter<'a, R: MergeRest> {
     /// (`Options::zpages_build_at_finish`).
     zfinish: Option<std::sync::Arc<ZFinish>>,
     /// The syncs the outputs' writers made behind them
-    /// (`Options::merge_sync_ahead`).
+    /// (`SegmentOptions::sync_ahead`).
     syncs: u64,
     /// The outputs whose writers started a helper.
     helpers: u64,
@@ -24490,8 +23183,7 @@ fn z_drop_now(opts: &Options, shared: &Shared) -> bool {
 /// read follows is freed through the epoch, and the budget is read from
 /// the platform's files.
 fn z_auto_inert(opts: &Options) -> bool {
-    opts.zpages == ZPages::Auto
-        && (!opts.publish_in_background || !opts.writer_pins || !cfg!(target_os = "linux"))
+    opts.zpages == ZPages::Auto && (!opts.publish_in_background || !cfg!(target_os = "linux"))
 }
 
 struct Shared {
@@ -24585,7 +23277,7 @@ struct Shared {
     /// (`FormsState::fill_owed`): the passes that had filed nothing.
     fill_owed_due: AtomicU64,
     /// Partitions the builder ahead left to the scans for the page cache
-    /// holding too few of their pages (`Options::ahead_resident_pct`).
+    /// holding too few of their pages.
     ahead_cold: AtomicU64,
     /// Ordered indexes the open rebuilt from their segments
     /// (`Seg::open_ord`); see `Db::ord_rebuilt`.
@@ -24743,13 +23435,13 @@ struct Shared {
     /// `Db::merge_ahead`).
     merge_ahead_asks: AtomicU64,
     merge_ahead_bytes: AtomicU64,
-    /// The syncs merge writers made behind them (`Options::merge_sync_ahead`).
+    /// The syncs merge writers made behind them (`SegmentOptions::sync_ahead`).
     merge_syncs: AtomicU64,
     /// The merge outputs whose writers started a helper.
     merge_helpers: AtomicU64,
     /// Whether the writer's last seal was near reads, a drain's counted
     /// near: the segment work's landings take the pieces' ranks and
-    /// bounds only then (`Options::land_ranks_far`).
+    /// bounds only then.
     reads_near: std::sync::atomic::AtomicBool,
     /// The store's scan count (`Maint::scan_life`) at which the writer's
     /// last seal found two stores' worth of writes since the last scan
@@ -24842,13 +23534,6 @@ struct Shared {
     /// Snapshots republished with their stale runs copied again
     /// (`Snapshot::refreshed`).
     snap_refreshes: AtomicU64,
-    /// PROTOTYPE: the run keeper's thread, for a publish and a settle
-    /// to wake; a commit and a scan wake nothing, since the keeper
-    /// polls for those -- see `Reader::keep`. The flush sequence a
-    /// settle raises and the keeper answers once the snapshot is
-    /// current; and what the keeper has published, for a test: versions
-    /// extended, and versions carried across a publish.
-    keeper_thread: std::sync::OnceLock<std::thread::Thread>,
     /// The next segment id: the writer's seals and the segment work's
     /// merges draw from one counter.
     next_seg: AtomicU64,
@@ -24879,11 +23564,6 @@ struct Shared {
     /// over the budget, as the segment work last looked
     /// (`Options::forms_fit_when_short`).
     forms_short: std::sync::atomic::AtomicBool,
-    /// Whether this store holds the jobs' pool off (`blocks::Pool::hold`,
-    /// `Options::jobs_pooled`): taken by the look that finds the store
-    /// short of memory, let go by the look that finds it no longer is,
-    /// and by the store's close.
-    pool_held: std::sync::atomic::AtomicBool,
     /// A test's: bits under which a seal thread waits, so a test can hold
     /// the store at a point of the seal and ask what it sees there.
     /// `SEAL_HOLD_LANDING` holds it before its segments are renamed into
@@ -25003,10 +23683,6 @@ struct Shared {
     /// drop removes the one that waits, behind the segment work's join
     /// (`Db::close_inner`).
     spare_run_off: std::sync::atomic::AtomicBool,
-    keeper_seq: AtomicU64,
-    keeper_done: AtomicU64,
-    snap_kept: AtomicU64,
-    snap_carried: AtomicU64,
     /// PROTOTYPE: handles that took the published snapshot over their
     /// own under the keeper's rule; for a test.
     snap_switched: AtomicU64,
@@ -25070,7 +23746,7 @@ struct Shared {
     cache_bound_any: std::sync::atomic::AtomicBool,
     /// The store's scans (`Shared::scans_all`) when a publish kept fewer
     /// tables than the upkeep was behind and asked the thread to give up
-    /// its forms (`Options::upkeep_abandons`), `u64::MAX` when nothing is
+    /// its forms, `u64::MAX` when nothing is
     /// asked. A scan since makes the ask stale: the writer's look has
     /// dropped the tables by then, and the scan wants forms again.
     abandon_at: AtomicU64,
@@ -25787,22 +24463,11 @@ impl Drop for Shared {
 }
 
 impl Shared {
-    /// Whether a job that starts now has its large arrays mapped
-    /// (`Options::jobs_mapped`): where the option says so, and under
-    /// `Options::jobs_mapped_when_short` only while the store is short of
-    /// memory, by the segment work's last look (`Maint::short_look`).
-    fn jobs_map(&self, opts: &Options) -> bool {
-        opts.jobs_mapped
-            && (!opts.jobs_mapped_when_short || self.forms_short.load(AtomicOrdering::Relaxed))
-    }
-
     /// A job's writer told where its large arrays get their buffers, as
-    /// the job starts: mapped by `jobs_map`, and from the pool under
-    /// `Options::jobs_pooled`. The one place a job's options take either
-    /// from the store.
-    fn job_buffers(&self, opts: &Options, s: &mut SegmentOptions) {
-        s.buffers_mapped = self.jobs_map(opts);
-        s.buffers_pooled = opts.jobs_pooled;
+    /// the job starts: mappings of the engine's own once they are large,
+    /// unmapped at the job's end.
+    fn job_buffers(&self, s: &mut SegmentOptions) {
+        s.buffers_mapped = true;
     }
 
     /// Every scan over the store, the block path's and the merge path's:
@@ -25814,7 +24479,7 @@ impl Shared {
     }
 
     /// Whether the writes have outrun the upkeep since the store was last
-    /// scanned (`Options::upkeep_abandons`): the thread gave its forms up
+    /// scanned: the thread gave its forms up
     /// and no scan has come since.
     fn outran(&self) -> bool {
         let at = self.outran_at.load(AtomicOrdering::Acquire);
@@ -26609,9 +25274,6 @@ struct FormsState {
     /// Copies packed at their build (`Options::copy_packed`), and packed
     /// copies a patch made the three buffers again.
     copy_packs: Counts<2>,
-    /// Scans whose start seek seeded the partition's reader with its cursor
-    /// (`Options::zpages_seek_seeds`).
-    seek_seeds: std::cell::Cell<u64>,
     /// Scans that started in a block scans keep starting in, and scans
     /// that started on a copy with no seek (`Options::promote_starts`).
     hot_starts: Counts<2>,
@@ -26639,12 +25301,6 @@ struct FormsState {
     /// (`Options::settle_form_ahead`), and keys whose lines of the block
     /// table it asked for ahead (`Options::settle_table_ahead`).
     settle_ahead: Counts<2>,
-    /// For a pass on the upkeep thread: the most writes it reads from the
-    /// live log, and the most it settles from the frozen tables' carried
-    /// lists, and whether it stopped short of either, for the thread to
-    /// take the rest in its next pass (`Options::upkeep_pass_pct`). Zero
-    /// is unbounded, which the writer's own looks are.
-    read_cap: std::cell::Cell<usize>,
     /// The largest commit lent to the pass in flight on the upkeep thread
     /// since the thread was last caught up (`UpkeepTo::big`), for
     /// `settle_due` to tell a burst's batch from a mix's;
@@ -26684,11 +25340,6 @@ struct FormsState {
     settle_room: std::cell::Cell<SettleRoom>,
     settle_built_at: std::cell::RefCell<Vec<(u32, u32, u32)>>,
     settle_shed: std::cell::Cell<u64>,
-    /// Whether this fill may rebuild a dense sparse form as a copy, and
-    /// the store's scan count at the fill before, which says whether
-    /// anything has read since (`Options::forms_convert_unread`).
-    convert_dense: std::cell::Cell<bool>,
-    convert_life: std::cell::Cell<u64>,
     /// PROTOTYPE: every built block holding bytes, as (partition index,
     /// block), so the sampler draws from blocks and never from empty
     /// slots. Sampling slots was tried: with a tenth of them built, a
@@ -26798,7 +25449,6 @@ impl FormsState {
             copy_starts: Counts::new(),
             copy_patches: Counts::new(),
             copy_packs: Counts::new(),
-            seek_seeds: std::cell::Cell::new(0),
             hot_starts: Counts::new(),
             span_starts: std::cell::Cell::new(0),
             start_cache: std::cell::RefCell::new(StartCache::new()),
@@ -26807,7 +25457,6 @@ impl FormsState {
             seeks_planned: std::cell::Cell::new(0),
             patch_asks: std::cell::Cell::new(0),
             settle_ahead: Counts::new(),
-            read_cap: std::cell::Cell::new(0),
             pass_batch: std::cell::Cell::new(0),
             log_short: std::cell::Cell::new(false),
             fill_owed: std::cell::Cell::new(false),
@@ -26823,8 +25472,6 @@ impl FormsState {
             }),
             settle_built_at: std::cell::RefCell::new(Vec::new()),
             settle_shed: std::cell::Cell::new(0),
-            convert_dense: std::cell::Cell::new(true),
-            convert_life: std::cell::Cell::new(u64::MAX),
             built: std::cell::RefCell::new(Vec::new()),
             snap_gen: std::cell::Cell::new(0),
             snap_added: std::cell::RefCell::new(Vec::new()),
@@ -26949,12 +25596,6 @@ pub struct Db {
     share_flip: std::cell::Cell<bool>,
     /// Scratch for the run a value would encode as, measured at `append`
     /// against the inline limit.
-    /// EXPERIMENT: the memtable's entry count when the last builder was
-    /// started from a commit, so the next starts a burst later and not a
-    /// batch later, and the state's generation then, since a publish
-    /// stops the builder and retires what it had organised.
-    built_ahead_len: usize,
-    built_ahead_gen: u64,
     /// An error from leaving order mid-batch, which `append` and `delete`
     /// cannot return: the next `commit` does. Also a rotation's, which
     /// comes after its commit's batch is written and must not be read as
@@ -27041,8 +25682,6 @@ pub struct Db {
     /// it once it lands -- no piece, no merge -- and the drain can be
     /// answered at its readable landing (`Options::drain_syncs_beside`).
     drain_first: bool,
-    /// PROTOTYPE: the run keeper, once the first commit has started it.
-    keeper: Option<Keeper>,
     /// EXPERIMENT: the upkeep thread, once a commit has had something
     /// for it; see `Upkeep::Background`.
     upkeeper: Option<Upkeeper>,
@@ -27059,7 +25698,7 @@ pub struct Db {
     since_point: u64,
     upkeep_life: u64,
     upkeep_since_scan: u64,
-    /// The runs of commits between scans (`Options::upkeep_pace_syncs_model`).
+    /// The runs of commits between scans.
     pace_runs: PaceRuns,
     /// The pre-writes the log's closed files made and the writer's time on
     /// them (`Wal::ahead_writes`), for `Db::wal_ahead_counts`.
@@ -27083,8 +25722,8 @@ pub struct Db {
     seal_life: u64,
     seal_since_scan: u64,
     /// Writes lent over the store's life, and the count below which all
-    /// were filed when the thread was last seen caught up, for
-    /// `Options::upkeep_lag_pct`.
+    /// were filed when the thread was last seen caught up, for the pace's
+    /// hold (`Db::hold_within`).
     upkeep_lent: u64,
     upkeep_floor: u64,
     /// The largest commit lent since then, for `UpkeepTo::big`.
@@ -27240,8 +25879,7 @@ enum Hand {
     /// Lent, and the commit returns once the thread trails by at most
     /// this many writes, a share of the store's keys: a burst's batches
     /// are filed on the thread's core behind the writer's commits, the
-    /// thread never further behind than the share
-    /// (`Options::upkeep_pace_pct`).
+    /// thread never further behind than the share.
     Pace(u64),
 }
 
@@ -28792,10 +27430,6 @@ impl Snapshot {
         self.ents.push(e);
     }
 
-    fn copy_run(&self, mem: &MemTable, e: Entry<'_>, scratch: &mut Vec<(u64, u32)>) -> u32 {
-        self.arena.copy_run(mem, e, scratch)
-    }
-
     /// PROTOTYPE: the run at `off` as a read under `wm` sees it, the way
     /// `MemTable::live_offs_into` sees a chain: chunks at or past the
     /// mark are not there, and everything older than the newest visible
@@ -28851,79 +27485,8 @@ impl Snapshot {
     }
 }
 
-/// LSD radix sort of `(key, a, b)` triples by the key, a byte a pass over
-/// the bytes the largest key has, with the counters on the stack. Stable,
-/// O(n), and what puts a hash table's entries back into the order their
-/// keys were appended so the copy that follows is sequential. It was two
-/// 16-bit passes, each over a histogram of 65,536 words zeroed for the
-/// call: 512 KB of fresh pages twice, whose faults were the first scan
-/// of every store, 400 us at ten thousand keys and at a hundred thousand,
-/// over a memtable that held nothing.
-fn radix_by_first(v: &mut Vec<(u32, u32, u32)>, scratch: &mut Vec<(u32, u32, u32)>) {
-    let max = v.iter().map(|t| t.0).max().unwrap_or(0);
-    scratch.clear();
-    scratch.resize(v.len(), (0, 0, 0));
-    let mut shift = 0u32;
-    while shift < 32 && (max >> shift) != 0 {
-        let mut counts = [0usize; 256];
-        for &(k, _, _) in v.iter() {
-            counts[((k >> shift) & 0xFF) as usize] += 1;
-        }
-        let mut sum = 0usize;
-        for c in counts.iter_mut() {
-            let n = *c;
-            *c = sum;
-            sum += n;
-        }
-        for &t in v.iter() {
-            let b = ((t.0 >> shift) & 0xFF) as usize;
-            scratch[counts[b]] = t;
-            counts[b] += 1;
-        }
-        std::mem::swap(v, scratch);
-        shift += 8;
-    }
-}
-
 #[cfg(test)]
 mod radix {
-    /// The radix pass orders by the first word and keeps the input order
-    /// among equal words, over keys of every width up to the full four
-    /// bytes, and over nothing.
-    #[test]
-    fn the_radix_pass_orders_as_a_stable_sort_by_the_first_word_does() {
-        let mut seed = 0x9E3779B97F4A7C15u64;
-        let mut rng = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        for (n, bits) in [
-            (0, 32),
-            (1, 0),
-            (7, 3),
-            (1000, 8),
-            (5000, 12),
-            (20000, 20),
-            (3000, 32),
-        ] {
-            let mask = if bits == 32 {
-                u32::MAX
-            } else {
-                (1u32 << bits) - 1
-            };
-            let mut v: Vec<(u32, u32, u32)> = (0..n)
-                .map(|i| ((rng() as u32) & mask, i as u32, rng() as u32))
-                .collect();
-            let mut want = v.clone();
-            want.sort_by_key(|t| t.0);
-            let mut scratch = Vec::new();
-            super::radix_by_first(&mut v, &mut scratch);
-            assert_eq!(v, want, "{n} keys of {bits} bits");
-        }
-    }
-
     /// The prefix radix orders as a stable sort by both words does: over
     /// prefixes that vary in a few low bytes (the suite's digits), in
     /// every byte, in the first word only, with ties, and over nothing.
@@ -29206,7 +27769,7 @@ impl Reader {
         if depth > 0 {
             return Entered { r: self };
         }
-        if let Some(slot) = self.pin_slot.filter(|_| self.opts.writer_pins) {
+        if let Some(slot) = self.pin_slot {
             // The writer's own: pinned and held, and read as its latest,
             // with no watermark and no log bound.
             self.shared.readers.pin(slot);
@@ -29287,7 +27850,7 @@ impl Reader {
         if depth > 0 {
             return;
         }
-        if let Some(slot) = self.pin_slot.filter(|_| self.opts.writer_pins) {
+        if let Some(slot) = self.pin_slot {
             self.held
                 .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
             self.shared.readers.unpin(slot);
@@ -29393,9 +27956,7 @@ impl Reader {
     #[cold]
     #[inline(never)]
     fn paged_begin(&self, p: &pager::Pager, snap: bool) {
-        let slot = self
-            .slot
-            .or(self.pin_slot.filter(|_| self.opts.writer_pins));
+        let slot = self.slot.or(self.pin_slot);
         let Some(slot) = slot else {
             return;
         };
@@ -30540,7 +29101,7 @@ impl Reader {
     }
 
     /// The level-0 pieces standing that hold ranks or bounds against a
-    /// partition, and the pieces standing (`Options::land_ranks_far`).
+    /// partition, and the pieces standing.
     /// For a test.
     #[doc(hidden)]
     pub fn pieces_ranked(&self) -> (usize, usize) {
@@ -30557,8 +29118,8 @@ impl Reader {
     }
 
     /// The level-0 pieces standing that hold ranks against a partition,
-    /// those that hold bounds against one, and the pieces standing
-    /// (`Options::piece_ranks_whole`). For a test.
+    /// those that hold bounds against one, and the pieces standing.
+    /// For a test.
     #[doc(hidden)]
     pub fn pieces_with_ranks(&self) -> (usize, usize, usize) {
         let _entered = self.enter();
@@ -30597,14 +29158,14 @@ impl Reader {
     }
 
     /// The syncs merge writers made behind them over the store's life
-    /// (`Options::merge_sync_ahead`).
+    /// (`SegmentOptions::sync_ahead`).
     #[doc(hidden)]
     pub fn merge_syncs(&self) -> u64 {
         self.shared.merge_syncs.load(AtomicOrdering::Relaxed)
     }
 
     /// The merge outputs whose writers started a helper thread, the first
-    /// time the output passed the stride (`Options::merge_sync_ahead`).
+    /// time the output passed the stride (`SegmentOptions::sync_ahead`).
     #[doc(hidden)]
     pub fn merge_helpers(&self) -> u64 {
         self.shared.merge_helpers.load(AtomicOrdering::Relaxed)
@@ -30789,7 +29350,6 @@ impl Reader {
             willneed_asks: rd.stat(|s| &s.zwillneedasks),
             head_asks: rd.stat(|s| &s.zheadasks),
             head_submitted: rd.stat(|s| &s.zheadsubmitted),
-            top_keys: get(&self.shared.asks.top_keys),
             dir_willneeds: get(&self.shared.asks.dir_runs),
             dir_asks: get(&self.shared.asks.dir_submitted),
             bounds_head_asks: get(&self.shared.asks.bounds_heads),
@@ -31533,7 +30093,7 @@ impl Reader {
     /// and its cursor stands at a rank (`zfile::ZCursor`, `Group::Stride`).
     #[inline]
     fn zc<'a>(&self, seg: &'a Seg) -> Option<&'a zfile::ZFile> {
-        if !self.opts.zpages_block_cache || !self.z_on() {
+        if !self.z_on() {
             return None;
         }
         seg.z.get().filter(|z| !z.damaged())
@@ -31667,51 +30227,6 @@ impl Reader {
         let (rank, exact) = seg.ord.seek_exact_from(floor, key, |r| seg.raw().key_at(r));
         let same = rank < keys && exact.unwrap_or_else(|| seg.raw().key_at(rank) == Some(key));
         (rank, same)
-    }
-
-    /// A block-cache scan's seek of `seg` for `cursor`: the rank of the
-    /// first key at or after it and whether that key is it. Through the
-    /// form file's fence and one group where the handle reads it
-    /// (`cache_seek_exact`); the heads' with the directory's lines asked for
-    /// ahead otherwise.
-    /// `scan_seek` whose cursor the walk may keep
-    /// (`Options::zpages_seek_seeds`): over a covered partition under the
-    /// shared cursor, the seek goes through the form file's cursor, which
-    /// comes back standing at the rank it found for the walk to seed the
-    /// partition's reader with where its first block walks through the
-    /// reader, and to let go where it does not; elsewhere, and where the
-    /// cursor's seek declines, `scan_seek` as before and no cursor.
-    /// The option's test is in the scan and the seek through the form
-    /// file's cursor out of line: called whole, every scan paid the call.
-    #[inline(always)]
-    fn scan_seek_seeded<'a>(
-        &'a self,
-        seg: &'a Seg,
-        cursor: &[u8],
-        on: bool,
-    ) -> (usize, bool, Option<zfile::ZCursor<'a>>) {
-        if self.opts.zpages_seek_seeds && self.opts.zpages_scan_cursor && on {
-            if let Some(seeded) = self.scan_seek_by_cursor(seg, cursor) {
-                return seeded;
-            }
-        }
-        let (rank, same) = self.scan_seek(seg, cursor);
-        (rank, same, None)
-    }
-
-    #[inline(never)]
-    fn scan_seek_by_cursor<'a>(
-        &'a self,
-        seg: &'a Seg,
-        cursor: &[u8],
-    ) -> Option<(usize, bool, Option<zfile::ZCursor<'a>>)> {
-        let z = self.zc(seg)?;
-        let c = zfile::ZCursor::seek(&self.zmemo, z, seg.blob.for_zfile(), cursor).ok()?;
-        let keys = seg.blob.keys();
-        let rank = c.rank().min(keys);
-        let same = rank < keys && c.key() == Some(cursor);
-        self.zmemo_take();
-        Some((rank, same, Some(c)))
     }
 
     /// The rank of the first of `seg`'s keys not below `cursor`, and
@@ -31889,17 +30404,6 @@ impl Reader {
     }
 
     fn cache_key_at(&self, seg: &Seg, rank: usize, out: &mut Vec<u8>) -> bool {
-        // A block's first rank is in the ordered index's top level, in
-        // memory, where the heads are whole keys: no page read, where the
-        // record is a page of its own out of core and a form file's group a
-        // decode (`Options::boundary_keys_from_top`).
-        if self.opts.boundary_keys_from_top && seg.ord.top_key_at(rank, out).is_some() {
-            self.shared
-                .asks
-                .top_keys
-                .fetch_add(1, AtomicOrdering::Relaxed);
-            return true;
-        }
         if let Some(z) = self.zc(seg) {
             let r = z.key_at_into(&self.zmemo, rank, out);
             self.zmemo_take();
@@ -31968,21 +30472,6 @@ impl Reader {
     }
 
     /// A partition walk's counts, filed on this handle's line as
-    /// A form file's cursor let go without a walk -- the seek's, where the
-    /// first block walks without the reader (`Options::zpages_seek_seeds`):
-    /// its groups, views and asks filed, and no walk counted, as the seek
-    /// through the file alone counts none.
-    fn pwalk_discard(&self, c: zfile::ZCursor<'_>) {
-        self.zmemo_take();
-        self.zbump_by(|s| &s.zscangroups, c.decoded);
-        self.zbump_by(|s| &s.zinplace, c.inplace);
-        self.zbump_by(|s| &s.znopagescans, c.nopage);
-        self.zbump_by(|s| &s.zprefetches, c.prefetches);
-        self.zbump_by(|s| &s.zviews, c.views);
-        self.zbump_by(|s| &s.zaheads, c.aheads);
-        self.zbump_by(|s| &s.zsteps, c.steps);
-    }
-
     /// `scan_merged` leaves the partition: a served walk with the groups
     /// it decoded and the runs no page holds it met, a fallen one as a
     /// fallback and a raw walk, a raw one as a raw walk -- counted, as
@@ -32876,21 +31365,14 @@ impl Reader {
     ) -> Snapshot {
         let live_len = live.map_or(0, |(_, n)| n);
         let n = live_len + frozen.map_or(0, |f| f.len());
-        let runs = self.opts.snapshot_runs;
         // The arena's first block sized to what the build appends: the
-        // keys, and with the runs the values and sixteen bytes a chunk.
-        let mut bytes =
-            live.map_or(0, |(m, _)| m.key_bytes()) + frozen.map_or(0, |f| f.key_bytes());
-        if runs {
-            bytes += live.map_or(0, |(m, _)| m.value_bytes())
-                + frozen.map_or(0, |f| f.value_bytes())
-                + 16 * n;
-        }
+        // keys.
+        let bytes = live.map_or(0, |(m, _)| m.key_bytes()) + frozen.map_or(0, |f| f.key_bytes());
         let mut snap = Snapshot {
             live_len,
             log_at,
             arena: std::sync::Arc::new(SnapArena::with_capacity(bytes, true)),
-            runs,
+            runs: false,
             bases: Vec::new(),
             ents: Vec::with_capacity(n),
             side: Vec::new(),
@@ -32898,217 +31380,101 @@ impl Reader {
             filed: 0,
             bounds: Default::default(),
         };
-        let mut rscratch: Vec<(u64, u32)> = Vec::new();
         // The tables in the order the build takes them, the frozen one's
         // entries first, and the key bytes each will copy.
         let tables = [
             (frozen, frozen.map_or(0, |f| f.len())),
             (live.map(|(m, _)| m), live_len),
         ];
-        let lean = !runs;
-        if lean {
-            let mut bytes = [0usize; 2];
-            for (t, &(m, upto)) in tables.iter().enumerate() {
-                if let Some(m) = m {
-                    bytes[t] = (0..upto).map(|i| m.entry(i).key_len() as usize).sum();
-                }
+        let mut bytes = [0usize; 2];
+        for (t, &(m, upto)) in tables.iter().enumerate() {
+            if let Some(m) = m {
+                bytes[t] = (0..upto).map(|i| m.entry(i).key_len() as usize).sum();
             }
-            self.shared
-                .snap_lean_builds
-                .fetch_add(1, AtomicOrdering::Relaxed);
-            // One offset a key, in the arena's order, the frozen table's
-            // keys and then the live one's, each table's back to back in
-            // a reservation of its own as the radix build copies them; a
-            // key's length is the next offset less its own.
-            let mut offs: Vec<u32> = Vec::with_capacity(n + 1);
-            let mut recs: Vec<(u64, u64, u32)> = Vec::with_capacity(n);
-            let mut ends: Vec<(usize, u32)> = Vec::with_capacity(2);
-            for (t, &(m, upto)) in tables.iter().enumerate() {
-                let Some(m) = m else { continue };
-                let (mut at, mut room) = snap.arena.reserve_bytes(bytes[t]);
-                for i in 0..upto {
-                    let e = m.entry(i);
-                    let k = m.key_at(e.key_off, e.key_len());
-                    let (a, b) = key_prefix(k);
-                    recs.push((a, b, offs.len() as u32));
-                    let (head, rest) = std::mem::take(&mut room).split_at_mut(k.len());
-                    head.copy_from_slice(k);
-                    room = rest;
-                    offs.push(at);
-                    at += k.len() as u32;
-                }
-                ends.push((offs.len(), at));
+        }
+        self.shared
+            .snap_lean_builds
+            .fetch_add(1, AtomicOrdering::Relaxed);
+        // One offset a key, in the arena's order, the frozen table's
+        // keys and then the live one's, each table's back to back in
+        // a reservation of its own as the radix build copies them; a
+        // key's length is the next offset less its own.
+        let mut offs: Vec<u32> = Vec::with_capacity(n + 1);
+        let mut recs: Vec<(u64, u64, u32)> = Vec::with_capacity(n);
+        let mut ends: Vec<(usize, u32)> = Vec::with_capacity(2);
+        for (t, &(m, upto)) in tables.iter().enumerate() {
+            let Some(m) = m else { continue };
+            let (mut at, mut room) = snap.arena.reserve_bytes(bytes[t]);
+            for i in 0..upto {
+                let e = m.entry(i);
+                let k = m.key_at(e.key_off, e.key_len());
+                let (a, b) = key_prefix(k);
+                recs.push((a, b, offs.len() as u32));
+                let (head, rest) = std::mem::take(&mut room).split_at_mut(k.len());
+                head.copy_from_slice(k);
+                room = rest;
+                offs.push(at);
+                at += k.len() as u32;
             }
-            // A key's place: its offset, its length to the next offset or
-            // to its table's end, and its slot in its table.
-            let fr_n = tables[0].1;
-            let key_of = |j: usize| -> SnapKey {
-                let off = offs[j];
-                let end = ends
-                    .iter()
-                    .find(|&&(upto, _)| j + 1 == upto)
-                    .map_or_else(|| offs[j + 1], |&(_, end)| end);
-                let (mem, frozen) = if frozen.is_some() && j < fr_n {
-                    (u32::MAX, j as u32)
-                } else {
-                    let i = if frozen.is_some() { j - fr_n } else { j };
-                    (i as u32, u32::MAX)
-                };
-                SnapKey {
-                    off,
-                    len: end - off,
-                    mem,
-                    frozen,
-                    lrun: NO_RUN,
-                    frun: NO_RUN,
-                }
+            ends.push((offs.len(), at));
+        }
+        // A key's place: its offset, its length to the next offset or
+        // to its table's end, and its slot in its table.
+        let fr_n = tables[0].1;
+        let key_of = |j: usize| -> SnapKey {
+            let off = offs[j];
+            let end = ends
+                .iter()
+                .find(|&&(upto, _)| j + 1 == upto)
+                .map_or_else(|| offs[j + 1], |&(_, end)| end);
+            let (mem, frozen) = if frozen.is_some() && j < fr_n {
+                (u32::MAX, j as u32)
+            } else {
+                let i = if frozen.is_some() { j - fr_n } else { j };
+                (i as u32, u32::MAX)
             };
-            let mut rscratch2: Vec<(u64, u64, u32)> = Vec::new();
-            radix_by_prefix(&mut recs, &mut rscratch2);
-            drop(rscratch2);
-            let arena = &snap.arena;
-            let mut i = 0;
-            while i < recs.len() {
-                let mut j = i + 1;
-                while j < recs.len() && (recs[j].0, recs[j].1) == (recs[i].0, recs[i].1) {
-                    j += 1;
-                }
-                if j - i > 1 {
-                    recs[i..j].sort_by(|x, y| {
-                        let (kx, ky) = (key_of(x.2 as usize), key_of(y.2 as usize));
-                        arena
-                            .slice(kx.off, kx.len)
-                            .cmp(arena.slice(ky.off, ky.len))
-                            .then(x.2.cmp(&y.2))
-                    });
-                }
-                i = j;
+            SnapKey {
+                off,
+                len: end - off,
+                mem,
+                frozen,
+                lrun: NO_RUN,
+                frun: NO_RUN,
             }
-            let mut last: Option<(u64, u64, u32)> = None;
-            for r in recs {
-                let e = key_of(r.2 as usize);
-                let same = last.is_some_and(|(a, b, len)| {
-                    (a, b, len) == (r.0, r.1, e.len)
-                        && (len <= 16
-                            || snap.ents.last().is_some_and(|l| {
-                                snap.arena.slice(l.off, l.len) == snap.arena.slice(e.off, e.len)
-                            }))
+        };
+        let mut rscratch2: Vec<(u64, u64, u32)> = Vec::new();
+        radix_by_prefix(&mut recs, &mut rscratch2);
+        drop(rscratch2);
+        let arena = &snap.arena;
+        let mut i = 0;
+        while i < recs.len() {
+            let mut j = i + 1;
+            while j < recs.len() && (recs[j].0, recs[j].1) == (recs[i].0, recs[i].1) {
+                j += 1;
+            }
+            if j - i > 1 {
+                recs[i..j].sort_by(|x, y| {
+                    let (kx, ky) = (key_of(x.2 as usize), key_of(y.2 as usize));
+                    arena
+                        .slice(kx.off, kx.len)
+                        .cmp(arena.slice(ky.off, ky.len))
+                        .then(x.2.cmp(&y.2))
                 });
-                snap.push_folded(e, same);
-                last = Some((r.0, r.1, e.len));
             }
-        } else {
-            // Arena build. The hash table is walked in slot order, which
-            // visits the key bytes in random order -- one cache miss a key,
-            // and at 428k keys that walk, not the sort, was most of the
-            // build. So the walk records (key offset, slot) without touching
-            // a key, a radix pass puts them in arena order, and the copy
-            // into the snapshot's arena is sequential. Then sort (prefix,
-            // prefix, index) records, touching the arena only on a tie.
-            let mut recs: Vec<(u64, u64, u32)> = Vec::with_capacity(n);
-            let mut pending: Vec<SnapKey> = Vec::with_capacity(n);
-            let mut order: Vec<(u32, u32, u32)> = Vec::with_capacity(n);
-            let mut scratch: Vec<(u32, u32, u32)> = Vec::with_capacity(n);
-            let mut take = |mem: &MemTable, live: bool| {
-                // (key offset, key length, slot): the copy below needs no
-                // slot access, since a slot in key order is a random one.
-                order.clear();
-                let upto = if live { live_len } else { mem.len() };
-                order.extend((0..upto).map(|i| {
-                    let e = mem.entry(i);
-                    (e.key_off, e.key_len(), i as u32)
-                }));
-                radix_by_first(&mut order, &mut scratch);
-                // Without runs the keys are the arena's only bytes here,
-                // so they take one reservation between them and are
-                // copied in back to back; with runs each key's chain
-                // follows it, and each takes its own.
-                let (mut at, mut room) = if runs {
-                    (0, &mut [][..])
-                } else {
-                    let total: usize = order.iter().map(|t| t.1 as usize).sum();
-                    snap.arena.reserve_bytes(total)
-                };
-                for &(off, len, i) in &order {
-                    let k = mem.key_at(off, len);
-                    let (a, b) = key_prefix(k);
-                    recs.push((a, b, pending.len() as u32));
-                    let (run, koff) = if runs {
-                        let koff = snap.arena.append(k);
-                        (
-                            snap.copy_run(mem, mem.entry(i as usize), &mut rscratch),
-                            koff,
-                        )
-                    } else {
-                        let (head, rest) = std::mem::take(&mut room).split_at_mut(k.len());
-                        head.copy_from_slice(k);
-                        room = rest;
-                        at += k.len() as u32;
-                        (NO_RUN, at - k.len() as u32)
-                    };
-                    pending.push(SnapKey {
-                        off: koff,
-                        len: k.len() as u32,
-                        mem: if live { i } else { u32::MAX },
-                        frozen: if live { u32::MAX } else { i },
-                        lrun: if live { run } else { NO_RUN },
-                        frun: if live { NO_RUN } else { run },
-                    });
-                }
-            };
-            if let Some(fr) = frozen {
-                take(fr, false);
-            }
-            if let Some((m, _)) = live {
-                take(m, true);
-            }
-            let arena = &snap.arena;
-            let key_of = |e: &SnapKey| arena.slice(e.off, e.len);
-            // Ordered by prefix, then key, then index -- frozen entries
-            // were pushed first, and on a tie the live one must come later
-            // so the fold sees it. A radix pass over the prefix bytes that
-            // vary is stable, which keeps the index order among equal
-            // prefixes; only a run of equal prefixes is then sorted by its
-            // keys. The comparison sort it replaced was most of a build:
-            // 2-4 ms of 4.4-10 over 34-42 thousand keys after the lag
-            // burst at three hundred thousand, where the radix takes a
-            // third of that.
-            let mut rscratch2: Vec<(u64, u64, u32)> = Vec::new();
-            radix_by_prefix(&mut recs, &mut rscratch2);
-            drop(rscratch2);
-            let mut i = 0;
-            while i < recs.len() {
-                let mut j = i + 1;
-                while j < recs.len() && (recs[j].0, recs[j].1) == (recs[i].0, recs[i].1) {
-                    j += 1;
-                }
-                if j - i > 1 {
-                    recs[i..j].sort_by(|x, y| {
-                        key_of(&pending[x.2 as usize])
-                            .cmp(key_of(&pending[y.2 as usize]))
-                            .then(x.2.cmp(&y.2))
-                    });
-                }
-                i = j;
-            }
-            // Two records with different prefixes hold different keys, and
-            // two whose prefixes and lengths agree hold the same key when
-            // it fits the prefix, so the fold reads the arena only for a
-            // longer key: the key-by-key compare `push_sorted` makes read
-            // two scattered arena slices a record.
-            let mut last: Option<(u64, u64, u32)> = None;
-            for r in recs {
-                let e = pending[r.2 as usize];
-                let same = last.is_some_and(|(a, b, len)| {
-                    (a, b, len) == (r.0, r.1, e.len)
-                        && (len <= 16
-                            || snap.ents.last().is_some_and(|l| {
-                                snap.arena.slice(l.off, l.len) == snap.arena.slice(e.off, e.len)
-                            }))
-                });
-                snap.push_folded(e, same);
-                last = Some((r.0, r.1, e.len));
-            }
+            i = j;
+        }
+        let mut last: Option<(u64, u64, u32)> = None;
+        for r in recs {
+            let e = key_of(r.2 as usize);
+            let same = last.is_some_and(|(a, b, len)| {
+                (a, b, len) == (r.0, r.1, e.len)
+                    && (len <= 16
+                        || snap.ents.last().is_some_and(|l| {
+                            snap.arena.slice(l.off, l.len) == snap.arena.slice(e.off, e.len)
+                        }))
+            });
+            snap.push_folded(e, same);
+            last = Some((r.0, r.1, e.len));
         }
         snap
     }
@@ -33134,9 +31500,7 @@ impl Reader {
     /// another thread's work is the one place it is safe to say of code
     /// that was not written to it. A plain store's wait is the wait.
     fn unlent<R>(&self, wait: impl FnOnce() -> R) -> R {
-        let slot = self
-            .slot
-            .or(self.pin_slot.filter(|_| self.opts.writer_pins));
+        let slot = self.slot.or(self.pin_slot);
         match (&self.shared.pager, slot) {
             (Some(_), Some(slot)) if self.depth.get() > 0 && !self.page_snap.get() => {
                 self.shared.readers.page_idle(slot);
@@ -33154,9 +31518,7 @@ impl Reader {
     /// (`pager::Pager::crowded`), for a walk that would rather stop than
     /// read on. Nothing, and false, for a plain store.
     fn rest(&self) -> bool {
-        let slot = self
-            .slot
-            .or(self.pin_slot.filter(|_| self.opts.writer_pins));
+        let slot = self.slot.or(self.pin_slot);
         match (&self.shared.pager, slot) {
             (Some(p), Some(slot)) if self.depth.get() > 0 && !self.page_snap.get() => {
                 self.shared.readers.page_pin(slot);
@@ -33203,9 +31565,7 @@ impl Reader {
         let Some(p) = self.shared.pager.as_ref() else {
             return false;
         };
-        let slot = self
-            .slot
-            .or(self.pin_slot.filter(|_| self.opts.writer_pins));
+        let slot = self.slot.or(self.pin_slot);
         let Some(slot) = slot.filter(|_| !self.page_snap.get()) else {
             return p.crowded();
         };
@@ -33224,9 +31584,7 @@ impl Reader {
     /// names unlinked. Each is a wait on the device, milliseconds, pinned
     /// throughout.
     fn unlend(&self) -> Unlent {
-        let slot = self
-            .slot
-            .or(self.pin_slot.filter(|_| self.opts.writer_pins));
+        let slot = self.slot.or(self.pin_slot);
         match (&self.shared.pager, slot) {
             (Some(_), Some(slot)) if self.depth.get() > 0 && !self.page_snap.get() => {
                 self.shared.readers.page_idle(slot);
@@ -33255,9 +31613,7 @@ impl Reader {
         limit: usize,
         mut f: F,
     ) -> Result<usize> {
-        let slot = self
-            .slot
-            .or(self.pin_slot.filter(|_| self.opts.writer_pins));
+        let slot = self.slot.or(self.pin_slot);
         // A rest left standing when the scan ends is at or before the pin
         // of whatever this handle does next, and read as that pin
         // (`Readers::oldest_lent`).
@@ -33465,15 +31821,7 @@ impl Reader {
         let mem = &st.mem;
         let mut n = mem.log_len().min(self.log_bound.get());
         let seen = self.fs().log_seen.get();
-        // A pass on the upkeep thread reads at most `read_cap` entries past
-        // where it has read, and says so, for the thread to take the rest
-        // in its next pass (`Options::upkeep_pass_pct`).
-        let cap = self.fs().read_cap.get();
-        if cap > 0 && n > seen.saturating_add(cap) {
-            n = seen + cap;
-            self.fs().log_short.set(true);
-        }
-        // And in steps of `UPKEEP_YIELD_ENTRIES` where the pass yields
+        // In steps of `UPKEEP_YIELD_ENTRIES` where the pass yields
         // (`Options::upkeep_yields`): the caller settles each step before
         // it reads the next, and asks between them whether the writer
         // wants its upkeep back. A step is not a short pass.
@@ -33681,7 +32029,7 @@ impl Reader {
     /// drops everything as a handle does.
     fn rebase_tables(&self, st: &State) -> bool {
         if self.slot.is_some()
-            || !(self.opts.forms_carry && self.opts.commit_forms && self.opts.scan_block_cache)
+            || !(self.opts.commit_forms && self.opts.scan_block_cache)
             || !self.fs().cache_used.get()
         {
             return self.refuse_rebase(1);
@@ -33744,9 +32092,6 @@ impl Reader {
         // as they were for the caller to drop.
         let l0 = &st.segs[np..];
         let ctx = self.build_ctx();
-        if ctx.rank_pieces().is_err() {
-            return self.refuse_rebase(10);
-        }
         let mut bounds = Vec::with_capacity(np);
         for seg in &st.segs[..np] {
             match ctx.table_bounds(seg, l0) {
@@ -34101,7 +32446,7 @@ impl Reader {
     }
 
     /// Whether a step of the upkeep thread's pass is to stop and give
-    /// the forms up (`Options::upkeep_abandons`), checked where the steps
+    /// the forms up, checked where the steps
     /// loop: an ask found now is noted in `FormsState::abandoned`, and one
     /// noted before still holds. Two things ask. The writer, where a
     /// publish kept fewer tables than the look is behind
@@ -34230,9 +32575,7 @@ impl Reader {
     /// (`pager::Pager::swamped`), as a long scan does between two walks.
     #[cold]
     fn rest_ahead(&self) {
-        let slot = self
-            .slot
-            .or(self.pin_slot.filter(|_| self.opts.writer_pins));
+        let slot = self.slot.or(self.pin_slot);
         if let Some(slot) = slot.filter(|_| !self.page_snap.get()) {
             self.read_rest(slot);
         }
@@ -34296,7 +32639,7 @@ impl Reader {
     /// The pass's own pin's ask (`abandon_asked`).
     #[inline(always)]
     fn abandon_by_pin(&self, now: u64) -> bool {
-        if !self.opts.upkeep_abandons || self.shared.keep_bytes == u64::MAX {
+        if self.shared.keep_bytes == u64::MAX {
             return false;
         }
         let landed = self
@@ -34343,7 +32686,7 @@ impl Reader {
     }
 
     /// The forms given up on the ask a step noted, if one did, with
-    /// nothing borrowed (`Options::upkeep_abandons`): the tables, the
+    /// nothing borrowed: the tables, the
     /// backlog and the scan snapshot dropped as a change of generation
     /// drops them, the builder stopped, the look forgotten so that no
     /// publish keeps tables for it, and the store marked outrun at the
@@ -34642,7 +32985,7 @@ impl Reader {
                 self.shared
                     .snap_extends
                     .fetch_add(1, AtomicOrdering::Relaxed);
-                std::sync::Arc::new(s.extend(self.mem(), to, self.opts.snapshot_runs))
+                std::sync::Arc::new(s.extend(self.mem(), to, false))
             }
             None => std::sync::Arc::new(self.build_snapshot(to)),
         };
@@ -35126,7 +33469,7 @@ impl Reader {
     /// says it (`scan_blocks`): once a commit for a handle, at every scan
     /// for the writer.
     fn signal_scan(&self) {
-        if !(self.opts.commit_forms || self.opts.snapshot_keeper) {
+        if !self.opts.commit_forms {
             return;
         }
         let st = self.state();
@@ -35552,7 +33895,6 @@ impl Reader {
         BuildCtx {
             rd: self,
             wm: self.wm(),
-            segs: self.segs(),
             mem: self.mem(),
             frozen: self.frozen(),
             tombs: self.has_tombstones(),
@@ -35562,8 +33904,6 @@ impl Reader {
             copy_dense: false,
             wide_copy: false,
             fit: self.fits(),
-            ranks_by_heads: self.opts.piece_ranks_by_heads,
-            ranks_whole: self.opts.piece_ranks_whole,
         }
     }
 
@@ -35663,28 +34003,6 @@ impl Reader {
             // The log moved and the seal's snapshot is published: the
             // switch above asks only when nothing moved.
             stale = self.seal_snapshot_ahead(gen, cache.as_ref());
-        }
-        // PROTOTYPE: the published snapshot ahead of this handle's own
-        // by a share of what the handle holds -- the keeper has absorbed
-        // that many writes this one still reads from their chains, or
-        // holds in its added list -- is taken instead: the switch costs
-        // a merge of the run and the bounds walked again, and the share
-        // is where that is repaid by the reads.
-        if !stale && self.opts.snapshot_keeper {
-            if let Some((_, mine)) = cache.as_ref() {
-                let p = self.state().snap.load(AtomicOrdering::Acquire);
-                if !p.is_null() {
-                    // SAFETY: as in `adopt_snapshot`.
-                    let published = unsafe { &*p };
-                    let ahead = published.log_at.saturating_sub(mine.log_at);
-                    stale = ahead >= (mine.len() / 8).max(1024);
-                    if stale {
-                        self.shared
-                            .snap_switched
-                            .fetch_add(1, AtomicOrdering::Relaxed);
-                    }
-                }
-            }
         }
         if !stale && !use_cache {
             let (_, snap) = cache.as_mut().expect("not stale");
@@ -35935,22 +34253,15 @@ impl Reader {
         // burst at ten thousand keys had its forms built on the thread,
         // and the scans after it ran at 0.74x.
         // Outrun since the last scan, the upkeep gave its forms up: far,
-        // whatever the count of writes (`Options::upkeep_abandons`).
+        // whatever the count of writes.
         let far = !reads_around(life, writes - self.fs().writes_at_scan.get(), keys)
             || self.shared.outran();
         // Far from any scan nothing is filed unless the hand-over forces
         // it (`Options::forms_settle_far`): what a commit files here is
         // dropped at the next landing before anything reads it, and the
         // one-shot reasons below keep until a scan comes around, when the
-        // commit after it files the lot. The arm that builds ahead at
-        // every publish (`Options::build_ahead_on_publish`) asks for the
-        // forms before any read by design, and keeps the shape it was
-        // priced in.
-        if far
-            && !self.opts.forms_settle_far
-            && !self.opts.build_ahead_on_publish
-            && !self.force_due.get()
-        {
+        // commit after it files the lot.
+        if far && !self.opts.forms_settle_far && !self.force_due.get() {
             self.settle_refuse(consume, 1);
             return Some(false);
         }
@@ -35966,7 +34277,7 @@ impl Reader {
                     <= (keys / 100 * self.opts.forms_settle_recent_pct) as u64);
         // Forms the builder has posted are installed now, and the batch
         // settled with them, so the first read after finds them in
-        // place; see `Options::build_ahead_on_publish`.
+        // place.
         let posted =
             self.fs().ahead.borrow().as_ref().is_some_and(|a| {
                 !a.done.get() && a.posted.load(std::sync::atomic::Ordering::Acquire)
@@ -36026,10 +34337,6 @@ impl Reader {
         let scans = st.scans.load(AtomicOrdering::Relaxed);
         self.fs().scans_seen.set(scans);
         self.fs().cache_used.set(true);
-        let life = self.shared.scans_life.load(AtomicOrdering::Relaxed);
-        self.fs()
-            .convert_dense
-            .set(self.opts.forms_convert_unread || life != self.fs().convert_life.replace(life));
         let gen = st.gen;
         let t_pass = std::time::Instant::now();
         let mut moved = self.sync_log() || self.fs().scan_keys.borrow().is_none();
@@ -36128,7 +34435,7 @@ impl Reader {
         // small for one, and there the commit fills it, which at ten
         // thousand keys is a few hundred blocks.
         // A pass cut short -- the read or the settle stopped at a step for
-        // the writer, or bounded by `upkeep_pass_pct` -- fills nothing: the
+        // the writer -- fills nothing: the
         // fill builds from the sources as they stand, and belongs after
         // the settle that brings the tables to them.
         // Nor does it fill: the table stays incomplete and the walks
@@ -36203,7 +34510,6 @@ impl Reader {
         let np = self.segs().partition_point(|s| s.level > 0);
         let l0 = &self.segs()[np..];
         let ctx = self.build_ctx();
-        ctx.rank_pieces()?;
         for &(pi, b) in blocks {
             if self.abandon_asked() || self.upkeep_wanted() || self.fill_wanted() {
                 return Ok(());
@@ -36433,8 +34739,6 @@ impl Reader {
         let every = self.look_mask();
         let np = self.segs().partition_point(|s| s.level > 0);
         let l0 = &self.segs()[np..];
-        let ctx = self.build_ctx();
-        ctx.rank_pieces()?;
         for pi in 0..np {
             if self.abandon_asked() {
                 return Ok(false);
@@ -36513,15 +34817,14 @@ impl Reader {
                 // burst ran ten to fifteen milliseconds, which the
                 // writer's next freeze or scan waited out
                 // (`Options::forms_convert_yield`).
-                let dense = self.fs().convert_dense.get()
-                    && matches!(
-                        table.slots[b].as_deref(),
-                        Some(Cached::Sparse(sb)) if sb.ents.len() >= self.convert_from()
-                            && (sb.ents.len() >= CACHE_DENSE
-                                || (table.reads[b] >= self.opts.forms_convert_reads
-                                    && !self.burst_pass()
-                                    && self.shared.zgate.load() == zselect::GATE_RAW))
-                    );
+                let dense = matches!(
+                    table.slots[b].as_deref(),
+                    Some(Cached::Sparse(sb)) if sb.ents.len() >= self.convert_from()
+                        && (sb.ents.len() >= CACHE_DENSE
+                            || (table.reads[b] >= self.opts.forms_convert_reads
+                                && !self.burst_pass()
+                                && self.shared.zgate.load() == zselect::GATE_RAW))
+                );
                 if dense {
                     // The writer's wait yields; a posted commit does not.
                     let state = self.shared.upkeep.state.load(AtomicOrdering::Acquire);
@@ -37104,10 +35407,7 @@ impl Reader {
         // ran as long as the tail, and a reader waited it out. Where the
         // pass yields, a step of them at a time, the rest kept the same
         // way for the pass's next step or the writer's look.
-        let cap = self.fs().read_cap.get();
-        let mut budget = if cap > 0 {
-            cap
-        } else if self.understudy && self.opts.upkeep_yields {
+        let mut budget = if self.understudy && self.opts.upkeep_yields {
             UPKEEP_YIELD_WRITES
         } else {
             usize::MAX
@@ -37140,9 +35440,6 @@ impl Reader {
             }
         }
         if !rest.is_empty() {
-            if cap > 0 {
-                self.fs().log_short.set(true);
-            }
             let mut pf = self.fs().pending_frozen.borrow_mut();
             rest.append(&mut pf);
             *pf = rest;
@@ -37660,12 +35957,10 @@ impl Reader {
                 // not an insert into the form's sorted deltas. The writer
                 // waiting for its upkeep leaves the conversion, as it
                 // stops the fill's, and so does a cache at its budget.
-                if self.fs().convert_dense.get()
-                    && matches!(
-                        table.slots[b].as_deref(),
-                        Some(Cached::Sparse(sb)) if sb.ents.len() + (group_end - i) >= CACHE_DENSE
-                    )
-                    && BuildCtx::overlay_count(table, b) <= WIDE
+                if matches!(
+                    table.slots[b].as_deref(),
+                    Some(Cached::Sparse(sb)) if sb.ents.len() + (group_end - i) >= CACHE_DENSE
+                ) && BuildCtx::overlay_count(table, b) <= WIDE
                     && !(self.understudy
                         && self.shared.upkeep.state.load(AtomicOrdering::Acquire) & LEND_WANT != 0)
                     // A copy is larger than the form it replaces, and a
@@ -38377,7 +36672,7 @@ impl Reader {
                 "a run written in place moved its form's bytes"
             );
         }
-        if dense && self.opts.commit_forms && self.slot.is_none() && self.fs().convert_dense.get() {
+        if dense && self.opts.commit_forms && self.slot.is_none() {
             self.fs().tables_complete.set(false);
         }
         if bloated {
@@ -38427,7 +36722,6 @@ impl Reader {
         self.fs().cache_used.set(true);
         let nblocks = seg.blocks();
         let ctx = self.build_ctx();
-        ctx.rank_pieces()?;
         let (pieces, piece_ranks) = ctx.table_bounds(seg, l0)?;
         let mut added: Vec<Vec<(u32, u32)>> = (0..nblocks).map(|_| Vec::new()).collect();
         for &slot in self.fs().snap_added.borrow().iter() {
@@ -38581,7 +36875,7 @@ impl Reader {
         // handle says so once per commit -- the count is compared, not
         // read -- so four handles scanning do not bump one line a
         // thousand times a millisecond.
-        if self.opts.commit_forms || self.opts.snapshot_keeper {
+        if self.opts.commit_forms {
             let now = (st.gen, self.mem().committed_log());
             let signal = self.slot.is_none() || self.signalled.replace(now) != now;
             if signal {
@@ -38645,8 +36939,8 @@ impl Reader {
             }
             let src = Sources { seg, l0 };
             // One cursor for the blocks this scan walks in the partition
-            // (`Options::zpages_scan_cursor`); under the arm each block
-            // places its own below.
+            // (`Options::zpages_scan_cursor`); under the seam's off each
+            // block places its own below.
             let mut shared = PartReader::new(self, seg);
             // The scan's first partition: the one whose start is the
             // scan's own key, which the start cache answers for.
@@ -38712,9 +37006,9 @@ impl Reader {
             } else {
                 None
             };
-            let (mut rank, mut same, mut seed) = match span_b {
-                Some(_) => (usize::MAX, false, None),
-                None => self.scan_seek_seeded(seg, cursor, shared.on),
+            let (mut rank, mut same) = match span_b {
+                Some(_) => (usize::MAX, false),
+                None => self.scan_seek(seg, cursor),
             };
             let owner = if same { rank } else { rank.saturating_sub(1) };
             // The block the seek found, kept for the next scan from this
@@ -38812,20 +37106,8 @@ impl Reader {
                             self.zbump(|s| &s.zwillneedasks);
                         }
                     }
-                    // Through the seek's cursor where it seeded the
-                    // partition's reader (`Options::zpages_seek_seeds`),
-                    // standing at the rank: the bulk walk dispatched
-                    // afresh beside it, and the drained store's scans paid
-                    // the seek's placement and a second.
                     shared.wants(limit - seen);
-                    seen += if let Some(c) = seed.take() {
-                        shared.seed(c, rank);
-                        let fs = self.fs();
-                        fs.seek_seeds.set(fs.seek_seeds.get() + 1);
-                        shared.scan(rank, want, &mut *f)?
-                    } else {
-                        self.cache_scan(seg, rank, want, &mut *f)?
-                    };
+                    seen += self.cache_scan(seg, rank, want, &mut *f)?;
                 }
                 match &seg.hi {
                     Some(h) => {
@@ -38991,25 +37273,6 @@ impl Reader {
                 } else {
                     rank.max(lo)
                 };
-                // The seek's cursor, seeded into the reader where this first
-                // block walks through it -- a sparse block, a clean run --
-                // and let go where it does not, a copy or a wide block, its
-                // counts filed and no walk counted
-                // (`Options::zpages_seek_seeds`): seeded whatever the form,
-                // a copy's walk left it to be closed unused, a dispatch the
-                // counts showed and the promotion's test caught.
-                if first {
-                    if let Some(c) = seed.take() {
-                        match form {
-                            Cached::Sparse(_) | Cached::Clean => {
-                                pr.seed(c, rank);
-                                let fs = self.fs();
-                                fs.seek_seeds.set(fs.seek_seeds.get() + 1);
-                            }
-                            _ => self.pwalk_discard(c),
-                        }
-                    }
-                }
                 // The kind the walk reads, for the promotion after it,
                 // which judges what was walked -- the canonical form as
                 // much as this handle's own.
@@ -39153,7 +37416,7 @@ impl Reader {
                             let want = (run_hi - start).min(limit - seen);
                             // The run through the scan's cursor, which
                             // stands where the last run ended; the
-                            // dispatch afresh under the arm.
+                            // dispatch afresh under the seam's off.
                             seen += if self.opts.zpages_scan_cursor {
                                 pr.scan(start, want, &mut *f)?
                             } else {
@@ -40242,13 +38505,9 @@ impl Reader {
             cursor = seg.cursor_from(cursor);
             // A covered partition walks through a cursor that keeps its
             // group across the unsealed keys it meets
-            // (`Options::zpages_walk_cursor`); the heads arm and the walk
-            // cut by rank take the loop below.
-            if self.opts.zpages_walk_cursor
-                && !self.opts.zpages_seek_ord
-                && self.z_on()
-                && seg.z.get().is_some()
-            {
+            // (`zfile::ZCursor::walk_until`); the heads arm takes the loop
+            // below.
+            if !self.opts.zpages_seek_ord && self.z_on() && seg.z.get().is_some() {
                 if let PWalk::Z(c) = self.pwalk_seek(seg, cursor) {
                     seen = self.scan_partition_cursor(
                         seg,
@@ -40883,8 +39142,7 @@ impl Reader {
     }
 
     /// A test's: while `on`, the writer's presync of a closing run's
-    /// records (`Options::close_presync`, the arm off the writer's thread
-    /// excepted) waits before it syncs, so a handle on another thread can
+    /// records waits before it syncs, so a handle on another thread can
     /// hold the writer's flush there while the seal thread finishes.
     #[doc(hidden)]
     pub fn hold_presync(&self, on: bool) {
@@ -41753,21 +40011,8 @@ impl Db {
 
     fn segment_opts(opts: &Options) -> SegmentOptions {
         let mut s = opts.segment.clone();
-        // Whatever the store's memory, where the options say so; a job of
-        // a store that maps only while short asks the store
-        // (`Shared::jobs_map`).
-        s.buffers_mapped = opts.jobs_mapped && !opts.jobs_mapped_when_short;
-        s.buffers_pooled = opts.jobs_pooled;
-        s
-    }
-
-    /// `segment_opts` for a merge's writers: the sync behind them every
-    /// `Options::merge_sync_ahead` bytes where that is set.
-    fn merge_segment_opts(opts: &Options) -> SegmentOptions {
-        let mut s = Db::segment_opts(opts);
-        if opts.merge_sync_ahead > 0 {
-            s.sync_ahead = opts.merge_sync_ahead;
-        }
+        // A store's jobs map their large arrays whatever its memory.
+        s.buffers_mapped = true;
         s
     }
 
@@ -41918,7 +40163,7 @@ impl Db {
         let shared = std::sync::Arc::new(Shared {
             state: AtomicPtr::new(Box::into_raw(Box::new(state))),
             pager: held.as_ref().map(|h| h.vault().pager().clone()),
-            readers: Readers::new(opts.asym_pins, opts.sweep_remembers_pin),
+            readers: Readers::new(opts.asym_pins),
             retired: RetireList::new(),
             raw_ahead: std::sync::atomic::AtomicBool::new(raw_ahead_on(data_bytes)),
             settle_write: std::sync::atomic::AtomicBool::new(settle_write_on(&opts, data_bytes)),
@@ -42012,14 +40257,12 @@ impl Db {
             snap_extends: AtomicU64::new(0),
             snap_lean_builds: AtomicU64::new(0),
             snap_refreshes: AtomicU64::new(0),
-            keeper_thread: std::sync::OnceLock::new(),
             next_seg: AtomicU64::new(next_seg),
             seal_counts: SealCounts::default(),
             drain_steps: DrainSteps::new(),
             in_seal: AtomicUsize::new(0),
             in_merge: AtomicUsize::new(0),
             forms_short: std::sync::atomic::AtomicBool::new(false),
-            pool_held: std::sync::atomic::AtomicBool::new(false),
             seal_hold: std::sync::atomic::AtomicU8::new(0),
             owed_slots_held: AtomicU64::new(0),
             merge_hold: std::sync::atomic::AtomicU8::new(0),
@@ -42048,10 +40291,6 @@ impl Db {
             spare_run_first: std::sync::atomic::AtomicBool::new(spare_run_first),
             spare_named_hold: std::sync::atomic::AtomicBool::new(false),
             spare_run_off: std::sync::atomic::AtomicBool::new(false),
-            keeper_seq: AtomicU64::new(0),
-            keeper_done: AtomicU64::new(0),
-            snap_kept: AtomicU64::new(0),
-            snap_carried: AtomicU64::new(0),
             snap_switched: AtomicU64::new(0),
             snap_sealed: AtomicU64::new(0),
             snap_on_table: AtomicU64::new(0),
@@ -42189,8 +40428,6 @@ impl Db {
             max_key_stale: false,
             share_quiet: false,
             share_flip: std::cell::Cell::new(false),
-            built_ahead_len: 0,
-            built_ahead_gen: 0,
             pending_err: None,
             lost: None,
             fail_log_sync: 0,
@@ -42199,7 +40436,6 @@ impl Db {
             wal_opened: None,
             run_fault_open: 0,
             wal_dir_unsynced: false,
-            keeper: None,
             upkeeper: None,
             upkeep_log: (0, 0),
             points_log: (0, 0),
@@ -43000,7 +41236,7 @@ impl Db {
         let mem = opts.live_table(&block_pool, opts.seal_bytes);
         // Replay's own table, for the index resizes a replayed delete
         // frees through; nothing reads beside it.
-        let readers = Readers::new(false, true);
+        let readers = Readers::new(false);
         let mut mem_bytes = 0usize;
         let mut from = sealed;
         let mut valid_len = 0u64;
@@ -43188,18 +41424,11 @@ impl Db {
                     dir,
                     s,
                     advise,
-                    Db::z_memo(&opts),
+                    opts.zpages_memo,
                     opts.zpages_scan_prefetch,
-                    opts.zpages_trusted_views,
-                    opts.zpages_memo_first,
                     ZAttachLines {
-                        fence: Db::fence_search(&opts),
-                        memo_ahead: opts.zpages_memo_ahead,
                         drop_raw: opts.zpages_drop_raw,
                         time_decodes: opts.z_times_decodes(),
-                        cursor_view: opts.zpages_cursor_view,
-                        group_ahead: opts.zpages_group_ahead,
-                        walk_owns: opts.zpages_walk_owns_decodes,
                     },
                     &opts.z_stride_attach(),
                     &zev,
@@ -43422,14 +41651,12 @@ impl Db {
             snap_extends: AtomicU64::new(0),
             snap_lean_builds: AtomicU64::new(0),
             snap_refreshes: AtomicU64::new(0),
-            keeper_thread: std::sync::OnceLock::new(),
             next_seg: AtomicU64::new(next_seg),
             seal_counts: SealCounts::default(),
             drain_steps: DrainSteps::new(),
             in_seal: AtomicUsize::new(0),
             in_merge: AtomicUsize::new(0),
             forms_short: std::sync::atomic::AtomicBool::new(false),
-            pool_held: std::sync::atomic::AtomicBool::new(false),
             seal_hold: std::sync::atomic::AtomicU8::new(0),
             owed_slots_held: AtomicU64::new(0),
             merge_hold: std::sync::atomic::AtomicU8::new(0),
@@ -43458,10 +41685,6 @@ impl Db {
             spare_run_first: std::sync::atomic::AtomicBool::new(spare_run_first),
             spare_named_hold: std::sync::atomic::AtomicBool::new(false),
             spare_run_off: std::sync::atomic::AtomicBool::new(false),
-            keeper_seq: AtomicU64::new(0),
-            keeper_done: AtomicU64::new(0),
-            snap_kept: AtomicU64::new(0),
-            snap_carried: AtomicU64::new(0),
             snap_switched: AtomicU64::new(0),
             snap_sealed: AtomicU64::new(0),
             snap_on_table: AtomicU64::new(0),
@@ -43599,8 +41822,6 @@ impl Db {
             max_key_stale: false,
             share_quiet: false,
             share_flip: std::cell::Cell::new(false),
-            built_ahead_len: 0,
-            built_ahead_gen: 0,
             pending_err: None,
             lost: None,
             fail_log_sync: 0,
@@ -43609,7 +41830,6 @@ impl Db {
             wal_opened,
             run_fault_open: 0,
             wal_dir_unsynced: false,
-            keeper: None,
             upkeeper: None,
             upkeep_log: (0, 0),
             points_log: (0, 0),
@@ -43785,7 +42005,7 @@ impl Db {
     /// scans after the piece landed a build of every block.
     fn carry_switch(&self, old: &std::sync::Arc<MemTable>) {
         debug_assert!(old.is_empty(), "a direct run opens over an empty table");
-        if !(self.opts.forms_carry && self.opts.commit_forms && self.opts.scan_block_cache) {
+        if !(self.opts.commit_forms && self.opts.scan_block_cache) {
             return;
         }
         let st = self.state();
@@ -44752,15 +42972,12 @@ impl Db {
             self.maintain_forms()?;
             false
         };
-        self.build_ahead_if_due();
-        // The builder's check reads the upkeep, and taking it home drops
-        // the commit no pass has begun on: handed back, or what the
-        // thread was given waits for the first read, and an arm that
-        // builds ahead at every publish had none of its commits filed.
+        // Taking the upkeep home drops the commit no pass has begun on:
+        // handed back, or what the thread was given waits for the first
+        // read.
         if lent && self.fs_home() {
             self.hand_over_upkeep(false);
         }
-        self.start_keeper();
         // The thread frees what it replaced at its own passes: freed here
         // while it is lent, a form it had just replaced could go under a
         // read of its own.
@@ -44824,10 +43041,9 @@ impl Db {
         if self.mem().ordered {
             self.commit_direct()
         } else {
-            // Under the policy, as `commit` is: the sync `Wal::commit`
-            // made whatever the policy was cost a buffered drain a
-            // fdatasync of the whole log before its seal began
-            // (`Options::drain_syncs_wal`). A sync owed and not yet paid
+            // Under the policy, as `commit` is: a sync `Wal::commit` made
+            // whatever the policy was cost a buffered drain a fdatasync of
+            // the whole log before its seal began. A sync owed and not yet paid
             // -- the staged frames under `Always`, or what an `EveryN`
             // left -- is paid here; one the log holds nothing for is
             // skipped. A failed one is never owed: it is kept
@@ -44838,12 +43054,11 @@ impl Db {
             if staged {
                 self.unsynced = self.unsynced.saturating_add(1);
             }
-            let due = self.opts.drain_syncs_wal
-                || match self.opts.sync {
-                    SyncPolicy::Always => true,
-                    SyncPolicy::EveryN(n) => self.unsynced >= n.max(1),
-                    SyncPolicy::Explicit => false,
-                };
+            let due = match self.opts.sync {
+                SyncPolicy::Always => true,
+                SyncPolicy::EveryN(n) => self.unsynced >= n.max(1),
+                SyncPolicy::Explicit => false,
+            };
             if due
                 && (self.log_unsynced()
                     || !self.loose_wals.is_empty()
@@ -44923,7 +43138,7 @@ impl Db {
                 (id, tmp, false)
             };
             let mut opts = Db::segment_opts(&self.opts);
-            self.shared.job_buffers(&self.opts, &mut opts);
+            self.shared.job_buffers(&mut opts);
             let mut w = PieceWriter::create(&tmp, &opts, 0, self.opts.inline_bytes)?;
             // Where the run stands in the history: its records take the
             // sequence numbers from here, one each, as they commit. And
@@ -45450,20 +43665,18 @@ impl Db {
         let tmp = d.tmp;
         let w = d.w;
         let inline_readable = self.draining && self.opts.close_readable_inline && synced && w.3;
-        let presync = (self.draining && self.opts.close_presync && !inline_readable)
+        let presync = (self.draining && !inline_readable)
             .then(|| w.file_clone().ok().map(|f| (f, w.file_written())))
             .flatten();
         let limit = self.partition_limit();
         // A seal the close can name the store's first partition before
         // its finish, by an upper bound on the finished file's length,
-        // composes no Bloom: a partition's open takes none
-        // (`Options::bloom_pieces_only`). Any other is named after the
-        // finish as before, with its Bloom.
+        // composes no Bloom: a partition's open takes none. Any other is
+        // named after the finish as before, with its Bloom.
         // The bound is taken in every checked build as well, and the
         // finished file held to it.
-        let bloom_pieces_only = self.opts.bloom_pieces_only;
         let partition_ahead = move |w: &PieceWriter, src: Option<&dyn KeySource>, tombs: bool| {
-            let wanted = bloom_pieces_only && first_partition && !tombs;
+            let wanted = first_partition && !tombs;
             let bound = (wanted || cfg!(debug_assertions))
                 .then(|| w.finished_len_bound(src))
                 .flatten();
@@ -45561,9 +43774,7 @@ impl Db {
         }
         // The finish: the trailer composed and written, the Bloom and the
         // ordered index with it, from the table where the writer kept no
-        // key copies and from its own copies otherwise. Run on the writer's
-        // thread under `Options::close_finish_inline` at a drain, on the
-        // seal thread otherwise.
+        // key copies and from its own copies otherwise, on the seal thread.
         let finish = {
             let shared = shared.clone();
             move |w: PieceWriter, keys: &MemTable| {
@@ -45594,14 +43805,10 @@ impl Db {
             }
         };
         // The rest, on the seal thread: the ordered index, the link, the
-        // readable signal and the fsyncs, with the records' sync joined
-        // before the trailer's fsync where a thread took it.
+        // readable signal and the fsyncs.
         let after = {
             let shared = shared.clone();
-            move |readable: &SealReadable,
-                  done: Result<DirectFinished>,
-                  presynced: Option<std::thread::JoinHandle<std::io::Result<()>>>|
-                  -> Result<Vec<String>> {
+            move |readable: &SealReadable, done: Result<DirectFinished>| -> Result<Vec<String>> {
                 let (tombs, ahead, seg, ord, fact) = done?;
                 let name = if ahead || (first_partition && !tombs && vault::len(&tmp)? <= limit) {
                     debug_assert!(
@@ -45630,10 +43837,6 @@ impl Db {
                     return Err(err("a test failed this seal's fsync"));
                 }
                 vault::persist(&dir, || Db::with_ords(&names))?;
-                if let Some(t) = presynced {
-                    t.join()
-                        .map_err(|_| err("the records' sync thread panicked"))??;
-                }
                 seg.sync_all()?;
                 shared.drain_steps.stamp(7);
                 if ord_durable {
@@ -45652,39 +43855,11 @@ impl Db {
         // and writes nothing to the log -- so its landing covers the
         // files a size rotation closed as a seal's does.
         let wals = std::mem::take(&mut self.closed_wals);
-        if self.draining && self.opts.close_finish_inline {
-            // The records' sync first, on a thread of its own, so the
-            // device works while this thread composes the trailer
-            // (`Options::close_presync`); a thread that cannot be spawned
-            // leaves the sync to the trailer's fsync, which covers the
-            // records as well. Its error is joined into the finish's
-            // answer, before the seal's own fsync.
-            let presynced = presync.and_then(|(f, upto)| {
-                let shared = self.shared.clone();
-                std::thread::Builder::new()
-                    .name("supdb-presync".into())
-                    .spawn(move || {
-                        let r = if shared.presync_seam.load(AtomicOrdering::Acquire) != 0 {
-                            Db::seamed_presync(&shared, &f, upto, false)
-                        } else {
-                            f.sync_data()
-                        };
-                        shared.drain_steps.stamp(14);
-                        r
-                    })
-                    .ok()
-            });
-            let done = finish(w, &keys);
-            let job = move |readable: &SealReadable| -> Result<Vec<String>> {
-                seal_hold_wait(&shared, SEAL_HOLD_LANDING);
-                after(readable, done, presynced)
-            };
-            self.hand_seal(job, table, wals, Some(retiring), false);
-        } else {
+        {
             let job = move |readable: &SealReadable| -> Result<Vec<String>> {
                 seal_hold_wait(&shared, SEAL_HOLD_LANDING);
                 let done = finish(w, &keys);
-                after(readable, done, None)
+                after(readable, done)
             };
             self.hand_seal(job, table, wals, Some(retiring), presync.is_some());
             // The records' sync, on this thread while the seal thread
@@ -45702,7 +43877,7 @@ impl Db {
                 // The seams' one byte, asked once: a presync no test
                 // armed loads it and syncs.
                 let r = if self.shared.presync_seam.load(AtomicOrdering::Acquire) != 0 {
-                    Db::seamed_presync(&self.shared, &f, upto, true)
+                    Db::seamed_presync(&self.shared, &f, upto)
                 } else {
                     f.sync_data()
                 };
@@ -46152,7 +44327,7 @@ impl Db {
             .fetch_add(fences.len().max(1) as u64, AtomicOrdering::Relaxed);
         let dir = self.dir.clone();
         let mut opts = Db::segment_opts(&self.opts);
-        self.shared.job_buffers(&self.opts, &mut opts);
+        self.shared.job_buffers(&mut opts);
         let background_io = self.opts.background_io;
         let sync_every = self.opts.seal_sync_every;
         let inline_max = self.opts.inline_bytes;
@@ -46164,23 +44339,14 @@ impl Db {
         // The handle the seal thread publishes the table's snapshot
         // through, pinned for that touch of the state and nothing else:
         // the build reads only the table it writes, which the job holds.
-        // Only where the writer pins: without its pins the writer's own
-        // handle adopts a published snapshot under no pin, and a swap
-        // from another thread between its load and its clone would free
-        // what it took.
-        let snap_reader = if self.opts.writer_pins {
-            let r = self.seal_reader();
-            // Every engine slot has a claimant by name, and one more would
-            // take a seal's silently: the fast path would go, and no
-            // count would say so.
-            debug_assert!(
-                r.is_some(),
-                "the seal found no engine slot for its snapshot"
-            );
-            r
-        } else {
-            None
-        };
+        let snap_reader = self.seal_reader();
+        // Every engine slot has a claimant by name, and one more would
+        // take a seal's silently: the fast path would go, and no count
+        // would say so.
+        debug_assert!(
+            snap_reader.is_some(),
+            "the seal found no engine slot for its snapshot"
+        );
         // Reads around the table being sealed, by the writes of the
         // tables sealed since the store's scan count last moved: a seal
         // far from every scan builds no copy for scans that are not
@@ -46210,7 +44376,6 @@ impl Db {
             .reads_near
             .store(near || self.draining, AtomicOrdering::Release);
         let build_copy = self.draining || near || self.opts.seal_snapshot_far;
-        let bloom_pieces_only = self.opts.bloom_pieces_only;
         // As the seal's writer has them (`Shared::job_buffers`, above).
         let jobs_mapped = opts.maps();
         let job = move |readable: &SealReadable| -> Result<Vec<String>> {
@@ -46489,8 +44654,8 @@ impl Db {
                     // Named the store's first partition before the finish,
                     // by an upper bound on the finished file's length, a
                     // seal composes no Bloom, which a partition's open
-                    // takes none of (`Options::bloom_pieces_only`).
-                    let wanted = bloom_pieces_only && whole && first_partition && !tombs;
+                    // takes none of.
+                    let wanted = whole && first_partition && !tombs;
                     let bound = (wanted || cfg!(debug_assertions))
                         .then(|| w.finished_len_bound(None))
                         .flatten();
@@ -46566,59 +44731,6 @@ impl Db {
         Ok(())
     }
 
-    /// EXPERIMENT: a builder started from a commit once the writes have
-    /// piled up, so the organisation the first read would otherwise
-    /// build -- the snapshot of the unsealed keys and a form per block
-    /// they overlay -- is made on a core the writer is not using, before
-    /// a read asks. A builder still running is left to finish; the
-    /// count is the memtable's, so a seal's fresh table starts the next
-    /// one over.
-    fn build_ahead_if_due(&mut self) {
-        let due = self.opts.build_ahead_on_commit;
-        let on_publish = self.opts.build_ahead_on_publish;
-        if (due == 0 && !on_publish) || !self.cache_on() {
-            return;
-        }
-        // Nor one whose forms wait for the maintenance that installs them,
-        // which their posting made due: a builder started over it threw
-        // them away and the reason with them. The commit's own maintenance
-        // runs before this and never left them waiting; a pass on the
-        // upkeep thread that had not begun did.
-        let running = self.fs().ahead.borrow().as_ref().is_some_and(|a| {
-            a.handle.as_ref().is_some_and(|h| !h.is_finished())
-                || (!a.done.get() && a.posted.load(std::sync::atomic::Ordering::Acquire))
-        });
-        if running {
-            return;
-        }
-        let len = self.mem().len();
-        if len < self.built_ahead_len {
-            // A seal: the memtable is new and the count starts over.
-            self.built_ahead_len = 0;
-        }
-        // A publish stops the builder and retires the forms it made, so
-        // the state that replaces it has none and the writes it carries
-        // are nobody's: a generation this handle has not organised is
-        // due whatever the memtable has taken since. Without this the
-        // builder started at a commit, the seal's own publish killed it,
-        // and no later commit was a burst away from the last -- a store
-        // with a hundred pieces reached its reads with one block built.
-        let gen = self.state().gen;
-        let fresh = gen != self.built_ahead_gen;
-        if fresh && !on_publish && self.built_ahead_gen != 0 {
-            // Restarted by the count alone: the publish only resets it.
-            self.built_ahead_gen = gen;
-            self.built_ahead_len = len;
-            return;
-        }
-        if !fresh && (due == 0 || len - self.built_ahead_len < due) {
-            return;
-        }
-        self.built_ahead_gen = gen;
-        self.built_ahead_len = len;
-        self.start_ahead();
-    }
-
     /// Wait for whatever seal and merge are in flight, starting nothing new
     /// (a joined seal may still trigger a merge when compaction is on and
     /// the level-0 count says so). For an experiment that wants a store in a
@@ -46633,30 +44745,6 @@ impl Db {
         self.join_upkeep();
         self.maint_request(MaintAsk::Settle)?;
         self.join_ahead();
-        // The arm that builds ahead at every publish
-        // (`Options::build_ahead_on_publish`): a builder the writer started
-        // over a state the segment work has since replaced -- a seal's
-        // freeze, whose landing publishes after it -- built forms the next
-        // install drops, and the builder for the state that stands started
-        // only at the next commit, after the commit had lent its upkeep, so
-        // whether the commit's pass installed its forms was a race the
-        // builder lost one run in sixty. The stale one goes, and the one
-        // for the state as it stands is started and joined here.
-        if self.opts.build_ahead_on_publish {
-            let gen = self.state().gen;
-            if self
-                .fs()
-                .ahead
-                .borrow()
-                .as_ref()
-                .is_some_and(|a| a.gen != gen)
-            {
-                self.stop_ahead();
-            }
-            self.build_ahead_if_due();
-            self.join_ahead();
-        }
-        self.settle_keeper();
         Ok(())
     }
 
@@ -46864,8 +44952,8 @@ impl Db {
         self.draining = true;
         self.drain_first = false;
         // Reads come after a drain: its landings, and whatever lands
-        // before the next seal says otherwise, take their pieces' ranks
-        // (`Options::land_ranks_far`), whichever path the drain's own
+        // before the next seal says otherwise, take their pieces' ranks,
+        // whichever path the drain's own
         // seal takes.
         self.shared.reads_near.store(true, AtomicOrdering::Release);
         // A run's close that awaits the writer's word for its durable
@@ -47072,24 +45160,19 @@ impl Db {
     }
 
     /// The end of the writer's publish: `old` retired, the forms it
-    /// replaced swept, the keeper told, and the state organised.
+    /// replaced swept.
     fn published(&mut self, old: *const State) {
         retire_state(&self.shared, old as *mut State);
         self.sweep_retired_forms();
-        self.wake_keeper();
-        self.build_ahead_if_due();
     }
 
     /// `published` for a publish made with the upkeep away: nothing swept
-    /// while it is lent, since only its holder sweeps, and the builder
-    /// left to the commit's own look.
+    /// while it is lent, since only its holder sweeps.
     fn published_away(&mut self, old: *const State) {
         retire_state(&self.shared, old as *mut State);
         if self.fs_home() {
             self.sweep_retired_forms();
-            self.build_ahead_if_due();
         }
-        self.wake_keeper();
     }
 
     /// The live memtable frozen and a fresh one live, in one publish;
@@ -47350,15 +45433,12 @@ impl Db {
     /// (`Reader::cache_on`) and a list kept for a look that is not coming
     /// held every table frozen meanwhile.
     fn replaced_from_in(opts: &Options, shared: &Shared, sharing: bool) -> Option<Keep> {
-        (!sharing
-            && opts.forms_carry
-            && opts.commit_forms
-            && opts.scan_block_cache
-            && !opts.freeze_settles)
-            .then(|| Keep {
+        (!sharing && opts.commit_forms && opts.scan_block_cache && !opts.freeze_settles).then(
+            || Keep {
                 from: shared.upkeep_lives.load(AtomicOrdering::SeqCst),
                 bytes: shared.keep_bytes,
-            })
+            },
+        )
     }
 
     /// `p` swapped in as the store's state where `cur_p` still stands,
@@ -47447,26 +45527,23 @@ impl Db {
 
     /// After a publish that kept tables for the upkeep's look: where it
     /// kept fewer than the upkeep is behind, the upkeep thread asked to
-    /// give its forms up (`Options::upkeep_abandons`), at the store's
+    /// give its forms up, at the store's
     /// scan count, so that a scan before the thread gets to it makes the
     /// ask stale.
     fn ask_abandon(opts: &Options, shared: &Shared, st: &State, keep: Option<Keep>) {
-        if opts.upkeep_abandons
-            && matches!(opts.upkeep, Upkeep::Background(_))
-            && st.keeps_short(keep, shared)
-        {
+        if matches!(opts.upkeep, Upkeep::Background(_)) && st.keeps_short(keep, shared) {
             shared
                 .abandon_at
                 .store(shared.scans_all(), AtomicOrdering::Release);
         }
     }
 
-    /// Whether the freeze carries the forms (`Options::forms_carry`), with
+    /// Whether the freeze carries the forms (`Options::freeze_settles`), with
     /// what it needs done first: the log read, which carries the writer's
     /// tables to the state it holds, then the backlog settled and every
     /// dirty form published into it.
     fn freeze_prepare(&self) -> bool {
-        if !(self.opts.forms_carry && self.opts.commit_forms && self.opts.scan_block_cache) {
+        if !(self.opts.commit_forms && self.opts.scan_block_cache) {
             return false;
         }
         let cur = self.state();
@@ -47506,9 +45583,7 @@ impl Db {
         let np = next.segs.partition_point(|s| s.level > 0);
         let l0 = &next.segs[np..];
         let ctx = self.build_ctx();
-        let bounds: Option<Vec<_>> = if ctx.rank_pieces().is_err() {
-            None
-        } else {
+        let bounds: Option<Vec<_>> = {
             next.segs[..np]
                 .iter()
                 .map(|seg| ctx.table_bounds(seg, l0).ok())
@@ -47847,13 +45922,6 @@ impl Db {
         self.r.fs().copy_packs.get()
     }
 
-    /// The writer's scans whose start seek seeded the partition's reader
-    /// with its cursor (`Options::zpages_seek_seeds`).
-    pub fn seek_seeds(&self) -> u64 {
-        self.take_back_upkeep();
-        self.r.fs().seek_seeds.get()
-    }
-
     /// The writer's scans that started in a block its scans keep starting
     /// in, and those that started on a copy with no seek through the form
     /// (`Options::promote_starts`).
@@ -47863,7 +45931,7 @@ impl Db {
     }
 
     /// The sweeps at an operation's end answered from the remembered pin
-    /// without a walk of the reader table (`Options::sweep_remembers_pin`).
+    /// without a walk of the reader table (`Readers::oldest_for`).
     pub fn sweep_shortcuts(&self) -> u64 {
         self.r
             .shared
@@ -48109,8 +46177,7 @@ impl Reader {
 
     /// A handle for the seal thread, which publishes the frozen table's
     /// snapshot into the state (`Options::seal_snapshot`): a caller's
-    /// handle in shape -- it pins through its slot under `Dirty`,
-    /// whatever `Options::writer_pins` says of the engine's own -- on an
+    /// handle in shape -- it pins through its slot under `Dirty` -- on an
     /// engine slot, counted as nobody's. None when the engine's slots
     /// are taken, and the seal publishes nothing.
     fn seal_reader(&self) -> Option<Reader> {
@@ -48425,12 +46492,10 @@ impl Reader {
             return;
         }
         // Out of core the builder builds every block a burst dirtied from
-        // pages the bound pushed out, for scans that read a few of them
-        // (`Options::ahead_out_of_core`).
+        // pages the bound pushed out, for scans that read a few of them,
+        // only for the partitions whose pages are in memory
+        // (`ahead_partition_resident`).
         if self.shared.zgate.load() != zselect::GATE_RAW {
-            if !self.opts.ahead_out_of_core {
-                return;
-            }
             // Out of core the builder's forms repay their build through the
             // scans after it, so it waits for a state that is being scanned
             // (`Options::ahead_out_of_core_scans`); a pass of a few thousand
@@ -48859,16 +46924,10 @@ impl Db {
         answered
     }
 
-    /// `f` run on the store's segment work, inline: the writer's upkeep
-    /// and builder brought home first where the writer does not pin
-    /// (`Options::writer_pins`), since without its pins every publish had
-    /// them home, and the state the writer's operation holds moved to
-    /// whatever `f` published, as the writer's own publishes move it.
+    /// `f` run on the store's segment work, inline: the state the writer's
+    /// operation holds moved to whatever `f` published, as the writer's
+    /// own publishes move it.
     fn with_maint<T>(&mut self, f: impl FnOnce(&mut Maint) -> T) -> T {
-        if !self.opts.writer_pins {
-            self.take_back_upkeep();
-            self.stop_ahead();
-        }
         let MaintHome::Here(m) = &mut self.maint else {
             unreachable!("the segment work is inline where the writer drives it")
         };
@@ -49118,20 +47177,15 @@ impl Db {
     }
 
     /// A presync a test armed (`Shared::presync_seam`): held while the
-    /// hold is on, where `holds` (the writer's presync; the thread's on the
-    /// inline arm is not held), saying it waits (`PRESYNC_WAITING`), then the injected failure if one is armed,
+    /// hold is on, saying it waits (`PRESYNC_WAITING`), then the injected
+    /// failure if one is armed,
     /// taken once, or the fdatasync: a store whose queue the failure
     /// stopped still closes runs while its frozen list has room, and their
     /// presyncs sync.
     #[cold]
     #[inline(never)]
-    fn seamed_presync(
-        shared: &Shared,
-        f: &vault::File,
-        upto: u64,
-        holds: bool,
-    ) -> std::io::Result<()> {
-        if holds && shared.presync_seam.load(AtomicOrdering::Acquire) & PRESYNC_HOLD != 0 {
+    fn seamed_presync(shared: &Shared, f: &vault::File, upto: u64) -> std::io::Result<()> {
+        if shared.presync_seam.load(AtomicOrdering::Acquire) & PRESYNC_HOLD != 0 {
             shared
                 .presync_seam
                 .fetch_or(PRESYNC_WAITING, AtomicOrdering::AcqRel);
@@ -50049,11 +48103,7 @@ impl Db {
             MaintHome::Away(a) => a.thread.as_ref(),
             MaintHome::Here(_) => None,
         };
-        me.shared.life.end([
-            maint,
-            me.shared.upkeep.thread.get(),
-            me.shared.keeper_thread.get(),
-        ]);
+        me.shared.life.end([maint, me.shared.upkeep.thread.get()]);
         // And the threads of an encrypted store's registration, which run
         // on past a forget where a dead process's do not.
         vault::crash(&me.dir);
@@ -50113,13 +48163,8 @@ const ZPARSE_CHAINS: u32 = 4;
 /// own shape, by name: a tuple of flags read by position lost the raw
 /// drop to the decode timer's slot when a flag before them went.
 struct ZAttachLines {
-    fence: zpages::FenceSearch,
-    memo_ahead: bool,
     drop_raw: bool,
     time_decodes: bool,
-    cursor_view: bool,
-    group_ahead: bool,
-    walk_owns: bool,
 }
 
 /// Rounds `zpages_settle` makes at most over the partitions that lack a
@@ -50165,28 +48210,6 @@ impl Db {
         opts.read_advice != ReadAdvice::Normal
     }
 
-    /// How a form file meets the handles' memos, by the options
-    /// (`Options::zpages_memo`, `Options::zpages_memo_hash`).
-    /// How a form file's fence is searched, from the options: the tree
-    /// where asked, else the flat words where asked, else the keys.
-    fn fence_search(opts: &Options) -> zpages::FenceSearch {
-        if opts.zpages_fence_tree {
-            zpages::FenceSearch::Tree
-        } else if opts.zpages_fence_words {
-            zpages::FenceSearch::Words
-        } else {
-            zpages::FenceSearch::Keys
-        }
-    }
-
-    fn z_memo(opts: &Options) -> zfile::MemoShape {
-        match (opts.zpages_memo, opts.zpages_memo_hash) {
-            (false, _) => zfile::MemoShape::Off,
-            (true, false) => zfile::MemoShape::Linear,
-            (true, true) => zfile::MemoShape::Hashed,
-        }
-    }
-
     /// `seg`'s form file attached from the file its name carries, if there is
     /// one that checks out against the segment: installed, counted, and
     /// true. A file that does not check out is counted by kind and left
@@ -50198,10 +48221,8 @@ impl Db {
         dir: &Path,
         seg: &Seg,
         advise: bool,
-        memo: zfile::MemoShape,
+        memo: bool,
         prefetch: bool,
-        trusted: bool,
-        memo_first: bool,
         lines: ZAttachLines,
         stride: &zfile::StrideAttach,
         ev: &zfile::ZEvents,
@@ -50220,10 +48241,9 @@ impl Db {
             advise,
             memo,
             prefetch,
-            trusted,
-            memo_first,
-            lines.fence,
-            lines.memo_ahead,
+            true,
+            zpages::FenceSearch::Words,
+            true,
             stride,
         ) {
             Ok(mut side) => {
@@ -50231,9 +48251,8 @@ impl Db {
                 side.own_decoder = true;
                 side.flat_decoder = true;
                 side.flat_slack = true;
-                side.cursor_view = lines.cursor_view;
-                side.group_ahead = lines.group_ahead;
-                side.walk_owns = lines.walk_owns;
+                side.cursor_view = true;
+                side.group_ahead = true;
                 let installed = seg.z.install(side);
                 if installed {
                     zfile::ZEvents::add(&ev.attached, 1);
@@ -50281,18 +48300,11 @@ impl Db {
                 &self.dir,
                 seg,
                 advise,
-                Db::z_memo(&self.opts),
+                self.opts.zpages_memo,
                 self.opts.zpages_scan_prefetch,
-                self.opts.zpages_trusted_views,
-                self.opts.zpages_memo_first,
                 ZAttachLines {
-                    fence: Db::fence_search(&self.opts),
-                    memo_ahead: self.opts.zpages_memo_ahead,
                     drop_raw: z_drop_now(&self.opts, &self.shared),
                     time_decodes: self.opts.z_times_decodes(),
-                    cursor_view: self.opts.zpages_cursor_view,
-                    group_ahead: self.opts.zpages_group_ahead,
-                    walk_owns: self.opts.zpages_walk_owns_decodes,
                 },
                 &self.opts.z_stride_attach(),
                 ev,
@@ -50335,12 +48347,11 @@ impl Db {
                     id,
                     end,
                     advise,
-                    Db::z_memo(&self.opts),
+                    self.opts.zpages_memo,
                     self.opts.zpages_scan_prefetch,
-                    self.opts.zpages_trusted_views,
-                    self.opts.zpages_memo_first,
-                    Db::fence_search(&self.opts),
-                    self.opts.zpages_memo_ahead,
+                    true,
+                    zpages::FenceSearch::Words,
+                    true,
                     &self.opts.z_stride_attach_built(&b),
                 ) {
                     Ok(mut side) => {
@@ -50348,9 +48359,8 @@ impl Db {
                         side.own_decoder = true;
                         side.flat_decoder = true;
                         side.flat_slack = true;
-                        side.cursor_view = self.opts.zpages_cursor_view;
-                        side.group_ahead = self.opts.zpages_group_ahead;
-                        side.walk_owns = self.opts.zpages_walk_owns_decodes;
+                        side.cursor_view = true;
+                        side.group_ahead = true;
                         if seg.z.install(side) {
                             ev.built(&b);
                             zfile::ZEvents::add(&ev.attached, 1);
@@ -50939,13 +48949,12 @@ impl SnapBounds {
         if self.ready[b].load(AtomicOrdering::Acquire) {
             return Ok(&self.cuts);
         }
-        // Under `Options::zpages_block_cursor` a covered partition's cuts
-        // are the build's, found where its one cursor stops at each key
+        // A covered partition's cuts are the build's, found where its one cursor stops at each key
         // (`PartReader::scan_until`, `PartReader::cut`): left unresolved
         // here, which `Over::cut` reads as "the build searches", and the
         // block not marked ready, so a build that reads the raw form later
         // takes them this way as before.
-        if rd.opts.zpages_block_cursor && rd.zc(seg).is_some() {
+        if rd.zc(seg).is_some() {
             return Ok(&self.cuts);
         }
         let lo = self.at[b] as usize;
@@ -51137,7 +49146,7 @@ struct AheadForm {
     bytes: usize,
     form: Cached,
     /// The keys that bound the block (`Reader::block_bounds`), read by
-    /// the builder under `Options::ahead_sends_bounds`, and none
+    /// the builder under and none
     /// otherwise, for the install to read itself.
     bounds: Option<BlockBounds>,
 }
@@ -51174,13 +49183,10 @@ impl Reader {
     /// Whether the builder ahead builds a partition's blocks: the share of
     /// the pages a build reads -- the form file's where one serves, else
     /// the record region's -- that the page cache holds is at least
-    /// `Options::ahead_resident_pct`, by the kernel's answer or the test's
-    /// seam (`ZInject::set_records_resident`). Zero builds whatever is held.
+    /// `AHEAD_RESIDENT_PCT`, by the kernel's answer or the test's seam
+    /// (`ZInject::set_records_resident`).
     fn ahead_partition_resident(&self, seg: &Seg) -> bool {
-        let pct = self.opts.ahead_resident_pct;
-        if pct == 0 {
-            return true;
-        }
+        let pct = AHEAD_RESIDENT_PCT;
         let share = match self
             .opts
             .zpages_inject
@@ -51224,13 +49230,12 @@ impl Reader {
         // by it too: the store sheds past the budget only as it installs.
         let budget = self.cache_budget();
         let mut sent = 0usize;
-        ctx.rank_pieces()?;
         let np = self.segs().partition_point(|s| s.level > 0);
         let l0 = &self.segs()[np..];
         for (pi, seg) in self.segs()[..np].iter().enumerate() {
             // A partition whose pages the page cache does not hold is the
             // scans' to build from, block by block, not the builder's to
-            // read whole from the device (`Options::ahead_resident_pct`).
+            // read whole from the device.
             if !self.ahead_partition_resident(seg) {
                 self.shared.ahead_cold.fetch_add(1, AtomicOrdering::Relaxed);
                 continue;
@@ -51319,10 +49324,7 @@ impl Reader {
                 self.shared.forms_events[9].fetch_add(1, AtomicOrdering::Relaxed);
                 let bytes = self.fbytes(&form);
                 sent += bytes;
-                let bounds = self
-                    .opts
-                    .ahead_sends_bounds
-                    .then(|| self.block_bounds(seg, b));
+                let bounds = Some(self.block_bounds(seg, b));
                 forms.push(AheadForm {
                     block: b as u32,
                     bytes,
@@ -51333,52 +49335,6 @@ impl Reader {
         }
         Ok(())
     }
-}
-
-/// PROTOTYPE: the run keeper in flight: its thread, and the flag that
-/// stops it.
-struct Keeper {
-    handle: Option<std::thread::JoinHandle<()>>,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
-
-/// How long the keeper sleeps between looks at the commits, from the
-/// shortest after a tick that did something, doubling while nothing is
-/// due, to the longest, which is also how often a dormant keeper looks
-/// for a scan.
-const KEEPER_POLL_MIN: std::time::Duration = std::time::Duration::from_micros(100);
-const KEEPER_POLL_MAX: std::time::Duration = std::time::Duration::from_millis(20);
-/// Retired snapshot versions still held by a pinned reader past which
-/// the keeper stops publishing; see `keep_tick`.
-const KEEPER_RETIRED_MAX: usize = 8;
-/// The fewest writes an extension is made for, below a sixteenth of
-/// the version's entries; see `keep_tick`.
-const KEEPER_MIN_BATCH: usize = 256;
-
-/// What the keeper holds between ticks: the version it last published,
-/// the generation and the memtables it is over, the committed log
-/// position it was extended to, and the store's scan count as it last
-/// saw it with the commit that count was seen at.
-#[derive(Default)]
-struct Kept {
-    snap: Option<std::sync::Arc<Snapshot>>,
-    gen: u64,
-    live: Option<std::sync::Arc<MemTable>>,
-    frozen: Vec<std::sync::Arc<MemTable>>,
-    seen_log: usize,
-    scans_seen: u64,
-    scan_at: (u64, usize),
-}
-
-/// What a keeper's tick asks for next.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Want {
-    /// Look again at once: something was done and more may have landed.
-    More,
-    /// Nothing until a commit.
-    Commit,
-    /// Nothing until a scan over the store, or a publish.
-    Scan,
 }
 
 /// Put the calling thread in the idle scheduling class, which runs only
@@ -51411,165 +49367,6 @@ fn thread_cpu_ns() -> u64 {
 }
 
 impl Reader {
-    /// PROTOTYPE: the run keeper's loop, on a handle of its own. Each
-    /// tick pins the state, carries the snapshot across a publish if one
-    /// happened, extends it to the last commit once enough has landed
-    /// and publishes the result; then the keeper sleeps and looks again,
-    /// for as short as `KEEPER_POLL_MIN` after a tick that did
-    /// something and doubling while nothing is due, to
-    /// `KEEPER_POLL_MAX`, which is also how often a dormant keeper looks
-    /// for a scan. Nothing on the commit path or the read path wakes it:
-    /// the version before this one was unparked by every commit, and
-    /// the wake is a futex call and an interrupt to an idle core, on
-    /// this guest a VM exit paid by the thread that woke it -- ycsb-A's
-    /// commits at a hundred thousand keys read 12-23% slower for it. A
-    /// publish and a settle wake it at once, and a settle's tick brings
-    /// the snapshot current whatever the regime or the batch bound says,
-    /// and answers on `keeper_done`.
-    fn keep(&self, stop: &std::sync::atomic::AtomicBool) {
-        let _ = self.shared.keeper_thread.set(std::thread::current());
-        let mut k = Kept::default();
-        let mut idle = KEEPER_POLL_MIN;
-        loop {
-            if stop.load(AtomicOrdering::SeqCst) || self.shared.life.dead() {
-                break;
-            }
-            let flush = self.shared.keeper_seq.load(AtomicOrdering::SeqCst);
-            let forced = flush != self.shared.keeper_done.load(AtomicOrdering::Relaxed);
-            let want = self.keep_tick(&mut k, forced);
-            if forced && want != Want::More {
-                self.shared.keeper_done.store(flush, AtomicOrdering::SeqCst);
-            }
-            match want {
-                Want::More => idle = KEEPER_POLL_MIN,
-                Want::Commit => {
-                    std::thread::park_timeout(idle);
-                    idle = (idle * 2).min(KEEPER_POLL_MAX);
-                }
-                Want::Scan => std::thread::park_timeout(KEEPER_POLL_MAX),
-            }
-        }
-    }
-
-    /// One tick of the keeper: see `keep`.
-    fn keep_tick(&self, k: &mut Kept, forced: bool) -> Want {
-        let Some(slot) = self.slot else {
-            return Want::Scan;
-        };
-        if self.isolation.get() == Isolation::Snapshot {
-            self.release();
-        }
-        self.shared.readers.pin(slot);
-        let p = self.shared.state.load(AtomicOrdering::Acquire);
-        self.held.store(p, AtomicOrdering::Relaxed);
-        self.isolation.set(Isolation::Snapshot);
-        // SAFETY: pinned above, so not freed under this handle.
-        let st = unsafe { &*p };
-        let mem = &st.mem;
-        // A publish since the last tick: the snapshot carried across it
-        // where the memtables allow, and dropped otherwise.
-        if st.gen != k.gen {
-            let carried = k.snap.take().and_then(|s| {
-                let live = k.live.clone()?;
-                self.carry_snapshot(s, &live, &k.frozen, st, true)
-            });
-            k.gen = st.gen;
-            k.live = Some(mem.clone());
-            k.frozen = st.frozen.clone();
-            // The carried version's mark, so the next tick extends only
-            // for the commits past it; none, where nothing carried.
-            k.seen_log = carried.as_ref().map_or(0, |s| s.log_at);
-            if let Some(s) = &carried {
-                self.shared
-                    .snap_carried
-                    .fetch_add(1, AtomicOrdering::Relaxed);
-                self.publish_snapshot(s);
-            }
-            k.snap = carried;
-        }
-        // The regime: nothing before the first scan over the store, and
-        // past the bound of writes since the last one, nothing until the
-        // next. The scan's position is taken as the commit it was seen
-        // at, which is at or past where it happened.
-        let life = self.shared.scans_life.load(AtomicOrdering::SeqCst);
-        if life != k.scans_seen {
-            k.scans_seen = life;
-            k.scan_at = (st.gen, mem.committed_log());
-        }
-        if !forced {
-            let pct = self.opts.snapshot_keeper_recent_pct;
-            let far = life == 0
-                || (pct > 0 && {
-                    let keys: usize = st.segs.iter().map(|s| s.blob.keys()).sum();
-                    let since = if k.scan_at.0 == st.gen {
-                        mem.committed_log().saturating_sub(k.scan_at.1)
-                    } else {
-                        mem.committed_log()
-                    };
-                    since > keys / 100 * pct
-                });
-            if far {
-                self.release();
-                return Want::Scan;
-            }
-        }
-        // The position and the count of one commit.
-        let (log, len, _) = mem.committed_at();
-        // Current, or behind by less than a sixteenth of what the version
-        // holds: an extension merges the whole entry run, so one per
-        // commit over a mix of small batches is a copy of the run per
-        // hundred writes -- ycsb-A at a hundred thousand keys read 0.82x
-        // beside the runs with the keeper streaming that much -- and
-        // what a scan then finds behind is a sixteenth's copy, which it
-        // makes for itself. A settle brings it current whatever the lag.
-        let behind = k.snap.as_ref().map_or(usize::MAX, |s| {
-            len.saturating_sub(s.live_len) + log.saturating_sub(k.seen_log)
-        });
-        let held = k.snap.as_ref().map_or(0, |s| s.len());
-        let current = behind == 0 || (!forced && behind < (held / 16).max(KEEPER_MIN_BATCH));
-        if current {
-            self.release();
-            return Want::Commit;
-        }
-        // The base: the keeper's own version, or the published one when
-        // a scan carried it further and it stops at or before this
-        // commit -- the writer's own reads cover what it has staged, and
-        // a version past the commit is no base for one at it.
-        let published = self
-            .adopt_snapshot()
-            .filter(|s| s.live_len <= len && s.side.is_empty() && s.fresh.is_empty());
-        let base = match (k.snap.take(), published) {
-            (Some(a), Some(b)) if (b.live_len, b.log_at) > (a.live_len, a.log_at) => Some(b),
-            (Some(a), _) => Some(a),
-            (None, b) => b,
-        }
-        .or_else(|| self.frozen_base());
-        let next = match base {
-            Some(s) => {
-                self.shared
-                    .snap_extends
-                    .fetch_add(1, AtomicOrdering::Relaxed);
-                std::sync::Arc::new(s.extend(mem, len, self.opts.snapshot_runs))
-            }
-            None => std::sync::Arc::new(self.build_snapshot(len)),
-        };
-        self.shared.snap_kept.fetch_add(1, AtomicOrdering::Relaxed);
-        // A version is published only while the ones it replaced are
-        // being freed: a handle pinned under `Snapshot` across a burst
-        // holds every version retired since it pinned, a copy of the run
-        // per commit, and the keeper's own version is dropped here at
-        // the next tick instead. Whoever adopts the last published one
-        // carries it forward, so nothing is wrong, only later.
-        let retired = self.shared.retired_snaps.len();
-        if retired < KEEPER_RETIRED_MAX {
-            self.publish_snapshot(&next);
-        }
-        k.snap = Some(next);
-        k.seen_log = log;
-        self.release();
-        Want::More
-    }
-
     /// PROTOTYPE: the keeper's snapshot, over the memtables `k` names,
     /// carried into the state `st`: unchanged where the memtables are
     /// the same, which is a merge; at a freeze, brought current to the
@@ -51711,13 +49508,6 @@ struct UpkeepTo {
     /// The writes lent up to this commit, over the store's life: the
     /// thread publishes it as filed once its pass is done.
     lent: u64,
-    /// Writes the thread lets gather before it begins a pass, resolved
-    /// from `Options::upkeep_batch_pct` against the store's keys at the
-    /// commit; zero begins one at once.
-    batch: u64,
-    /// The most writes a pass files before it re-posts the rest, from
-    /// `Options::upkeep_pass_pct`; zero files everything.
-    cap: u64,
     /// The writes of the largest commit lent since the thread was last
     /// seen caught up, this one included: what tells a burst's batch,
     /// a commit of a thousand writes, from a mix's hundred, for the thread
@@ -51787,7 +49577,7 @@ struct Lend {
     /// `busy_ns` is time the machine had something else to run.
     cpu_ns: AtomicU64,
     /// `UpkeepTo::lent` of the last pass done: how far the thread has
-    /// filed, for `Options::upkeep_lag_pct`.
+    /// filed, for the pace's hold (`Db::hold_within`).
     filed: AtomicU64,
     /// For a measurement: passes that found another table live than the
     /// one their commit named, and filed nothing.
@@ -51844,8 +49634,6 @@ struct SeqTo {
     force: std::sync::atomic::AtomicBool,
     lent: AtomicU64,
     lives: AtomicU64,
-    batch: AtomicU64,
-    cap: AtomicU64,
     big: AtomicU64,
 }
 
@@ -51862,8 +49650,6 @@ impl SeqTo {
         self.force.store(to.force, AtomicOrdering::Relaxed);
         self.lent.store(to.lent, AtomicOrdering::Relaxed);
         self.lives.store(to.lives, AtomicOrdering::Relaxed);
-        self.batch.store(to.batch, AtomicOrdering::Relaxed);
-        self.cap.store(to.cap, AtomicOrdering::Relaxed);
         self.big.store(to.big, AtomicOrdering::Relaxed);
         self.seq.store(n + 2, AtomicOrdering::Release);
     }
@@ -51881,8 +49667,6 @@ impl SeqTo {
                     force: self.force.load(AtomicOrdering::Relaxed),
                     lent: self.lent.load(AtomicOrdering::Relaxed),
                     lives: self.lives.load(AtomicOrdering::Relaxed),
-                    batch: self.batch.load(AtomicOrdering::Relaxed),
-                    cap: self.cap.load(AtomicOrdering::Relaxed),
                     big: self.big.load(AtomicOrdering::Relaxed),
                 };
                 std::sync::atomic::fence(AtomicOrdering::Acquire);
@@ -51917,19 +49701,14 @@ const UPKEEP_POLL_MAX: std::time::Duration = std::time::Duration::from_millis(20
 const UPKEEP_ALERT: std::time::Duration = std::time::Duration::from_millis(100);
 const UPKEEP_WAKE_WRITES: usize = 256;
 
-/// A syncing commit's paced batch is held to the share alone where the
-/// batch times this is at least the store's keys -- a batch of a twentieth
-/// of the store or more (`Options::upkeep_pace_syncs_to_share`).
-const PACE_SYNCS_SHARE_FROM: u64 = 20;
+/// The share of a partition's pages, in percent, the page cache holds for
+/// the builder ahead to build its blocks out of core
+/// (`Reader::ahead_partition_resident`): without the gate the builder read
+/// every dirtied block from pages the bound had pushed out, 69,000-83,000
+/// major faults a sweep against 31,000.
+const AHEAD_RESIDENT_PCT: u32 = 90;
 
-/// The largest batch held to the share alone: the hold waits out the
-/// thread's filing of the batch, under a microsecond a write in core, so a
-/// batch of this many is a millisecond or two of it, and a larger one is
-/// left a batch behind as before rather than holding the writer for its
-/// whole filing (`Options::upkeep_pace_syncs_to_share`).
-const PACE_SYNCS_SHARE_MAX_BATCH: usize = 2048;
-
-/// The weight `Options::upkeep_pace_syncs_model` gives the scan's wait
+/// The weight the syncing pace's model (`PaceRuns`) gives the scan's wait
 /// against the commit's: the suite's `weighted_ms`, which trades a burst
 /// against the pass after it, counts the pass twice.
 const PACE_READ_WEIGHT: u64 = 2;
@@ -51938,8 +49717,8 @@ const PACE_READ_WEIGHT: u64 = 2;
 /// runs longer than this share its last count.
 const PACE_RUN_HIST: usize = 64;
 
-/// The runs of syncing commits between scans, for
-/// `Options::upkeep_pace_syncs_model`: the run in progress, whether reads
+/// The runs of syncing commits between scans, for the syncing pace's
+/// hold (`Options::upkeep_pace_syncs_bp`): the run in progress, whether reads
 /// were around at its first commit, and how many of the runs that were
 /// ended after each count of commits.
 struct PaceRuns {
@@ -52212,11 +49991,6 @@ mod pace_runs_tests {
 const UPKEEP_YIELD_ENTRIES: usize = 2048;
 const UPKEEP_YIELD_WRITES: usize = 2048;
 
-/// How long the upkeep thread lets a commit short of
-/// `Options::upkeep_batch_pct` wait before it begins the pass anyway:
-/// the writes have stopped, and a read may be next.
-const UPKEEP_BATCH_WAIT: std::time::Duration = std::time::Duration::from_millis(1);
-
 impl Lend {
     /// `fs` handed over, to be brought to `to`.
     fn lend(&self, fs: FormsState, to: UpkeepTo) {
@@ -52466,7 +50240,6 @@ impl Reader {
         let lend = &shared.upkeep;
         let _ = lend.thread.set(std::thread::current());
         let mut idle = UPKEEP_POLL_MIN;
-        let mut short_since: Option<std::time::Instant> = None;
         // Alert from the start: the first commits of a store's life are
         // the ones nobody has measured a wake for.
         let mut alert_until = std::time::Instant::now() + UPKEEP_ALERT;
@@ -52477,22 +50250,6 @@ impl Reader {
             if stop.load(AtomicOrdering::SeqCst) || shared.life.dead() {
                 break;
             }
-            // Short of a batch: wait for more, unless a commit holds for
-            // the pass or the writes have stopped.
-            if self.opts.upkeep_batch_pct > 0
-                && lend.state.load(AtomicOrdering::Acquire) & LEND_POSTED != 0
-            {
-                let to = lend.to.load();
-                let behind = to
-                    .lent
-                    .saturating_sub(lend.filed.load(AtomicOrdering::Acquire));
-                let since = *short_since.get_or_insert_with(std::time::Instant::now);
-                if !to.force && behind < to.batch && since.elapsed() < UPKEEP_BATCH_WAIT {
-                    std::thread::park_timeout(UPKEEP_POLL_MIN);
-                    continue;
-                }
-            }
-            short_since = None;
             let Some((fs, to)) = lend.take_out() else {
                 // Alert, the park is capped at a poll; past it, the
                 // back-off climbs as before (`Options::upkeep_alert`).
@@ -52531,7 +50288,7 @@ impl Reader {
                 Ok((fs, ran, whole, done)) => {
                     // Filed only by a pass that ran, and ran to the commit:
                     // a commit holding for the thread
-                    // (`Options::upkeep_lag_pct`) was let go by passes that
+                    // was let go by passes that
                     // had filed nothing, and the writer's tables fell past
                     // the tables the state keeps for them, so its first
                     // scan after a burst dropped them and built the store,
@@ -52592,7 +50349,7 @@ impl Reader {
         // it has read, and settles at most that many of the frozen tables'
         // carried writes, and the thread takes the rest in its next pass
         // at once: a reader waits for at most one pass, so a pass is
-        // bounded by what a reader may wait for (`Options::upkeep_pass_pct`).
+        // bounded by what a reader may wait for.
         // The bound is applied where the position is known -- in the log
         // read and the frozen settle -- and not computed here: a first
         // version compared the handle's position against the commit's
@@ -52605,7 +50362,6 @@ impl Reader {
             self.len_bound.set(to.len);
             self.wm.set(to.wm);
             self.force_due.set(to.force);
-            self.fs().read_cap.set(to.cap as usize);
             self.fs().pass_batch.set(to.big);
             self.fs().log_short.set(false);
             // Asked to give the forms up before the pass began: nothing of
@@ -52618,7 +50374,6 @@ impl Reader {
             // give up here, before the upkeep goes back to the writer.
             self.abandon_forms();
             whole = !self.fs().log_short.replace(false);
-            self.fs().read_cap.set(0);
             self.fs().pass_batch.set(0);
             self.sweep_retired_forms();
             done
@@ -52867,10 +50622,9 @@ impl Db {
         // the fsync: see `Options::upkeep_inline_bursts`, and
         // `UPKEEP_WAKE_WRITES` for where "worth waking for" is drawn.
         let mut pace = false;
-        let mut pace_syncs = false;
         // The share of the store's keys a paced batch is within and the
-        // thread may trail by (`Options::upkeep_pace_pct`).
-        let mut share = (keys as u64).saturating_mul(self.opts.upkeep_pace_pct as u64) / 100;
+        // thread may trail by (`Options::upkeep_pace_syncs_bp`).
+        let mut share = 0u64;
         // Under the held log a burst's batch is lent and never filed here
         // or waited for (`Options::held_bursts_lend`).
         let burst_lent = self.opts.held_bursts_lend
@@ -52883,16 +50637,11 @@ impl Db {
             && reads_around
             && batch >= UPKEEP_WAKE_WRITES
         {
-            // The first such batch after a scan is filed here, and so is
-            // one over the share of the store the first scan's wait is
-            // measured against; the rest are lent and paced behind the
-            // thread, the hand set once the batch is lent below.
-            if batch as u64 > share || self.upkeep_since_scan == 0 {
-                self.upkeep_hand = Hand::File;
-                self.upkeep_file_first = self.upkeep_since_scan == 0;
-                return;
-            }
-            pace = true;
+            // Filed here, the first such batch after a scan and every one
+            // after it.
+            self.upkeep_hand = Hand::File;
+            self.upkeep_file_first = self.upkeep_since_scan == 0;
+            return;
         }
         // A syncing commit's batch of a burst paced as well, within its own
         // share, while the store is in core (`Options::upkeep_pace_syncs_bp`):
@@ -52900,24 +50649,18 @@ impl Db {
         // what the first scan after the burst meets. Out of core a resolve
         // is a major fault, and the hold would pace the writer by the device;
         // out of core is the compact form installed, the census being one a
-        // full rewrite in core can enter (`Options::upkeep_pace_syncs_census`).
-        let gate = self.shared.zgate.load();
-        let in_core = if self.opts.upkeep_pace_syncs_census {
-            gate != zselect::GATE_Z
-        } else {
-            gate == zselect::GATE_RAW
-        };
+        // full rewrite in core can enter, which the raw gate alone read as
+        // out of core.
+        let in_core = self.shared.zgate.load() != zselect::GATE_Z;
         if level == 1
             && syncs
             && self.opts.upkeep_pace_syncs_bp > 0
             && reads_around
             && batch > 0
-            && (self.opts.upkeep_pace_syncs_model || batch >= UPKEEP_WAKE_WRITES)
             && in_core
         {
             share = (keys as u64).saturating_mul(self.opts.upkeep_pace_syncs_bp as u64) / 10_000;
             pace = true;
-            pace_syncs = true;
         }
         // A smaller batch with a scan since the last commit: the scans
         // behind it take the batch back before the thread's first poll,
@@ -52943,24 +50686,8 @@ impl Db {
         }
         self.upkeep_lent += batch as u64;
         self.upkeep_big = self.upkeep_big.max(batch as u64);
-        // The bound and the batch, shares of the store's keys.
-        let lag = (keys / 100 * self.opts.upkeep_lag_pct).max(1) as u64;
-        let batch_of = if self.opts.upkeep_batch_pct > 0 {
-            (keys / 100 * self.opts.upkeep_batch_pct).max(1) as u64
-        } else {
-            0
-        };
-        let cap_of = if self.opts.upkeep_pass_pct > 0 {
-            (keys / 100 * self.opts.upkeep_pass_pct).max(1) as u64
-        } else {
-            0
-        };
-        let bounded = level == 1
-            && reads_around
-            && self.opts.upkeep_lag_pct > 0
-            && self.upkeep_behind() > lag;
         let force = match level {
-            0 | 1 => bounded,
+            0 | 1 => false,
             2 => reads_around,
             _ => true,
         };
@@ -52985,9 +50712,6 @@ impl Db {
         self.upkeep_hand = match (level, reads_around, batch) {
             (2, true, b) if b >= UPKEEP_WAKE_WRITES && !self.commit_files_it() => Hand::Hold,
             (2, _, _) => Hand::Inline,
-            // Past the bound the commit holds until the thread has caught
-            // up, then runs ahead again: see `Options::upkeep_lag_pct`.
-            (1, _, _) if bounded => Hand::Hold,
             (_, _, 0) | (0 | 1, _, _) | (_, false, _) => Hand::Lend,
             (_, true, _) => Hand::Hold,
         };
@@ -53014,8 +50738,6 @@ impl Db {
             force,
             lent: self.upkeep_lent,
             lives,
-            batch: batch_of,
-            cap: cap_of,
             big: self.upkeep_big,
         };
         match self.r.lend_fs() {
@@ -53035,27 +50757,9 @@ impl Db {
         // the thread at three million keys against 1.5 of filing, and
         // the writer waited for all of it.
         if pace && self.upkeep_hand == Hand::Lend {
-            // A syncing batch within the share alone: its thread filed it
-            // beside the fsync, and what is left is the first scan's to wait
-            // for otherwise (`Options::upkeep_pace_syncs_to_share`).
-            let within = if pace_syncs && self.opts.upkeep_pace_syncs_model {
-                // The batch's filing held for where a scan is the likelier
-                // next, the backlog bound otherwise
-                // (`Options::upkeep_pace_syncs_model`).
-                if self.pace_runs.hold_pays() {
-                    0
-                } else {
-                    share.max(batch as u64)
-                }
-            } else if pace_syncs
-                && self.opts.upkeep_pace_syncs_to_share
-                && batch as u64 * PACE_SYNCS_SHARE_FROM >= keys as u64
-                && batch <= PACE_SYNCS_SHARE_MAX_BATCH
-            {
-                share
-            } else if !pace_syncs && self.opts.upkeep_pace_holds {
-                // Held for its filing: the first scan after the burst
-                // meets no trail (`Options::upkeep_pace_holds`).
+            // A syncing batch's filing held for where a scan is the likelier
+            // next, the backlog bound otherwise (`PaceRuns::hold_pays`).
+            let within = if self.pace_runs.hold_pays() {
                 0
             } else {
                 share.max(batch as u64)
@@ -53104,20 +50808,9 @@ impl Db {
             // A burst's batch lent: the thread brought within a share of
             // the store of the writer before the next batch is committed,
             // so the thread files behind the writer and the backlog never
-            // grows past the share (`Options::upkeep_pace_pct`).
+            // grows past the share (`Options::upkeep_pace_syncs_bp`).
             Hand::Pace(within) => {
                 self.hold_within(within);
-                Ok(true)
-            }
-            Hand::Hold if matches!(self.opts.upkeep, Upkeep::Background(1)) => {
-                let keys: usize = self
-                    .segs()
-                    .iter()
-                    .filter(|s| s.level > 0)
-                    .map(|s| s.blob.keys())
-                    .sum();
-                let lag = (keys / 100 * self.opts.upkeep_lag_pct).max(1) as u64;
-                self.hold_within(lag / 2);
                 Ok(true)
             }
             Hand::Hold => {
@@ -53253,7 +50946,7 @@ impl Db {
     }
 
     /// Partitions the builder ahead left to the scans for the page cache
-    /// holding too few of their pages (`Options::ahead_resident_pct`), over
+    /// holding too few of their pages, over
     /// the store's life.
     #[doc(hidden)]
     pub fn ahead_cold(&self) -> u64 {
@@ -53583,7 +51276,7 @@ impl Db {
     }
 
     /// The times the upkeep thread gave its forms up because the writes
-    /// outran it (`Options::upkeep_abandons`).
+    /// outran it.
     #[doc(hidden)]
     pub fn upkeep_abandons(&self) -> u64 {
         self.shared.abandons.load(AtomicOrdering::Relaxed)
@@ -53638,8 +51331,7 @@ impl Db {
     }
 
     /// Writes lent to the upkeep thread and not yet filed, by its last
-    /// report: what a paced commit holds to at most its batch
-    /// (`Options::upkeep_pace_pct`).
+    /// report: what a paced commit holds to at most its batch.
     #[doc(hidden)]
     pub fn upkeep_behind_writes(&self) -> u64 {
         self.upkeep_behind()
@@ -53664,87 +51356,6 @@ impl Db {
 }
 
 impl Db {
-    /// PROTOTYPE: the run keeper started, on a handle of its own, if the
-    /// option asks and it is not running.
-    fn start_keeper(&mut self) {
-        if self.keeper.is_some() || !self.opts.snapshot_keeper {
-            return;
-        }
-        let Ok(r) = self.new_reader(false) else {
-            return;
-        };
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = stop.clone();
-        let live = self.shared.life.job();
-        let spawned = std::thread::Builder::new()
-            .name("supdb-keeper".into())
-            .spawn(move || {
-                let _live = live;
-                idle_cpu_priority();
-                r.keep(&flag);
-                if r.shared.life.dead() {
-                    std::mem::forget(r);
-                }
-            });
-        if let Ok(handle) = spawned {
-            self.keeper = Some(Keeper {
-                handle: Some(handle),
-                stop,
-            });
-        }
-    }
-
-    /// The keeper woken by a publish, so the snapshot is carried into
-    /// the new state before its first scan where it can be; a commit
-    /// wakes nothing, see `Reader::keep`.
-    fn wake_keeper(&self) {
-        if self.keeper.is_none() {
-            return;
-        }
-        if let Some(t) = self.shared.keeper_thread.get() {
-            t.unpark();
-        }
-    }
-
-    /// PROTOTYPE: the keeper's snapshot brought current to the last
-    /// commit and published, whatever its regime says, and waited for.
-    /// What `settle` does; for a test or an experiment that wants the
-    /// published snapshot as the keeper leaves it.
-    #[doc(hidden)]
-    pub fn settle_keeper(&mut self) {
-        let _op = self.op();
-        let Some(k) = self.keeper.as_ref() else {
-            return;
-        };
-        if k.handle.as_ref().is_none_or(|h| h.is_finished()) {
-            return;
-        }
-        let seq = self.shared.keeper_seq.fetch_add(1, AtomicOrdering::SeqCst) + 1;
-        while self.shared.keeper_done.load(AtomicOrdering::SeqCst) < seq {
-            if let Some(t) = self.shared.keeper_thread.get() {
-                t.unpark();
-            }
-            if k.handle.as_ref().is_none_or(|h| h.is_finished()) {
-                return;
-            }
-            // A sleep and not a yield: the keeper runs at idle priority,
-            // and a spinning waiter is what keeps it off the core.
-            std::thread::sleep(std::time::Duration::from_micros(50));
-        }
-    }
-
-    fn stop_keeper(&mut self) {
-        if let Some(mut k) = self.keeper.take() {
-            k.stop.store(true, AtomicOrdering::SeqCst);
-            if let Some(t) = self.shared.keeper_thread.get() {
-                t.unpark();
-            }
-            if let Some(h) = k.handle.take() {
-                let _ = h.join();
-            }
-        }
-    }
-
     /// The trim thread started at the open of a store that fits its forms
     /// from the start (`Options::forms_to_fit` with a stride), so that a
     /// handle's first request has a thread to wake. A store that fits them
@@ -53808,7 +51419,7 @@ impl Db {
     }
 
     /// How many of the jobs' large arrays have become mappings of the
-    /// engine's own (`Options::jobs_mapped`), process-wide and ever: a
+    /// engine's own, process-wide and ever: a
     /// seal's sort, a segment writer's per-key arrays, an ordered index
     /// builder's keys, a merge's key list, a finish's trailer, each
     /// counted once as it passes `blocks::MAP_FROM` bytes, by which of
@@ -53816,22 +51427,6 @@ impl Db {
     #[doc(hidden)]
     pub fn job_buffers_mapped() -> Vec<(&'static str, usize)> {
         blocks::big_maps()
-    }
-
-    /// The jobs' pool (`Options::jobs_pooled`), process-wide: buffers a
-    /// job took from it, buffers it kept and buffers it unmapped, ever,
-    /// and the bytes it holds now.
-    #[doc(hidden)]
-    pub fn job_pool_counts() -> [usize; 4] {
-        blocks::POOL.counts()
-    }
-
-    /// The buffers the jobs' arrays have taken from the pool
-    /// (`Options::jobs_pooled`), process-wide and ever, by which array
-    /// took each, as `job_buffers_mapped` names them.
-    #[doc(hidden)]
-    pub fn job_pool_takes() -> Vec<(&'static str, usize)> {
-        blocks::POOL.takes()
     }
 
     /// How many cells the handles' memos have taken of their slabs
@@ -53907,38 +51502,6 @@ impl Db {
     pub fn seal_table_snapshots(&self) -> u64 {
         self.shared.snap_on_table.load(AtomicOrdering::Acquire)
     }
-
-    #[doc(hidden)]
-    pub fn snapshot_kept(&self) -> (u64, u64) {
-        (
-            self.shared.snap_kept.load(AtomicOrdering::Relaxed),
-            self.shared.snap_carried.load(AtomicOrdering::Relaxed),
-        )
-    }
-}
-
-/// The ranks of every level-0 piece in `segs` against the partition it is
-/// aligned to, where the piece has none against that partition yet; see
-/// `BuildCtx::rank_pieces`. In any order: a set about to be published is
-/// not yet sorted.
-fn rank_pieces_of(segs: &[std::sync::Arc<Seg>], by_heads: bool) -> Result<()> {
-    for p in segs.iter().filter(|s| s.level == 0) {
-        let Some(part) = segs
-            .iter()
-            .find(|q| q.level > 0 && q.lo == p.lo && q.hi == p.hi)
-        else {
-            continue;
-        };
-        let id = part.blob.id();
-        if p.ranks.get(id).is_some() {
-            continue;
-        }
-        p.ranks.put(
-            id,
-            std::sync::Arc::new(BuildCtx::ranks_over(part, p, by_heads)?),
-        );
-    }
-    Ok(())
 }
 
 /// `Blob::key_at` through the door, copied into `out`: the boundary key of
@@ -53964,9 +51527,6 @@ fn raw_key_into(seg: &Seg, rank: usize, out: &mut Vec<u8>) -> bool {
 #[derive(Default)]
 #[repr(align(128))]
 struct AskCounts {
-    /// Block-boundary keys read off an ordered index's top level
-    /// (`Options::boundary_keys_from_top`).
-    top_keys: AtomicU64,
     /// Piece runs whose directory words a block's build asked for, and
     /// those submitted (`Blob::willneed_dir`).
     dir_runs: AtomicU64,
@@ -54094,7 +51654,6 @@ struct BuildCtx<'s> {
     rd: &'s Reader,
     /// The watermark the live memtable's chains are walked under.
     wm: u64,
-    segs: &'s [std::sync::Arc<Seg>],
     mem: &'s MemTable,
     /// The frozen tables, oldest first.
     frozen: &'s [std::sync::Arc<MemTable>],
@@ -54122,10 +51681,6 @@ struct BuildCtx<'s> {
     wide_copy: bool,
     /// See `Options::forms_to_fit`.
     fit: bool,
-    /// See `Options::piece_ranks_by_heads`.
-    ranks_by_heads: bool,
-    /// See `Options::piece_ranks_whole`.
-    ranks_whole: bool,
 }
 
 impl<'s> BuildCtx<'s> {
@@ -54222,97 +51777,6 @@ impl<'s> BuildCtx<'s> {
         } else {
             (c, Ordering::Greater)
         }
-    }
-    /// PROTOTYPE: each key of `piece` ranked in `part`, the partition it is
-    /// aligned to, from one forward walk: a gallop from the last rank, then
-    /// a binary search inside the gallop's span, so a run of keys the
-    /// partition also holds costs two reads a key.
-    fn ranks_over(part: &Seg, piece: &Seg, by_heads: bool) -> Result<Vec<u32>> {
-        if !by_heads {
-            return Self::ranks_over_records(part, piece);
-        }
-        // Over the heads, each key from the rank the key before it
-        // reached: the piece's keys are in order, so each seek gallops a
-        // short way over heads the last one left warm, where the walk
-        // over the records read a cold record a probe
-        // (`Options::piece_ranks_by_heads`).
-        let n = piece.blob.keys();
-        let pk = part.blob.keys();
-        let mut out = Vec::with_capacity(n);
-        let mut r = 0usize;
-        for i in 0..n {
-            let key = piece
-                .raw()
-                .key_at(i)
-                .ok_or_else(|| err("block cache: a rank did not resolve"))?;
-            let (rank, exact) = part.ord.seek_exact_from(r, key, |j| part.raw().key_at(j));
-            let same = rank < pk && exact.unwrap_or_else(|| part.raw().key_at(rank) == Some(key));
-            r = rank;
-            out.push(((rank as u32) << 1) | same as u32);
-        }
-        debug_assert_eq!(
-            out,
-            Self::ranks_over_records(part, piece)?,
-            "a piece's ranks over the heads disagree with its ranks over the records"
-        );
-        Ok(out)
-    }
-    /// `ranks_over` by the partition's records: a gallop from the last
-    /// rank, then a binary search inside the gallop's span, a record read
-    /// a probe.
-    fn ranks_over_records(part: &Seg, piece: &Seg) -> Result<Vec<u32>> {
-        let n = piece.blob.keys();
-        let pk = part.blob.keys();
-        let mut out = Vec::with_capacity(n);
-        let mut r = 0usize;
-        for i in 0..n {
-            let key = piece
-                .raw()
-                .key_at(i)
-                .ok_or_else(|| err("block cache: a rank did not resolve"))?;
-            let below = |j: usize| part.raw().key_at(j).is_some_and(|k| k < key);
-            if r < pk && below(r) {
-                let mut lo = r;
-                let mut step = 1usize;
-                let hi = loop {
-                    let probe = lo + step;
-                    if probe >= pk {
-                        break pk;
-                    }
-                    if below(probe) {
-                        lo = probe;
-                        step *= 2;
-                    } else {
-                        break probe;
-                    }
-                };
-                let (mut a, mut b) = (lo + 1, hi);
-                while a < b {
-                    let m = a + (b - a) / 2;
-                    if below(m) {
-                        a = m + 1;
-                    } else {
-                        b = m;
-                    }
-                }
-                r = a;
-            }
-            let same = r < pk && part.raw().key_at(r) == Some(key);
-            out.push(((r as u32) << 1) | same as u32);
-        }
-        Ok(out)
-    }
-    /// PROTOTYPE: rank the keys of every piece aligned to a partition
-    /// that has no ranks against that partition yet: what the segment
-    /// work does before it publishes a set (`Maint::rank_before_publish`),
-    /// and a table's making does for pieces that were opened from disk.
-    /// Only under `Options::piece_ranks_whole`; otherwise nothing, and
-    /// every build finds its cuts.
-    fn rank_pieces(&self) -> Result<()> {
-        if !self.ranks_whole {
-            return Ok(());
-        }
-        rank_pieces_of(self.segs, self.ranks_by_heads)
     }
     /// PROTOTYPE: where the snapshot's keys fall against the partition's
     /// block boundaries.
@@ -54895,13 +52359,10 @@ impl<'s> BuildCtx<'s> {
         b: usize,
         filed: &'f [(u32, u32)],
     ) -> std::borrow::Cow<'f, [(u32, u32)]> {
-        // Under `Options::zpages_block_cursor` a covered partition's filed
-        // cuts are found where the build's cursor stops at each key, as the
+        // A covered partition's filed cuts are found where the build's cursor stops at each key, as the
         // snapshot keys' are (`SnapBounds::cuts_of`); `LAZY_CUT` is the
         // search the overlay asks for.
-        if !filed.iter().any(|&(_, c)| c == LAZY_CUT)
-            || (self.rd.opts.zpages_block_cursor && self.rd.zc(src.seg).is_some())
-        {
+        if !filed.iter().any(|&(_, c)| c == LAZY_CUT) || self.rd.zc(src.seg).is_some() {
             return std::borrow::Cow::Borrowed(filed);
         }
         let mut n = 0u64;
@@ -55666,10 +53127,8 @@ impl<'s> BuildCtx<'s> {
         // Every overlay key an update of a record at its cut, and a key
         // emitted per record: a tombstone that took a record out leaves the
         // copy searched. The walk answers each key's cut exactly, carried or
-        // searched for; the shape before (`Options::zpages_block_cursor`
-        // off) also left a copy searched where a cut had to be searched for.
-        let updates = all_same
-            && (self.rd.opts.zpages_block_cursor || ov.over.iter().all(|o| o.cut != u32::MAX));
+        // searched for.
+        let updates = all_same;
         blk.identity = updates && blk.len() == hi - lo;
         if self.fit {
             blk.fit();
@@ -55786,7 +53245,7 @@ impl<'s> BuildCtx<'s> {
     /// was 3 us, most of it here, and a fifth of E's first pass. Then it
     /// read the one key at the cut for the compare, a record page a sparse
     /// build touches for nothing else: with the pieces' cuts found at the
-    /// builds (`Options::piece_ranks_whole` off), under a bound that was a
+    /// builds, under a bound that was a
     /// major fault per overlay key, a quarter more over the ten-percent lag
     /// pass at ten million keys. The second answer is whether the compare
     /// read a record.
@@ -55845,7 +53304,7 @@ struct PartReader<'a> {
 
 impl<'a> PartReader<'a> {
     fn new(rd: &'a Reader, seg: &'a Seg) -> PartReader<'a> {
-        let on = rd.opts.zpages_block_cursor && rd.zc(seg).is_some();
+        let on = rd.zc(seg).is_some();
         PartReader {
             rd,
             seg,
@@ -55884,14 +53343,6 @@ impl<'a> PartReader<'a> {
     /// a block before it -- the records overlay keys were emitted in place
     /// of, stepped over -- else one placed afresh, the held one's counts
     /// filed. None where the form file does not serve.
-    /// The seek's cursor kept as this reader's, standing at `at`
-    /// (`Options::zpages_seek_seeds`): the next read from `at` resumes it.
-    fn seed(&mut self, c: zfile::ZCursor<'a>, at: usize) {
-        self.close();
-        self.cur = Some(c);
-        self.at = at;
-    }
-
     fn cursor_at(&mut self, rank: usize, want: usize) -> Option<&mut zfile::ZCursor<'a>> {
         if !self.on {
             return None;
@@ -56319,7 +53770,7 @@ impl Life {
     /// out. One that never ends is stuck, or waits on something only the
     /// store's writer would have given it, and is named rather than
     /// waited for without end.
-    fn end(&self, wake: [Option<&std::thread::Thread>; 3]) {
+    fn end(&self, wake: [Option<&std::thread::Thread>; 2]) {
         self.dead.store(true, AtomicOrdering::SeqCst);
         for t in wake.into_iter().flatten() {
             t.unpark();
@@ -56572,10 +54023,6 @@ mod hot_growth_tests {
 }
 const HOT_RAW_TAU: std::time::Duration = std::time::Duration::from_secs(1);
 const HOT_RAW_SKEW: f64 = 1.5;
-/// The share of the median partition's reads a key under which a raw
-/// partition goes back to its form file (`Options::zpages_hot_cold_back`).
-#[doc(hidden)]
-pub const HOT_RAW_BACK_SKEW: f64 = 1.0;
 #[doc(hidden)]
 pub const HOT_RAW_MIN_SAMPLES: u64 = 128;
 /// With `Options::zpages_hot_raw_slack`, the looks whose sampled events a
@@ -57064,7 +54511,7 @@ struct Maint {
     /// write moves.
     z_hot_fill_asks: Vec<(Vec<u8>, std::time::Duration)>,
     z_hot_fill_writes: Option<(u64, usize)>,
-    /// The way back asked at a look before (`Options::zpages_hot_back_ask`):
+    /// The way back asked at a look before (`Maint::z_hot_back_or_ask`):
     /// the raw partition by its lower fence, when, and a mapping of its form
     /// file on disk for the residency of its pages.
     z_hot_back_ask: Option<(Vec<u8>, std::time::Duration, MmapBytes)>,
@@ -57942,11 +55389,11 @@ impl Maint {
                 .is_some_and(|(inputs, _)| inputs.iter().any(|n| n == name))
     }
 
-    /// A merge's writers' options (`Db::merge_segment_opts`), their arrays
-    /// mapped where a job that starts now has them so (`Shared::jobs_map`).
+    /// A merge's writers' options (`Db::segment_opts`), their arrays
+    /// mapped as a job's are (`Shared::job_buffers`).
     fn merge_opts(&self) -> SegmentOptions {
-        let mut s = Db::merge_segment_opts(&self.opts);
-        self.shared.job_buffers(&self.opts, &mut s);
+        let mut s = Db::segment_opts(&self.opts);
+        self.shared.job_buffers(&mut s);
         s
     }
 
@@ -58133,8 +55580,7 @@ impl Maint {
             }
             SealCounts::add(&self.shared.seal_counts.dir_owed_syncs, 1);
         }
-        let defer =
-            draining && !self.opts.flush_waits_manifest && !self.pending_on() && !wal_unsynced;
+        let defer = draining && !self.pending_on() && !wal_unsynced;
         let out = self.land_durable(t, wal, tmp, defer);
         self.shared.drain_steps.stamp(11);
         // Counted out once the manifest names the segments, or the landing
@@ -58317,9 +55763,8 @@ impl Maint {
         self.opts.manifest_pending && self.opts.manifest_slots
     }
 
-    /// The pieces' ranks against the partitions they are aligned to
-    /// (`BuildCtx::rank_pieces`) and the pieces' bounds against the
-    /// partitions they meet (`BuildCtx::table_bounds`), taken before the
+    /// The pieces' bounds against the partitions they meet
+    /// (`BuildCtx::table_bounds`), taken before the
     /// publish that makes `segs` the live set. Each is a function of two
     /// immutable segments, keyed by the partition's blob id, and taken
     /// once; taken after the publish, the writer's next scan found the
@@ -58335,15 +55780,9 @@ impl Maint {
             self.tops_before_publish(segs);
         }
         // Far from reads the pieces go without, and a reader that comes
-        // takes them (`Options::land_ranks_far`).
-        let near = self.opts.land_ranks_far || self.shared.reads_near.load(AtomicOrdering::Acquire);
+        // takes them.
+        let near = self.shared.reads_near.load(AtomicOrdering::Acquire);
         if self.cache_on() && near {
-            // The ranks only under the arm (`Options::piece_ranks_whole`);
-            // the bounds are a table's, and every table over the pair
-            // would walk them otherwise.
-            if self.opts.piece_ranks_whole {
-                rank_pieces_of(segs, self.opts.piece_ranks_by_heads)?;
-            }
             // Only where a table stands to read them
             // (`Options::land_bounds_read`): the writer with its forms
             // given up makes none, and a handle that comes walks its own.
@@ -58690,7 +56129,7 @@ impl Maint {
         // One fresh table for every attempt: a landing that lost the swap
         // installs the same empty table on its retry. Made where an attempt
         // finds the table it retires still live, the one branch that
-        // installs it (`Options::land_fresh_lazy`): a landing that retires
+        // installs it: a landing that retires
         // the oldest frozen table installs none, and the table made for it
         // anyway was built and dropped on the landing's path, which is a
         // drain's.
@@ -58702,9 +56141,6 @@ impl Maint {
             ))
         };
         let mut fresh: Option<std::sync::Arc<MemTable>> = None;
-        if landed.is_some() && !self.opts.land_fresh_lazy {
-            fresh = Some(make_fresh(self));
-        }
         debug_assert!(
             Self::partitions_tile(&segs),
             "a segment publish left partitions that do not tile the key space: {:?}",
@@ -58732,7 +56168,7 @@ impl Maint {
             let layout = Db::layout_of(
                 cur,
                 &segs,
-                !tier && self.opts.forms_rebase,
+                !tier,
                 &self.shared.same_blocks_asked,
                 Some(&self.r),
             );
@@ -58837,9 +56273,6 @@ impl Maint {
             break;
         }
         self.sweep_retired_forms();
-        if let Some(t) = self.shared.keeper_thread.get() {
-            t.unpark();
-        }
     }
 
     /// Start a piece merge where a partition's range holds `tier_pieces`
@@ -60679,10 +58112,6 @@ impl Maint {
             /// reads, one in sixteen.
             rated: bool,
             delta: u64,
-            /// The looks `delta` was summed over
-            /// (`Options::zpages_hot_raw_evidence`); one otherwise, the
-            /// skew read from the count alone.
-            looks: u64,
         }
         // A served form file: its attach's identity, its coding, its bytes
         // with the kept file's, its decode time, its decodes and its opens,
@@ -60816,29 +58245,15 @@ impl Maint {
             // sampled events of the last `HOT_RAW_WINDOW` looks summed, so
             // that a partition read thinly a look but steadily across them
             // is rated on enough of them; else the look's own.
-            let evidence = self.opts.zpages_hot_raw_evidence;
-            let (window, looks) = if self.opts.zpages_hot_raw_slack {
+            let window = if self.opts.zpages_hot_raw_slack {
                 let q = self.z_hot_win.entry(seg.lo.clone()).or_default();
                 q.push_back(delta.unwrap_or(0));
                 while q.len() > HOT_RAW_WINDOW {
                     q.pop_front();
                 }
-                if evidence {
-                    // The latest looks, newest first, until the floor.
-                    let (mut sum, mut n) = (0u64, 0u64);
-                    for &d in q.iter().rev() {
-                        sum += d;
-                        n += 1;
-                        if sum >= HOT_RAW_MIN_SAMPLES {
-                            break;
-                        }
-                    }
-                    (sum, n.max(1))
-                } else {
-                    (q.iter().sum::<u64>(), 1)
-                }
+                q.iter().sum::<u64>()
             } else {
-                (delta.unwrap_or(0), 1)
+                delta.unwrap_or(0)
             };
             let old = self.z_hot_heat.get(&seg.lo).copied().unwrap_or(0.0);
             // Risen at once and decayed over `RECODE_TAU`: a release costs
@@ -60874,7 +58289,6 @@ impl Maint {
                 heat,
                 rated: delta.is_some(),
                 delta: window,
-                looks,
                 seg,
             });
         }
@@ -60910,7 +58324,7 @@ impl Maint {
         // The skew is read from the window: a partition's sampled events a
         // key against the median partition's, over the partitions rated this
         // look, raw ones among them.
-        let per_key = |p: &Part| p.delta as f64 / p.keys.max(1) as f64 / p.looks as f64;
+        let per_key = |p: &Part| p.delta as f64 / p.keys.max(1) as f64;
         let median = {
             let mut v: Vec<f64> = parts.iter().filter(|p| p.rated).map(per_key).collect();
             v.sort_by(|a, b| a.total_cmp(b));
@@ -61076,20 +58490,6 @@ impl Maint {
                 })
                 .collect();
             cands.sort_by(|a, b| per_key(b).total_cmp(&per_key(a)));
-            // The skewed first, and among the rest the one whose records
-            // the cache holds most of (`Options::zpages_hot_fill_resident_first`):
-            // a release of resident records reads nothing from the device.
-            if self.opts.zpages_hot_fill_resident_first {
-                let mut keyed: Vec<(&Part, bool, u64)> = cands
-                    .iter()
-                    .map(|p| {
-                        let need = (p.raw_bytes as f64 * (1.0 - p.seg.records_resident())) as u64;
-                        (*p, per_key(p) >= HOT_RAW_SKEW * median, need)
-                    })
-                    .collect();
-                keyed.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)));
-                cands = keyed.into_iter().map(|(p, _, _)| p).collect();
-            }
             let reserve = cands.iter().map(|p| p.raw_bytes).max().unwrap_or(0);
             let mut avail = room.saturating_sub(pending);
             let mut fill_avail = avail.saturating_sub(reserve);
@@ -61112,23 +58512,10 @@ impl Maint {
                 avail -= need;
                 fill_avail = fill_avail.saturating_sub(need);
                 total_after = after;
-                if self.opts.zpages_hot_release_resident
-                    && p.seg.records_resident() >= HOT_RAW_RESIDENT
-                {
-                    // The pages are there: released now, not a look on.
-                    if self.z_trace {
-                        trace("fill-release-now", Some(p));
-                    }
-                    let seg = p.seg.clone();
-                    self.z_hot_release(seg);
-                    zfile::ZEvents::add(&self.shared.z.hot_asks, 1);
-                    asked += 1;
-                    continue;
-                }
                 if self.z_trace {
                     trace("fill-ask", Some(p));
                 }
-                Maint::z_hot_ask(&p.seg, self.opts.zpages_hot_ask_idle);
+                Maint::z_hot_ask(&p.seg);
                 self.z_hot_fill_asks.push((p.seg.lo.clone(), now));
                 zfile::ZEvents::add(&self.shared.z.hot_asks, 1);
                 asked += 1;
@@ -61224,23 +58611,6 @@ impl Maint {
             }
             return;
         }
-        // A raw partition no longer read more than the median goes back
-        // (`Options::zpages_hot_cold_back`): the coldest under the bar by
-        // its reads a key over the window, one a look.
-        if self.opts.zpages_hot_cold_back && median > 0.0 {
-            let cold = parts
-                .iter()
-                .filter(|p| p.raw && p.rated && per_key(p) < HOT_RAW_BACK_SKEW * median)
-                .min_by(|a, b| per_key(a).total_cmp(&per_key(b)));
-            if let Some(q) = cold {
-                if self.z_trace {
-                    trace("cold-back", Some(q));
-                }
-                let seg = q.seg.clone();
-                self.z_hot_back_or_ask(seg, now);
-                return;
-            }
-        }
         if self.z_hot_hold.is_some_and(|t| now < t) {
             return;
         }
@@ -61262,24 +58632,9 @@ impl Maint {
             Some(r) => p.raw_bytes <= r && after <= fill,
             None => after <= line,
         };
-        // Hot: past the floor, its window not thin, and over the median --
-        // by `HOT_RAW_SKEW` where it would not fit and a swap is the move,
-        // at all where it fits the room (`Options::zpages_hot_skew_room`):
-        // room nobody else uses buys the partition read most whatever its
-        // skew, and the way back returns it should the room go.
-        // A release the room alone buys stops short of the fill line by the
-        // margin (`Options::zpages_hot_room_margin_pct`), so that the next
-        // pass's growth does not send it back and a hot partition after it
-        // finds the room without a swap.
-        let margin =
-            (budget as f64 * f64::from(self.opts.zpages_hot_room_margin_pct) / 100.0) as u64;
-        let fits_room = fits && after <= fill.saturating_sub(margin);
-        let bar = if fits_room && self.opts.zpages_hot_skew_room {
-            1.0
-        } else {
-            HOT_RAW_SKEW
-        };
-        let skewed = p.delta >= HOT_RAW_MIN_SAMPLES && per_key(p) >= bar * median;
+        // Hot: past the floor, its window not thin, and over the median by
+        // `HOT_RAW_SKEW`.
+        let skewed = p.delta >= HOT_RAW_MIN_SAMPLES && per_key(p) >= HOT_RAW_SKEW * median;
         if p.heat < RECODE_FLOOR_NS || !skewed {
             if self.z_trace {
                 trace("cold", Some(p));
@@ -61290,7 +58645,7 @@ impl Maint {
             if self.z_trace {
                 trace("ask", Some(p));
             }
-            Maint::z_hot_ask(&p.seg, self.opts.zpages_hot_ask_idle);
+            Maint::z_hot_ask(&p.seg);
             self.z_hot_ask = Some((p.seg.lo.clone(), now));
             zfile::ZEvents::add(&self.shared.z.hot_asks, 1);
             return;
@@ -61330,21 +58685,12 @@ impl Maint {
     /// `seg`'s raw pages asked of the kernel ahead of the reads the hot-raw
     /// policy sends raw: the index section from its hash slots through its
     /// records (`Blob::raw_read_span`), and the ordered index's heads.
-    /// With `idle`, under the idle I/O class for the call
-    /// (`Options::zpages_hot_ask_idle`).
-    fn z_hot_ask(seg: &Seg, idle: bool) {
-        let ask = || {
-            let raw = seg.blob.for_zfile();
-            if let Some((off, len)) = raw.raw_read_span() {
-                raw.willneed_span(off, len as usize);
-            }
-            seg.ord.willneed_heads_all();
-        };
-        if idle {
-            with_idle_io(ask)
-        } else {
-            ask()
+    fn z_hot_ask(seg: &Seg) {
+        let raw = seg.blob.for_zfile();
+        if let Some((off, len)) = raw.raw_read_span() {
+            raw.willneed_span(off, len as usize);
         }
+        seg.ord.willneed_heads_all();
     }
 
     /// `seg` released to the raw form under the hot-raw policy, its raw pages
@@ -61792,28 +59138,17 @@ impl Maint {
         }
     }
 
-    /// The way back for `seg` under `Options::zpages_hot_back_ask`: its form
-    /// file on disk mapped and its pages asked of the kernel, under the
-    /// release's ask's I/O class, and the back taken at a later look
-    /// (`z_hot_look`); without the option, or where the file does not map,
-    /// the back now.
+    /// The way back for `seg`: its form file on disk mapped and its pages
+    /// asked of the kernel, and the back taken at a later look
+    /// (`z_hot_look`); where the file does not map, the back now.
     fn z_hot_back_or_ask(&mut self, seg: std::sync::Arc<Seg>, now: std::time::Duration) {
-        if self.opts.zpages_hot_back_ask {
-            if let (Some(id), Some(end)) = (Db::name_id(&seg.name), Db::name_end_seq(&seg.name)) {
-                let path = self.dir.join(zfile::zpg_name(id, end));
-                if let Ok(map) = vault::map(&path) {
-                    let ask = || {
-                        let _ = crate::bytes::Bytes::advise_willneed(&map, 0, map_len(&map));
-                    };
-                    if self.opts.zpages_hot_ask_idle {
-                        with_idle_io(ask)
-                    } else {
-                        ask()
-                    }
-                    zfile::ZEvents::add(&self.shared.z.hot_back_asks, 1);
-                    self.z_hot_back_ask = Some((seg.lo.clone(), now, map));
-                    return;
-                }
+        if let (Some(id), Some(end)) = (Db::name_id(&seg.name), Db::name_end_seq(&seg.name)) {
+            let path = self.dir.join(zfile::zpg_name(id, end));
+            if let Ok(map) = vault::map(&path) {
+                let _ = crate::bytes::Bytes::advise_willneed(&map, 0, map_len(&map));
+                zfile::ZEvents::add(&self.shared.z.hot_back_asks, 1);
+                self.z_hot_back_ask = Some((seg.lo.clone(), now, map));
+                return;
             }
         }
         self.z_hot_back(seg);
@@ -61947,14 +59282,10 @@ impl Maint {
                 || !self.sealing.is_empty(),
         };
         let d = self.zsel.step(&input);
-        // The buy before the crossing (`Options::zpages_buy_crosses`):
-        // the crossing made now, ahead of the attaches this step's drive
-        // makes, since a partition with its form attached is none the
-        // crossing swaps.
-        if self.opts.zpages_buy_crosses
-            && !self.z_crossed
-            && matches!(d.event, Some(zselect::Event::BuildStart))
-        {
+        // The buy before the crossing: the crossing made now, ahead of the
+        // attaches this step's drive makes, since a partition with its form
+        // attached is none the crossing swaps.
+        if !self.z_crossed && matches!(d.event, Some(zselect::Event::BuildStart)) {
             self.z_crossed = true;
             self.z_cross();
             self.z_ask_pending = true;
@@ -63802,7 +61133,7 @@ impl Maint {
                     {
                         continue;
                     }
-                    Maint::z_hot_ask(s, false);
+                    Maint::z_hot_ask(s);
                     zfile::ZEvents::add(&self.shared.z.cross_raw_asks, 1);
                     if self.z_trace {
                         eprintln!(
@@ -63987,14 +61318,8 @@ impl Maint {
     /// available leaves (`z_budget`). A budget that cannot be read is not
     /// short. The first look that finds it short starts the trim thread.
     fn short_look(&mut self) {
-        // The word is read by the forms' fit and by the jobs' mapping
-        // (`Options::jobs_mapped_when_short`); the trim thread is the
-        // fit's alone.
-        let jobs = self.opts.jobs_mapped && self.opts.jobs_mapped_when_short;
-        // And by the jobs' pool (`Options::jobs_pooled`), which a store
-        // that reads short empties and holds off.
-        let pooled = self.opts.jobs_mapped && self.opts.jobs_pooled;
-        if !self.opts.forms_fit_when_short && !jobs && !pooled {
+        // The word is read by the forms' fit, whose the trim thread is.
+        if !self.opts.forms_fit_when_short {
             return;
         }
         let now = std::time::Instant::now();
@@ -64020,12 +61345,6 @@ impl Maint {
         // store short and asks for a trim finds a thread to ask.
         if short && self.opts.forms_fit_when_short {
             start_trimmer(&self.shared, &self.opts);
-        }
-        // The pool before the word, emptied and held off where the store
-        // has come short and let go where it no longer is, so that whoever
-        // reads the word finds the pool as this look left it.
-        if pooled && self.shared.pool_held.swap(short, AtomicOrdering::AcqRel) != short {
-            blocks::POOL.hold(short);
         }
         self.shared
             .forms_short
@@ -64368,18 +61687,11 @@ impl Maint {
                 &self.dir,
                 seg,
                 Db::z_advise(&self.opts),
-                Db::z_memo(&self.opts),
+                self.opts.zpages_memo,
                 self.opts.zpages_scan_prefetch,
-                self.opts.zpages_trusted_views,
-                self.opts.zpages_memo_first,
                 ZAttachLines {
-                    fence: Db::fence_search(&self.opts),
-                    memo_ahead: self.opts.zpages_memo_ahead,
                     drop_raw: z_drop_now(&self.opts, &self.shared),
                     time_decodes: self.opts.z_times_decodes(),
-                    cursor_view: self.opts.zpages_cursor_view,
-                    group_ahead: self.opts.zpages_group_ahead,
-                    walk_owns: self.opts.zpages_walk_owns_decodes,
                 },
                 &self.opts.z_stride_attach_sealed(seal),
                 ev,
@@ -64756,12 +62068,11 @@ impl Maint {
                     id,
                     end,
                     Db::z_advise(&self.opts),
-                    Db::z_memo(&self.opts),
+                    self.opts.zpages_memo,
                     self.opts.zpages_scan_prefetch,
-                    self.opts.zpages_trusted_views,
-                    self.opts.zpages_memo_first,
-                    Db::fence_search(&self.opts),
-                    self.opts.zpages_memo_ahead,
+                    true,
+                    zpages::FenceSearch::Words,
+                    true,
                     &self.opts.z_stride_attach_built(&built),
                 ) {
                     Ok(mut side) => {
@@ -64769,9 +62080,8 @@ impl Maint {
                         side.own_decoder = true;
                         side.flat_decoder = true;
                         side.flat_slack = true;
-                        side.cursor_view = self.opts.zpages_cursor_view;
-                        side.group_ahead = self.opts.zpages_group_ahead;
-                        side.walk_owns = self.opts.zpages_walk_owns_decodes;
+                        side.cursor_view = true;
+                        side.group_ahead = true;
                         let stride = side.is_stride();
                         let old = target.z.replace(side);
                         if !old.is_null() {
@@ -64857,12 +62167,11 @@ impl Maint {
                         id,
                         end,
                         Db::z_advise(&self.opts),
-                        Db::z_memo(&self.opts),
+                        self.opts.zpages_memo,
                         self.opts.zpages_scan_prefetch,
-                        self.opts.zpages_trusted_views,
-                        self.opts.zpages_memo_first,
-                        Db::fence_search(&self.opts),
-                        self.opts.zpages_memo_ahead,
+                        true,
+                        zpages::FenceSearch::Words,
+                        true,
                         &self.opts.z_stride_attach_built(&built),
                     ) {
                         Ok(mut side) => {
@@ -64870,9 +62179,8 @@ impl Maint {
                             side.own_decoder = true;
                             side.flat_decoder = true;
                             side.flat_slack = true;
-                            side.cursor_view = self.opts.zpages_cursor_view;
-                            side.group_ahead = self.opts.zpages_group_ahead;
-                            side.walk_owns = self.opts.zpages_walk_owns_decodes;
+                            side.cursor_view = true;
+                            side.group_ahead = true;
                             if target.z.install(side) {
                                 ev.built(&built);
                                 zfile::ZEvents::add(&ev.attached, 1);
@@ -65494,7 +62802,6 @@ impl Drop for Db {
             .spare_named_hold
             .store(false, AtomicOrdering::Release);
         self.stop_upkeep();
-        self.stop_keeper();
         self.stop_trimmer();
         self.stop_ahead();
         // The segment work's stop joins every seal and merge in flight,
@@ -65545,15 +62852,6 @@ impl Drop for Db {
         // The guards of this store's names are its files' now: the next
         // open finds them beside their files and keeps them again.
         vault::forget_guards(&self.dir);
-        // The jobs' pool (`Options::jobs_pooled`): this store's hold on it
-        // let go, and what its jobs left in it unmapped, every one of them
-        // having ended above.
-        if self.shared.pool_held.swap(false, AtomicOrdering::AcqRel) {
-            blocks::POOL.hold(false);
-        }
-        if self.opts.jobs_mapped && self.opts.jobs_pooled {
-            blocks::POOL.drain();
-        }
     }
 }
 
@@ -65802,7 +63100,7 @@ mod streaming_writes {
     #[test]
     fn a_streamed_tables_keys_read_in_place_and_across_a_seam() {
         for (compact, lean) in [(false, false), (true, false), (false, true), (true, true)] {
-            let rd = Readers::new(false, true);
+            let rd = Readers::new(false);
             let mem = MemTable::new_ordered(
                 false,
                 BlockShape {
@@ -65961,14 +63259,17 @@ mod landing_facts {
             .iter()
             .map(|k| crate::flatindex::key_hash(k.as_bytes()))
             .collect();
-        let by_hash = BlockedBloom::from_fnv(&hashes, false);
+        let by_hash = BlockedBloom::from_fnv(&hashes);
         assert_eq!(
             by_key.blocks, by_hash.blocks,
             "inserted by key and by FNV word"
         );
         for n in [0usize, 1, 15, 16, 17, 40, 5000] {
-            let plain = BlockedBloom::from_fnv(&hashes[..n], false);
-            let ahead = BlockedBloom::from_fnv(&hashes[..n], true);
+            let mut plain = BlockedBloom::with_capacity(n);
+            for k in &keys[..n] {
+                plain.insert(k.as_bytes());
+            }
+            let ahead = BlockedBloom::from_fnv(&hashes[..n]);
             assert_eq!(plain.blocks, ahead.blocks, "{n} words, asked ahead");
         }
     }
@@ -66941,7 +64242,7 @@ mod threading {
     #[test]
     fn a_reader_takes_a_commit_whole() {
         use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-        let rd = super::Readers::new(false, true);
+        let rd = super::Readers::new(false);
         let key = |i: u64| format!("k{:06}", i % 5000).into_bytes();
         let fill = |mem: &super::MemTable, mut on_commit: Box<dyn FnMut(&super::MemTable) + '_>| {
             let mut i = 0u64;
@@ -67499,7 +64800,7 @@ mod shared_table {
     #[test]
     fn a_writers_state_of_a_freed_table_is_not_taken_for_one_at_its_address() {
         as_records(|| {
-            let rd = Readers::new(false, true);
+            let rd = Readers::new(false);
             let mut l = TableLocal::default();
             let put = |m: &MemTable, l: &mut TableLocal, k: &[u8], v: &[u8]| {
                 assert!(m.write_shared(l, Some(&rd), m.hash(k), k, SharedWrite::Put(v)));
@@ -67543,7 +64844,7 @@ mod shared_table {
     #[test]
     fn a_put_reuses_what_it_replaced_once_no_reader_can_hold_it() {
         let m = shaped(64 << 20, true);
-        let rd = Readers::new(false, true);
+        let rd = Readers::new(false);
         let mut l = TableLocal::default();
         let k = key(1);
         let put = |l: &mut TableLocal, b: usize| {
@@ -67636,7 +64937,7 @@ mod shared_table {
         const PUTS: u64 = 150_000;
         const WRITERS: u64 = 3;
         let m = shaped(256 << 20, true);
-        let rd = Readers::new(false, true);
+        let rd = Readers::new(false);
         let stop = std::sync::atomic::AtomicBool::new(false);
         let uniform = |v: &[u8]| v.iter().all(|&b| b == v[0]);
         std::thread::scope(|s| {
@@ -68528,7 +65829,7 @@ mod put_index {
     #[test]
     fn the_index_population_reaches_every_index_a_table_grows() {
         assert!(Options::default().index_populated, "the default");
-        let rd = Readers::new(false, true);
+        let rd = Readers::new(false);
         for on in [true, false] {
             let opts = Options {
                 index_populated: on,
@@ -68561,7 +65862,7 @@ mod put_index {
     /// fold hashes every key by FNV.
     #[test]
     fn a_folding_table_hashes_one_way_at_both_ends() {
-        let rd = Readers::new(false, true);
+        let rd = Readers::new(false);
         for fold in [true, false] {
             let m = MemTable::new(BlockShape {
                 index_populated: true,
@@ -68609,7 +65910,7 @@ mod put_index {
     /// overwrite appends every put.
     #[test]
     fn a_put_overwrites_a_put_of_its_length_and_appends_anything_else() {
-        let rd = Readers::new(false, true);
+        let rd = Readers::new(false);
         for in_place in [true, false] {
             let m = MemTable::new(BlockShape {
                 index_populated: true,
@@ -68679,7 +65980,7 @@ mod put_index {
     /// would fill the index and probe for a vacant slot for ever.
     #[test]
     fn a_table_of_puts_alone_grows_its_index_at_half_load() {
-        let rd = Readers::new(false, true);
+        let rd = Readers::new(false);
         let m = table();
         let key = |i: u32| format!("put-{i:011}").into_bytes();
         let mut grew = 0;
@@ -68740,7 +66041,7 @@ mod put_index {
         let (ka, kb) = (key(a), key(b));
         assert_ne!(ka, kb);
         assert_eq!(mem_hash(&ka) >> 32, mem_hash(&kb) >> 32, "one tag");
-        let rd = Readers::new(false, true);
+        let rd = Readers::new(false);
         let m = table();
         m.put(mem_hash(&ka), &ka, b"a1", &rd, false);
         m.put(mem_hash(&kb), &kb, b"b1", &rd, false);

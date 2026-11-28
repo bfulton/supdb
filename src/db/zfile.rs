@@ -289,15 +289,6 @@ impl ZScan {
     }
 }
 
-/// What the bulk walk's decode in part of the group it ends inside did
-/// (`ZFile::walk_last_part`): the records it walked, or declined for the
-/// whole decode to take, or failed with the form file out of service.
-enum PartWalk {
-    Walked(usize),
-    Declined,
-    Failed,
-}
-
 /// How a scan through the form file ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ScanEnd {
@@ -582,9 +573,6 @@ pub(super) struct ZCursor<'a> {
     /// The fence entries the cursor stepped to from the one before, no
     /// search of the fence made (`Options::zpages_cursor_steps`).
     pub(super) steps: u64,
-    /// The next open is the walk's, decoded into `buf` under
-    /// `ZFile::walk_owns`; taken at the open.
-    owns_next: bool,
     /// Whether the bulk walk has asked for the pages ahead of it
     /// (`walk_until`): once a cursor, as `scan_at` asks once a walk.
     asked: bool,
@@ -638,7 +626,6 @@ impl<'a> ZCursor<'a> {
             views: 0,
             aheads: 0,
             steps: 0,
-            owns_next: false,
             asked: false,
             fell: false,
             last: Vec::new(),
@@ -820,10 +807,6 @@ impl<'a> ZCursor<'a> {
     fn open_at(&mut self, entry: &FenceEntry<'_>, j: usize) -> bool {
         let first = entry.first_rank as usize;
         self.part = None;
-        // Whether a decode goes into the memo: not for the walk's next
-        // group under `ZFile::walk_owns` (`owns_next`, set by `next_group`
-        // for this one open).
-        let memoise = !std::mem::take(&mut self.owns_next);
         self.eidx = entry.index;
         self.page_end = first
             .saturating_add(entry.count as usize)
@@ -847,12 +830,11 @@ impl<'a> ZCursor<'a> {
         // thousands of decodes ago, its `Arc` and the group it displaced,
         // for nothing; scans that start where others did find their groups
         // still held, since the groups read once no longer turn the slots
-        // over. Where the walk's later groups are its own anyway
-        // (`ZFile::walk_owns`) this decides only the first.
-        let mut memoise = memoise;
-        if memoise && self.memo.scan_admit && self.zfile.memo {
+        // over.
+        let mut memoise = true;
+        if self.memo.scan_admit && self.zfile.memo {
             if let Ok(index) = u8::try_from(j) {
-                let (id, hashed) = (self.zfile.id, self.zfile.memo_hashed);
+                let (id, hashed) = (self.zfile.id, true);
                 if !self.memo.holds(id, entry.page, index, hashed)
                     && !self.memo.admit(id, entry.page, index)
                 {
@@ -873,10 +855,9 @@ impl<'a> ZCursor<'a> {
                 self.pview = None;
             }
             self.pview_page = self.page;
-            match self.zfile.memo_first_hit(self.memo, entry, j) {
+            match self.zfile.touch_group(self.memo, entry, j) {
                 Err(()) => None,
-                Ok(Some(hit)) => Some(hit),
-                Ok(None) => {
+                Ok(()) => {
                     if self.pview.is_none() {
                         self.pview = self
                             .zfile
@@ -994,11 +975,10 @@ impl<'a> ZCursor<'a> {
         if reads >= count {
             return None;
         }
-        // A group the memo holds is the memo's to hand over: asked already
-        // where the memo is asked first (`ZFile::memo_first_hit`).
-        if self.zfile.memo && !self.zfile.memo_first {
+        // A group the memo holds is the memo's to hand over.
+        if self.zfile.memo {
             if let Ok(index) = u8::try_from(j) {
-                let (id, hashed) = (self.zfile.id, self.zfile.memo_hashed);
+                let (id, hashed) = (self.zfile.id, true);
                 if self.memo.holds(id, entry.page, index, hashed) {
                     return None;
                 }
@@ -1147,19 +1127,12 @@ impl<'a> ZCursor<'a> {
             )
         {
             if let Some(entry) = self.zfile.fence.entry(self.eidx, self.zfile.nkeys as u32) {
-                // The walk's next group: decoded into this cursor's own
-                // buffer under `ZFile::walk_owns`, the memo asked and not
-                // written.
-                self.owns_next = self.zfile.walk_owns;
                 if self.open_at(&entry, self.gidx + 1) && !matches!(self.group, Group::Raw) {
                     self.place();
                 }
                 return;
             }
         }
-        // The next page's first group is the walk's as much as the next
-        // group of this page.
-        self.owns_next = self.zfile.walk_owns;
         // The entry after the one held is the rank's wherever the walk ran
         // off the end of an entry's records, which is every time it comes
         // here from inside a block file's run: taken by its index, and held
@@ -1195,7 +1168,6 @@ impl<'a> ZCursor<'a> {
         if !stepped {
             self.load();
         }
-        self.owns_next = false;
     }
 
     /// The record at `off` parsed for its key and the record after it: a
@@ -2526,27 +2498,6 @@ fn put_verify_buf(b: GroupBuf) {
 /// (`Options::zpages_scan_prefetch`).
 const ZPREFETCH_PAGES: usize = 16;
 
-/// How a form file's compressed pages meet the handle's memo: not at all
-/// (`Options::zpages_memo` off), at the slot the group's number gives
-/// (`Options::zpages_memo_hash` off, the shape before the hash), or at the
-/// hashed slot. A bool is the memo on hashed or off.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum MemoShape {
-    Off,
-    Linear,
-    Hashed,
-}
-
-impl From<bool> for MemoShape {
-    fn from(on: bool) -> MemoShape {
-        if on {
-            MemoShape::Hashed
-        } else {
-            MemoShape::Off
-        }
-    }
-}
-
 /// The memo's slots, its cap on the decoded bytes it holds, and the
 /// displaced buffers it keeps for the next decodes, a handle. The slots
 /// went from a thousand and twenty-four to four thousand and ninety-six
@@ -2651,8 +2602,7 @@ pub(super) struct PointCounts {
     /// (`Options::zpages_point_keys`).
     pub(super) key_hits: u64,
     /// Groups a walk decoded into its cursor's own buffer, each a decode
-    /// the memo would have taken (`Options::zpages_scan_admit`,
-    /// `Options::zpages_walk_owns_decodes`).
+    /// the memo would have taken (`Options::zpages_scan_admit`).
     pub(super) owned: u64,
     /// Of those, groups a walk decoded only as far as it read
     /// (`Options::zpages_walk_part`), the bytes those decodes wrote, and
@@ -2964,7 +2914,7 @@ impl Memo {
 
     fn slot(&self, zfile: u64, page: u32, index: u8, hashed: bool) -> usize {
         if !hashed {
-            // The shape before the hash (`Options::zpages_memo_hash` off):
+            // The shape before the hash, a unit test's for slots it places:
             // the group's number plus a multiple of the identity.
             return (page as usize)
                 .wrapping_mul(ZMAX_GROUPS)
@@ -3087,9 +3037,6 @@ pub(super) struct ZMemo {
     /// next group's lines at each open (`Options::zpages_bulk_ahead`).
     bulk_admit: bool,
     bulk_ahead: bool,
-    /// The bulk walk's own decode of the group it ends inside goes only as
-    /// far as it reads (`Options::zpages_bulk_part`).
-    bulk_part: bool,
     /// The bulk walk's ask is made for the next group of the same page as
     /// well as for the next page's head (`Options::zpages_bulk_ahead_within`).
     bulk_within: bool,
@@ -3117,14 +3064,14 @@ pub(super) struct ZMemo {
 }
 
 impl ZMemo {
-    /// A memo at the shipped cap (`Options::zpages_memo_bytes` as it
-    /// defaults): the tests' handle; a store's handles take `sized`.
+    /// A memo at the shipped cap (`ZMEMO_BYTES`): the tests' handle; a
+    /// store's handles take `sized`.
     #[cfg(test)]
     pub(super) fn new() -> ZMemo {
         ZMemo::sized(ZMEMO_BYTES)
     }
 
-    /// A memo capped at `bytes` of decoded groups (`Options::zpages_memo_bytes`),
+    /// A memo capped at `bytes` of decoded groups (`ZMEMO_BYTES` for a store's),
     /// its slots scaled with the cap at the shipped ratio -- a slot per two
     /// kibibytes, a group's decoded size at the suite's shape -- so the cap
     /// and not the slot count bounds what it holds, as `ZMemo::new` has it.
@@ -3145,7 +3092,6 @@ impl ZMemo {
             walk_part: false,
             bulk_admit: false,
             bulk_ahead: false,
-            bulk_part: false,
             bulk_within: false,
             bulk_steps: false,
             cursor_steps: false,
@@ -3172,14 +3118,12 @@ impl ZMemo {
         self
     }
 
-    /// The memo with the bulk walk's three options set
-    /// (`Options::zpages_bulk_admit`, `Options::zpages_bulk_ahead`,
-    /// `Options::zpages_bulk_part`); a memo made without it has them off,
-    /// the shape before them.
-    pub(super) fn bulk(mut self, admit: bool, ahead: bool, part: bool) -> ZMemo {
+    /// The memo with the bulk walk's two options set
+    /// (`Options::zpages_bulk_admit`, `Options::zpages_bulk_ahead`); a memo
+    /// made without it has them off, the shape before them.
+    pub(super) fn bulk(mut self, admit: bool, ahead: bool) -> ZMemo {
         self.bulk_admit = admit;
         self.bulk_ahead = ahead;
-        self.bulk_part = part;
         self
     }
 
@@ -3634,16 +3578,12 @@ pub(super) struct ZFile {
     /// which holds that the file is not a stride file.
     body: ZBody,
     /// Whether compressed pages are opened through the handle's memo
-    /// (`Options::zpages_memo`), and whether its slot is the hashed one
-    /// (`Options::zpages_memo_hash`).
+    /// (`Options::zpages_memo`), at the hashed slot (`Memo::slot`).
     memo: bool,
-    memo_hashed: bool,
-    /// Whether a verified page's directory is read trusted
-    /// (`Options::zpages_trusted_views`, `ZFile::view`), and whether its
-    /// group is asked of the memo before any view
-    /// (`Options::zpages_memo_first`, `ZFile::open_group`).
+    /// Whether a verified page's directory is read trusted (`ZFile::view`),
+    /// as the store attaches every form file; a unit test's attach reads it
+    /// checked, the shape before.
     trusted: bool,
-    memo_first: bool,
     /// A raw-tail coded group read where it lies, record by record, by the
     /// cursor (`Options::zpages_inplace_walk`; `Group::Coded`), instead of
     /// decoded whole into the buffer.
@@ -3654,13 +3594,9 @@ pub(super) struct ZFile {
     /// (`Options::zpages_group_ahead`, `ZCursor::ask_group_ahead`).
     pub(super) cursor_view: bool,
     pub(super) group_ahead: bool,
-    /// Whether a cursor's walk decodes the groups after its first into its
-    /// own buffer, the memo asked and not written
-    /// (`Options::zpages_walk_owns_decodes`).
-    pub(super) walk_owns: bool,
     /// Whether a decode asks for the line of the memo entry its put will
-    /// displace before it begins (`Options::zpages_memo_ahead`,
-    /// `ZFile::open_group`).
+    /// displace before it begins (`Memo::prefetch_victim`,
+    /// `ZFile::open_group`), as the store attaches.
     memo_ahead: bool,
     /// Whether a scan asks for the pages it will cross after its first
     /// (`Options::zpages_scan_prefetch`).
@@ -3758,11 +3694,12 @@ impl ZFile {
     /// whose trailer's decode refuses one of neither kind at its magic.
     ///
     /// `advise` maps the file `MADV_RANDOM`, before its own sampled reads.
-    /// `fence` is how the fence is searched: over its keys, over its words
-    /// laid flat (`ZFence::index_words`, `Options::zpages_fence_words`) or
-    /// through the tree over them (`ZFence::index`,
-    /// `Options::zpages_fence_tree`); `memo_ahead` is
-    /// `Options::zpages_memo_ahead`.
+    /// `fence` is how the fence is searched: over its keys or through the
+    /// tree of its words (`ZFence::index_words`, as the store attaches);
+    /// `trusted` reads a verified page's directory trusted (`ZFile::view`);
+    /// `memo_ahead` asks for the line of the memo entry a decode's put will
+    /// displace before the decode (`Memo::prefetch_victim`). The store sets
+    /// all three on; a unit test's attach may take the shape before.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn attach(
         path: &Path,
@@ -3770,15 +3707,13 @@ impl ZFile {
         id: u64,
         end_seq: u64,
         advise: bool,
-        memo: impl Into<MemoShape>,
+        memo: bool,
         prefetch: bool,
         trusted: bool,
-        memo_first: bool,
         fence: FenceSearch,
         memo_ahead: bool,
         stride: &StrideAttach,
     ) -> std::result::Result<ZFile, Reject> {
-        let memo = memo.into();
         let damage = |e: ZError| Reject::Damage(e.to_string());
         // The attach's own reads -- the trailer, the resident part, the
         // sampled pages, and the live segment's header and checksum row --
@@ -3859,7 +3794,6 @@ impl ZFile {
                 memo,
                 prefetch,
                 trusted,
-                memo_first,
                 memo_ahead,
             );
             if trusted_all {
@@ -3907,7 +3841,6 @@ impl ZFile {
         match fence_search {
             FenceSearch::Keys => {}
             FenceSearch::Words => fence.index_words(),
-            FenceSearch::Tree => fence.index(),
         }
         let filter = if t.filter {
             Some(engine_filter(&t, filter, &fence, nkeys)?)
@@ -3931,7 +3864,6 @@ impl ZFile {
             memo,
             prefetch,
             trusted,
-            memo_first,
             memo_ahead,
         );
         zfile.coded = zfile.check_sample().map_err(damage)?;
@@ -3942,14 +3874,7 @@ impl ZFile {
     /// one place its fields are listed: every block-coding and memo setting
     /// at what the store's options and the store's sets after the attach
     /// start from, nothing verified, nothing counted.
-    fn assemble(
-        a: Assembly,
-        memo: MemoShape,
-        prefetch: bool,
-        trusted: bool,
-        memo_first: bool,
-        memo_ahead: bool,
-    ) -> ZFile {
+    fn assemble(a: Assembly, memo: bool, prefetch: bool, trusted: bool, memo_ahead: bool) -> ZFile {
         // A bit a page a read checks at its first touch: the pages that
         // hold the records, and with them a sparse stride form's pages of
         // its keys' numbers.
@@ -4002,14 +3927,11 @@ impl ZFile {
             coded: false,
             id: NEXT_ZSIDE_ID.fetch_add(1, Ordering::Relaxed),
             body: a.body,
-            memo: memo != MemoShape::Off,
-            memo_hashed: memo == MemoShape::Hashed,
+            memo,
             trusted,
-            memo_first,
             inplace: true,
             cursor_view: false,
             group_ahead: false,
-            walk_owns: false,
             memo_ahead,
             prefetch,
             #[cfg(test)]
@@ -4210,12 +4132,9 @@ impl ZFile {
     /// and the form file are out of service then -- or a stored group is
     /// misaligned, which a mapping never is; the caller answers a fallback.
     /// `view` is the page's view where the caller took one to find the
-    /// group, else one is taken here (`ZFile::view`). Under
-    /// `Options::zpages_memo_first` a verified page's group is asked of the
-    /// memo before any view, the entry carrying the group's first record
-    /// and count, so a hit reads nothing of the page; as shipped the memo
-    /// is asked after the view, which says whether the group is compressed,
-    /// the order the shape before had. With `inplace`, a raw-tail coded
+    /// group, else one is taken here (`ZFile::view`). The memo is asked
+    /// after the view, which says whether the group is compressed. With
+    /// `inplace`, a raw-tail coded
     /// group is handed back as its payload, undecoded, for a caller that
     /// reads it record by record (`ZCursor`, `Group::Coded`); every other
     /// caller reads the bytes as a decoded group and passes `false`.
@@ -4234,21 +4153,18 @@ impl ZFile {
         self.open_group_with(memo, entry, j, buf, view, inplace, false, false, memoise)
     }
 
-    /// The memo's group for group `j` of `entry`'s page, asked before any
-    /// view is built where the page is one this process has verified
-    /// (`Options::zpages_memo_first`), the page touched as an open touches
-    /// it: `Ok(Some)` on a hit, `Ok(None)` where the memo does not hold it
-    /// or is not asked first, and the caller opens through
-    /// `open_group_with` with `after_memo`; `Err` where the page or the
-    /// group is none the file has, the page failed. For the cursor under
-    /// `Options::zpages_cursor_view`, whose view is held and built only for
-    /// an open that reads the page.
-    fn memo_first_hit<'a>(
-        &'a self,
+    /// Group `j` of `entry`'s page checked to be one the file has and the
+    /// page touched as an open touches it, for the cursor under
+    /// `ZFile::cursor_view`, whose view is held and built only for an open
+    /// that reads the page and which opens through `open_group_with` with
+    /// `after_memo`; `Err` where the page or the group is none the file
+    /// has, the page failed.
+    fn touch_group(
+        &self,
         memo: &ZMemo,
         entry: &FenceEntry<'_>,
         j: usize,
-    ) -> std::result::Result<Option<(Opened<'a>, usize, usize, bool)>, ()> {
+    ) -> std::result::Result<(), ()> {
         debug_assert!(!self.is_stride(), "a block-only helper over a stride file");
         let p = entry.page as usize;
         if self.page_bytes(p).filter(|_| p < self.n_pages).is_none() {
@@ -4256,27 +4172,15 @@ impl ZFile {
             return Err(());
         }
         memo.touch(self.id, entry.page, self.n_pages);
-        let Ok(index) = u8::try_from(j) else {
+        if u8::try_from(j).is_err() {
             self.fail(p);
             return Err(());
-        };
-        if self.memo_first && self.memo && bit(&self.verified, p) {
-            if let Some((g, n, first, count)) =
-                memo.get(self.id, entry.page, index, self.memo_hashed)
-            {
-                return Ok(Some((
-                    Opened::Memo(g, n),
-                    usize::from(first),
-                    usize::from(count),
-                    false,
-                )));
-            }
         }
-        Ok(None)
+        Ok(())
     }
 
-    /// `open_group`; with `after_memo`, for a caller that asked the memo
-    /// first itself (`memo_first_hit`) and touched the page, neither again;
+    /// `open_group`; with `after_memo`, for a caller that touched the page
+    /// itself (`touch_group`), not again;
     /// with `absent`, for a caller that has just found the memo without the
     /// group (`ZMemo::holds`), the memo not asked for it again.
     #[allow(clippy::too_many_arguments)]
@@ -4306,18 +4210,6 @@ impl ZFile {
             return None;
         };
         let was_verified = bit(&self.verified, p);
-        if !after_memo && !absent && self.memo_first && self.memo && was_verified {
-            if let Some((g, n, first, count)) =
-                memo.get(self.id, entry.page, index, self.memo_hashed)
-            {
-                return Some((
-                    Opened::Memo(g, n),
-                    usize::from(first),
-                    usize::from(count),
-                    false,
-                ));
-            }
-        }
         let own;
         let view: &PageView<'a> = match view {
             Some(v) => v,
@@ -4370,10 +4262,8 @@ impl ZFile {
         // first decode verifying every group of it. A stored group is
         // parsed where it lies and has nothing to memoise.
         if self.memo && !g.stored {
-            if was_verified && !self.memo_first && !absent {
-                if let Some((g, n, first, count)) =
-                    memo.get(self.id, entry.page, index, self.memo_hashed)
-                {
+            if was_verified && !absent {
+                if let Some((g, n, first, count)) = memo.get(self.id, entry.page, index, true) {
                     return Some((
                         Opened::Memo(g, n),
                         usize::from(first),
@@ -4383,8 +4273,9 @@ impl ZFile {
                 }
             }
             if !memoise {
-                // The walk's own decode (`walk_owns`): into the caller's
-                // buffer below, nothing put in the memo.
+                // The walk's own decode (a first touch the memo did not
+                // admit): into the caller's buffer below, nothing put in
+                // the memo.
                 // Counted on the handle's memo and not on the form file:
                 // a count every reader thread bumps at every such decode
                 // is a line they all write, and the threaded scan pass
@@ -4396,9 +4287,9 @@ impl ZFile {
                 // now: the put tries the displaced group's `Arc` for its last
                 // reference, a load of a line last touched when that entry was
                 // made, thousands of decodes ago, and the decode is long enough
-                // to bring it (`Options::zpages_memo_ahead`).
+                // to bring it.
                 if self.memo_ahead {
-                    memo.prefetch_victim(self.id, entry.page, index, self.memo_hashed);
+                    memo.prefetch_victim(self.id, entry.page, index, true);
                 }
                 let mut fresh = memo.fresh_buf();
                 let tick = self.decode_tick();
@@ -4426,7 +4317,7 @@ impl ZFile {
                     self.id,
                     entry.page,
                     index,
-                    self.memo_hashed,
+                    true,
                     Arc::clone(&g),
                     ulen,
                     first as u16,
@@ -4460,8 +4351,8 @@ impl ZFile {
     }
 
     /// Page `p`'s view over its bytes `page`: with its directory trusted
-    /// (`view_trusted`) for a page this process has verified, under
-    /// `Options::zpages_trusted_views`, and through every check of
+    /// (`view_trusted`) for a page this process has verified, where the
+    /// attach asked for it (the store's always do), and through every check of
     /// `page_view` otherwise. What every lookup of a group in a page goes
     /// through, so the two shapes differ here and nowhere else.
     fn view<'a>(&self, p: usize, page: &'a [u8]) -> std::result::Result<PageView<'a>, ZError> {
@@ -4621,7 +4512,7 @@ impl ZFile {
         }
         if keyed {
             if let Some((page, index, off)) = memo.key_at(self.id, kh) {
-                if let Some((g, n)) = memo.peek(self.id, page, index, self.memo_hashed) {
+                if let Some((g, n)) = memo.peek(self.id, page, index, true) {
                     if record_key(g.bytes(n), off) == Some(key) {
                         memo.touch(self.id, page, self.n_pages);
                         memo.count_key_hit();
@@ -4752,7 +4643,7 @@ impl ZFile {
                 self.fail(p);
                 return Locate::Fallback;
             };
-            if !memo.holds(self.id, entry.page, index, self.memo_hashed)
+            if !memo.holds(self.id, entry.page, index, true)
                 && !memo.admit(self.id, entry.page, index)
             {
                 let tick = self.decode_tick();
@@ -5069,7 +4960,7 @@ impl ZFile {
                 let memoise = !memo.bulk_admit
                     || !self.memo
                     || u8::try_from(j).map_or(true, |index| {
-                        held = memo.holds(self.id, entry.page, index, self.memo_hashed);
+                        held = memo.holds(self.id, entry.page, index, true);
                         held || memo.admit(self.id, entry.page, index)
                     });
                 // Found absent just now: the open asks the memo nothing
@@ -5077,36 +4968,6 @@ impl ZFile {
                 let absent = memo.bulk_steps && memo.bulk_admit && self.memo && !held;
                 if absent {
                     out.absent += 1;
-                }
-                // The group the walk ends inside, its own, decoded only as
-                // far as the walk reads (`Options::zpages_bulk_part`), as a
-                // cursor's last group is (`zpages_walk_part`).
-                if !memoise && memo.bulk_part {
-                    match self.walk_last_part(
-                        memo,
-                        raw,
-                        &view,
-                        p,
-                        j,
-                        first,
-                        rank,
-                        limit - out.seen,
-                        buf,
-                        f,
-                    )? {
-                        PartWalk::Walked(n) => {
-                            out.decoded += 1;
-                            out.seen += n;
-                            rank += n;
-                            j += 1;
-                            continue;
-                        }
-                        PartWalk::Declined => {}
-                        PartWalk::Failed => {
-                            out.end = ScanEnd::Fallback;
-                            return Ok(());
-                        }
-                    }
                 }
                 let Some((opened, gfirst, count, decoded)) = self.open_group_with(
                     memo,
@@ -5236,107 +5097,6 @@ impl ZFile {
             }
         }
         Ok(())
-    }
-
-    /// The bulk walk's own decode of group `j` of page `p`, whose view is
-    /// `view`, where the walk ends inside the group (`Options::zpages_bulk_part`):
-    /// decoded only as far as the records the walk reads, by the bytes the
-    /// group's records average, and on a step at a time where the next
-    /// record does not lie whole in what is decoded yet, as a cursor's last
-    /// group is (`ZCursor::open_part`). `rank` is where the walk stands in
-    /// the entry whose first rank is `first`, and `want` how many records
-    /// it still wants. `Walked` with the records handed to `f`; `Declined`
-    /// where the walk reads the group to its end, the group is stored or
-    /// coded, the page is one this process has not verified (the page's
-    /// first decode is the whole of it, every group checked), or the
-    /// decoder is not the engine's own; `Failed`, the form file out of
-    /// service, where a record does not parse in the whole group.
-    #[allow(clippy::too_many_arguments)]
-    fn walk_last_part<F: FnMut(&[u8], &[u8])>(
-        &self,
-        memo: &ZMemo,
-        raw: &Blob<MmapBytes>,
-        view: &PageView<'_>,
-        p: usize,
-        j: usize,
-        first: usize,
-        rank: usize,
-        want: usize,
-        buf: &mut GroupBuf,
-        f: &mut F,
-    ) -> Result<PartWalk> {
-        debug_assert!(!self.is_stride(), "a block-only helper over a stride file");
-        if !self.own_decoder || !bit(&self.verified, p) {
-            return Ok(PartWalk::Declined);
-        }
-        let Some(g) = view.group(j).filter(|g| !g.stored && !g.coded) else {
-            return Ok(PartWalk::Declined);
-        };
-        let (gfirst, count, ulen) = (usize::from(g.first), usize::from(g.count), g.ulen as usize);
-        let gstart = first.saturating_add(gfirst);
-        if rank < gstart || count == 0 {
-            return Ok(PartWalk::Declined);
-        }
-        let skip = rank - gstart;
-        let reads = skip.saturating_add(want);
-        if reads >= count {
-            return Ok(PartWalk::Declined);
-        }
-        let stop = (reads + 1).saturating_mul(ulen) / count;
-        let tick = self.decode_tick();
-        let mut part = match open_group_partly_with(view, j, buf, stop, self.dec()) {
-            Ok(Some(part)) => part,
-            Ok(None) => return Ok(PartWalk::Declined),
-            Err(_) => {
-                self.fail(p);
-                return Ok(PartWalk::Failed);
-            }
-        };
-        self.count_decode(tick);
-        if self.memo {
-            memo.count_owned();
-        }
-        memo.count_walk_part(part.have(), part.ulen());
-        let mut off = 0usize;
-        for i in 0..reads {
-            // The record under the offset decoded whole first: a step at a
-            // time past what the guess decoded, and the group's end is the
-            // last step, where a record that does not lie whole is damage.
-            while !part.done() && record_key_next(buf.bytes(part.have()), off).is_none() {
-                let before = part.have();
-                match decode_group_more(&mut part, buf, off + PART_STEP) {
-                    Ok(n) => memo.count_walk_more(n - before),
-                    Err(_) => {
-                        self.fail(p);
-                        return Ok(PartWalk::Failed);
-                    }
-                }
-            }
-            let group = buf.bytes(part.have());
-            let next = if i < skip {
-                record_key_next(group, off).map(|(_, next)| next)
-            } else {
-                match compact_fixed_at(group, off) {
-                    Some((k, run, records, next)) => {
-                        emit_fixed(k, run, records, f);
-                        Some(next)
-                    }
-                    None => match parse_record(group, off) {
-                        Some((k, exts, tail, len)) => {
-                            raw.read_exts(&exts, tail, &mut |v: &[u8]| f(k, v))?;
-                            Some(off + len)
-                        }
-                        None => None,
-                    },
-                }
-            };
-            let Some(next) = next else {
-                self.fail(p);
-                return Ok(PartWalk::Failed);
-            };
-            off = next;
-        }
-        Ok(PartWalk::Walked(want))
     }
 
     /// The lines of the group a bulk walk reaches after group `j` of
@@ -6546,7 +6306,7 @@ pub(super) struct ZEvents {
     pub hot_asks: AtomicU64,
     pub hot_dropped: AtomicU64,
     /// Its asks for a raw partition's form file pages ahead of the way back
-    /// (`Options::zpages_hot_back_ask`), and the backs taken at the wait's
+    /// (`Maint::z_hot_back_or_ask`), and the backs taken at the wait's
     /// end with the pages short of the share.
     pub hot_back_asks: AtomicU64,
     pub hot_back_waited: AtomicU64,
@@ -11197,7 +10957,6 @@ mod tests {
                 true,
                 false,
                 true,
-                false,
                 FenceSearch::Keys,
                 true,
                 &StrideAttach::Check,
@@ -11220,18 +10979,17 @@ mod tests {
                 memo,
                 prefetch,
                 true,
-                false,
                 FenceSearch::Keys,
                 true,
                 &StrideAttach::Check,
             )
         }
 
-        /// Attached with the fence's tree and the memo's victim hint as
-        /// given (`Options::zpages_fence_tree`, `Options::zpages_memo_ahead`).
+        /// Attached with the fence's word tree and the memo's victim hint as
+        /// given, each on as the store attaches or off, the shape before.
         fn attach_lines(
             &self,
-            fence_tree: bool,
+            words: bool,
             memo_ahead: bool,
         ) -> std::result::Result<ZFile, Reject> {
             ZFile::attach(
@@ -11243,9 +11001,8 @@ mod tests {
                 true,
                 false,
                 true,
-                false,
-                if fence_tree {
-                    FenceSearch::Tree
+                if words {
+                    FenceSearch::Words
                 } else {
                     FenceSearch::Keys
                 },
@@ -11269,7 +11026,6 @@ mod tests {
                 false,
                 false,
                 true,
-                false,
                 FenceSearch::Keys,
                 true,
                 &StrideAttach::Check,
@@ -11288,7 +11044,6 @@ mod tests {
                 true,
                 false,
                 true,
-                false,
                 FenceSearch::Keys,
                 true,
                 &stride,
@@ -11405,20 +11160,20 @@ mod tests {
         }
     }
 
-    /// The fence's tree and the memo's victim hint
-    /// (`Options::zpages_fence_tree`, `Options::zpages_memo_ahead`), in
-    /// every combination, answer every key as the segment does, twice over,
-    /// with the fence indexed only where the tree is asked for.
+    /// The fence's word tree and the memo's victim hint, each as the store
+    /// attaches and as the shape before, in every combination, answer
+    /// every key as the segment does, twice over, with the word tree
+    /// standing only where it is asked for.
     #[test]
-    fn the_fences_tree_and_the_memos_hint_answer_as_the_segment_does_in_every_combination() {
+    fn the_fences_words_and_the_memos_hint_answer_as_the_segment_does_in_every_combination() {
         let fx = Fixture::new("lines", suite(3000, 17), 256);
         assert!(matches!(fx.build(), Outcome::Built(_)));
-        for (tree, ahead) in [(false, false), (true, false), (false, true), (true, true)] {
-            let zfile = fx.attach_lines(tree, ahead).unwrap();
-            assert_eq!(zfile.fence.indexed(), tree, "tree {tree}");
+        for (words, ahead) in [(false, false), (true, false), (false, true), (true, true)] {
+            let zfile = fx.attach_lines(words, ahead).unwrap();
+            assert_eq!(zfile.fence.worded(), words, "words {words}");
             agree(&fx.memo, &zfile, &fx.blob, &fx.recs);
             agree(&fx.memo, &zfile, &fx.blob, &fx.recs);
-            assert_eq!(zfile.bad_pages(), 0, "tree {tree} ahead {ahead}");
+            assert_eq!(zfile.bad_pages(), 0, "words {words} ahead {ahead}");
         }
     }
 
@@ -12580,64 +12335,6 @@ mod tests {
         );
     }
 
-    /// The bulk walk's own decode of the group it ends inside goes only as
-    /// far as it reads, and on a step at a time where a record runs past
-    /// the guess (`Options::zpages_bulk_part`): over records of uneven
-    /// sizes, scans from random starts of random lengths through a memo
-    /// that decodes in part and one that decodes whole hand over the same
-    /// entries and neither falls back, and the first begins groups in part
-    /// and takes some of them on.
-    #[test]
-    fn a_bulk_walk_in_part_over_uneven_records_reads_what_a_whole_decode_reads() {
-        let fx = Fixture::new("bulk-part-uneven", uneven(900), 512);
-        let mut zfile = fx.zfile();
-        zfile.own_decoder = true;
-        let n = fx.recs.len();
-        {
-            // Every page verified by its first decode, which a decode in
-            // part waits for.
-            let warm = ZMemo::new();
-            let got = zfile
-                .scan_at(&warm, &fx.blob, 0, usize::MAX, &mut |_: &[u8], _: &[u8]| {})
-                .unwrap();
-            assert_eq!(got.seen, n);
-        }
-        let mut rng = Rng(0x0b01_c5a1);
-        let (mut parts, mut mores) = (0u64, 0u64);
-        for round in 0..1500 {
-            let start = rng.below(n);
-            let want = [1usize, 2, 3, 5, 8, 13, 30, 100][rng.below(8)];
-            let part = ZMemo::new().bulk(true, false, true);
-            let whole = ZMemo::new().bulk(true, false, false);
-            let mut out: [Vec<(Vec<u8>, Vec<u8>)>; 2] = [Vec::new(), Vec::new()];
-            for (i, memo) in [&part, &whole].into_iter().enumerate() {
-                let seen = &mut out[i];
-                let r = zfile
-                    .scan_at(memo, &fx.blob, start, want, &mut |k: &[u8], v: &[u8]| {
-                        seen.push((k.to_vec(), v.to_vec()))
-                    })
-                    .unwrap();
-                assert_eq!(
-                    (r.end, r.seen),
-                    (ScanEnd::Served, want.min(n - start)),
-                    "round {round}: start {start} wanting {want}"
-                );
-            }
-            assert!(
-                out[0] == out[1],
-                "round {round}: start {start} wanting {want}"
-            );
-            let p = part.take_point();
-            parts += p.walk_parts;
-            mores += p.walk_mores;
-            assert_eq!(whole.take_point().walk_parts, 0);
-        }
-        assert!(
-            parts > 500 && mores > 50,
-            "{parts} begun in part, {mores} taken on"
-        );
-    }
-
     /// A page this process has not verified is not decoded in part: its
     /// first decode is the whole one, which holds the page to its checks.
     /// A byte of the last group of a page the attach does not sample is
@@ -12722,91 +12419,6 @@ mod tests {
             cur.fell_back() && zfile.damaged(),
             "the page failed its first decode"
         );
-        assert_eq!(memo.take_point().walk_parts, 0, "nothing decoded in part");
-    }
-
-    /// The bulk walk does not decode in part a page this process has not
-    /// verified (`Options::zpages_bulk_part`), as the cursor does not: a
-    /// byte of the last group of a page the attach does not sample is
-    /// flipped, and a bulk walk crosses into the page wanting three records
-    /// of its first group, which a decode in part would hand over from a
-    /// page nothing had checked. The page fails its first decode instead,
-    /// the walk stops at the page with the records before it handed over
-    /// and right, the form file leaves service, and nothing was decoded in
-    /// part.
-    #[test]
-    fn a_bulk_walk_does_not_decode_a_page_in_part_before_its_first_decode() {
-        let fx = Fixture::new("bulk-part-unverified", suite(4000, 17), 256);
-        assert!(matches!(fx.build(), Outcome::Built(_)));
-        let nkeys = fx.recs.len();
-        let (at, first_on_p) = {
-            let zfile = fx.attach().unwrap();
-            let pages = zfile.pages();
-            assert!(
-                pages > 3 * ZSAMPLE_PAGES,
-                "pages enough to leave some unsampled"
-            );
-            let sample = sample_pages(pages);
-            let sampled = |p: usize| sample.contains(&p);
-            let unsampled: Vec<usize> = (1..pages - 1).filter(|&p| !sampled(p)).collect();
-            let p = unsampled[unsampled.len() / 2];
-            let v = page_view(zfile.page_bytes(p).unwrap()).unwrap();
-            assert!(v.groups() > 1, "a page of several groups");
-            let (first, last) = (v.group(0).unwrap(), v.group(v.groups() - 1).unwrap());
-            assert!(
-                !first.stored && !first.coded && first.count > 4,
-                "{first:?}"
-            );
-            assert!(!last.stored && !last.coded, "{last:?}");
-            let first_on_p = (0..zfile.fence.len())
-                .find_map(|e| {
-                    zfile
-                        .fence
-                        .entry(e, nkeys as u32)
-                        .filter(|en| en.page as usize == p)
-                        .map(|en| en.first_rank as usize)
-                })
-                .expect("a page the fence names");
-            (
-                p * ZPAGE + usize::from(last.coff) + usize::from(last.clen) / 2,
-                first_on_p,
-            )
-        };
-        let f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&fx.out)
-            .unwrap();
-        let mut b = [0u8; 1];
-        f.read_at(&mut b, at as u64).unwrap();
-        f.write_at(&[b[0] ^ 0x5a], at as u64).unwrap();
-        drop(f);
-        let mut zfile = fx
-            .attach()
-            .expect("a damaged page the sample misses attaches");
-        zfile.own_decoder = true;
-        assert!(first_on_p > 2 && first_on_p + 3 < nkeys);
-        let memo = ZMemo::new().bulk(true, false, true);
-        let mut seen: Vec<Vec<u8>> = Vec::new();
-        let r = zfile
-            .scan_at(
-                &memo,
-                &fx.blob,
-                first_on_p - 2,
-                5,
-                &mut |k: &[u8], _: &[u8]| seen.push(k.to_vec()),
-            )
-            .unwrap();
-        let before: Vec<Vec<u8>> = fx.recs[first_on_p - 2..first_on_p]
-            .iter()
-            .map(|r| r.0.clone())
-            .collect();
-        assert_eq!(
-            (r.end, r.seen, &seen),
-            (ScanEnd::Fallback, 2, &before),
-            "the walk stops at the damaged page with the records before it"
-        );
-        assert!(zfile.damaged(), "the page failed its first decode");
         assert_eq!(memo.take_point().walk_parts, 0, "nothing decoded in part");
     }
 
@@ -13196,7 +12808,6 @@ mod tests {
             false,
             false,
             true,
-            false,
             FenceSearch::Keys,
             true,
             &StrideAttach::Check,
@@ -13210,7 +12821,7 @@ mod tests {
         );
     }
 
-    /// The trusted view of a verified page (`Options::zpages_trusted_views`)
+    /// The trusted view of a verified page (`ZFile::view`)
     /// agrees with the checked view on every page of a built form file --
     /// the header, every group's entry, key and payload -- so nothing a read
     /// takes from a directory differs between the two shapes; and over a
@@ -13278,20 +12889,18 @@ mod tests {
         }
     }
 
-    /// A memo hit asked before any view (`Options::zpages_memo_first`)
-    /// answers the group's first record index and count from its entry,
-    /// reading nothing of the page: a scan of the whole form file and a seek
-    /// of every key answer, through the hits, as they did through the
-    /// decodes that filled the memo. Asked after the view, trusted or
-    /// checked, the same from the view.
+    /// A memo hit, asked after the page's view, trusted or checked, answers
+    /// the group's first record index and count: a scan of the whole form
+    /// file and a seek of every key answer, through the hits, as they did
+    /// through the decodes that filled the memo.
     #[test]
     fn a_memo_hit_carries_the_groups_first_and_count() {
-        for (trusted, memo_first) in [(true, true), (true, false), (false, false)] {
+        for trusted in [true, false] {
             let fx = Fixture::new(
-                match (trusted, memo_first) {
-                    (true, true) => "memo-first",
-                    (true, false) => "memo-first-after",
-                    _ => "memo-first-checked",
+                if trusted {
+                    "memo-hit-trusted"
+                } else {
+                    "memo-hit-checked"
                 },
                 suite(3000, 41),
                 256,
@@ -13306,7 +12915,6 @@ mod tests {
                 true,
                 false,
                 trusted,
-                memo_first,
                 FenceSearch::Keys,
                 true,
                 &StrideAttach::Check,
@@ -13351,11 +12959,8 @@ mod tests {
             let (hits, misses) = fx.memo.take_counts();
             assert_eq!((d2, misses), (0, 0), "the second pass hits for every group");
             assert!(hits > 0);
-            assert_eq!(
-                first_pass, second_pass,
-                "trusted {trusted} memo first {memo_first}"
-            );
-            assert_eq!(seeks1, seeks2, "trusted {trusted} memo first {memo_first}");
+            assert_eq!(first_pass, second_pass, "trusted {trusted}");
+            assert_eq!(seeks1, seeks2, "trusted {trusted}");
         }
     }
 
@@ -13390,7 +12995,6 @@ mod tests {
                 true,
                 false,
                 true,
-                false,
                 FenceSearch::Keys,
                 true,
                 &StrideAttach::Check,
@@ -13407,7 +13011,6 @@ mod tests {
                 true,
                 false,
                 true,
-                false,
                 FenceSearch::Keys,
                 true,
                 &StrideAttach::Check,
@@ -14543,11 +14146,8 @@ mod tests {
             // the first touch the walk's own and without.
             let memos = [
                 ("memo", ZMemo::new()),
-                ("bulk", ZMemo::new().bulk(true, true, true)),
-                (
-                    "steps",
-                    ZMemo::new().bulk(true, true, true).bulk_steps(true),
-                ),
+                ("bulk", ZMemo::new().bulk(true, true)),
+                ("steps", ZMemo::new().bulk(true, true).bulk_steps(true)),
                 ("steps-memo", ZMemo::new().bulk_steps(true)),
             ];
             for (shape, memo) in &memos {
@@ -18105,7 +17705,6 @@ mod tests {
                 true,
                 prefetch,
                 true,
-                false,
                 FenceSearch::Keys,
                 true,
                 &StrideAttach::Check,
