@@ -564,28 +564,26 @@ fn a_merges_first_pass_over_the_heads_writes_what_the_records_write() {
 /// input's key again at every step without it. Two stores fed the same
 /// operations, one each way, write the same files byte for byte, the
 /// superblock's clock aside: through a partition merge, with keys of one
-/// length (the first pass off the heads) and of two (off the records), and
-/// through a piece merge, with values appended to a key across pieces and
-/// keys deleted between them.
+/// length (the first pass off the heads) and of two (off the records), with
+/// values appended to a key across pieces and keys deleted between them.
 #[test]
 fn a_merges_walk_with_its_keys_kept_writes_what_a_walk_reading_every_input_writes() {
-    // (piece merges, the partition merge's trigger, keys of two lengths)
-    for (tier, l0, mixed) in [(0usize, 2usize, false), (0, 2, true), (2, 1000, true)] {
+    // Keys of one length, and of two.
+    for mixed in [false, true] {
         let mut dirs = Vec::new();
         let mut merged = Vec::new();
         for cached in [true, false] {
-            let d = scratch(&format!("merge-walk-{tier}-{mixed}-{cached}"));
+            let d = scratch(&format!("merge-walk-{mixed}-{cached}"));
             let mut db = Db::create(
                 &d,
                 Options {
                     seal_bytes: 32 << 10,
                     partition_bytes: Some(32 << 10),
-                    l0_trigger: l0,
-                    tier_pieces: tier,
+                    l0_trigger: 2,
                     merge_walk_cached: cached,
                     // The scan that reads the answers below has the segment
                     // work's loop plan a merge with none in flight
-                    // (`Options::merge_plan_idle`), and the piece merge it
+                    // (`Options::merge_plan_idle`), and the merge it
                     // starts lands before the close's drain or not by the
                     // loop's timing, which the forced form's builds, turning
                     // the loop, make a race.
@@ -623,23 +621,12 @@ fn a_merges_walk_with_its_keys_kept_writes_what_a_walk_reading_every_input_write
                 db.seal().unwrap();
                 // Each round's merges joined before the next, so both
                 // stores merge the same inputs in the same order and
-                // allocate the same segment ids: a piece merge started at
-                // a landing otherwise runs or not by the thread's timing.
+                // allocate the same segment ids: a merge started at a
+                // landing otherwise runs or not by the thread's timing.
                 db.settle().unwrap();
             }
             let (by_heads, by_records) = db.merge_key_sources();
-            if tier == 0 {
-                assert!(by_heads + by_records > 0, "a partition merge ran");
-            } else {
-                // Each seal cut a piece over every partition; the piece
-                // merges leave fewer.
-                let parts = partition_fences(&d).len();
-                assert!(
-                    db.levels().1 < 3 * parts,
-                    "a piece merge ran: {:?} over {parts} partitions",
-                    db.levels()
-                );
-            }
+            assert!(by_heads + by_records > 0, "a partition merge ran");
             let mut all = Vec::new();
             db.scan(
                 b"",
@@ -651,22 +638,16 @@ fn a_merges_walk_with_its_keys_kept_writes_what_a_walk_reading_every_input_write
             db.close().unwrap();
             dirs.push(d);
         }
-        assert_eq!(
-            merged[0], merged[1],
-            "the same answers (tier {tier}, mixed {mixed})"
-        );
+        assert_eq!(merged[0], merged[1], "the same answers (mixed {mixed})");
         let names: Vec<Vec<String>> = dirs.iter().map(|d| seg_names(d)).collect();
-        assert_eq!(
-            names[0], names[1],
-            "the same segments (tier {tier}, mixed {mixed})"
-        );
+        assert_eq!(names[0], names[1], "the same segments (mixed {mixed})");
         for n in &names[0] {
             let a = std::fs::read(dirs[0].join(n)).unwrap();
             let b = std::fs::read(dirs[1].join(n)).unwrap();
             assert_eq!(
                 without_the_clock(&a),
                 without_the_clock(&b),
-                "{n} differs between the kept keys' walk and the rescan (tier {tier}, mixed {mixed})"
+                "{n} differs between the kept keys' walk and the rescan (mixed {mixed})"
             );
         }
         for d in &dirs {

@@ -1115,10 +1115,6 @@ pub struct Supdb {
     /// before `Options::direct_slim_entries`. `supdb-fatentries`, and
     /// `supdb-ingestfatentries` buffered.
     fatentries: bool,
-    /// Aligned pieces over a range at which they are merged into one
-    /// piece, or none for the engine's own, which leaves them for the
-    /// partition merge. `supdb-tier`.
-    tier: Option<usize>,
     /// The scan snapshot carries each unsealed key's chain, and a block
     /// the runs cover is walked rather than copied. `supdb-runs`.
     runs: bool,
@@ -2377,10 +2373,6 @@ struct Policy {
     /// before `Options::direct_slim_entries`. `supdb-fatentries`, and
     /// `supdb-ingestfatentries` buffered.
     fatentries: bool,
-    /// Aligned pieces over a range at which they are merged into one
-    /// piece, or none for the engine's own, which leaves them for the
-    /// partition merge. `supdb-tier`.
-    tier: Option<usize>,
     /// The scan snapshot carries each unsealed key's chain, and a block
     /// the runs cover is walked rather than copied. `supdb-runs`.
     runs: bool,
@@ -3158,7 +3150,6 @@ impl Default for Policy {
             sealfile: false,
             settleall: false,
             upkeep: None,
-            tier: None,
             runs: false,
             keeper: false,
             pubalways: false,
@@ -5002,16 +4993,6 @@ impl Supdb {
             Policy {
                 runs: true,
                 keeper: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    pub fn create_tier(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                tier: Some(3),
                 ..Policy::default()
             },
         )
@@ -8981,7 +8962,6 @@ impl Supdb {
             sealfile,
             settleall,
             upkeep,
-            tier,
             runs,
             keeper,
             pubalways,
@@ -9415,7 +9395,6 @@ impl Supdb {
             scan_lazy_snapshot: lazysnap,
             // The pieces over a range merged into one piece beside the
             // partition merge, or left for it as the engine has it.
-            tier_pieces: tier.unwrap_or(supdb::Options::default().tier_pieces),
             snapshot_runs: runs,
             snapshot_keeper: keeper,
             // The builder started by a publish and installed by a commit,
@@ -9885,7 +9864,6 @@ impl Supdb {
             sealfile,
             settleall,
             upkeep,
-            tier,
             runs,
             keeper,
             pubalways,
@@ -10816,9 +10794,6 @@ impl Engine for Supdb {
             }
             Some(_) => return "supdb-inline",
             None => {}
-        }
-        if self.tier.is_some_and(|t| t > 0) {
-            return "supdb-tier";
         }
         if self.keeper {
             return "supdb-keeper";
@@ -13959,7 +13934,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-sealfile"
         | "supdb-settleall"
         | "supdb-inline"
-        | "supdb-tier"
         | "supdb-runs"
         | "supdb-keeper"
         | "supdb-pubalways"
@@ -14511,7 +14485,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-inline" => supdb_arm(Supdb::create_inline, dir)?,
         "supdb-hold" => supdb_arm(Supdb::create_hold, dir)?,
         "supdb-ingesthold" => supdb_arm(Supdb::create_ingest_hold, dir)?,
-        "supdb-tier" => supdb_arm(Supdb::create_tier, dir)?,
         "supdb-runs" => supdb_arm(Supdb::create_runs, dir)?,
         "supdb-keeper" => supdb_arm(Supdb::create_keeper, dir)?,
         "supdb-pubalways" => supdb_arm(Supdb::create_pubalways, dir)?,
