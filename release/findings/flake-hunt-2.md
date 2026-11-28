@@ -9,6 +9,21 @@ The tree is `abeecbdd`. Times are UTC. No timing run was made.
 
 This file is the handoff, kept current as the hunt goes.
 
+## The gate
+
+`sh scripts/check.sh` (every default group: build, test, stride, onefile, lint, wasm, bench, lists) ran whole on `b6c8fcc` from 19:50 to 20:20, after `sh scripts/deps.sh` (`all deps ready`) and `git fetch origin main`, with a `TMPDIR` of its own and nothing else on the machine. Its last line was `all checks passed: build test stride onefile lint wasm bench lists`: 112 test binaries' results, 5619 tests passed, none failed. `lists` found a signature on each of the 98 commits after the base. The commit after it changes this file alone.
+
+## Open, in order
+
+1. **A possible engine cause:** `db::cipher_looks::a_reads_settle_ahead_of_its_walk_gives_the_cache_back`, the handle arm, beside four busy loops (c4-4, c4-7). The evictor was on its core with nothing to mark while the handle's reader kept what its rest should give back. The peak was 24361928 and 21645272 bytes, about all the scan read (24035280, 25296000), and as much was still held after the scan. The evictor was off its core or waiting out pins for only 7.5% and 4.6% of the scan, and 26 of its 64 and 16 of its 51 passes stalled with nothing to mark. The allowance in `2dc6ff2` covers an evictor that is off; it does not cover this, and should not. **Next step:** beside four busy loops (`sh -c 'while :; do :; done' &`, four times), run the test four at once, `$LIB --exact db::cipher_looks::a_reads_settle_ahead_of_its_walk_gives_the_cache_back --nocapture`. Print at the scan's start the backlog, the cache's `held` and every reader's pins (`Reader::unlent`, `pager::Hold`). While the evictor stalls, take `scripts/stallwatch.py` samples of each thread's state and kernel stack. Name who holds the units it cannot mark, and send that to the coordinator before any fix if it is the engine's.
+2. **The test's premise:** the same test's writer arm (c4-6), `the scan's settle read 8829120 bytes through the cache, which is no test of it`. The test needs the scan to read more than six times the cache, and beside four busy loops it read less. **Next step:** with the same run, print the backlog's size and `held` at the scan's start, and read which of the two moved: the backlog filed before the scan, or chunks already held.
+3. **The test's premise:** `db::cipher_looks::a_reads_rest_waits_for_a_cache_another_reader_holds` (c4-3, c4-7), `the scan's settle read 8604720 bytes through the cache, which is no test of it` (and 4569600). It has item 2's premise. **Next step:** item 2's print, in this test.
+4. **Not done:**
+   - The page-cache-drop and held-memory premise runs (`/home/user/hunt/premise.sh drop|mem TAG`). The tmpfs run was done, for `durable` only.
+   - The zpages drop-premise fix: a witness file checked at each residency read of `builds_ahead_at_landing_start_past_the_percent_and_only_from_resident_records`. It is planned, not written.
+   - The two onefile zpages traces (`a_build_ahead_bought_while_in_flight_…`, `builds_ahead_under_a_cipher_seal_their_form_files_and_keep_them_cold`).
+   - The 4-busy sitting c4 stopped at 7 of 10 whole runs for the gate.
+
 ## The table
 
 | Test | Where seen | Cause | Evidence (command) | State |
