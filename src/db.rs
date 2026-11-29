@@ -24462,12 +24462,10 @@ impl<R: MergeRest> Emitter<'_, R> {
         if self.r == from {
             let tmp = p.tmp.as_path();
             let _ = vault::remove_file(tmp);
-            let mut w = PieceWriter::create(tmp, self.opts, self.sync_every, self.inline_max)
-                .map_err(|e| err(&format!("compact create: {e}")))?;
-            let end = Db::name_end_seq(&p.name)
-                .ok_or_else(|| err("a merge's output named with no covered sequence"))?;
-            w.set_merge_output(end)?;
-            self.w = Some(w);
+            self.w = Some(
+                PieceWriter::create(tmp, self.opts, self.sync_every, self.inline_max)
+                    .map_err(|e| err(&format!("compact create: {e}")))?,
+            );
             if p.bytes > 0 {
                 vault::expect(tmp, p.bytes);
             }
@@ -24495,7 +24493,17 @@ impl<R: MergeRest> Emitter<'_, R> {
     #[cold]
     #[inline(never)]
     fn leave_piece(&mut self) -> Result<()> {
-        let w = self.w.take().ok_or_else(|| err("merge piece not open"))?;
+        let mut w = self.w.take().ok_or_else(|| err("merge piece not open"))?;
+        // A merge's output, which its finish says in its first page
+        // (`MERGE_NOTE_MAGIC`). Here and not where the writer is made:
+        // in `enter`, every key's step, or in the merge's body, the note's
+        // lines moved the code of the walk that runs every key, fifteen
+        // instructions a key and twenty-eight (`merge` under
+        // `scripts/cost.sh`). An output a fence with no rank leaves empty
+        // says nothing: an open passes over a segment of no keys.
+        let end = Db::name_end_seq(&self.pieces[self.pi].name)
+            .ok_or_else(|| err("a merge's output named with no covered sequence"))?;
+        w.set_merge_output(end)?;
         // The count read after the finish: a merge's records are
         // inline in its key section, which the finish writes, and the
         // helper syncs behind those writes until the finish stops it.
@@ -24726,9 +24734,8 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
             // empty partition is written here, as the emitter writes one
             // around a slice whose every key is dead.
             let _ = vault::remove_file(&tmp);
-            let mut w = PieceWriter::create(&tmp, &opts, sync_every, inline_max)
+            let w = PieceWriter::create(&tmp, &opts, sync_every, inline_max)
                 .map_err(|e| err(&format!("compact create: {e}")))?;
-            w.set_merge_output(end_seq)?;
             let ord = w
                 .finish()
                 .map_err(|e| err(&format!("compact finish: {e}")))?;
@@ -63052,7 +63059,7 @@ impl Maint {
                 let _ = reply.send(out);
                 // A drain's slot made durable once the writer has its
                 // answer, off its wait.
-                if let Err(e) = self.sync_owed_slot() {
+                if let Err(e) = self.sync_owed_slot(true) {
                     self.shared.put_maint_err(e);
                 }
             }
@@ -63085,7 +63092,7 @@ impl Maint {
                 self.z_rewarm_join();
                 self.z_join_asks();
                 self.z_raw_settle();
-                self.sync_owed_slot()
+                self.sync_owed_slot(true)
             }
             MaintAsk::Checkpoint(dest) => {
                 // Every seal landed and durable, the names a pending slot
@@ -63096,7 +63103,7 @@ impl Maint {
                 if self.pending_on() && !self.pending.is_empty() {
                     self.publish()?;
                 }
-                self.sync_owed_slot()?;
+                self.sync_owed_slot(true)?;
                 self.checkpoint_into(&dest)
             }
             MaintAsk::ZSettle => {
@@ -63140,7 +63147,7 @@ impl Maint {
                 self.z_spares_after_settle = false;
                 self.z_settling = false;
                 swept?;
-                self.sync_owed_slot()
+                self.sync_owed_slot(true)
             }
         }
     }
@@ -63486,7 +63493,7 @@ impl Maint {
             let _ = self.publish();
             drop(op);
         }
-        let _ = self.sync_owed_slot();
+        let _ = self.sync_owed_slot(true);
         self.one_look(true);
         self.sync_helper = None;
     }
@@ -65367,13 +65374,6 @@ impl Maint {
             .fetch_max(covered, AtomicOrdering::AcqRel);
     }
 
-    /// The slot a drain left unsynced made durable, and the WAL and temp
-    /// names it covers retired: after the drain's answer, before a
-    /// settle returns, and at the close.
-    fn sync_owed_slot(&mut self) -> Result<()> {
-        self.sync_owed_slot_held(true)
-    }
-
     /// Every segment a merge about to start may take named durable by a
     /// slot on the device, which the open trusts: the slot a drain left
     /// owed its fdatasync synced, and the names a pending slot left in
@@ -65393,7 +65393,7 @@ impl Maint {
     /// and synced, as the next publish would.
     fn inputs_named_durable(&mut self) -> Result<()> {
         if self.slot_sync_due.is_some() {
-            self.sync_owed_slot_held(false)?;
+            self.sync_owed_slot(false)?;
         }
         if self.slot_unsynced || (self.pending_on() && !self.pending.is_empty()) {
             self.publish()?;
@@ -65401,10 +65401,13 @@ impl Maint {
         Ok(())
     }
 
-    /// `sync_owed_slot`, at a test's hold where `held` (`Db::hold_owed_slot`)
-    /// and otherwise past it: a slot synced past the hold is no longer one
-    /// a power cut may take, so it leaves the hold's count.
-    fn sync_owed_slot_held(&mut self, held: bool) -> Result<()> {
+    /// The slot a drain left unsynced made durable, and the WAL and temp
+    /// names it covers retired: after the drain's answer, before a settle
+    /// returns, at the close, and before a merge starts
+    /// (`inputs_named_durable`). At a test's hold where `held`
+    /// (`Db::hold_owed_slot`), and otherwise past it: a slot synced past the hold is no longer one a power cut
+    /// may take, so it leaves the hold's count.
+    fn sync_owed_slot(&mut self, held: bool) -> Result<()> {
         let _io = self.r.unlend();
         if let Some(f) = self.slot_sync_due.take() {
             if held {
