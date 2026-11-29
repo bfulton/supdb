@@ -188,8 +188,10 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   owner, 2026-11-29): one key opens the file, by a check that cannot pass
   under two, a keyed hash of the header under the caller's key, and the key
   the chunks are sealed under is what the header then gives, so the chunks
-  open as fast as they do now. A new envelope version beside the two a
-  release reads. Open, for an outside review: which keyed hash and what it
+  open as fast as they do now. The keyed hash is a vetted crate's
+  (RustCrypto's `sha2` and `hmac`), which takes the place of the crate's
+  own SHA-256 from the day a hash here touches a key. A new envelope
+  version beside the two a release reads. Open, for an outside review: which keyed hash and what it
   covers, and whether the store's own wraps (its key under the caller's, a
   file's under the store's) want the same. Done when a file built to open
   under two keys is refused under each, by a test that builds one; the
@@ -232,7 +234,8 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   of each object's id. A fork draws a fresh prefix; a virtual machine's
   snapshot resumed twice, or a process restored from a checkpoint, goes on
   from one count in both copies. Wanted: a key of each open's own, derived
-  from the store's key and a wide random value kept beside what it seals,
+  by a vetted crate's hash (as the envelope's commitment is, above) from
+  the store's key and a wide random value kept beside what it seals,
   so that a nonce has only to be unique within one open, which its count
   makes it; and a generation the platform gives, such as vmgenid, where
   there is one. Open, for an outside review: the derivation and what is
