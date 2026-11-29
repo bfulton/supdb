@@ -326,6 +326,11 @@ of yours waits only for one further past it. What the cache does not count is wh
 in the process: its unsealed writes and the block cache, which has a bound
 of its own (`Options::scan_cache_bytes`).
 
+What the store holds decrypted is the process's own memory. The kernel may
+write it to swap, and it and the store's keys are left out of a core file
+on Linux only as far as an advice goes: where either matters, the
+machine's swap is encrypted or off.
+
 A file's bytes are checked where they are decrypted. What a change to the
 directory made without the key does, each held by the test named
 (`tests/cipher.rs`, or the `vault` module's own):
