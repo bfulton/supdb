@@ -23,11 +23,14 @@ Paste this into a new session:
 > delete branches or close PRs: Bright does those. Read first, in order:
 > `release/HANDOFF.md` (this file), `release/STATUS.md` and
 > `release/phase1.md`, and the repo's `CLAUDE.md` and `bench/CLAUDE.md`,
-> which are authoritative. Next, in order: (1) run round 6 again at the
-> branch head (`sh release/tools/round.sh <worktree> 0e0ec88d <logdir>`)
-> and read every group, the count and the fuzz; (2) merge track D's head
+> which are authoritative. Round 6 (the rounds table below) is the last
+> verdict: all green but one known flake, I7. Next, in order: (1) finish
+> I7 (`release/findings/flake-hunt-1.md`: force its phase by holding the
+> landing at its swap, then apply `look-landing.diff` with a mutant);
+> (2) merge track D's head
 > `5fd49ec` (PR26 and PR27 gated; PR28 and PR29 as patches) with every hunk
-> held to the three checks below, then a round; (3) finish phase 1 from the hand-off files: PR18
+> held to the three checks below, then a round
+> (`sh release/tools/round.sh <worktree> <base> <logdir>`); (3) finish phase 1 from the hand-off files: PR18
 > (`release/handoff/p1-c.md`), PR19 (`release/handoff/p1-a-pr19/`), PR28 and
 > PR29 (`release/handoff/p1-d-pr28-29/`, `release/handoff/p1-d.md`),
 > PR30, and the spill pass on the merged tree, counted against C0;
