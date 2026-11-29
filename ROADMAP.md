@@ -161,9 +161,14 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   cipher keeps no reader of an earlier layout (`README.md`), so the way
   across a release that moves the layout is the caller's own scan and load.
   Wanted: one call that writes every key with its values, in key order, as
-  JSON Lines, a key a line with the key and each value in base64, since
-  both are any bytes, streamed; and one that loads such a file into an
-  empty store. An export of a store under a cipher is sealed in an envelope
+  JSON Lines, a key a line, streamed; and one that loads such a file into
+  an empty store. A key or a value that is valid UTF-8 is written as a
+  JSON string and any other as base64 under a tag, so text reads as text
+  and an import writes back the bytes it was given, whichever it met. A
+  number is written as one only where the caller says how its keys or its
+  values hold numbers: eight bytes of an integer cannot be told from eight
+  of anything else, and a JSON number past 2^53 is not exact in every
+  reader. An export of a store under a cipher is sealed in an envelope
   where the caller asks. Open: CSV beside it, and whether a value past some
   size is written in parts. Done when a file one release exported is kept
   in `tests/data` and every later release imports it to the same store, and
