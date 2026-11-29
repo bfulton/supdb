@@ -1789,3 +1789,131 @@ fn a_segment_can_be_written_without_holding_its_records() {
         "streaming and batch produced different segments"
     );
 }
+
+/// A byte source that cannot lend: every read a copy, as the browser's
+/// cache and an envelope's reader are.
+struct Copying(Vec<u8>);
+
+impl supdb::Bytes for Copying {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+    fn read_at(&self, off: u64, dst: &mut [u8]) -> std::io::Result<()> {
+        let end = (off as usize)
+            .checked_add(dst.len())
+            .filter(|&e| e <= self.0.len())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short"))?;
+        dst.copy_from_slice(&self.0[off as usize..end]);
+        Ok(())
+    }
+}
+
+/// A key with no values, written with nothing inline (`set_inline_max(0)`),
+/// is a run of no bytes in a block: the writer names an extent of length
+/// zero, and a block with per-chunk checksums asked for no chunks has none
+/// to check. Every reader reads it as no values -- the mapped `Blob`, the
+/// copying one and `SparseBlob` over the copying source, each against the
+/// others and against what was written -- where each refused the key with
+/// "a partial block read needs per-chunk checksums", on a file exactly as
+/// the public writer wrote it. Keys with no values sit first, last, between
+/// keys with values, at a block's start and inside it.
+#[test]
+fn a_key_with_no_values_and_nothing_inline_reads_in_every_reader() {
+    let _g = serial();
+    let mut data: Vec<(Vec<u8>, Vec<Vec<u8>>)> = Vec::new();
+    for i in 0..400u32 {
+        let vals = match i % 5 {
+            0 | 3 => Vec::new(),
+            1 => vec![vec![i as u8; 1 + i as usize % 40]],
+            2 => (0..3).map(|j| vec![j as u8; 700]).collect(),
+            _ => vec![vec![0xa5; 5000]],
+        };
+        data.push((format!("k{i:05}").into_bytes(), vals));
+    }
+    data.push((vec![0xff; 33], Vec::new()));
+    let empty = data.iter().filter(|(_, v)| v.is_empty()).count();
+    assert!(empty > 100, "premise: keys with no values");
+    for (block_size, compress) in [(4096, false), (64 << 10, false), (64 << 10, true)] {
+        let dir = scratch(&format!("segw-empty-run-{block_size}-{compress}"));
+        let path = dir.join("seg.sup");
+        let o = SegmentOptions {
+            block_size,
+            checksums: true,
+            ..SegmentOptions::default()
+        };
+        let mut w = SegmentWriter::create(&path, &o).expect("create");
+        w.set_inline_max(0);
+        w.set_compress(compress);
+        for (k, vals) in &data {
+            w.begin(k).expect("begin");
+            for v in vals {
+                w.value(v);
+            }
+            w.end().expect("end");
+        }
+        w.finish(1).expect("finish");
+        let mapped = open(&path);
+        let bytes = std::fs::read(&path).unwrap();
+        let copying = Blob::open(Copying(bytes.clone())).expect("open copying");
+        let sparse = SparseBlob::open(Copying(bytes)).expect("open sparse");
+        assert!(mapped.zero_copy() && !copying.zero_copy());
+        let mut in_blocks = 0;
+        let mut walked = Vec::new();
+        sparse
+            .dictionary_walk(b"", None, |k, exts, tail| {
+                in_blocks += exts.iter().filter(|e| !e.is_inline() && e.len == 0).count();
+                let mut got = Vec::new();
+                let n = sparse
+                    .read_exts(exts, tail, |v| got.push(v.to_vec()))
+                    .unwrap_or_else(|e| panic!("{block_size}/{compress}: sparse {k:?}: {e}"));
+                assert_eq!(n, got.len() as u64);
+                walked.push((k.to_vec(), got));
+                true
+            })
+            .expect("dictionary walk");
+        assert!(
+            in_blocks >= empty,
+            "{block_size}/{compress}: premise: the empty runs are extents of no bytes in a block, {in_blocks}"
+        );
+        assert_eq!(
+            walked, data,
+            "{block_size}/{compress}: the sparse reader against what was written"
+        );
+        for (key, vals) in &data {
+            let read = |b: &dyn Fn(&mut Vec<Vec<u8>>) -> std::io::Result<u64>| {
+                let mut got = Vec::new();
+                let n =
+                    b(&mut got).unwrap_or_else(|e| panic!("{block_size}/{compress}: {key:?}: {e}"));
+                assert_eq!(n, got.len() as u64);
+                got
+            };
+            let a = read(&|g| mapped.read_all(key, vf(&mut |v| g.push(v.to_vec()))));
+            let b = read(&|g| copying.read_all(key, vf(&mut |v| g.push(v.to_vec()))));
+            assert_eq!(&a, vals, "{block_size}/{compress}: mapped {key:?}");
+            assert_eq!(
+                b, a,
+                "{block_size}/{compress}: copying against mapped, {key:?}"
+            );
+            assert_eq!(mapped.count(key).unwrap(), vals.len() as u64);
+            assert_eq!(copying.count(key).unwrap(), vals.len() as u64);
+        }
+        let mut sa = Vec::new();
+        mapped
+            .scan(
+                b"",
+                usize::MAX,
+                kv(&mut |k, v| sa.push((k.to_vec(), v.to_vec()))),
+            )
+            .expect("mapped scan");
+        let mut sb = Vec::new();
+        copying
+            .scan(
+                b"",
+                usize::MAX,
+                kv(&mut |k, v| sb.push((k.to_vec(), v.to_vec()))),
+            )
+            .expect("copying scan");
+        assert_eq!(sa, sb, "{block_size}/{compress}: the two scans");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

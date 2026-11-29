@@ -2024,7 +2024,14 @@ impl<B: Bytes> Blob<B> {
             if e.is_inline() {
                 continue;
             }
-            let loc = self.loc_of(e.block)?;
+            let loc = match self.loc_of(e.block) {
+                Ok(loc) => loc,
+                // A run of no bytes reads nothing, and the block a writer
+                // names for one may be the next it never wrote
+                // (`with_extent`).
+                Err(_) if e.len == 0 => continue,
+                Err(err) => return Err(err),
+            };
             let (a, b) = chunk_span(&loc, e);
             out.push((loc.off + a as u64, (b - a) as u64));
         }
@@ -2136,6 +2143,13 @@ impl<B: Bytes> Blob<B> {
         }
         let whole = |this: &Self| -> Result<()> {
             if base != 0 || raw.len() != loc.stored as usize {
+                // A run of no bytes -- a key with no values the writer put
+                // in a block, as it does with nothing inline -- asks for no
+                // chunk and hands out nothing, so nothing of the block is
+                // fetched for it to check.
+                if lo == hi {
+                    return Ok(());
+                }
                 return Err(corrupt("a partial block read needs per-chunk checksums"));
             }
             if this.is_verified(id, 0) {
@@ -2208,7 +2222,16 @@ impl<B: Bytes> Blob<B> {
         if e.is_inline() {
             return Err(corrupt("inline run read without its record"));
         }
-        let loc = self.loc_of(e.block)?;
+        // A run of no bytes is a key with no values the writer put in a
+        // block, as it does with nothing inline (`set_inline_max(0)`): it
+        // names the block the writer was filling, which for the last such
+        // key is one it never wrote, past the table's end. Asked on the
+        // arm a block not found takes, it reads as nothing.
+        let loc = match self.loc_of(e.block) {
+            Ok(loc) => loc,
+            Err(_) if e.len == 0 => return f(&[]),
+            Err(err) => return Err(err),
+        };
         let (a, b) = (
             e.off as usize,
             (e.off as usize).saturating_add(e.len as usize),
@@ -2559,7 +2582,11 @@ impl<B: Bytes> Blob<B> {
                 .ok_or_else(|| corrupt("inline run runs past its record"))?;
             return Ok(Some(&tail[a..b]));
         }
-        let loc = self.loc_of(e.block)?;
+        let loc = match self.loc_of(e.block) {
+            Ok(loc) => loc,
+            Err(_) if e.len == 0 => return Ok(Some(&[])),
+            Err(err) => return Err(err),
+        };
         if !loc.is_plain() {
             return Ok(None);
         }
