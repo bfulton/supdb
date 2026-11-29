@@ -205,10 +205,10 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   cryptography, that gives a store its cipher from a key alone, by a vetted
   crate, `aws-lc-rs` for its speed (it builds C, and not for a browser,
   which has its own). An envelope's stays AES-GCM, which is what a browser
-  has; a store's is read by no browser and could be one with a wider
-  nonce, at no price to a cell: the cipher is chosen by the suite's cells
-  under it against the comparators', as any default is. Open, for an
-  outside review: which cipher a store takes; and
+  has. A store's is the fastest the suite's cells under a cipher read
+  against the comparators', chosen as any default is (the owner: a caller
+  after another property gives its own, as now). Open, for an outside
+  review: what that cipher leaves a caller to know; and
   whether `supdb::crypt` asks its caller for the hash as it asks for the
   cipher, the feature giving both. Done when a store is
   made and opened under the feature with a key and nothing else, the suite
@@ -254,9 +254,10 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   the store's key and a wide random value kept beside what it seals,
   so that a nonce has only to be unique within one open, which its count
   makes it. That answers the opens and not the copies, which hold one
-  open's key and one count between them. For those, first what costs a
-  write nothing: a generation the platform gives, such as vmgenid, at
-  which the store draws its prefix again as it does after a fork. A cipher
+  open's key and one count between them. For those (the owner,
+  2026-11-29), what costs a write nothing: a generation the platform
+  gives, such as vmgenid, at which the store draws its prefix again as it
+  does after a fork. A cipher
   that a nonce used twice does not break (AES-GCM-SIV, which `aws-lc-rs`
   has) seals in two passes: it is for what no commit and no read waits on,
   a key's wrap and a manifest's slot, and for a log's records or a file's
