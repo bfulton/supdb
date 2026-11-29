@@ -22,8 +22,9 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   the alert is keyed on what E needs. Design: as above.
 - [ ] **The one writer's get beside FASTER's.** C reads ahead in both
   orders at a hundred thousand keys on the store read through before each
-  mix family (`cdf0f3c`); cold, the gap is a loss `bench/DESIGN.md`
-  states. F's gets trail 1.44x by kind: about seven tenths is the
+  mix family (`cdf0f3c`); the cold point reads (`read-cold`, the row's cell
+  beside it) read level or ours past ten thousand keys, and at ten thousand
+  are a loss `bench/DESIGN.md` states. F's gets trail 1.44x by kind: about seven tenths is the
   forms kept beside the commits and the appends that seal the table under
   the mix, the rest the one writer's three dependent loads to a value
   against the shared table's two, and the shared table reads them level.
