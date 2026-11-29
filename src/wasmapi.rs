@@ -27,7 +27,9 @@
 //! download budget this library is designed around is 32 MB, so the limit is
 //! two orders of magnitude clear of anything a browser will hand it, and
 //! keeping it out of BigInt keeps the JS glue plain. An object at or over the
-//! limit is refused at open rather than wrapped.
+//! limit is refused at open rather than wrapped: its length crosses as a
+//! JavaScript number (`f64`, exact to 2^53), never as a `u32`, which the
+//! host's number would reach taken modulo 2^32.
 
 use crate::blob::{Blob, SparseBlob};
 use crate::bytes::{short, Bytes, VecBytes};
@@ -45,8 +47,9 @@ const MAX_OBJECT: u64 = u32::MAX as u64;
 // update surfaced it here.
 #[link(wasm_import_module = "env")]
 extern "C" {
-    /// Total bytes of the host's object.
-    fn supdb_host_len() -> u32;
+    /// Total bytes of the host's object, as the JavaScript number it is
+    /// (`object_len`).
+    fn supdb_host_len() -> f64;
     /// Read `len` bytes at `off` into `ptr`. Zero on success, anything else
     /// on failure.
     fn supdb_host_read(off: u32, ptr: *mut u8, len: u32) -> i32;
@@ -64,9 +67,38 @@ pub struct HostBytes {
 impl HostBytes {
     fn new() -> HostBytes {
         HostBytes {
-            len: unsafe { supdb_host_len() } as u64,
+            len: object_len(unsafe { supdb_host_len() }),
         }
     }
+}
+
+/// An object's length as the host gives it, a JavaScript number: itself
+/// where it is a whole number no greater than 2^53, which a number holds
+/// exactly, and `u64::MAX` for anything else, which no object is and
+/// every open refuses (`too_large`).
+fn object_len(n: f64) -> u64 {
+    if (0.0..=9_007_199_254_740_992.0).contains(&n) && n.fract() == 0.0 {
+        n as u64
+    } else {
+        u64::MAX
+    }
+}
+
+/// The refusal of an object at or over what this ABI addresses, or none.
+fn too_large(len: u64) -> Option<u32> {
+    (len >= MAX_OBJECT).then(|| {
+        fail(
+            format!(
+                "this ABI addresses objects below {MAX_OBJECT} bytes and the host offered {}",
+                if len == u64::MAX {
+                    "a length that is not one".to_string()
+                } else {
+                    len.to_string()
+                }
+            ),
+            u32::MAX,
+        )
+    })
 }
 
 impl Bytes for HostBytes {
@@ -265,10 +297,14 @@ pub extern "C" fn supdb_open_probe() -> u32 {
 /// # Safety
 /// `ptr` must point at `len` readable bytes.
 #[no_mangle]
-pub unsafe extern "C" fn supdb_open_plan(ptr: *const u8, len: u32, object_len: u32) -> u32 {
+pub unsafe extern "C" fn supdb_open_plan(ptr: *const u8, len: u32, object_len: f64) -> u32 {
+    let object_len = self::object_len(object_len);
+    if let Some(refused) = too_large(object_len) {
+        return refused;
+    }
     // SAFETY: the pointer and length this function's `# Safety` asks for.
     let head = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
-    match crate::blob::open_ranges(head, object_len as u64) {
+    match crate::blob::open_ranges(head, object_len) {
         Ok(ranges) => STATE.with(|s| {
             let mut st = s.borrow_mut();
             st.err.clear();
@@ -305,14 +341,8 @@ pub unsafe extern "C" fn supdb_open_mem(ptr: *mut u8, len: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn supdb_open_host() -> u32 {
     let src = HostBytes::new();
-    if src.len() >= MAX_OBJECT {
-        return fail(
-            format!(
-                "this ABI addresses objects below {MAX_OBJECT} bytes and the host offered {}",
-                src.len()
-            ),
-            u32::MAX,
-        );
+    if let Some(refused) = too_large(src.len()) {
+        return refused;
     }
     match Blob::open(src) {
         Ok(b) => put(AnyBlob::Host(b)),
@@ -621,6 +651,9 @@ pub extern "C" fn supdb_open_sparse_plan(phase: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn supdb_open_sparse_plan_opts(phase: u32, flags: u32) -> u32 {
     let src = HostBytes::new();
+    if let Some(refused) = too_large(src.len()) {
+        return refused;
+    }
     let directory = flags & 1 != 0;
     let r = match phase {
         1 => crate::blob::sparse_open_ranges_via_opts(&src, directory),
@@ -656,14 +689,8 @@ pub extern "C" fn supdb_open_host_sparse() -> u32 {
 #[no_mangle]
 pub extern "C" fn supdb_open_host_sparse_opts(flags: u32) -> u32 {
     let src = HostBytes::new();
-    if src.len() >= MAX_OBJECT {
-        return fail(
-            format!(
-                "this ABI addresses objects below {MAX_OBJECT} bytes and the host offered {}",
-                src.len()
-            ),
-            u32::MAX,
-        );
+    if let Some(refused) = too_large(src.len()) {
+        return refused;
     }
     let opts = crate::blob::BlobOptions {
         resident_directory: flags & 1 != 0,
