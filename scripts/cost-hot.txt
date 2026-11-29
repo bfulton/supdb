@@ -111,6 +111,15 @@ supdb::db::zlz4::
 # red on no change.
 ~land: supdb::db::Maint::join_seal 0.04
 ~land: std::sys::pal::unix::time::Timespec::now 0.002
+# The segment work's fsync of a seal's names through its own description of
+# the directory, held from the open (`Maint::dir_held`), where an open made
+# one for each: the call's instructions moved out of
+# `Maint::sync_dir_and_spare` and `vault::sync_dir_as` into
+# `Maint::seal_dir_sync` and std's `File::sync_data` (+384 and +216 over the
+# run), and the open, `under` and close it no longer makes went with them
+# (-2,184), `land` -1.4 an op in all (`scripts/cost.sh 25952c4 land`).
+~land: supdb::db::Maint::seal_dir_sync 0.005
+~land: std::fs::File::sync_data 0.003
 ~commit_durable,commit_buffered: supdb::db::AlignedWriter::landed 0.002
 # The writer's watch on a run's file, its own description opened as the
 # file is made so that a sync of a run that closed loose hears of a failed
