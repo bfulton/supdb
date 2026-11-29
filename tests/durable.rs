@@ -5169,8 +5169,10 @@ fn a_changed_byte_inside_a_sealed_log_reads_to_the_batch_before() {
 /// earlier one: the open reads such a log to the batch before, as a tear,
 /// and keeps the file's bytes before the cut.
 /// - A recycled log whose first sector was lost: it holds the last life's
-///   header, whole under that life's salt, and the last life's bytes after
-///   it; no frame of this life's verifies under that salt.
+///   header, whole under that life's salt -- a life under `Always`, whose
+///   header says each frame was synced -- and the last life's bytes after
+///   it; no frame of this life's verifies under that salt, and nothing of
+///   either life is found behind the end to refuse over.
 /// - Under a cipher, a recycled log whose record's length word was cut by
 ///   a sector's edge: the device holds the sector as it was at the sync
 ///   before, its last bytes the last life's.
@@ -5198,7 +5200,10 @@ fn an_unsynced_sector_lost(tag: &str, base: Options) {
         k as u32
     } else {
         // The sector as the last life left it: its header whole, under its
-        // own salt (`WAL_SALTED`), and its bytes after it.
+        // own salt (`WAL_SALTED`) and, a life under `Always`, with the bit
+        // that says each frame was synced (the second review's item 3),
+        // and its bytes after it.
+        bytes[7] = WAL_CHAINED_KIND | WAL_EACH_BIT | WAL_SALTED_BIT;
         bytes[8..16].copy_from_slice(&0x0123_4567_89ab_cdefu64.to_le_bytes());
         let crc = common::crc32c_from(0, &bytes[7..16]);
         bytes[16..20].copy_from_slice(&crc.to_le_bytes());
