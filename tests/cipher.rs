@@ -986,6 +986,71 @@ fn a_changed_byte_is_refused_or_is_where_the_log_ends() {
     );
 }
 
+/// The store a changed byte poisoned answers every operation after the
+/// read that met it, writes as well as reads: a commit, a transaction, a
+/// `sync`, a `flush`, a `settle` and the close all answer the failure in its
+/// words, and nothing they were given is made durable over it. The byte is
+/// the first of the tamper walk's that leaves the store open and its read
+/// refused.
+#[test]
+fn a_store_whose_read_met_a_changed_byte_answers_every_operation_after_it() {
+    let dir = scratch("poisoned");
+    let _ = with_a_history(&dir, 3);
+    let pristine = snapshot(&dir);
+    let mut found = None;
+    'walk: for (name, bytes) in &pristine {
+        let stride = (bytes.len() / 24).max(1);
+        let mut ats: Vec<usize> = (0..bytes.len()).step_by(stride).collect();
+        if name == "store.one" {
+            // The data file of a store kept in one: its envelopes behind a
+            // head of a megabyte, walked at steps of their own, as the
+            // tamper walk above walks them.
+            let head = 1usize << 20;
+            let fine = (bytes.len().saturating_sub(head) / 120).max(1);
+            ats.extend((head..bytes.len()).step_by(fine));
+        }
+        for at in ats {
+            restore(&dir, &pristine);
+            let mut bad = bytes.clone();
+            bad[at] ^= 1;
+            std::fs::write(dir.join(name), &bad).unwrap();
+            let Ok(db) = Db::open(&dir, tiny(3)) else {
+                continue;
+            };
+            if read_digest(&db).is_err() {
+                found = Some((name.clone(), at, db));
+                break 'walk;
+            }
+        }
+    }
+    let (name, at, mut db) = found.expect("no changed byte left the store open and unread");
+    // Every answer an error, and the poison's: the segment work's own
+    // failure, where a pass of it read the changed byte, is answered once
+    // by whichever call comes first.
+    let mut other = Vec::new();
+    let mut poisoned = |r: std::io::Result<()>, what: &str| match r {
+        Ok(()) => panic!("{name}, byte {at}: {what} answered Ok after a read failed"),
+        Err(e) if e.to_string().contains("did not read") => {}
+        Err(e) => other.push(format!("{what}: {e}")),
+    };
+    db.put(b"after", b"the poison");
+    poisoned(db.commit(), "a commit");
+    poisoned(db.commit(), "a commit of nothing");
+    let mut t = db.begin();
+    t.append(b"after-txn", b"v");
+    poisoned(t.commit(), "a transaction");
+    poisoned(db.sync(), "a sync");
+    poisoned(db.flush(), "a flush");
+    poisoned(db.settle(), "a settle");
+    poisoned(db.close(), "the close");
+    assert!(
+        other.len() <= 1,
+        "{name}, byte {at}: answered other than the read's failure: {other:?}"
+    );
+    restore(&dir, &pristine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The log cut at any byte, as a power loss cuts it, opens: as the commits
 /// whose records are whole before the cut, each a state the store
 /// acknowledged, later for a later cut, and the whole store for the whole

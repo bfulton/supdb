@@ -9525,27 +9525,37 @@ of nine.
 ### Crash injection
 
 The promises above were held by one-shot tests that tore a file by hand.
-The crash-injection test kills the process instead: a child commits
-batches of self-describing puts, deletes and transactions under 48 KB
-seals, so that seals, promotions, merges and manifest swaps are all in
-flight, and aborts -- at a fixed operation, or at the first one that finds
-a seal or a merge running, so the windows are reached on purpose rather
-than by thread timing. Then the parent does the one thing a process kill
-cannot: it tears the live WAL's unsynced tail to a random length. A kill
-alone leaves the page cache intact, and `EveryN` would have looked
-exactly like `Always`. The parent regenerates the child's stream from
-its seed and asks which prefix of the commit order the reopened store
-equals.
+Two tests kill the process instead. `tests/kill.rs` kills a writer with
+SIGKILL -- under `Always`, committing batches without end, and under a
+policy that never syncs, inside an ordered run whose seal is held -- and
+holds the reopened store to every batch the writer acknowledged: a kill
+leaves the page cache, and takes nothing a commit returned for. The oracle in `tests/runlog.rs`
+(`a_torn_store_is_a_prefix_of_what_was_committed`) runs a child that
+commits a seeded stream of ordered runs, puts, appends and deletes under
+small seals, so that runs close, tables seal and merges start every few
+commits, and acknowledges each commit on its stdout. The parent kills it
+and then does what a process kill cannot: it tears the logs -- each WAL
+file and each run under its temp name cut to a random length, a run's
+file taken whole -- as a machine's crash may. It regenerates the stream
+from the seed and asks which prefix of the commits the reopened store
+equals; every reopened store must be one.
 
-At full scale, 120 crashes: 82 with a seal in flight, 72 with a merge, 72
-with partitions, 76 with bytes torn. Every directory opened; under
-`Always` no acknowledged batch was lost (the statement the durable-load
-figure rests on); every recovered state was an exact prefix, with `count`
-and `scan` agreeing; nothing was invented; under `EveryN(8)` the most
-lost was six batches against a bound of seven. The test's check on itself
-is a mode that lets the tear reach below the synced mark: an acknowledged
-batch is then lost in three trials of four, which is how the parent is
-known to be able to see a lost batch.
+The rounds split by policy. Under `Always`, and under a policy that
+never syncs with nothing torn, the prefix is every acknowledged commit.
+Under a policy that never syncs and torn, it is any prefix. Under
+`SyncPolicy::Explicit` the child promises at a `sync` or a `flush` one
+commit in six or so; killed, the store holds every promised commit, and
+torn, each log file no shorter than its length at the last promise, it
+holds them still. Under `EveryN(8)`, with every write through the log,
+the child is stopped at a chosen commit and reports from the engine's
+trace of the log's fdatasyncs (`Db::trace_wal_syncs`) the last commit a
+sync covered and each file's length that sync covered; torn no shorter
+than that, the store holds every commit through the sync, the sync was
+at most eight commits before the last acknowledged one, and so the store
+is short of it by eight at most. The test's check on itself is four of
+those rounds torn below the synced length of the newest log file: the
+oracle must see an acknowledged, synced commit lost there, which is how
+it is known to be able to see one.
 
 It found one thing before it held. A seal then rotated to a fresh WAL (seals keep the WAL now and the log rotates by size; `Options::seal_rotates_wal` is the arm that rotates at every seal) whose
 eight-byte header is written and not synced until the first commit into

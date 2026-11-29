@@ -289,14 +289,14 @@ fn get_uvarint(buf: &[u8], p: &mut usize) -> Option<u64> {
 /// second however they are issued -- sharding cannot scale past 1.6x --
 /// so on a barrier-bound device the lever is fewer barriers per record.
 ///
-/// Frames an open replays count as unsynced under either policy, since a
+/// Frames an open replays count as unsynced under every policy, since a
 /// process kill leaves them in the page cache alone: the next sync the
 /// policy makes of the log, a `sync`, a `flush`, the durable landing of
 /// the seal they go to, or the first sync the policy makes of an ordered
 /// run's file, which syncs the log first, makes them durable.
 ///
-/// Under either policy a write of the log the device refuses fails the
-/// commit that made it, and the batch stays staged: the next commit writes
+/// Under `Always` and `EveryN` a write of the log the device refuses
+/// fails the commit that made it, and the batch stays staged: the next commit writes
 /// it again with its own, from that commit on both are visible together,
 /// and they reach the device together, as durable as that commit's policy
 /// makes it -- synced by it under `Always`, by the next sync `EveryN`
@@ -424,6 +424,29 @@ pub enum SyncPolicy {
     /// end writes its log to no file at all. A run of ordered ingest
     /// writes each commit to its own file as it does under `EveryN`,
     /// unsynced, and stands or falls with the frames before it.
+    ///
+    /// Its failures are the other policies' wherever the log is written.
+    /// A write of the held batches the device refuses is put back: every
+    /// batch held before it stays held, and the next write of the log
+    /// writes them again. At the cap, the commit that crossed it answers
+    /// the error and its own batch is not held: it stays staged, seen by
+    /// no handle, and the next commit closes it with its own as one batch,
+    /// visible and held from that commit on, as a failed commit's batch is
+    /// under `Always`; a store dropped before that commit takes it with
+    /// it. At a `sync` the sync answers the error and has promised
+    /// nothing; the next `sync` writes the batches again and promises
+    /// them. At a rotation the log stays on the file the batches committed
+    /// under, and the next commit, `sync` or `flush` answers the error. A
+    /// failed fdatasync of the log at a `sync`, after the held batches were
+    /// written, is kept as under the other policies: every commit, `sync`
+    /// and `flush` after it answers it until the store is reopened, and the
+    /// open finds a prefix of what a `sync` acknowledged and whatever the
+    /// device kept of the rest; so is a failed write whose bytes cannot be
+    /// cut back off the log. A seal that fails drops no held batch: only a
+    /// manifest on the device covers one, and none names the failed seal's
+    /// segments, so its batches stay held for a `sync` to write and to
+    /// promise, which it does whatever the seal's failure, as a `sync`
+    /// answers nothing of it.
     Explicit,
 }
 
@@ -5498,11 +5521,20 @@ impl Wal {
     /// (`SyncPolicy::Explicit`), its end noted so that a batch a manifest
     /// on the device comes to cover is dropped unwritten (`drop_covered`),
     /// and the held batches written out once they pass the cap (`spill`).
+    ///
+    /// A spill at the cap that fails leaves the batches held before this
+    /// one held, as a failed spill leaves them, and this one staged again,
+    /// its commit frame taken back as `put_back` takes it under the other
+    /// policies: the commit answers the error, its batch is in no mark a
+    /// drop or a spill would write, and the next commit closes it with its
+    /// own as one batch.
     fn write(&mut self) -> Result<()> {
         let Some(cap) = self.hold else {
             return self.put_out(0);
         };
-        if self.staged() {
+        let before = self.batch_at;
+        let took = self.staged();
+        if took {
             self.batch_at = self.pending.len();
             self.touched = self.touched.max(self.batch_at);
             self.marks.push_back((self.seq, self.batch_at));
@@ -5510,9 +5542,29 @@ impl Wal {
         // The cap is of the buffer, the dropped batches left in it among
         // them: what the process holds for its log.
         if self.batch_at > cap {
-            self.spill()?;
+            if let Err(e) = self.spill() {
+                if took {
+                    self.marks.pop_back();
+                    self.batch_at = before;
+                    self.unframe_commit();
+                }
+                return Err(e);
+            }
         }
         Ok(())
+    }
+
+    /// The commit frame `mark_commit` closed the pending batch with, taken
+    /// back off it, and its sequence number with it: the batch staged
+    /// again, for the next commit's frame to close with its own.
+    fn unframe_commit(&mut self) {
+        // Every write follows a `mark_commit`, so what is pending ends in
+        // the commit frame: header, sequence, kind and the batch's CRC.
+        const COMMIT_FRAME: usize = FRAME_HEADER + 8 + 1 + 4;
+        let at = self.pending.len() - COMMIT_FRAME;
+        debug_assert_eq!(self.pending[at + FRAME_HEADER + 8], WAL_COMMIT);
+        self.pending.truncate(at);
+        self.seq -= 1;
     }
 
     /// The batches the log holds written to its file, unsynced, in the
@@ -5684,14 +5736,8 @@ impl Wal {
     #[cold]
     #[inline(never)]
     fn put_back(&mut self, e: std::io::Error) -> std::io::Error {
-        // Every write follows a `mark_commit`, so what is pending ends in
-        // the commit frame: header, sequence, kind and the batch's CRC.
-        const COMMIT_FRAME: usize = FRAME_HEADER + 8 + 1 + 4;
         if self.hold.is_none() {
-            let at = self.pending.len() - COMMIT_FRAME;
-            debug_assert_eq!(self.pending[at + FRAME_HEADER + 8], WAL_COMMIT);
-            self.pending.truncate(at);
-            self.seq -= 1;
+            self.unframe_commit();
         }
         let cut = if std::mem::take(&mut self.fail_cut) {
             Err(std::io::Error::other("injected: the log's cut back failed"))
@@ -9075,6 +9121,11 @@ pub struct SegmentWriter {
     /// block; one that does not shrink is written verbatim. Inline runs live
     /// in the key section and are untouched either way.
     compress: bool,
+    /// Whether this writer's blocks carry checksums
+    /// (`SegmentOptions::checksums`): this writer's alone, and recorded in
+    /// the superblock's flags at the finish (`format::SB_NO_BLOCK_SUMS`), so
+    /// a reader of the file knows it whatever options it was opened with.
+    checksums: bool,
     /// Per-chunk checksums for the blocks written verbatim, one row per
     /// block in the block table. Without them a run read fetches the whole
     /// block, which is what `blob::chunk_span` plans by.
@@ -9292,10 +9343,6 @@ impl SegmentWriter {
     /// spill a key of the seal probe's.
     #[inline(never)]
     pub fn create(path: &Path, opts: &SegmentOptions) -> Result<SegmentWriter> {
-        // The checksum switch is process-wide and `Store::create` sets it
-        // from the same option; a writer that recorded none while readers
-        // expected them would fail every block it wrote.
-        block::CHECKSUMS.store(opts.checksums, std::sync::atomic::Ordering::Relaxed);
         // Read as well as write: `finish` reads the streamed records back to
         // compute the key section's checksum row.
         let file = vault::create_rw(path)?;
@@ -9347,6 +9394,7 @@ impl SegmentWriter {
             mark_crc: 0,
             mark_start: 0,
             compress: false,
+            checksums: opts.checksums,
             chunk_rows: Vec::new(),
             head_reserve: 0,
             compact_records: opts.compact_records,
@@ -9941,7 +9989,6 @@ impl SegmentWriter {
         if run.is_empty() {
             return Err(err("segment writer: a run with no record is not resumed"));
         }
-        block::CHECKSUMS.store(opts.checksums, std::sync::atomic::Ordering::Relaxed);
         let mut file = vault::open_rw(path)?;
         // What stands past the last good marker is a batch nobody was
         // told was durable, or the index an earlier finish wrote here
@@ -10535,7 +10582,7 @@ impl SegmentWriter {
         let uncompressed = payload.len() as u32;
         let chunked = self.compress && payload.len() > block::CHUNK;
         let stored: Option<Vec<u8>> = if chunked {
-            let c = block::write_chunked_sz(&payload, block::CHUNK);
+            let c = block::write_chunked_sz(&payload, block::CHUNK, self.checksums);
             if c.len() < payload.len() {
                 Some(c)
             } else {
@@ -10549,16 +10596,12 @@ impl SegmentWriter {
         let chunked = chunked && stored.is_some();
         let bytes = stored.unwrap_or(payload);
         let len = bytes.len() as u32;
-        let row = if block::checksums_on() && len == uncompressed {
+        let row = if self.checksums && len == uncompressed {
             block::chunk_crcs(&bytes)
         } else {
             None
         };
-        let crc = if block::checksums_on() {
-            crc32(&bytes)
-        } else {
-            0
-        };
+        let crc = if self.checksums { crc32(&bytes) } else { 0 };
         self.blocks.push(BlockLoc {
             off: self.pos,
             stored: len,
@@ -10669,6 +10712,11 @@ impl SegmentWriter {
     /// blocks, the block table, the superblock -- and fsync. `generation`
     /// is what the segment reports as its checkpoint identity; a segment
     /// is written once, so 1 is the usual answer.
+    ///
+    /// The fsync is the file's bytes, not its name: the directory entry the
+    /// file was created under is the caller's to make durable, by an fsync
+    /// of the directory once the file is finished (and of its parent,
+    /// after a rename into place), as a store's seal does for its own.
     pub fn finish(self, generation: u64) -> Result<()> {
         self.finish_unsynced(generation)?.sync_all()
     }
@@ -11038,8 +11086,14 @@ impl SegmentWriter {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         // generation, history_from, timestamp, key section (off, stored,
-        // uncompressed), block table (same three), reuse log (none),
-        // high_water, redo log (none), index_gen.
+        // uncompressed), block table (same three), the flags, the rest of
+        // the old reuse log (none), high_water, redo log (none), index_gen.
+        const _: () = assert!(crate::format::SB_FLAGS == 9);
+        let flags = if self.checksums {
+            0
+        } else {
+            crate::format::SB_NO_BLOCK_SUMS
+        };
         let fields: [u64; 16] = [
             generation,
             generation,
@@ -11050,7 +11104,7 @@ impl SegmentWriter {
             blk_off,
             table.len() as u64,
             table.len() as u64,
-            0,
+            flags,
             0,
             0,
             self.pos,
@@ -11143,6 +11197,13 @@ pub struct SegmentOptions {
     /// honestly -- both arms in one process, interleaved -- rather than by
     /// comparing two runs taken hours apart, which measures the machine as
     /// much as the code.
+    ///
+    /// Each writer's own: a segment written with it off says so in its
+    /// superblock, and every reader then reads that file's blocks unverified
+    /// whatever it was opened with, while every other file, in this store or
+    /// another in the process, is written and verified by its own setting.
+    /// Off in a store's options, its reads and its merges' inputs are also
+    /// read unverified.
     pub checksums: bool,
     /// Sort and encode the key index across threads rather than on one.
     ///
@@ -11818,11 +11879,9 @@ impl Seg {
     /// already in. Passing the option here instead is silent -- reads stay
     /// correct and only the advice goes stale -- which is why `advice_random`
     /// is there to be checked against the mappings rather than trusted.
-    /// `verify` is the store's own checksum option. It has to be passed
-    /// because the switch the writer used is process-wide and a reader
-    /// process need never have written a segment: read it off a global and
-    /// a store written with checksums off is refused by the engine that
-    /// wrote it, on every run whose values reached a block.
+    /// `verify` is the store's own checksum option; a file written without
+    /// block checksums says so and is read unverified whatever it says
+    /// (`Blob::block_checksums`).
     /// `verify` reads the block checksums as blocks are read and
     /// `verify_index` the key index's checksum row here, once: off only
     /// where the same file's open has just read it, or this process has
@@ -37382,6 +37441,46 @@ impl Db {
         }
     }
 
+    /// A test's: the next sync of a store in one file's data file fails,
+    /// as a writeback error fails it (`Options::one_file`): with `own`, a
+    /// sync through a file's own handle -- a seal's or a merge's segment,
+    /// which is that file's durability -- and otherwise the table's, which
+    /// covers the files that ride (`vault::File::ride`). Nothing for a
+    /// store of files.
+    #[doc(hidden)]
+    pub fn fail_next_one_sync(&self, own: bool) {
+        if let Some(o) = self.one_table() {
+            o.fail_next_sync(own);
+        }
+    }
+
+    /// A test's: whether the failed sync `fail_next_one_sync` asked for is
+    /// still to be taken.
+    #[doc(hidden)]
+    pub fn one_sync_fault_pending(&self) -> bool {
+        self.one_table().is_some_and(|o| o.sync_fault_pending())
+    }
+
+    /// A store in one file's table: the store's own, or under a cipher its
+    /// vault's.
+    fn one_table(&self) -> Option<std::sync::Arc<onefile::One>> {
+        match &self.one {
+            Some(o) => Some(o.one().clone()),
+            None => vault::one_of(&self.dir),
+        }
+    }
+
+    /// A test's: while `on`, a store in one file's data file is made
+    /// longer by nothing, as a device with no room refuses it: a file that
+    /// outgrows its room, or a new one that finds none free, is refused.
+    /// Nothing for a store of files.
+    #[doc(hidden)]
+    pub fn refuse_one_growth(&self, on: bool) {
+        if let Some(o) = self.one_table() {
+            o.refuse_growth(on);
+        }
+    }
+
     /// Where the file the store open at `dir` keeps in its data file
     /// under `name` lies there, its offset and its length: a test's, which
     /// reads what the kernel holds of one file's pages or damages them.
@@ -37594,7 +37693,9 @@ impl Db {
         // refuse a batch of this one's, and its header is to say what
         // this file was left with (`SyncPolicy::Explicit`).
         self.log_trim();
-        self.wal.spill()?;
+        if let Err(e) = self.wal.spill() {
+            return Err(self.wal_write_failed(e));
+        }
         let unsynced = self.log_unsynced();
         let loose = unsynced || after_run;
         let kind = if after_run {
@@ -37709,11 +37810,19 @@ impl Db {
             self.loose_wals.remove(0);
         }
         self.wal.chain(&mut self.wal_trace)?;
-        // With what the log holds (`Wal::sync`, `SyncPolicy::Explicit`),
-        // less what a durable segment covers, which the commit every
-        // caller has just made dropped (`log_commit`).
+        // What the log holds written first (`SyncPolicy::Explicit`), less
+        // what a durable segment covers, which the commit every caller has
+        // just made dropped (`log_commit`): a write that fails is put back,
+        // every batch held as it was, and is this call's answer and the
+        // next sync's to make again, as a failed write of the log is under
+        // the other policies; only one that cannot be put back is kept.
+        if let Err(e) = self.wal.spill() {
+            return Err(self.wal_write_failed(e));
+        }
         let r = if self.fail_log_sync & FAIL_SYNC_LIVE != 0 {
             self.fail_log_sync &= !FAIL_SYNC_LIVE;
+            // What a failed fdatasync leaves: the frames written, the held
+            // ones just now among them, and not on the device.
             self.wal.lose_unsynced()?;
             Err(std::io::Error::new(
                 std::io::ErrorKind::StorageFull,
@@ -40418,6 +40527,11 @@ impl Db {
             let Ok(seg) = Seg::open(dir, name, false, false, true, true) else {
                 return false;
             };
+            // Nor a segment that says its blocks carry none, which a store
+            // opened with checksums on finds where it was written off.
+            if !seg.raw().block_checksums() {
+                return false;
+            }
             // The walk reads every value through its block's checksum; the
             // limit is a bound the walk never reaches, well under the
             // sum a rank is added to. By the piece under a cipher, whose
@@ -42757,6 +42871,12 @@ impl Db {
         self.join_upkeep();
         self.maint_request(MaintAsk::Settle)?;
         self.join_ahead();
+        // A store under a cipher whose read met a changed byte answers
+        // every operation after it, a settle's among them, whatever this
+        // one read (`Pager::check`).
+        if let Some(p) = &self.shared.pager {
+            p.check()?;
+        }
         Ok(())
     }
 
@@ -45843,6 +45963,20 @@ impl Db {
     #[doc(hidden)]
     pub fn wal_unsynced(&self) -> bool {
         self.wal.frames_unsynced() || !self.loose_wals.is_empty() || self.wal_dir_unsynced
+    }
+
+    /// A test's: `wal_unsynced` by its parts -- the live file's frames
+    /// unsynced, the files rotations left loose, the directory entry a new
+    /// file is owed -- and whether the live file holds nothing past its
+    /// header, so that an entry owed alone owes no commit.
+    #[doc(hidden)]
+    pub fn wal_owed(&self) -> (bool, usize, bool, bool) {
+        (
+            self.wal.frames_unsynced(),
+            self.loose_wals.len(),
+            self.wal_dir_unsynced,
+            self.wal.written <= self.wal.head,
+        )
     }
 
     /// The live WAL: its path, the bytes of it behind a barrier, and the
