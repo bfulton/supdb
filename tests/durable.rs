@@ -7005,6 +7005,8 @@ fn sy_hashed_as(step: SyHashed, laid: bool) {
     // run takes, and the run's file is its own (`run_spare` off).
     let dir_step = step == SyHashed::Dir;
     let opts = Options {
+        // Every seal builds the copy a lay reads from (`Db::seal_lay_runs`).
+        seal_snapshot_far: laid,
         direct_ingest: dir_step,
         run_spare: false,
         sync: SyncPolicy::EveryN(1_000_000),
@@ -7019,25 +7021,31 @@ fn sy_hashed_as(step: SyHashed, laid: bool) {
         "the engine's defaults"
     );
     let value = "v".repeat(if laid { 200 } else { 300 });
+    // Appends, one value a key, which a lay takes, high to low: where the
+    // directory case lets runs form, the first opens one that the next
+    // closes, a piece of one key sealed and landed below, and the rest go
+    // to the hashed table, which no run takes.
     let put = |db: &mut Db, model: &mut SsModel, k: u32| {
-        db.put(&ss_key(k), value.as_bytes());
+        db.append(&ss_key(k), value.as_bytes());
         model.insert(ss_key(k), vec![value.as_bytes().to_vec()]);
     };
-    for k in 0..3000 {
+    for k in (0..3000).rev() {
         put(&mut db, &mut model, k);
     }
     db.commit().unwrap();
     db.sync().unwrap();
+    db.settle().unwrap();
     let before = seg_names(&d);
+    let levels = db.levels();
     let guards = db.dir_guards();
-    for k in 10_000..12_000 {
+    for k in (10_000..12_000).rev() {
         put(&mut db, &mut model, k);
     }
     db.commit().unwrap();
     assert_eq!(
         (db.levels(), db.in_flight().0),
-        ((0, 0), false),
-        "{tag}: premise: nothing sealed before the seal the failure is armed for"
+        (levels, false),
+        "{tag}: premise: nothing sealed since the settle before the seal the failure is armed for"
     );
     match step {
         SyHashed::Landing => db.fail_next_landing(),
@@ -7049,11 +7057,13 @@ fn sy_hashed_as(step: SyHashed, laid: bool) {
     }
     let laid_before = db.seal_waits().seal_laid;
     db.seal().unwrap();
-    // Keys above every one, appended: the run after the hashed table.
+    // Keys above every one, appended: the run after the hashed table, its
+    // values short enough for a run to take whatever the table's were.
     let mut next = 50_000u32;
+    let run_value = "r".repeat(100);
     if dir_step {
         for _ in 0..200 {
-            ss_put(&mut db, &mut model, &ss_key(next), &value);
+            ss_put(&mut db, &mut model, &ss_key(next), &run_value);
             next += 1;
         }
         db.commit().unwrap();
@@ -7085,7 +7095,7 @@ fn sy_hashed_as(step: SyHashed, laid: bool) {
     // that takes a batch, durable in the log at the sync.
     let _ = ss_commit_answer(&mut db);
     for _ in 0..500 {
-        ss_put(&mut db, &mut model, &ss_key(next), &value);
+        ss_put(&mut db, &mut model, &ss_key(next), &run_value);
         next += 1;
     }
     db.commit().unwrap();
@@ -7098,7 +7108,7 @@ fn sy_hashed_as(step: SyHashed, laid: bool) {
         );
     }
     for _ in 0..100 {
-        ss_put(&mut db, &mut model, &ss_key(next), &value);
+        ss_put(&mut db, &mut model, &ss_key(next), &run_value);
         next += 1;
     }
     sy_ok(db.commit(), &format!("{tag}: a commit after the sync"));
