@@ -14071,6 +14071,9 @@ impl SegmentWriter {
     /// caller whose batch holds its keys in increasing order -- the table
     /// a direct run streams from, which takes each key above its last
     /// (`Options::direct_lean_append`).
+    // Always inline: a call from the direct run's commit otherwise, once
+    // the seal's lay became its second caller (`put_laid_run`).
+    #[inline(always)]
     pub(crate) fn put_encoded_run(
         &mut self,
         first: &[u8],
@@ -15160,7 +15163,7 @@ impl SegmentWriter {
     /// with value blocks, which the finish writes after the row, and for
     /// one whose keys it cannot see. For a caller that decides by the
     /// finished length before the finish (`Options::bloom_pieces_only`).
-    pub(crate) fn finished_len_bound(&self, src: Option<&dyn KeySource>) -> Option<u64> {
+    pub(crate) fn finished_len_bound<S: KeySource + ?Sized>(&self, src: Option<&S>) -> Option<u64> {
         if self.mode != Some(Layout::RecordsFirst)
             || self.open_key.is_some()
             || !self.builder.is_empty()
@@ -16132,7 +16135,9 @@ impl PieceWriter {
 
     /// `SegmentWriter::finished_len_bound`, the fence's keys from `src`
     /// where the keys were deferred.
-    fn finished_len_bound(&self, src: Option<&dyn KeySource>) -> Option<u64> {
+    /// Generic over the source, as the finish is: through a pointer the
+    /// fence's keys were a call each once a second source was written.
+    fn finished_len_bound<S: KeySource + ?Sized>(&self, src: Option<&S>) -> Option<u64> {
         self.0.finished_len_bound(src)
     }
 }
@@ -20521,7 +20526,9 @@ impl MemTable {
     /// as well, for a pass that reads neither: the source's answer for a
     /// key, its hash among it, took 204 instructions and takes 140. Every
     /// other entry goes the view's way.
-    #[inline]
+    // Always inline, as `StreamKeys::at` is: a call in the finish's pass
+    // otherwise, 45 instructions a key by `scripts/cost.sh`.
+    #[inline(always)]
     fn stream_key_rec(&self, i: usize) -> (&[u8], usize) {
         debug_assert!(self.stream);
         if self.slim_entries && self.keys_in_stream {
@@ -22209,10 +22216,15 @@ impl KeySource for StreamKeys<'_> {
         self.0.len()
     }
 
+    #[inline(always)]
     fn key_at(&self, i: usize) -> &[u8] {
         self.0.key_of(self.0.entry(i))
     }
 
+    // Always inline: with the seal's source beside it the compiler made
+    // this a call in the finish's pass, 22 instructions a key more by
+    // `scripts/cost.sh`.
+    #[inline(always)]
     fn at(&self, i: usize) -> (&[u8], u32, u64) {
         let (key, rec) = self.0.stream_key_rec(i);
         let off = u32::try_from(rec).expect("a record section the flat index addresses");
@@ -50802,7 +50814,7 @@ impl Db {
         // The bound is taken in every checked build as well, and the
         // finished file held to it.
         let bloom_pieces_only = self.opts.bloom_pieces_only;
-        let partition_ahead = move |w: &PieceWriter, src: Option<&dyn KeySource>, tombs: bool| {
+        let partition_ahead = move |w: &PieceWriter, src: Option<&StreamKeys<'_>>, tombs: bool| {
             let wanted = bloom_pieces_only && first_partition && !tombs;
             let bound = (wanted || cfg!(debug_assertions))
                 .then(|| w.finished_len_bound(src))
@@ -50859,7 +50871,7 @@ impl Db {
                 shared.drain_steps.stamp(2);
                 let tombs = w.tombs();
                 let src = StreamKeys(&keys);
-                let (ahead, bound) = partition_ahead(&w, Some(&src as &dyn KeySource), tombs);
+                let (ahead, bound) = partition_ahead(&w, Some(&src), tombs);
                 let (seg, ord, fact) = w
                     .finish_unsynced_from(&src, !ahead)
                     .map_err(|e| err(&format!("direct finish: {e}")))?;
@@ -50910,8 +50922,7 @@ impl Db {
                 shared.drain_steps.stamp(2);
                 let tombs = w.tombs();
                 let src = StreamKeys(keys);
-                let (ahead, bound) =
-                    partition_ahead(&w, w.3.then_some(&src as &dyn KeySource), tombs);
+                let (ahead, bound) = partition_ahead(&w, w.3.then_some(&src), tombs);
                 let (seg, ord, fact) = if w.3 {
                     w.finish_unsynced_from(&src, !ahead)
                         .map_err(|e| err(&format!("direct finish: {e}")))?
@@ -51886,7 +51897,7 @@ impl Db {
                         _ => None,
                     };
                     let bound = (wanted || cfg!(debug_assertions))
-                        .then(|| w.finished_len_bound(keys.as_ref().map(|k| k as &dyn KeySource)))
+                        .then(|| w.finished_len_bound(keys.as_ref()))
                         .flatten();
                     ahead = wanted && bound.is_some_and(|b| b <= limit);
                     if ahead {
