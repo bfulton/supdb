@@ -1189,6 +1189,31 @@ macro_rules! indexed {
     };
 }
 
+/// What a read answers for an extent whose block the table does not hold:
+/// nothing to read where the run is of no bytes -- a key with no values
+/// the writer put in a block, which names the block the writer was filling
+/// and may never have written -- and the table's refusal otherwise. Out of
+/// line and cold: asked on the arm a block not found takes, where written
+/// in that arm it cost every read and every key of a scan two instructions
+/// (`sh scripts/cost.sh 5a5fa103 read_z scan` at `2324c5c2`).
+#[cold]
+#[inline(never)]
+fn no_block(e: &Ext, err: std::io::Error) -> Result<()> {
+    if e.len == 0 {
+        Ok(())
+    } else {
+        Err(err)
+    }
+}
+
+/// `f` handed a run of no bytes, out of line: a third copy of a reader's
+/// closure, beside the plain block's and the decoded one's.
+#[cold]
+#[inline(never)]
+fn no_bytes<R>(f: impl FnOnce(&[u8]) -> Result<R>) -> Result<R> {
+    f(&[])
+}
+
 impl<B: Bytes> Blob<B> {
     /// Whether this file's blocks carry checksums: false for a file its
     /// writer wrote with `SegmentOptions::checksums` off, which says so in
@@ -2069,8 +2094,10 @@ impl<B: Bytes> Blob<B> {
                 // A run of no bytes reads nothing, and the block a writer
                 // names for one may be the next it never wrote
                 // (`with_extent`).
-                Err(_) if e.len == 0 => continue,
-                Err(err) => return Err(err),
+                Err(err) => {
+                    no_block(e, err)?;
+                    continue;
+                }
             };
             let (a, b) = chunk_span(&loc, e);
             out.push((loc.off + a as u64, (b - a) as u64));
@@ -2269,8 +2296,7 @@ impl<B: Bytes> Blob<B> {
         // arm a block not found takes, it reads as nothing.
         let loc = match self.loc_of(e.block) {
             Ok(loc) => loc,
-            Err(_) if e.len == 0 => return f(&[]),
-            Err(err) => return Err(err),
+            Err(err) => return no_block(&e, err).and_then(|()| no_bytes(f)),
         };
         let (a, b) = (
             e.off as usize,
@@ -2624,8 +2650,7 @@ impl<B: Bytes> Blob<B> {
         }
         let loc = match self.loc_of(e.block) {
             Ok(loc) => loc,
-            Err(_) if e.len == 0 => return Ok(Some(&[])),
-            Err(err) => return Err(err),
+            Err(err) => return no_block(&e, err).map(|()| Some(&[][..])),
         };
         if !loc.is_plain() {
             return Ok(None);

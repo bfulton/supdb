@@ -181,7 +181,10 @@ const _: () = assert!(MAX_KEY_LEN as u64 == (1 << 16) - 1);
 /// as a shorter one.
 #[inline]
 fn write_fits(key: &[u8], value: &[u8]) -> Result<()> {
-    if key.len() > MAX_KEY_LEN || value.len() > MAX_VALUE_LEN {
+    // Each limit as the bits past it, as `batch_fits` reads them: compared
+    // against the value's limit, which is no power of two, the test cost a
+    // write an instruction more than the shift it replaced.
+    if (key.len() as u64 >> 16) | ((value.len() as u64 + VALUE_ROOM) >> 32) != 0 {
         return Err(write_refused(key.len(), value.len()));
     }
     Ok(())
