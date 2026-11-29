@@ -4627,7 +4627,7 @@ pub(crate) fn mark_failed(f: &File) {
 
 /// A test's: a sync of the directory failed in a real one's place, marked
 /// as the kernel would have recorded it (`MARKS`).
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[cold]
 pub(crate) fn mark_failed_dir(dir: &Path) {
     let real = match under(dir) {
