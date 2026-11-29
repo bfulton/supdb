@@ -4758,6 +4758,9 @@ struct Wal {
     laid: Vec<u8>,
     /// The page headers this file has laid, a count.
     pages: u64,
+    /// The page whose header was last written and what it named, where
+    /// the header is raised at each append (`wal_raised`).
+    named: (u64, u64),
     /// Under a cipher, the most plaintext one log record seals
     /// (`write_sealed`): what its 32-bit length names, less a test's.
     record_max: usize,
@@ -4979,6 +4982,16 @@ fn wal_header(kind: u8) -> [u8; 8] {
 fn wal_pages_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("SUPDB_WAL_UNPAGED").is_none())
+}
+
+/// Whether the header of the page a write begins in is rewritten at each
+/// append to name what is durable then, the second design of
+/// `release/findings/wal-pages.md`: where `SUPDB_WAL_RAISED` is set, which
+/// a pricing of the two designs in one binary sets for one of its runs
+/// (the prototype's; not for landing).
+fn wal_raised() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SUPDB_WAL_RAISED").is_some())
 }
 
 /// The kind byte's bit for a file laid in pages (`WAL_PAGE`): every page
@@ -5432,6 +5445,7 @@ impl Wal {
             handed: durable,
             laid: Vec::new(),
             pages: 0,
+            named: (u64::MAX, 0),
             seq: 0,
             pending: Vec::new(),
             batch_at: 0,
@@ -5622,6 +5636,7 @@ impl Wal {
                 handed: durable,
                 laid: Vec::new(),
                 pages: 0,
+                named: (u64::MAX, 0),
                 seq: 0,
                 pending: Vec::new(),
                 batch_at: 0,
@@ -5671,6 +5686,7 @@ impl Wal {
             handed: durable,
             laid: Vec::new(),
             pages: 0,
+            named: (u64::MAX, 0),
             seq: 0,
             pending: Vec::new(),
             batch_at: 0,
@@ -5825,6 +5841,7 @@ impl Wal {
             handed: durable,
             laid: Vec::new(),
             pages: 0,
+            named: (u64::MAX, 0),
             seq,
             pending: Vec::new(),
             batch_at: 0,
@@ -6150,6 +6167,7 @@ impl Wal {
         } else {
             r
         };
+        let r = r.and_then(|()| self.raise(self.written));
         if let Err(e) = r {
             return Err(self.put_back(e));
         }
@@ -6317,6 +6335,7 @@ impl Wal {
             written = end;
             at += n;
         }
+        let r = r.and_then(|()| self.raise(self.written));
         if let Err(e) = r {
             return Err(self.put_back(e));
         }
@@ -6342,6 +6361,30 @@ impl Wal {
         // file is on the device, and its only caller syncs every file
         // before this one first (`Db::sync_wal`).
         self.durable = self.durable.max(self.handed);
+        Ok(())
+    }
+
+    /// The header of the page a write that began at `at` began in,
+    /// rewritten to name what is durable now, where the header is raised
+    /// at each append (`wal_raised`) and it names something else: every
+    /// commit before the one just written that a sync covered. A write
+    /// that began at a page's start laid that page's header itself.
+    fn raise(&mut self, at: u64) -> Result<()> {
+        if !self.paged || !wal_raised() || at.is_multiple_of(WAL_PAGE) {
+            return Ok(());
+        }
+        let page = at / WAL_PAGE;
+        if self.named == (page, self.durable) {
+            return Ok(());
+        }
+        let off = if page == 0 {
+            self.head - WAL_PAGE_HEAD as u64
+        } else {
+            page * WAL_PAGE
+        };
+        self.file
+            .write_all_at(&wal_page_header(self.id, page, self.durable), off)?;
+        self.named = (page, self.durable);
         Ok(())
     }
 
