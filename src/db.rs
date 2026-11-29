@@ -25355,9 +25355,15 @@ struct FormsState {
     /// its sources and resumed the scan above it (`Overlay::cut`), for the
     /// test that must know the path was taken.
     window_resumes: Counts<1>,
-    /// The key a block scan resumes from (`Walk::Resume`), kept between
-    /// resumes and not copied into a fresh `Vec` each.
+    /// The key a block scan resumes from where its walk stopped at a cut
+    /// window (`walk_cut`), kept between resumes and not copied into a
+    /// fresh `Vec` each.
     resume_key: std::cell::RefCell<Vec<u8>>,
+    /// Whether the last block walk stopped at the last key of a window cut
+    /// short of its sources (`Overlay::cut`) and not at its limit or the
+    /// store's end: set where the cut is met, and read by the scan only
+    /// where the walk came back short of the limit (`Reader::scan_in`).
+    walk_cut: std::cell::Cell<bool>,
     /// EXPERIMENT: what the settles met, for a measurement of the
     /// backlog's density: settles, keys, and blocks those keys fall in.
     settle_density: Counts<3>,
@@ -25498,6 +25504,7 @@ impl FormsState {
             fill_owed: std::cell::Cell::new(false),
             window_resumes: Counts::new(),
             resume_key: std::cell::RefCell::new(Vec::new()),
+            walk_cut: std::cell::Cell::new(false),
             settle_density: Counts::new(),
             settle_refused: Counts::new(),
             settle_blocks: std::cell::RefCell::new(Vec::new()),
@@ -27162,17 +27169,6 @@ struct Snapshot {
     /// walked the run against every boundary for 280 us at three
     /// hundred thousand keys.
     bounds: std::sync::Arc<SnapById>,
-}
-
-/// What `scan_blocks` did: walked to the limit or the store's end, or
-/// stopped at the last key of a window cut short of its sources
-/// (`Overlay::cut`), with the keys handed over so far.
-enum Walk {
-    Done(usize),
-    /// The key to resume from is in `FormsState::resume_key`.
-    Resume {
-        seen: usize,
-    },
 }
 
 /// Entries a filing may leave in `fresh` before it is folded into `side`.
@@ -32103,13 +32099,14 @@ impl Reader {
         // store of three million keys, half a microsecond of a far scan's
         // three, for a number nothing read.
         if use_cache {
-            return match self.scan_blocks(from, limit, unsealed, false, &mut f)? {
-                Walk::Done(n) => Ok(n),
-                Walk::Resume { seen } => {
-                    let from = std::mem::take(&mut *self.fs().resume_key.borrow_mut());
-                    self.scan_blocks_resumed(from, limit, seen, unsealed, &mut f)
-                }
-            };
+            let seen = self.scan_blocks(from, limit, unsealed, &mut f)?;
+            // A walk short of its limit stopped at the store's end, or at a
+            // window cut short of its sources, which says so
+            // (`FormsState::walk_cut`): asked only of a short walk.
+            if seen < limit && self.fs().walk_cut.get() {
+                return self.scan_blocks_resumed(limit, seen, unsealed, &mut f);
+            }
+            return Ok(seen);
         }
         let mc = unsealed.cursor(from);
 
@@ -34235,7 +34232,7 @@ impl Reader {
     }
 
     /// A cut window's resume key, just above its last key, kept in the
-    /// forms state's buffer for the `Walk::Resume` its turn returns
+    /// forms state's buffer for the walk its turn ends
     /// (`Reader::scan_blocks`); false where the window holds no key.
     #[cold]
     #[inline(never)]
@@ -37208,35 +37205,94 @@ impl Reader {
         w.walks >= 2 && w.rent_keys >= entries as u64
     }
 
-    /// The rest of a block scan of `limit` that stopped at `from` with
-    /// `seen` keys handed over, over the snapshot in hand: walked from
-    /// there, and again from where each walk stops, until one is done. A
-    /// walk with the snapshot stops only at a window cut short of its
-    /// sources (`Overlay::cut`), whose last key it has handed over, so
-    /// each walk starts above the one before it.
+    /// The rest of a block scan of `limit` whose walk stopped at a cut
+    /// window with `seen` keys handed over, over the snapshot in hand:
+    /// walked again from just above the window's last key
+    /// (`FormsState::resume_key`), and again from where each walk stops,
+    /// until one ends at its limit or the store's end. A walk stops short
+    /// only at a window cut short of its sources (`Overlay::cut`), whose
+    /// last key it has handed over, so each walk starts above the one
+    /// before it. The walk is the scan's own, unchanged: what it counts a
+    /// scan -- its tick, and the scan it says happened -- is taken back
+    /// here before each walk, so that the scan going on counts nothing
+    /// twice.
+    #[cold]
+    #[inline(never)]
     fn scan_blocks_resumed<F: FnMut(&[u8], &[u8])>(
         &self,
-        mut from: Vec<u8>,
         limit: usize,
         mut seen: usize,
         unsealed: &Snapshot,
         f: &mut F,
     ) -> Result<usize> {
+        let mut from = Vec::new();
         loop {
-            let done = match self.scan_blocks(&from, limit - seen, unsealed, true, f) {
-                Ok(Walk::Resume { seen: n }) => {
+            {
+                let mut k = self.fs().resume_key.borrow_mut();
+                debug_assert!(k.as_slice() > from.as_slice(), "a resumed walk moves on");
+                std::mem::swap(&mut from, &mut k);
+            }
+            self.fs().walk_cut.set(false);
+            self.uncount_scan();
+            let walked = self.scan_blocks(&from, limit - seen, unsealed, f);
+            let again = match &walked {
+                Ok(n) => {
                     seen += n;
-                    let mut k = self.fs().resume_key.borrow_mut();
-                    debug_assert!(k.as_slice() > from.as_slice(), "a resumed walk moves on");
-                    std::mem::swap(&mut from, &mut k);
-                    continue;
+                    seen < limit && self.fs().walk_cut.get()
                 }
-                Ok(Walk::Done(n)) => Ok(seen + n),
-                Err(e) => Err(e),
+                Err(_) => false,
             };
-            // The buffer back for the next resume, whatever the walk said.
-            *self.fs().resume_key.borrow_mut() = from;
-            return done;
+            if !again {
+                // The buffer back for the next resume, whatever the walk said.
+                if self.fs().resume_key.borrow().capacity() < from.capacity() {
+                    *self.fs().resume_key.borrow_mut() = from;
+                }
+                self.fs().walk_cut.set(false);
+                return walked.map(|_| seen);
+            }
+        }
+    }
+
+    /// What a block walk counts a scan (`scan_blocks`), taken back ahead of
+    /// a walk that is the same scan going on (`scan_blocks_resumed`): the
+    /// tick, and where the store keeps forms beside its commits the scan
+    /// the writer's own handle says happened and the look at the canonical
+    /// forms. A handle with a slot says a scan once a commit, by compare,
+    /// and says none again.
+    #[cold]
+    fn uncount_scan(&self) {
+        let fs = self.fs();
+        fs.scan_tick.set(fs.scan_tick.get().wrapping_sub(1));
+        if !self.opts.commit_forms {
+            return;
+        }
+        let st = self.state();
+        if self.slot.is_none() {
+            st.scans.fetch_sub(1, AtomicOrdering::Relaxed);
+            self.shared.scans_life.fetch_sub(1, AtomicOrdering::Relaxed);
+            if self.counted {
+                st.reader_scans.fetch_sub(1, AtomicOrdering::Relaxed);
+            }
+        }
+        if let Some(n) = self.forms_bound() {
+            let canonical = st.forms_at.load(AtomicOrdering::Acquire) == n;
+            match self.slot {
+                Some(slot) => {
+                    let s = &self.shared.readers.slots[slot];
+                    s.tried.fetch_sub(1, AtomicOrdering::Relaxed);
+                    if canonical {
+                        s.hit.fetch_sub(1, AtomicOrdering::Relaxed);
+                    }
+                }
+                None => {
+                    self.shared
+                        .canon_tried
+                        .fetch_sub(1, AtomicOrdering::Relaxed);
+                    if canonical {
+                        self.shared.canon_hit.fetch_sub(1, AtomicOrdering::Relaxed);
+                    }
+                }
+            }
         }
     }
 
@@ -37244,22 +37300,20 @@ impl Reader {
     /// block by block: a cached copy is walked, a clean block is walked in
     /// the partition, a sparse one with its deltas, and a block not yet
     /// seen is built first.
-    /// A walk stops short only at a window cut short of its sources
-    /// (`Overlay::cut`), and answers `Walk::Resume` there; `resumed` is
-    /// the same scan going on, which counts nothing twice.
+    /// A walk stops short of its limit at the store's end, or at a window
+    /// cut short of its sources (`Overlay::cut`), where it says so
+    /// (`FormsState::walk_cut`) and the scan goes on above the window's
+    /// last key (`scan_blocks_resumed`).
     fn scan_blocks<F: FnMut(&[u8], &[u8])>(
         &self,
         from: &[u8],
         limit: usize,
         unsealed: &Snapshot,
-        resumed: bool,
         f: &mut F,
-    ) -> Result<Walk> {
+    ) -> Result<usize> {
         let np = self.segs().partition_point(|s| s.level > 0);
         let l0 = &self.segs()[np..];
-        let tick = if resumed {
-            self.fs().scan_tick.get()
-        } else {
+        let tick = {
             let t = self.fs().scan_tick.get().wrapping_add(1);
             self.fs().scan_tick.set(t);
             t
@@ -37303,7 +37357,7 @@ impl Reader {
         // handle says so once per commit -- the count is compared, not
         // read -- so four handles scanning do not bump one line a
         // thousand times a millisecond.
-        if self.opts.commit_forms && !resumed {
+        if self.opts.commit_forms {
             let now = (st.gen, self.mem().committed_log());
             let signal = self.slot.is_none() || self.signalled.replace(now) != now;
             if signal {
@@ -37318,7 +37372,7 @@ impl Reader {
             && self
                 .forms_bound()
                 .is_some_and(|n| st.forms_at.load(AtomicOrdering::Acquire) == n);
-        if self.opts.commit_forms && self.forms_bound().is_some() && !resumed {
+        if self.opts.commit_forms && self.forms_bound().is_some() {
             match self.slot {
                 Some(slot) => {
                     let s = &self.shared.readers.slots[slot];
@@ -37800,7 +37854,8 @@ impl Reader {
                 if resumed {
                     self.count_takes(takes);
                     self.fs().window_resumes.add(0, 1);
-                    return Ok(Walk::Resume { seen });
+                    self.fs().walk_cut.set(true);
+                    return Ok(seen);
                 }
                 b += 1;
                 first = false;
@@ -37811,7 +37866,7 @@ impl Reader {
                 None => break,
             }
         }
-        Ok(Walk::Done(seen))
+        Ok(seen)
     }
 
     /// PROTOTYPE: the cache's blocks by kind, for a measurement: clean,
@@ -53554,7 +53609,7 @@ impl<'s> BuildCtx<'s> {
     /// marked cut. A window of `limit` keys from each source held enough
     /// for a scan of `limit` while every key counted; a key a delete left
     /// no value of counts nothing, so the walk over a cut window stops at
-    /// its last key and the scan resumes above it (`Walk::Resume`).
+    /// its last key and the scan resumes above it (`Reader::scan_blocks_resumed`).
     fn window_cut(ov: &mut Overlay<'_>, frontier: Option<&[u8]>) {
         if let Some(f) = frontier {
             let keep = ov.over.partition_point(|o| o.key <= f);
