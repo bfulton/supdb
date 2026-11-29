@@ -4966,11 +4966,11 @@ fn forty_batches(d: &Path, opts: &Options, value: usize) -> (String, usize, usiz
     // (length, CRC word, sequence, kind, the key's length, the key, the
     // value), and the commit frame; under a cipher each batch is one
     // record (length, nonce, the frames, tag) behind the sealed header
-    // (`SUPDBWE`, its kind and the file's wrapped key).
+    // (`SUPDBWE`, its kind, the file's id and its wrapped key).
     let frames = (8 + 8 + 1 + 1 + 5) + (8 + 8 + 1 + 1 + 5 + value) + 21;
     let sealed = matches!(opts.encryption, supdb::Encryption::Cipher(_));
     let (head, batch) = if sealed {
-        (8 + 12 + 32 + 16, 4 + 12 + frames + 16)
+        (8 + 8 + 12 + 32 + 16, 4 + 12 + frames + 16)
     } else {
         (WAL_HEAD as usize, frames)
     };
@@ -5050,6 +5050,11 @@ fn a_changed_byte_inside_the_log(tag: &str, base: Options) {
                             && words.contains("a whole batch to sequence")
                             && words.contains("leaves the file as it found it"),
                         "{tag}: refused as damage, at byte {at} bit {bit}: {e}"
+                    );
+                    assert_eq!(
+                        e.kind(),
+                        std::io::ErrorKind::InvalidData,
+                        "{tag}: of damage's kind, at byte {at} bit {bit}"
                     );
                 }
             }
@@ -5297,7 +5302,11 @@ fn a_sealed_log_with_a_covered_record_changed_reads_past_it() {
     let pristine = std::fs::read(&log).unwrap();
     // The sealed header, then forty records of one batch each.
     let (head, record) = (76, 4 + 12 + 167 + 16);
-    assert_eq!(pristine.len(), head + 40 * record, "premise: the records' size");
+    assert_eq!(
+        pristine.len(),
+        head + 40 * record,
+        "premise: the records' size"
+    );
     // A byte of the sixth record's ciphertext: covered by the seal.
     let mut bytes = pristine.clone();
     bytes[head + 5 * record + 40] ^= 1;
@@ -5334,6 +5343,72 @@ fn a_sealed_log_with_a_covered_record_changed_reads_past_it() {
     );
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// In the clear, with a seal behind the first twenty batches and the log
+/// not rotated by it: a changed byte in a covered batch has whole batches
+/// behind it, and the first that the look finds begins at or below what
+/// the seal covers, so what did not read held only covered sequences. The
+/// walk goes on from that batch and reads all forty, under a policy that
+/// syncs every commit, where the open refused the store as damaged, and
+/// under one that batches its syncs, where it read short at the change
+/// and set the file aside; nothing is said and nothing kept. A byte
+/// changed past the seal is refused under the first and read short under
+/// the second, as before.
+#[test]
+fn a_plain_log_with_a_covered_batch_changed_reads_past_it() {
+    for (tag, sync) in [
+        ("always", SyncPolicy::Always),
+        ("every", SyncPolicy::EveryN(u32::MAX)),
+    ] {
+        let d = dir(&format!("dur-plain-covered-{tag}"));
+        let opts = Options {
+            direct_ingest: false,
+            seal_rotates_wal: false,
+            sync,
+            ..Options::default()
+        };
+        let made_with = |at: usize| {
+            let _ = std::fs::remove_dir_all(&d);
+            let _ = std::fs::remove_dir_all(d.with_extension("made"));
+            let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+            for i in 0..40u32 {
+                put_commit(&mut db, &format!("k{i:04}"), &"v".repeat(100)).unwrap();
+                if i == 19 {
+                    db.flush().unwrap();
+                    db.settle().unwrap();
+                }
+            }
+            let wal = live_wal_name(&db);
+            killed(db, &d);
+            let log = d.join(&wal);
+            let mut bytes = std::fs::read(&log).unwrap();
+            let (head, batch) = (WAL_HEAD as usize, 167);
+            assert_eq!(bytes.len(), head + 40 * batch, "{tag}: premise");
+            bytes[head + at * batch + 30] ^= 1;
+            std::fs::write(&log, &bytes).unwrap();
+        };
+        made_with(5);
+        let db = Db::open(&d, opts.clone()).expect("a covered batch read past");
+        holds_the_first(&db, 40, &format!("{tag}: all forty"));
+        assert_eq!(db.log_read_short(), &[], "{tag}: nothing read short");
+        assert_eq!(db.seal_waits().wal_set_aside, 0, "{tag}: nothing kept");
+        drop(db);
+        made_with(29);
+        match (sync, Db::open(&d, opts.clone())) {
+            (SyncPolicy::Always, Err(e)) => {
+                assert!(e.to_string().contains("is damaged"), "{tag}: {e}");
+            }
+            (SyncPolicy::Always, Ok(_)) => panic!("{tag}: damage past the seal opened"),
+            (_, r) => {
+                let db = r.expect("read short");
+                holds_the_first(&db, 29, &format!("{tag}: to the change"));
+                assert_eq!(db.log_read_short().len(), 1, "{tag}: said");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(d.with_extension("made"));
+    }
 }
 
 /// The copy the open keeps of a log it read short (`LogReadShort::kept`)

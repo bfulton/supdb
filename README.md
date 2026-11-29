@@ -28,7 +28,10 @@ from either source.
   damage: the open reads the log to the batch before, keeps the file's
   bytes beside it first (`wal-<id>.aside`, yours to remove), and says so
   (`Db::log_read_short`). A store under a cipher reads its log that way
-  under every policy, and keeps no copy.
+  under every policy, and keeps no copy. Under every policy, plain or
+  under a cipher, bytes that do not read where the whole batch behind them
+  begins at or below what the manifest covers held only what it covers:
+  the open reads on past them, losing nothing.
 - A finished segment can be published encrypted and read in place, natively
   and in the browser: an authenticated envelope around the file, under a
   cipher the caller supplies, decrypted once and read after that at the
@@ -361,7 +364,9 @@ directory made without the key does, each held by the test named
   which a power cut that kept a later page and lost an earlier one leaves
   too, the open says so (`Db::log_read_short`), keeping no copy
   (`a_changed_byte_is_refused_or_is_where_the_log_ends`,
-  `a_changed_byte_inside_a_sealed_log_reads_to_the_batch_before`);
+  `a_changed_byte_inside_a_sealed_log_reads_to_the_batch_before`); where
+  the changed record held only what the manifest covers, the open reads on
+  past it (`a_sealed_log_with_a_covered_record_changed_reads_past_it`);
 - a byte changed in a log file's header: the `open` is refused, the
   directory as found; a header the store wrote for another file, which a
   crash at a rotation leaves, reads as a log with nothing in it
@@ -382,6 +387,9 @@ log cut at a record's end. Nothing in a directory can say that a newer one
 existed. Nor is a log file put back from a history the store left behind
 after such a cut where no later log file holds the sequences it holds, the
 newest file for one: the store can open as a mix of the two histories.
+Nor is a log file whose first sector reads as zeroes, the newest file for
+one: the sector holds the file's key, and the file opens as a log with
+nothing in it, as one a power cut left before its header was synced.
 
 What it costs beside the cipher: an ordered load is written to the log as
 well as to its segment, and it is Linux only. Every option a store in the

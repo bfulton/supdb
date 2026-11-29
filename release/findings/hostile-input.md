@@ -192,3 +192,26 @@ The crypto pass's header is 76 bytes (the file's id in the clear, the key wrappe
 - **A record's whole head gone, length and nonce prefix (6 of the 15):** unchanged by the header rule. Nothing names the next record without a blind look.
 
 The harness's mutations fall at fixed offsets of whatever file a seed picks, so after the header grows by 8 bytes the seeds land on other bytes. The counts by kind are the prediction, not the case-by-case list.
+
+### The sealed log's states, after the merge with the crypto pass (`5074b59d`, `e6fc86bb`)
+
+Every state a sealed log file can be in at an open, and the answer. "Read short and said": the open reads to the batch before and names the file in `Db::log_read_short`, `kept: None` (a store under a cipher keeps no copy, its directory holding only names the vault classes). "Read as empty" and "a tear": opened, nothing said. A refusal leaves the directory as found. Under a cipher the header says nothing of how the frames were synced, so no sealed state is refused as damage by that rule (`WAL_SYNCED_EACH`), whatever the policy.
+
+| state | answer | words, or signal | held by |
+|---|---|---|---|
+| no file, or a file of no bytes | read as empty | | the crash windows of a rotation (`tests/durable.rs`) |
+| first sector all zeroes | read as empty, **not said**: the sector held the key, so nothing behind it can be opened; in the clear a commit that verifies behind it is set aside and said. A probe over forty acknowledged commits on the live sealed log opened with none of them and nothing said. Open in `ROADMAP.md` | | `a_store_just_created_opens_after_a_power_cut_loses_its_logs_unsynced_header_under_a_cipher`; an older file zeroed before a chained one is refused (`a_zeroed_older_log_file_before_a_chained_one_is_refused_as_damage_under_a_cipher`) |
+| shorter than the 76-byte header, a prefix of the sealed name | read as empty (`Sealed::Torn`) | | `a_log_cut_anywhere_opens_as_the_commits_before_the_cut` |
+| a byte of the name changed, or a prefix that is not the name's | refused | "not this store's log" | `a_changed_byte_in_a_logs_header_is_refused` |
+| byte 7 no kind of a sealed log's, the synced-each kinds 0x14..0x16 among them | refused, by the same route: `wal_kind_named` reads no kind, `Wal::sealed` refuses (`Wal::begin` never writes the bit in a sealed header) | "not this store's log" | the same, its byte-7 loop |
+| byte 7 another kind, the id or the wrapped key changed | refused | "does not open under the store's key as what it says" | the same |
+| a header the store wrote for another file (a rotation's crash state, `recycle`) | read as empty (`Sealed::Another`), whatever `recycle_wal` says | | `a_loose_log_chained_in_place_opens_either_side_of_the_write`, `a_recycled_log_under_a_cipher_holds_what_was_committed_and_no_more` |
+| a record fails its tag, nothing of the file's opens behind it | a tear | | `a_log_cut_anywhere_opens_as_the_commits_before_the_cut` |
+| a record fails, and the first record behind it that begins a batch begins it at the sequence the file applies from or below | **read past**: what failed held only covered sequences; the walk goes on from that record, and nothing is said, nothing having been read short. Records behind that begin no batch (the rest of a write sealed as several) are passed over | | `a_sealed_log_with_a_covered_record_changed_reads_past_it`, `a_changed_record_of_a_covered_write_sealed_as_several_is_read_past`; in the clear the same rule, by the whole batch the look finds, under `Always` too, where it refused (`a_plain_log_with_a_covered_batch_changed_reads_past_it`) |
+| a record fails, and a record of the file's behind it (along the chain of lengths, or by a nonce of the same open past the last's) holds a whole batch past the sequence reached | read short and said | `Db::log_read_short` | `a_changed_byte_inside_a_sealed_log_reads_to_the_batch_before`, the second half of `a_sealed_log_with_a_covered_record_changed_reads_past_it` |
+| the look behind a failed record past the work a log's own tail asks (4x the file and 1 MiB) | refused | "the log's bytes past its end do not read in the work a log's own leaves" | `vault::tests::the_records_behind_a_failed_one_are_walked_and_the_work_is_bounded` |
+| a record that opens holds a sequence at or above the slot's floor and below `from` | refused (`Wal::overlap`), wherever the walk reads it, a walk resumed past a failed record included | "the log holds two histories of the store" | `a_retired_log_put_back_from_another_history_is_refused` |
+| a sequence missing among those the file applies | refused | "wal sequence gap: a durable record is missing" | the walk a plain log's frames take too: `tests/db.rs` `a_loose_rotation_syncs_nothing_and_a_gap_at_its_boundary_ends_the_log` |
+| a frame of a kind this release does not read, in a batch that verifies | refused, `Unsupported` | "a newer release's log" | `src/db.rs` `a_frame_of_a_kind_this_release_does_not_read_is_judged_by_its_batch` |
+
+The README's log paragraph and its list under a cipher say this table.

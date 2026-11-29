@@ -6413,9 +6413,13 @@ impl Wal {
         // sealed as several (`Wal::write_sealed`), whose first bytes are
         // no frame's, and is passed over: what it held is below too.
         let seed = wal_seed(id);
-        while enc.open_past(buf, &mut opened, &mut |n| budget.spend(n), &mut frames, |plain| {
-            wal_batch_first(plain, seed).map(|s| s <= from)
-        })? {}
+        while enc.open_past(
+            buf,
+            &mut opened,
+            &mut |n| budget.spend(n),
+            &mut frames,
+            |plain| wal_batch_first(plain, seed).map(|s| s <= from),
+        )? {}
         let (next, valid, ended, _) =
             Wal::replay_frames(&frames, id, from, floor, first, apply, fill)?;
         // The records end at the first that fails its tag. A record of
@@ -6471,7 +6475,11 @@ impl Wal {
     /// and lose an earlier one, and the file cannot say which happened:
     /// the walk ends there as at a torn tail, the fourth answer saying a
     /// whole batch stands behind the end, so that the open keeps the
-    /// file's bytes before it cuts them (`wal_set_aside`).
+    /// file's bytes before it cuts them (`wal_set_aside`). Either way, a
+    /// whole batch found there that begins at or below `from` says the
+    /// bytes that did not read held only sequences below its first, which
+    /// this file does not apply: nothing is lost, and the walk goes on from
+    /// that batch.
     ///
     /// A frame of a kind this release does not read, or a record frame
     /// whose fields it cannot parse, is walked past by its length and
@@ -6525,148 +6533,169 @@ impl Wal {
         // The end of the commit frame the walk ended at, where its length
         // read and a CRC failed: where the batch after it begins.
         let mut stopped_at: Option<usize> = None;
-        while buf.len() - p >= FRAME_HEADER {
-            let len = u32::from_le_bytes(buf[p..p + 4].try_into().unwrap()) as usize;
-            let crc = u32::from_le_bytes(buf[p + 4..p + 8].try_into().unwrap());
-            let body_at = p + FRAME_HEADER;
-            let Some(end) = body_at.checked_add(len) else {
-                break;
-            };
-            if end > buf.len() || len < 9 {
-                break;
-            }
-            let body = &buf[body_at..end];
-            let seq = u64::from_le_bytes(body[..8].try_into().unwrap());
-            let kind = body[8];
-            match kind {
-                WAL_COMMIT if body.len() == WAL_COMMIT_BODY => {
-                    // The commit frame's own CRC, then the batch's. Either
-                    // failing means the batch never made it whole, and the
-                    // walk ends here -- what a torn tail always meant.
-                    if crc32(body) ^ seed != crc {
-                        stopped_at = Some(end);
-                        break;
-                    }
-                    let want = u32::from_le_bytes(body[9..13].try_into().unwrap());
-                    if crc32(&buf[batch_start..p]) ^ seed != want {
-                        stopped_at = Some(end);
-                        break;
-                    }
-                    if let Some(k) = odd {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::Unsupported,
-                            format!(
-                                "wal-{id:08} holds a frame of kind {k} that this release \
+        let mut budget = WalBudget::of(buf.len());
+        loop {
+            while buf.len() - p >= FRAME_HEADER {
+                let len = u32::from_le_bytes(buf[p..p + 4].try_into().unwrap()) as usize;
+                let crc = u32::from_le_bytes(buf[p + 4..p + 8].try_into().unwrap());
+                let body_at = p + FRAME_HEADER;
+                let Some(end) = body_at.checked_add(len) else {
+                    break;
+                };
+                if end > buf.len() || len < 9 {
+                    break;
+                }
+                let body = &buf[body_at..end];
+                let seq = u64::from_le_bytes(body[..8].try_into().unwrap());
+                let kind = body[8];
+                match kind {
+                    WAL_COMMIT if body.len() == WAL_COMMIT_BODY => {
+                        // The commit frame's own CRC, then the batch's. Either
+                        // failing means the batch never made it whole, and the
+                        // walk ends here -- what a torn tail always meant.
+                        if crc32(body) ^ seed != crc {
+                            stopped_at = Some(end);
+                            break;
+                        }
+                        let want = u32::from_le_bytes(body[9..13].try_into().unwrap());
+                        if crc32(&buf[batch_start..p]) ^ seed != want {
+                            stopped_at = Some(end);
+                            break;
+                        }
+                        if let Some(k) = odd {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::Unsupported,
+                                format!(
+                                    "wal-{id:08} holds a frame of kind {k} that this release \
                                  does not read, in a batch that verifies at sequence {seq}: \
                                  a newer release's log"
-                            ),
-                        ));
-                    }
-                    // Intact. Now the sequence has to be continuous, which is
-                    // a statement about durability rather than damage: a gap
-                    // in a verified batch is a record the writer lost, and
-                    // that is an error, not a torn tail -- except at the
-                    // first record this file would apply, under a loose
-                    // boundary, where it is the tail the file before lost
-                    // and the log ends before this file.
-                    let first_applied = batch
-                        .iter()
-                        .map(|&(_, s, _, _, _)| s)
-                        .chain(std::iter::once(seq))
-                        .find(|&s| s >= from);
-                    if let Some(f) = first_applied.filter(|&f| f > next_seq) {
-                        // A run's numbers, if anything holds them.
-                        next_seq = fill(next_seq, f)?;
-                        if f != next_seq && loose && committed_seq == from {
-                            return Ok((next_seq, WAL_MAGIC.len() as u64, true, false));
+                                ),
+                            ));
                         }
-                    }
-                    for &(_, s, _, _, _) in &batch {
-                        if s >= from {
-                            if s != next_seq {
+                        // Intact. Now the sequence has to be continuous, which is
+                        // a statement about durability rather than damage: a gap
+                        // in a verified batch is a record the writer lost, and
+                        // that is an error, not a torn tail -- except at the
+                        // first record this file would apply, under a loose
+                        // boundary, where it is the tail the file before lost
+                        // and the log ends before this file.
+                        let first_applied = batch
+                            .iter()
+                            .map(|&(_, s, _, _, _)| s)
+                            .chain(std::iter::once(seq))
+                            .find(|&s| s >= from);
+                        if let Some(f) = first_applied.filter(|&f| f > next_seq) {
+                            // A run's numbers, if anything holds them.
+                            next_seq = fill(next_seq, f)?;
+                            if f != next_seq && loose && committed_seq == from {
+                                return Ok((next_seq, WAL_MAGIC.len() as u64, true, false));
+                            }
+                        }
+                        for &(_, s, _, _, _) in &batch {
+                            if s >= from {
+                                if s != next_seq {
+                                    return Err(err(
+                                        "wal sequence gap: a durable record is missing",
+                                    ));
+                                }
+                                next_seq = s + 1;
+                            } else if s >= floor {
+                                return Err(Wal::overlap(s, from));
+                            }
+                        }
+                        if seq >= from {
+                            if seq != next_seq {
                                 return Err(err("wal sequence gap: a durable record is missing"));
                             }
-                            next_seq = s + 1;
-                        } else if s >= floor {
-                            return Err(Wal::overlap(s, from));
+                            next_seq = seq + 1;
+                        }
+                        for &(k, s, ks, ke, ve) in &batch {
+                            if s >= from {
+                                apply(k, s, &buf[ks..ke], &buf[ke..ve]);
+                            }
+                        }
+                        batch.clear();
+                        committed_seq = next_seq;
+                        valid_len = end as u64;
+                        batch_start = end;
+                        last_commit = Some(seq);
+                    }
+                    WAL_PUT | WAL_DEL => {
+                        // A record frame is checked by its batch, so anything
+                        // malformed here is judged by the batch's commit frame:
+                        // a batch that verifies over it holds a frame this
+                        // release cannot read. Its `crc` word is zero by
+                        // construction.
+                        let mut q = 9usize;
+                        let kend = get_uvarint(body, &mut q)
+                            .and_then(|klen| q.checked_add(klen as usize))
+                            .filter(|&e| e <= body.len());
+                        match kend {
+                            Some(kend) if crc == 0 && (kind == WAL_PUT || kend == body.len()) => {
+                                batch.push((kind, seq, body_at + q, body_at + kend, end));
+                            }
+                            _ => odd = odd.or(Some(kind)),
                         }
                     }
-                    if seq >= from {
-                        if seq != next_seq {
-                            return Err(err("wal sequence gap: a durable record is missing"));
-                        }
-                        next_seq = seq + 1;
-                    }
-                    for &(k, s, ks, ke, ve) in &batch {
-                        if s >= from {
-                            apply(k, s, &buf[ks..ke], &buf[ke..ve]);
-                        }
-                    }
-                    batch.clear();
-                    committed_seq = next_seq;
-                    valid_len = end as u64;
-                    batch_start = end;
-                    last_commit = Some(seq);
+                    _ => odd = odd.or(Some(kind)),
                 }
-                WAL_PUT | WAL_DEL => {
-                    // A record frame is checked by its batch, so anything
-                    // malformed here is judged by the batch's commit frame:
-                    // a batch that verifies over it holds a frame this
-                    // release cannot read. Its `crc` word is zero by
-                    // construction.
-                    let mut q = 9usize;
-                    let kend = get_uvarint(body, &mut q)
-                        .and_then(|klen| q.checked_add(klen as usize))
-                        .filter(|&e| e <= body.len());
-                    match kend {
-                        Some(kend) if crc == 0 && (kind == WAL_PUT || kend == body.len()) => {
-                            batch.push((kind, seq, body_at + q, body_at + kend, end));
-                        }
-                        _ => odd = odd.or(Some(kind)),
-                    }
-                }
-                _ => odd = odd.or(Some(kind)),
+                p = end;
             }
-            p = end;
-        }
-        // Whatever `batch` still holds never committed: lost whole --
-        // unless what stands behind where the walk ended says it was
-        // damaged and not torn. Asked wherever bytes stand past the last
-        // batch that verified, the walk having ended at a frame that
-        // failed or at the file's end: a length that failed can walk the
-        // frames after it out of line to the end.
-        let mut behind = false;
-        if batch_start < buf.len() {
-            // Below this, a commit frame's shape is the file's last life
-            // (`wal_whole_batch_behind`); not the replay's `floor`.
-            let life = last_commit.map_or(from, |s| s + 1);
-            // First the batch after the commit frame the walk ended at,
-            // which no scan has to find; then every offset.
-            let mut budget = WalBudget::of(buf.len());
-            let direct = match stopped_at {
-                Some(e) => wal_batch_at(buf, e, seed, committed_seq, &mut budget)?
-                    .map(|(later, _)| (e - FRAME_HEADER - WAL_COMMIT_BODY, later)),
-                None => None,
-            };
-            let found = match direct {
-                Some(f) => Some(f),
-                None => wal_whole_batch_behind(
-                    buf,
-                    seed,
-                    batch_start,
-                    life,
-                    committed_seq,
-                    &mut budget,
-                )?,
-            };
-            if let Some((at, later)) = found {
-                if wal_synced_each(&buf[..WAL_MAGIC.len()]) {
-                    return Err(wal_damaged(id, batch_start, at, later));
+            // Whatever `batch` still holds never committed: lost whole --
+            // unless what stands behind where the walk ended says it was
+            // damaged and not torn. Asked wherever bytes stand past the last
+            // batch that verified, the walk having ended at a frame that
+            // failed or at the file's end: a length that failed can walk the
+            // frames after it out of line to the end.
+            let mut behind = false;
+            if batch_start < buf.len() {
+                // Below this, a commit frame's shape is the file's last life
+                // (`wal_whole_batch_behind`); not the replay's `floor`.
+                let life = last_commit.map_or(from, |s| s + 1);
+                // First the batch after the commit frame the walk ended at,
+                // which no scan has to find; then every offset.
+                let direct = match stopped_at {
+                    Some(e) => wal_batch_at(buf, e, seed, committed_seq, &mut budget)?
+                        .map(|(later, _)| (e - FRAME_HEADER - WAL_COMMIT_BODY, later)),
+                    None => None,
+                };
+                let found = match direct {
+                    Some(f) => Some(f),
+                    None => wal_whole_batch_behind(
+                        buf,
+                        seed,
+                        batch_start,
+                        life,
+                        committed_seq,
+                        &mut budget,
+                    )?,
+                };
+                if let Some((at, later)) = found {
+                    // The whole batch found begins at or below `from`: what
+                    // did not read held only sequences below its first, which
+                    // this file does not apply, and nothing is lost by it. The
+                    // walk goes on from that batch, as if the bytes between
+                    // were not there (a sealed log's records, `Wal::replay`).
+                    let b = at + FRAME_HEADER + WAL_COMMIT_BODY;
+                    if buf
+                        .get(b + FRAME_HEADER..b + FRAME_HEADER + 8)
+                        .is_some_and(|s| u64::from_le_bytes(s.try_into().unwrap()) <= from)
+                    {
+                        p = b;
+                        batch_start = b;
+                        batch.clear();
+                        odd = None;
+                        stopped_at = None;
+                        continue;
+                    }
+                    if wal_synced_each(&buf[..WAL_MAGIC.len()]) {
+                        return Err(wal_damaged(id, batch_start, at, later));
+                    }
+                    behind = true;
                 }
-                behind = true;
             }
+            return Ok((committed_seq, valid_len, false, behind));
         }
-        Ok((committed_seq, valid_len, false, behind))
     }
 }
 
