@@ -9383,7 +9383,8 @@ impl StrideBody {
         let Ok(x) = u64::try_from(at) else {
             return Ok((n, KeyOrder::Greater));
         };
-        let (rank, found) = self.search(file, x, good)?;
+        // SAFETY: the caller's, passed on: the same range and the same page check.
+        let (rank, found) = (unsafe { self.search(file, x, good) })?;
         Ok((
             rank,
             if exact && found {
@@ -9547,7 +9548,8 @@ impl StrideBody {
         // the last number, and the last run holds it. The next run's first
         // number is the bound.
         let next = lo + len as u64;
-        if next >= n || self.number_at(file, next, good)? <= x {
+        // SAFETY: the caller's, passed on: the same range and the same page check.
+        if next >= n || (unsafe { self.number_at(file, next, good) })? <= x {
             // A run the samples sent `x` to that the numbers do not hold it
             // in: the file's two accounts of its keys disagree.
             return Err(p);
@@ -9581,7 +9583,8 @@ impl StrideBody {
         if self.trailer.sparse.is_none() {
             return Ok(x.checked_sub(c.base()).filter(|&r| r < self.keys()));
         }
-        Ok(match self.search(file, x, good)? {
+        // SAFETY: the caller's, passed on: the same range and the same page check.
+        Ok(match (unsafe { self.search(file, x, good) })? {
             (rank, true) => Some(rank),
             (_, false) => None,
         })
@@ -9609,7 +9612,8 @@ impl StrideBody {
         }
         let c = &self.trailer.codec;
         let x = if self.trailer.sparse.is_some() {
-            self.number_at(file, rank, good)?
+            // SAFETY: the caller's, passed on: the same range and the same page check.
+            (unsafe { self.number_at(file, rank, good) })?
         } else {
             c.base() + rank
         };
@@ -9647,7 +9651,8 @@ impl StrideBody {
         good: &mut dyn FnMut(u32) -> PageOk,
     ) -> std::result::Result<bool, u32> {
         if self.trailer.sparse.is_some() {
-            let x = self.number_at(file, next, good)?;
+            // SAFETY: the caller's, passed on: the same range and the same page check.
+            let x = (unsafe { self.number_at(file, next, good) })?;
             let c = &self.trailer.codec;
             // The field alone, written where it lies: the prefix is the
             // key before's, which every key of the run shares
@@ -9730,12 +9735,14 @@ impl StrideBody {
         good: &mut dyn FnMut(u32) -> PageOk,
         f: &mut dyn FnMut(&[u8]),
     ) -> StrideRead {
-        let rank = match self.rank_of(file, key, good) {
+        // SAFETY: the caller's, passed on: the same range and the same page check.
+        let rank = match unsafe { self.rank_of(file, key, good) } {
             Ok(Some(rank)) => rank,
             Ok(None) => return StrideRead::Served(0),
             Err(p) => return StrideRead::Bad(p),
         };
-        match self.values_at(file, rank, good) {
+        // SAFETY: the caller's, passed on: the same range and the same page check.
+        match unsafe { self.values_at(file, rank, good) } {
             StrideAt::Value(v) => {
                 f(v);
                 StrideRead::Served(1)
