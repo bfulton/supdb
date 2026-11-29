@@ -10024,11 +10024,16 @@ fn a_seal_lands_while_the_writer_is_away() {
 
 /// A flush that does not partition leaves what promotion cannot make
 /// partitions -- pieces that overlap -- to a merge it starts in the
-/// background, and the writer publishes that merge at its first commit
-/// after it finishes. Before `flush_schedules` nothing ever did: the
-/// background waits for `l0_trigger` pieces, and a store of fewer stayed
-/// pieces, every scan on the merge path. Held against the same store with
-/// the option off, which is the check that the test reaches the path.
+/// background, which the segment work lands once it finishes where it
+/// has a thread of its own, and the writer at its first commit after it
+/// finishes where it has none. Before `flush_schedules` nothing ever did:
+/// the background waits for `l0_trigger` pieces, and a store of fewer
+/// stayed pieces, every scan on the merge path. Held against the same
+/// store with the option off, which is the check that the test reaches
+/// the path. The merge is held at its start until the flush's own shape
+/// is read: on its own thread the segment work lands a finished merge at
+/// its next look, without a commit, and a writer slow to read after the
+/// flush read a partition the merge had made.
 #[test]
 fn a_flush_that_does_not_partition_merges_the_rest_in_the_background() {
     let key = |k: u32| format!("key-{k:06}").into_bytes();
@@ -10043,8 +10048,10 @@ fn a_flush_that_does_not_partition_merges_the_rest_in_the_background() {
         x ^= x << 17;
         order.swap(i, (x % (i as u64 + 1)) as usize);
     }
-    for schedules in [false, true] {
-        let d = dir(&format!("flush-schedules-{schedules}"));
+    // The segment work on a thread of its own, which lands the merge,
+    // and inline, where the writer's commit does.
+    for (schedules, away) in [(false, true), (true, true), (true, false)] {
+        let d = dir(&format!("flush-schedules-{schedules}-{away}"));
         let mut db = Db::create(
             &d,
             Options {
@@ -10054,6 +10061,7 @@ fn a_flush_that_does_not_partition_merges_the_rest_in_the_background() {
                 // No merge of the seals' own: the pieces the flush leaves
                 // are the whole of what happens to the store.
                 l0_trigger: 100,
+                publish_in_background: away,
                 ..common::options()
             },
         )
@@ -10065,23 +10073,33 @@ fn a_flush_that_does_not_partition_merges_the_rest_in_the_background() {
             }
         }
         db.commit().unwrap();
+        assert_eq!(db.merges_in_flight(), 0, "no merge before the flush");
+        db.hold_merge_start(true);
         db.flush().unwrap();
         let (parts, pieces) = db.levels();
         assert_eq!(
             parts, 0,
-            "schedules {schedules}: nothing partitioned in the flush"
+            "schedules {schedules}, away {away}: nothing partitioned in the flush ({pieces} pieces, {} merges in flight, promotions {:?})",
+            db.merges_in_flight(),
+            db.promotions()
         );
         assert!(
             pieces >= 2,
-            "schedules {schedules}: overlapping pieces, which no promotion tiles: {pieces}"
+            "schedules {schedules}, away {away}: overlapping pieces, which no promotion tiles: {pieces}"
+        );
+        assert_eq!(
+            db.merges_in_flight(),
+            usize::from(schedules),
+            "schedules {schedules}, away {away}: the merge the flush started, held at its start"
         );
         for k in [0, 1234, keys - 1] {
             assert_eq!(
                 read_vec(&db, &key(k)),
                 vec![val(k)],
-                "schedules {schedules}"
+                "schedules {schedules}, away {away}"
             );
         }
+        db.hold_merge_start(false);
         let t = std::time::Instant::now();
         loop {
             db.commit().unwrap();
@@ -10096,7 +10114,7 @@ fn a_flush_that_does_not_partition_merges_the_rest_in_the_background() {
         if schedules {
             assert!(
                 parts >= 1 && pieces == 0,
-                "the merge the flush started was published at a commit: {parts} partitions, {pieces} pieces"
+                "away {away}: the merge the flush started was published: {parts} partitions, {pieces} pieces"
             );
         } else {
             assert_eq!(parts, 0, "without the option the store stays pieces");
