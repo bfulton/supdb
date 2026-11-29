@@ -2501,7 +2501,7 @@ struct Stats {
     /// carried a copy's claim across a merge and used it; then the copies
     /// packed into one stream of fixed-size records at their build and
     /// the packed copies a patch unpacked (`Options::copy_packed`).
-    point: [u64; 17],
+    point: [u64; 18],
     /// The puts the `z` store overwrote where the value lay
     /// (`Options::put_in_place`), summed over its opens as `kept` is: what
     /// says a run under `ZFUZZ_OPTVARY` reached the overwrite.
@@ -2666,6 +2666,9 @@ fn count_point(st: &mut Stats, db: &Db) {
     let packs = db.copy_packs();
     st.point[15] += packs[0];
     st.point[16] += packs[1];
+    // The seals' pieces laid a batch of records at a time
+    // (`Options::seal_lays_runs`).
+    st.point[17] += db.seal_waits().seal_laid;
 }
 
 /// Under `ZFUZZ_CENSUS`, the store read as out of core: the census gate,
@@ -2868,7 +2871,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         heads: [0; 2],
         held: [0; 2],
         reads: [0; 3],
-        point: [0; 17],
+        point: [0; 18],
         stride: StrideStats::default(),
         paged: [0; 4],
     };
@@ -3527,7 +3530,7 @@ fn run_range() {
         (Vec::new(), 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut recuts = 0u64;
     let mut kept = 0u64;
-    let mut point = [0u64; 17];
+    let mut point = [0u64; 18];
     let mut heads = [0u64; 2];
     let mut held = [0u64; 2];
     let mut reads = [0u64; 3];
@@ -3607,7 +3610,7 @@ fn run_range() {
         }
     }
     eprintln!(
-        "seeds {from}..{to}: reopens {reopens}, abandons {abandons}, bindings {bindings}, merges beside {beside}, cache units given back {evicted}, chunks decrypted {fills}, reads through a form {zreads}, forms-off switches {switches}, sparse forms recut {recuts}, heads owned {} given back {}, point parts {} admits {} key hits {} walk owned {} walk parts {} hot starts {} copy starts {} stale exits {} cursor steps {} bounds by head {} landings left {} quiet merges {} key sequences kept {} rank patches {} rank starts {} copies packed {} unpacked {}, snapshots kept {kept}, log frames dropped {} spilled {}, held logs with no frames {frameless}, reads with no record asked {unasked}, live table asked first {live_first}, memtables hashed by FNV {mem_fnv}, overwriting puts {} overwrites {}, point reads two-source {} layered {} placed {}, FAILURES {}",
+        "seeds {from}..{to}: reopens {reopens}, abandons {abandons}, bindings {bindings}, merges beside {beside}, cache units given back {evicted}, chunks decrypted {fills}, reads through a form {zreads}, forms-off switches {switches}, sparse forms recut {recuts}, heads owned {} given back {}, point parts {} admits {} key hits {} walk owned {} walk parts {} hot starts {} copy starts {} stale exits {} cursor steps {} bounds by head {} landings left {} quiet merges {} key sequences kept {} rank patches {} rank starts {} copies packed {} unpacked {}, seal pieces laid {}, snapshots kept {kept}, log frames dropped {} spilled {}, held logs with no frames {frameless}, reads with no record asked {unasked}, live table asked first {live_first}, memtables hashed by FNV {mem_fnv}, overwriting puts {} overwrites {}, point reads two-source {} layered {} placed {}, FAILURES {}",
         heads[0],
         heads[1],
         point[0],
@@ -3627,6 +3630,7 @@ fn run_range() {
         point[14],
         point[15],
         point[16],
+        point[17],
         held[0],
         held[1],
         in_place[0],

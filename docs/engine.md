@@ -6348,6 +6348,42 @@ the phase moved within the host's noise and no rate resolved either
 rung. The general path for every key is the arm `supdb-sealrun` and
 `supdb-ingestsealrun`, and a test holds the two to the same bytes.
 
+The one-value path still wrote a record at a time: the record staged in
+a buffer zeroed for it, its pads filled by calls, the buffer copied into
+the aligned writer by a write of its own with the checksum's bookkeeping,
+and the key copied, hashed and given its span and offset for the
+trailer, which the finish then read back. Callgrind over the seal
+thread's whole run (`valgrind --tool=callgrind --separate-threads=yes
+bench/target/release/examples/load_only supdb 10000 2 shuffled`, the
+thread of the seals) put 800 of a record's 2,020 instructions there. A
+piece whose every key holds one inline value and no tombstone -- every
+piece a load's seals write -- is laid a batch of 64 KiB at a time now, by
+the record layout the direct run lays its records with
+(`flatindex::record_into_lean`), written in one write a batch and
+accounted at once, its keys left in the table's copy for the finish,
+which hashes them and composes the ordered index in its one pass over
+them, as a direct run's finish takes its keys from its table
+(`Options::seal_lays_runs`, `Db::seal_lay_runs`). The copy's arena is
+read through the block it was last found in (`SnapView`), since the
+lookup a key and a run each asked for was six a record on this path.
+The thread's run counts 1,500 instructions a record. A piece with any
+other key -- a delete, a second value, a put over an older value, which
+is a tombstone and a value -- is written a record at a time as before,
+decided by a look at each key's run header before the first byte, and
+a test holds the two to the same files with both kinds of piece among a
+store's seals (`seal_laid` counts the pieces laid). Paired against the
+record at a time over the load pass (`sh scripts/pair.sh
+SUPDB_LOAD_PHASES=1 supdb supdb-sealputone SIZE --passes load --reps 24`
+at `7da3b4a`), the shuffled load's drain at ten thousand keys read 3.89
+and 3.95 ms against 4.12 and 4.38 and at a hundred thousand 46.8 and
+44.1 against 47.6 and 48.9; the shuffled load 1.03x and 1.07x at ten
+thousand and 1.01x and 1.03x at a hundred, inside the lean of the
+ordered load beside it, which the option cannot reach and which read
+0.91x and 1.10x. At a hundred thousand keys only the drain's seal lays:
+a load's seals between its commits are far from every scan and build no
+copy, and write from the table's chains. The record at a time is the
+arm `supdb-sealputone` and `supdb-ingestsealputone`.
+
 The direct run's close was taken apart the same way, with the stamps
 and the loads' phases at ten thousand keys: the seal thread's start 0.2
 ms after the flush's entry, its finish 1.1 to 1.3 beside the writer's

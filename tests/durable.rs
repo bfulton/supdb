@@ -15831,21 +15831,27 @@ fn a_sync_failed_by_a_test_beside_a_helper_seam_answers_the_failure() {
             helper_fault: Some(fault.clone()),
             ..Default::default()
         };
-        let mut w =
-            SegmentWriter::create(&d.join(format!("run-{helper_failed}.sup")), &opts).unwrap();
+        let path = d.join(format!("run-{helper_failed}.sup"));
+        let mut w = SegmentWriter::create(&path, &opts).unwrap();
         w.set_inline_max(256);
         w.set_marks(true);
-        // Below the stride: fifty records and the head are some eleven
-        // kilobytes of the sixteen. A hundred were past it, so the armed
-        // helper ran and failed, and the check below held only while the
-        // thread was slower to start than the writer was to reach it
-        // (CI's ARM runner was not).
+        // Fifty records, some seven kilobytes behind the file's head: below
+        // the helper's stride, which it starts past. A hundred came to
+        // eighteen kilobytes, past it, and an ARM runner's helper made its
+        // armed sync before the count below was read.
         for k in 0..50u32 {
             w.begin(&hkey(k)).unwrap();
             w.value(&hval(k));
             w.end_with(false).unwrap();
         }
         w.mark().unwrap();
+        // The premise, from what the helper's start is decided by: the
+        // file's length, which a helper needs past its stride to begin.
+        let len = std::fs::metadata(&path).unwrap().len();
+        assert!(
+            len < opts.sync_ahead,
+            "the records stand below the helper's stride: {len} bytes"
+        );
         assert_eq!(fault.failed(), 0, "no helper runs below its stride");
         w.fail_next_sync();
         assert!(

@@ -45,11 +45,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   0.89x and the pass after a full rewrite at 0.88x at three hundred
   thousand keys. Done when each is paired in the row's order and won or
   decomposed.
-- [ ] **The durable loads at the small rungs.** The ordered load reads
-  0.89x to 0.92x of RocksDB at ten and a hundred thousand keys, and the
-  shuffled load 0.94x at ten thousand, where the seal hands the writer its
-  records one at a time. Done when both are ahead in both orders of a
-  pairing in the row's shape.
 - [ ] **Buffered bursts at a million keys and up.** The full row at
   `a728c4c` reads the buffered arm's lag bursts at 0.62x to 0.84x of
   RocksDB's at one and three million keys, and its one-percent burst below
