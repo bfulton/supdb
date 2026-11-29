@@ -204,6 +204,32 @@ and its filter beside the records, and out of core the compact form's
 files stand beside the raw ones: that is the price of the reads those
 structures serve.
 
+The durable ordered load at the smallest rung is a margin supdb is
+willing to lose for the same reason. Its `sync` drains: the run's
+trailer, ordered index and landing are made before it answers, so the
+read passes after it answer from a routed segment, where RocksDB's
+`sync` is an fsync of a log already synced and its reads go through its
+memtable. At ten thousand keys supdb's commits are 1.2-2.3 ms shorter
+than RocksDB's and the drain gives back 1.2-1.4 ms against RocksDB's
+0.08-0.12: the load reads 0.99x-1.09x of RocksDB over the six orders of
+three sittings, and 1.09x-1.22x with the drain priced at RocksDB's sync
+(`sh scripts/pair.sh SUPDB_LOAD_PHASES=1 supdb rocksdb-tuned 10000
+--passes load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag,recover
+--reps 48`, the phases of its `loadphases` lines, at `7da3b4a` and
+`0118fd0`). No part of the drain is a tenth of the load. Each was priced
+by taking it away in the suite's shape: the trailer's hashes and slots,
+which a thread beside the commits could compose ahead, 0.09-0.14 ms of
+the drain (`supdb` against an arm whose finish skipped both, 48 pairs a
+sitting); the record ring, which makes the finish read the first
+megabyte's keys back through the run's mapping, nothing (`supdb` against
+`supdb-norecycle`, 48 pairs a sitting); the seal thread's spawn 35-40 µs
+on this guest; and the commits' first touches, which the populated
+window took 8% of, nothing by rate (`Options::prefault`). The rest is
+the segment itself -- the trailer's write and the head's copies, the
+ordered index, the landing -- which is what the read passes are paid
+in. At a hundred thousand keys both loads read ahead in every order of
+the same sittings.
+
 Neither follows from the other. Ordered ingest cut supdb's device bytes
 from 2.63 to 1.48 and left its 1.44 on disk exactly where it was, because
 what went away was the WAL write and not a byte of the segment. The state

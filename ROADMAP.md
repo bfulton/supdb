@@ -39,19 +39,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   0.89x and the pass after a full rewrite at 0.88x at three hundred
   thousand keys. Done when each is paired in the row's order and won or
   decomposed.
-- [ ] **The durable loads at the small rungs.** Paired with RocksDB in the
-  row's passes, three sittings of 48 pairs at ten thousand keys and 24 at
-  a hundred thousand (`pair.sh supdb rocksdb-tuned SIZE --passes
-  load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag,recover`,
-  two at `7da3b4a`, one at `0118fd0`), both loads read ahead in every
-  order at a hundred thousand, and at ten thousand the shuffled load reads
-  1.01x to 1.10x and the ordered 0.97x to 1.09x, unresolved: the ordered
-  load's commits are 1.2 ms shorter than RocksDB's and the run's finish on
-  the writer at the drain, 1.1 ms, gives it back -- the trailer's hashes
-  and slots, its buffer's first touch and the seal thread's spawn. Done
-  when both are ahead in both orders of a pairing in the row's shape, by
-  more than the sittings move them. Design: `docs/engine.md`, the seal's
-  record path.
 - [ ] **Buffered bursts at a million keys and up.** The full row at
   `a728c4c` reads the buffered arm's lag bursts at 0.62x to 0.84x of
   RocksDB's at one and three million keys, and its one-percent burst below
