@@ -23,11 +23,15 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   the name the extent had as a file, prefix and extension, which is how the
   engine tells a segment from an index; and a refusal names the file and a
   place in it, with no name to show, which takes the label a store under a
-  cipher shows today (`vault::shown`) out with it. Open: the file's
-  extension, `.sup` or one of its own, and with it what a segment published
-  on its own is called. Done when the default is set where the suite reads
-  it better and the gate passes, or the layout is refuted. Design:
-  `scratch/onefile/design.md` at `5b81772`.
+  cipher shows today (`vault::shown`) out with it. The log's files become
+  runs of the file, with no header of a file's own to say whether a gap
+  before one is a tail lost or damage (the chained and loose kinds): the
+  headers of the log's pages say it, if the page headers' design finds
+  that they say all the kinds do, and under a cipher the kind's rewrap goes
+  with the kinds. Open: the file's extension, `.sup` or one of its own, and
+  with it what a segment published on its own is called. Done when the
+  default is set where the suite reads it better and the gate passes, or
+  the layout is refuted. Design: `scratch/onefile/design.md` at `5b81772`.
 - [ ] **A scan's limit counts the keys it answers.** `scan(from, limit)`
   counts deleted keys the store still records, so a page comes back
   short: with eight of the first sixteen keys deleted, a scan of ten hands
