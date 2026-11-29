@@ -5562,13 +5562,17 @@ impl Wal {
     /// lets a frame's byte do.
     fn recycle(spare: &Path, path: &Path, id: u64, kind: u8, durable: u64) -> Result<Wal> {
         {
-            let mut f = vault::open_write(spare)?;
+            // Read through an open of its own: `open_write` opens for
+            // writing alone, where a read fails, and every spare read so
+            // was taken for unpaged and cut, so that no recycled file was
+            // pre-written any more.
             let mut h = [0u8; 8];
-            let paged = f.seek(SeekFrom::Start(0)).is_ok()
-                && f.read_exact(&mut h).is_ok()
+            let paged = vault::open(spare)
+                .and_then(|mut f| f.read_exact(&mut h))
+                .is_ok()
                 && wal_paged(&h);
             if !paged && wal_pages_on() {
-                f.set_len(0)?;
+                vault::open_write(spare)?.set_len(0)?;
             }
         }
         if let (Some(enc), head) = Wal::begin(path, id, kind, durable)? {
