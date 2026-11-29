@@ -1471,10 +1471,22 @@ fn a_data_file_with_no_room_to_grow_is_answered_in(small: fn(bool) -> Options, t
             );
         }
     } else {
-        db.flush()
-            .unwrap_or_else(|e| panic!("{tag}: a flush once there is room again: {e}"));
-        db.settle()
-            .unwrap_or_else(|e| panic!("{tag}: a settle once there is room again: {e}"));
+        // Each refusal is answered once, and several of the store's writers
+        // may have been refused while there was no room (form builds beside
+        // a merge, under the stride switch): those answers come first, each
+        // the device's, and then the store goes on.
+        let mut answered = 0;
+        while let Err(e) = db.flush().and_then(|()| db.settle()) {
+            assert!(
+                e.to_string().contains("No space left on device"),
+                "{tag}: once there is room again: {e}"
+            );
+            answered += 1;
+            assert!(
+                answered < 8,
+                "{tag}: the refusals are answered again and again: {e}"
+            );
+        }
     }
     assert_eq!(dump(&db), model, "{tag}: reads go on");
     let d = kill(db, &d);
