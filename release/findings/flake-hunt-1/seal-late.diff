@@ -1,0 +1,13 @@
+--- a/tests/db.rs
++++ b/tests/db.rs
+@@ -7200,6 +7200,10 @@
+     };
+     db.hold_seal_landing(true);
+     db.seal().unwrap();
++    // Probe: the writer late after the seal.
++    if let Ok(ms) = std::env::var("PROBE_SEAL_LATE_MS") {
++        std::thread::sleep(std::time::Duration::from_millis(ms.parse().unwrap()));
++    }
+     standing(&db, "the seal");
+     m.check(&db, "frozen over the partitions, snapshot built");
+     held(&db, 0);

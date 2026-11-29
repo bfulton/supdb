@@ -1,0 +1,17 @@
+diff --git a/src/db.rs b/src/db.rs
+index 5109e628..50d41465 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -67209,6 +67209,12 @@ impl Maint {
+             // (`Db::hold_merge_start`): its inputs are named already. In
+             // a store that was crashed the hold stands (`Life::held`).
+             while held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_START != 0 {
++                // PROBE (flake-hunt-1): the thread kept between its read of
++                // the hold and its look at the store's death, as a thread
++                // off its core there is.
++                if std::env::var_os("PROBE_HOLD_GAP").is_some() {
++                    std::thread::sleep(std::time::Duration::from_millis(200));
++                }
+                 held.life.held();
+                 std::thread::park_timeout(MAINT_LAND_POLL);
+             }

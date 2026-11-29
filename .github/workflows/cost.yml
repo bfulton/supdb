@@ -20,6 +20,9 @@ on:
         required: false
         default: ''
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -28,8 +31,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
       # The toolchain rust-toolchain.toml names, the one the local gate runs
       # under; no workflow names a version or a channel of its own.
@@ -43,15 +47,9 @@ jobs:
         run: sh bench/scripts/faster.sh
       - name: valgrind
         run: sh scripts/apt.sh valgrind
-      # `workspace -> target`, the target a path inside its workspace: see
-      # ci.yml's `test` job. The key every job that builds the suite's binary
-      # shares (ci.yml's `quick` job): the probes build on the binary's
-      # dependencies, RocksDB's among them, which the key restores, and
-      # what they build beside it is the job's own each run.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: bench -> target
-          shared-key: bench
+      # No cache of the suite's build: the count and its red input build in
+      # the count's own target at a fixed path (scripts/cost.sh), so a
+      # restored bench/target is read by nothing.
       # The base the person named, or none, which scripts/base.sh reads as
       # the merge-base with main.
       - name: The plain store's cost, by function

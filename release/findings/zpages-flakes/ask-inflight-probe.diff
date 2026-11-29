@@ -1,0 +1,28 @@
+diff --git a/tests/zpages.rs b/tests/zpages.rs
+index 3dafba48..ce7c97af 100644
+--- a/tests/zpages.rs
++++ b/tests/zpages.rs
+@@ -10515,6 +10515,23 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
+         } {
+             std::thread::sleep(std::time::Duration::from_millis(20));
+         }
++        // PROBE: an ask of the files still in flight at the eviction.
++        if std::env::var_os("PROBE_ASK_INFLIGHT").is_some() {
++            use std::os::unix::io::AsRawFd;
++            for f in form_files(&dir) {
++                evict(&f);
++                let (file, at, len) = common::store_place(&f);
++                let h = std::fs::File::open(&file).unwrap();
++                unsafe {
++                    libc::posix_fadvise(
++                        h.as_raw_fd(),
++                        at as libc::off_t,
++                        len as libc::off_t,
++                        libc::POSIX_FADV_WILLNEED,
++                    )
++                };
++            }
++        }
+         for f in form_files(&dir) {
+             evict(&f);
+         }

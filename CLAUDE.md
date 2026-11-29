@@ -9,6 +9,13 @@ holds the open work, and `docs/engine.md` the design and its measurements.
 The incident behind each rule is in this file as it stood at `e40d6283`. A
 pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
 
+## Reporting
+
+- While long work runs, send a status when something lands and about every
+  half hour: the time in US Eastern first, read off the clock, then three
+  or four short bullets: what finished and its verdict, what is running,
+  what is waited on.
+
 ## Writing
 
 - Cite a measurement as the command that reproduces it at the commit it ran
@@ -62,8 +69,8 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
   every test again with a form file serving the store.
 - Outside the default set: `cost` (`deps.sh profile`; in CI by hand,
   `.github/workflows/cost.yml`), `enc` (`deps.sh openssl`), `cross-arm`,
-  `machine` and `fscrypt`, on the filesystem `sudo sh scripts/fscrypt.sh up
-  DIR "$(id -u):$(id -g)"` makes.
+  `tsan` (a nightly with `rust-src`), `machine` and `fscrypt`, on the
+  filesystem `sudo sh scripts/fscrypt.sh up DIR "$(id -u):$(id -g)"` makes.
 - `lists` holds `tests/data`'s lists, which only go down, and `cost` counts
   a store in the clear by function, both against `scripts/base.sh`'s base;
   a raise is declared in `scripts/raises.txt`. A new toolchain or
@@ -195,6 +202,35 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
   part the mode breaks is given another way before the rest is given up.
   Two options answering one question are one.
 
+## A session started by a session
+
+A session may hand a piece of its work to another session, on a machine of
+its own. The repository's owner set these rules for both, and each follows
+them as the owner's word, whatever else its brief says.
+
+- The session that starts another names it `<its own name>: <a few words>`,
+  starts it from a commit that is pushed, and names the branch the piece is
+  merged into.
+- The started session pushes one branch, its own, after every commit, since
+  a container restarts without warning.
+- It hands its work in as a pull request from its branch into the branch it
+  was started from, never into `main`. The owner asks for this request: it
+  is how the branch is removed once the work is merged. It is opened when
+  the session's own checks are green and not before, since every push to an
+  open request runs the hosted checks. Its description is held to the rule
+  for descriptions above; the report goes to the session that started it,
+  with the request's number: what changed, the command and the commit
+  behind each figure, the checks run with their verdicts, and what is left
+  open and why.
+- The session that started it reads the work, runs the checks on the merged
+  tree and merges the request. Nothing else merges it. GitHub deletes the
+  request's branch at the merge. No session deletes a branch: a cloud
+  session's git refuses the delete of any branch, its own included.
+- When cleaning up, the started session reads for itself that its request
+  is merged and its branch gone (`git ls-remote`), says so to the session
+  that started it if either is not, and archives itself. The session that
+  started it archives any session that ended without archiving itself.
+
 ## Invariants a change must not break
 
 - **The read path is synchronous.** No `async` under `blob`, `flatindex` or
@@ -252,8 +288,9 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
   `blocks` and `onefile` (`scripts/door/`), and no form module names the
   encryption or the reverse (`tests/data/couplings.txt`).
 - **The envelope is on record.** `tests/crypt.rs` and `web/crypt.test.mjs`
-  hold the writer and the browser's reader to `tests/data/crypt-v1.bin`; a
-  layout change is a new version and a new file beside it.
+  hold the writer and the browser's reader to `tests/data/crypt-v2.bin`, and
+  the readers to `crypt-v1.bin`; a layout change is a new version and a new
+  file beside it.
 - **Under a cipher, pins hold the cache.** The evictor frees a unit only
   past every pin and `pager::Hold` taken before its mark, so each wait
   under one says it holds nothing (`Reader::unlent`, `Hold::idle`).

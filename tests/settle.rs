@@ -765,8 +765,8 @@ fn a_sparse_forms_cuts_are_resolved_again_across_its_partitions_rewrite() {
 /// bytes touches no block now, and the scan answers the key.
 #[test]
 fn a_snapshot_over_the_empty_key_alone_is_sought_at_a_partitions_fence() {
-    for runs in [false, true] {
-        let dir = scratch(&format!("empty-key-alone-{runs}"));
+    {
+        let dir = scratch("empty-key-alone");
         let mut db = Db::create(
             &dir,
             Options {
@@ -776,7 +776,6 @@ fn a_snapshot_over_the_empty_key_alone_is_sought_at_a_partitions_fence() {
                 publish_in_background: false,
                 upkeep: Upkeep::Inline,
                 scan_block_cache: true,
-                snapshot_runs: runs,
                 ..common::options()
             },
         )
@@ -790,26 +789,27 @@ fn a_snapshot_over_the_empty_key_alone_is_sought_at_a_partitions_fence() {
         db.settle().unwrap();
         assert!(
             partition_fences(&dir).len() > 1,
-            "the shape needs a fence to seek in the snapshot (runs {runs})"
+            "the shape needs a fence to seek in the snapshot"
         );
         // The empty key alone in the live table: the snapshot over it
         // holds one key of no bytes.
         db.append(b"", b"e");
         db.commit().unwrap();
         let got = scan_model(&db);
-        assert_eq!(got.len(), 301, "runs {runs}: every key and the empty one");
-        assert_eq!(got.get(&b""[..]), Some(&vec![b"e".to_vec()]), "runs {runs}");
+        assert_eq!(got.len(), 301, "every key and the empty one");
+        assert_eq!(
+            got.get(&b""[..]),
+            Some(&vec![b"e".to_vec()]),
+            "the empty key"
+        );
         let r = db.reader().unwrap();
         let mut seen = Vec::new();
         r.scan(b"", 3, kv(&mut |k, _| seen.push(k.to_vec())))
             .unwrap();
-        assert_eq!(
-            seen[0], b"",
-            "runs {runs}: the handle's scan starts at the empty key"
-        );
+        assert_eq!(seen[0], b"", "the handle's scan starts at the empty key");
         let mut n = 0;
         db.read_all(b"", vf(&mut |_| n += 1)).unwrap();
-        assert_eq!(n, 1, "runs {runs}: the point read");
+        assert_eq!(n, 1, "the point read");
         drop(r);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1051,53 +1051,48 @@ fn the_fills_build_only_while_the_refaults_hold_still() {
 }
 
 /// What closes the fills' room is the group refaulting past the line the
-/// controller's pressure term is drawn at, not a refault
-/// (`Options::forms_settle_room_pressure`): at a rate under the line the
-/// fills build, and past it they build nothing; with the option off any
-/// rate past zero closes the room, the shape before. The rate is the
-/// seam's; the platform's readings go through `refaults_moved`, which the
-/// engine's own test holds.
+/// controller's pressure term is drawn at, not a refault: at a rate under
+/// the line the fills build, and past it they build nothing. The rate is
+/// the seam's; the platform's readings go through `refaults_moved`, which
+/// the engine's own test holds.
 #[test]
 fn the_fills_room_is_closed_by_pressure_and_not_by_a_refault() {
-    for (case, pressure) in [("pressure", true), ("still", false)] {
-        let dir = scratch(&format!("settle-room-{case}"));
-        let inject = std::sync::Arc::new(supdb::ZInject::new());
-        inject.set_refault_rate(100.0);
-        inject.set_budget(1 << 50);
-        let mut db = Db::create(
-            &dir,
-            Options {
-                seal_bytes: 1 << 20,
-                partition_bytes: Some(64 << 10),
-                partition_on_flush: true,
-                publish_in_background: false,
-                upkeep: Upkeep::Inline,
-                scan_block_cache: true,
-                forms_settle_every: true,
-                forms_settle_builds: true,
-                forms_settle_room_pressure: pressure,
-                scan_cache_bytes: 1 << 30,
-                zpages_inject: Some(inject.clone()),
-                ..common::options()
-            },
-        )
-        .unwrap();
-        let value = [b'v'; 100];
-        let keys: Vec<Vec<u8>> = (0..2000).map(|i| format!("k{i:05}").into_bytes()).collect();
-        let mut want = std::collections::BTreeMap::new();
-        for k in &keys {
-            db.put(k, &value);
-            want.insert(k.clone(), vec![value.to_vec()]);
-        }
-        db.commit().unwrap();
-        db.flush().unwrap();
-        db.settle().unwrap();
-        for (lo, _) in &partition_fences(&dir) {
-            db.scan(lo, 1, kv(&mut |_, _| {})).unwrap();
-        }
-        let stretch = |db: &mut Db,
-                       want: &mut std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>>,
-                       at: usize| {
+    let dir = scratch("settle-room-pressure");
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    inject.set_refault_rate(100.0);
+    inject.set_budget(1 << 50);
+    let mut db = Db::create(
+        &dir,
+        Options {
+            seal_bytes: 1 << 20,
+            partition_bytes: Some(64 << 10),
+            partition_on_flush: true,
+            publish_in_background: false,
+            upkeep: Upkeep::Inline,
+            scan_block_cache: true,
+            forms_settle_every: true,
+            forms_settle_builds: true,
+            scan_cache_bytes: 1 << 30,
+            zpages_inject: Some(inject.clone()),
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let value = [b'v'; 100];
+    let keys: Vec<Vec<u8>> = (0..2000).map(|i| format!("k{i:05}").into_bytes()).collect();
+    let mut want = std::collections::BTreeMap::new();
+    for k in &keys {
+        db.put(k, &value);
+        want.insert(k.clone(), vec![value.to_vec()]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    for (lo, _) in &partition_fences(&dir) {
+        db.scan(lo, 1, kv(&mut |_, _| {})).unwrap();
+    }
+    let stretch =
+        |db: &mut Db, want: &mut std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>>, at: usize| {
             for round in 0..10usize {
                 for i in 0..3usize {
                     let k = &keys[(round * 191 + i * 613 + at) % keys.len()];
@@ -1107,35 +1102,26 @@ fn the_fills_room_is_closed_by_pressure_and_not_by_a_refault() {
                 db.commit().unwrap();
             }
         };
-        // A hundred refaults a second, under the line.
-        stretch(&mut db, &mut want, 300);
-        let built = db.settle_built();
-        assert_eq!(
-            built > 0,
-            pressure,
-            "{case}: a rate under the pressure line, {built} built"
-        );
-        let refused = db.settle_refusals();
-        assert_eq!(
-            refused[2] > 0,
-            !pressure,
-            "{case}: commits refused for want of room: {refused:?}"
-        );
-        // Past the line: nothing more under either.
-        inject.set_refault_rate(300.0);
-        stretch(&mut db, &mut want, 900);
-        assert_eq!(db.settle_built(), built, "{case}: past the line, no build");
-        assert!(
-            db.settle_refusals()[2] > refused[2],
-            "{case}: and the commits counted as refused for room"
-        );
-        assert!(
-            scan_model(&db) == want,
-            "{case}: the scan answers every write"
-        );
-        drop(db);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+    // A hundred refaults a second, under the line.
+    stretch(&mut db, &mut want, 300);
+    let built = db.settle_built();
+    assert!(built > 0, "a rate under the pressure line, {built} built");
+    let refused = db.settle_refusals();
+    assert_eq!(
+        refused[2], 0,
+        "commits refused for want of room: {refused:?}"
+    );
+    // Past the line: nothing more.
+    inject.set_refault_rate(300.0);
+    stretch(&mut db, &mut want, 900);
+    assert_eq!(db.settle_built(), built, "past the line, no build");
+    assert!(
+        db.settle_refusals()[2] > refused[2],
+        "and the commits counted as refused for room"
+    );
+    assert!(scan_model(&db) == want, "the scan answers every write");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The fills list every form they build, for the shed that takes the
@@ -1212,48 +1198,44 @@ fn the_list_of_the_fills_forms_is_bounded_by_the_stores_blocks() {
 /// bound the commit's own fill builds a form for every overlaid block that
 /// holds none, so the pass that shed them built each again, from the
 /// sources: a shed the same pass undoes, and a second build of every form
-/// it took. There is no shed there (`Options::forms_settle_sheds_unbound`
-/// off); the arm sheds, and its fill builds what it shed again.
+/// it took. There is no shed there.
 #[test]
 fn the_fills_forms_are_not_shed_for_a_fill_that_builds_them_again() {
-    for sheds in [false, true] {
-        let dir = scratch(&format!("settle-shed-unbound-{sheds}"));
-        let inject = std::sync::Arc::new(supdb::ZInject::new());
-        inject.set_refault_rate(0.0);
-        inject.set_budget(1 << 50);
-        let mut db = Db::create(
-            &dir,
-            Options {
-                seal_bytes: 1 << 20,
-                partition_bytes: Some(64 << 10),
-                partition_on_flush: true,
-                publish_in_background: false,
-                upkeep: Upkeep::Inline,
-                scan_block_cache: true,
-                forms_settle_every: true,
-                forms_settle_builds: true,
-                forms_settle_sheds_unbound: sheds,
-                zpages_inject: Some(inject.clone()),
-                ..common::options()
-            },
-        )
-        .unwrap();
-        let value = [b'v'; 100];
-        let keys: Vec<Vec<u8>> = (0..2000).map(|i| format!("k{i:05}").into_bytes()).collect();
-        let mut want = std::collections::BTreeMap::new();
-        for k in &keys {
-            db.put(k, &value);
-            want.insert(k.clone(), vec![value.to_vec()]);
-        }
-        db.commit().unwrap();
-        db.flush().unwrap();
-        db.settle().unwrap();
-        for (lo, _) in &partition_fences(&dir) {
-            db.scan(lo, 1, kv(&mut |_, _| {})).unwrap();
-        }
-        let stretch = |db: &mut Db,
-                       want: &mut std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>>,
-                       at: usize| {
+    let dir = scratch("settle-shed-unbound");
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    inject.set_refault_rate(0.0);
+    inject.set_budget(1 << 50);
+    let mut db = Db::create(
+        &dir,
+        Options {
+            seal_bytes: 1 << 20,
+            partition_bytes: Some(64 << 10),
+            partition_on_flush: true,
+            publish_in_background: false,
+            upkeep: Upkeep::Inline,
+            scan_block_cache: true,
+            forms_settle_every: true,
+            forms_settle_builds: true,
+            zpages_inject: Some(inject.clone()),
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let value = [b'v'; 100];
+    let keys: Vec<Vec<u8>> = (0..2000).map(|i| format!("k{i:05}").into_bytes()).collect();
+    let mut want = std::collections::BTreeMap::new();
+    for k in &keys {
+        db.put(k, &value);
+        want.insert(k.clone(), vec![value.to_vec()]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    for (lo, _) in &partition_fences(&dir) {
+        db.scan(lo, 1, kv(&mut |_, _| {})).unwrap();
+    }
+    let stretch =
+        |db: &mut Db, want: &mut std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>>, at: usize| {
             for round in 0..10usize {
                 for i in 0..3usize {
                     let k = &keys[(round * 191 + i * 613 + at) % keys.len()];
@@ -1263,51 +1245,33 @@ fn the_fills_forms_are_not_shed_for_a_fill_that_builds_them_again() {
                 db.commit().unwrap();
             }
         };
-        // Quiet and room: the stretch's blocks built by the fills, unwalked.
-        stretch(&mut db, &mut want, 900);
-        let built = db.settle_built();
-        assert!(built > 0, "room, builds ({sheds})");
-        assert_eq!(db.settle_shed(), 0);
-        // Refaulting: the room goes at the next fill.
-        inject.set_refault_rate(1000.0);
-        stretch(&mut db, &mut want, 1500);
-        let shed = db.settle_shed();
-        if sheds {
-            assert!(shed > 0, "the arm sheds the unwalked forms");
-        } else {
-            assert_eq!(shed, 0, "no shed for a fill that builds the forms again");
-            assert!(
-                db.settle_sheds_declined() > 0,
-                "the room went and was seen to"
-            );
-        }
-        // Quiet again, and the first stretch's keys written once more: the
-        // forms kept are patched, and the forms shed are built a second
-        // time, block for block.
-        inject.set_refault_rate(0.0);
-        stretch(&mut db, &mut want, 900);
-        let again = db.settle_built() - built;
-        if sheds {
-            assert_eq!(shed, built, "every form of the first stretch was shed");
-            assert!(
-                again >= shed,
-                "the shed forms built again: {again} since for {shed} shed"
-            );
-        } else {
-            // The blocks the refaulting stretch wrote into and nothing
-            // formed are built now; the first stretch's are not.
-            assert!(
-                again < built,
-                "the forms kept, none of them built twice: {again} since, {built} before"
-            );
-        }
-        assert!(
-            scan_model(&db) == want,
-            "the scan answers every write ({sheds})"
-        );
-        drop(db);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+    // Quiet and room: the stretch's blocks built by the fills, unwalked.
+    stretch(&mut db, &mut want, 900);
+    let built = db.settle_built();
+    assert!(built > 0, "room, builds");
+    assert_eq!(db.settle_shed(), 0);
+    // Refaulting: the room goes at the next fill.
+    inject.set_refault_rate(1000.0);
+    stretch(&mut db, &mut want, 1500);
+    let shed = db.settle_shed();
+    assert_eq!(shed, 0, "no shed for a fill that builds the forms again");
+    assert!(
+        db.settle_sheds_declined() > 0,
+        "the room went and was seen to"
+    );
+    // Quiet again, and the first stretch's keys written once more: the
+    // forms kept are patched. The blocks the refaulting stretch wrote into
+    // and nothing formed are built now; the first stretch's are not.
+    inject.set_refault_rate(0.0);
+    stretch(&mut db, &mut want, 900);
+    let again = db.settle_built() - built;
+    assert!(
+        again < built,
+        "the forms kept, none of them built twice: {again} since, {built} before"
+    );
+    assert!(scan_model(&db) == want, "the scan answers every write");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A settle resolves each of a batch's keys to its block by a seek over
@@ -1538,8 +1502,8 @@ fn a_patch_by_its_rank_asks_for_its_lines_by_the_cut() {
 
 /// A copy built over a block's records by updates alone claims its entries
 /// are the records, entry `i` the block's record `lo + i`, and a settle's
-/// patch takes the entry by the key's rank where the claim stands
-/// (`Options::copy_start_at_rank`). The claim was a flag, and the table is
+/// patch takes the entry by the key's rank where the claim stands. The
+/// claim was a flag, and the table is
 /// carried across a merge that rewrites the partition over the same blocks
 /// with its copies: a key written into the block and left to the backlog,
 /// sealed and folded in by the merge, is a record at the rank it lands at,
@@ -1664,7 +1628,7 @@ fn claim_across_rewrite(name: &str, part: usize, key: impl Fn(usize) -> Vec<u8>)
     let (_, _, copies, _) = db.block_cache_kinds();
     assert!(copies >= 1, "the block is a copy: {copies}");
     // A commit after the scan, which files its batch as the first commit
-    // after a scan does (`Options::upkeep_settle_after_scans`), so that the
+    // after a scan does, so that the
     // batch after it is left to the backlog bound.
     db.put(b"zz-elsewhere", b"elsewhere");
     want.insert(b"zz-elsewhere".to_vec(), vec![b"elsewhere".to_vec()]);
@@ -1765,8 +1729,8 @@ fn appended(dir: &std::path::Path, n: usize, background: bool, o: Options) -> (D
 }
 
 /// A settle's patch of a copy appends a key above the copy's last entry on
-/// one compare with that entry (`Options::settle_append_last`), where it
-/// searched the copy's keys for the place: every key inserted past a
+/// one compare with that entry, where it searched the copy's keys for
+/// the place: every key inserted past a
 /// store's end lands so, in the copy its last block is held as. A key
 /// below the last entry is searched for as before, and lands in its
 /// place.
@@ -1775,14 +1739,13 @@ fn a_key_past_a_copys_last_entry_is_appended_without_a_search() {
     // And under the copy as one stream of fixed-size records
     // (`Options::copy_packed`), which this store's blocks are: a key
     // appended finds the three buffers.
-    for (on, packed) in [(true, false), (false, false), (true, true)] {
-        let dir = scratch(&format!("append-last-{on}-{packed}"));
+    for packed in [false, true] {
+        let dir = scratch(&format!("append-last-true-{packed}"));
         let (mut db, keys) = appended(
             &dir,
             1000,
             false,
             Options {
-                settle_append_last: on,
                 copy_packed: packed,
                 ..common::options()
             },
@@ -1807,9 +1770,9 @@ fn a_key_past_a_copys_last_entry_is_appended_without_a_search() {
             }
             db.commit().unwrap();
         }
-        assert!(scan_model(&db) == want, "{on}: after the rewrites");
+        assert!(scan_model(&db) == want, "{packed}: after the rewrites");
         let (_, _, copies, _) = db.block_cache_kinds();
-        assert!(copies >= 1, "{on}: the last block is held as a copy");
+        assert!(copies >= 1, "{packed}: the last block is held as a copy");
         // Keys past the store's end, each above the one before. The last
         // block is a sparse form for the first few and a copy from there:
         // every insert that finds no sparse form left is a copy's.
@@ -1824,19 +1787,17 @@ fn a_key_past_a_copys_last_entry_is_appended_without_a_search() {
             db.commit().unwrap();
             assert!(
                 scan_list(&db) == want.clone().into_iter().collect::<Vec<_>>(),
-                "{on}: after insert {i} past the end, every key in its place"
+                "{packed}: after insert {i} past the end, every key in its place"
             );
             let appended = db.settle_short()[1] - before;
-            if !on {
-                assert_eq!(appended, 0, "insert {i} searched for with the option off");
-            } else if copy {
+            if copy {
                 assert_eq!(appended, 1, "insert {i} past a copy's end, on one compare");
             }
             into_a_copy += usize::from(copy);
         }
         assert!(
             into_a_copy >= 8,
-            "{on}: the last block was a copy for most of the inserts: {into_a_copy}"
+            "{packed}: the last block was a copy for most of the inserts: {into_a_copy}"
         );
         // A key inside the copy, below its last entry: searched for, and
         // in its place.
@@ -1848,38 +1809,37 @@ fn a_key_past_a_copys_last_entry_is_appended_without_a_search() {
         db.commit().unwrap();
         assert!(
             scan_list(&db) == want.clone().into_iter().collect::<Vec<_>>(),
-            "{on}: a key inside the copy, in its place"
+            "{packed}: a key inside the copy, in its place"
         );
         assert_eq!(
             db.settle_short()[1],
             before,
-            "{on}: a key below the last entry is not appended"
+            "{packed}: a key below the last entry is not appended"
         );
         db.flush().unwrap();
         db.settle().unwrap();
-        assert!(scan_model(&db) == want, "{on}: and after the flush");
+        assert!(scan_model(&db) == want, "{packed}: and after the flush");
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
 /// A settle's patch takes a key's run from the key's own chain where no
-/// older source can hold the key (`Options::settle_lone_chain`): a plain
+/// older source can hold the key: a plain
 /// insert of a key the partition has no record of, with no piece over the
 /// partition and no table frozen. A key the partition holds, a key under
 /// a piece and a key under a frozen table keep the walk of the sources,
 /// which is what finds their older values.
 #[test]
 fn a_key_only_its_chain_holds_takes_its_run_from_the_chain() {
-    for on in [true, false] {
+    {
         // No piece and no frozen table.
-        let dir = scratch(&format!("lone-chain-{on}"));
+        let dir = scratch("lone-chain-true");
         let (mut db, keys) = appended(
             &dir,
             1000,
             false,
             Options {
-                settle_lone_chain: on,
                 ..common::options()
             },
         );
@@ -1893,7 +1853,7 @@ fn a_key_only_its_chain_holds_takes_its_run_from_the_chain() {
                 db.scan(lo, 1, kv(&mut |_, _| {})).unwrap();
             }
         };
-        assert!(scan_model(&db) == want, "{on}: the store as loaded");
+        assert!(scan_model(&db) == want, "the store as loaded");
         let lone = |db: &Db| db.settle_short()[0];
         // A form for the block the keys below fall in, which a patch
         // needs to have something to patch: one of its keys given a second
@@ -1904,11 +1864,8 @@ fn a_key_only_its_chain_holds_takes_its_run_from_the_chain() {
         db.append(&keys[505], b"again");
         want.get_mut(&keys[505]).unwrap().push(b"again".to_vec());
         db.commit().unwrap();
-        assert!(
-            scan_model(&db) == want,
-            "{on}: a key of the block written again"
-        );
-        assert_eq!(lone(&db), 0, "{on}: a key the partition holds is not lone");
+        assert!(scan_model(&db) == want, "a key of the block written again");
+        assert_eq!(lone(&db), 0, "a key the partition holds is not lone");
         // A key the store has never held, and a second value for it.
         let fresh = b"k00500x".to_vec();
         for (i, v) in [b"one".to_vec(), b"two".to_vec()].into_iter().enumerate() {
@@ -1917,13 +1874,9 @@ fn a_key_only_its_chain_holds_takes_its_run_from_the_chain() {
             db.append(&fresh, &v);
             want.entry(fresh.clone()).or_default().push(v);
             db.commit().unwrap();
-            assert!(scan_model(&db) == want, "{on}: value {i} of a fresh key");
+            assert!(scan_model(&db) == want, "value {i} of a fresh key");
             let took = lone(&db) - before;
-            if on {
-                assert_eq!(took, 1, "value {i} of a fresh key came from its chain");
-            } else {
-                assert_eq!(took, 0, "the sources walked with the option off");
-            }
+            assert_eq!(took, 1, "value {i} of a fresh key came from its chain");
         }
         // A second value for a key the partition holds: the partition's
         // value is the run's first, and the chain alone would lose it.
@@ -1932,38 +1885,30 @@ fn a_key_only_its_chain_holds_takes_its_run_from_the_chain() {
         db.append(&keys[510], b"more");
         want.get_mut(&keys[510]).unwrap().push(b"more".to_vec());
         db.commit().unwrap();
-        assert!(
-            scan_model(&db) == want,
-            "{on}: a second value for a sealed key"
-        );
-        assert_eq!(
-            lone(&db),
-            before,
-            "{on}: a key the partition holds is not lone"
-        );
+        assert!(scan_model(&db) == want, "a second value for a sealed key");
+        assert_eq!(lone(&db), before, "a key the partition holds is not lone");
         // A fresh key written by a put: its tombstone masks, as before.
         let before = lone(&db);
         near(&db);
         db.put(b"k00507x", b"put");
         want.insert(b"k00507x".to_vec(), vec![b"put".to_vec()]);
         db.commit().unwrap();
-        assert!(scan_model(&db) == want, "{on}: a fresh key put");
-        assert_eq!(lone(&db), before, "{on}: a masked key is the masked path's");
+        assert!(scan_model(&db) == want, "a fresh key put");
+        assert_eq!(lone(&db), before, "a masked key is the masked path's");
         db.flush().unwrap();
         db.settle().unwrap();
-        assert!(scan_model(&db) == want, "{on}: and after the flush");
+        assert!(scan_model(&db) == want, "and after the flush");
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
 
         // Under a piece: a key sealed into a level-0 piece and written
         // again holds its first value in the piece.
-        let dir = scratch(&format!("lone-chain-piece-{on}"));
+        let dir = scratch("lone-chain-piece-true");
         let (mut db, keys) = appended(
             &dir,
             1000,
             false,
             Options {
-                settle_lone_chain: on,
                 ..common::options()
             },
         );
@@ -1981,15 +1926,12 @@ fn a_key_only_its_chain_holds_takes_its_run_from_the_chain() {
             db.segments() > partition_fences(&dir).len(),
             "a piece stands"
         );
-        assert!(scan_model(&db) == want, "{on}: with the piece standing");
+        assert!(scan_model(&db) == want, "with the piece standing");
         db.scan(b"k00690", 20, kv(&mut |_, _| {})).unwrap();
         db.put(&keys[705], b"rewritten");
         want.insert(keys[705].clone(), vec![b"rewritten".to_vec()]);
         db.commit().unwrap();
-        assert!(
-            scan_model(&db) == want,
-            "{on}: a key of the block rewritten"
-        );
+        assert!(scan_model(&db) == want, "a key of the block rewritten");
         let before = lone(&db);
         db.scan(b"k00690", 20, kv(&mut |_, _| {})).unwrap();
         db.append(&under, b"in the table");
@@ -1997,21 +1939,20 @@ fn a_key_only_its_chain_holds_takes_its_run_from_the_chain() {
         db.commit().unwrap();
         assert!(
             scan_model(&db) == want,
-            "{on}: a key a piece holds, written again"
+            "a key a piece holds, written again"
         );
-        assert_eq!(lone(&db), before, "{on}: a key under a piece is not lone");
+        assert_eq!(lone(&db), before, "a key under a piece is not lone");
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
 
         // Under a frozen table: a key in a table a held seal keeps frozen,
         // written again into the live one.
-        let dir = scratch(&format!("lone-chain-frozen-{on}"));
+        let dir = scratch("lone-chain-frozen-true");
         let (mut db, keys) = appended(
             &dir,
             1000,
             true,
             Options {
-                settle_lone_chain: on,
                 ..common::options()
             },
         );
@@ -2019,7 +1960,7 @@ fn a_key_only_its_chain_holds_takes_its_run_from_the_chain() {
             .iter()
             .map(|k| (k.clone(), vec![vec![b'v'; 100]]))
             .collect();
-        assert!(scan_model(&db) == want, "{on}: the store as loaded");
+        assert!(scan_model(&db) == want, "the store as loaded");
         let held = b"k00800x".to_vec();
         db.hold_seal_landing(true);
         db.append(&held, b"frozen");
@@ -2027,15 +1968,12 @@ fn a_key_only_its_chain_holds_takes_its_run_from_the_chain() {
         db.commit().unwrap();
         db.seal().unwrap();
         assert_eq!(db.frozen_tables(), 1, "the seal's table is frozen");
-        assert!(scan_model(&db) == want, "{on}: with the table frozen");
+        assert!(scan_model(&db) == want, "with the table frozen");
         db.scan(b"k00790", 20, kv(&mut |_, _| {})).unwrap();
         db.put(&keys[805], b"rewritten");
         want.insert(keys[805].clone(), vec![b"rewritten".to_vec()]);
         db.commit().unwrap();
-        assert!(
-            scan_model(&db) == want,
-            "{on}: a key of the block rewritten"
-        );
+        assert!(scan_model(&db) == want, "a key of the block rewritten");
         let before = lone(&db);
         db.scan(b"k00790", 20, kv(&mut |_, _| {})).unwrap();
         db.append(&held, b"live");
@@ -2043,19 +1981,12 @@ fn a_key_only_its_chain_holds_takes_its_run_from_the_chain() {
         db.commit().unwrap();
         assert!(
             scan_model(&db) == want,
-            "{on}: a key a frozen table holds, written again"
+            "a key a frozen table holds, written again"
         );
-        assert_eq!(
-            lone(&db),
-            before,
-            "{on}: a key under a frozen table is not lone"
-        );
+        assert_eq!(lone(&db), before, "a key under a frozen table is not lone");
         db.hold_seal_landing(false);
         db.settle().unwrap();
-        assert!(
-            scan_model(&db) == want,
-            "{on}: and once the seal has landed"
-        );
+        assert!(scan_model(&db) == want, "and once the seal has landed");
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2117,8 +2048,27 @@ fn copies_of_records(
         inside.len()
     );
     let _ = scan_model(&db);
+    // Seven keys of eight written again, so every partition's block is
+    // dense with them and a copy at this settle, as `copies_of_fixed_records`
+    // writes them. With three of four a partition of twenty keys stood a
+    // light form wherever a form file served (`common::options` under the
+    // stride switch), converted to a copy by the upkeep whenever its pass
+    // came: after a merge's publish, the copy was built over the rewritten
+    // partition and claimed its key sequence where the test read a copy
+    // carried across.
+    let written = |i: usize| !i.is_multiple_of(8);
+    let fences = partition_fences(dir);
+    assert!(
+        fences.iter().all(|(lo, hi)| keys
+            .iter()
+            .enumerate()
+            .filter(|(i, k)| written(*i) && **k >= *lo && hi.as_ref().is_none_or(|h| **k < *h))
+            .count()
+            >= 16),
+        "every partition dense with the keys written again"
+    );
     for (i, k) in keys.iter().enumerate() {
-        if i % 4 != 0 {
+        if written(i) {
             db.put(k, b"updated");
             want.insert(k.clone(), vec![b"updated".to_vec()]);
         }
@@ -2128,8 +2078,10 @@ fn copies_of_records(
     assert_eq!(scan_model(&db), want);
     let (claimed, holds) = db.block_cache_identity();
     assert!(
-        claimed >= 4 && holds == claimed,
-        "copies of their partitions' records: {claimed} claimed, {holds} of their partitions"
+        claimed == fences.len() && holds == claimed,
+        "a copy of its partition's records in every partition: {claimed} claimed, {holds} of \
+         their partitions, {} partitions",
+        fences.len()
     );
     (db, keys, want, inside)
 }
@@ -2257,7 +2209,7 @@ fn a_copys_identity_outlives_a_merge_that_kept_its_partitions_keys() {
             if by_keys { [1, 0] } else { [0, 1] },
             "the scan's start in the copy, at its rank and by a search"
         );
-        // A patch written where it lies (`Options::settle_patch_in_place`)
+        // A patch written where it lies
         // is one at its rank, and is made only where the claim stands; a
         // patch where it does not takes its entry at its rank all the
         // same where one compare proves that entry the key in hand
@@ -2747,7 +2699,7 @@ fn a_copy_of_fixed_size_records_is_one_stream_until_a_write_it_cannot_take() {
         // A block's first patch is staged, into a form of the table's own
         // made from the one a state publishes, and counted at its rank;
         // the second key of the one partition is written into that form
-        // where it lies (`Options::settle_patch_in_place`), in the stream
+        // where it lies, in the stream
         // as in the three buffers.
         let now = db.copy_patches();
         assert_eq!(
@@ -2902,6 +2854,106 @@ fn a_copy_of_fixed_size_records_is_one_stream_until_a_write_it_cannot_take() {
     }
 }
 
+/// A look of the upkeep thread's that lands inside a freeze, between the
+/// freeze's read of where the look stands and its publish, is a look no
+/// further behind than the tables the publish kept for it: the store asks
+/// the upkeep to give nothing up, and the copies are carried across the
+/// merge after. Judged by the position the freeze read before its publish,
+/// the look was two tables behind a list of one, the upkeep thread gave its
+/// forms up at its next step, and every copy was dropped (site 7): one run
+/// in a hundred of the two tests before, which take the same two seals.
+/// And a look that lands after the publish, between the ask's read of the
+/// kept list and its read of the position, asks nothing either: read the
+/// other way round, the position from before the look and the list the
+/// look trimmed made the same ask.
+#[test]
+fn a_look_that_lands_inside_a_freeze_asks_the_upkeep_to_give_nothing_up() {
+    for between_the_reads in [false, true] {
+        let dir = scratch(&format!("look-inside-a-freeze-{between_the_reads}"));
+        let (mut db, keys, mut want, by_part) = copies_of_fixed_records(&dir, common::options());
+        let (p0, n0) = db.block_cache_packed();
+        assert_eq!(n0, by_part.len(), "every partition's block a copy");
+        let abandons = db.upkeep_abandons();
+        let merges_before = db.seal_waits().merges;
+        db.hold_seal_durable(true);
+        // The upkeep is home after the fixture's scan: the passes counted
+        // from here are the rounds' own.
+        let passes = db.upkeep_counts()[0];
+        for round in 0..2u8 {
+            if round == 1 {
+                // The pass the first round's commit lent has ended, and no
+                // pass is in flight or posted: a sixty-write pass is never
+                // cut short and re-posted, so the hold below holds the
+                // second round's pass and no other.
+                let t = std::time::Instant::now();
+                while db.upkeep_counts()[0] == passes {
+                    assert!(
+                        t.elapsed().as_secs() < 60,
+                        "{between_the_reads}: the first round's pass"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                db.look_inside_a_freeze(between_the_reads);
+                db.hold_upkeep_pinned(true);
+            }
+            for k in keys.iter().step_by(5) {
+                db.put(k, &[b'a' + round; 100]);
+                want.insert(k.clone(), vec![vec![b'a' + round; 100]]);
+            }
+            db.commit().unwrap();
+            if round == 1 {
+                // The pass the commit lent pinned its state before the
+                // seal's freeze publishes the next one. Sixty writes wake
+                // nobody (`UPKEEP_WAKE_WRITES`), so the pass begins at the
+                // thread's next poll, and one that pinned after the freeze
+                // found another table live and was skipped: no look came,
+                // and the writer waited out the hold's minute.
+                let t = std::time::Instant::now();
+                while !db.upkeep_holding() {
+                    assert!(
+                        t.elapsed().as_secs() < 60,
+                        "{between_the_reads}: the second round's pass pinned"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                db.hold_upkeep_pinned(false);
+            }
+            db.seal().unwrap();
+        }
+        let both = db.look_inside_a_freeze_held();
+        // Read with the look still held after its trim: nothing of the
+        // upkeep's has moved what the freeze left.
+        let (asked, kept, lives, look) = db.upkeep_abandon_state();
+        db.let_the_look_go();
+        let at = between_the_reads;
+        assert!(
+            both,
+            "{at}: the look and the writer each held: the look moved inside the window"
+        );
+        assert_eq!(
+            (lives - look, kept),
+            (1, 1),
+            "{at}: the look one table behind, and that table kept for it"
+        );
+        assert!(
+            !asked,
+            "{at}: no ask to give the forms up for a current look"
+        );
+        db.hold_seal_durable(false);
+        merged_past(&mut db, merges_before);
+        assert_eq!(db.upkeep_abandons(), abandons, "{at}: nothing given up");
+        assert_eq!(
+            db.block_cache_packed(),
+            (p0, n0),
+            "{at}: the copies carried across the merge; drops by site and refusals {:?}",
+            db.forms_drop_reasons()
+        );
+        assert!(scan_model(&db) == want);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// A packed copy that makes no claim to its ranks -- built over keys the
 /// partition did not hold -- is searched by its records' keys: a scan's
 /// start inside it and a patch of a key it holds find their entry by the
@@ -2979,75 +3031,6 @@ fn a_packed_copy_with_no_claim_to_its_ranks_is_searched_by_its_keys() {
     }
 }
 
-/// Under `forms_pieces_only` a form takes a landed piece's runs folded
-/// in, which reads a copy's three buffers: no copy is packed there, a
-/// block whose every record is of one shape among them.
-#[test]
-fn no_copy_is_packed_where_pieces_are_folded_into_forms() {
-    let dir = scratch("copy-packed-pieces-only");
-    let mut db = Db::create(
-        &dir,
-        Options {
-            seal_bytes: 1 << 20,
-            partition_bytes: Some(4096),
-            partition_on_flush: true,
-            publish_in_background: true,
-            upkeep: Upkeep::Background(1),
-            upkeep_pace_syncs_bp: 0,
-            scan_block_cache: true,
-            l0_trigger: 64,
-            copy_packed: true,
-            forms_pieces_only: true,
-            ..common::options()
-        },
-    )
-    .unwrap();
-    let keys: Vec<Vec<u8>> = (0..300).map(|i| format!("k{i:05}").into_bytes()).collect();
-    let mut want = std::collections::BTreeMap::new();
-    for k in &keys {
-        db.put(k, &[b'v'; 100]);
-        want.insert(k.clone(), vec![vec![b'v'; 100]]);
-    }
-    db.commit().unwrap();
-    db.flush().unwrap();
-    db.settle().unwrap();
-    let _ = scan_model(&db);
-    // A piece over most of every block, and the forms built again over
-    // it: a form is the pieces' fold here, and a block dense with a
-    // piece's keys a copy.
-    let from = vec![keys[40].clone(), keys[150].clone()];
-    let land =
-        |db: &mut Db, want: &mut std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>>, round: u8| {
-            for (i, k) in keys.iter().enumerate() {
-                if i % 4 != round as usize {
-                    db.put(k, &[b'a' + round; 100]);
-                    want.insert(k.clone(), vec![vec![b'a' + round; 100]]);
-                }
-            }
-            db.commit().unwrap();
-            db.seal().unwrap();
-            db.settle().unwrap();
-        };
-    land(&mut db, &mut want, 0);
-    db.drop_forms();
-    answers(&db, &want, &from, "the forms built over a piece");
-    let (packed, copies) = db.block_cache_packed();
-    assert!(
-        copies >= 3,
-        "copies of the pieces' fold: {copies}, kinds {:?}",
-        db.block_cache_kinds()
-    );
-    assert_eq!(packed, 0);
-    assert_eq!(db.copy_packs(), [0, 0]);
-    // A second piece, folded into the copies the first left.
-    land(&mut db, &mut want, 1);
-    answers(&db, &want, &from, "a piece folded into the copies");
-    assert_eq!(db.block_cache_packed().0, 0);
-    assert_eq!(db.copy_packs(), [0, 0]);
-    drop(db);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// A scan through a reader handle, as the model it answers.
 fn scan_model_of(r: &supdb::Reader) -> std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>> {
     let mut m = std::collections::BTreeMap::new();
@@ -3065,19 +3048,19 @@ fn scan_model_of(r: &supdb::Reader) -> std::collections::BTreeMap<Vec<u8>, Vec<V
 }
 
 /// A put over a copy whose entries are its block's records is written
-/// over the run the entry holds, from the key's chain
-/// (`Options::settle_patch_in_place`), where it fits: a value of the
+/// over the run the entry holds, from the key's chain, where it fits: a
+/// value of the
 /// run's length or shorter. Everything else is the staged patch's -- a
 /// longer value, a second value appended, a delete, a put and an append in
 /// one batch, a key the copy does not hold, a copy an insert has taken the
 /// identity of, a form a reader shares -- and every one of them reads
-/// back as it was written under either shape. A copy whose runs the puts
+/// back as it was written. A copy whose runs the puts
 /// shrank past twice its live bytes is dropped for a build, as the staged
 /// patch drops it.
 #[test]
 fn a_put_over_a_copys_own_record_is_written_where_it_lies() {
-    for in_place in [true, false] {
-        let dir = scratch(&format!("settle-in-place-{in_place}"));
+    {
+        let dir = scratch("settle-in-place-true");
         let inject = std::sync::Arc::new(supdb::ZInject::new());
         inject.set_refault_rate(0.0);
         inject.set_budget(1 << 50);
@@ -3092,9 +3075,6 @@ fn a_put_over_a_copys_own_record_is_written_where_it_lies() {
                 scan_block_cache: true,
                 forms_settle_every: true,
                 forms_settle_builds: true,
-                settle_patch_in_place: in_place,
-                // The fill converts, so the count below is the patches' own.
-                settle_converts: false,
                 zpages_inject: Some(inject.clone()),
                 ..common::options()
             },
@@ -3136,27 +3116,27 @@ fn a_put_over_a_copys_own_record_is_written_where_it_lies() {
         // Every key rewritten: the blocks' forms grow dense and the fill
         // makes them copies whose entries are the blocks' records.
         puts(&mut db, &mut want, 1, &[b'a'; 200]);
-        assert!(scan_model(&db) == want, "{in_place}: the rewrite");
+        assert!(scan_model(&db) == want, "the rewrite");
         let (_, _, copies, _) = db.block_cache_kinds();
-        assert!(copies >= 50, "{in_place}: the blocks are copies: {copies}");
-        // Every key again, at the length its run holds.
+        assert!(copies >= 50, "the blocks are copies: {copies}");
+        // Every key again, at the length its run holds. The count read
+        // here and below, `settle_lean().0`, is the patches' own: it moves
+        // only for a put written over the run it replaces, and a
+        // conversion the settle makes counts in `.1` alone, so a settle
+        // that converts and writes nothing in place leaves it where it was.
         let before = db.settle_lean().0;
         puts(&mut db, &mut want, 1, &[b'b'; 200]);
         let placed = db.settle_lean().0 - before;
-        if in_place {
-            assert!(
-                placed >= 3600,
-                "the puts over the copies in place: {placed}"
-            );
-        } else {
-            assert_eq!(db.settle_lean().0, 0, "every patch staged");
-        }
-        assert!(scan_model(&db) == want, "{in_place}: the puts in place");
+        assert!(
+            placed >= 3600,
+            "the puts over the copies in place: {placed}"
+        );
+        assert!(scan_model(&db) == want, "the puts in place");
         // A reader's handle shares the forms it is published: a shared
         // form is cloned before it is written, never written where the
         // handle reads it.
         let r = db.reader().unwrap();
-        assert!(scan_model_of(&r) == want, "{in_place}: the handle's scan");
+        assert!(scan_model_of(&r) == want, "the handle's scan");
         for round in 0..3u8 {
             near(&mut db);
             for i in (round as usize..keys.len()).step_by(7) {
@@ -3164,14 +3144,8 @@ fn a_put_over_a_copys_own_record_is_written_where_it_lies() {
                 want.insert(keys[i].clone(), vec![vec![b'h' + round; 200]]);
             }
             db.commit().unwrap();
-            assert!(
-                scan_model_of(&r) == want,
-                "{in_place}: the handle, round {round}"
-            );
-            assert!(
-                scan_model(&db) == want,
-                "{in_place}: the writer, round {round}"
-            );
+            assert!(scan_model_of(&r) == want, "the handle, round {round}");
+            assert!(scan_model(&db) == want, "the writer, round {round}");
         }
         drop(r);
         // With the handle gone a block's form is the writer's alone again
@@ -3185,17 +3159,15 @@ fn a_put_over_a_copys_own_record_is_written_where_it_lies() {
             want.insert(keys[i].clone(), vec![vec![b'z'; 200]]);
         }
         db.commit().unwrap();
-        if in_place {
-            assert!(
-                db.settle_lean().0 - before >= 500,
-                "puts in place once the handle is gone: {}",
-                db.settle_lean().0 - before
-            );
-        }
+        assert!(
+            db.settle_lean().0 - before >= 500,
+            "puts in place once the handle is gone: {}",
+            db.settle_lean().0 - before
+        );
         let r = db.reader().unwrap();
         assert!(
             scan_model_of(&r) == want,
-            "{in_place}: a handle claimed after the patches"
+            "a handle claimed after the patches"
         );
         drop(r);
         // A sealed table takes the chains with it: the copies stand, each
@@ -3209,7 +3181,7 @@ fn a_put_over_a_copys_own_record_is_written_where_it_lies() {
         let (claimed, holds) = db.block_cache_identity();
         assert!(
             claimed >= 50 && holds == claimed,
-            "{in_place}: the copies are their partitions' records across the seal: {claimed}, {holds}"
+            "the copies are their partitions' records across the seal: {claimed}, {holds}"
         );
         let before = db.settle_lean().0;
         near(&mut db);
@@ -3226,44 +3198,36 @@ fn a_put_over_a_copys_own_record_is_written_where_it_lies() {
         assert_eq!(
             db.settle_lean().0,
             before,
-            "{in_place}: an append over a sealed value and a second delete are staged"
+            "an append over a sealed value and a second delete are staged"
         );
-        assert!(
-            scan_model(&db) == want,
-            "{in_place}: the appends and the deletes"
-        );
+        assert!(scan_model(&db) == want, "the appends and the deletes");
         near(&mut db);
         for i in (4..keys.len()).step_by(9) {
             db.put(&keys[i], &[b'r'; 200]);
             want.insert(keys[i].clone(), vec![vec![b'r'; 200]]);
         }
         db.commit().unwrap();
-        assert!(
-            scan_model(&db) == want,
-            "{in_place}: the deleted keys put again"
-        );
+        assert!(scan_model(&db) == want, "the deleted keys put again");
         // Shorter values fit the runs they replace; the copies keep their
         // bytes until the dead ones outweigh the live, and those blocks
         // are then dropped and built again at what they hold.
         let built = db.blocks_built().1;
         let before = db.settle_lean().0;
         puts(&mut db, &mut want, 1, &[b'c'; 20]);
-        if in_place {
-            // In place until a copy's dead bytes outweigh its live ones,
-            // some forty keys into a block of sixty-four; the rest of the
-            // block's keys find no form.
-            let placed = db.settle_lean().0 - before;
-            assert!(
-                (1500..3000).contains(&placed),
-                "the shorter puts in place until their copies are dropped: {placed}"
-            );
-        }
-        assert!(scan_model(&db) == want, "{in_place}: the shorter values");
+        // In place until a copy's dead bytes outweigh its live ones,
+        // some forty keys into a block of sixty-four; the rest of the
+        // block's keys find no form.
+        let placed = db.settle_lean().0 - before;
+        assert!(
+            (1500..3000).contains(&placed),
+            "the shorter puts in place until their copies are dropped: {placed}"
+        );
+        assert!(scan_model(&db) == want, "the shorter values");
         // Each such copy was dropped, and the fill built its block again.
         let rebuilt = db.blocks_built().1 - built;
         assert!(
             rebuilt >= 50,
-            "{in_place}: the copies past twice their live bytes were dropped and built again: {rebuilt}"
+            "the copies past twice their live bytes were dropped and built again: {rebuilt}"
         );
         // A longer value than the run it would replace is staged, and so
         // is each of these: none is written in place.
@@ -3303,55 +3267,30 @@ fn a_put_over_a_copys_own_record_is_written_where_it_lies() {
         assert_eq!(
             db.settle_lean().0,
             before,
-            "{in_place}: a longer value, an append, a delete, two values and an insert are staged"
+            "a longer value, an append, a delete, two values and an insert are staged"
         );
-        assert!(scan_model(&db) == want, "{in_place}: the staged shapes");
+        assert!(scan_model(&db) == want, "the staged shapes");
         // Puts again, of the first length: in place where a copy still
         // holds its block's records and the run fits, staged elsewhere,
         // and right either way.
         puts(&mut db, &mut want, 3, &[b'g'; 20]);
-        assert!(
-            scan_model(&db) == want,
-            "{in_place}: puts over what the shapes left"
-        );
+        assert!(scan_model(&db) == want, "puts over what the shapes left");
         db.flush().unwrap();
         db.settle().unwrap();
-        assert!(scan_model(&db) == want, "{in_place}: and after the flush");
+        assert!(scan_model(&db) == want, "and after the flush");
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
-/// The settle's four lean shapes are the engine's: the tests above name
-/// each option on both sides, so nothing else holds what a store that
-/// names none of them gets.
-#[test]
-fn the_settles_lean_shapes_are_the_engines_defaults() {
-    let o = Options::default();
-    assert!(
-        o.settle_gathers,
-        "the resolve reads its batch from the sorted records"
-    );
-    assert!(o.settle_sorts_once, "the batch is sorted once");
-    assert!(
-        o.settle_patch_in_place,
-        "a put over a copy's own record goes in place"
-    );
-    assert!(
-        o.settle_converts,
-        "the settle converts the form its batch makes dense"
-    );
-}
-
 /// A sparse form a batch takes to the dense count is converted before the
-/// batch's keys are spliced into it (`Options::settle_converts`), so they
-/// patch the copy; a batch that leaves it short of the count converts
-/// nothing. Without the option the fill converts after the splices, and
-/// either way every write is read back.
+/// batch's keys are spliced into it, so they patch the copy; a batch that
+/// leaves it short of the count converts nothing; and every write is read
+/// back.
 #[test]
 fn a_settle_converts_the_form_its_batch_makes_dense() {
-    for converts in [true, false] {
-        let dir = scratch(&format!("settle-converts-{converts}"));
+    {
+        let dir = scratch("settle-converts-true");
         let inject = std::sync::Arc::new(supdb::ZInject::new());
         inject.set_refault_rate(0.0);
         inject.set_budget(1 << 50);
@@ -3366,7 +3305,6 @@ fn a_settle_converts_the_form_its_batch_makes_dense() {
                 scan_block_cache: true,
                 forms_settle_every: true,
                 forms_settle_builds: true,
-                settle_converts: converts,
                 zpages_inject: Some(inject.clone()),
                 ..common::options()
             },
@@ -3406,60 +3344,47 @@ fn a_settle_converts_the_form_its_batch_makes_dense() {
         let (_, sparse, copies, _) = db.block_cache_kinds();
         assert!(
             sparse >= 50 && copies == 0,
-            "{converts}: the forms are sparse: {sparse} sparse, {copies} copies"
+            "the forms are sparse: {sparse} sparse, {copies} copies"
         );
-        assert_eq!(db.settle_lean().1, 0, "{converts}: nothing dense yet");
-        assert!(scan_model(&db) == want, "{converts}: the sparse forms");
+        assert_eq!(db.settle_lean().1, 0, "nothing dense yet");
+        assert!(scan_model(&db) == want, "the sparse forms");
         // Twenty more a block in one batch: with the five it holds each
         // form is past the dense count.
         let placed = db.settle_lean().0;
         batch(&mut db, &mut want, &|i| i % 64 >= 8 && i % 64 < 28, b'd');
         let (settled, converted) = db.settle_lean();
         let (_, sparse, copies, _) = db.block_cache_kinds();
-        if converts {
-            assert!(
-                converted >= 50,
-                "the settle converted the forms its batch made dense: {converted}"
-            );
-            // Converted at the block's first key of the batch, so the
-            // batch's puts went over the copy's own runs.
-            assert!(
-                settled - placed >= 1100,
-                "the batch patched the copies in place: {}",
-                settled - placed
-            );
-        } else {
-            assert_eq!(converted, 0, "the conversions left to the fill");
-            assert_eq!(
-                settled, placed,
-                "and the batch spliced into the sparse forms"
-            );
-        }
+        assert!(
+            converted >= 50,
+            "the settle converted the forms its batch made dense: {converted}"
+        );
+        // Converted at the block's first key of the batch, so the
+        // batch's puts went over the copy's own runs.
+        assert!(
+            settled - placed >= 1100,
+            "the batch patched the copies in place: {}",
+            settled - placed
+        );
         assert!(
             copies >= 50 && sparse <= 2,
-            "{converts}: the forms are copies: {sparse} sparse, {copies} copies"
+            "the forms are copies: {sparse} sparse, {copies} copies"
         );
-        assert!(scan_model(&db) == want, "{converts}: the copies");
+        assert!(scan_model(&db) == want, "the copies");
         // Nobody reads this store through a handle, and the settle's
         // conversion withdraws nothing: no form and no mark is published
         // for it, where the fill's conversion publishes a mark a block.
-        if converts {
-            assert_eq!(
-                db.canonical_forms().0,
-                0,
-                "nothing published for a store with no handle"
-            );
-        }
+        assert_eq!(
+            db.canonical_forms().0,
+            0,
+            "nothing published for a store with no handle"
+        );
         // And a batch over the copies, the keys the form held as deltas
         // among them.
         batch(&mut db, &mut want, &|i| i % 3 == 0, b'e');
-        assert!(
-            scan_model(&db) == want,
-            "{converts}: puts over the converted"
-        );
+        assert!(scan_model(&db) == want, "puts over the converted");
         db.flush().unwrap();
         db.settle().unwrap();
-        assert!(scan_model(&db) == want, "{converts}: and after the flush");
+        assert!(scan_model(&db) == want, "and after the flush");
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3582,9 +3507,8 @@ fn a_settles_conversions_keep_to_the_caches_budget() {
     }
 }
 
-/// A settle's batch sorted once (`Options::settle_sorts_once`) and read
-/// from the sorted records (`Options::settle_gathers`) files what the
-/// batch sorted by offset first and read by index files: keys of sixteen
+/// A settle's batch sorted once and read from the sorted records files:
+/// keys of sixteen
 /// bytes and fewer, rebuilt from their prefix words; keys that differ only
 /// past sixteen bytes, and keys that differ only in their length over
 /// zero bytes, whose words tie and whose writes arrive interleaved; the
@@ -3592,8 +3516,8 @@ fn a_settles_conversions_keep_to_the_caches_budget() {
 /// A key whose writes the sort left apart would be filed twice.
 #[test]
 fn a_batch_sorted_once_files_keys_that_tie_on_their_prefix_as_one_key_each() {
-    for (once, gathers) in [(true, true), (true, false), (false, true), (false, false)] {
-        let dir = scratch(&format!("settle-sorts-once-{once}-{gathers}"));
+    {
+        let dir = scratch("settle-sorts-once-true-true");
         let mut db = Db::create(
             &dir,
             Options {
@@ -3605,8 +3529,6 @@ fn a_batch_sorted_once_files_keys_that_tie_on_their_prefix_as_one_key_each() {
                 scan_block_cache: true,
                 forms_settle_every: true,
                 forms_settle_builds: true,
-                settle_sorts_once: once,
-                settle_gathers: gathers,
                 ..common::options()
             },
         )
@@ -3670,25 +3592,18 @@ fn a_batch_sorted_once_files_keys_that_tie_on_their_prefix_as_one_key_each() {
             db.commit().unwrap();
             assert!(
                 scan_model(&db) == want,
-                "once {once}, gathers {gathers}, round {round}: every key once, its values in order"
+                "round {round}: every key once, its values in order"
             );
         }
         // The gather is a shape and not an answer, so it is counted.
-        if gathers {
-            assert!(
-                db.settle_gathered() >= 3000,
-                "once {once}: the resolves read the gathered records: {}",
-                db.settle_gathered()
-            );
-        } else {
-            assert_eq!(db.settle_gathered(), 0, "once {once}: nothing gathered");
-        }
+        assert!(
+            db.settle_gathered() >= 3000,
+            "the resolves read the gathered records: {}",
+            db.settle_gathered()
+        );
         db.flush().unwrap();
         db.settle().unwrap();
-        assert!(
-            scan_model(&db) == want,
-            "once {once}, gathers {gathers}: and after the flush"
-        );
+        assert!(scan_model(&db) == want, "and after the flush");
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

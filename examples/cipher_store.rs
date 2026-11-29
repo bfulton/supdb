@@ -119,6 +119,8 @@ fn main() -> std::io::Result<()> {
         .unwrap_or(1_000_000);
     let cache_mib: u64 = args.next().and_then(|a| a.parse().ok()).unwrap_or(16);
     let cache = cache_mib << 20;
+    // A demonstration key, never a real one: a real key comes from
+    // wherever the caller keeps keys, and never from the source.
     let key = [0x5a; 32];
 
     let plain = scratch("plain");
