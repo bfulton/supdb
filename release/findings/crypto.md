@@ -230,3 +230,15 @@ lists and enc, all passed. The fuzz past the gate's ranges,
 `cipher` 20 blocks ok, 0 failed, 57,719 chunks decrypted over the blocks'
 lines; `onefile` 20 blocks ok, 0 failed (the range asserts a store kept
 files in its data file).
+
+`src/db.rs vault::check code` goes from 1 at `1701c3f` to 2 with
+`Seg::refused`, and has no line in `scripts/raises.txt`: the ratchet's
+base is `b3a043dc`, where it was already 2, so against the base it is no
+raise, and a line declaring one matches nothing and is refused.
+
+The coordination branch at `6f276d7` merged in at `6832dc64` (four
+conflicts, each kept whole from both sides: the ROADMAP's items,
+raises.txt's lines, `write_envelope_at` bound to its file with the
+guarantees pass's poison check, and `LogCipher` holding both the chained
+wrap and the cache whose failure `seal_into` answers). The wall's
+measured counts are its listed ones on the merged tree.
