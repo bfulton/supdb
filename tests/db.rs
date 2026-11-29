@@ -18796,7 +18796,9 @@ fn a_loose_rotation_syncs_nothing_and_a_gap_at_its_boundary_ends_the_log() {
     }
     db.commit().unwrap();
     drop(db);
-    assert_eq!(std::fs::read(d2.join("wal-00000001")).unwrap()[7], 4);
+    // Chained, and begun under a policy that syncs each frame before the
+    // next is written (`WAL_SYNCED_EACH`, the kind's 0x10).
+    assert_eq!(std::fs::read(d2.join("wal-00000001")).unwrap()[7], 0x14);
     tear(&d2.join("wal-00000000"));
     let e = Db::open(&d2, durable)
         .err()
