@@ -274,3 +274,158 @@ under `ZFUZZ_CIPHER=1` and under `ZFUZZ_ONEFILE=1`.
 `Maint::z_tick` (the repick on a changed generation under a raw-tail
 pick), `Maint::z_sample_collect` and `Maint::z_sample_start` (the
 `samples_collected` count); no read path and no form.
+
+# Round two: the short drops, and 2b
+
+From the coordination branch at `d12725b`, merged in first (a fast
+forward). The coordinator's reading: items 4, 5 and 6 are one family, an
+ask of the kernel to put pages out that fell short and was judged as if
+it had taken (CLAUDE.md, Measuring: "An ask of the kernel ... is held to
+the kernel's count after it ... and repeated where it fell short").
+
+## The three asks as they were
+
+| ask | asked | its result read | the kernel's count after | repeated |
+|---|---|---|---|---|
+| (a) item 5: the cold envelope's drop, `vault::Vault::persist_form` | once | the writeback's discarded | no | no |
+| (b) item 6: the settle test's own `evict` (a test helper, not the engine's) | once | no result | read once, by the assert | no |
+| (c) item 4: the stride read-back's drop again, `zfile::reads_device` | after the build's own drop | none (`drop_range`) | yes, `mincore` by the build's map | twice, with no writeback wait between |
+
+## The rule, in the engine
+
+`vault::File::drop_held(at, len, skip)` (`99d15d7d`): the
+range's writeback waited for and its error answered (`written_back`), the
+drop asked (`drop_range`), the range's pages then counted by `mincore`
+over a fresh read-only mapping (`File::cached_pages`, which faults nothing
+in); where the count finds pages, the three steps again, the writeback
+wait first, which waits out a writeback in flight: `DROP_ASKS` = 3 asks in
+all. What it came to (`Dropped { asks, left }`) goes back to the build,
+which counts it: `ZCounts::drops_again` (asks after a count found pages)
+and `ZCounts::drops_short` (held drops that met the bound with pages
+left), never a silent pass. A writeback that fails now fails the persist
+(a) or the build (c), where before (a) discarded it.
+
+- (a) `persist_form`'s cold path calls it. Runs once per form file built
+  with its output dropped under a cipher (a build ahead past the line),
+  at the seal of its envelope, on the build's thread.
+- (c) `reads_device` calls it in place of its two bare drops again. Runs
+  once per stride build that drops its output, and only where the look
+  before the read-back found pages.
+- Off every read path and every store that asks for nothing: a build
+  that keeps its output, and a plain store's persist, make no call. The
+  repeat adds, where a count finds pages, at most two writeback waits of
+  a range already written back and two drops, per file, to a build's
+  thread; its cost is the `mincore` of the file's pages, one byte a page.
+
+The seam: `ZInject::skip_drops(n)`, the next `n` held drops not asked, as
+a drop that takes nothing (per store, through `BuildPlan::inject`). For
+(c) the stride file's own drop before its read-back takes the seam too,
+so a skip makes the read-back find the file in the cache.
+
+Expected to move in `cost` (not run): `vault::File::drop_held`,
+`File::cached_pages` (new), `Vault::persist_form`, `zfile::reads_device`,
+`zfile::check_stride`, `zfile::write_stride` (the seam's test before the
+drop), `zfile::name_built` / the build's persist call, `ZEvents::built`
+(two adds). No read path, no form.
+
+## (a) item 5: proven, fixed
+
+Forced phase: the first held drop not asked (`skip_drops(1)`), the test's
+`Seam::Skipped` case.
+
+| engine | `Seam::Skipped`, plain and `SUPDB_TEST_ONEFILE=1` |
+|---|---|
+| the repeat out (`DROP_ASKS = 1`, the old drop-once shape with the count kept) | red, "56 of its 56 pages in the page cache: drops again 0, short 1" -- the hosted message exactly |
+| `99d15d7d` | green, `drops_again >= 1`, `drops_short == 0`, every envelope cold |
+
+The old code itself has no seam; its shape under a drop that takes
+nothing is `PROBE_SKIP_DROP` in round one (same message). This proves the
+mechanism and its fix. The hosted runner's own reason for the short drop
+stays unnamed: `drops_short` and `drops_again` are what its next run
+will say.
+
+The second seam asked for, the drop made before its writeback's wait (a
+dirty range), was built (`held-drop-with-dirty-seam.diff`) and does not
+force the phase on this device: under the mutant it is green 8 of 8,
+plain and in one file, a drop over the dirty range emptying it all the
+same, as `PROBE_SKIP_WB` was green in round one. A seam no run makes red
+is not kept in the tree.
+
+## (b) item 6: the test's drop, fixed in the test
+
+The drop that fell short is the test's own (`evict`, a sync and one
+`POSIX_FADV_DONTNEED` a file), not the engine's: the engine's ask in this
+test is the crossing's `WILLNEED`. The test now holds its drop to
+`mincore`'s count (`resident_under`) and drops again where the files are
+not out, three rounds at the most, and a case `Case::Short` whose first
+round is not made.
+
+| test | `Case::Short`, plain and `SUPDB_TEST_ONEFILE=1` |
+|---|---|
+| the repeat out (one round) | red: "the drop not made was not made again"; with that assert out, "the files were not put out: 1478656 of 1478656 after 1 drops" -- the hosted message's shape (the hosted run's drop took part, 430080 of 1478656) |
+| `99d15d7d` | green |
+
+## (c) item 4: not this family
+
+Under the seam (the stride file's drop before its read-back not made),
+the old shape -- `reads_device` dropping again twice with bare drops --
+is green, plain and in one file: it already held its drop to the
+kernel's count and repeated it. The mutant with the repeat out is red in
+the hosted shape ("each partition built ahead once, its word kept",
+`left_seals` one short, "drops again 0, short 0"). So a drop that fell
+short once does not give the hosted failure: that needed pages there at
+all three looks. What its message needs, and now has, is which: the
+fixture's assert prints `drops_again` and `drops_short`. `drops_short`
+nonzero is pages the held drop's three asks did not take (dirty, under
+writeback, locked, mapped); `drops_short` zero with the word lost is pages
+brought back after a drop that took, the neighbour's read-around that
+`reads_device`'s comment names. The fixture takes the seam on every run
+(`skip_drops(1)`), so every user of it runs the repeat.
+
+## 2b: proven, a test fault
+
+Reproduced: 2 of 360 (60 rounds of six at once, `SUPDB_TEST_STRIDE=1`,
+beside two busy loops and the start of a gate run), with
+`attach-trace-probe.diff`'s line at every attach of a file on disk. In
+both reds the finish builds of `p17` and `p28` ended raw-tailed and **no
+attach of either came before the panic**; the counts read `attached: 7,
+partitions: 6, form_files: 4`. The test's last wait was `attached >=
+partitions`, a count of every attach ever made, and the three partitions
+the rewrite's merges retired had been attached once each: seven attaches
+over six partitions read "every partition served" with the merge's two
+outputs not yet attached, so nothing had been given back. A settle joins
+the finish builds and attaches nothing (`MaintAsk::Settle`); the turn
+that attaches them came after the test's first look. In round one's red
+(`c3/t-4-2`) the builds of `p17` and `p28` print after the panic, the
+same order.
+
+Forced by `late-finish-turn-probe.diff`: each finish build's record held
+until the store has seven attaches (the doubling's partitions built and
+attached first, as in the reds), and a job on a partition a finish build
+left a file for not started for 500 ms from the first. Red 3 of 4 at the
+old test, every red at `attached: 7, partitions: 6, form_files: 4`.
+
+**Fix (`3afe86b7`), in the test**: the wait reads the files installed,
+`form_files + small_partitions >= partitions`. Under the probe, green 4 of
+4 plain, 4 of 4 `SUPDB_TEST_STRIDE=1`, 4 of 4 `SUPDB_TEST_ONEFILE=1`. The
+mutant is the old wait: red as above.
+
+The same shape -- `attached >= partitions` as "every partition served" --
+stands at 30 waits in `tests/zpages.rs` (and one or two elsewhere: `grep -n
+'attached >= ' tests/`). It is sound where no partition with a file has
+been retired before the wait, which is most of them (the first install);
+any after a merge has retired attached partitions ends early in the same
+way. Not changed here, unproven per site: the next step is each site
+read for a retirement before it.
+
+## Round two's gate
+
+`sh scripts/check.sh` on `bd8d6420`, in its own worktree and `TMPDIR`:
+build, test, stride and onefile green (every `test result` with 0
+failed), then `lint` red at the format gate ("run 'sh scripts/fmt.sh' to
+fix"). `b18b6c73` is the formatter's change alone (whitespace, two
+files); on it `sh scripts/check.sh lint wasm bench lists` ended "all
+checks passed: lint wasm bench lists" (door, seal, the cost-red anchors,
+`hostile` 0 failures, the ratchet green, 346 commits signed). The fuzz
+past the gate's ranges (`ZFUZZ_FROM=24 ZFUZZ_TO=524`, `fuzz_range`) on
+`b18b6c73`: green under `ZFUZZ_CIPHER=1` and under `ZFUZZ_ONEFILE=1`.

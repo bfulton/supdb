@@ -100,9 +100,13 @@ impl<'a> AskedRange<'a> {
     ///
     /// # Safety
     /// Every byte of `r` is one no thread writes while the slice stands: a
-    /// slice's (`AskedRange::of`), a mapped file's, or a paged mapping's
+    /// slice's (`AskedRange::of`), a mapped file's, a paged mapping's
     /// inside a page the caller asked for under a pin or hold that stands
-    /// as long as the slice does.
+    /// as long as the slice does, or a paged mapping's inside a page asked
+    /// for once that nothing gives back while the slice stands: a build's
+    /// own output, which the store's cache holds whole until it has an
+    /// envelope, so a rest of the build's hold gives none of it back
+    /// (`check_stride`).
     #[inline(always)]
     pub(crate) unsafe fn span(self, r: std::ops::Range<usize>) -> &'a [u8] {
         assert!(

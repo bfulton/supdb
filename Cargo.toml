@@ -47,6 +47,7 @@ ring = "0.17"
 # are compiled out there and run on the native legs.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(supdb_emulated)'] }
+unsafe_op_in_unsafe_fn = "deny"
 
 [profile.release]
 opt-level = 3

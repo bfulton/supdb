@@ -134,6 +134,17 @@
 #            bench/scripts/check.sh. Not in the default set: it is a second
 #            build of the comparators, ten minutes of C++ the first time,
 #            and needs OpenSSL's headers (`sh scripts/deps.sh openssl`)
+#   tsan     the shared table's concurrency tests under ThreadSanitizer
+#            (scripts/tsan.sh): the lib's db::shared_table, tests/share.rs
+#            and tests/shared.rs, with the standard library rebuilt under
+#            the sanitizer, failing a data race, a failed test and a target
+#            that ran none, its red input (the lean read's copy made plain
+#            again, in a copy of the tree) first. The sequence lock's copies
+#            are a race no other check sees: a torn copy is thrown away and
+#            every test passes. Not in the default set: it needs a nightly
+#            toolchain with rust-src, where alone the sanitizer is, and
+#            builds the standard library twice over (5 min 38 s from cold
+#            on the four-core host that first ran it)
 #   machine  the suite's machine capture on an Apple Silicon host: `bench
 #            machine` read its line size and read 128. Not in the default
 #            set: it is that host's alone, and refuses any other.
@@ -341,6 +352,10 @@ for g in $groups; do
       sh scripts/signed.sh --red || exit 1
       sh scripts/signed.sh || exit 1
       ;;
+    tsan)
+      say "tsan"
+      sh scripts/tsan.sh || exit 1
+      ;;
     cross-arm)
       say "cross-arm"
       for t in aarch64-linux-gnu-gcc qemu-aarch64-static; do
@@ -419,7 +434,7 @@ for g in $groups; do
       ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: $ALL (the default), quick cost fscrypt cross-arm machine enc" >&2
+      echo "groups: $ALL (the default), quick cost fscrypt cross-arm tsan machine enc" >&2
       exit 2
       ;;
   esac

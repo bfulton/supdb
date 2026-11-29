@@ -28,7 +28,6 @@
 //! manifest does not name, swept at open, beside a log that replays it,
 //! and replay skips what the manifest covers by sequence number.
 
-use std::cell::UnsafeCell;
 use std::cmp::Ordering;
 use std::io::{Read, Result, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -1061,6 +1060,14 @@ pub struct ZCounts {
     pub raw_redrop_after: u64,
     /// Form files synced once named, on their build's thread.
     pub build_synced: u64,
+    /// Drops of a build's own output held to the kernel's count and asked
+    /// again because the count after found pages left: a cold envelope's
+    /// under a cipher, a stride file's before its read-back
+    /// (`vault::File::drop_held`).
+    pub drops_again: u64,
+    /// Held drops that met their bound with pages of the range still in
+    /// the page cache: an envelope left warm, or a read-back of the cache.
+    pub drops_short: u64,
     /// The I/O class the kernel reported for the last build thread, read
     /// on the thread after it chose: 3 idle, 2
     /// best effort, 0 none, which is best effort at the thread's nice.
@@ -13662,6 +13669,18 @@ const REC_LOCK: usize = 12;
 const REC_ID: usize = 16;
 const REC_KLEN: usize = 20;
 const REC_HDR: usize = 24;
+// A record's offset in its arena is a multiple of eight
+// (`reserve_shared_aligned`, `Index::word`'s slot), and so is a block's
+// length, and a block's start is aligned to `blocks::ALIGN`: so a word at a
+// record's offset plus one of these is aligned for its width wherever the
+// offset is a multiple of eight, which `rec_word*` and `lean_words` assert
+// on the offset, where the compiler often sees it, and not on the address.
+const _: () = assert!(
+    blocks::ALIGN >= 8
+        && REC_HEAD.is_multiple_of(8)
+        && REC_COUNT.is_multiple_of(4)
+        && REC_LOCK.is_multiple_of(4)
+);
 
 /// The bytes a shared table's index is sized for an entry at: an entry with
 /// a key of sixteen bytes and no value lays down about this much.
@@ -14045,77 +14064,101 @@ impl FrozenSnaps {
 unsafe impl Sync for MemTable {}
 unsafe impl Send for MemTable {}
 
-/// The store's one writer, as a value: made once a store, with the `Db`
-/// that writes it, and lent as a `Writing` to each operation that touches
-/// a table's writer-only state (`WriterOnly`). Neither copies nor clones,
-/// so a thread without the `Db` (a `Reader` on another thread, a shared
-/// table's writer) has no way to reach that state, and the compiler says
-/// so.
-struct WriterKey(());
+pub(crate) use writer_seal::{WriterKey, WriterOnly, Writing};
 
-impl WriterKey {
-    /// # Safety
-    /// One key a store, held by whatever holds the store's writer, and the
-    /// store's tables are written with it and no other: a table's
-    /// writer-only state is then touched by one thread at a time, the one
-    /// that holds the key.
-    unsafe fn new() -> WriterKey {
-        WriterKey(())
+/// The writer's key, its proof and the cells it opens, in a module of
+/// their own: the fields are private to it, so nothing else in `db` can
+/// make a proof but through a key (`WriterKey::writing`), nor make a key
+/// but by the unsafe constructor, which `tests/source.rs` holds to the
+/// two places a store is made (`Db::create`, `Db::open`), nor reach a
+/// cell's state but through a proof.
+mod writer_seal {
+    use std::cell::UnsafeCell;
+
+    /// The store's one writer, as a value: made once a store, with the
+    /// `Db` that writes it, and lent as a `Writing` to each operation that
+    /// touches a table's writer-only state (`WriterOnly`). Neither copies,
+    /// clones nor defaults, so a thread without the `Db` (a `Reader` on
+    /// another thread, a shared table's writer) has no way to reach that
+    /// state, and the compiler says so.
+    ///
+    /// Not branded to its store: `r.mem().append(other.wkey.writing(), ..)`
+    /// type-checks. What a brand would hold -- one store's key on another
+    /// store's table -- needs a key of the other store in the same code,
+    /// which only a `Db`'s own methods hold, of their own `Db`; a brand by
+    /// type would put a lifetime on `Db` and every table it hands out, and
+    /// a brand by a store's number would be a compare on every write.
+    pub(crate) struct WriterKey(());
+
+    impl WriterKey {
+        /// # Safety
+        /// One key a store, held by whatever holds the store's writer, and
+        /// the store's tables are written with it and no other: a table's
+        /// writer-only state is then touched by one thread at a time, the
+        /// one that holds the key.
+        pub(crate) unsafe fn new() -> WriterKey {
+            WriterKey(())
+        }
+
+        /// The proof lent to one operation, for as long as the key is.
+        #[inline(always)]
+        pub(crate) fn writing(&mut self) -> Writing<'_> {
+            Writing(std::marker::PhantomData)
+        }
     }
 
-    /// The proof lent to one operation, for as long as the key is.
-    #[inline(always)]
-    fn writing(&mut self) -> Writing<'_> {
-        Writing(std::marker::PhantomData)
-    }
-}
+    /// A `WriterKey` lent: zero-sized and costing a call nothing. Each use
+    /// of a writer-only cell takes one by value, so a cell's borrow cannot
+    /// be taken again inside its own (`Writing::by_ref` holds the one it is
+    /// made from for as long as it lives).
+    pub(crate) struct Writing<'a>(std::marker::PhantomData<&'a mut WriterKey>);
 
-/// A `WriterKey` lent: zero-sized and costing a call nothing. Each use of
-/// a writer-only cell takes one by value, so a cell's borrow cannot be
-/// taken again inside its own (`Writing::by_ref` holds the one it is made
-/// from for as long as it lives).
-struct Writing<'a>(std::marker::PhantomData<&'a mut WriterKey>);
-
-impl Writing<'_> {
-    /// This proof lent again, for one call, after which it is this one's.
-    #[inline(always)]
-    fn by_ref(&mut self) -> Writing<'_> {
-        Writing(std::marker::PhantomData)
-    }
-}
-
-#[cfg(test)]
-impl Writing<'static> {
-    /// A test's: the proof for a table the test made and writes on its
-    /// one thread, where no store holds a key.
-    fn for_test() -> Writing<'static> {
-        Writing(std::marker::PhantomData)
-    }
-}
-
-/// State only the store's writer touches, in a structure readers share:
-/// reached only with the writer's proof (`Writing`), which no other thread
-/// can hold.
-struct WriterOnly<T>(UnsafeCell<T>);
-
-impl<T> WriterOnly<T> {
-    fn new(v: T) -> WriterOnly<T> {
-        WriterOnly(UnsafeCell::new(v))
+    impl Writing<'_> {
+        /// This proof lent again, for one call, after which it is this
+        /// one's.
+        #[inline(always)]
+        pub(crate) fn by_ref(&mut self) -> Writing<'_> {
+            Writing(std::marker::PhantomData)
+        }
     }
 
-    /// `f` given the state, under the writer's proof, which `f` cannot
-    /// use again while it holds the state.
-    #[inline(always)]
-    fn with<R>(&self, _: Writing<'_>, f: impl FnOnce(&mut T) -> R) -> R {
-        // SAFETY: the proof is the one writer's (`WriterKey::new`), moved
-        // into this call, so no other borrow of the cell stands while `f`
-        // runs: not on another thread, which has no proof, nor in `f`,
-        // which cannot make one.
-        f(unsafe { &mut *self.0.get() })
+    #[cfg(test)]
+    impl Writing<'static> {
+        /// A test's: the proof for a table the test made, where no store
+        /// holds a key.
+        ///
+        /// # Safety
+        /// The table is the test's own and written on one thread, and no
+        /// two proofs from here are used on one cell at once.
+        pub(crate) unsafe fn for_test() -> Writing<'static> {
+            Writing(std::marker::PhantomData)
+        }
     }
 
-    fn get_mut(&mut self) -> &mut T {
-        self.0.get_mut()
+    /// State only the store's writer touches, in a structure readers
+    /// share: reached only with the writer's proof (`Writing`), which no
+    /// other thread can hold.
+    pub(crate) struct WriterOnly<T>(UnsafeCell<T>);
+
+    impl<T> WriterOnly<T> {
+        pub(crate) fn new(v: T) -> WriterOnly<T> {
+            WriterOnly(UnsafeCell::new(v))
+        }
+
+        /// `f` given the state, under the writer's proof, which `f` cannot
+        /// use again while it holds the state.
+        #[inline(always)]
+        pub(crate) fn with<R>(&self, _: Writing<'_>, f: impl FnOnce(&mut T) -> R) -> R {
+            // SAFETY: the proof is the one writer's (`WriterKey::new`),
+            // moved into this call, so no other borrow of the cell stands
+            // while `f` runs: not on another thread, which has no proof,
+            // nor in `f`, which cannot make one.
+            f(unsafe { &mut *self.0.get() })
+        }
+
+        pub(crate) fn get_mut(&mut self) -> &mut T {
+            self.0.get_mut()
+        }
     }
 }
 
@@ -15046,8 +15089,9 @@ fn racy_cut(a: usize, len: usize, mut step: impl FnMut(usize, usize)) {
 ///
 /// # Safety
 /// `src..src + len` lies in one live allocation, and every access to it
-/// that may race this copy is atomic (`racy_copy_in`); `dst..dst + len` is
-/// writable and no other thread reaches it.
+/// that may race this copy is a `racy_copy_in` of the same start and length,
+/// so that each byte is read at the size and address it is written;
+/// `dst..dst + len` is writable and no other thread reaches it.
 #[inline(always)]
 unsafe fn racy_copy_out(src: *const u8, dst: *mut u8, len: usize) {
     use std::sync::atomic::{AtomicU16, AtomicU8};
@@ -15056,6 +15100,10 @@ unsafe fn racy_copy_out(src: *const u8, dst: *mut u8, len: usize) {
         // (`racy_cut`); the caller's.
         unsafe {
             let (s, d) = (src.add(i), dst.add(i));
+            debug_assert!(
+                (s as usize).is_multiple_of(n),
+                "a racy load of {n} at an address it does not divide"
+            );
             match n {
                 1 => *d = AtomicU8::from_ptr(s as *mut u8).load(AtomicOrdering::Relaxed),
                 2 => (d as *mut u16).write_unaligned(
@@ -15080,7 +15128,8 @@ unsafe fn racy_copy_out(src: *const u8, dst: *mut u8, len: usize) {
 /// # Safety
 /// `dst..dst + len` lies in one live allocation, this thread is the one
 /// writer of it (the record's lock is held), and every access to it that
-/// may race this copy is atomic; `src..src + len` is readable.
+/// may race this copy is a `racy_copy_out` of the same start and length;
+/// `src..src + len` is readable.
 #[inline(always)]
 unsafe fn racy_copy_in(src: *const u8, dst: *mut u8, len: usize) {
     use std::sync::atomic::{AtomicU16, AtomicU8};
@@ -15089,6 +15138,10 @@ unsafe fn racy_copy_in(src: *const u8, dst: *mut u8, len: usize) {
         // (`racy_cut`); the caller's.
         unsafe {
             let (s, d) = (src.add(i), dst.add(i));
+            debug_assert!(
+                (d as usize).is_multiple_of(n),
+                "a racy store of {n} at an address it does not divide"
+            );
             match n {
                 1 => AtomicU8::from_ptr(d).store(*s, AtomicOrdering::Relaxed),
                 2 => AtomicU16::from_ptr(d as *mut u16)
@@ -16153,13 +16206,11 @@ impl MemTable {
     /// arena, a record's chain head.
     #[inline]
     fn rec_word64(&self, at: usize) -> &AtomicU64 {
+        // Aligned as the block is, which is at least eight (above).
+        assert!(at.is_multiple_of(8), "a record's word is eight-aligned");
         let (p, w) = self.vals.block(at, 8);
         // SAFETY: inside the block, as `block` checked.
         let p = unsafe { p.add(w) };
-        assert!(
-            p.cast::<u64>().is_aligned(),
-            "a record's word is eight-aligned"
-        );
         // SAFETY: eight aligned bytes of a block that lives as long as the
         // table, written as this atomic by every writer once the record is
         // published and by its maker alone before; reached from the
@@ -16172,13 +16223,11 @@ impl MemTable {
     /// count or lock.
     #[inline]
     fn rec_word32(&self, at: usize) -> &AtomicU32 {
+        // Aligned as the block is, which is at least eight (above).
+        assert!(at.is_multiple_of(4), "a record's word is four-aligned");
         let (p, w) = self.vals.block(at, 4);
         // SAFETY: inside the block, as `block` checked.
         let p = unsafe { p.add(w) };
-        assert!(
-            p.cast::<u32>().is_aligned(),
-            "a record's word is four-aligned"
-        );
         // SAFETY: as `rec_word64`.
         unsafe { AtomicU32::from_ptr(p as *mut u32) }
     }
@@ -16692,7 +16741,7 @@ impl MemTable {
             Ok(id) => {
                 let e = self.fat(id);
                 let head = e.chain_head();
-                if overwrite && self.overwrite(head, value) {
+                if overwrite && self.overwrite(w.by_ref(), head, value) {
                     self.log_write(w, id, false);
                     return true;
                 }
@@ -16719,7 +16768,7 @@ impl MemTable {
     /// over a tombstone. Sound only while no other thread reads the table's
     /// values: no handle live (`Db::put_pinned`), and none of the engine's
     /// threads that read a live table's values (`check_options`).
-    fn overwrite(&self, head: u64, value: &[u8]) -> bool {
+    fn overwrite(&self, _: Writing<'_>, head: u64, value: &[u8]) -> bool {
         if head == NO_CHUNK || head < CHUNK_HDR as u64 {
             return false;
         }
@@ -18140,16 +18189,21 @@ impl MemTable {
         LeanChain::One(c.value, len, t.prev == NO_CHUNK)
     }
 
-    /// Shared records, lean: the lock and the head of the record at `p`, an
-    /// address `lean_find` gave.
+    /// Shared records, lean: the lock and the head of the record at `p`,
+    /// at offset `r` of the value arena, an address and an offset
+    /// `lean_find` gave.
     #[inline(always)]
-    fn lean_words(&self, p: *const u8) -> (&AtomicU32, &AtomicU64) {
-        // SAFETY: a record's header, eight-aligned (`reserve_shared_aligned`),
-        // in a block that lives as long as the table.
+    fn lean_words(&self, r: usize, p: *const u8) -> (&AtomicU32, &AtomicU64) {
+        // On the offset, which `lean_find` made a multiple of eight, so the
+        // compiler drops it; the address is the block's, aligned at least
+        // as much (`REC_HDR`'s assertion).
+        assert!(r.is_multiple_of(8), "a record is eight-aligned");
+        // SAFETY: a record's header, aligned as asserted, in a block that
+        // lives as long as the table.
         unsafe {
             (
-                &*(p.add(REC_LOCK) as *const AtomicU32),
-                &*(p.add(REC_HEAD) as *const AtomicU64),
+                AtomicU32::from_ptr(p.add(REC_LOCK) as *mut u32),
+                AtomicU64::from_ptr(p.add(REC_HEAD) as *mut u64),
             )
         }
     }
@@ -18165,12 +18219,12 @@ impl MemTable {
     /// longer than the frame's copy, which the layered read takes.
     #[inline(always)]
     fn lean_read<F: FnMut(&[u8])>(&self, hash: u64, key: &[u8], f: &mut F) -> LeanRead {
-        let p = match self.lean_find(hash, key, false) {
-            Ok(Some((_, p))) => p,
+        let (r, p) = match self.lean_find(hash, key, false) {
+            Ok(Some(rp)) => rp,
             Ok(None) => return LeanRead::Absent,
             Err(()) => return LeanRead::General,
         };
-        let (lock, head) = self.lean_words(p);
+        let (lock, head) = self.lean_words(r, p);
         let head_at = || match head.load(AtomicOrdering::Acquire) {
             0 => NO_CHUNK,
             h => h - 1,
@@ -18241,12 +18295,12 @@ impl MemTable {
         if !self.rewrites {
             return LeanWrite::Other;
         }
-        let p = match self.lean_find(hash, key, true) {
-            Ok(Some((_, p))) => p,
+        let (r, p) = match self.lean_find(hash, key, true) {
+            Ok(Some(rp)) => rp,
             Ok(None) => return LeanWrite::Absent,
             Err(()) => return LeanWrite::Other,
         };
-        let (lock, head) = self.lean_words(p);
+        let (lock, head) = self.lean_words(r, p);
         let v = shared_lock(lock);
         // Read after the lock is taken, as `rewrite_in_place` reads it.
         if self.closed.load(AtomicOrdering::SeqCst) {
@@ -29426,6 +29480,8 @@ impl Reader {
             raw_redrop_before: get(&ev.raw_redrop_before),
             raw_redrop_after: get(&ev.raw_redrop_after),
             build_synced: get(&ev.build_synced),
+            drops_again: get(&ev.drops_again),
+            drops_short: get(&ev.drops_short),
             build_nopage: get(&ev.build_nopage),
             warms: get(&ev.warms),
             warm_bytes: get(&ev.warm_bytes),
@@ -40991,7 +41047,13 @@ impl Db {
         }
         wal_ids.sort_unstable();
         let block_pool = opts.block_pool();
-        let mem = opts.live_table(&block_pool, opts.seal_bytes);
+        // The one writer's table whatever the store shares: the replay
+        // writes through the one writer's path (`MemTable::write`), which a
+        // shared table's records do not hold. A store opened with every
+        // table shared (`Options::shared_writers`) has it sealed once the
+        // store is made, before any handle can write, and an empty one is
+        // the shared table from the start (below).
+        let mem = opts.table_of(false, &block_pool, opts.seal_bytes);
         // Replay's own table, for the index resizes a replayed delete
         // frees through; nothing reads beside it.
         let readers = Readers::new(false);
@@ -41118,6 +41180,12 @@ impl Db {
         // after. The builder ahead of the reader found it missing, reading
         // a reopened store at its watermark.
         mem.commit(wkey.writing());
+        let seal_replayed = opts.shared_writers && !mem.is_empty();
+        let mem = if opts.shared_writers && mem.is_empty() {
+            opts.live_table(&block_pool, opts.seal_bytes)
+        } else {
+            mem
+        };
         for p in &spare_extra {
             let _ = vault::remove_file(p);
         }
@@ -41655,6 +41723,14 @@ impl Db {
         // The files the last life made ahead of runs that never began.
         for (_, tmp) in empty_tmps {
             let _ = vault::remove_file(&tmp);
+        }
+        // What the replay laid into the one writer's table, sealed before
+        // the store is handed out: the freeze makes the next table the
+        // shared one (`Db::fresh_table`), so while a shared table stands,
+        // nothing stands in the live table that a handle's write cannot
+        // reach.
+        if seal_replayed {
+            db.seal_live(false)?;
         }
         Ok(db)
     }
@@ -46937,6 +47013,16 @@ impl Db {
     #[doc(hidden)]
     pub fn hold_seal_durable(&self, on: bool) {
         self.set_seal_hold(SEAL_HOLD_DURABLE, on);
+    }
+
+    /// A test's: while `on`, the segment work's own turn (`Maint::collect`)
+    /// waits once a seal's landing there has failed, the seal counted out
+    /// of those in flight and the turn's rest to come, so a test can call
+    /// the store in that window. The failure is kept and posted for the
+    /// writer's next commit before the wait.
+    #[doc(hidden)]
+    pub fn hold_failed_seal_collect(&self, on: bool) {
+        self.set_seal_hold(SEAL_HOLD_FAILED, on);
     }
 
     /// A presync a test armed (`Shared::presync_seam`): held while the
@@ -53364,6 +53450,10 @@ const SEAL_HOLD_OWED_SLOT: u8 = 4;
 /// The segment work's poll landing nothing while a seal's readable phase
 /// is due (`Db::hold_readable_landing`).
 const SEAL_HOLD_READABLE: u8 = 8;
+/// The segment work's turn held past a landing that failed, the seal
+/// counted out and the rest of the turn to come
+/// (`Db::hold_failed_seal_collect`).
+const SEAL_HOLD_FAILED: u8 = 16;
 
 /// A test's holds on the merge (`Shared::merge_hold`): the merge thread
 /// held before it returns its outputs; a planned merge made to wait for the
@@ -53926,6 +54016,12 @@ struct Maint {
     /// holds one while a seal is between its phases
     /// (`seal_between_phases`).
     seals_stopped: bool,
+    /// Inside the segment work's own turn (`collect`), whose failures reach
+    /// the writer only as an error posted for its next commit.
+    collecting: bool,
+    /// The failure `stop_seals` posted in this turn, which the turn's end
+    /// posts again for no one.
+    stop_posted: bool,
     /// The store's scan life at the last landing's plan (`Shared::scans_life`
     /// and `scans_merged`): a merge's landing plans the next merge only
     /// where the life has moved since, reads around now
@@ -54513,7 +54609,11 @@ impl Maint {
             return;
         }
         let op = self.op();
+        self.collecting = true;
         let mut done = self.collect_seal();
+        if done.is_err() {
+            seal_hold_wait(&self.shared, SEAL_HOLD_FAILED);
+        }
         // A merge's landing writes the manifest, and a manifest written
         // while a seal is between its phases names segments that are not
         // durable, with a covered sequence past the WAL that holds their
@@ -54556,8 +54656,12 @@ impl Maint {
                 SealCounts::add(&self.shared.seal_counts.plans, 1);
             }
         }
+        self.collecting = false;
+        let posted = std::mem::take(&mut self.stop_posted);
         if let Err(e) = done {
-            self.shared.put_maint_err(e);
+            if !posted {
+                self.shared.put_maint_err(e);
+            }
         }
         drop(op);
     }
@@ -54667,6 +54771,18 @@ impl Maint {
     #[inline(never)]
     fn stop_seals(&mut self, e: &std::io::Error) {
         self.seals_stopped = true;
+        // On the segment work's own turn the failure reaches the writer as
+        // an error its next commit takes: posted here, before the queue is
+        // marked stopped and before the seal is counted out of those in
+        // flight, so that whoever sees either finds it waiting and no
+        // commit after the failure answers Ok while the turn goes on
+        // (`SyncPolicy`: the first commit after it answers it). Posted the
+        // once: the turn's end does not post it again.
+        if self.collecting && !self.stop_posted {
+            self.shared
+                .put_maint_err(std::io::Error::new(e.kind(), e.to_string()));
+            self.stop_posted = true;
+        }
         self.shared.wedge(e);
     }
 
@@ -54935,6 +55051,8 @@ impl Maint {
             compacting: Vec::new(),
             sealing: std::collections::VecDeque::new(),
             seals_stopped: false,
+            collecting: false,
+            stop_posted: false,
             flush_merge: false,
             chain_life: 0,
             idle_life: 0,
@@ -60363,6 +60481,7 @@ impl Maint {
         (plan.stride, plan.stride_spans) = self.z_stride_ask_finish();
         plan.hold = Some(self.shared.zbuild_hold.clone());
         plan.life = Some(self.shared.life.clone());
+        plan.inject = self.opts.zpages_inject.clone();
         Some(std::sync::Arc::new(ZFinish {
             dir: self.dir.clone(),
             plan,
@@ -61375,6 +61494,7 @@ impl Maint {
         plan.cancel = Some(cancel.clone());
         plan.hold = Some(shared.zbuild_hold.clone());
         plan.life = Some(shared.life.clone());
+        plan.inject = self.opts.zpages_inject.clone();
         let fail = shared.fail_zbuild.swap(false, AtomicOrdering::AcqRel);
         let hold = shared.zbuild_hold.clone();
         let wake = self.wake.clone();
@@ -62655,17 +62775,17 @@ mod streaming_writes {
             for i in 0..n {
                 let k = key(i);
                 mem.append(
-                    super::Writing::for_test(),
+                    unsafe { super::Writing::for_test() },
                     BlockedBloom::hash(&k),
                     &k,
                     &value,
                     &rd,
                 );
                 if i % 97 == 0 {
-                    mem.commit(super::Writing::for_test());
+                    mem.commit(unsafe { super::Writing::for_test() });
                 }
             }
-            mem.commit(super::Writing::for_test());
+            mem.commit(unsafe { super::Writing::for_test() });
             let mut biased = 0;
             for i in 0..n {
                 let e = mem.entry(i);
@@ -63757,11 +63877,12 @@ mod threading {
     }
 
     /// The store's writer key, and the proof it lends, are one each: the
-    /// compiler refuses a copy or a clone of either, which is what keeps a
-    /// table's writer-only state to the one thread that holds the key. A
-    /// type that is `Clone` or `Copy` makes the call below ambiguous and
-    /// the module fails to compile (the construction `static_assertions`'s
-    /// `assert_not_impl_any!` uses).
+    /// compiler refuses a copy, a clone or a default of either, which is
+    /// what keeps a table's writer-only state to the one thread that holds
+    /// the key. A type that is `Clone`, `Copy` or `Default` makes the call
+    /// below ambiguous and the module fails to compile (the construction
+    /// `static_assertions`'s `assert_not_impl_any!` uses). Where a key is
+    /// made is `tests/source.rs`'s to hold.
     #[test]
     fn the_writer_key_and_its_proof_neither_copy_nor_clone() {
         trait Ambiguous<A> {
@@ -63772,6 +63893,8 @@ mod threading {
         impl<T: Clone> Ambiguous<IsClone> for T {}
         struct IsCopy;
         impl<T: Copy> Ambiguous<IsCopy> for T {}
+        struct IsDefault;
+        impl<T: Default> Ambiguous<IsDefault> for T {}
         <super::WriterKey as Ambiguous<_>>::one();
         <super::Writing<'static> as Ambiguous<_>>::one();
     }
@@ -63794,7 +63917,7 @@ mod threading {
                     let k = key(i);
                     let v = vec![b'v'; (i % 7) as usize + 1];
                     mem.append(
-                        super::Writing::for_test(),
+                        unsafe { super::Writing::for_test() },
                         super::BlockedBloom::hash(&k),
                         &k,
                         &v,
@@ -63802,7 +63925,7 @@ mod threading {
                     );
                     i += 1;
                 }
-                mem.commit(super::Writing::for_test());
+                mem.commit(unsafe { super::Writing::for_test() });
                 on_commit(mem);
             }
         };
@@ -64700,8 +64823,8 @@ mod shared_table {
 
     /// The lock word of `k`'s record.
     fn lock_of(m: &MemTable, k: &[u8]) -> u32 {
-        let (_, p) = m.lean_find(m.hash(k), k, false).unwrap().unwrap();
-        m.lean_words(p).0.load(Acquire)
+        let (r, p) = m.lean_find(m.hash(k), k, false).unwrap().unwrap();
+        m.lean_words(r, p).0.load(Acquire)
     }
 
     /// The lean read ends a key's read where the live table's chain is one
@@ -65443,7 +65566,7 @@ mod put_index {
             for i in 0..4_000u32 {
                 let k = format!("pop-{i:08}").into_bytes();
                 m.put(
-                    super::Writing::for_test(),
+                    unsafe { super::Writing::for_test() },
                     mem_hash(&k),
                     &k,
                     b"v",
@@ -65492,7 +65615,14 @@ mod put_index {
                 } else {
                     assert_eq!(m.hash(k), mem_hash(k));
                 }
-                m.put(super::Writing::for_test(), m.hash(k), k, b"v", &rd, false);
+                m.put(
+                    unsafe { super::Writing::for_test() },
+                    m.hash(k),
+                    k,
+                    b"v",
+                    &rd,
+                    false,
+                );
             }
             for k in &keys {
                 let fnv = crate::flatindex::key_hash(k);
@@ -65522,7 +65652,14 @@ mod put_index {
             });
             let k = b"overwritten-key".to_vec();
             let wrote = |m: &MemTable, v: &[u8]| {
-                m.put(super::Writing::for_test(), m.hash(&k), &k, v, &rd, in_place)
+                m.put(
+                    unsafe { super::Writing::for_test() },
+                    m.hash(&k),
+                    &k,
+                    v,
+                    &rd,
+                    in_place,
+                )
             };
             assert!(!wrote(&m, b"first"), "a new key's put appends");
             let used = m.vals.used();
@@ -65539,7 +65676,7 @@ mod put_index {
             // An append makes the chain two values: the head's predecessor
             // is a value, not the tombstone, so the next put appends.
             m.append(
-                super::Writing::for_test(),
+                unsafe { super::Writing::for_test() },
                 m.hash(&k),
                 &k,
                 b"extra value!",
@@ -65553,11 +65690,23 @@ mod put_index {
             // tombstone's, so a head appended right after one sits where a
             // put's would: only the tombstone check tells them apart.
             let j = b"empty-then-more".to_vec();
-            m.append(super::Writing::for_test(), m.hash(&j), &j, b"", &rd);
-            m.append(super::Writing::for_test(), m.hash(&j), &j, b"abc", &rd);
+            m.append(
+                unsafe { super::Writing::for_test() },
+                m.hash(&j),
+                &j,
+                b"",
+                &rd,
+            );
+            m.append(
+                unsafe { super::Writing::for_test() },
+                m.hash(&j),
+                &j,
+                b"abc",
+                &rd,
+            );
             assert!(
                 !m.put(
-                    super::Writing::for_test(),
+                    unsafe { super::Writing::for_test() },
                     m.hash(&j),
                     &j,
                     b"xyz",
@@ -65572,10 +65721,16 @@ mod put_index {
             // older source's values below it are live, and a put of its
             // length appends the tombstone that masks them.
             let a = b"appended-first".to_vec();
-            m.append(super::Writing::for_test(), m.hash(&a), &a, b"abcd", &rd);
+            m.append(
+                unsafe { super::Writing::for_test() },
+                m.hash(&a),
+                &a,
+                b"abcd",
+                &rd,
+            );
             assert!(
                 !m.put(
-                    super::Writing::for_test(),
+                    unsafe { super::Writing::for_test() },
                     m.hash(&a),
                     &a,
                     b"wxyz",
@@ -65613,7 +65768,7 @@ mod put_index {
         for i in 0..20_000u32 {
             let k = key(i);
             m.put(
-                super::Writing::for_test(),
+                unsafe { super::Writing::for_test() },
                 mem_hash(&k),
                 &k,
                 format!("v{i}").as_bytes(),
@@ -65643,7 +65798,7 @@ mod put_index {
         for i in (0..20_000u32).step_by(3) {
             let k = key(i);
             m.put(
-                super::Writing::for_test(),
+                unsafe { super::Writing::for_test() },
                 mem_hash(&k),
                 &k,
                 format!("w{i}").as_bytes(),
@@ -65683,7 +65838,7 @@ mod put_index {
         let rd = Readers::new(false);
         let m = table();
         m.put(
-            super::Writing::for_test(),
+            unsafe { super::Writing::for_test() },
             mem_hash(&ka),
             &ka,
             b"a1",
@@ -65691,7 +65846,7 @@ mod put_index {
             false,
         );
         m.put(
-            super::Writing::for_test(),
+            unsafe { super::Writing::for_test() },
             mem_hash(&kb),
             &kb,
             b"b1",
@@ -65708,7 +65863,7 @@ mod put_index {
         assert!(ia.is_ok() && ib.is_ok() && ia != ib, "{ia:?} {ib:?}");
         // A second put of each lands on its own chain.
         m.put(
-            super::Writing::for_test(),
+            unsafe { super::Writing::for_test() },
             mem_hash(&kb),
             &kb,
             b"b2",
@@ -65716,7 +65871,7 @@ mod put_index {
             false,
         );
         m.put(
-            super::Writing::for_test(),
+            unsafe { super::Writing::for_test() },
             mem_hash(&ka),
             &ka,
             b"a2",
