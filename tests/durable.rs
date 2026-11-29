@@ -99,6 +99,45 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// Every thread of this process as the kernel has it -- its id, name and
+/// state, where it sleeps, and the syscall it is in with its arguments, a
+/// timed wait's among them -- for a test that gives up on a state it waits
+/// for: a stall is named by who waits on whom. Linux's `/proc`, and
+/// nothing where there is none.
+fn thread_states() -> String {
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+        return String::new();
+    };
+    let mut out: Vec<String> = tasks
+        .flatten()
+        .map(|t| {
+            let p = t.path();
+            let r = |f: &str| {
+                std::fs::read_to_string(p.join(f))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+            };
+            let stat = r("stat");
+            let state = stat
+                .rsplit(") ")
+                .next()
+                .and_then(|s| s.split(' ').next())
+                .unwrap_or("?")
+                .to_string();
+            format!(
+                "{} {:?} {state} wchan {} syscall {}",
+                t.file_name().to_string_lossy(),
+                r("comm"),
+                r("wchan"),
+                r("syscall")
+            )
+        })
+        .collect();
+    out.sort();
+    out.join("\n")
+}
+
 fn open_run(d: &Path) -> bool {
     std::fs::read_dir(d).unwrap().any(|e| {
         let n = e.unwrap().file_name().to_string_lossy().into_owned();
@@ -14332,9 +14371,19 @@ fn a_runs_commits_its_close_synced_before_a_due_one_outlive_older_log_frames() {
                     e.file_name() != tmp && e.metadata().map(|m| m.ino()).ok() == Some(ino)
                 })
             };
-            wait_for("the closed run's link", || {
-                linked(&dd) || flush_done.load(std::sync::atomic::Ordering::Acquire)
-            });
+            // Given up on, the threads say who waits on whom: the writer
+            // in its flush, the segment work, the seals' threads.
+            let t = std::time::Instant::now();
+            while !(linked(&dd) || flush_done.load(std::sync::atomic::Ordering::Acquire)) {
+                assert!(
+                    t.elapsed() < std::time::Duration::from_secs(120),
+                    "the closed run's link: the case was not reached; the levels {:?}; \
+                     the threads:\n{}",
+                    h.levels(),
+                    thread_states()
+                );
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
             assert!(
                 linked(&dd),
                 "the flush answered with the closed run's file linked under no name: {:?}",
