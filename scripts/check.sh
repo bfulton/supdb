@@ -206,6 +206,20 @@ for g in $groups; do
       one_tmp=$(cd "$one_tmp" && pwd -P)
       TMPDIR="$one_tmp" SUPDB_TEST_ONEFILE=1 \
         cargo test --profile checked --no-fail-fast
+      # The fault binary builds on a helper of its own (tests/durable.rs,
+      # `base`), its one link to the switch: its count that a store it
+      # builds is in one file, asked for by name, so a helper gone back to
+      # the default fails here and not by holding nothing.
+      out=$(TMPDIR="$one_tmp" SUPDB_TEST_ONEFILE=1 cargo test --profile checked \
+        --test durable the_stores_here_are_kept_in_one_file_under_the_switch -- --exact 2>&1) || {
+        printf '%s\n' "$out"
+        exit 1
+      }
+      printf '%s\n' "$out" |
+        grep -q "^test the_stores_here_are_kept_in_one_file_under_the_switch \.\.\. ok" || {
+        echo "onefile: the fault binary's count of its stores in one file did not run" >&2
+        exit 1
+      }
       TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
         cargo test --profile checked --test fuzz fuzz_range -- --exact
       TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 ZFUZZ_FROM=0 ZFUZZ_TO=4 \

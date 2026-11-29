@@ -35,6 +35,23 @@ fn base() -> Options {
     }
 }
 
+/// The switch's count: a store built on `base()` keeps a data file exactly
+/// where the switch says, so that the `onefile` group's green over this
+/// binary is read after a count that its stores were in one file. The
+/// group asks for this test by name (`scripts/check.sh onefile`).
+#[test]
+fn the_stores_here_are_kept_in_one_file_under_the_switch() {
+    let d = dir("dur-base-one");
+    let db = Db::create(&d, base()).unwrap();
+    assert_eq!(
+        db.one_counts().is_some(),
+        common::one_file_switch(),
+        "a store built on base() keeps a data file only under the switch"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 fn dir(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
@@ -1912,6 +1929,7 @@ fn a_failed_sync_of_the_held_log_is_kept_until_the_store_is_reopened() {
 fn a_failed_seal_drops_no_held_batch_it_would_have_covered() {
     let d = dir("dur-held-seal");
     let crash = dir("dur-held-seal-crash");
+    // A store of files: it cuts the seal's piece by its name.
     let opts = common::files(Options {
         wal_hold_bytes: 64 << 10,
         ..held_opts()
@@ -6609,6 +6627,7 @@ fn ss_named_by_no_manifest(d: &Path, piece: &str, why: &str) {
 fn a_seal_whose_directory_fsync_failed_is_named_by_no_manifest() {
     let d = dir("dur-ss-dirsync");
     let mut model = SsModel::new();
+    // A store of files: it removes a segment by its name.
     let (mut db, opts) = ss_store_with_a_merge_due(&d, common::files(base()), &mut model, |db| {
         db.hold_merge_landing(true)
     });
@@ -6670,6 +6689,7 @@ fn a_seal_whose_directory_fsync_failed_is_named_by_no_manifest() {
 fn a_seal_whose_data_fsync_failed_after_its_publish_is_named_by_no_manifest() {
     let d = dir("dur-ss-datasync");
     let mut model = SsModel::new();
+    // A store of files: it cuts the seal's piece by its name.
     let (mut db, opts) = ss_store_with_a_merge_due(&d, common::files(base()), &mut model, |_| {});
     assert_eq!(db.levels(), (1, 2));
     let pieces_before = seg_names(&d);
@@ -6744,6 +6764,7 @@ fn a_later_seal_names_no_seal_whose_fsync_failed_and_retires_none_of_its_log() {
         direct_ingest: false,
         seal_bytes: 1 << 20,
         l0_trigger: 1000,
+        // A store of files: it cuts a segment by its name.
         ..common::files(base())
     };
     let mut model = SsModel::new();
@@ -7256,6 +7277,7 @@ fn ss_pending_close(tag: &str, inline: bool) {
         seal_bytes: 1 << 20,
         manifest_pending: true,
         publish_in_background: !inline,
+        // A store of files: the pending shape, which one_file refuses.
         ..common::files(base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -8633,6 +8655,7 @@ fn every_arm_that_writes_a_slot_keeps_the_last_durable_one() {
         "pending",
         Options {
             manifest_pending: true,
+            // A store of files: the pending shape's arms, which one_file refuses.
             ..common::files(base())
         },
         OS_KEYS,
@@ -8643,6 +8666,7 @@ fn every_arm_that_writes_a_slot_keeps_the_last_durable_one() {
             "pending-cipher",
             Options {
                 manifest_pending: true,
+                // A store of files: the pending shape's arms, which one_file refuses.
                 ..common::files(under_cipher())
             },
             OS_KEYS,
@@ -8653,6 +8677,7 @@ fn every_arm_that_writes_a_slot_keeps_the_last_durable_one() {
         "inline",
         Options {
             publish_in_background: false,
+            // A store of files: the pending shape's arms, which one_file refuses.
             ..common::files(base())
         },
         OS_KEYS / 4,
@@ -9271,6 +9296,7 @@ fn os_files(d: &Path) -> BTreeMap<String, Vec<u8>> {
 /// are gone. A failed fdatasync there (`Options::fail_open_slot_sync`) is
 /// the open's answer, and the directory is left as the open found it.
 fn an_open_whose_slot_sync_fails(tag: &str, base: Options) {
+    // A store of files: it lists the files the open removes.
     let base = common::files(base);
     let under = matches!(base.encryption, Encryption::Cipher(_));
     let opts = os_opts(&base);
@@ -9732,6 +9758,7 @@ fn a_second_seals_slot_torn_over_an_owed_slot_is_not_named_durable_by_the_owed_s
 /// the pending slot as written or torn, and either opens to every
 /// acknowledged commit, the log behind it unretired.
 fn a_failed_pending_slot_sync(tag: &str, base: Options) {
+    // A store of files: the pending shape, which one_file refuses.
     let base = common::files(base);
     let opts = os_opts(&Options {
         manifest_pending: true,
@@ -9832,6 +9859,7 @@ fn a_pending_slot_whose_fdatasync_failed_stops_the_slots_until_a_reopen_under_a_
 /// seals its slots and has none from before the flags.
 #[test]
 fn an_upgrade_never_writes_first_over_the_slot_the_store_was_read_from() {
+    // A store of files: it writes slots naming segments by their files.
     let opts = os_opts(&common::files(base()));
     let d = dir("os-upgrade-torn");
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -10195,6 +10223,7 @@ fn a_run_below_the_slots_ids_is_not_lost_when_the_newest_slot_is_damaged() {
         partition_on_flush: false,
         flush_schedules: false,
         drain_names_partition: false,
+        // A store of files: it reads which segments a slot names by their files.
         ..common::files(base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -10251,6 +10280,7 @@ fn a_damaged_slot_over_a_flushed_run(again: Option<u32>, below: bool, n: u32) {
         partition_on_flush: !below,
         flush_schedules: !below,
         drain_names_partition: !below,
+        // A store of files: it reads which segments a slot names by their files.
         ..common::files(base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -10529,6 +10559,7 @@ fn a_fallback_onto_a_slot_naming_files_gone_is_refused_under_a_cipher() {
 #[test]
 fn an_open_whose_newest_slot_names_a_file_gone_refuses_and_leaves_every_file() {
     let d = dir("oo-gone-newest");
+    // A store of files: it removes a named segment's file.
     let opts = oo_slot_opts(common::files(base()));
     let model = oo_populated(&d, &opts, 5_000);
     let [newest, older] = oo_by_age(&d);
@@ -10567,6 +10598,7 @@ fn an_open_under_a_cipher_adopts_a_pending_segment_and_opens_again() {
         direct_ingest: false,
         seal_bytes: 1 << 20,
         l0_trigger: 1000,
+        // A store of files: the pending shape, which one_file refuses.
         ..common::files(under_cipher())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -10645,6 +10677,7 @@ fn the_windows_a_torn_publish_leaves_open_through_the_slot_before() {
             flush_schedules: case == "merge" || case == "empty" || case.starts_with("inputs"),
             seal_bytes: 1 << 20,
             l0_trigger: 1000,
+            // A store of files: it lists the segments no slot names.
             ..common::files(base())
         };
         let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -10891,6 +10924,7 @@ fn oo_populated(d: &Path, opts: &Options, n: u32) -> BTreeMap<Vec<u8>, Vec<Vec<u
 fn an_open_with_no_readable_slot_beside_partitions_refuses_and_leaves_every_file() {
     for how in ["emptied", "removed", "pieces"] {
         let d = dir(&format!("oo-noslot-{how}"));
+        // A store of files: it lists and removes the partitions' files.
         let opts = oo_slot_opts(common::files(base()));
         let model = oo_populated(&d, &opts, 20_000);
         let names = seg_names(&d);
@@ -10959,6 +10993,7 @@ fn an_open_with_both_slots_zeroed_refuses_and_leaves_every_file() {
 #[test]
 fn an_open_with_no_readable_slot_beside_envelopes_refuses_under_a_cipher() {
     let d = dir("oo-noslot-cipher");
+    // A store of files: it lists the envelopes' files.
     let opts = oo_slot_opts(common::files(under_cipher()));
     let model = oo_populated(&d, &opts, 5_000);
     let saved: Vec<Vec<u8>> = OO_SLOTS
@@ -11037,6 +11072,7 @@ fn a_pending_segment_adopted_by_an_open(how: OoTear, ord_durable: bool, pieces: 
         seal_bytes: 1 << 20,
         partition_bytes: Some(64 << 10),
         l0_trigger: 1000,
+        // A store of files: the pending shape, which one_file refuses.
         ..common::files(base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -11236,6 +11272,7 @@ fn an_open_whose_pending_fsync_fails_names_nothing_durable() {
         direct_ingest: false,
         seal_bytes: 1 << 20,
         l0_trigger: 1000,
+        // A store of files: the pending shape, which one_file refuses.
         ..common::files(base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -11311,6 +11348,7 @@ fn an_open_adopts_a_pending_segment_whose_durable_index_a_power_cut_took() {
         direct_ingest: false,
         seal_bytes: 1 << 20,
         l0_trigger: 1000,
+        // A store of files: the pending shape, which one_file refuses.
         ..common::files(base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -11432,6 +11470,7 @@ fn osl_changed(found: &BTreeMap<String, Vec<u8>>, d: &Path) -> Vec<String> {
 }
 
 fn a_torn_publish_over_an_owed_slot(tag: &str, base: Options) {
+    // A store of files: it forges slots over the segments' files.
     let base = common::files(base);
     let opts = os_opts(&base);
     let (d, mut db, mut model, t) = os_start(&format!("osl-torn-{tag}"), &opts);
@@ -11814,6 +11853,7 @@ fn osl_one_slot_file(d: &Path) {
 /// where the open refuses: the directory is left as the open found it,
 /// the file still absent. An open that answers Ok makes it.
 fn an_absent_other_slot(tag: &str, base: Options) {
+    // A store of files: it removes a slot's file, which a store in one file refuses to open without.
     let base = common::files(base);
     let slots = os_opts(&base);
     let d = dir(&format!("osl-absent-{tag}"));
@@ -14702,6 +14742,7 @@ fn an_open_after_a_crash_reads_only_the_segments_over_an_unnamed_segments_keys()
         flush_schedules: true,
         seal_bytes: 1 << 20,
         l0_trigger: 1000,
+        // A store of files: it lists the merge's unnamed outputs.
         ..common::files(base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -14832,6 +14873,7 @@ fn an_open_after_a_crash_holds_an_unnamed_segments_keys_to_pieces_without_fences
     let opts = Options {
         partition_on_flush: false,
         l0_trigger: 3,
+        // A store of files: it lists the merge's unnamed outputs.
         ..common::files(base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -14905,6 +14947,7 @@ fn an_open_after_a_crash_reads_no_piece_whose_fences_leave_an_unnamed_segments_k
         flush_schedules: true,
         seal_bytes: 1 << 20,
         l0_trigger: 2,
+        // A store of files: it lists the merge's unnamed outputs.
         ..common::files(base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -15024,6 +15067,7 @@ fn an_open_after_a_crash_holds_an_unnamed_segments_key_at_its_ranges_lower_fence
         flush_schedules: true,
         seal_bytes: 1 << 20,
         l0_trigger: 1000,
+        // A store of files: it lists the merge's unnamed outputs.
         ..common::files(base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -15209,6 +15253,7 @@ fn a_fallback_past_a_slot_whose_log_retired_is_refused() {
         // A retired log removed, not kept as the next file's: a recycled
         // one holds its last life's frames behind a new header.
         recycle_wal: false,
+        // A store of files: it reads which files the older slot names.
         ..common::files(base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
