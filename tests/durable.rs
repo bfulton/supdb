@@ -10528,7 +10528,9 @@ fn oo_merged_run(tag: &str) -> OoMerged {
     let c = dir(&format!("oo-merge-run-{tag}-kill"));
     let opts = Options {
         promote: false,
-        ..Options::default()
+        // A store of files: it lists the segments by their names and reads
+        // and damages the slot files.
+        ..common::files(base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let [birth, _] = oo_by_age(&d);
@@ -10622,7 +10624,9 @@ fn a_merge_after_a_failed_owed_slot_sync_starts_once_a_slot_is_on_the_device() {
     let c = dir("oo-merge-failsync-kill");
     let opts = Options {
         promote: false,
-        ..Options::default()
+        // A store of files: it lists the segments by their names and
+        // damages a slot file.
+        ..common::files(base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let mut model = BTreeMap::new();
@@ -10686,7 +10690,9 @@ fn an_open_finds_no_merge_in_the_crash_window_past_its_slot() {
         promote: false,
         partition_on_flush: false,
         flush_schedules: true,
-        ..Options::default()
+        // A store of files: it copies the directory's files and lists the
+        // merge's outputs by their names.
+        ..common::files(base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let mut model = BTreeMap::new();
@@ -10756,7 +10762,9 @@ fn an_open_finds_no_merge_past_its_slot_beside_a_pending_name() {
             checksums: false,
             ..Default::default()
         },
-        ..Options::default()
+        // A store of files: `manifest_pending`, which a store in one file
+        // refuses, and the slot files read by their names.
+        ..common::files(base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let mut model = BTreeMap::new();
