@@ -127,16 +127,13 @@
 //! passed over for the other slot, as a torn one is, and the store opens
 //! as the state that slot names or is refused where the log no longer
 //! reaches back to it. A log record that fails is where the log ends, as
-//! a torn tail is, and where a record of the file's own stands behind it
-//! holding what the open has not read, the open says so
-//! (`Db::log_read_short`). A log file's header that does not open as what
-//! it says is refused; one the store wrote for another file reads as a log
-//! with nothing in it, as the last life's header a crash at a rotation
-//! leaves. So what a changed byte can do is what a crash can do or the log
-//! cut at a record's end, or make the store refuse to be read, and no
-//! more: the store answers as a state it once acknowledged, or does not
-//! answer. A file put under another's name fails its first tag, whatever
-//! its kind.
+//! a torn tail is. A log file's header that does not open as what it says
+//! is refused; one the store wrote for another file reads as a log with
+//! nothing in it, as the last life's header a crash at a rotation leaves.
+//! So what a changed byte can do is what a crash can do or the log cut at
+//! a record's end, or make the store refuse to be read, and no more: the
+//! store answers as a state it once acknowledged, or does not answer. A
+//! file put under another's name fails its first tag, whatever its kind.
 //!
 //! A whole file put back is another matter. A log file put back from a
 //! history the store left behind after a cut, where a later log file holds
@@ -377,16 +374,6 @@ impl std::fmt::Debug for StoreCipher {
 /// the drop zeroes. What the caller's cipher makes of it (a key schedule)
 /// is the cipher's to wipe.
 struct Key(Box<[u8; KEY]>);
-
-/// Eight bytes from the operating system's generator, the one every id,
-/// key and nonce prefix is drawn from: a plain log file's salt, which its
-/// frames' CRCs are seeded with (`db::WAL_SALTED`). No secret: whoever can
-/// read the directory reads it.
-pub(crate) fn salt() -> Result<u64> {
-    let mut b = [0u8; 8];
-    random(&mut b)?;
-    Ok(u64::from_le_bytes(b))
-}
 
 impl Key {
     /// A key of zeroes, to be filled where it lies.
@@ -2952,7 +2939,7 @@ impl LogCipher {
     }
 
     /// Past the record `o` ended at, the first record of this file's
-    /// behind it, as `records_behind` finds it, and along the chain from
+    /// behind it (`record_after`), and along the chain from
     /// there those `take` passes over (`None`), to the first it answers:
     /// where it takes it (`Some(true)`), appended to `plain`, and
     /// `open_records`' walk gone on from its end, `o` extended to where
@@ -3010,42 +2997,6 @@ impl LogCipher {
         Some(end)
     }
 
-    /// Past the record `open_records` ended at, the records of this file's
-    /// behind it, each decrypted and handed to `found` until it answers
-    /// that the record holds what it looks for: whether one did. The first
-    /// is the first that opens along the chain of lengths from the failed
-    /// record (`open_on`), or, where none does and the failed record bears
-    /// the nonce that follows the one of the record before it -- a record
-    /// this open of the file wrote, whose length may be what failed -- the
-    /// record further on that bears the nonce after that, looked for to the
-    /// file's end; then each along the chain from there, past any that
-    /// fails, to the file's end. A record that opens is this file's, at its
-    /// place, under its key. Every byte decrypted, a trial's included, is
-    /// `spend`'s, which refuses once the work is past what a file's own
-    /// tail could ask (`Wal::replay`).
-    pub(crate) fn records_behind(
-        &self,
-        file: &[u8],
-        o: &Opened,
-        spend: &mut dyn FnMut(usize) -> Result<()>,
-        mut found: impl FnMut(&[u8]) -> Result<bool>,
-    ) -> Result<bool> {
-        let mut plain = Vec::new();
-        let Some(mut end) = self.record_after(file, o, spend, &mut plain)? else {
-            return Ok(false);
-        };
-        loop {
-            if found(&plain)? {
-                return Ok(true);
-            }
-            plain.clear();
-            match self.open_on(file, end, spend, &mut plain)? {
-                Some(e) => end = e,
-                None => return Ok(false),
-            }
-        }
-    }
-
     /// The first record at `p` or past it, along the chain the lengths
     /// from `p` name, that opens, into `plain`, and where it ends: a record
     /// that fails its tag is passed by its length, unverified, and the one
@@ -3068,7 +3019,10 @@ impl LogCipher {
         Ok(None)
     }
 
-    /// `records_behind`'s first record, into `plain`, and where it ends.
+    /// The first record of this file's behind the one `o` ended at, into
+    /// `plain`, and where it ends: the first that opens along the chain of
+    /// lengths from the failed record (`open_on`), or, where none does, by
+    /// the nonce after its own (`by_nonce`).
     fn record_after(
         &self,
         file: &[u8],
@@ -3135,7 +3089,6 @@ impl LogCipher {
         Ok(None)
     }
 }
-
 /// What `open_records` read of a log file: each record's ends in the
 /// plaintext and in the file, the place the first that did not open
 /// stands at, and where the last that did begins.
@@ -5905,124 +5858,6 @@ pub(crate) mod tests {
             other.vault().open_manifest(&slot).is_err(),
             "another store's key"
         );
-    }
-
-    /// Past the record a log's walk stopped at, the records behind it: the
-    /// first that opens along the chain its length names, or, its length
-    /// changed, the one bearing the next nonce; then each along the chain,
-    /// walked on past those `found` passes over and those that fail. And a
-    /// file forged so that every sixteen bytes bear the nonce looked for,
-    /// each behind a length that runs to the file's end, is refused once
-    /// the work spent passes the budget, where each trial decrypted the
-    /// file's tail (the review's item 6).
-    #[test]
-    fn the_records_behind_a_failed_one_are_walked_and_the_work_is_bounded() {
-        let real = dir("log-behind");
-        let held = Vault::create(&real, &cipher(1)).unwrap();
-        let v = held.vault();
-        let (mut log, wrapped) = v.log_begin(4, 5, 4).unwrap();
-        let mut file = vec![0u8; 68];
-        let mut rec = Vec::new();
-        let mut starts = Vec::new();
-        for i in 0..8u8 {
-            starts.push(file.len());
-            log.seal_into(file.len() as u64, &[i; 40], &mut rec)
-                .unwrap();
-            file.extend_from_slice(&rec);
-        }
-        let log = v.log_resume(4, 5, 4, &wrapped).unwrap().unwrap();
-        let free = &mut |_: usize| Ok(());
-        let walk = |file: &[u8], spend: &mut dyn FnMut(usize) -> Result<()>| {
-            let o = log.open_records(file, 68, &mut Vec::new());
-            let mut seen = Vec::new();
-            let r = log.records_behind(file, &o, spend, |p| {
-                seen.push(p[0]);
-                Ok(p[0] == 6)
-            });
-            (o.ends.len(), r.map(|f| (f, seen)))
-        };
-        // Record 2's tag changed: 3 found by its length, 4 to 6 walked on.
-        let mut bad = file.clone();
-        bad[starts[3] - 1] ^= 1;
-        let (n, r) = walk(&bad, free);
-        assert_eq!((n, r.unwrap()), (2, (true, vec![3, 4, 5, 6])));
-        // A second open of the file writes on under a prefix of its own,
-        // and the length of its first record changed: the record after it
-        // found by the failed record's own prefix and the count after its
-        // (the second review's item 11), where the prefix of the record
-        // before, the first open's, found nothing.
-        let mut second = v.log_resume(4, 5, 4, &wrapped).unwrap().unwrap();
-        let mut two = file.clone();
-        let mut more = Vec::new();
-        for i in 8..12u8 {
-            more.push(two.len());
-            second
-                .seal_into(two.len() as u64, &[i; 40], &mut rec)
-                .unwrap();
-            two.extend_from_slice(&rec);
-        }
-        two[more[0]] ^= 1;
-        let o = log.open_records(&two, 68, &mut Vec::new());
-        assert_eq!(
-            o.ends.len(),
-            8,
-            "premise: the walk ends at the second open's first"
-        );
-        let mut seen = Vec::new();
-        let found = log
-            .records_behind(&two, &o, free, |p| {
-                seen.push(p[0]);
-                Ok(p[0] == 10)
-            })
-            .unwrap();
-        assert_eq!((found, seen), (true, vec![9, 10]));
-        // Records 2 and 3 changed: 3 passed by its length, 4 found.
-        let mut bad = file.clone();
-        bad[starts[3] - 1] ^= 1;
-        bad[starts[4] - 1] ^= 1;
-        let (n, r) = walk(&bad, free);
-        assert_eq!((n, r.unwrap()), (2, (true, vec![4, 5, 6])));
-        // Record 2's tag and record 3's head changed, its length and its
-        // nonce: 4 found by a nonce of this open's past the last's.
-        let mut bad = file.clone();
-        bad[starts[3] - 1] ^= 1;
-        bad[starts[3]..starts[3] + RECORD_HEAD].fill(0);
-        let (n, r) = walk(&bad, free);
-        assert_eq!((n, r.unwrap()), (2, (true, vec![4, 5, 6])));
-        // Record 2's length changed: 3 found by its nonce.
-        let mut bad = file.clone();
-        bad[starts[2]] ^= 1;
-        let (n, r) = walk(&bad, free);
-        assert_eq!((n, r.unwrap()), (2, (true, vec![3, 4, 5, 6])));
-        // The forged tail: the nonce looked for every sixteen bytes.
-        let mut forged = file[..starts[3]].to_vec();
-        forged[starts[2]] ^= 1;
-        let want = {
-            let mut n = file[starts[1] + 4..starts[1] + RECORD_HEAD].to_vec();
-            let c = u32::from_le_bytes(n[8..].try_into().unwrap()) + 2;
-            n[8..].copy_from_slice(&c.to_le_bytes());
-            n
-        };
-        let body = 1usize << 20;
-        let at = forged.len();
-        forged.resize(at + body + 64, 0);
-        let mut q = at;
-        while q + RECORD_HEAD <= at + body {
-            let len = (forged.len() - q - RECORD_HEAD - TAG) as u32;
-            forged[q..q + 4].copy_from_slice(&len.to_le_bytes());
-            forged[q + 4..q + RECORD_HEAD].copy_from_slice(&want);
-            q += 16;
-        }
-        let mut left = 4 * forged.len() as u64 + (1 << 20);
-        let budget = &mut |n: usize| match left.checked_sub(n as u64) {
-            Some(l) => {
-                left = l;
-                Ok(())
-            }
-            None => Err(refused("spent")),
-        };
-        let (_, r) = walk(&forged, budget);
-        assert_eq!(r.unwrap_err().to_string(), "spent");
     }
 
     /// A log's records open in order to what was sealed, and stop at the

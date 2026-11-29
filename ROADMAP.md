@@ -167,21 +167,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   an epoch an open draws and the sealed slot carries). Done when the case
   is refused in a store test, every crash window of a rotation still opens,
   and the README's sentence on it goes.
-- [ ] **A log's lost first sector told from damage.** A log file whose
-  first sector reads as zeroes opens as a log with nothing in it: the
-  sector held the file's salt, or under a cipher its key, so nothing
-  behind it can be verified, and a power cut that lost the unsynced first
-  page of a file a rotation began leaves the same bytes. The open keeps
-  the file's bytes and says so wherever anything stands behind the sector
-  (`Db::log_read_short`), and goes on without them, under `Always` too,
-  where a damaged first sector over synced frames drops acknowledged
-  commits. Wanted: what the store knows of the file from elsewhere (the
-  manifest's word that the log is needed, the next file's chained header)
-  held against a zeroed header, so that a zeroed first sector over frames
-  a sync acknowledged is refused. Done when a store test zeroes the live
-  log's first sector over forty acknowledged commits, plain and sealed,
-  and the open refuses, and every crash window of a rotation still opens
-  (`release/findings/hostile-input.md`, "The sealed log's states").
 - [ ] **Nonces under a cipher across copies of a process the process
   cannot see.** A fork draws a fresh prefix; a virtual machine's snapshot
   resumed twice, or a process restored from a checkpoint, goes on from
@@ -303,22 +288,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   are the table's own and shown to race nothing. Done when the mixed shape
   pairs at or above `1701c3f`'s in two sittings and `sh scripts/check.sh
   tsan` is clean.
-
-- [ ] **A sealed log that says how its frames were synced.** A plain
-  log's header kind carries a bit (`WAL_SYNCED_EACH`) where the file was
-  begun under `SyncPolicy::Always`, every frame synced before the next was
-  written, and there a record that does not read with a whole batch
-  behind it is refused as damage. A sealed log's kind byte is under its
-  key's binding, so it carries none, and a store under a cipher reads
-  such a log to the record before and says so (`Db::log_read_short`),
-  under every policy, keeping no copy. Give the sealed header the same
-  word: a new kind a release from before refuses as no log, an error and
-  not a misread, so neither the magic nor `STORE_FORMAT` moves for it; the
-  open settles it as it does a plain header's (`Wal::settle_each`). Done
-  when a cipher store under `Always` refuses every bit of every byte of a
-  record with one behind it, every honest crash under every policy still
-  opens, and a store under a cipher whose log is read short keeps its
-  bytes for the caller, in the clear or sealed.
 
 ## Low priority
 

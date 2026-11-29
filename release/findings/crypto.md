@@ -253,9 +253,3 @@ on the coordination branch at `6f276d70` too: not this pass's, and the
 coordinator's to place. The fuzz past the ranges,
 `sh release/findings/hostile-input/fuzz-long.sh MODE 24 1024 50 3`:
 `cipher` 20 blocks ok, 57,518 chunks decrypted; `onefile` 20 blocks ok.
-
-## The low "two header shapes read as an empty log", after HM-1 and the crypto pass
-
-HM-1 (`claude/supdb-pretag-wal-format`) left both shapes to this finding: each is decided before any frame is walked, and in each what is gone is what a walk would verify anything behind it with. On the merged branch:
-- A sealed header whose key does not unwrap as what it says is refused, whatever `recycle_wal` says (`Wal::sealed`, this pass); a header the store wrote for another file reads as empty, the rotation's crash state.
-- A first sector of zeroes still reads as an empty log, before any key is asked: the sector holds the file's key, so nothing behind it can be unsealed, no copy is kept and `Db::log_read_short` names nothing. Plain, the same shape keeps the file's bytes under `wal-<id>.aside` and is named there. Telling it from a crash needs what the store knows of the file from elsewhere (the manifest's `needs_log`, the chain's next file), this finding's proposal, still open.

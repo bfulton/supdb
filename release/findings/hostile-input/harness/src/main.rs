@@ -472,6 +472,8 @@ fn read_segment(bytes: &[u8], m: &Model, check: bool) -> Outcome {
             sink += n.unwrap_or(0);
             true
         });
+        let mut w = blob.run_walk();
+        let _ = &mut w;
         let _ = blob.block_extents();
         let _ = blob.intersect_fixed(b"k00001", b"k00002", 8);
         std::hint::black_box(sink);
@@ -773,63 +775,6 @@ fn t_crcoff(from: u64, to: u64) -> Tally {
 
 // -------------------------------------------------------------------- stores
 
-/// The price of the look past a log's end at an open where nothing is
-/// wrong: a store under the default options (`Always`, `recycle_wal`,
-/// `seal_rotates_wal` off, a pre-written reach), driven until its live log
-/// is a recycled file with a last life behind its frames, closed, and
-/// opened `reps` times. Under a salt the look reads to the file's end:
-/// each open's time is printed beside the live file's length, the median
-/// last.
-fn t_walscan(reps: usize) -> Tally {
-    let dir = scratch("walscan");
-    let opts = supdb::Options {
-        direct_ingest: false,
-        ..supdb::Options::default()
-    };
-    let mut db = supdb::Db::create(&dir, opts.clone()).expect("create");
-    let val = vec![b'x'; 200];
-    let mut i = 0u64;
-    while db.seal_waits().wal_rotations < 3 {
-        db.put(format!("k{i:010}").as_bytes(), &val);
-        db.commit().expect("commit");
-        i += 1;
-    }
-    for j in 0..100u64 {
-        db.put(format!("t{j:010}").as_bytes(), &val);
-        db.commit().expect("commit");
-    }
-    let (live, _, written) = db.wal_durable();
-    drop(db);
-    let len = std::fs::metadata(&live).map(|m| m.len()).unwrap_or(0);
-    eprintln!(
-        "walscan: {i} commits, live {} of {len} bytes, {written} written",
-        live.display()
-    );
-    let mut times = Vec::new();
-    for _ in 0..reps.max(1) {
-        let t = std::time::Instant::now();
-        let db = supdb::Db::open(&dir, opts.clone()).expect("open");
-        times.push(t.elapsed());
-        assert!(db.log_read_short().is_empty(), "an honest store read short");
-        drop(db);
-    }
-    for t in &times {
-        eprintln!("walscan open: {:.3} ms", t.as_secs_f64() * 1e3);
-    }
-    times.sort();
-    eprintln!(
-        "walscan median: {:.3} ms over {} opens",
-        times[times.len() / 2].as_secs_f64() * 1e3,
-        times.len()
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-    Tally {
-        cases: times.len() as u64,
-        opened: times.len() as u64,
-        ..Default::default()
-    }
-}
-
 fn scratch(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("supdb-hostile-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
@@ -987,8 +932,6 @@ fn read_store(dir: &Path, kind: Kind, h: &History) -> Outcome {
         }
     });
     drop(rd);
-    // What the open said it read short of its log (`Db::log_read_short`).
-    let short = db.log_read_short().len();
     let _ = db.close();
     match wrong {
         Some(w) => Outcome::Misread(w),
@@ -997,7 +940,7 @@ fn read_store(dir: &Path, kind: Kind, h: &History) -> Outcome {
             if earlier {
                 EARLIER.fetch_add(1, Ordering::Relaxed);
                 if std::env::var_os("HOSTILE_WHY").is_some() {
-                    eprintln!("EARLIER said={short} {}", CASE.lock().unwrap());
+                    eprintln!("EARLIER {}", CASE.lock().unwrap());
                 }
             }
             Outcome::Opened
@@ -1026,11 +969,6 @@ fn t_store(kind: Kind, from: u64, to: u64, only: Option<&str>) -> Tally {
         .collect();
     files.sort();
     eprintln!("{label}: files {files:?}");
-    // `HOSTILE_KEEP=DIR` keeps the pristine store's files there, to read a
-    // case against.
-    if let Some(keep) = std::env::var_os("HOSTILE_KEEP") {
-        copy_dir(&pristine, Path::new(&keep));
-    }
     // The pristine copy after its crash must read as its last state.
     let work = base.join("work");
     copy_dir(&pristine, &work);
@@ -1617,7 +1555,6 @@ fn main() {
         "onefile" => t_store(Kind::OneFile, from, to, only),
         "cipher" => t_store(Kind::Cipher, from, to, only),
         "envelope" => t_envelope(from, to),
-        "walscan" => t_walscan(to as usize),
         other => panic!("unknown target {other}"),
     };
     println!(

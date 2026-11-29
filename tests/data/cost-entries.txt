@@ -143,8 +143,6 @@ Db::forms_position	-	a test seam or a counter: reads or sets the store's bookkee
 Db::retired_states	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::phase_ns	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::seal_waits	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
-Db::log_records_at_most	-	a test seam that sets the most a sealed log record holds, so a write past it is sealed as several as one past 4 GiB is, at no key, entry, block or step of an operation
-Db::log_read_short	-	what the open read of its log, answered from what the open kept: at no key, entry, block or step of an operation
 Db::tail_swaps	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::table_handed	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::frozen_tables	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
@@ -186,8 +184,7 @@ Db::fail_next_slot_sync	-	a test seam or a counter: reads or sets the store's bo
 Db::watch_slot_writes	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::fail_next_loose_wal_sync	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::fail_next_wal_dir_sync	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
-Db::fail_next_loose_wal_open	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
-Db::fail_next_wal_chain	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::log_records_at_most	-	a test seam that sets the most a sealed log record holds, so a write past it is sealed as several as one past 4 GiB is, at no key, entry, block or step of an operation
 Db::fail_next_dir_guard	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::dir_guards	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::is_guarded	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
