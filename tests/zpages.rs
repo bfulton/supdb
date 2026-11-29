@@ -2524,7 +2524,6 @@ fn the_block_cache_under_the_compact_form_touches_no_raw_page() {
     no_raw_touches("rawtouches-cache", true);
 }
 
-
 /// The body of the two tests above: the store, its phases and the reads
 /// under each, counted on the writer and a handle, the count held to zero.
 fn no_raw_touches(name: &str, cache: bool) {
@@ -2999,7 +2998,6 @@ fn the_overlay_walk_through_the_cursor_opens_a_group_a_group_it_crosses() {
         "{cursor:.1} opens a scan through the cursor: {opens:?}"
     );
 }
-
 
 /// Out of core a block's build asks the kernel for every piece's records
 /// over the block before it reads any (`Reader::pieces_willneed`). With
@@ -11876,8 +11874,6 @@ fn the_gate_decides_the_form_an_attached_cell_serves() {
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
-
-
 
 /// The bytes of the files under `dir` whose names start with `prefix` that
 /// the page cache holds: `mincore` over a read-only mapping of each, which
