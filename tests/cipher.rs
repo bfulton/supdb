@@ -3168,17 +3168,24 @@ fn a_loose_log_chained_in_place_opens_either_side_of_the_write() {
         want,
         "the control"
     );
+    // The sync chains the live file; a loose file before it that waits to
+    // retire is left as it is, and a file that retired is gone.
+    let newest = loose.iter().map(|(n, _)| n.clone()).max().unwrap();
     let kept: Vec<_> = loose
         .iter()
         .filter_map(|(n, b)| Some((n, b, &synced.iter().find(|(m, _)| m == n)?.1)))
+        .filter(|(_, _, after)| after[7] == 4)
         .collect();
     assert!(
-        !kept.is_empty(),
-        "the premise, a loose file the sync left in place: {:?}",
-        loose.iter().map(|(n, _)| n).collect::<Vec<_>>()
+        kept.iter().any(|(n, _, _)| **n == newest),
+        "the premise, the newest loose file {newest} chained by the sync: {:?}",
+        synced
+            .iter()
+            .filter(|(n, _)| n.starts_with("wal-"))
+            .map(|(n, b)| (n, b.get(7)))
+            .collect::<Vec<_>>()
     );
     for (name, before, after) in kept {
-        assert_eq!(after[7], 4, "{name}: chained by the sync");
         assert_eq!(after[8..16], before[8..16], "{name}: the id");
         assert_ne!(
             after[16..76],
@@ -3214,10 +3221,11 @@ fn a_loose_log_chained_in_place_opens_either_side_of_the_write() {
 /// A log file the store retired, put back from a copy taken before the
 /// store ran on from a cut of it, holds records past what the slot covers,
 /// written in another history: its tail and the live log's would be
-/// spliced into a state the store never held. A file older than every file
-/// the slot needs holds nothing the slot does not cover, so one that does
-/// is refused, the directory as found. And a file the slot retired that a
-/// crash left in place, all of it covered, opens.
+/// spliced into a state the store never held, the live log's records at
+/// the sequences the old tail took skipped. No log the store writes holds
+/// a sequence twice past the slot, so the open refuses one that does, the
+/// directory as found. And a file the slot retired that a crash left in
+/// place, all of it covered, opens.
 #[test]
 fn a_retired_log_put_back_from_another_history_is_refused() {
     let _one = one_at_a_time();
@@ -3293,6 +3301,6 @@ fn a_retired_log_put_back_from_another_history_is_refused() {
         }
         Err(e) => e.to_string(),
     };
-    assert!(e.contains("the slot does not cover"), "refused as {e}");
+    assert!(e.contains("the log holds two histories"), "refused as {e}");
     assert!(snapshot(&dir) == before, "the directory was changed");
 }

@@ -348,8 +348,9 @@ directory made without the key does, each held by the test named
   crash at a rotation leaves, reads as a log with nothing in it
   (`a_changed_byte_in_a_logs_header_is_refused`,
   `a_loose_log_chained_in_place_opens_either_side_of_the_write`);
-- a log file the store had retired put back, holding records the manifest
-  does not cover: the `open` is refused, the directory as found
+- a log file put back from a history the store left behind after a cut of
+  it, where a later log file holds records at the sequences it holds past
+  the manifest: the `open` is refused, the directory as found
   (`a_retired_log_put_back_from_another_history_is_refused`).
 
 The layout of a store under a cipher is not yet one a release promises to
@@ -359,9 +360,9 @@ of a version it does not read, by name, before it touches anything.
 What is not detected is the store taken back to an earlier state of
 itself: the directory, or files of it, put back from an older copy, or the
 log cut at a record's end. Nothing in a directory can say that a newer one
-existed. Nor is a log file the store still needs replaced by its copy from
-a history the store left behind, after such a cut: the store can open as a
-mix of the two histories.
+existed. Nor is a log file put back from a history the store left behind
+after such a cut where no later log file holds the sequences it holds, the
+newest file for one: the store can open as a mix of the two histories.
 
 What it costs beside the cipher: an ordered load is written to the log as
 well as to its segment, and it is Linux only. Every option a store in the

@@ -135,10 +135,11 @@
 //! store answers as a state it once acknowledged, or does not answer. A
 //! file put under another's name fails its first tag, whatever its kind.
 //!
-//! A whole file put back is another matter. A log file the store retired,
-//! put back holding records the slot does not cover, is from another
-//! history and is refused. One the store still needs, replaced by its copy
-//! from a history the store left behind after a cut, is not told apart: its
+//! A whole file put back is another matter. A log file put back from a
+//! history the store left behind after a cut, where a later log file holds
+//! records at the sequences it holds past the slot, is refused: no log the
+//! store writes holds a sequence twice (`Wal::overlap`). Where nothing
+//! after it overlaps it, the newest file for one, it is not told apart: its
 //! records are this store's, under this file's key, and the store can open
 //! as a mix of the two histories (`ROADMAP.md`).
 //!

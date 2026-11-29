@@ -6012,6 +6012,15 @@ impl Wal {
     /// sequence answered with an end is the one the fill reached: what a
     /// short run did hold is before the end.
     ///
+    /// `floor` is where the log the open replays begins, the sequence the
+    /// slot taken covers up to: a record this file holds at or above it and
+    /// below `from` is one the files before it already held, and no log
+    /// the store wrote holds a sequence twice past the slot. Under a cipher
+    /// the open names its floor, since there the case is a file put back
+    /// from another history of the store, whose records open under the
+    /// store's keys (`Wal::overlap`); in the clear it is `from`, and checks
+    /// nothing.
+    ///
     /// Under a cipher, a file whose header is a sealed log's with a key
     /// that is not this file's is the last life's header under the next
     /// life's name, the state a crash at a rotation leaves where the log's
@@ -6026,6 +6035,7 @@ impl Wal {
         path: &Path,
         id: u64,
         from: u64,
+        floor: u64,
         first: bool,
         apply: impl FnMut(u8, u64, &[u8], &[u8]),
         fill: impl FnMut(u64, u64) -> Result<u64>,
@@ -6058,7 +6068,7 @@ impl Wal {
             return Ok((from, 0, false));
         }
         let Some(v) = path.parent().and_then(vault::under) else {
-            return Wal::replay_frames(buf, id, from, first, apply, fill);
+            return Wal::replay_frames(buf, id, from, floor, first, apply, fill);
         };
         // Under a cipher: the records unsealed, one after another to the
         // first that fails its check, into the frames a plain log holds
@@ -6071,7 +6081,8 @@ impl Wal {
         };
         let mut frames = wal_header(kind).to_vec();
         let ends = enc.open_records(buf, WAL_SEALED_LEN, &mut frames);
-        let (next, valid, ended) = Wal::replay_frames(&frames, id, from, first, apply, fill)?;
+        let (next, valid, ended) =
+            Wal::replay_frames(&frames, id, from, floor, first, apply, fill)?;
         let valid = ends
             .iter()
             .rev()
@@ -6080,11 +6091,24 @@ impl Wal {
         Ok((next, valid, ended))
     }
 
+    /// What a replay meets in a record it skips as below `from` and at or
+    /// above `floor`: a sequence the files before this one already took,
+    /// past what the slot covers, held again.
+    #[cold]
+    fn overlap(s: u64, from: u64) -> std::io::Error {
+        err(&format!(
+            "refused: a log file holds a record of sequence {s}, which the files before it in \
+             the log already hold, past what the manifest slot covers, up to {from}: the log \
+             holds two histories of the store; nothing was removed"
+        ))
+    }
+
     /// `replay` over a plain log's bytes, `buf`.
     fn replay_frames(
         buf: &[u8],
         id: u64,
         from: u64,
+        floor: u64,
         first: bool,
         mut apply: impl FnMut(u8, u64, &[u8], &[u8]),
         mut fill: impl FnMut(u64, u64) -> Result<u64>,
@@ -6167,6 +6191,8 @@ impl Wal {
                                 return Err(err("wal sequence gap: a durable record is missing"));
                             }
                             next_seq = s + 1;
+                        } else if s >= floor {
+                            return Err(Wal::overlap(s, from));
                         }
                     }
                     if seq >= from {
@@ -39352,6 +39378,7 @@ impl Db {
                         &Db::wal_path(dir, id),
                         id,
                         at,
+                        at,
                         i == 0,
                         |_, _, _, _| {},
                         &mut fill,
@@ -39460,6 +39487,7 @@ impl Db {
                 &Db::wal_path(dir, id),
                 id,
                 from,
+                if held.is_some() { sealed } else { from },
                 i == 0,
                 |kind, seq, k, v| {
                     // A delete older than a run taken at this open, of a key
@@ -39491,20 +39519,6 @@ impl Db {
                 },
                 &mut run_held,
             )?;
-            // Under a cipher, a file older than the oldest the slot needs
-            // was retired behind a slot that covered it, and holds nothing
-            // past what the slot covers; one that does is from another
-            // history -- a copy taken before the store ran on from a cut
-            // of it -- whose tail and the live log's would be spliced
-            // into a state the store never held. A file a crash left in
-            // place after its retirement holds nothing past it, and opens.
-            if held.is_some() && id < needs_log && next > from {
-                return Err(err(&format!(
-                    "refused: the log file wal-{id:08}, which the manifest slot no longer \
-                     needs, holds records from sequence {from} on, which the slot does not \
-                     cover: it is from another history of the store; nothing was removed"
-                )));
-            }
             // A file the log ended at answers no frame of its own applied
             // (`replay_frames`), and the sequence the fill reached.
             applied.push(next != from && !ended);
@@ -64318,6 +64332,7 @@ mod wal_frames {
         Wal::replay(
             path,
             7,
+            from,
             from,
             true,
             |kind, _, k, v| {

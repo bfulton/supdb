@@ -157,12 +157,12 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   Done when a store rotated opens under the new keys alone, the old marker
   with the old caller key unwraps nothing a slot names, and each step's
   crash window is tested.
-- [ ] **A log under a cipher bound to its history.** A log file the
-  slot still needs, replaced by its copy from a history the store left
-  after a cut (the copy taken before the cut, the store run on from it),
-  replays: its records are under its own key, and the open splices the
-  two histories into a state it never held. A retired file put back is
-  refused already. Wanted: each log file bound to what comes before it (its
+- [ ] **A log under a cipher bound to its history.** A log file put back
+  from a history the store left after a cut (the copy taken before the
+  cut, the store run on from it) replays where no later file holds the
+  sequences it holds, the newest file for one: its records are under its
+  own key, and the open splices the two histories into a state it never
+  held. Where a later file overlaps it, the open refuses already. Wanted: each log file bound to what comes before it (its
   first sequence and a value from the file before it in its key's wrap, or
   an epoch an open draws and the sealed slot carries). Done when the case
   is refused in a store test, every crash window of a rotation still opens,
