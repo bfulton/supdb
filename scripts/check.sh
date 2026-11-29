@@ -206,6 +206,20 @@ for g in $groups; do
       one_tmp=$(cd "$one_tmp" && pwd -P)
       TMPDIR="$one_tmp" SUPDB_TEST_ONEFILE=1 \
         cargo test --profile checked --no-fail-fast
+      # The fault binary builds on a helper of its own (tests/durable.rs,
+      # `base`), its one link to the switch: its count that a store it
+      # builds is in one file, asked for by name, so a helper gone back to
+      # the default fails here and not by holding nothing.
+      out=$(TMPDIR="$one_tmp" SUPDB_TEST_ONEFILE=1 cargo test --profile checked \
+        --test durable the_stores_here_are_kept_in_one_file_under_the_switch -- --exact 2>&1) || {
+        printf '%s\n' "$out"
+        exit 1
+      }
+      printf '%s\n' "$out" |
+        grep -q "^test the_stores_here_are_kept_in_one_file_under_the_switch \.\.\. ok" || {
+        echo "onefile: the fault binary's count of its stores in one file did not run" >&2
+        exit 1
+      }
       TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
         cargo test --profile checked --test fuzz fuzz_range -- --exact
       TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 ZFUZZ_FROM=0 ZFUZZ_TO=4 \
@@ -248,6 +262,11 @@ for g in $groups; do
           cargo clippy --release --all-targets --target "$mac" -- -D warnings
       fi
       sh scripts/fmt.sh --check
+      # The crate's docs, built with rustdoc's warnings denied: a link from
+      # a public item's doc to a private one, or to a name that is gone,
+      # is refused here. Clippy and the format read no doc link.
+      say "rustdoc"
+      RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
       # The door, by symbol, and its red input (scripts/door/run.sh).
       say "door"
       sh scripts/door/run.sh || exit 1
@@ -272,8 +291,9 @@ for g in $groups; do
       # sizes; the check is that the module still links, and builds clean.
       sh web/build.sh
       # The envelope's layout is written down in src/crypt.rs and again in
-      # web/crypt.mjs; tests/data/crypt-v1.bin is what holds the two to one
-      # answer, and this is the half of that the test group does not run.
+      # web/crypt.mjs; tests/data/crypt-v1.bin and crypt-v2.bin are what hold
+      # the two to one answer, and this is the half of that the test group
+      # does not run.
       node web/crypt.test.mjs
       # The browser reader held to the hostile-input cases the segment
       # readers are held to (tests/hostile.rs writes them, the module reads
@@ -389,7 +409,8 @@ for g in $groups; do
         a_store_under_a_key_is_ciphertext_on_the_device_and_reads_as_itself \
         a_locked_store_is_refused_by_name_and_opens_under_its_key \
         a_directory_under_one_key_refuses_a_store_under_another \
-        a_store_kept_one_way_is_refused_the_other; do
+        a_store_kept_one_way_is_refused_the_other \
+        a_store_under_a_key_left_by_a_crash_reopens_with_every_acknowledged_commit; do
         printf '%s\n' "$out" | grep -q "^test $t \.\.\. ok" || {
           echo "fscrypt: $t did not run" >&2
           exit 1

@@ -608,7 +608,7 @@ fn view_checked(page: &[u8]) -> Result<PageView<'_>, ZError> {
 }
 
 /// A verified page's view: the header's bounds and where each group's key
-/// lies, and none of the cross-checks [`view_checked`] makes between the
+/// lies, and none of the cross-checks `view_checked` makes between the
 /// directory's values -- the keys ascending, the firsts ascending below the
 /// count, each payload where the one before ends, the lengths summing to
 /// the header's. A page this process has passed through [`parse_page`] and
@@ -1116,7 +1116,7 @@ impl PartGroup<'_> {
 /// record-coded.
 ///
 /// For a walk's own decode of a group it will not read to the end
-/// (`Options::zpages_walk_part`): a scan's last group is read half way at
+/// (`zfile::ZMemo::scans`): a scan's last group is read half way at
 /// the mean, the decoder is sequential and its cost is its tokens. The
 /// page is one whose every group a first decode has walked whole, as
 /// [`seek_group_partly`]'s is, and nothing is verified again; what a
@@ -2164,9 +2164,9 @@ pub struct FillScratch {
     pub hint: usize,
     /// The coding tried first for a group that compresses:
     /// [`ZCODING_BLOCK`], the options' coding and the shape this module's
-    /// figures were taken on, unless a caller says [`ZCODING_RECORD`] (the
-    /// arm `Options::zpages_record_coding`, or the selector's pick of the
-    /// raw-tail form under `ZPages::Auto`, `zselect::choose_coding`), under
+    /// figures were taken on, unless a caller says [`ZCODING_RECORD`]
+    /// (`Options::zpages_raw_tails`, or the selector's pick of the raw-tail
+    /// form under `ZPages::Auto`, `zselect::choose_coding`), under
     /// which a record alone that only the block holds is the block's
     /// (`compress`).
     pub coding: u8,
@@ -3809,7 +3809,7 @@ pub fn trailer_magic(bytes: &[u8]) -> Option<[u8; 8]> {
 }
 
 /// The CRC word the trailer page `bytes` ends in, every kind's at one place
-/// ([`seal_trailer`]): over every byte of the page before it, the trailer's
+/// (`seal_trailer`): over every byte of the page before it, the trailer's
 /// own fields and the row's CRC among them for a stride trailer, so two
 /// trailers whose words agree are, to a CRC's strength, one trailer. `None`
 /// for a page shorter than a trailer.

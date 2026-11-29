@@ -53,13 +53,21 @@ fn key(path: &Path) -> Result<Gcm> {
 }
 
 /// Write `out` whole or not at all: a temporary name beside it, synced,
-/// then renamed over it.
+/// then renamed over it. On a failure the temporary name is removed: what
+/// a decryption wrote there before a chunk failed its check is verified
+/// plaintext of a file that did not verify whole.
 fn publish(out: &Path, write: impl FnOnce(&mut std::fs::File) -> Result<()>) -> Result<()> {
     let tmp = out.with_extension("tmp");
-    let mut f = std::fs::File::create(&tmp)?;
-    write(&mut f)?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, out)
+    let done = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        write(&mut f)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, out)
+    })();
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
 }
 
 fn main() -> Result<()> {

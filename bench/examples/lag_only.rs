@@ -64,7 +64,7 @@ fn minflt_self() -> u64 {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let arm = args.get(1).cloned().unwrap_or("supdb-ingestbglag".into());
+    let arm = args.get(1).cloned().unwrap_or("supdb-ingest".into());
     let size: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(100_000);
     let reps: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(4);
     let payload = Payload::new(100, 0.5, 0xE1);

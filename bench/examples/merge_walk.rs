@@ -42,6 +42,21 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
+/// A permutation of `order`, by a fixed sequence. Out of line: inlined
+/// into `main`, the loop's registers followed whatever of the engine's
+/// `main` had inlined beside it, and `main` is held to a bound of its own
+/// (`scripts/cost-hot.txt`).
+#[inline(never)]
+fn shuffle(order: &mut [u64]) {
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    for i in (1..order.len()).rev() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        order.swap(i, (x % (i as u64 + 1)) as usize);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let keys: u64 = args
@@ -67,13 +82,7 @@ fn main() {
         db.flush().unwrap();
         // A permutation of the keys, cut into one slice a piece.
         let mut order: Vec<u64> = (0..keys).collect();
-        let mut x = 0x9E37_79B9_7F4A_7C15u64;
-        for i in (1..order.len()).rev() {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            order.swap(i, (x % (i as u64 + 1)) as usize);
-        }
+        shuffle(&mut order);
         let per = (keys as usize).div_ceil(pieces);
         let val = vec![b'w'; 100];
         for chunk in order.chunks(per) {

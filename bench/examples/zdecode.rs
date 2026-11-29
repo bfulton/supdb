@@ -211,7 +211,7 @@ fn ours_flat5(p: &Page, out: &mut [u8]) -> usize {
 }
 
 /// The flat loop (AVX-512) with the room it runs to the group's end in
-/// (`zlz4::FLAT_SLACK`, `Options::zpages_flat_slack`), the engine's shape.
+/// (`zlz4::FLAT_SLACK`), the engine's shape.
 fn ours_flat5_end(p: &Page, out: &mut [u8]) -> usize {
     supdb::db::zlz4::decompress_in_flat_on(
         supdb::db::zlz4::FlatIsa::Avx512,

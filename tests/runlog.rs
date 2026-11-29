@@ -49,12 +49,10 @@ fn buffered() -> Options {
 }
 
 /// The options of a store whose files a test cuts after its crash: the
-/// compact form off. `Db::crash` leaves a store's threads running, and
-/// under the stride switch (`SUPDB_TEST_STRIDE`) a form file's build reads
-/// a landed segment through a mapping, so a segment cut under it ends the
-/// binary in a SIGBUS -- once in a gate's stride group, in none of ten
-/// runs of the binary or thirty-six of its tests alone, the shape the
-/// `db` tests' tears were given the same answer for.
+/// compact form off, so that under the stride switch (`SUPDB_TEST_STRIDE`)
+/// no form file is built over the segments the test cuts. `Db::crash`
+/// returns once no thread of the store touches its files, so none reads
+/// a file while it is cut.
 fn torn(o: Options) -> Options {
     Options {
         zpages: supdb::ZPages::Off,
@@ -63,9 +61,7 @@ fn torn(o: Options) -> Options {
 }
 
 /// The options of a store that is read and then stopped as a crash stops
-/// it: its segment work inline, since `Db::crash` leaves a store's threads
-/// running, and a thread that shapes what the reads touched would go on
-/// publishing beside the store opened next.
+/// it: its segment work inline, on the writer's thread.
 fn inline(o: Options) -> Options {
     Options {
         publish_in_background: false,
@@ -2346,7 +2342,8 @@ fn oracle_options(sync: SyncPolicy) -> Options {
 
 /// The oracle's policy by its name in a child's spec: `explicit` holds the
 /// log in the process to the engine's cap, and `explicit-small` to a
-/// quarter of a seal's bytes, so that it spills between its seals.
+/// quarter of a seal's bytes, so that it spills between its seals;
+/// `every8` syncs every eighth commit, with no run of ordered ingest.
 #[cfg(target_os = "linux")]
 fn oracle_policy(name: &str) -> Options {
     match name {
@@ -2356,20 +2353,96 @@ fn oracle_policy(name: &str) -> Options {
             wal_hold_bytes: 24 << 10,
             ..oracle_options(SyncPolicy::Explicit)
         },
+        // Every write through the log, so that the engine's trace of the
+        // log's fdatasyncs is a trace of every sync a commit is behind.
+        "every8" => Options {
+            direct_ingest: false,
+            ..oracle_options(SyncPolicy::EveryN(8))
+        },
         _ => oracle_options(SyncPolicy::EveryN(u32::MAX)),
     }
 }
 
+/// Where nothing of the store's logs is behind a sync -- the live file,
+/// a file a rotation left loose, a new file's directory entry, the run in
+/// progress, a run that closed loose, a run's name -- the length of every
+/// log file, the WAL's and each run's under its temp name: what a machine's
+/// crash keeps of each at least, since a sync covered it. The live WAL's
+/// is the bytes its last sync covered, past which it may hold pre-written
+/// zeros. `None` where anything is unsynced.
+#[cfg(target_os = "linux")]
+fn floors(db: &Db, d: &Path) -> Option<String> {
+    let (run, loose) = db.runs_unsynced();
+    let (name, names_) = db.run_names_unsynced();
+    // A new file's entry owed alone, with nothing in the file, owes no
+    // commit: a crash that takes the name takes an empty log.
+    let (frames, loose_logs, entry, empty) = db.wal_owed();
+    if frames
+        || loose_logs != 0
+        || (entry && !empty)
+        || run == Some(true)
+        || loose != 0
+        || name == Some(true)
+        || names_ != 0
+    {
+        return None;
+    }
+    let (live, synced, _) = db.wal_durable();
+    let live = live.file_name()?.to_string_lossy().into_owned();
+    let mut out = String::new();
+    for n in names(d, "wal-").into_iter().chain(begun_runs(d)) {
+        let len = if n == live {
+            synced
+        } else {
+            match std::fs::metadata(d.join(&n)) {
+                Ok(m) => m.len(),
+                Err(_) => continue,
+            }
+        };
+        out.push_str(&format!(" {n}={len}"));
+    }
+    Some(out)
+}
+
 /// The oracle's writer: the stream committed without end, each commit
-/// acknowledged on stdout. Killed from outside; never returns.
+/// acknowledged on stdout. Killed from outside; never returns. Where its
+/// commits are behind a sync, it says so, with the length of each log file
+/// the sync covered (`floors`): after a promise under a holding policy, and
+/// under `every8` after every commit that leaves nothing unsynced.
 #[cfg(target_os = "linux")]
 fn oracle_child(spec: &str) -> ! {
     use std::io::Write;
     let (seed, rest) = spec.split_once(':').unwrap();
-    let (sync, d) = rest.split_once(':').unwrap();
+    let (sync, rest) = rest.split_once(':').unwrap();
+    let (park, d) = rest.split_once(':').unwrap();
+    // The commit to stop at, where a round tears to what was synced: the
+    // writer waits there to be killed, so that no sync it made goes
+    // unsaid. None, it runs until it is killed, wherever it is.
+    let park: Option<u64> = park.parse().ok().filter(|&n| n > 0);
     let opts = oracle_policy(sync);
     let sync = opts.sync;
     let mut db = Db::create(Path::new(d), opts).unwrap();
+    // The log's fdatasyncs as they were issued and returned, recorded at
+    // the call (`Db::traced_log_syncs`), not from the engine's word for
+    // them.
+    if park.is_some() {
+        let _ = Db::trace_dir_io(Path::new(d), true);
+    }
+    // Whether the record gained an fdatasync of a live file since `seen`:
+    // the last step of every sync that covers every commit before it
+    // (`Db::sync_wal`).
+    let mut seen = 0usize;
+    let mut synced_live = |_: &Db, lives: &[PathBuf]| -> bool {
+        let t: Vec<(PathBuf, Option<u64>)> = Db::traced_log_syncs(Path::new(d))
+            .into_iter()
+            .map(|(p, l)| (p, Some(l)))
+            .collect();
+        let new = t[seen.min(t.len())..]
+            .iter()
+            .any(|(p, l)| l.is_some() && lives.contains(p));
+        seen = t.len();
+        new
+    };
     let mut s = Stream::new(seed.parse().unwrap());
     // A generator of its own for the syncs a holding policy is given, so
     // that the stream is the one the parent makes again.
@@ -2384,7 +2457,13 @@ fn oracle_child(spec: &str) -> ! {
                 Op::Delete(k) => db.delete(k),
             }
         }
+        let live = db.wal_durable().0;
         db.commit().unwrap();
+        // Only where every write goes through the log: a commit that opens
+        // or extends a run syncs the log behind the run, not the run's batch.
+        let traced = park.is_some() && matches!(sync, SyncPolicy::EveryN(8));
+        let covered = traced && synced_live(&db, &[live.clone(), db.wal_durable().0]);
+        let mut synced_now = covered;
         if matches!(sync, SyncPolicy::Always) {
             // What a commit under this policy acknowledges is everything
             // so far, on whatever path the stream took to it: no run's
@@ -2408,14 +2487,31 @@ fn oracle_child(spec: &str) -> ! {
         writeln!(o, "{i}").unwrap();
         o.flush().unwrap();
         drop(o);
+        // Commit `i` and every one before it behind a sync, the policy's at
+        // the commit or one the seal after it made, read off the trace: said
+        // with no file, the files' lengths are the park's to say.
+        if covered {
+            let mut o = out.lock();
+            writeln!(o, "floor {i} end").unwrap();
+            o.flush().unwrap();
+        }
         if seal {
+            let live = db.wal_durable().0;
             db.seal().unwrap();
+            if traced && synced_live(&db, &[live, db.wal_durable().0]) {
+                synced_now = true;
+                let mut o = out.lock();
+                writeln!(o, "floor {i} end").unwrap();
+                o.flush().unwrap();
+            }
         }
         if matches!(sync, SyncPolicy::Explicit) {
             // Nothing is promised at a commit under this policy, and
             // everything so far at a sync or a flush: one commit in six
             // or so, acknowledged once it has returned.
-            let asked = match promise.draw(12) {
+            let pick = promise.draw(12);
+            let r_was_sync = pick == 0;
+            let asked = match pick {
                 0 => Some(db.sync()),
                 1 => Some(db.flush()),
                 _ => None,
@@ -2427,7 +2523,57 @@ fn oracle_child(spec: &str) -> ! {
                 let h = db.wal_held();
                 let mut o = out.lock();
                 writeln!(o, "promised {i} {} {}", h.dropped, h.spilled).unwrap();
+                // And what of each log file the promise put behind a sync.
+                // A flush's promise is its seal's, in segments a manifest on
+                // the device names: no log file need hold any of it, and
+                // what the log still holds is covered.
+                let f = if r_was_sync {
+                    floors(&db, Path::new(d))
+                } else {
+                    Some(String::new())
+                };
+                match f {
+                    Some(f) => writeln!(o, "floor {i}{f} end").unwrap(),
+                    None => {
+                        writeln!(
+                            o,
+                            "commit {i} left unsynced by its sync: log {:?} runs {:?} \
+                             names {:?}",
+                            db.wal_owed(),
+                            db.runs_unsynced(),
+                            db.run_names_unsynced(),
+                        )
+                        .unwrap();
+                        o.flush().unwrap();
+                        std::process::exit(1);
+                    }
+                }
                 o.flush().unwrap();
+            }
+        }
+        // Stopped at the chosen commit, or under a traced policy at the
+        // first after it that synced nothing, so that the log holds bytes
+        // past its last sync for a tear to take.
+        if park.is_some_and(|p| i >= p) && !synced_now {
+            // Every log file's length its last fdatasync covered, from the
+            // record of the calls, and then a wait for the kill.
+            let mut most = std::collections::BTreeMap::<String, u64>::new();
+            for (p, l) in Db::traced_log_syncs(Path::new(d)) {
+                if let (Some(n), l) = (p.file_name(), l) {
+                    let e = most.entry(n.to_string_lossy().into_owned()).or_default();
+                    *e = (*e).max(l);
+                }
+            }
+            let mut o = out.lock();
+            write!(o, "parked {i}").unwrap();
+            for (n, l) in most {
+                write!(o, " {n}={l}").unwrap();
+            }
+            writeln!(o, " end").unwrap();
+            o.flush().unwrap();
+            drop(o);
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
             }
         }
     }
@@ -2470,6 +2616,106 @@ fn tear(d: &Path, rng: &mut Stream) -> Vec<String> {
     did
 }
 
+/// A writer's `<commit> <name>=<len> ...` line, read.
+#[cfg(target_os = "linux")]
+fn said_files(rest: &str) -> (u64, std::collections::BTreeMap<String, u64>) {
+    let mut w = rest.split(' ');
+    let at: u64 = w.next().unwrap().parse().unwrap();
+    let files = w
+        .filter(|x| !x.is_empty())
+        .map(|x| {
+            let (n, len) = x.split_once('=').unwrap();
+            (n.to_string(), len.parse().unwrap())
+        })
+        .collect();
+    (at, files)
+}
+
+/// `tear`, held to what a sync covered: a log file the writer last said
+/// was synced to `floor[name]` bytes is cut to no fewer, since what a sync
+/// covered is on the device, and one it said nothing of is torn as `tear`
+/// tears it. With `harsh`, every file is cut to exactly what a sync
+/// covered, and one no sync covered to nothing: the most a device that
+/// kept its syncs may take. With `below`, the newest log file the floor
+/// names is cut under its floor instead: the self-check, a state no device
+/// that kept its syncs leaves.
+#[cfg(target_os = "linux")]
+fn tear_above(
+    d: &Path,
+    rng: &mut Stream,
+    floor: &std::collections::BTreeMap<String, u64>,
+    below: bool,
+    harsh: bool,
+) -> Vec<String> {
+    use std::os::unix::fs::MetadataExt;
+    let victim = below
+        .then(|| {
+            floor
+                .iter()
+                .filter(|(n, &f)| n.starts_with("wal-") && f > 0)
+                .map(|(n, _)| n.clone())
+                .max()
+        })
+        .flatten();
+    let mut did = Vec::new();
+    for name in names(d, "wal-").into_iter().chain(begun_runs(d)) {
+        let p = d.join(&name);
+        let md = std::fs::metadata(&p).unwrap();
+        let run = name.starts_with("direct-");
+        if run && md.nlink() > 1 {
+            continue;
+        }
+        let cut = |to: u64| {
+            let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+            f.set_len(to).unwrap();
+        };
+        match floor.get(&name).copied() {
+            Some(f) if victim.as_ref() == Some(&name) => {
+                let to = rng.draw(f);
+                cut(to);
+                did.push(format!(
+                    "{name} cut from {} to {to}, under its floor {f}",
+                    md.len()
+                ));
+            }
+            Some(f) if harsh && f < md.len() => {
+                cut(f);
+                did.push(format!("{name} cut from {} to its floor {f}", md.len()));
+            }
+            None if harsh => {
+                cut(0);
+                did.push(format!("{name} cut from {} to its floor 0", md.len()));
+            }
+            Some(_) if harsh => {}
+            Some(f) => {
+                assert!(
+                    f <= md.len(),
+                    "{name} holds {} bytes, fewer than a sync covered, {f}",
+                    md.len()
+                );
+                if rng.draw(3) != 0 {
+                    let to = f + rng.draw(md.len() - f + 1);
+                    cut(to);
+                    did.push(format!("{name} cut from {} to {to}, floor {f}", md.len()));
+                }
+            }
+            None => match rng.draw(if run { 5 } else { 4 }) {
+                0 | 1 => {}
+                4 => {
+                    std::fs::remove_file(&p).unwrap();
+                    did.push(format!("{name} gone"));
+                }
+                _ => {
+                    let to = rng.draw(md.len() + 1);
+                    cut(to);
+                    did.push(format!("{name} cut from {} to {to}", md.len()));
+                }
+            },
+        }
+    }
+    did
+}
+
 /// The property the tests above hold one state at a time, held over
 /// whatever states a killed writer leaves: the store that reopens is the
 /// stream's first `p` commits for some `p`, every key with its values in
@@ -2491,19 +2737,34 @@ fn a_torn_store_is_a_prefix_of_what_was_committed() {
     // dropped unwritten and written at a spill, the rounds whose store
     // reopened short of the last commit, and the rounds with a promise.
     let (mut dropped, mut spilled, mut short, mut promises) = (0u64, 0u64, 0, 0);
-    for round in 0..36u64 {
+    // Over the rounds under `every8`: the most commits a store torn above
+    // its floors lost, and the self-check rounds that saw a loss.
+    let (mut lost_most, mut checks_lost, mut to_floor) = (0u64, 0, 0);
+    for round in 0..54u64 {
         let seed = 1000 + round;
         // One round in four under a policy that syncs every commit, and
         // one in four of the others with nothing torn: those lose nothing.
         // Then twelve under the policy that holds its log in the process
         // (`SyncPolicy::Explicit`), killed and not torn: what a kill takes
         // there is what a machine's crash takes, the commits no sync or
-        // flush had promised, and what was promised is on the device.
-        let explicit = round >= 24;
-        let always = !explicit && round % 4 == 3;
-        let torn = !explicit && !always && round % 4 != 0;
+        // flush had promised, and what was promised is on the device. Six
+        // more of those torn as a machine's crash may tear them, each log
+        // file no shorter than the last promise synced it to. Then eight
+        // under `EveryN(8)`, torn the same way, whose store is short of
+        // its last commit by seven at most; and four of those torn under
+        // the floor, the self-check, one of which at least must see a loss.
+        let explicit = (24..42).contains(&round);
+        let every8 = round >= 42;
+        let below = round >= 50;
+        let always = round < 24 && round % 4 == 3;
+        let torn = (round < 24 && !always && round % 4 != 0) || round >= 36;
+        let floored = round >= 36;
+        // Half the every8 rounds torn as hard as a device that kept its
+        // syncs may tear them.
+        let harsh = every8 && !below && round % 2 == 0;
         let d = dir(&format!("oracle-{round}"));
         let sync = match (explicit, always) {
+            _ if every8 => "every8",
             (true, _) if round % 2 == 0 => "explicit",
             (true, _) => "explicit-small",
             (_, true) => "always",
@@ -2514,23 +2775,49 @@ fn a_torn_store_is_a_prefix_of_what_was_committed() {
         // close gives up for every copy (`tests/lock.rs`); the tests here
         // were kept apart from these spawns by a lock of their own while
         // it did not, and that lock would hide the close's going back.
+        let want = 20 + pick.draw(if always { 60 } else { 400 });
+        let park = if floored { want } else { 0 };
         let mut c = Command::new(&exe)
             .args(["--exact", ORACLE_TEST, "--nocapture", "--test-threads=1"])
-            .env(ORACLE_ENV, format!("{seed}:{sync}:{}", d.display()))
+            .env(ORACLE_ENV, format!("{seed}:{sync}:{park}:{}", d.display()))
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
         let mut lines = BufReader::new(c.stdout.take().unwrap()).lines();
-        let want = 20 + pick.draw(if always { 60 } else { 400 });
         let mut last: Option<u64> = None;
         let mut promised: Option<u64> = None;
+        // The last floor the writer said, whole: the commit it is after and
+        // each log file's synced length.
+        let mut floor: Option<(u64, std::collections::BTreeMap<String, u64>)> = None;
+        // What the parked writer said its trace holds: each log file's
+        // length its last fdatasync covered.
+        let parked = std::cell::RefCell::new(None::<std::collections::BTreeMap<String, u64>>);
         let mut acked = 0;
         let mut said = String::new();
         let mut heard = |l: &str, last: &mut Option<u64>| {
             if let Ok(n) = l.trim().parse::<u64>() {
                 *last = Some(n);
                 true
+            } else if let Some(rest) = l
+                .strip_prefix("floor ")
+                .and_then(|r| r.strip_suffix(" end"))
+            {
+                let (at, files) = said_files(rest);
+                // A floor that names no file says only how far the syncs
+                // reach; the files the last one named stand.
+                let files = match (&floor, files.is_empty()) {
+                    (Some((_, f)), true) => f.clone(),
+                    _ => files,
+                };
+                floor = Some((at, files));
+                false
+            } else if let Some(rest) = l
+                .strip_prefix("parked ")
+                .and_then(|r| r.strip_suffix(" end"))
+            {
+                *parked.borrow_mut() = Some(said_files(rest).1);
+                false
             } else {
                 if let Some(rest) = l.strip_prefix("promised ") {
                     let n: Vec<u64> = rest.split(' ').filter_map(|w| w.parse().ok()).collect();
@@ -2543,7 +2830,7 @@ fn a_torn_store_is_a_prefix_of_what_was_committed() {
                 false
             }
         };
-        while acked < want {
+        while acked < want || (floored && parked.borrow().is_none()) {
             match lines.next() {
                 Some(Ok(l)) => {
                     if heard(&l, &mut last) {
@@ -2561,20 +2848,48 @@ fn a_torn_store_is_a_prefix_of_what_was_committed() {
             heard(&l, &mut last);
         }
         let last = last.expect("no commit acknowledged");
-        let did = if torn {
+        // The files' floors: the last promise's, raised to what the parked
+        // writer's trace says each log file's last fdatasync covered.
+        let floor_at = floor.as_ref().map(|f| f.0);
+        let mut files = floor.map(|f| f.1).unwrap_or_default();
+        for (n, l) in parked.take().iter().flatten() {
+            let e = files.entry(n.clone()).or_default();
+            *e = (*e).max(*l);
+        }
+        let did = if floored {
+            tear_above(&d, &mut pick, &files, below, harsh)
+        } else if torn {
             tear(&d, &mut pick)
         } else {
             Vec::new()
         };
         let what = format!(
             "round {round}, seed {seed}, {sync}, last acknowledged {last}, promised \
-             {promised:?}, torn: {did:?}, store {}",
+             {promised:?}, synced through {floor_at:?}, torn: {did:?}, store {}",
             d.display()
         );
+        if every8 {
+            // The policy's bound: the eighth commit after a sync is a sync
+            // itself, so at most seven stand past the last one, which the
+            // writer, stopped after a commit's every line, said exactly.
+            let at = floor_at.unwrap_or_else(|| panic!("{what}: no commit was synced"));
+            assert!(
+                last - at <= 7,
+                "{what}: {} commits after the last sync, past the policy's seven",
+                last - at
+            );
+        }
 
-        let reopened = if explicit { sync } else { "never" };
+        let reopened = if explicit || every8 { sync } else { "never" };
         let db = match Db::open(&d, oracle_policy(reopened)) {
             Ok(db) => db,
+            // A store torn under what its syncs covered may be one the
+            // open refuses: a loss it saw.
+            Err(_) if below => {
+                checks_lost += 1;
+                let _ = std::fs::remove_dir_all(&d);
+                continue;
+            }
             Err(e) => panic!("{what}: the store does not open: {e}"),
         };
         let mut got = Model::new();
@@ -2603,10 +2918,33 @@ fn a_torn_store_is_a_prefix_of_what_was_committed() {
                 got.len()
             );
         };
-        if explicit {
+        if below {
+            checks_lost += usize::from(floor_at.is_some_and(|at| p <= at));
+        } else if every8 {
+            // Every commit through the last sync, so short of the last
+            // acknowledged commit by eight at most.
+            let at = floor_at.unwrap();
+            assert!(
+                p > at,
+                "{what}: the store is the first {p} commits, short of the sync through {at}"
+            );
+            lost_most = lost_most.max(last + 1 - p.min(last + 1));
+            if harsh {
+                // Parked past its last sync: the harsh tear took something.
+                assert!(
+                    did.iter().any(|t| t.contains("to its floor")),
+                    "{what}: the harsh tear cut nothing"
+                );
+                to_floor += 1;
+            }
+        } else if explicit {
             // A prefix that holds every commit a sync or a flush promised;
             // of the commits after the last of those it may hold any
-            // number, the ones a spill wrote or a seal made durable.
+            // number, the ones a spill wrote or a seal made durable. Torn,
+            // the promise is the last one whose floor the writer said: a
+            // kill between a promise and its floor leaves the tear held to
+            // the promise before.
+            let promised = if floored { floor_at } else { promised };
             assert!(
                 promised.is_none_or(|s| p > s),
                 "{what}: the store is the first {p} commits, short of what was promised"
@@ -2638,5 +2976,25 @@ fn a_torn_store_is_a_prefix_of_what_was_committed() {
         dropped > 0 && spilled > 0 && promises >= 6 && short > 0,
         "the holding rounds: {dropped} bytes dropped, {spilled} spilled, {promises} rounds \
          with a promise, {short} short of their last commit"
+    );
+    // The rounds torn above their floors lost no commit past the bound,
+    // and the four torn hard were torn past what was synced, every file to
+    // its floor; whether a cut takes a commit turns on where its seals
+    // fell.
+    // And a tear under the floor is one the oracle sees in one of the four
+    // rounds at least, which is what makes a clean round above it mean
+    // anything.
+    assert!(
+        to_floor == 4 && lost_most <= 7,
+        "the every8 rounds: {to_floor} of 4 cut to their floors, the most commits a store \
+         lost {lost_most}"
+    );
+    assert!(
+        checks_lost > 0,
+        "no self-check round, torn under what its syncs covered, lost a commit it synced"
+    );
+    println!(
+        "every8: {to_floor} of 4 cut to their floors, the most commits lost {lost_most}, \
+         self-checks that lost {checks_lost} of 4"
     );
 }

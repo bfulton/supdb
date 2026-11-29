@@ -1079,6 +1079,7 @@ fn t_envelope(from: u64, to: u64) -> Tally {
                 ..EncryptOptions::default()
             },
             [shift as u8; 16],
+            &[],
         )
         .unwrap();
         sealed.push(out);

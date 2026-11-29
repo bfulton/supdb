@@ -453,7 +453,7 @@ pub fn model_z(budget: u64, resident: u64, z_bytes: u64) -> f64 {
 }
 
 /// Which coding the compact form is built in where the selector chooses one
-/// (`Options::zpages_coding_auto`): the LZ4 block coding, one block a group,
+/// ([`choose_coding`]): the LZ4 block coding, one block a group,
 /// whose form is about two thirds of the raw-tail form's bytes at the suite's
 /// shape and whose point read decodes a group; or the record coding with raw
 /// tails, whose form is the records' own bytes with the heads front-coded and
@@ -713,7 +713,7 @@ pub fn conversions(
 /// a cache of no bytes as a fault whatever the forms, so a move in would
 /// read as its decodes saved for nothing, in a room that is not there.
 ///
-/// A side prices at most [`CONVERSION_CANDIDATES`] partitions, in that
+/// A side prices at most `CONVERSION_CANDIDATES` partitions, in that
 /// order, since each price is a solve of the model over every part.
 pub fn conversions_priced(
     capacity: u64,

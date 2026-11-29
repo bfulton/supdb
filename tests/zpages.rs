@@ -2516,7 +2516,7 @@ fn the_compact_form_touches_no_raw_page() {
 /// The same reads with the block cache on: the forms the walks build over
 /// the unsealed keys, the walks between a form's keys and over the clean
 /// blocks, the cuts, the block boundaries and the owners of the written
-/// keys go through the form file (`Options::zpages_block_cache`), on the
+/// keys go through the form file, on the
 /// writer, a handle and the upkeep thread's understudy, and the raw form
 /// is touched by none of them.
 #[test]
@@ -4126,7 +4126,7 @@ fn windows_in(name: &str, shape: Windows) {
     // after the counts a page and a block make interesting. Without the
     // block cache the walks are the form files'; with it they are the block
     // path's, whose forms are built from the form file and whose walks
-    // between a form's keys go through it (`Options::zpages_block_cache`),
+    // between a form's keys go through it,
     // each run between two cuts a walk of its own, and the raw form is
     // touched by neither.
     let counts = cfg!(debug_assertions);
@@ -9725,6 +9725,27 @@ fn a_merges_outputs_have_their_form_files_when_it_lands() {
                     && c.finish_starts <= builders as u64,
                 "{what}: at most the builders' count at once: {c:?}"
             );
+            // The refresh's premise: no sample in flight once the builds
+            // end. A sample the landing asked for, still on its thread of
+            // the idle class when they end, is taken in after them and
+            // finds every file on disk: a reading at the partitions'
+            // generation, which no refresh replaces, and the selector
+            // installs from it. Two mechanisms reach the install; this test
+            // is of the refresh, so the sample is taken in first, ticked
+            // for since only a tick takes it in.
+            let t = std::time::Instant::now();
+            while {
+                let c = db.zpage_counts();
+                c.samples_collected < c.samples
+            } {
+                assert!(
+                    t.elapsed() < JOB_WALL,
+                    "{what}: a sample in flight past {JOB_WALL:?}: {:?}",
+                    db.zpage_counts()
+                );
+                wait_steps(&db, 1);
+            }
+            let samples = db.zpage_counts().samples;
             db.hold_zpage_build(false);
             wait_for("the builds at the outputs' finish to end", || {
                 db.zpage_counts().finish_live == 0 && db.merges_in_flight() == 0
@@ -9761,6 +9782,10 @@ fn a_merges_outputs_have_their_form_files_when_it_lands() {
             // disk, which no landing asked for: a reading is of the
             // partitions at a generation, and the builds' end changes none.
             let c = db.zpage_counts();
+            assert_eq!(
+                c.samples, samples,
+                "{what}: no sample since the builds were let go: {c:?}"
+            );
             assert!(
                 c.sample_refreshed >= 1,
                 "{what}: the reading refreshed against the files: {c:?}"
@@ -10057,6 +10082,66 @@ fn builds_ahead_at_landing_read_the_records_residency_and_not_the_directorys() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The premise of a test that reads what the kernel keeps in the page
+/// cache: nothing outside it drops or reclaims the cache while it runs.
+/// A drop between a build and the residency read fails a "kept cached"
+/// check and passes a "dropped" check that then tests nothing; the cost
+/// count drops the whole cache between its runs, and a test beside it read
+/// records the builds had left cached as gone. The witness is a file of the
+/// test's own, written, synced and read whole into the cache at the
+/// fixture, so its pages are clean, as the records are: a drop or a reclaim
+/// from outside takes them, and `holds`, called beside each read of the
+/// cache, then fails the test by its premise rather than by the check.
+#[cfg(target_os = "linux")]
+struct Witness {
+    path: PathBuf,
+    pages: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl Witness {
+    fn new(name: &str) -> Witness {
+        use std::io::{Read, Write};
+        let pages = 64usize;
+        let path =
+            std::env::temp_dir().join(format!("supdb-next-witness-{name}-{}", std::process::id()));
+        let mut f = std::fs::File::create(&path).unwrap();
+        let bytes: Vec<u8> = (0..pages * 4096).map(|i| (i % 251) as u8).collect();
+        f.write_all(&bytes).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        let mut back = Vec::new();
+        std::fs::File::open(&path)
+            .unwrap()
+            .read_to_end(&mut back)
+            .unwrap();
+        assert_eq!(back, bytes);
+        let w = Witness { path, pages };
+        w.holds("the witness read in at the fixture");
+        w
+    }
+
+    /// The witness's pages all still in the page cache, by the kernel's
+    /// count: else the page cache was dropped or reclaimed from outside
+    /// since the fixture, and the test's reading of it proves nothing.
+    fn holds(&self, what: &str) {
+        let n = cached_pages(&self.path, 0, self.pages * 4096);
+        assert_eq!(
+            n, self.pages,
+            "{what}: the premise, that nothing outside the test drops the page cache while it runs, \
+             does not hold: {n} of the witness's {} pages are cached",
+            self.pages
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Witness {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// The builds ahead at landing (`Options::zpages_land_pct`): a store whose
 /// raw populations pass the percent of its budget and stay under the whole
 /// of it builds every partition's form file ahead, dormant, while the
@@ -10074,14 +10159,13 @@ fn builds_ahead_at_landing_read_the_records_residency_and_not_the_directorys() {
 #[cfg(target_os = "linux")]
 #[test]
 fn builds_ahead_at_landing_start_past_the_percent_and_only_from_resident_records() {
+    let witness = Witness::new("auto-land");
     // Past half, under the whole: the populations are two thirds of it.
     let (dir, db, model, inject, raw) = land_store("auto-land", 50);
     inject.set_budget(raw * 3 / 2);
-    assert!(
-        tick_until(&db, 200, |c| c.prebuilt >= c.partitions),
-        "built ahead: {:?}",
-        db.zpage_counts()
-    );
+    let done = tick_until(&db, 200, |c| c.prebuilt >= c.partitions);
+    witness.holds("built ahead from the resident records");
+    assert!(done, "built ahead: {:?}", db.zpage_counts());
     let c = db.zpage_counts();
     assert_eq!(
         (c.phase, c.gate, c.prebuilt, c.build_starts, c.ahead_cold),
@@ -10100,27 +10184,37 @@ fn builds_ahead_at_landing_start_past_the_percent_and_only_from_resident_records
     #[cfg(target_os = "linux")]
     {
         let page = 4096usize;
-        for f in form_files(&dir) {
-            let len = common::store_len(&f) as usize;
-            assert_eq!(cached_pages(&f, 0, len), 0, "{} left cached", f.display());
-        }
-        let parts: Vec<PathBuf> = common::store_paths(&dir)
+        let files: Vec<(PathBuf, usize)> = form_files(&dir)
+            .into_iter()
+            .map(|f| {
+                let len = common::store_len(&f) as usize;
+                let cached = cached_pages(&f, 0, len);
+                (f, cached)
+            })
+            .collect();
+        let parts: Vec<(PathBuf, usize, usize)> = common::store_paths(&dir)
             .into_iter()
             .filter(|p| {
                 p.file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.starts_with("par-") && n.ends_with(".sup"))
             })
+            .map(|f| {
+                let len = common::store_len(&f) as usize;
+                let cached = cached_pages(&f, 0, len);
+                (f, cached, len.div_ceil(page))
+            })
             .collect();
+        witness.holds("the records kept and the files dropped");
+        for (f, cached) in files {
+            assert_eq!(cached, 0, "{} left cached", f.display());
+        }
         assert!(!parts.is_empty());
-        for f in parts {
-            let len = common::store_len(&f) as usize;
-            let cached = cached_pages(&f, 0, len);
+        for (f, cached, pages) in parts {
             assert!(
-                cached * 2 >= len.div_ceil(page),
-                "{}: {cached} of {} pages cached",
+                cached * 2 >= pages,
+                "{}: {cached} of {pages} pages cached",
                 f.display(),
-                len.div_ceil(page)
             );
         }
     }
@@ -10218,11 +10312,9 @@ fn builds_ahead_at_landing_start_past_the_percent_and_only_from_resident_records
             o.zpages_suspect_at_crossing = false;
         });
         inject.set_budget(raw * 2 / 3);
-        assert!(
-            tick_until_built(&db, |c| c.prebuilt >= c.partitions),
-            "{what}: built ahead: {:?}",
-            db.zpage_counts()
-        );
+        let done = tick_until_built(&db, |c| c.prebuilt >= c.partitions);
+        witness.holds(&format!("{what}: built ahead"));
+        assert!(done, "{what}: built ahead: {:?}", db.zpage_counts());
         let c = db.zpage_counts();
         assert_eq!(
             (
@@ -10249,6 +10341,7 @@ fn builds_ahead_at_landing_start_past_the_percent_and_only_from_resident_records
             }
         }
         assert!(pages > 0, "{what}");
+        witness.holds(&what);
         assert!(
             cached * 4 < pages,
             "{what}: {cached} of {pages} record pages left cached"
@@ -10287,11 +10380,9 @@ fn builds_ahead_at_landing_start_past_the_percent_and_only_from_resident_records
                 o.zpages_attach_eager = false;
             });
         inject.set_budget(raw * 3 / 2);
-        assert!(
-            tick_until_built(&db, |c| c.prebuilt >= c.partitions),
-            "{what}: built ahead: {:?}",
-            db.zpage_counts()
-        );
+        let done = tick_until_built(&db, |c| c.prebuilt >= c.partitions);
+        witness.holds(&format!("{what}: built ahead"));
+        assert!(done, "{what}: built ahead: {:?}", db.zpage_counts());
         let pages_of = |pick: &dyn Fn(&str) -> bool| -> (usize, usize) {
             let (mut cached, mut pages) = (0usize, 0usize);
             for f in common::store_paths(&dir) {
@@ -10312,17 +10403,16 @@ fn builds_ahead_at_landing_start_past_the_percent_and_only_from_resident_records
         let forms = |n: &str| n.starts_with("zpg-") && !n.ends_with(".tmp");
         let (rc, rp) = pages_of(&records);
         let (fc, fp) = pages_of(&forms);
+        witness.holds(&format!("{what}: under"));
         assert!(
             rc * 2 >= rp && fc * 4 < fp,
             "{what}: under: records {rc}/{rp} forms {fc}/{fp}"
         );
         inject.set_budget(if near { raw * 98 / 100 } else { raw * 2 / 3 });
         if !near {
-            assert!(
-                tick_until(&db, 200, |c| c.ahead_swapped >= c.partitions),
-                "{what}: swapped: {:?}",
-                db.zpage_counts()
-            );
+            let done = tick_until(&db, 200, |c| c.ahead_swapped >= c.partitions);
+            witness.holds(&format!("{what}: swapped"));
+            assert!(done, "{what}: swapped: {:?}", db.zpage_counts());
             // The files' pages come in behind the advice, asynchronously.
             let t0 = std::time::Instant::now();
             while pages_of(&forms).0 * 2 < fp && t0.elapsed() < std::time::Duration::from_secs(20) {
@@ -10330,6 +10420,7 @@ fn builds_ahead_at_landing_start_past_the_percent_and_only_from_resident_records
             }
             let (rc, _) = pages_of(&records);
             let (fc, _) = pages_of(&forms);
+            witness.holds(&format!("{what}: past"));
             assert!(
                 rc * 4 < rp && fc * 2 >= fp,
                 "{what}: past: records {rc}/{rp} forms {fc}/{fp}"
@@ -10345,6 +10436,7 @@ fn builds_ahead_at_landing_start_past_the_percent_and_only_from_resident_records
             assert_eq!(db.zpage_counts().ahead_swapped, 0, "{what}");
             let (rc, _) = pages_of(&records);
             let (fc, _) = pages_of(&forms);
+            witness.holds(&format!("{what}: near"));
             assert!(
                 rc * 2 >= rp && fc * 4 < fp,
                 "{what}: past: records {rc}/{rp} forms {fc}/{fp}"
@@ -10427,9 +10519,30 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
             evict(&f);
         }
         let (size, out) = resident_under(&dir, "zpg-");
+        // Each file's pages beside the sum, so that a failure says whether
+        // whole files stayed (mapped, or not among those put out) or every
+        // file kept a part (reads still in flight at the drop).
+        let by_file = || -> Vec<(String, usize, u64)> {
+            common::store_paths(&dir)
+                .into_iter()
+                .filter_map(|p| {
+                    let name = p.file_name()?.to_string_lossy().into_owned();
+                    let len = common::store_len(&p);
+                    (name.starts_with("zpg-") && len > 0).then(|| {
+                        (
+                            name,
+                            common::cached_pages(&p, 0, len as usize),
+                            len.div_ceil(4096),
+                        )
+                    })
+                })
+                .collect()
+        };
         assert!(
             size > 0 && out * 4 < size,
-            "{what}: the files were not put out: {out} of {size}"
+            "{what}: the files were not put out: {out} of {size}, by file {:?}, put out {:?}",
+            by_file(),
+            form_files(&dir)
         );
         if case == Case::Held {
             inject.hold_asked(100);

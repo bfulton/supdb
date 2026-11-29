@@ -1,0 +1,276 @@
+# Six `tests/zpages.rs` flakes
+
+A session of its own, off `1701c3f` on `claude/supdb-pretag-zpages-flakes`.
+Read with `flake-hunt-1.md` and `flake-hunt-2.md`, whose rows for these
+tests point here. Times are UTC, 2026-11-29. No timing run was made. The
+host is a 4-core guest; "busy loops" are `for i in 1 2 3 4; do (while :;
+do :; done) & done` (or two of them where said).
+
+B below is the zpages test binary at the commit named:
+`cargo test --profile checked --test zpages --no-run`. A probe is a patch
+under `release/findings/zpages-flakes/`; it is never committed to `src/` or
+`tests/`.
+
+## 1. I2: `a_merges_outputs_have_their_form_files_when_it_lands`
+
+Symptom: `sample_refreshed 0` with `sel_installs 1` at the last assertion.
+
+**Cause, forced.** Two mechanisms reach the install and the test asserted
+the second. With eight builders the merges land while the builds at the
+outputs' finish are held, the generation moves, the refresh is refused
+(no files yet) and the selector samples again. That sample runs on a
+thread of the idle class. Where it is still in flight when the test lets
+the builds go, it is taken in after they end (`Maint::z_sample_collect`
+counts `on_disk` at the tick that takes it in), finds every file on disk,
+and stands as a reading at the partitions' generation. `z_tick` then has a
+reading that is neither stale nor gone, refreshes nothing, and the
+selector installs from the sample. The failing counts are `samples: 2`,
+`sample_refreshed: 0`, `sel_installs: 1`, the second sample's trace line
+`on_disk 3`.
+
+Forced by `sample-probe.diff` (applies to `fcf1842f`): the sample started
+while finish builds are live and no merge is in flight is held until the
+builds have ended and no merge is in flight (bounded at 3 s), then 300 ms
+more, and the tick waits for a sample in flight once the builds are over,
+so the sample is taken in at the test's first tick after its settle.
+
+    git apply release/findings/zpages-flakes/sample-probe.diff   # on fcf1842f
+    B=...; for i in 1 2 3 4; do (cd $T$i && TMPDIR=$T$i PROBE_SAMPLE_UNTIL_BUILDS=2 $B --exact a_merges_outputs_have_their_form_files_when_it_lands) & done
+
+| binary | under the probe |
+|---|---|
+| the test at `1701c3f` | red 8 of 8 (two rounds of four), the hosted message |
+| the fix with its wait removed (the mutant: the loop's condition `false &&`) | red 8 of 8 |
+| the fix (`fcf1842f`) | green 8 of 8; the probe's line reads the sample held the full 3.3 s, which the test waited out |
+
+The two-builder case is not reached by this probe: there the merge waits
+for its builds and lands after them, the generation moves at the landing,
+and the refresh is taken.
+
+**Fix (`fcf1842f`), in the test, with a count.** The test ticks, with the
+builds still held, until every sample job started has been taken in, and
+asserts that no sample starts after it lets the builds go.
+`ZCounts::samples_collected` is new: the sampler's jobs the tick took in
+(a job that could not be spawned is counted taken in at once). It is
+counted once a sample, on the controller's tick (`Maint::z_sample_collect`,
+`Maint::z_sample_start`), on no read path.
+
+Unforced, before the fix: 0 of 180 (six at once, the test and item 2's,
+beside four busy loops). The hosted rate was 2 of 6 beside a gate run.
+
+## 2. `a_form_file_built_at_a_merges_finish_in_a_coding_taken_back_is_built_again`
+
+Symptom: "the raw tails taken back", `coding_repicks 0`.
+
+**Reproduced.** At `1701c3f`, `SUPDB_TEST_STRIDE=1`, six at once beside two
+busy loops and a whole zpages run, `release/findings/zpages-flakes` loop
+with `SUPDB_ZPAGES_TRACE=1`: 2 of 240 red. One is this message; the other
+is item 2b below.
+
+**Cause, forced: the engine.** A raw-tail pick is taken back where the
+partitions' records have grown past the fill share (`Maint::z_repick`),
+and it was asked only at a build's plan: a build ahead's (`z_start`), a
+merge's at its start (`z_finish_plan_repicked`), a refresh's and a
+reading's from the files. A merge's plan reads the partitions before the
+merge; the records it folds in from its pieces count only once its
+outputs are partitions. In the red run the store's doubling was sealed
+before the rewrite's last merge was planned, and that merge took the
+doubling's pieces in (`zmerge t=0.8 inputs 5 [p34 l0:30 l0:1 l0:31 l0:32]`):
+every output was built raw-tailed at its finish, held, and with the
+controller installed (phase 3) no plan came after the landing. In the
+green runs the flush made the doubling a partition of its own
+(`par-00000001-...69580`) and its build ahead's plan took the pick back.
+
+Forced by `join-merge-probe.diff` (applies to `b0dc7699`, a test probe):
+the rewrite's merges held at their landing (`hold_merge_landing`) from
+before the rewrite until the doubling is sealed, so the chain's next merge
+is planned with the doubling's pieces among its inputs.
+
+    git apply release/findings/zpages-flakes/join-merge-probe.diff
+    PROBE_JOIN_MERGE=1 $B --exact a_form_file_built_at_a_merges_finish_in_a_coding_taken_back_is_built_again   # four at once
+
+| engine | under the probe |
+|---|---|
+| `fcf1842f` (no repick at the landing) | red 4 of 4 plain, 2 of 2 under `SUPDB_TEST_STRIDE=1`, the hosted message |
+| `b0dc7699` | green 4 of 4 plain, 4 of 4 under `SUPDB_TEST_STRIDE=1`, 4 of 4 under `SUPDB_TEST_ONEFILE=1` |
+
+The mutant is the fix taken out, which is `fcf1842f`'s engine: red.
+
+**Fix (`b0dc7699`), in the engine.** `z_tick` takes the pick again whenever
+the partitions' generation moved since its last step (a landing, a
+promotion, a file attached or retired). The outputs built in the refused
+coding are then on record as refused and given back at their attach, as
+for a pick taken back while they are built. The whole zpages binary passes
+plain and under `SUPDB_TEST_STRIDE=1` with it (219 each). Expected to move
+in the count: `Maint::z_tick` (one compare a step, a `z_repick` at a
+generation change, which returns at once unless the pick is the raw
+tails); no read path.
+
+**A first gate on `5f903e4b` was red** in `stride` by one lib test,
+`db::finish_coding::a_finish_build_records_the_coding_the_builds_ahead_record_for_its_plan`:
+the tick's repick took the finish builds' records in
+(`z_take_finish_codings`) at the store's first step, which nothing at a
+tick did before, and the test, which reads that record after its build,
+found it gone where the first step came after the build. `927cdba9` asks
+the repick at the tick only under a raw-tail pick, the one case it can
+change. Forced by `late-first-step-probe.diff` (the first step held
+500 ms, the test's read 1.5 s, `PROBE_LATE_FIRST_STEP=1`): red 4 of 4 with
+`b0dc7699`'s tick, green 4 of 4 with `927cdba9`'s, plain and under
+`SUPDB_TEST_STRIDE=1`; item 2's probe stays green 4 of 4.
+
+Whether this is the hunt's "I5": not confirmed. `git log --all -S I5`
+finds the name only in hand-off text, which assigns "what I5 was" to the
+db-flakes session; hunt 1's row for this test carries no I-number.
+
+### 2b. the same test: "the outputs built at their finish raw-tailed given back", `ahead_recoded 0`
+
+The second red of the 240, under `SUPDB_TEST_STRIDE=1`. The pick was taken
+back (`coding_repicks 1`, at a build ahead's plan) while the finish builds
+were held, before their codings were on record (`finish_refused 0`). The
+two outputs then built at their finish raw-tailed (0.8 MB each, the raw
+tails' size) were built again in the block coding (0.5 MB) by builds of
+the builder's, and the attach never gave a raw-tailed file back, so
+`ahead_recoded` stayed 0 while every partition read block-coded. Two
+mechanisms again reach the end state, and only the attach's give-back is
+counted. **Not proven**: which path started those builds over files on
+disk is not named, and the phase is not forced. Next: a trace line at
+each `z_start` naming its kind and whether the partition's file on disk
+is on record in the refused coding, then a hold that keeps the attach
+behind that build.
+
+## 3. `builds_ahead_at_landing_start_past_the_percent_and_only_from_resident_records`
+
+Premise: nothing outside the test drops or reclaims the page cache while
+it runs.
+
+**The red.** At `1701c3f`, with `echo 1 > /proc/sys/vm/drop_caches` every
+3 s, eight runs one after another: 1 of 8 red by a residency check
+("crossing, near false: under: records 52/676 forms 0/361").
+
+**Fix (`5f903e4b`), in the test.** A witness made at the fixture: a file of
+the test's own, 64 pages, written, synced and read whole into the cache,
+so its pages are clean as the records are. Its pages are read (`mincore`)
+beside each read of the cache and each wait for the builds ahead, before
+either is asserted on, and a witness short of pages fails the test by its
+premise, with a message that names it.
+
+Under the same drop loop, twelve runs: 6 red, every one by the premise
+("drop past true: built ahead: the premise, that nothing outside the test
+drops the page cache while it runs, does not hold: 0 of the witness's 64
+pages are cached", and once at "crossing, near true: near"). Before the
+witness was checked at the waits for the builds ahead, one red came from
+the wait ("crossing, near true: built ahead"): a drop leaves the records
+cold, and the builds ahead skip them, so those waits rest on the premise
+too. Unloaded: 6 of 6 green. The mutant is the test at `1701c3f`, red by
+its checks under the drops.
+
+## 4. `a_build_ahead_bought_while_in_flight_is_trusted_at_once_where_its_read_back_read_the_device` (onefile)
+
+CI run 46023605914 at `de36622`: the fixture
+`stride_store_with_a_build_ahead_held` read `(build_starts, prebuilt,
+left_seals) = (17, 17, 16)`, one build ahead's read-back having found
+pages of its own file cached after its three drops (`zfile::reads_device`).
+
+**Not reproduced, cause not proven.** The page-cache trace is rebuilt
+(`trace.sh`, `an.py`, `oneloop.sh` in `release/findings/zpages-flakes/`):
+the `filemap:mm_filemap_add_to_page_cache` and `..._delete_from_...`
+tracepoints through tracefs, filtered to the loop device's `s_dev`
+(7340032, an ext4 image of 3 GiB mounted at `/home/user/hunt-ext4`, its
+`read_ahead_kb` 2560), each line naming the task; `an.py TRACE INO LO HI`
+merges a file's adds and deletes into runs by task. `oneloop.sh` runs this
+test and item 5's two at a time each, `SUPDB_TEST_ONEFILE=1`, traced, and
+keeps a failing round. At `b0dc7699`'s tests (with item 5's print probe):
+
+- 150 rounds (600 runs) beside two busy loops: 0 red.
+- 300 rounds (1200 runs) beside the gate run of `5f903e4b`, its `build`,
+  `test` and `stride` groups: 0 red.
+
+So the task that brought the pages back is not named. What is left to try
+is a slower device: the drop that the read-back repeats is a
+`POSIX_FADV_DONTNEED`, which skips a page dirty or under writeback, and a
+neighbour's reading around is bounded by the device's read-ahead, so
+both candidates turn on the device's speed and its `read_ahead_kb`, which
+the hosted runner's are and this host's are not.
+
+## 5. `builds_ahead_under_a_cipher_seal_their_form_files_and_keep_them_cold` (onefile)
+
+CI run 46007723722: one envelope had 56 of its 56 pages cached after
+`vault::persist_form`'s cold path.
+
+**Not reproduced; one candidate removed, the symptom's shape named.** The
+traced loops above ran this test too (0 red). A clean traced run
+(`an.py trace 11 2097152 3932160`) shows the seven envelopes in
+consecutive 256 KiB slots from 2 MiB, each written by its `supdb-zbuild`
+thread as 56 pages and deleted by the same thread within 1 to 14 ms, and
+nothing added after. The same range held, at the load, 512 pages the test
+thread wrote (the log's pre-written tail) and the segment work dropped
+when it retired them (`One::forget`, whose comment says a page still
+dirty stays).
+
+`cold-envelope-probe.diff` (on `5f903e4b`) makes the cold path's two steps
+skippable (`PROBE_SKIP_WB`, `PROBE_SKIP_DROP`) and prints each envelope's
+place (`PROBE_ENV`):
+
+| probe | result, one run |
+|---|---|
+| `PROBE_SKIP_DROP=1` | red: "56 of its 56 pages in the page cache", the hosted message exactly |
+| `PROBE_SKIP_WB=1` | green: every envelope 0 cached; the drop's own writeback finished before its invalidation on this device |
+
+So the symptom is a drop that took nothing: never made, or made over
+pages dirty, under writeback or mapped, or a whole re-read of the region
+after it. The discarded `written_back(0, 0)` alone does not produce it
+here, without load: on this device a drop of pages never waited for still
+empties the range. Whether `written_back` failed on the hosted run cannot
+be read now, since its result is discarded; keeping it (a count, as the
+other cold paths count their outcomes) is the instrument the next hosted
+failure would need. Not done here: it is not a fix of a proven cause.
+
+## 6. `a_settle_waits_for_the_form_files_the_store_asked_for` (from db-flakes)
+
+"settle joins asks, Evicted: the files were not put out: 430080 of
+1478656", once in `sh scripts/check.sh test` on a quiet machine at
+`427949e2` (1701c3f's engine).
+
+**Not reproduced, cause not proven.** At `927cdba9`'s engine: 0 of 240
+(four at once) and 0 of 300 (six at once beside four busy loops).
+
+The eviction the test asserts is one ask of the kernel read once: after
+the crossing's `WILLNEED` of each file (`zfile::ask_file`), the test waits
+until half the bytes read resident by `mincore`, drops each file it lists
+(`evict`: a sync, then `POSIX_FADV_DONTNEED`) and asserts under a quarter
+resident. 105 of 361 pages stayed. Two mechanisms leave pages after such
+a drop, and the sum does not tell them apart:
+
+- pages whose reads are still in flight. `mincore` counts a page the ask
+  has put in the cache before its read completes, so the half-resident
+  wait can end at once, and the drop skips a locked page.
+  `ask-inflight-probe.diff` stands in for that ask (each file dropped and
+  asked again just before the test's drop): green 8 of 8 here, plain and
+  in one file, on the loop ext4 and on the root disk, whose reads finish
+  before the drop. Not refuted, not shown.
+- whole files mapped, or not among those dropped: 105 pages is about two
+  of the seven files whole.
+
+The test's message now gives each file's pages beside the sum and the
+list it dropped (`8f443655`), so the
+next failure names which. Next: that message, or a slower device
+(a `dm-delay` target) under the probe.
+
+## The gate
+
+On `7bfa462f`, in a worktree of its own with its own `TMPDIR`:
+`sh scripts/check.sh` ran build, test, stride, onefile, lint (with door,
+seal and the cost-red anchors) and wasm green, then stopped in `bench` at
+the suite's build: the worktree had no FASTER sources (`bench/vendor/faster/src`
+is git-ignored). With them copied from the main checkout (`faster.sh`:
+"sources at 332ea7da"), `sh scripts/check.sh bench lists` ended
+"all checks passed: bench lists". No tree change between the two runs.
+
+The fuzz past the gate's ranges, `env $v=1 ZFUZZ_FROM=24 ZFUZZ_TO=524
+cargo test --profile checked --test fuzz fuzz_range -- --exact`: green
+under `ZFUZZ_CIPHER=1` and under `ZFUZZ_ONEFILE=1`.
+
+`cost` was not run. The functions expected to move in its count are
+`Maint::z_tick` (the repick on a changed generation under a raw-tail
+pick), `Maint::z_sample_collect` and `Maint::z_sample_start` (the
+`samples_collected` count); no read path and no form.
