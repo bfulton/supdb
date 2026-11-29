@@ -23,17 +23,20 @@ let cache = null;
 
 // `key`, for an encrypted object (`crypt.mjs`): its AES key, as raw bytes or
 // as a CryptoKey, which crosses a `postMessage` whole. Every source then
-// reads the object's plaintext, decrypted where it is fetched.
-async function open({ wasmUrl, indexUrl, name, source, budgetBytes, pageSize, probeBytes, directory, key }) {
+// reads the object's plaintext, decrypted where it is fetched. `context`, a
+// string or bytes, is the name the writer bound the object to, where it
+// bound one (`encrypt_for`).
+async function open({ wasmUrl, indexUrl, name, source, budgetBytes, pageSize, probeBytes, directory, key, context }) {
   const wasmBytes = await (await fetch(wasmUrl)).arrayBuffer();
   const k = key == null ? null : key instanceof CryptoKey ? key : await importKey(key);
+  const sealed = { context };
   const ranged = () => {
     const stored = httpRangeFetcher(indexUrl);
-    return k ? decryptingFetcher(stored, k) : stored;
+    return k ? decryptingFetcher(stored, k, sealed) : stored;
   };
   if (source === "memory") {
     let bytes = new Uint8Array(await (await fetch(indexUrl)).arrayBuffer());
-    if (k) bytes = await decryptObject(bytes, k);
+    if (k) bytes = await decryptObject(bytes, k, sealed);
     reader = await openMemory(wasmBytes, bytes);
     return { source: "memory", keys: reader.keys };
   }
@@ -73,7 +76,7 @@ async function open({ wasmUrl, indexUrl, name, source, budgetBytes, pageSize, pr
       openFetchedBytes: cache.stats.fetchedBytes,
     };
   }
-  handle = await fetchIntoOpfs(indexUrl, name, k ? { decrypt: (b) => decryptObject(b, k) } : {});
+  handle = await fetchIntoOpfs(indexUrl, name, k ? { decrypt: (b) => decryptObject(b, k, sealed) } : {});
   reader = await openSyncHandle(wasmBytes, handle);
   return { source: "opfs", keys: reader.keys, size: handle.getSize() };
 }

@@ -332,17 +332,28 @@ directory made without the key does, each held by the test named
   changed in a form file takes that form out of service and the store reads
   the segment instead (`a_changed_byte_is_refused_or_is_where_the_log_ends`,
   `a_changed_byte_in_a_form_file_takes_the_form_out_of_service_and_not_the_store`);
-- a file put under another file's name, of its own segment or another's:
-  its first chunk fails its check
+- a segment's ordered index put under the segment's name, the segment
+  under its index's, or another segment's envelope under this one's: its
+  first chunk fails its check
   (`a_file_in_another_kinds_place_fails_its_check`);
 - a byte changed in the newer manifest slot: the `open` takes the older
   slot, as after a torn write, and opens as the state it names, or is
   refused where the log no longer reaches back to it
   (`a_fall_back_under_a_cipher_past_a_slot_whose_log_retired_is_refused`);
 - a byte changed in a log record: the log ends before that record, as at a
-  torn write; in a log file's header: that file reads as holding nothing.
-  Either way the store opens as a state it acknowledged
-  (`a_changed_byte_is_refused_or_is_where_the_log_ends`).
+  torn write, and the store opens as a state it acknowledged
+  (`a_changed_byte_is_refused_or_is_where_the_log_ends`);
+- a byte changed in a log file's header: in its name, or its kind changed
+  to another kind or to none, the `open` is refused, the directory as
+  found, but for a loose kind changed to chained, which the store itself
+  writes there and which is taken; in its wrapped key, the file reads as
+  holding nothing, and the store opens without that file's commits
+  (`a_changed_byte_in_a_logs_header_is_refused_or_reads_as_nobodys`,
+  `a_loose_logs_kind_changed_to_chained_is_taken`).
+
+The layout of a store under a cipher is not yet one a release promises to
+read: its marker names the layout's version, and a build refuses a store
+of a version it does not read, by name, before it touches anything.
 
 What is not detected is the store taken back to an earlier state of
 itself: the directory, or files of it, put back from an older copy, or the

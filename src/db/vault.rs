@@ -525,12 +525,18 @@ fn marker_key_id(bytes: &[u8]) -> Result<u64> {
         return Err(refused("not the marker of a store under a cipher"));
     }
     let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-    if version != MARKER_VERSION || bytes[12..16] != [0u8; 4] {
+    if version != MARKER_VERSION {
         return Err(refused(&format!(
             "the marker of a store under a cipher is of version {version}, and this build \
              reads version {MARKER_VERSION} alone: the layout of a store under a cipher is \
              experimental, and moves without a reader of the old"
         )));
+    }
+    if bytes[12..16] != [0u8; 4] {
+        return Err(refused(
+            "the marker of a store under a cipher has something other than zeroes in its \
+             reserved word: changed, or of a layout to come",
+        ));
     }
     Ok(u64::from_le_bytes(bytes[16..24].try_into().unwrap()))
 }
@@ -1593,7 +1599,7 @@ impl Vault {
         let key = self
             .unwrap(&Vault::file_aad(&disk.token), &disk.wrapped)
             .ok_or_else(|| refused("a file's key does not unwrap under the store's"))?;
-        self.env_back(disk, (self.data)(&key.0))
+        Ok(self.env_back(disk, (self.data)(&key.0))?.named(disk.name()))
     }
 
     /// A view of the file beside the cache, read in order under `hold`
@@ -2629,17 +2635,26 @@ impl Vault {
     pub(crate) fn log_begin(&self, id: u64, kind: u8) -> Result<(LogCipher, [u8; WRAPPED])> {
         let key = Key::draw()?;
         let wrapped = self.wrap(&log_aad(id, kind), &key)?;
-        Ok((LogCipher::new((self.data)(&key.0), id, key)?, wrapped))
+        Ok((LogCipher::new((self.data)(&key.0), id)?, wrapped))
     }
 
-    /// The cipher of a log file from the wrapped key in its header, where
-    /// it is this store's key for this file wrapped as of one of `kinds`;
-    /// nothing where it is not.
-    pub(crate) fn log_resume(&self, id: u64, kinds: &[u8], wrapped: &[u8]) -> Option<LogCipher> {
-        let key = kinds
-            .iter()
-            .find_map(|&kind| self.unwrap(&log_aad(id, kind), wrapped))?;
-        LogCipher::new((self.data)(&key.0), id, key).ok()
+    /// The cipher of a log file from the wrapped key in its header, and the
+    /// kind it unwrapped as, where it is this store's key for this file
+    /// wrapped as of one of `kinds`; nothing where it is not. An error is
+    /// the cipher's own (no nonce prefix could be drawn), never the key's.
+    pub(crate) fn log_resume(
+        &self,
+        id: u64,
+        kinds: &[u8],
+        wrapped: &[u8],
+    ) -> Result<Option<(LogCipher, u8)>> {
+        let Some((key, kind)) = kinds.iter().find_map(|&kind| {
+            self.unwrap(&log_aad(id, kind), wrapped)
+                .map(|key| (key, kind))
+        }) else {
+            return Ok(None);
+        };
+        Ok(Some((LogCipher::new((self.data)(&key.0), id)?, kind)))
     }
 }
 
@@ -2728,26 +2743,15 @@ pub(crate) struct LogCipher {
     aead: Box<DynAead>,
     id: u64,
     nonces: Nonces,
-    /// The file's key, for its header to be written again as of another
-    /// kind (`rewrap`).
-    key: Key,
 }
 
 impl LogCipher {
-    fn new(aead: Box<DynAead>, id: u64, key: Key) -> Result<LogCipher> {
+    fn new(aead: Box<DynAead>, id: u64) -> Result<LogCipher> {
         Ok(LogCipher {
             aead,
             id,
             nonces: Nonces::new()?,
-            key,
         })
-    }
-
-    /// The file's key wrapped again under `v`'s, as of `kind`: the header
-    /// bytes after the kind byte, for a header whose kind changes to one
-    /// that says less than the kind it was wrapped as.
-    pub(crate) fn rewrap(&self, v: &Vault, kind: u8) -> Result<[u8; WRAPPED]> {
-        v.wrap(&log_aad(self.id, kind), &self.key)
     }
 
     /// What a record's tag covers beside its bytes: the file, where in it
@@ -5211,6 +5215,11 @@ pub(crate) mod tests {
             let e = Vault::open(&real, &cipher(1)).err().unwrap().to_string();
             assert!(e.contains(&format!("of version {version}")), "{e}");
         }
+        let mut reserved = good.clone();
+        reserved[13] = 1;
+        let e = marker_key_id(&reserved).unwrap_err().to_string();
+        assert!(e.contains("reserved word"), "{e}");
+        std::fs::write(real.join(MARKER), &good).unwrap();
     }
 
     /// The caller's key rotated: the store opens under the new one and no
@@ -5263,38 +5272,40 @@ pub(crate) mod tests {
     #[test]
     fn a_length_read_before_any_tag_is_held_to_the_envelope() {
         let real = dir("len");
+        let name = "seg-1.sup";
         let (token, wrapped) = {
             let held = Vault::create(&real, &cipher(1)).unwrap();
-            put(&held.dir().join("seg-1.sup"), &[7u8; 10_000]);
-            held.vault()
-                .persist(&pair("seg-1.sup", None), true)
-                .unwrap()[0]
+            put(&held.dir().join(name), &[7u8; 10_000]);
+            held.vault().persist(&pair(name, None), true).unwrap()[0]
         };
+        // A view of the store with the file adopted and nothing read, and
+        // the file's path in it.
         let opened = || {
             let held = Vault::open(&real, &cipher(1)).unwrap();
-            held.vault().adopt("seg-1.sup", token, wrapped, None);
-            held
+            held.vault().adopt(name, token, wrapped, None);
+            let path = held.dir().join(name);
+            (held, path)
         };
-        {
-            let held = opened();
-            assert_eq!(len(held.dir().join("seg-1.sup")).unwrap(), 10_000);
-        }
-        let env = real.join(disk_name(&token, Kind::Seg));
+        assert_eq!(len(&opened().1).unwrap(), 10_000);
+        // The one envelope in the directory beside the marker.
+        let env = on_disk(&real)
+            .into_iter()
+            .find(|(n, _)| n.starts_with("x-"))
+            .map(|(n, _)| real.join(n))
+            .expect("the envelope");
         let good = std::fs::read(&env).unwrap();
         for more in [10_001u64, 1 << 40] {
             let mut bad = good.clone();
             bad[16..24].copy_from_slice(&more.to_le_bytes());
             std::fs::write(&env, &bad).unwrap();
-            let held = opened();
-            let e = len(held.dir().join("seg-1.sup")).unwrap_err().to_string();
+            let (_held, path) = opened();
+            let e = len(&path).unwrap_err().to_string();
             assert!(e.contains("another length than it has"), "{more}: {e}");
-            assert!(read(held.dir().join("seg-1.sup")).is_err(), "{more}");
+            assert!(read(&path).is_err(), "{more}");
         }
         std::fs::write(&env, &good).unwrap();
-        assert_eq!(
-            read(opened().dir().join("seg-1.sup")).unwrap(),
-            [7u8; 10_000]
-        );
+        let (_held, path) = opened();
+        assert_eq!(read(&path).unwrap(), [7u8; 10_000]);
     }
 
     /// A manifest sealed opens to what was sealed, and a byte changed, a
@@ -5380,7 +5391,8 @@ pub(crate) mod tests {
             ends.push(file.len() as u64);
         }
         assert!(!holds(&file, b"second"));
-        let log = v.log_resume(4, &[4], &wrapped).unwrap();
+        let (log, kind) = v.log_resume(4, &[5, 4], &wrapped).unwrap().unwrap();
+        assert_eq!(kind, 4, "the kind it was wrapped as");
         let mut plain = b"HEAD".to_vec();
         let got = log.open_records(&file, 68, &mut plain);
         assert_eq!(plain, b"HEADfirst batchthe second, longer batch3");
@@ -5411,8 +5423,11 @@ pub(crate) mod tests {
         moved.extend_from_slice(&file[ends[0] as usize..ends[1] as usize]);
         assert!(log.open_records(&moved, 68, &mut Vec::new()).is_empty());
         // Another file's cipher, and another file's wrapped key.
-        assert!(v.log_resume(5, &[4], &wrapped).is_none());
-        assert!(v.log_resume(4, &[5, 6], &wrapped).is_none(), "another kind");
+        assert!(v.log_resume(5, &[4], &wrapped).unwrap().is_none());
+        assert!(
+            v.log_resume(4, &[5, 6], &wrapped).unwrap().is_none(),
+            "another kind"
+        );
         let (other, _) = v.log_begin(4, 4).unwrap();
         assert!(other.open_records(&file, 68, &mut Vec::new()).is_empty());
         // Zeroes, as a file's unwritten tail reads, are not a record.
@@ -5463,17 +5478,22 @@ pub(crate) mod tests {
         }
         let mine = n.take().unwrap();
         let mut theirs = [0u8; NONCE];
-        // SAFETY: a read of the child's nonce into the array, and a wait
-        // for the child.
-        unsafe {
-            assert_eq!(
-                libc::read(fds[0], theirs.as_mut_ptr().cast(), NONCE),
-                NONCE as isize
-            );
-            libc::waitpid(pid, std::ptr::null_mut(), 0);
-            libc::close(fds[0]);
+        let mut status = 0;
+        // SAFETY: the write end closed, so that a child that dies before
+        // its write ends the read; a read of the child's nonce into the
+        // array, and a wait for the child.
+        let read = unsafe {
             libc::close(fds[1]);
-        }
+            let read = libc::read(fds[0], theirs.as_mut_ptr().cast(), NONCE);
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            libc::close(fds[0]);
+            read
+        };
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "the child's status {status:#x}"
+        );
+        assert_eq!(read, NONCE as isize, "the child's nonce");
         assert_eq!(mine[8..], 1u32.to_le_bytes(), "the parent's count goes on");
         assert_ne!(mine, theirs, "the child took the parent's next nonce");
         assert_ne!(

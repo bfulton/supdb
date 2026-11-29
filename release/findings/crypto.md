@@ -163,3 +163,17 @@ enc, all passed. The fuzz past the gate's ranges,
 (`ZFUZZ_CIPHER=1`): 20 blocks of 50 seeds, 20 ok, 0 failed, 57694 chunks
 decrypted summed over the blocks' lines. `scripts/cost.sh` was not run
 here; the coordinator counts.
+
+### The regression review of `1701c3f..14cd0009`, fixed
+
+| item | state |
+|---|---|
+| 1. the kind byte's fix did not hold at the open | Real: `Wal::replay` read any failed resume of a header with the sealed name and a kind as an empty log, so byte 7 changed from 4 to 5 opened silently without the file's commits (`a_changed_byte_in_a_logs_header_is_refused_or_reads_as_nobodys`, red at `14cd0009`: "kind 5: opened"). `Wal::sealed` tells three cases apart: a key that unwraps under a kind the header may say; one that unwraps as of another, refused by name with the directory as found; one that unwraps under no kind, read as empty (another file's, the rotation's crash state). The store test changes the newest log's name bytes, its kind byte to every other kind and to none, and each byte of its key. The one change taken, loose to chained, is held in a store (`a_loose_logs_kind_changed_to_chained_is_taken`; mutant: chained taken over no other, red). `db::wal_sealed` is gone. |
+| 2. `mark_loose_run`'s cipher arm unreachable | Confirmed: every ordered table under a cipher is logged, and a logged run is never loose. The arm, `LogCipher::rewrap` and its key are gone; `mark_loose_run` is as at `1701c3f` with a `debug_assert` that the log is not sealed. |
+| 3. README claims | The log header bullet names what each byte does with both tests; the swap bullet says the index, the segment and another segment's envelope, each in `a_file_in_another_kinds_place_fails_its_check`; the cipher section says its layout is not yet promised. |
+| 4. the marker's reserved word | Its own refusal (`vault::tests::the_marker_refuses_what_is_not_the_store`). |
+| 5. the worker's context | `open({ .., context })` passes it at the three call sites; `web/crypt.test.mjs` opens the record through the worker under its context and under none (red without the change). |
+| 6. `vault::check` 1 to 2 | Not declarable: the ratchet's base is `b3a043dc`, where it was 2, and a raise line that matches nothing is refused. Kept, as item 9 says. |
+| 7. tests | F14's premise asserted, and a commit and reopen under `recycle_wal: false`; the fork test closes its write end and checks the child's status; the marker's version and reserved word refused by `Db::open`, the directory byte for byte (`a_marker_of_another_layout_is_refused_by_the_open`). |
+| 8. nits | `log_resume` returns a failed draw as an error; an envelope names itself in a failed chunk's message (`Back::named`); `Header::encode`'s doc; the empty-log header shapes, chunk 0 at `Back::over` and copies a process cannot see are in `ROADMAP.md`. |
+| 9. the wall | Against `1701c3f` the pass adds `vault::shown` (4), `Seg::refused`'s `vault::check` (1), three counts in the vault's length test (its stored name bound once) and one log-record count; `Wal::resume`'s four lines are `Wal::sealed`'s, as many. Declared in `scripts/raises.txt`, for Bright to confirm. |

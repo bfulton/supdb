@@ -1288,21 +1288,36 @@ fn a_recycled_log_under_a_cipher_holds_what_was_committed_and_no_more() {
     let next = dir.join(format!("wal-{:08}", live + 1));
     std::fs::rename(dir.join(&spare_name), &next).unwrap();
     let kept = std::fs::read(&next).unwrap();
+    // The premise: what stands under the next log's name is a sealed log's
+    // header of a kind, a key wrapped for another file.
+    assert!(
+        kept.starts_with(b"SUPDBWE") && matches!(kept.get(7), Some(4..=6)),
+        "{:?}",
+        &kept[..8.min(kept.len())]
+    );
     let crashed = snapshot(&dir);
+    let unrecycled = || Options {
+        recycle_wal: false,
+        ..opts()
+    };
     {
-        let db = Db::open(
-            &dir,
-            Options {
-                recycle_wal: false,
-                ..opts()
-            },
-        )
-        .unwrap_or_else(|e| panic!("a crash at a rotation, opened recycling nothing: {e}"));
+        let mut db = Db::open(&dir, unrecycled())
+            .unwrap_or_else(|e| panic!("a crash at a rotation, opened recycling nothing: {e}"));
         holds_model(
             &db,
             &model,
             "after the crash at a rotation, opened recycling nothing",
         );
+        db.append(b"new-u", b"U");
+        db.commit().unwrap();
+        drop(db);
+        let db = Db::open(&dir, unrecycled()).unwrap();
+        let mut with_u = model.clone();
+        with_u
+            .entry(b"new-u".to_vec())
+            .or_default()
+            .push(b"U".to_vec());
+        holds_model(&db, &with_u, "and after a commit there, recycling nothing");
     }
     restore(&dir, &crashed);
     // And a file there that is no sealed log's at all is nobody's last
@@ -2953,7 +2968,11 @@ fn a_file_in_another_kinds_place_fails_its_check() {
         .find(|n| n.starts_with("x-") && n.ends_with(".o"))
         .expect("an ordered index beside a segment");
     let seg = ord.trim_end_matches(".o").to_string();
-    for (from, to) in [(&ord, &seg), (&seg, &ord)] {
+    let other = names(&dir)
+        .into_iter()
+        .find(|n| n.starts_with("x-") && !n.contains('.') && *n != seg)
+        .expect("another segment");
+    for (from, to) in [(&ord, &seg), (&seg, &ord), (&other, &seg)] {
         restore(&dir, &pristine);
         std::fs::copy(dir.join(from), dir.join(to)).unwrap();
         let e = match Db::open(&dir, opts()) {
@@ -2977,4 +2996,197 @@ fn a_file_in_another_kinds_place_fails_its_check() {
     }
     restore(&dir, &pristine);
     holds(&Db::open(&dir, opts()).unwrap(), 6000);
+}
+
+/// The newest log file's header changed, a byte at a time. Its kind byte
+/// set to another kind, where the file's key was wrapped as of the kind it
+/// had, is refused by name, the directory as found: read as the kind it
+/// says, a gap at the file's start would mean what it does not, and read
+/// as nobody's, the file's acknowledged commits would be dropped. Set to a
+/// byte that is no kind, it is not a sealed log's. A byte of its wrapped
+/// key changed is a key that is not this file's under any kind, which the
+/// open reads as a log with nothing in it, the last life's header a crash
+/// at a rotation leaves: the store opens as a state it acknowledged.
+#[test]
+fn a_changed_byte_in_a_logs_header_is_refused_or_reads_as_nobodys() {
+    let _one = one_at_a_time();
+    let dir = scratch("loghead");
+    let history = with_a_history(&dir, 7);
+    let pristine = snapshot(&dir);
+    let (log, bytes) = pristine
+        .iter()
+        .rfind(|(n, _)| n.starts_with("wal-"))
+        .expect("a log");
+    // The premise: a sealed log of the chained kind, holding commits the
+    // manifest does not cover, so that a file read as empty is a state
+    // short of the store's last.
+    assert!(
+        bytes.starts_with(b"SUPDBWE") && bytes[7] == 4 && bytes.len() > 68,
+        "{log}: {:?}",
+        &bytes[..8.min(bytes.len())]
+    );
+    restore(&dir, &pristine);
+    std::fs::write(dir.join(log), &bytes[..68]).unwrap();
+    let headed = digest_of(&Db::open(&dir, tiny(7)).unwrap());
+    assert_ne!(headed, *history.last().unwrap(), "the log holds commits");
+    let refused = |bad: &[u8], words: &str, what: &str| {
+        restore(&dir, &pristine);
+        std::fs::write(dir.join(log), bad).unwrap();
+        let before = snapshot(&dir);
+        let e = match Db::open(&dir, tiny(7)) {
+            Ok(db) => panic!("{what}: opened, as {}", digest_of(&db)),
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains(words), "{what}: refused as {e}");
+        assert!(
+            snapshot(&dir) == before,
+            "{what}: the directory was changed"
+        );
+    };
+    for at in 0..7 {
+        let mut bad = bytes.clone();
+        bad[at] ^= 0x01;
+        refused(
+            &bad,
+            "not this store's log",
+            &format!("byte {at} of the name"),
+        );
+    }
+    for kind in [5u8, 6] {
+        let mut bad = bytes.clone();
+        bad[7] = kind;
+        refused(
+            &bad,
+            "where its key was wrapped as of kind 4",
+            &format!("kind {kind}"),
+        );
+    }
+    for kind in [0u8, 3, 7, 0x44, 0xff] {
+        let mut bad = bytes.clone();
+        bad[7] = kind;
+        refused(&bad, "not this store's log", &format!("byte 7 as {kind}"));
+    }
+    for at in 8..68 {
+        for bit in [0x01u8, 0x80] {
+            restore(&dir, &pristine);
+            let mut bad = bytes.clone();
+            bad[at] ^= bit;
+            std::fs::write(dir.join(log), &bad).unwrap();
+            let db =
+                Db::open(&dir, tiny(7)).unwrap_or_else(|e| panic!("byte {at} bit {bit:#x}: {e}"));
+            assert_eq!(
+                digest_of(&db),
+                headed,
+                "byte {at} bit {bit:#x}: not the file read as holding nothing"
+            );
+        }
+    }
+    restore(&dir, &pristine);
+    assert_eq!(
+        digest_of(&Db::open(&dir, tiny(7)).unwrap()),
+        *history.last().unwrap()
+    );
+}
+
+/// A store whose marker names a layout of another version, before this
+/// one's or to come, is refused by the open by its version, the directory
+/// byte for byte as found; and so is one whose reserved word is not zeroes.
+#[test]
+fn a_marker_of_another_layout_is_refused_by_the_open() {
+    let _one = one_at_a_time();
+    let dir = scratch("marker-version");
+    {
+        let mut db = Db::create(&dir, under(8)).unwrap();
+        fill(&mut db, 2000);
+    }
+    let marker = dir.join("supdb.cipher");
+    let good = std::fs::read(&marker).unwrap();
+    assert_eq!(
+        u32::from_le_bytes(good[8..12].try_into().unwrap()),
+        2,
+        "the premise"
+    );
+    let mut cases: Vec<(Vec<u8>, String)> = [1u32, 3]
+        .into_iter()
+        .map(|version| {
+            let mut bad = good.clone();
+            bad[8..12].copy_from_slice(&version.to_le_bytes());
+            (bad, format!("of version {version}"))
+        })
+        .collect();
+    let mut reserved = good.clone();
+    reserved[12] = 1;
+    cases.push((reserved, "reserved word".to_string()));
+    for (bad, words) in cases {
+        std::fs::write(&marker, &bad).unwrap();
+        let before = snapshot(&dir);
+        let e = Db::open(&dir, under(8)).err().expect("opened").to_string();
+        assert!(e.contains(&words), "refused as {e}");
+        assert!(
+            snapshot(&dir) == before,
+            "{words}: the directory was changed"
+        );
+    }
+    std::fs::write(&marker, &good).unwrap();
+    holds(&Db::open(&dir, under(8)).unwrap(), 2000);
+}
+
+/// A log file begun while the file before it held commits no sync had
+/// covered is sealed as loose, its key wrapped as of that kind, and the
+/// first sync by policy writes chained over the kind in place, one byte.
+/// That change, made by hand to a loose header the store left, is taken:
+/// the store opens as it would have, every commit there. Any other is
+/// refused (`a_changed_byte_in_a_logs_header_is_refused_or_reads_as_nobodys`).
+#[test]
+fn a_loose_logs_kind_changed_to_chained_is_taken() {
+    let _one = one_at_a_time();
+    let dir = scratch("loose-chained");
+    let opts = || Options {
+        sync: supdb::SyncPolicy::EveryN(1_000_000),
+        seal_bytes: 16 << 10,
+        l0_trigger: 1000,
+        ..under(10)
+    };
+    let mut model = BTreeMap::new();
+    {
+        let mut db = Db::create(&dir, opts()).unwrap();
+        for c in 0..120u32 {
+            for j in 0..6 {
+                let i = (c * 31 + j * 7) % 400;
+                db.put(&k(i), &v(i, c));
+                model.insert(k(i), v(i, c));
+            }
+            db.commit().unwrap();
+        }
+        // Dropped without a sync or a close: the newest file as the policy
+        // left it, its frames in the page cache, which a drop keeps.
+    }
+    let want = digest_of_model(&model);
+    let pristine = snapshot(&dir);
+    let loose: Vec<&(String, Vec<u8>)> = pristine
+        .iter()
+        .filter(|(n, b)| n.starts_with("wal-") && b.starts_with(b"SUPDBWE") && b.get(7) == Some(&5))
+        .collect();
+    assert!(
+        !loose.is_empty(),
+        "the premise, a loose sealed log: {:?}",
+        pristine
+            .iter()
+            .filter(|(n, _)| n.starts_with("wal-"))
+            .map(|(n, b)| (n, b.get(7)))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        digest_of(&Db::open(&dir, opts()).unwrap()),
+        want,
+        "the control"
+    );
+    for (name, bytes) in loose {
+        restore(&dir, &pristine);
+        let mut chained = bytes.clone();
+        chained[7] = 4;
+        std::fs::write(dir.join(name), &chained).unwrap();
+        let db = Db::open(&dir, opts()).unwrap_or_else(|e| panic!("{name} chained: {e}"));
+        assert_eq!(digest_of(&db), want, "{name} chained");
+    }
 }

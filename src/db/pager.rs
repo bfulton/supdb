@@ -1222,6 +1222,9 @@ pub(crate) struct Back {
     at: u64,
     /// What holds the envelope's place in a store's data file for as long
     /// as this reads it: dropped with it, and the room is the store's.
+    /// What the envelope is called in a failure's message, where the
+    /// store named it (`named`).
+    named: Option<String>,
     _room: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
@@ -1272,6 +1275,7 @@ impl Back {
             aead,
             path: path.to_path_buf(),
             at,
+            named: None,
             _room: room,
         })
     }
@@ -1280,10 +1284,19 @@ impl Back {
         self.hdr.plain_len()
     }
 
+    /// The envelope named in what its failures say, in place of the label
+    /// of the view it backs: a view made before its file had an envelope
+    /// has a label that names none.
+    pub(crate) fn named(mut self, name: String) -> Back {
+        self.named = Some(name);
+        self
+    }
+
     /// Chunk `c`'s plaintext into `dst`, its length: `stored` is the
     /// chunk's ciphertext and tag as the envelope holds them. A chunk that
     /// fails its check leaves `dst` zeroed.
     fn open_chunk(&self, c: usize, stored: &[u8], dst: &mut [u8], label: &str) -> Result<()> {
+        let label = self.named.as_deref().unwrap_or(label);
         let n = dst.len();
         dst.copy_from_slice(&stored[..n]);
         let tag: [u8; TAG] = stored[n..].try_into().expect("a tag's length");
@@ -1308,6 +1321,7 @@ impl Back {
     /// Chunk `c`'s ciphertext and tag, `n` bytes of plaintext long, as the
     /// envelope holds them.
     fn stored(&self, c: usize, n: usize, label: &str) -> Result<&[u8]> {
+        let label = self.named.as_deref().unwrap_or(label);
         let at = self.hdr.stored_off(c as u64) as usize;
         self.map.get(at..at + n + TAG).ok_or_else(|| {
             Error::new(

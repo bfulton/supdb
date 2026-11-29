@@ -157,6 +157,26 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   Done when a store rotated opens under the new keys alone, the old marker
   with the old caller key unwraps nothing a slot names, and each step's
   crash window is tested.
+- [ ] **A log header under a cipher that reads as empty.** A sealed log
+  whose wrapped key unwraps under no kind reads as a log with nothing in
+  it, which is the state a crash at a rotation leaves, and also what a
+  changed byte of the key leaves, so the open goes on without that file's
+  commits. Done when the open holds such a file to what the manifest and
+  the chain say it must hold, and refuses one that must hold commits, and
+  each shape is tested in a store.
+- [ ] **An envelope's length authenticated at the open under a cipher.**
+  `pager::Back::over` takes the plaintext length from the header, held to
+  the envelope's length, before any tag; the first read's tag refuses a
+  changed one. Verifying chunk 0 there decrypts a chunk a file at every
+  open. Done when the open's cost of it is counted at a store of many
+  segments and the choice is made by the count.
+- [ ] **Nonces under a cipher across copies of a process the process
+  cannot see.** A fork draws a fresh prefix; a virtual machine's snapshot
+  resumed twice, or a process restored from a checkpoint, goes on from
+  one count in both copies. Done when a store's nonces are drawn so that
+  two such copies cannot share one (a per-open subkey wrapped under the
+  store's key, or a generation the platform gives, such as vmgenid), and
+  a test resumes one state twice.
 - [ ] **The page layer.** The cipher runs through the engine as an envelope
   a file, a memory file while it is written and a sealed record in the log,
   so a run's double write, an envelope written after its segment, a form

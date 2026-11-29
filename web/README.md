@@ -163,7 +163,8 @@ fetcher: decryptingFetcher(httpRangeFetcher(url), await importKey(rawKey)),
 The wrapper answers plaintext offsets and asks the fetcher under it for
 the whole chunks they lie in, so the cache, the module and every plan are
 as they were, and the module carries no cipher. The worker takes the key as
-`key` in its `open` message, raw bytes or a `CryptoKey`, for every source;
+`key` in its `open` message, raw bytes or a `CryptoKey`, for every source,
+and the object's `context` beside it where the writer bound one;
 `decryptObject(bytes, key)` is the same for an object already in memory.
 `key` may be a function of the parsed header instead, for a caller that
 keeps several keys (`keyId`) or derives one per object (`id`).

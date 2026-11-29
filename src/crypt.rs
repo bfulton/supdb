@@ -290,7 +290,8 @@ impl Header {
         Header::parse(&b)
     }
 
-    /// The header as it is stored, which is also what every tag covers.
+    /// The header as it is stored, which is the first of what every tag
+    /// covers (`Header::aad`).
     pub fn encode(&self) -> [u8; Header::LEN] {
         let mut b = [0u8; Header::LEN];
         b[..8].copy_from_slice(&MAGIC);

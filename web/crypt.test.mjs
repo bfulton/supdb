@@ -306,4 +306,31 @@ await suite(2, record(2), { context: CONTEXT });
   check(!same(v1.subarray(D, D + 64), v2.subarray(D, D + 64)), "the versions' keystreams differ");
 }
 
+// The worker takes the context in its open, and hands it to the decrypter:
+// the record under its context decrypts, and what the module then makes of
+// bytes that are no segment is its own refusal; under none, the decrypter's.
+// Its `self` and `fetch` stood in for, as Node has neither of a worker's.
+{
+  const posted = [];
+  globalThis.self = { postMessage: (m) => posted.push(m) };
+  const served = {
+    wasm: readFileSync(new URL("./supdb.wasm", import.meta.url)),
+    object: record(2),
+  };
+  globalThis.fetch = async (url) => {
+    const b = served[url];
+    return { arrayBuffer: async () => b.buffer.slice(b.byteOffset, b.byteOffset + b.length) };
+  };
+  await import("./worker.mjs");
+  const opened = async (context) => {
+    const args = { wasmUrl: "wasm", indexUrl: "object", source: "memory", key: rawKey, context };
+    await self.onmessage({ data: { id: posted.length, op: "open", args } });
+    return posted.at(-1).error ?? "opened";
+  };
+  const none = await opened(undefined);
+  check(/failed its check/.test(none), `the worker without the record's context: ${none}`);
+  const named = await opened(CONTEXT);
+  check(!/failed its check|SupdbEncrypted/.test(named), `the worker under the record's context: ${named}`);
+}
+
 console.log(`crypt.mjs: ${checks} checks passed`);
