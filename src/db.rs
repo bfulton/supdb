@@ -66378,7 +66378,8 @@ mod wal_frames {
     #[test]
     fn a_holding_log_writes_what_it_was_not_told_was_covered() {
         let (path, mut w) = held_log("wal-hold");
-        let header = WAL_MAGIC.len() as u64;
+        // The file's header and page 0's (`Wal::head`).
+        let header = w.head;
         let mut ends = Vec::new();
         for (k, v) in [("a", "1"), ("b", "2"), ("c", "3")] {
             w.delete(k.as_bytes());
@@ -66556,8 +66557,10 @@ mod wal_frames {
         w.append(b"d", &big);
         let staged = w.pending.len() - (len - two);
         w.spill().unwrap();
+        // In the log's stream: the file's header, then the frames, laid
+        // around the page headers in the file (`wal_stream_at`).
         assert_eq!(
-            std::fs::metadata(&path).unwrap().len(),
+            wal_stream_at(std::fs::metadata(&path).unwrap().len()),
             header + (held - two) as u64,
             "a spill wrote the held batch and nothing dropped"
         );
