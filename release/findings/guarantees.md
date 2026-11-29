@@ -172,6 +172,7 @@ How the gate's groups reach these:
 ### Medium
 
 **M1. README's description of `ZPages::Auto` under a cipher is out of date.**
+- **State:** fixed at `ce25c4dd` (`claude/supdb-pretag-docs`): the paragraph says the controller runs under a cipher, names the heads' copy and the checkpoint as what such a store lacks, and names no hidden option.
 - README.md lines 325-328 say `ZPages::Auto` leaves a store under a cipher
   raw "unless `Options::zpages_under_cipher` is set".
 - That option ships `true` (`src/db.rs` line 8705). Its own doc (line 6993
@@ -183,6 +184,7 @@ How the gate's groups reach these:
   the heads' copy and checkpoints are the exceptions.
 
 **M2. `Db::close`'s doc contradicts `SyncPolicy`.**
+- **State:** fixed at `ce25c4dd`: close is `flush` + `settle`, a durability point under every policy; the drop's doc moved onto `impl Drop for Db` and says what a drop does. No new test: `tests/runlog.rs::a_dropped_store_writes_what_it_held_and_a_closed_one_nothing` holds the drop and the close's log; a close held by a crash copy is not written.
 - The doc (`src/db.rs` line 54016) says "Close is a convenience, not a
   durability point -- the WAL already made everything durable".
 - That is false under `EveryN` and `Explicit`. `SyncPolicy::Explicit`
@@ -194,6 +196,7 @@ How the gate's groups reach these:
   commit. This is close to `a_dropped_store_writes_what_it_held_and_a_closed_one_nothing`.
 
 **M3. `Db::commit`'s doc describes a tail-holding behaviour that the code and tests no longer have.**
+- **State:** fixed at `ce25c4dd`: the clause is gone, and the doc says a run's commit not due for a sync writes its batch (`commit_direct`'s `write_out`).
 - The doc (about line 48602) says "under `EveryN` a run's commit that is not
   due leaves the batch's tail short of a whole write piece with the writer".
 - `commit_direct` calls `write_out()` on every commit that is not due
@@ -238,6 +241,7 @@ How the gate's groups reach these:
   give `onefile.rs` a failed data-file sync and a refused growth.
 
 **M6. `Db::checkpoint` is refused for every encrypted store, and neither the doc nor a test says so.**
+- **State:** fixed at `ce25c4dd` under a cipher: README says it; `tests/cipher.rs::a_checkpoint_under_a_cipher_is_refused_and_nothing_changes` holds the refusal's kind and words, the store unflushed, its files unmoved and `dest` absent, and fails with the refusal taken out. Open: the same test under `Encryption::Kernel`, which needs the fscrypt set (`release/findings/docs.md`). The `Db::checkpoint` rustdoc says it in the commit after ("Docs: the checkpoint's refusal, and the passages the option pass left stale").
 - The code (`src/db.rs` lines 50880-50886) returns `Unsupported` under a
   cipher or a kernel key.
 - README's checkpoint section and the `Db::checkpoint` rustdoc promise a
@@ -248,6 +252,7 @@ How the gate's groups reach these:
   the store is flushed and that `dest` is not created.
 
 **M7. The meaning of `scan`'s `limit` is undocumented, and the roadmap's top item says it is wrong.**
+- **State:** documented at `ce25c4dd`: `Reader::scan` says `limit` counts keys, not values, a deleted key not yet merged away among them, and returns the keys counted; `Reader::read_all` says it returns the values handed. Read by a probe at head: 8 of the first 16 keys deleted unsealed, a scan of 10 handed 5 and returned 10, and 10 after the flush's merge; a key of two values counted once. The fix stays on ROADMAP.
 - `Reader::scan` and `read_all` have no rustdoc. README shows
   `db.scan(b"user:", 100, …)`.
 - ROADMAP High says `limit` counts deleted keys, so a page comes back short.
@@ -261,19 +266,22 @@ How the gate's groups reach these:
   (`src/db.rs` lines 21-27). It has the seal fsyncing before the rename and
   "then reset the WAL". Seals now publish before their fsyncs, write a
   manifest slot, and keep the WAL, which rotates by size. Line 9 says "There
-  is no checkpoint", but `Db::checkpoint` exists.
+  is no checkpoint", but `Db::checkpoint` exists. **Fixed at `ce25c4dd`**, and
+  the paragraph's standing figures went with it.
 - **`Db::seal`'s doc** says "rotate the WAL", but seals keep it by default
-  (`seal_rotates_wal` is the arm that rotates).
+  (`seal_rotates_wal` is the arm that rotates). **Fixed at `ce25c4dd`.**
 - **`Txn`'s rustdoc** starts with an orphaned paragraph about dropping a
   `Db` (`src/db.rs` lines 54678-54681). Move it onto `impl Drop for Db`. It
   also says a drop "emulates a crash", which is false under `Explicit`.
+  **Fixed at `ce25c4dd`**: rewritten onto `impl Drop for Db`.
 - **`SyncPolicy::Explicit` overstates the loss.** "A process's death …
   takes the commits since the last of those" is not quite true: commits
   spilled at the cap or a rotation survive it
   (`a_log_over_its_cap_writes_what_it_holds`). Say "may take any suffix of
   them".
 - **`docs/engine.md` "What this does not promise"** lists multi-reader
-  snapshots as backlog, but `Reader::snapshot` ships.
+  snapshots as backlog, but `Reader::snapshot` ships. **Fixed at `ed8f472d`**: the
+  paragraph names snapshots as promised.
 - **A damaged key index failing `Db::open`** is held only at the Blob level.
   Add a Db-level test: flip a byte of a named segment's key section and
   expect the open refused with the directory untouched.
@@ -291,8 +299,10 @@ How the gate's groups reach these:
   are only the 4 ignored refusal tests in the fscrypt job.
 - **README** says a cipher cache size you set "is held whatever the process
   does beside it". The roadmap's "a read of one key larger than the cache"
-  is an exception that README does not state.
+  is an exception that README does not state. **Fixed at `ce25c4dd`**: stated,
+  by the mechanism (`pager`'s module doc, "Who waits").
 - **`Options::sync`**, the most consequential field, has no rustdoc.
+  **Fixed at `ce25c4dd`**, with the other sixteen public fields read again.
 - **`SegmentWriter::finish`** fsyncs the file but not its directory. README's
   write-once example implies a finished file; say that the caller syncs the
   directory.
@@ -307,6 +317,7 @@ How the gate's groups reach these:
   nothing replayed held to no fdatasync at the syscall").
 - **The doc comment of `tests/runlog.rs::torn`** says "`Db::crash` leaves a
   store's threads running". That is no longer true: `Life` ends them.
+  **Fixed at `ce25c4dd`**, and `inline`'s doc beside it.
 
 ## 4. Recovery: open time and recovering a crashed store
 

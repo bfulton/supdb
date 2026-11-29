@@ -1023,8 +1023,8 @@ the put's load acquires. A handle is claimed only with nothing staged,
 since a staged put may have overwritten a committed value, so what it
 reads was committed and stays as it read it, under `Latest` and `Snapshot`
 alike. The option refuses the engine's threads that read a live table's
-values beside the writer -- the block cache with its upkeep thread, and
-the keepers -- and the seal thread reads frozen tables and handed ones,
+values beside the writer -- the block cache with its upkeep thread --
+and the seal thread reads frozen tables and handed ones,
 which the writer writes nothing into. The store test holds each: no
 overwrite while a handle lives, on the writer's thread or another, a claim
 refused with a put staged, and, with the count ignored and its assertions
@@ -3249,8 +3249,7 @@ wide walk's own profile: a quarter of it is the tombstone check on
 each key's chain, which the suite's updates put there -- an update is
 a delete and an append -- and which is the chain's first touch, a miss
 the copy's build prefetches ahead in two sweeps and the walk does not.
-Not landed either; the mechanism is a line in `materialize` and a
-match arm at the promotion, and the numbers are here.
+Not landed either.
 
 What the point costs, then, is the chase into the memtable for every
 overlaid key and, above thirty thousand keys, the pieces per block:
@@ -4896,9 +4895,7 @@ burst 0.67-0.81x. The hold charges the writer what it saves the reads,
 one for one: what is left in the pass is the settle of the writes the
 thread had not reached, at the thread's own 0.7 µs a write, and the
 writer waiting for the thread to reach them costs the same. The defaults
-stand; the unbounded thread with the freeze that leaves its carry to the
-look is the configuration to make the default once its buffered weighted
-sum resolves, and the bound is not the lever.
+stand, and the bound is not the lever.
 
 #### The first quick row after the defaults moved
 
@@ -6418,8 +6415,8 @@ from it in arithmetic; a record that straddles a block of the stream, a
 key copied past the bias or a value longer than the word's field keeps a
 fat entry, which the word names behind a flag bit. Readers take every
 entry through one view (`Entry`), whichever shape the table keeps it in;
-the writer's stores -- a hash table's chain head and count, the
-reference arm's rewritten heads -- go to the fat entry itself
+the writer's stores -- a hash table's chain head and count -- go to the
+fat entry itself
 (`MemTable::fat`), which an ordered table never reaches. Priced against
 the twenty-four-byte entry in one process over two sittings with the
 arms' order swapped: the writer's first touches per ordered load 2,990
@@ -8763,7 +8760,7 @@ ran beside the burst's writes and the burst's rate fell a seventh (378,000
 against 433,000), the weighted cell 0.95x with the ten-percent and
 one-percent points 0.93x and 0.95x: so the chain is gated on reads around,
 and a write-only stretch keeps its seals' plans. Gated on reads at the
-trigger reads lower (`l0_trigger_now`), the full rewrite read 1.33x and the
+trigger reads lower, the full rewrite read 1.33x and the
 ten-percent point 0.73x: its pass took 2.9 major faults a scan against 2.0
 with the same 24 pieces standing, the chain rewriting partitions of seventy
 megabytes to fold a piece or two each, one after another, through the pass,

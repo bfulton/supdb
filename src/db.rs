@@ -43041,6 +43041,10 @@ impl Db {
     /// store at every instant: a crash before the rename leaves a
     /// directory named `<dest>.checkpoint-tmp`, which the next checkpoint
     /// to `dest` removes.
+    ///
+    /// A checkpoint is of a store in the clear: under either encryption it
+    /// is refused with `ErrorKind::Unsupported` before the store is flushed
+    /// or `dest` is looked at.
     // The door (tests/data/door.txt): the caller's destination; refused under a cipher above it.
     #[allow(clippy::disallowed_methods)]
     pub fn checkpoint(&mut self, dest: &Path) -> Result<()> {
