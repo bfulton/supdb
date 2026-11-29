@@ -25142,6 +25142,13 @@ pub struct Db {
     /// never lowered, so it is at or above every key a frame in the log
     /// names.
     max_key: Vec<u8>,
+    /// The longest run a write into a direct run may hold inline: the
+    /// store's `inline_bytes`, held to what the run's table names a value's
+    /// length in (`REF_LEN_BITS`, `ref_pack`), past which a value goes the
+    /// general way whatever the option says. Made once where the store is:
+    /// taken on every write as the lesser of the two (`goes_direct`), the
+    /// bound cost a write an instruction.
+    direct_inline: usize,
     /// A test's (`Db::emulate_unraised_deletes`): a delete above the
     /// greatest key leaves it where it is, as a writer from before deletes
     /// raised it did. Read only where the delete's key is above it.
@@ -39675,6 +39682,7 @@ impl Db {
         // SAFETY: the one key of the store this create makes, moved into
         // the `Db` it returns.
         let wkey = unsafe { WriterKey::new() };
+        let direct_inline = Db::direct_inline_of(&r.opts);
         let mut db = Db {
             r,
             wkey,
@@ -39692,6 +39700,7 @@ impl Db {
             mem_handed: None,
             read_mode: (0, 0, true),
             max_key: Vec::new(),
+            direct_inline,
             unraised_deletes: false,
             shared_local: TableLocal::default(),
             share_next: false,
@@ -41013,6 +41022,7 @@ impl Db {
             slot,
             needs_log,
         )));
+        let direct_inline = Db::direct_inline_of(&r.opts);
         let mut db = Db {
             r,
             wkey,
@@ -41030,6 +41040,7 @@ impl Db {
             mem_handed: None,
             read_mode: (0, 0, true),
             max_key,
+            direct_inline,
             unraised_deletes: false,
             shared_local: TableLocal::default(),
             share_next: false,
@@ -41806,6 +41817,11 @@ impl Db {
         self.opts.direct_ingest && self.mem().is_empty() && !self.wal.staged()
     }
 
+    /// `direct_inline` under `opts`.
+    fn direct_inline_of(opts: &Options) -> usize {
+        opts.inline_bytes.min(REF_LEN_MASK as usize)
+    }
+
     /// Whether a write goes into the direct run: a key above the store's
     /// greatest -- not the empty key, which is below every other and is
     /// the shape a direct segment's marker takes -- with a value the
@@ -41818,13 +41834,9 @@ impl Db {
         }
         // One value's run is the value itself (`encode_run`'s fixed form),
         // or a one-byte length for an empty value: its size, without the
-        // encoding the record's end makes again. The run's table names a
-        // value's length in `REF_LEN_BITS` (`ref_pack`), so a longer one
-        // goes the general way whatever `inline_bytes` says.
-        inlines(
-            self.opts.inline_bytes.min(REF_LEN_MASK as usize),
-            value.len().max(1),
-        )
+        // encoding the record's end makes again, against `inline_bytes`
+        // held to what the run's table names a length in (`direct_inline`).
+        inlines(self.direct_inline, value.len().max(1))
     }
 
     /// The batch has written something the run cannot take. The run's
