@@ -134,19 +134,23 @@ coordinating session when done. Merge each with the three checks
 (`release/tools/merge3.py`), and run a round after each batch.
 
 Cleaning up (Bright, 2026-11-29): a session is archived as soon as its
-list is done and its branch's head is an ancestor of the coordination
-branch, and its branch is deleted then, always. This environment's git
-access refuses a branch's deletion (403), no GitHub tool here deletes
-one, and the repository's own rule holds a workflow to `contents: read`
-(`tests/source.rs`), so the deletion is Bright's one command: give him
-the exact branch names in the message that says a session is archived,
-and at the end one line with whatever is left. Archived and deleted so
-far: docs, db-flakes, cipher-bound, guarantees, crypto. Archived, merged
-and still on GitHub: `claude/supdb-pretag-zpages-flakes` (and
-`claude/supdb-pretag-p1-d`, if it still stands). `release-measure` is not merged
-and is kept for phase 6. A new session's brief says it deletes its own
-branch once the coordinator confirms the merge, in case its access
-allows what this one's does not.
+list is done and its branch is merged, and its branch is deleted then,
+always. A cloud session's git answers a branch's deletion with a 403, its
+own branch included, so the deletion is GitHub's: a session's branch is
+merged into this one through a pull request from that branch into this
+one, which GitHub deletes the head of when it merges (Bright, with the
+parallel session on `claude/jolly-maxwell-g6h8hh`: not great, and nothing
+more ordinary works). In order: the session merges this branch into its
+own and gates the merged head; the work is read and reviewed; a merge of
+its head is made here locally, held to the three checks and type-checked,
+and its tree noted; the pull request is opened and merged on GitHub by a
+merge commit, whose tree is that tree or the merge is read again; the
+branch is seen gone (`git ls-remote`), this clone is brought to GitHub's
+merge commit, and the session is archived. A branch that conflicts goes
+back to its session to merge this one first. Deleted by hand before this
+rule: docs, db-flakes, cipher-bound, guarantees, crypto, zpages-flakes,
+p1-d. `release-measure` is not merged and is kept for phase 6. The pull
+request at the end, into main, is still Bright's to open and merge.
 
 | session | branch | what |
 |---|---|---|
