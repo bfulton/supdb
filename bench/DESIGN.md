@@ -194,9 +194,17 @@ clock and then timed, last on the store the mixes leave (`run::cold_reads`):
   last-level cache's bytes in all as `Machine` reads them, split across a
   thread a core, each walking its share a line at a time, writing, twice.
   These are the cell. Where `Machine` reads no L3 the cell is left out, as
-  the device's bytes are where no device can be read: Apple's chips report
-  none, and a churn the size of their L2 did not take there, the churned
-  rounds the slower in 11 and 15 of 32 on the hosted macOS runner.
+  the device's bytes are where no device can be read, and that is its
+  definition there by a measured reason and not for want of a counter. On
+  the hosted macOS runner (three cores, one L2 of 12 MiB for the cluster,
+  no L3 named; CI runs 292 and 297 of `ci.yml`, at `8d91e36` and at a probe
+  taken out after it, `f47f680`) churns of the L2 times one to sixty-four,
+  12 to 768 MiB, held the premise in six tries of fourteen over stores of
+  2.7 and 26 MB, with no trend in the size, and the cold reads read
+  0.9-1.5x the control. The control there was as dear as a cold get,
+  789-1,728 ns: its walk of twice the core's own L2 is already past the
+  last cache the host names, so the two sides do not differ in what the
+  premise sets apart, and no size of churn makes them.
 
 The sizes are counts (`examples/cold_curve.rs`, the price of a get by its
 place after a churn beside the same keys again, at `33d3a8c`). A store
