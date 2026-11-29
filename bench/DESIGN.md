@@ -155,6 +155,15 @@ rule they are not read through. The scanning arm's bursts read the same
 either way. The scanning arm's cells before it read 0.91-1.10x, and its
 first C 1.18-1.36x, its scrambled C 1.22-1.48x and its B and scrambled B
 1.00-1.22x with it, the rest of both families within its control. The
+effect on C resolves at thirty reps a sitting and not at ten: at this
+rung C is a pass of some 17 ms that reads two shapes by rep in both arms,
+3.4-8.4 million a second, the host's two speeds, and four pairs at ten
+reps read the scanning arm's C 0.98-1.11x of itself beside a control
+leaning 0.90-0.97 (`SUPDB_REWARM=none` against `=mixes,scrambled`,
+`bench ab --arms supdb-heldnoframes,faster --size 100000 --passes
+load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled
+--reps 10`, and `--pairs ycsb-C` for the reps), so a re-pricing at the
+row's five reps reads nothing either way. The
 threaded mixes run on a store every arm loads fresh right before them, and
 are not read through; a pairing at three hundred thousand keys still read
 the scanning arm's threaded cells a fifth higher with the scan passes left
@@ -169,11 +178,22 @@ point_ops faster,supdb-heldnoframes 100000 1 zipf-plain 1`, at `6fe2512`,
 five processes, three threads walking 400 MB each of no store's ten times
 before the reads), read FASTER's first-touch gets at 142-163 ns and the
 held arm's at 158-204 in four of five processes, where without the churn
-they read 94-128 and 78-107. Cold, the held arm's get pays more dependent
-misses than FASTER's to reach its record; which of them was not profiled
-cold, where after the threaded scans the profile put the held arm's excess
-on the slot table's load. That cold cell is one the engine loses, and
-`ROADMAP.md` says so. The first row with the read-through is a definition
+they read 94-128 and 78-107; with the churn before every round, by turns
+over thirty rounds in one process (`POINT_OPS_CHURN_MB=400
+POINT_OPS_CHURN_EACH=1 POINT_OPS_DIRTY_ROUNDS=1 point_ops
+faster,supdb-heldnoframes 100000 1 zipf-plain 30`), the held arm read
+1.02x and 1.06x of FASTER's time. Profiled so (`perf record -e cpu-clock
+-c 5000` over the same with a churn of 120 MB and a hundred rounds), the
+held arm's cold get waits where its read of the partition does, on the
+slot table's load (36% of the read's samples), the record header's load
+behind it (34%) and the ask for the record's later lines (14%, the walk
+for a page the cold TLB does not hold); FASTER's waits on its bucket and
+its record, the same two levels. Cold C is a loss the design accepts: a
+partition is its file as written, the slot table and the records two
+regions of it mapped and read where they lie, nothing built at its open
+and the same bytes the browser's reader reads, so a cold get is two
+dependent reads of the file and the walks for both pages, which a store
+that builds its index in memory at load lays closer. The first row with the read-through is a definition
 step for the mixes, banked on its controls (`bench/CLAUDE.md`, the pass an
 arm skips).
 
