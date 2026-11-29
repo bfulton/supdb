@@ -16321,3 +16321,175 @@ fn every_honest_power_cut_of_a_paged_log_opens_under_a_cipher() {
     cut_matrix("cipher", under_cipher(), CutPolicy::Always, 0x5a6e_0005);
     cut_matrix("cipher-explicit", under_cipher(), CutPolicy::Explicit(4), 0x5a6e_0006);
 }
+
+/// Every byte of a synced paged log with a bit changed, in a store of each
+/// kind (plain, in one file, under a cipher): the open refuses, or reads
+/// every commit, or reads a prefix that reaches every sequence a page
+/// header names -- the contract's limit: damage to a commit no header
+/// names, the one that began the last page written and every one after
+/// it, reads as the log's end, and no damage elsewhere does. The open that
+/// takes no account of the headers reads the damage short behind a header
+/// that names more, which the assert below refuses.
+fn damage_matrix(tag: &str, base: Options) {
+    let d = dir(&format!("dur-damage-{tag}"));
+    let opts = Options {
+        sync: SyncPolicy::Always,
+        // One file, no seal: every commit is in the log the bits are
+        // changed in.
+        seal_bytes: 1 << 30,
+        recycle_wal: false,
+        ..base
+    };
+    let size = |i: u32| [9u32, 3, 40, 21, 60, 6][(i % 6) as usize];
+    let batches: Vec<(char, u32)> = (0..30)
+        .map(|i| (char::from_u32(0x200 + i).unwrap(), size(i)))
+        .collect();
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    for &(b, n) in &batches {
+        put_batch(&mut db, b, n);
+    }
+    let log = {
+        let (p, _, _) = db.wal_durable();
+        p.file_name().unwrap().to_string_lossy().into_owned()
+    };
+    let paused = db.pause_segment_work();
+    let was = files_now(&d);
+    drop(paused);
+    drop(db);
+    let file = was[&log].clone();
+    assert!(file.len() > 3 * CUT_PAGE, "{tag}: premise: a log of four pages or more");
+    // The sequence after each batch: a `put` logs a delete and an append
+    // (`Db::put_pinned`), two numbers, and the commit one.
+    let mut ends = vec![0u64];
+    for &(_, n) in &batches {
+        ends.push(ends.last().unwrap() + 2 * n as u64 + 1);
+    }
+    // The greatest sequence a header of the pristine file names, read off
+    // its pages by their magic.
+    let head = if file.starts_with(b"SUPDBWE") { 76 } else { 8 };
+    let named = std::iter::once(head)
+        .chain((1..file.len().div_ceil(CUT_PAGE)).map(|k| k * CUT_PAGE))
+        .filter(|&at| file.get(at..at + 4) == Some(b"SUPG".as_slice()))
+        .map(|at| u64::from_le_bytes(file[at + 4..at + 12].try_into().unwrap()))
+        .max()
+        .unwrap();
+    assert!(named > ends[batches.len() / 2], "{tag}: premise: headers name most of the log");
+    let crash = dir(&format!("dur-damage-{tag}-cut"));
+    let (mut refused, mut whole, mut short) = (0u64, 0u64, 0u64);
+    for b in 0..file.len() {
+        let _ = std::fs::remove_dir_all(&crash);
+        std::fs::create_dir_all(&crash).unwrap();
+        for (name, bytes) in &was {
+            std::fs::write(crash.join(name), bytes).unwrap();
+        }
+        let mut f = file.clone();
+        f[b] ^= 1 << (b % 8);
+        std::fs::write(crash.join(&log), &f).unwrap();
+        let what = format!("{tag}: byte {b} of {} changed", file.len());
+        match Db::open(&crash, opts.clone()) {
+            Err(_) => refused += 1,
+            Ok(db) => {
+                let shown = a_prefix_of(&db, &batches, &what);
+                if shown == batches.len() {
+                    whole += 1;
+                } else {
+                    short += 1;
+                    assert!(
+                        ends[shown] >= named,
+                        "{what}: read short to sequence {}, where a page header names {named}",
+                        ends[shown]
+                    );
+                }
+            }
+        }
+    }
+    eprintln!(
+        "damagematrix {tag}: {} bytes: {refused} refused, {whole} read whole, {short} read short \
+         (the commits no header names); headers name to {named} of {}",
+        file.len(),
+        ends[batches.len()]
+    );
+    assert!(refused > 0 && short > 0, "{tag}: premise: damage both refused and past every header");
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&crash);
+}
+
+#[test]
+fn damage_to_a_paged_log_is_refused_where_a_header_names_it() {
+    damage_matrix("plain", Options { one_file: false, ..base() });
+}
+
+#[test]
+fn damage_to_a_paged_log_is_refused_where_a_header_names_it_in_one_file() {
+    damage_matrix("onefile", Options { one_file: true, ..base() });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn damage_to_a_paged_log_is_refused_where_a_header_names_it_under_a_cipher() {
+    damage_matrix("cipher", under_cipher());
+}
+
+/// A spare whose pages are another life's -- here another store's live
+/// log, paged, written under id 0 and naming sequences far past anything
+/// this store reaches -- recycled into this store's next log: the pages
+/// this life has not reached keep that life's headers, which are checked
+/// as of their own file's id and fail as this file's, so the store opens
+/// with every commit it acknowledged. No store makes such a spare (every
+/// spare is older than the life it is recycled into, and names less), so
+/// the test builds it, as a liar; a check not tied to the file's life, or
+/// a header counted without its check, reads those pages as this file's
+/// and refuses an honest store.
+#[test]
+fn a_spare_from_another_life_names_nothing_in_the_log_it_becomes() {
+    let liar_dir = dir("dur-liar-source");
+    let mut liar_store = Db::create(
+        &liar_dir,
+        Options {
+            sync: SyncPolicy::Always,
+            seal_bytes: 1 << 30,
+            ..base()
+        },
+    )
+    .unwrap();
+    for i in 0..300 {
+        put_batch(&mut liar_store, char::from_u32(0x300 + i).unwrap(), 12);
+    }
+    let liar = std::fs::read(liar_store.wal_durable().0).unwrap();
+    drop(liar_store);
+    let d = dir("dur-liar");
+    let opts = Options {
+        sync: SyncPolicy::Always,
+        seal_bytes: 16 << 10,
+        recycle_wal: true,
+        wal_ahead_bytes: 0,
+        ..base()
+    };
+    drop(Db::create(&d, opts.clone()).unwrap());
+    let spare = d.join("spare-00000000");
+    assert!(spare.exists(), "premise: the store made its spare");
+    assert!(liar.len() > 4 * CUT_PAGE && liar.starts_with(b"SUPDBWL\x14"), "premise: a paged liar");
+    std::fs::write(&spare, &liar).unwrap();
+    let mut db = Db::open(&d, opts.clone()).unwrap();
+    let mut batches = Vec::new();
+    let mut i = 0;
+    // Until the spare is the live log, and a page into it.
+    while !(db.wal_durable().0.ends_with("wal-00000001") && db.wal_durable().2 > CUT_PAGE as u64) {
+        let b = (char::from_u32(0x400 + i).unwrap(), 5);
+        put_batch(&mut db, b.0, b.1);
+        batches.push(b);
+        i += 1;
+        assert!(i < 2000, "premise: a rotation took the spare");
+    }
+    let live = std::fs::read(db.wal_durable().0).unwrap();
+    assert!(live.len() >= liar.len().min(16 << 10), "premise: the recycled log kept the liar's pages");
+    let crash = dir("dur-liar-cut");
+    copy_live(&db, &d, &crash);
+    drop(db);
+    let db = Db::open(&crash, opts).expect("a spare's last life names nothing here");
+    every_key_of(&db, &batches, "the liar's spare");
+    drop(db);
+    for p in [&liar_dir, &d, &crash] {
+        let _ = std::fs::remove_dir_all(p);
+    }
+}

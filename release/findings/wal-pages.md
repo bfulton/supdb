@@ -84,7 +84,10 @@ than a page inside the last page written:
 
 - one header per page begun: such damage reads as a tear wherever it
   falls in that page, since its header was laid before any commit in it
-  was synced;
+  was synced -- and so does damage to the commit that began that page,
+  whose first bytes lie in the page before: it was not synced when the
+  header was laid. The limit is the commit that began the last page
+  written and every commit after it;
 - a header raised at each append: such damage is refused, except in the
   commits of the last sync and after, which no header can yet name.
 
@@ -373,3 +376,34 @@ within each binary, so they resolve nothing. Its stores never rotate, so
 the bug above did not reach it.
 
 The header raised at each append is priced in the engine next.
+
+### The tests that hold it
+
+In `tests/durable.rs`, at the prototype:
+
+- `every_honest_power_cut_of_a_paged_log_opens_under_{always,every_n,
+  explicit,a_cipher}`: the cut matrix. From the store's writes and its
+  traced syncs, two cuts a step (before its syncs and after), every state
+  a power cut may leave of each log file: what a returned sync covered
+  kept, every page past it any of its versions since that sync or zeroes
+  (enumerated where a cut's space is 64 or fewer, drawn by a named seed
+  otherwise), and the last page with two versions torn at each sector
+  against zeroes and its oldest version; across seals, rotations,
+  recycled files and a resume after a kill. Every state opens and holds
+  every commit acknowledged by the cut, and of the rest a prefix: 2,870
+  to 5,220 states a run, 616 to 1,540 of them torn. Its mutant (a header
+  naming the commit being written) refuses in all four.
+- `damage_to_a_paged_log_is_refused_where_a_header_names_it`, plain, in
+  one file and under a cipher: each byte of a synced log of four pages
+  and more, a bit changed. Plain, of 38,783 bytes: 34,967 refused, 160
+  read whole (the headers' own bytes, which fail their check), 3,656 read
+  short, every one of those reaching every sequence a header names (the
+  limit, asserted). Its mutant (the open ignoring the headers) reads a
+  changed byte 24 short to sequence 0 behind a header naming 1,286.
+- `a_spare_from_another_life_names_nothing_in_the_log_it_becomes`: a
+  spare holding another store's paged log, naming sequences to 7,425, is
+  recycled and written into a page; the store opens with every commit.
+  Its mutants (the check not tied to the file's id; a header counted
+  without its check) refuse, and so does the recycle bug's (the spare's
+  header read through an open that writes), at the premise that the
+  recycled log kept the spare's pages.
