@@ -64482,7 +64482,8 @@ mod wal_frames {
     }
 }
 
-#[cfg(test)]
+// A store under a cipher, which the vault's tests make on Linux alone.
+#[cfg(all(test, target_os = "linux"))]
 mod wal_sealed {
     use super::*;
 
