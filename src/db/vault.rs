@@ -2509,14 +2509,17 @@ impl Vault {
     pub(crate) fn log_begin(&self, id: u64) -> Result<(LogCipher, [u8; WRAPPED])> {
         let key = Key::draw()?;
         let wrapped = self.wrap(&log_aad(id), &key)?;
-        Ok((LogCipher::new((self.data)(&key.0), id)?, wrapped))
+        Ok((
+            LogCipher::new((self.data)(&key.0), id, self.pager.clone())?,
+            wrapped,
+        ))
     }
 
     /// The cipher of a log file from the wrapped key in its header, or
     /// nothing where that is not this store's key for this file.
     pub(crate) fn log_resume(&self, id: u64, wrapped: &[u8]) -> Option<LogCipher> {
         let key = self.unwrap(&log_aad(id), wrapped)?;
-        LogCipher::new((self.data)(&key.0), id).ok()
+        LogCipher::new((self.data)(&key.0), id, self.pager.clone()).ok()
     }
 }
 
@@ -2602,14 +2605,18 @@ pub(crate) struct LogCipher {
     aead: Box<DynAead>,
     id: u64,
     nonces: Nonces,
+    /// The store's cache, whose word on a read that failed its check the
+    /// log is held to before it seals a record (`seal_into`).
+    pager: Arc<Pager>,
 }
 
 impl LogCipher {
-    fn new(aead: Box<DynAead>, id: u64) -> Result<LogCipher> {
+    fn new(aead: Box<DynAead>, id: u64, pager: Arc<Pager>) -> Result<LogCipher> {
         Ok(LogCipher {
             aead,
             id,
             nonces: Nonces::new()?,
+            pager,
         })
     }
 
@@ -2627,6 +2634,11 @@ impl LogCipher {
     /// `plain` as the record that lands at `at` in the file, into `out`:
     /// `len u32 | nonce | ciphertext | tag`.
     pub(crate) fn seal_into(&mut self, at: u64, plain: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        // A store whose read met a changed byte writes nothing more to its
+        // log: the record is refused with the read's failure, as every
+        // operation after it is (`Pager::check`), so nothing a caller gives
+        // it is acknowledged over it.
+        self.pager.check()?;
         let len = u32::try_from(plain.len())
             .map_err(|_| refused("a commit too large for one log record"))?;
         let nonce = self.nonces.take()?;
