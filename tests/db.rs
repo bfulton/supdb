@@ -4608,12 +4608,18 @@ fn recycling_survives_crashes_and_leaves_no_spare_after_close() {
 }
 
 #[test]
-fn a_flipped_byte_anywhere_in_a_batch_loses_that_batch_and_the_ones_after() {
-    // The CRC is per batch. The contract it must keep is the one a
-    // CRC per frame gave: damage anywhere inside a batch -- a record
-    // frame's header, its key, its value, the commit frame -- loses that
-    // batch and every batch after it, and nothing before it. Every byte
-    // offset of a three-batch WAL is flipped in turn.
+fn a_flipped_byte_anywhere_in_a_batch_is_damage_before_a_whole_batch_and_a_tear_in_the_last() {
+    // The CRC is per batch. Damage anywhere inside a batch -- a record
+    // frame's header, its key, its value, the commit frame -- fails that
+    // batch, and nothing before it. With a whole batch behind it, which no
+    // tear leaves, the open refuses as damage (`Wal::replay_frames`); in
+    // the last batch, with nothing whole behind it, it is a torn tail and
+    // loses that batch alone. A batch behind is whole only after a commit
+    // frame that verifies, so damage to the commit frame of the batch
+    // before the last leaves nothing to say the last is the file's, and it
+    // too reads as a tear. The batches are smaller than a sector, so no
+    // lost sector explains the bytes that fail. Every byte offset of a
+    // three-batch WAL is flipped in turn.
     let d = dir("flip");
     let mut db = Db::create(&d, common::options()).unwrap();
     let mut ends = Vec::new();
@@ -4649,11 +4655,23 @@ fn a_flipped_byte_anywhere_in_a_batch_loses_that_batch_and_the_ones_after() {
         let mut damaged = full.clone();
         damaged[off] ^= 0x5a;
         std::fs::write(dd.join("wal-00000000"), &damaged).unwrap();
-        // The batch that holds this byte, and so the number that survive.
+        // The batch that holds this byte, and so the number that survive;
+        // and whether a whole batch after a commit frame that verifies
+        // stands behind it.
         let survive = ends.iter().position(|&e| off < e).unwrap();
+        let behind = survive < 2 && !(survive == 1 && off >= ends[1] - 21);
         let db = match Db::open(&dd, common::options()) {
+            Ok(_) if behind => panic!("offset {off}: damage before a whole batch opened"),
             Ok(db) => db,
-            Err(e) => panic!("offset {off}: open refused the store: {e}"),
+            Err(e) if behind => {
+                assert!(
+                    e.to_string().contains("wal-00000000 is damaged"),
+                    "offset {off}: refused as damage: {e}"
+                );
+                let _ = std::fs::remove_dir_all(&dd);
+                continue;
+            }
+            Err(e) => panic!("offset {off}: open refused a torn tail: {e}"),
         };
         for b in 0u32..3 {
             for i in 0..4u32 {

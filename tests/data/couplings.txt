@@ -203,7 +203,7 @@ src/db.rs	Wal::begin	vault::under	code	1	S6	log_begin under vault::under
 src/db.rs	Wal::chain	vault::real	code	1	S6	the log's pass-by-name surfaced in the engine (check 2.3)
 src/db.rs	Wal::open_append	sealed log/manifest	code	2	S6	sealed header read
 src/db.rs	Wal::open_append	vault::under	code	1	S6	sealed header read
-src/db.rs	Wal::replay	sealed log/manifest	code	3	S6	open_records
+src/db.rs	Wal::replay	sealed log/manifest	code	5	S6	open_records, and the record behind the one that failed (open_record_after) from the first record's place
 src/db.rs	Wal::replay	vault::under	code	1	S6	open_records
 src/db.rs	Wal::resume	cipher	code	1	S6	log_resume
 src/db.rs	Wal::resume	sealed log/manifest	code	3	S6	log_resume
@@ -281,7 +281,9 @@ src/db/pager.rs	Paged::make	kind of form file	code	1	S1	regenerable by the form 
 src/db/vault.rs	Kind::suffix	kind of form file	code	5	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
 src/db/vault.rs	LogCipher::<item>	log record	code	2	S6	
 src/db/vault.rs	LogCipher::new	log record	code	2	S6	
-src/db/vault.rs	LogCipher::open_records	log record	code	3	S6	
+src/db/vault.rs	LogCipher::open_record	log record	code	2	S6	one record, split out of open_records
+src/db/vault.rs	LogCipher::open_record_after	log record	code	6	S6	the record behind the one that failed, by its length or its nonce (HM-1)
+src/db/vault.rs	LogCipher::open_records	log record	code	1	S6	
 src/db/vault.rs	LogCipher::seal_into	log record	code	4	S6	
 src/db/vault.rs	PlatformRoom::claimed	form module path	code	1	G3	zfile::buffers_mapped: the large buffers the store has mapped, which a following cache gives way to at once; behind Memory with the budget (R12)
 src/db/vault.rs	PlatformRoom::claimed	path out of the encryption modules	code	1	G3	super::zfile::buffers_mapped: as the line above
@@ -301,7 +303,7 @@ src/db/vault.rs	Vault::holds_segments	kind of form file	code	1	S6	envelope namin
 src/db/vault.rs	Vault::log_begin	log record	code	3	S6	
 src/db/vault.rs	Vault::log_resume	log record	code	3	S6	
 src/db/vault.rs	Vault::names	passes(	code	1	S6	the log, the spare and the manifest pass to the directory by name
-src/db/vault.rs	Vault::open_manifest	manifest	code	7	S6	
+src/db/vault.rs	Vault::open_manifest	manifest	code	8	S6	a newer sealed layout refused (F3)
 src/db/vault.rs	Vault::ord_envelope	kind of form file	code	1	S6	envelope naming by kind, the persist and companion cascade, the sweep rule; the index's envelope written ahead of its segment's in a store kept in one file, and behind it in a store of files
 src/db/vault.rs	Vault::ord_envelope	seg/ord/form ident	code	2	S6	envelope naming by kind, the persist and companion cascade, the sweep rule; the index's envelope written ahead of its segment's in a store kept in one file, and behind it in a store of files
 src/db/vault.rs	Vault::ord_settled	seg/ord/form ident	code	3	S6	envelope naming by kind, the persist and companion cascade, the sweep rule; the index's envelope named and handed to the cache, out of persist_with where it is called twice
