@@ -80,6 +80,7 @@ Rounds run on the merged tree (`release/tools/round.sh`):
 | b8 | `3410d0a` (crypto merged, the guarantees' fix of the posted failure) | all green | `4a97c21` against `3dedd7e`: reads, scans and commits level; red by `Wal::replay_frames` +9.0 a replayed record on `merge` (the cipher's floor test, run by a store in the clear: with the wal-format session, which is reworking that loop) and three names of a few hundred over `land`'s run, `Seg::open_full`'s callees standing as symbols | green |
 | b9 | `28ad85a` (the unsafe session's tail) | all green | against `3410d0a`: green | green |
 | b10 | `539851a` (the zpages flakes' second round) | all green | against `28ad85a`: green | green |
+| b11 | `dd5f991` (the zpages flakes' third round, tests alone) | all green | not counted: no engine line moved since `539851a` | green |
 
 ## Branches still to merge
 
