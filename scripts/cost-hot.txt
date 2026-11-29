@@ -136,12 +136,6 @@ supdb::db::zlz4::
 ~land: std::fs::OpenOptions::_open 0.006
 ~land: std::sys::fs::metadata 0.0045
 ~land: std::sys::fs::remove_file 0.003
-# The allocator under the landing's toggle follows the segment work's
-# threads: the same build counted against itself read _int_malloc -4.409 an
-# op (2,471,329 -> 2,030,413 over the run, a sixth of its count) in one
-# sitting, where a pairing of the head with its base read +4.214. Three
-# times the one build's move.
-~land: _int_malloc 13.3
 ~commit_durable,commit_buffered: supdb::db::AlignedWriter::landed 0.002
 # The writer's watch on a run's file, its own description opened as the
 # file is made so that a sync of a run that closed loose hears of a failed
