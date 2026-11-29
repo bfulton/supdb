@@ -184,19 +184,19 @@ a tenth behind its comparator or behind a shape the engine already reaches.
 - [ ] **An envelope that commits to its key.** AES-GCM's tag does not say
   which key sealed a chunk, and a reader picks its key by the id in the
   envelope's header (the browser's `key(h)`), so whoever holds two keys can
-  make one file that opens under each, to different bytes. Wanted (the
-  owner, 2026-11-29): one key opens the file, by a check that cannot pass
-  under two, a keyed hash of the header under the caller's key, and the key
-  the chunks are sealed under is what the header then gives, so the chunks
-  open as fast as they do now. The keyed hash is a vetted crate's
-  (`aws-lc-rs`, for its speed; a browser has its own), which takes the
-  place of the crate's own SHA-256 from the day a hash here touches a key.
-  A new envelope version beside the one a release reads. Open, for an outside review: which keyed hash and what it
-  covers, and whether the store's own wraps (its key under the caller's, a
+  make one file that opens under each, to different bytes. Wanted (the owner,
+  2026-11-29): one key opens the file, by a check that cannot pass under two,
+  a keyed hash of the header under the caller's key, and the key the chunks
+  are sealed under is what the header then gives, so the chunks open as fast
+  as they do now. The keyed hash is a vetted crate's (`aws-lc-rs`, for its
+  speed; a browser has its own), which takes the place of the crate's own
+  SHA-256 from the day a hash here touches a key. A new envelope version
+  beside the one a release reads. Open, for review: which keyed hash and what
+  it covers, and whether the store's own wraps (its key under the caller's, a
   file's under the store's) want the same. Done when a file built to open
-  under two keys is refused under each, by a test that builds one; the
-  layout is on record for both readers (`tests/data`); and `crypt_cost`
-  prices the open.
+  under two keys is refused under each, by a test that builds one; the layout
+  is on record for both readers (`tests/data`); and `crypt_cost` prices the
+  open.
 - [ ] **Keys and working buffers out of swap and core files.** A store
   under a cipher wipes its keys and what it unwraps them through, and asks
   that its keys and its cache be left out of a core file. Left: the pages
@@ -213,22 +213,21 @@ a tenth behind its comparator or behind a shape the engine already reaches.
 - [ ] **A cipher the crate supplies.** A store under a cipher, and an
   envelope, take the caller's cipher behind `supdb::crypt::Aead`, and the
   crate ships none: every caller writes the adapter, whose requirements the
-  trait does not all write down. Wanted (the owner, 2026-11-29): a feature
-  of the crate, off by default so that a store in the clear compiles no
+  trait does not all write down. Wanted (the owner, 2026-11-29): a feature of
+  the crate, off by default so that a store in the clear compiles no
   cryptography, that gives a store its cipher from a key alone, by a vetted
-  crate, `aws-lc-rs` for its speed (it builds C, and not for a browser,
-  which has its own). An envelope's stays AES-GCM, which is what a browser
-  has. A store's is the fastest the suite's cells under a cipher read
-  against the comparators', chosen as any default is (the owner: a caller
-  after another property gives its own, as now). Open, for an outside
-  review: what that cipher leaves a caller to know; and
-  whether `supdb::crypt` asks its caller for the hash as it asks for the
-  cipher, the feature giving both. Done when a store is
+  crate, `aws-lc-rs` for its speed (it builds C, and not for a browser, which
+  has its own). An envelope's stays AES-GCM, which is what a browser has. A
+  store's is the fastest the suite's cells under a cipher read against the
+  comparators', chosen as any default is (the owner: a caller after another
+  property gives its own, as now). Open, for review: what that cipher leaves
+  a caller to know; and whether `supdb::crypt` asks its caller for the hash
+  as it asks for the cipher, the feature giving both. Done when a store is
   made and opened under the feature with a key and nothing else, the suite
-  has an arm of it, the adapter's contract is written on the trait (a
-  record that fails its tag leaves what it was handed untouched, the tag is
-  compared in constant time, a key is thirty-two bytes), and a store holds
-  the cipher it is given to the first of those where it takes it.
+  has an arm of it, the adapter's contract is written on the trait (a record
+  that fails its tag leaves what it was handed untouched, the tag is compared
+  in constant time, a key is thirty-two bytes), and a store holds the cipher
+  it is given to the first of those where it takes it.
 - [ ] **An export and an import in a standard format.** A store under a
   cipher keeps no reader of an earlier layout (`README.md`), so the way
   across a release that moves the layout is the caller's own scan and load.
@@ -260,29 +259,27 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   and the README's sentence on it goes.
 - [ ] **Nonces under a cipher, over a store's life and across copies of a
   process the process cannot see.** A store's key never changes, and each
-  open draws eight random bytes as its nonces' prefix: two opens share one
-  by chance, one chance in 2^32 by about ninety-two thousand opens, and a
-  finished file's key over as many objects has the same count by the hash
-  of each object's id. A fork draws a fresh prefix; a virtual machine's
-  snapshot resumed twice, or a process restored from a checkpoint, goes on
-  from one count in both copies. Wanted: a key of each open's own, derived
-  by a vetted crate's hash (as the envelope's commitment is, above) from
-  the store's key and a wide random value kept beside what it seals,
-  so that a nonce has only to be unique within one open, which its count
-  makes it. That answers the opens and not the copies, which hold one
-  open's key and one count between them. For those (the owner,
-  2026-11-29), what costs a write nothing: a generation the platform
-  gives, such as vmgenid, at which the store draws its prefix again as it
-  does after a fork. A cipher
-  that a nonce used twice does not break (AES-GCM-SIV, which `aws-lc-rs`
-  has) seals in two passes: it is for what no commit and no read waits on,
-  a key's wrap and a manifest's slot, and for a log's records or a file's
-  chunks only where the suite's cells under a cipher read it level with
-  the comparators' in two sittings. Open, for an outside review: the
-  derivation and what is kept beside it, and what a platform with no such
-  generation is told. Done when neither two opens nor two such copies can
-  share a nonce to any harm, a test resumes one state twice, and no cell
-  under a cipher reads slower for it.
+  open draws eight random bytes as its nonces' prefix: two opens share one by
+  chance, one chance in 2^32 by about ninety-two thousand opens, and a
+  finished file's key over as many objects has the same count by the hash of
+  each object's id. A fork draws a fresh prefix; a virtual machine's snapshot
+  resumed twice, or a process restored from a checkpoint, goes on from one
+  count in both copies. Wanted: a key of each open's own, derived by a vetted
+  crate's hash (as the envelope's commitment is, above) from the store's key
+  and a wide random value kept beside what it seals, so that a nonce has only
+  to be unique within one open, which its count makes it. That answers the
+  opens and not the copies, which hold one open's key and one count between
+  them. For those (the owner, 2026-11-29), what costs a write nothing: a
+  generation the platform gives, such as vmgenid, at which the store draws
+  its prefix again as it does after a fork. A cipher that a nonce used twice
+  does not break (AES-GCM-SIV, which `aws-lc-rs` has) seals in two passes: it
+  is for what no commit and no read waits on, a key's wrap and a manifest's
+  slot, and for a log's records or a file's chunks only where the suite's
+  cells under a cipher read it level with the comparators' in two sittings.
+  Open, for review: the derivation and what is kept beside it, and what a
+  platform with no such generation is told. Done when neither two opens nor
+  two such copies can share a nonce to any harm, a test resumes one state
+  twice, and no cell under a cipher reads slower for it.
 - [ ] **A form builder under a cipher out of the foreground's cores.**
   Under a cipher the form builder runs in the normal scheduling class: it
   holds the cache from its first read to its last, and a thread of the
