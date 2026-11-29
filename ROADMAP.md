@@ -171,11 +171,11 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   reads it and writes back the bytes it was given, never guessing again. A
   JSON number past 2^53 is not exact in every reader, so a wide integer is
   written as a string of digits. An export of a store under a cipher is
-  sealed in an envelope where the caller asks. Open: CSV beside it, and whether a value past some
-  size is written in parts. Done when a file one release exported is kept
-  in `tests/data` and every later release imports it to the same store, and
-  a store exported and imported reads back equal under the differential
-  fuzz.
+  sealed in an envelope where the caller asks. Open: CSV beside it, and
+  whether a value past some size is written in parts. Done when a file one
+  release exported is kept in `tests/data` and every later release imports
+  it to the same store, and a store exported and imported reads back equal
+  under the differential fuzz.
 - [ ] **A log under a cipher bound to its history.** A log file put back
   from a history the store left after a cut (the copy taken before the
   cut, the store run on from it) replays where no later file holds the
