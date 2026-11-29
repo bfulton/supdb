@@ -225,7 +225,10 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   whether `supdb::crypt` asks its caller for the hash as it asks for the
   cipher, the feature giving both. Done when a store is
   made and opened under the feature with a key and nothing else, the suite
-  has an arm of it, and the adapter's contract is written on the trait.
+  has an arm of it, the adapter's contract is written on the trait (a
+  record that fails its tag leaves what it was handed untouched, the tag is
+  compared in constant time, a key is thirty-two bytes), and a store holds
+  the cipher it is given to the first of those where it takes it.
 - [ ] **An export and an import in a standard format.** A store under a
   cipher keeps no reader of an earlier layout (`README.md`), so the way
   across a release that moves the layout is the caller's own scan and load.
