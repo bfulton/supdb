@@ -88,7 +88,8 @@ Rounds run on the merged tree (`release/tools/round.sh`):
 | b12 | `ebc4d0c8` (four test fixes taken from the parallel branch `claude/jolly-maxwell-g6h8hh`: the settle-asks test, the cover-resident test, the copies' tests' looks) | all green | not counted: no engine line moved since `539851a` | green |
 | b13 | `e8b74405` (the unsafe pass's third round by pull request #40, `5a5fa103`; the landing-first tests' wait) | all green | `2a3e49ea` against `539851a`, with the four shared-table probes: green. A shared table's read 43.0 an op down at the suite's shape and 53.3 mixed, its in-place update 42.0 and 56.7 down, every other probe level. A first count, made by a kept copy of the script older than those probes, read red by `Readers::oldest_walk` on `merge`: 26 calls against 24 at one cost a call, the walk's run-to-run bound having stayed on `oldest_for` when the spill pass split it (`c91a939b`) | green |
 | b14 | `2324c5c2` (the unsafe session's vault test by pull request #41; the wal-format session's step 0 by #42; the build's look at the cache, `abb6a336`) | all green | against `5a5fa103`: red by step 0's names, each taken back since: a read two instructions more (`Blob::read_exts`) and a scan two a key (`Blob::scan_at_in`), read by instruction as two more reloads a key in the scan's loop, HM-2's arms beside the block's lookup (the never-written block is the table's to answer now, `09cb7960`); a write one (`Db::append_pinned`, F9's bound on a direct run's inline value taken on every write; made once, `Db::direct_inline`); `batch_fits` a third of one an op (F9's value bound as an add a record; two ors a record and exact off the loads' path, `801c19f7`). `Wal::replay_frames` 7.0 a replayed record under, the floor's hoist | green |
-| b16 | `801c19f7` (step 0's cost taken back; the table's failed-sync test Linux's) | running when this was written: read `gate-b16/steps` in the coordinator's scratch, or run it again | against `5a5fa103`: **green**, every read and scan level, the commit probe under what it was (47,407,113 against 47,451,293) | with the gate |
+| b16 | `801c19f7` (step 0's cost taken back; the table's failed-sync test Linux's) | all green, on `f6b78521` (the same engine; the machine's restart cut the run on `801c19f7` in `stride`) | against `5a5fa103`: **green**, every read and scan level, the commit probe under what it was (47,407,113 against 47,451,293) | green |
+| b18 | `c87b507a` (the envelope's first version read no more, `6fafd6f8`; a handle's read-modify-write under a cipher answers the failure its read met, with the source's check of a read's end) | running when this was written: `gate-b18/steps` in the coordinator's scratch, or run it again | against `5a5fa103`: **green**, every read, scan and shared-table probe level, the commit probe as b16 read it | with the gate |
 
 ## Branches still to merge
 
@@ -203,7 +204,11 @@ request at the end, into main, is still Bright's to open and merge.
   (`release/findings/guarantees.md`, `format.md`, `crypto.md`).
 - Phase 4: the flake hunt's loops to dry on the last merged tree.
 - Phase 5: `docs/engine.md` still names removed options; the roadmap,
-  README and release files.
+  README and release files. A scan of 2026-11-29 for `Options::name`
+  where no struct has the field: `docs/zpages-design.md` names
+  `zpages_seek_ord` and `zpages_shared_counters` with their arms,
+  `docs/runs-form-design.md` four options of a form that was not built,
+  and `tests/fuzz.rs`'s comments on its seeds eight options since removed.
 - Phase 6: measure at the last code commit, C0's kept binaries paired
   beside it on the same host.
 - Phase 7: Bright tags.
@@ -241,11 +246,17 @@ listed after.
 - **Open with Bright:** a page's header raised at each commit or laid once
   a page (waits on the wal-format session's pairing).
 
-Before the tag, from these: the envelope's first version taken out of both
-readers; a test of the source that every read path under a cipher ends in
-the cache's check (the type that makes it so is a low roadmap item); the
-form builder that shares nothing (the cipher-looks session); the pages'
-headers (the wal-format session). `ROADMAP.md` cites two files under
+Before the tag, from these: the form builder that shares nothing (the
+cipher-looks session); the pages' headers (the wal-format session). Done:
+the envelope's first version is out of both readers (`6fafd6f8`), and the
+source is held to every read of the store's records ending in the cache's
+check (`c87b507a`, `tests/source.rs` `read_ends_check`; the type that
+makes it so is a low roadmap item). That check found one read that did
+not: a handle's read-modify-write of a key below a shared table, which
+under a cipher answered `Ok(true)` over a chunk that failed its tag,
+having read nothing, and put its value. Fixed in the same commit, held by
+`tests/cipher.rs`
+`a_handles_read_modify_write_answers_the_failure_its_read_met`. `ROADMAP.md` cites two files under
 `release/` (`findings/cipher-bound.md`): the last commit, which takes
 `release/` off, takes those pointers with it.
 
