@@ -17,9 +17,14 @@
 //! after them: the tables installed and left, and the live tables scans
 //! closed and settled (`Reader::leave_idle`).
 //! `SHARE_LEFT_GAP_MS` sleeps that long after the writers drop, before
-//! the first pass (none where not given).
+//! the first pass (none where not given). `SHARE_LEFT_KEEP=1` keeps the
+//! writers alive and idle through the passes, as a pool's connections
+//! that wrote and now only read, and scans through a reader of the arm's
+//! (`Engine::thread_reader`) on a thread of its own, the writers' threads
+//! parked until the passes end.
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use supdb_bench::engines::{self, Batch, ThreadWriter};
+use supdb_bench::engines::{self, Batch, ThreadReader, ThreadWriter};
 use supdb_bench::workload::{db_key_into, KeyDist, KeyGen, Payload, Rng};
 
 const SCAN_LEN: usize = 100;
@@ -53,7 +58,7 @@ fn puts(w: &mut dyn ThreadWriter, lo: u64, hi: u64, payload: &Payload, seed: u64
 }
 
 #[inline(never)]
-fn scans(e: &mut dyn engines::Engine, size: u64, seed: u64) -> f64 {
+fn scans_by(size: u64, seed: u64, mut range: impl FnMut(&[u8])) -> f64 {
     let mut g = KeyGen::new(
         KeyDist::Uniform,
         size.saturating_sub(SCAN_LEN as u64).max(1),
@@ -64,9 +69,21 @@ fn scans(e: &mut dyn engines::Engine, size: u64, seed: u64) -> f64 {
     let t = Instant::now();
     for _ in 0..n {
         db_key_into(g.next(), &mut kb);
-        e.range(&kb, SCAN_LEN).unwrap();
+        range(&kb);
     }
     n as f64 / t.elapsed().as_secs_f64() / 1e3
+}
+
+fn scans(e: &mut dyn engines::Engine, size: u64, seed: u64) -> f64 {
+    scans_by(size, seed, |k| {
+        e.range(k, SCAN_LEN).unwrap();
+    })
+}
+
+fn reader_scans(r: &mut dyn ThreadReader, size: u64, seed: u64) -> f64 {
+    scans_by(size, seed, |k| {
+        r.range(k, SCAN_LEN).unwrap();
+    })
 }
 
 fn main() {
@@ -85,6 +102,7 @@ fn main() {
         .ok()
         .and_then(|s| s.parse().ok())
         .map(Duration::from_millis);
+    let keep = std::env::var("SHARE_LEFT_KEEP").is_ok_and(|v| v == "1");
     let payload = Payload::new(100, 0.5, 0xE1);
     let root = std::env::temp_dir().join(format!("supdb-shareleft-{}", std::process::id()));
     for round in 0..rounds {
@@ -109,27 +127,66 @@ fn main() {
             e.settle().unwrap();
             let before = scans(e.as_mut(), size, 7);
             let tw = Instant::now();
-            {
+            let mut write_ms = 0.0;
+            let mut rates = Vec::new();
+            if keep {
+                let open_reader = e.thread_reader().unwrap();
                 let openers = e.thread_writers(threads).unwrap();
                 let per = size / threads as u64;
+                let (written, done) = (AtomicUsize::new(0), AtomicBool::new(false));
                 std::thread::scope(|s| {
                     for (t, open) in openers.into_iter().enumerate() {
-                        let payload = &payload;
+                        let (payload, written, done) = (&payload, &written, &done);
                         s.spawn(move || {
                             let mut w = open().unwrap();
                             let lo = per * t as u64;
                             puts(w.as_mut(), lo, lo + per, payload, 0xA0 + t as u64);
+                            written.fetch_add(1, Ordering::AcqRel);
+                            while !done.load(Ordering::Acquire) {
+                                std::thread::park_timeout(Duration::from_millis(1));
+                            }
+                            drop(w);
                         });
                     }
+                    let (written, done, rates, write_ms) =
+                        (&written, &done, &mut rates, &mut write_ms);
+                    s.spawn(move || {
+                        let mut r = open_reader().unwrap();
+                        while written.load(Ordering::Acquire) < threads {
+                            std::thread::yield_now();
+                        }
+                        *write_ms = tw.elapsed().as_secs_f64() * 1e3;
+                        if let Some(g) = gap {
+                            std::thread::sleep(g);
+                        }
+                        for p in 0..passes {
+                            rates.push(reader_scans(r.as_mut(), size, 11 + p as u64));
+                        }
+                        done.store(true, Ordering::Release);
+                    });
                 });
-            }
-            let write_ms = tw.elapsed().as_secs_f64() * 1e3;
-            if let Some(g) = gap {
-                std::thread::sleep(g);
-            }
-            let mut rates = Vec::new();
-            for p in 0..passes {
-                rates.push(scans(e.as_mut(), size, 11 + p as u64));
+            } else {
+                {
+                    let openers = e.thread_writers(threads).unwrap();
+                    let per = size / threads as u64;
+                    std::thread::scope(|s| {
+                        for (t, open) in openers.into_iter().enumerate() {
+                            let payload = &payload;
+                            s.spawn(move || {
+                                let mut w = open().unwrap();
+                                let lo = per * t as u64;
+                                puts(w.as_mut(), lo, lo + per, payload, 0xA0 + t as u64);
+                            });
+                        }
+                    });
+                }
+                write_ms = tw.elapsed().as_secs_f64() * 1e3;
+                if let Some(g) = gap {
+                    std::thread::sleep(g);
+                }
+                for p in 0..passes {
+                    rates.push(scans(e.as_mut(), size, 11 + p as u64));
+                }
             }
             let c = e.counters();
             println!(

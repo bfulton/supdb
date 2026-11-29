@@ -656,7 +656,7 @@ fn a_write_that_lands_as_the_writer_leaves_the_table_is_kept() {
 
 /// A seal makes the next table, so with no handle that writes it makes
 /// the one writer's: a flush of a shared store leaves it the writer's
-/// with no rent paid.
+/// with no rent paid, beside a handle alive and idle as beside none.
 #[test]
 fn a_seal_with_no_handle_writing_makes_the_next_table_the_writers() {
     let _w = Watchdog::arm("the seal's choice waited a minute");
@@ -682,11 +682,26 @@ fn a_seal_with_no_handle_writing_makes_the_next_table_the_writers() {
         "the table after the seal took no write"
     );
     model.insert(k, v);
-    drop(r);
+    // The commit after the write finds the handle has written; the one
+    // after that finds it alive and idle, and a seal beside an idle handle
+    // makes the one writer's table as one beside none does.
+    db.commit().unwrap();
+    db.commit().unwrap();
     db.flush().unwrap();
     db.settle().unwrap();
-    assert_eq!(db.share_counts(), [1, 0, 1]);
+    assert_eq!(
+        db.share_counts(),
+        [1, 0, 1],
+        "a seal beside a handle alive and idle kept the shared form"
+    );
     assert!(!db.sharing());
+    // Nor does a commit install a table for a handle that wrote before.
+    db.commit().unwrap();
+    assert!(
+        !db.sharing(),
+        "a commit installed a table for a handle alive and idle"
+    );
+    drop(r);
     hold(&db, &model, "flushed");
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
