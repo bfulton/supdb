@@ -5117,9 +5117,15 @@ fn wal_record(pending: &mut Vec<u8>, seq: u64, kind: u8, key: &[u8], value: &[u8
 /// is left as a process that ended is under the policies that write every
 /// commit, its commits in the file and none of them promised. A store
 /// left as a crash leaves it is not dropped (`Db::crash`), and takes what
-/// it held with it.
+/// it held with it. A log whose failed write could not be cut back
+/// (`stray`) writes nothing more: its file ends in bytes of that write,
+/// and the held batches written after them would stand as a second copy
+/// of what they begin, which a replay reads as a record lost.
 impl Drop for Wal {
     fn drop(&mut self) {
+        if self.stray {
+            return;
+        }
         let _ = self.spill();
     }
 }

@@ -1717,8 +1717,19 @@ fn a_sync_whose_write_of_the_held_log_fails_is_answered_and_made_by_the_next() {
 /// opens at what its log holds.
 #[test]
 fn a_held_write_that_cannot_be_put_back_is_kept() {
-    for at in ["sync", "cap", "rotation"] {
-        let d = dir(&format!("dur-held-stray-{at}"));
+    // Torn inside a frame's header, and whole: a write that lands every
+    // byte and then fails leaves the stray bytes ending on a batch's end,
+    // where the same batches written again after them would pass their
+    // checks and stand as a gap in the sequence.
+    for (at, after) in [
+        ("sync", 5),
+        ("cap", 5),
+        ("rotation", 5),
+        ("sync", usize::MAX),
+        ("cap", usize::MAX),
+        ("rotation", usize::MAX),
+    ] {
+        let d = dir(&format!("dur-held-stray-{at}-{after}"));
         let opts = if at == "rotation" {
             held_rotating()
         } else {
@@ -1732,7 +1743,7 @@ fn a_held_write_that_cannot_be_put_back_is_kept() {
         } else {
             held_commit(&mut db, "k1").unwrap();
         }
-        db.fail_next_wal_write(5);
+        db.fail_next_wal_write(after);
         db.fail_next_wal_cut();
         match at {
             "sync" => kept(db.sync(), "the sync whose write could not be put back"),
@@ -1753,7 +1764,8 @@ fn a_held_write_that_cannot_be_put_back_is_kept() {
         kept(db.flush(), &format!("{at}: a flush after"));
         held_reads(&db, "k0", &format!("{at}: reads go on"));
         kept(db.close(), &format!("{at}: the close"));
-        let db = Db::open(&d, opts).unwrap();
+        let db = Db::open(&d, opts)
+            .unwrap_or_else(|e| panic!("{at}, {after}: the store does not open: {e}"));
         held_reads(&db, "k0", &format!("{at}: reopened, synced before"));
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
