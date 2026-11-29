@@ -197,6 +197,17 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   under two keys is refused under each, by a test that builds one; the
   layout is on record for both readers (`tests/data`); and `crypt_cost`
   prices the open.
+- [ ] **A cipher the crate supplies.** A store under a cipher, and an
+  envelope, take the caller's cipher behind `supdb::crypt::Aead`, and the
+  crate ships none: every caller writes the adapter, whose requirements the
+  trait does not all write down. Wanted (the owner, 2026-11-29): a feature
+  of the crate, off by default so that a store in the clear compiles no
+  cryptography, that gives a store its cipher from a key alone, by a vetted
+  crate. An envelope's stays AES-GCM, which is what a browser has; a
+  store's is read by no browser and could be one with a wider nonce. Open,
+  for an outside review: which cipher a store takes. Done when a store is
+  made and opened under the feature with a key and nothing else, the suite
+  has an arm of it, and the adapter's contract is written on the trait.
 - [ ] **An export and an import in a standard format.** A store under a
   cipher keeps no reader of an earlier layout (`README.md`), so the way
   across a release that moves the layout is the caller's own scan and load.
