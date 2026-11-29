@@ -189,9 +189,9 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   under two, a keyed hash of the header under the caller's key, and the key
   the chunks are sealed under is what the header then gives, so the chunks
   open as fast as they do now. The keyed hash is a vetted crate's
-  (RustCrypto's `sha2` and `hmac`), which takes the place of the crate's
-  own SHA-256 from the day a hash here touches a key. A new envelope
-  version beside the two a release reads. Open, for an outside review: which keyed hash and what it
+  (`aws-lc-rs`, for its speed; a browser has its own), which takes the
+  place of the crate's own SHA-256 from the day a hash here touches a key.
+  A new envelope version beside the one a release reads. Open, for an outside review: which keyed hash and what it
   covers, and whether the store's own wraps (its key under the caller's, a
   file's under the store's) want the same. Done when a file built to open
   under two keys is refused under each, by a test that builds one; the
@@ -203,9 +203,12 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   trait does not all write down. Wanted (the owner, 2026-11-29): a feature
   of the crate, off by default so that a store in the clear compiles no
   cryptography, that gives a store its cipher from a key alone, by a vetted
-  crate. An envelope's stays AES-GCM, which is what a browser has; a
-  store's is read by no browser and could be one with a wider nonce. Open,
-  for an outside review: which cipher a store takes. Done when a store is
+  crate, `aws-lc-rs` for its speed (it builds C, and not for a browser,
+  which has its own). An envelope's stays AES-GCM, which is what a browser
+  has; a store's is read by no browser and could be one with a wider
+  nonce. Open, for an outside review: which cipher a store takes; and
+  whether `supdb::crypt` asks its caller for the hash as it asks for the
+  cipher, the feature giving both. Done when a store is
   made and opened under the feature with a key and nothing else, the suite
   has an arm of it, and the adapter's contract is written on the trait.
 - [ ] **An export and an import in a standard format.** A store under a
