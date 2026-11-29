@@ -170,7 +170,8 @@ test and item 5's two at a time each, `SUPDB_TEST_ONEFILE=1`, traced, and
 keeps a failing round. At `b0dc7699`'s tests (with item 5's print probe):
 
 - 150 rounds (600 runs) beside two busy loops: 0 red.
-- 300 rounds beside the gate run of `5f903e4b`: see the end of this item.
+- 300 rounds (1200 runs) beside the gate run of `5f903e4b`, its `build`,
+  `test` and `stride` groups: 0 red.
 
 So the task that brought the pages back is not named. What is left to try
 is a slower device: the drop that the read-back repeats is a
