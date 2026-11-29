@@ -2133,7 +2133,13 @@ impl Vault {
     /// form's place, and the kernel's cache of its envelope is written
     /// back and dropped, as a plain store drops such a file's pages
     /// (`zfile::BuildPlan::drop_output`).
-    fn persist_form(&self, seg: &str, form: &str, sync: bool, cold: bool) -> Result<bool> {
+    fn persist_form(
+        &self,
+        seg: &str,
+        form: &str,
+        sync: bool,
+        cold: Option<&dyn Fn() -> bool>,
+    ) -> Result<(bool, Dropped)> {
         // Outside the lock a segment's persist takes: a form file is one
         // builder's, and its envelope, megabytes on a thread at idle
         // priority, is not to stand in front of a seal's.
@@ -2144,7 +2150,7 @@ impl Vault {
                 .and_then(|e| e.disk.clone())
                 .filter(|d| d.kind == Kind::Seg)
             else {
-                return Ok(false);
+                return Ok((false, Dropped::default()));
             };
             match files.get(form) {
                 Some(Entry {
@@ -2152,7 +2158,7 @@ impl Vault {
                     disk: None,
                     ..
                 }) => (sdisk, mem.clone()),
-                _ => return Ok(false),
+                _ => return Ok((false, Dropped::default())),
             }
         };
         let key = self
@@ -2162,16 +2168,21 @@ impl Vault {
             kind: Kind::Form,
             ..sdisk
         };
-        let keep = !cold && self.keeps(&mem);
+        let keep = cold.is_none() && self.keeps(&mem);
         let name = zdisk.name();
         let tmp = format!("{name}{ENVELOPE_TMP}");
         self.write_envelope_at(&mem, &tmp, &key, sync)?;
-        if cold {
+        let mut dropped = Dropped::default();
+        if let Some(skip) = cold {
             if let Ok(f) = self.env_open(&tmp) {
                 // Written back, waited for by range, which asks for no
-                // flush of the device, and the clean pages dropped.
-                let _ = f.written_back(0, 0);
-                f.drop_all();
+                // flush of the device, the clean pages dropped, and the
+                // drop held to the kernel's count after it (`drop_held`):
+                // a writeback that fails is the envelope's, and fails the
+                // persist as its write would.
+                dropped = f.drop_held(0, 0, skip).inspect_err(|_| {
+                    self.env_remove(&tmp);
+                })?;
             }
         }
         self.env_rename(&tmp, &name).inspect_err(|_| {
@@ -2192,7 +2203,7 @@ impl Vault {
             // Removed while its envelope was written: nobody's.
             self.env_remove(&name);
         }
-        Ok(held)
+        Ok((held, dropped))
     }
 
     /// The form file beside `seg` known to the store as `form`, where the
@@ -2826,6 +2837,21 @@ impl Plain<'_> {
     }
 }
 
+/// The asks a held drop makes at the most (`File::drop_held`): the first,
+/// and two again where the kernel's count after finds pages left.
+pub(crate) const DROP_ASKS: u32 = 3;
+
+/// What a held drop came to (`File::drop_held`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Dropped {
+    /// The drops asked, the first included.
+    pub asks: u32,
+    /// The pages of the range the page cache held after the last: nonzero
+    /// where the bound was met with the range not out, `None` where the
+    /// count could not be read.
+    pub left: Option<u64>,
+}
+
 impl File {
     #[inline]
     fn os(f: OsFile) -> File {
@@ -3082,6 +3108,94 @@ impl File {
     #[inline]
     pub(crate) fn drop_all(&self) {
         self.drop_range(0, 0)
+    }
+
+    /// `[at, at + len)` written back, dropped and held to the kernel's
+    /// count after, a length of nothing reaching the file's end: the
+    /// writeback waited for and its error answered (`written_back`), the
+    /// clean pages dropped (`drop_range`), and the pages the page cache
+    /// holds of the range then read (`mincore`, `cached_pages`). A drop is
+    /// advice: it skips a page dirty, under writeback, locked by a read in
+    /// flight or mapped, and says nothing. Where the count finds pages the
+    /// three steps are made again, the writeback's wait first, which
+    /// waits out a writeback in flight, `DROP_ASKS` times in all.
+    /// `Dropped::left` is the last count, nonzero where the bound was met
+    /// with the range not out, which the caller counts; `None` where the
+    /// count could not be read, which is no count of none.
+    ///
+    /// `skip` is a test's seam (`ZInject::skip_drops`): a drop it answers
+    /// `true` for is not asked, as a drop that takes nothing leaves the
+    /// range.
+    pub(crate) fn drop_held(&self, at: u64, len: u64, skip: &dyn Fn() -> bool) -> Result<Dropped> {
+        let mut d = Dropped::default();
+        for ask in 1..=DROP_ASKS {
+            self.written_back(at, len)?;
+            if !skip() {
+                self.drop_range(at, len);
+            }
+            d.asks = ask;
+            d.left = self.cached_pages(at, len);
+            if !matches!(d.left, Some(n) if n > 0) {
+                break;
+            }
+        }
+        Ok(d)
+    }
+
+    /// The pages of `[at, at + len)` the page cache holds, a length of
+    /// nothing reaching the file's end: `mincore` over a read-only shared
+    /// mapping of the range's pages, which faults nothing in and is unmapped
+    /// before the count returns, so the kernel's answer and not the store's
+    /// record of what it asked. `None` where the count cannot be made, and
+    /// off Linux.
+    pub(crate) fn cached_pages(&self, at: u64, len: u64) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            let (fd, at, len) = self.fd_range(at, len)?;
+            let len = if len == 0 {
+                self.len().ok()?.checked_sub(at)?
+            } else {
+                len
+            };
+            if len == 0 {
+                return Some(0);
+            }
+            // SAFETY: `sysconf` reads a constant of the system.
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            let page = u64::try_from(page).ok().filter(|p| p.is_power_of_two())?;
+            let first = at & !(page - 1);
+            let span = usize::try_from((at + len).next_multiple_of(page) - first).ok()?;
+            let off = libc::off_t::try_from(first).ok()?;
+            // SAFETY: a read-only shared mapping of pages of an open file,
+            // nothing read through it, and unmapped below before the
+            // function returns.
+            let base = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    span,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    fd,
+                    off,
+                )
+            };
+            if base == libc::MAP_FAILED {
+                return None;
+            }
+            let mut vec = vec![0u8; span / page as usize];
+            // SAFETY: the mapping just made, whole, and a byte for each of
+            // its pages.
+            let rc = unsafe { libc::mincore(base, span, vec.as_mut_ptr().cast()) };
+            // SAFETY: the mapping made above, of `span` bytes, which
+            // nothing else holds.
+            unsafe { libc::munmap(base, span) };
+            (rc == 0).then(|| vec.iter().filter(|b| **b & 1 != 0).count() as u64)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (at, len);
+            None
+        }
     }
 
     /// `POSIX_FADV_WILLNEED` over `len` bytes at `at`: the reads started
@@ -4182,16 +4296,21 @@ pub(crate) fn persist_one(dir: impl AsRef<Path>, seg: &str) -> Result<()> {
 /// store's cache can give nothing back of and the close loses. Nothing
 /// for a plain store, whose form file is in its directory as it is
 /// written.
+///
+/// `cold`, for a file the store is not to keep in memory, writes the
+/// envelope back and drops it from the page cache, held to the kernel's
+/// count (`File::drop_held`, whose seam `cold` is); what the drop came to,
+/// nothing asked where `cold` is `None` or the store is plain.
 pub(crate) fn persist_form(
     dir: impl AsRef<Path>,
     seg: &str,
     form: &str,
     sync: bool,
-    cold: bool,
-) -> Result<()> {
+    cold: Option<&dyn Fn() -> bool>,
+) -> Result<Dropped> {
     match under(dir.as_ref()) {
-        Some(v) => v.persist_form(seg, form, sync, cold).map(|_| ()),
-        None => Ok(()),
+        Some(v) => v.persist_form(seg, form, sync, cold).map(|(_, d)| d),
+        None => Ok(Dropped::default()),
     }
 }
 
@@ -4578,9 +4697,11 @@ pub(crate) mod tests {
         let first = b"the first coding of the form, ".repeat(2000);
         let second = b"another coding of it, and a longer file, ".repeat(3000);
         put(&d.join("zpg-1.zpg"), &first);
-        assert!(v
-            .persist_form("par-1.sup", "zpg-1.zpg", false, false)
-            .unwrap());
+        assert!(
+            v.persist_form("par-1.sup", "zpg-1.zpg", false, None)
+                .unwrap()
+                .0
+        );
         let forms = |real: &Path| {
             on_disk(real)
                 .into_iter()
@@ -4592,9 +4713,11 @@ pub(crate) mod tests {
         let old = map(d.join("zpg-1.zpg")).unwrap();
         rename(d.join("zpg-1.zpg"), d.join("dead-1")).unwrap();
         put(&d.join("zpg-1.zpg"), &second);
-        assert!(v
-            .persist_form("par-1.sup", "zpg-1.zpg", false, false)
-            .unwrap());
+        assert!(
+            v.persist_form("par-1.sup", "zpg-1.zpg", false, None)
+                .unwrap()
+                .0
+        );
         assert_eq!(forms(&real), 1, "one envelope a segment's form");
         {
             let _held = v.pager().hold();

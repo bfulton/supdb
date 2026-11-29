@@ -9280,57 +9280,86 @@ fn two_builds_ahead_run_beside_each_other_and_build_each_partition_once() {
 /// none; and a form file nothing reads yet takes nothing of the store's
 /// cache or of the kernel's -- its plaintext is not taken into the cache,
 /// where it would stand in the raw form's place, and its envelope's pages
-/// are written back and dropped.
+/// are written back and dropped, the drop held to the kernel's count
+/// (`vault::File::drop_held`). The drop is advice and can take nothing, of
+/// a range dirty, under writeback or locked: through the seam, a first drop
+/// that is not asked (`ZInject::skip_drops`), each envelope is cold all the
+/// same, the drop asked again where its count found pages, and none of the
+/// held drops met its bound.
 #[cfg(target_os = "linux")]
 #[test]
 fn builds_ahead_under_a_cipher_seal_their_form_files_and_keep_them_cold() {
-    let (dir, db, _model, inject, raw) = land_store_with("auto-ahead-cipher", 50, |o| {
-        o.encryption = supdb::Encryption::Cipher(supdb::StoreCipher::new(
-            common::Gcm::new(&[0x5a; 32]),
-            common::Gcm::new,
-        ));
-        o.zpages_under_cipher = true;
-        o.partition_bytes = Some(400 << 10);
-        one_build_ahead_in_one_file(o);
-    });
-    let before = db.cipher_counts().expect("a store under a cipher");
-    inject.set_budget(raw * 3 / 2);
-    assert!(
-        tick_until(&db, 200, |c| c.prebuilt >= c.partitions),
-        "built ahead: {:?}",
-        db.zpage_counts()
-    );
-    let c = db.zpage_counts();
-    assert!(c.partitions >= 3, "{c:?}");
-    assert_eq!(
-        (c.phase, c.prebuilt, c.build_starts, c.attached),
-        (0, c.partitions, c.partitions, 0),
-        "each partition built ahead once: {c:?}"
-    );
-    let after = db.cipher_counts().unwrap();
-    assert_eq!(after.files, 0, "a form file with no envelope: {after:?}");
-    assert_eq!(
-        after.adopted, before.adopted,
-        "the cache took a form file nothing reads: {after:?}"
-    );
-    assert_eq!(after.left - before.left, c.partitions, "{after:?}");
-    let envelopes: Vec<PathBuf> = common::store_paths(&dir)
-        .into_iter()
-        .filter(|p| p.to_string_lossy().ends_with(".z"))
-        .collect();
-    assert_eq!(envelopes.len() as u64, c.partitions, "an envelope each");
-    for z in &envelopes {
-        let len = common::store_len(z) as usize;
-        let cached = cached_pages(z, 0, len);
-        assert!(
-            cached * 4 <= len.div_ceil(4096),
-            "{}: {cached} of its {} pages in the page cache",
-            z.display(),
-            len.div_ceil(4096)
-        );
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Seam {
+        None,
+        Skipped,
     }
-    db.close().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
+    for seam in [Seam::None, Seam::Skipped] {
+        let what = format!("{seam:?}");
+        let (dir, db, _model, inject, raw) =
+            land_store_with(&format!("auto-ahead-cipher-{what}"), 50, |o| {
+                o.encryption = supdb::Encryption::Cipher(supdb::StoreCipher::new(
+                    common::Gcm::new(&[0x5a; 32]),
+                    common::Gcm::new,
+                ));
+                o.zpages_under_cipher = true;
+                o.partition_bytes = Some(400 << 10);
+                one_build_ahead_in_one_file(o);
+            });
+        let before = db.cipher_counts().expect("a store under a cipher");
+        // The first held drop of the first build ahead, its envelope's.
+        match seam {
+            Seam::None => {}
+            Seam::Skipped => inject.skip_drops(1),
+        }
+        inject.set_budget(raw * 3 / 2);
+        assert!(
+            tick_until(&db, 200, |c| c.prebuilt >= c.partitions),
+            "{what}: built ahead: {:?}",
+            db.zpage_counts()
+        );
+        let c = db.zpage_counts();
+        assert!(c.partitions >= 3, "{what}: {c:?}");
+        assert_eq!(
+            (c.phase, c.prebuilt, c.build_starts, c.attached),
+            (0, c.partitions, c.partitions, 0),
+            "{what}: each partition built ahead once: {c:?}"
+        );
+        let after = db.cipher_counts().unwrap();
+        assert_eq!(after.files, 0, "{what}: a form file with no envelope: {after:?}");
+        assert_eq!(
+            after.adopted, before.adopted,
+            "{what}: the cache took a form file nothing reads: {after:?}"
+        );
+        assert_eq!(after.left - before.left, c.partitions, "{what}: {after:?}");
+        let envelopes: Vec<PathBuf> = common::store_paths(&dir)
+            .into_iter()
+            .filter(|p| p.to_string_lossy().ends_with(".z"))
+            .collect();
+        assert_eq!(envelopes.len() as u64, c.partitions, "{what}: an envelope each");
+        for z in &envelopes {
+            let len = common::store_len(z) as usize;
+            let cached = cached_pages(z, 0, len);
+            assert!(
+                cached * 4 <= len.div_ceil(4096),
+                "{what}: {}: {cached} of its {} pages in the page cache: drops again {}, short {}",
+                z.display(),
+                len.div_ceil(4096),
+                c.drops_again,
+                c.drops_short
+            );
+        }
+        assert_eq!(c.drops_short, 0, "{what}: a held drop met its bound: {c:?}");
+        if seam == Seam::Skipped {
+            // The seam's premise: the drop it held back came, was found
+            // short and was asked again.
+            use std::sync::atomic::Ordering::Acquire;
+            assert_eq!(inject.drop_skips.load(Acquire), 0, "{what}: no drop came");
+            assert!(c.drops_again >= 1, "{what}: the skipped drop not asked again: {c:?}");
+        }
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Under a cipher the builds ahead start past a percent of the store's
@@ -10469,15 +10498,22 @@ fn builds_ahead_at_landing_start_past_the_percent_and_only_from_resident_records
 /// asks again as often as it may and gives up at the looks a stall is after
 /// the last. A settle before any ask and a settle after the wait look at
 /// nothing, and the store reads as it did throughout.
+///
+/// The test's own drop is advice too, and skips a page dirty, locked by a
+/// read in flight or mapped: it is held to the kernel's count after it and
+/// asked again where the count found the files not out, three times at the
+/// most, and a first drop that is not made (`Case::Short`) is answered by
+/// the drop again.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_settle_waits_for_the_form_files_the_store_asked_for() {
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Case {
         Evicted,
+        Short,
         Held,
     }
-    for case in [Case::Evicted, Case::Held] {
+    for case in [Case::Evicted, Case::Short, Case::Held] {
         let what = format!("settle joins asks, {case:?}");
         let (dir, mut db, model, inject, raw) =
             land_store_with(&format!("auto-join-asks-{case:?}"), 50, |o| {
@@ -10515,10 +10551,25 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
         } {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        for f in form_files(&dir) {
-            evict(&f);
+        // Put out and held to the kernel's count, again where it fell
+        // short; under `Case::Short` the first is not made, as a drop that
+        // takes nothing.
+        let mut drops = 0;
+        let (size, out) = loop {
+            drops += 1;
+            if !(case == Case::Short && drops == 1) {
+                for f in form_files(&dir) {
+                    evict(&f);
+                }
+            }
+            let (size, out) = resident_under(&dir, "zpg-");
+            if out * 4 < size || drops == 3 {
+                break (size, out);
+            }
+        };
+        if case == Case::Short {
+            assert!(drops >= 2, "{what}: the drop not made was not made again");
         }
-        let (size, out) = resident_under(&dir, "zpg-");
         // Each file's pages beside the sum, so that a failure says whether
         // whole files stayed (mapped, or not among those put out) or every
         // file kept a part (reads still in flight at the drop).
@@ -10540,7 +10591,7 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
         };
         assert!(
             size > 0 && out * 4 < size,
-            "{what}: the files were not put out: {out} of {size}, by file {:?}, put out {:?}",
+            "{what}: the files were not put out: {out} of {size} after {drops} drops, by file {:?}, put out {:?}",
             by_file(),
             form_files(&dir)
         );
@@ -10551,7 +10602,7 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
         let c = db.zpage_counts();
         let (size, resident) = resident_under(&dir, "zpg-");
         match case {
-            Case::Evicted => {
+            Case::Evicted | Case::Short => {
                 assert_eq!(c.ask_joins, 1, "{what}: one wait an ask: {c:?}");
                 assert!(
                     c.ask_join_reasks >= 1,
@@ -16502,6 +16553,10 @@ fn stride_store_with_a_build_ahead_held(
         },
         |db| numbered_load(db, 20_000, 100, 0xA4EB),
     );
+    // The first build's drop of its file as written is not made, as a
+    // drop that takes nothing: its read-back finds the file in the cache,
+    // drops it again held to the kernel's count, and reads the device.
+    inject.skip_drops(1);
     inject.set_budget(raw * 3 / 2);
     assert!(
         tick_until_built(&db, |c| c.prebuilt >= c.partitions),
@@ -16512,7 +16567,18 @@ fn stride_store_with_a_build_ahead_held(
     assert_eq!(
         (c.build_starts, c.prebuilt, db.zpage_left_seals() as u64),
         (c.partitions, c.partitions, c.partitions),
-        "{name}: each partition built ahead once, its word kept: {c:?}"
+        "{name}: each partition built ahead once, its word kept: drops again {}, short {}: {c:?}",
+        c.drops_again,
+        c.drops_short
+    );
+    assert_eq!(
+        inject.drop_skips.load(std::sync::atomic::Ordering::Acquire),
+        0,
+        "{name}: the drop not made never came"
+    );
+    assert!(
+        c.drops_again >= 1 && c.drops_short == 0,
+        "{name}: the drop not made not made again: {c:?}"
     );
     let before = named_form_files(&dir);
     assert_eq!(before.len() as u64, c.partitions, "{name}: {before:?}");
