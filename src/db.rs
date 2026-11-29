@@ -45805,6 +45805,32 @@ impl Reader {
         }
     }
 
+    /// A test's: while `on`, the writer waits once it has handed a run
+    /// that closed loose to its seal and before it notes the run loose
+    /// (`Db::note_loose_run`), so the seal's thread may fail the file's
+    /// sync first: the window in which a handle on the run's file opened
+    /// at the note would hear nothing of that failure. Set and lifted from
+    /// any handle.
+    #[doc(hidden)]
+    pub fn hold_loose_note(&self, on: bool) {
+        if on {
+            self.shared
+                .seal_hold
+                .fetch_or(SEAL_HOLD_LOOSE, AtomicOrdering::AcqRel);
+        } else {
+            self.shared
+                .seal_hold
+                .fetch_and(!SEAL_HOLD_LOOSE, AtomicOrdering::AcqRel);
+        }
+    }
+
+    /// A test's: whether the seal queue has stopped (`Db::seals_wedged`),
+    /// read from a handle.
+    #[doc(hidden)]
+    pub fn seal_queue_stopped(&self) -> bool {
+        self.shared.seal_wedged.load(AtomicOrdering::Acquire)
+    }
+
     /// A test's: whether the presync's hold is armed (`hold_presync`),
     /// and whether the writer's presync is waiting at it now, so a test's
     /// thread knows the writer is held there and not merely late.
@@ -50931,6 +50957,7 @@ impl Db {
             }
         }
         if let Some(run) = loose {
+            seal_hold_wait(&self.shared, SEAL_HOLD_LOOSE);
             self.note_loose_run(run)?;
         }
         Ok(())
@@ -61996,6 +62023,9 @@ const SEAL_HOLD_OWED_SLOT: u8 = 4;
 /// The segment work's poll landing nothing while a seal's readable phase
 /// is due (`Db::hold_readable_landing`).
 const SEAL_HOLD_READABLE: u8 = 8;
+/// The writer held between handing a loose run to its seal and noting it
+/// loose (`Reader::hold_loose_note`).
+const SEAL_HOLD_LOOSE: u8 = 16;
 
 /// A test's holds on the merge (`Shared::merge_hold`): the merge thread
 /// held before it returns its outputs; a planned merge made to wait for the

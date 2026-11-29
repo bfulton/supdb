@@ -7088,8 +7088,26 @@ fn sy_run(step: SyRun) {
     );
     match step {
         SyRun::Data => {
+            // The writer held between the hand-off and its note of the run
+            // as loose until the seal's thread has failed the file's sync:
+            // a handle on the file opened at the note would be opened after
+            // the failure and hear nothing of it.
             db.fail_next_seal_sync();
+            db.hold_loose_note(true);
+            let h = db.reader().unwrap();
+            let lifter = std::thread::spawn(move || {
+                let t = std::time::Instant::now();
+                while !h.seal_queue_stopped() {
+                    assert!(
+                        t.elapsed() < std::time::Duration::from_secs(60),
+                        "the seal never failed"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                h.hold_loose_note(false);
+            });
             db.seal().unwrap();
+            lifter.join().unwrap();
             wait_for("the failed seal's stop", || {
                 db.seals_wedged() && !db.in_flight().0
             });
