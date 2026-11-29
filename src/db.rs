@@ -23844,6 +23844,8 @@ struct Shared {
     /// Asks to give the forms up a settle heard between the writes it
     /// applies (`Options::settle_apply_looks`); for a test.
     apply_abandons: AtomicU64,
+    /// A test's (`Reader::move_forms_at_resume`).
+    resume_forms: std::sync::atomic::AtomicBool,
     /// The writer's upkeep while it is lent to the upkeep thread; see
     /// `Upkeep::Background`.
     upkeep: Lend,
@@ -25372,7 +25374,11 @@ struct FormsState {
     /// short of its sources (`Overlay::cut`) and not at its limit or the
     /// store's end: set where the cut is met, and read by the scan only
     /// where the walk came back short of the limit (`Reader::scan_in`).
-    walk_cut: std::cell::Cell<bool>,
+    /// Bit 0 says the cut; bit 1 that the walk counted a hit on the
+    /// canonical forms, which the walk made again takes back by this word
+    /// and by no second reading of the forms' position
+    /// (`Reader::uncount_scan`).
+    walk_cut: std::cell::Cell<u8>,
     /// EXPERIMENT: what the settles met, for a measurement of the
     /// backlog's density: settles, keys, and blocks those keys fall in.
     settle_density: Counts<3>,
@@ -25513,7 +25519,7 @@ impl FormsState {
             fill_owed: std::cell::Cell::new(false),
             window_resumes: Counts::new(),
             resume_key: std::cell::RefCell::new(Vec::new()),
-            walk_cut: std::cell::Cell::new(false),
+            walk_cut: std::cell::Cell::new(0),
             settle_density: Counts::new(),
             settle_refused: Counts::new(),
             settle_blocks: std::cell::RefCell::new(Vec::new()),
@@ -32112,7 +32118,7 @@ impl Reader {
             // A walk short of its limit stopped at the store's end, or at a
             // window cut short of its sources, which says so
             // (`FormsState::walk_cut`): asked only of a short walk.
-            if seen < limit && self.fs().walk_cut.get() {
+            if seen < limit && self.fs().walk_cut.get() != 0 {
                 return self.scan_blocks_resumed(limit, seen, unsealed, &mut f);
             }
             return Ok(seen);
@@ -37241,13 +37247,23 @@ impl Reader {
                 debug_assert!(k.as_slice() > from.as_slice(), "a resumed walk moves on");
                 std::mem::swap(&mut from, &mut k);
             }
-            self.fs().walk_cut.set(false);
-            self.uncount_scan();
+            let cut = self.fs().walk_cut.replace(0);
+            // A test's: the forms' position moved to this handle's between
+            // the walk and the take-back, as the writer's settle moves it,
+            // and put back after (`Reader::move_forms_at_resume`).
+            let moved = (self.shared.resume_forms.load(AtomicOrdering::Relaxed))
+                .then(|| self.forms_bound())
+                .flatten()
+                .map(|n| self.state().forms_at.swap(n, AtomicOrdering::AcqRel));
+            self.uncount_scan(cut & 2 != 0);
+            if let Some(was) = moved {
+                self.state().forms_at.store(was, AtomicOrdering::Release);
+            }
             let walked = self.scan_blocks(&from, limit - seen, unsealed, f);
             let again = match &walked {
                 Ok(n) => {
                     seen += n;
-                    seen < limit && self.fs().walk_cut.get()
+                    seen < limit && self.fs().walk_cut.get() != 0
                 }
                 Err(_) => false,
             };
@@ -37256,7 +37272,7 @@ impl Reader {
                 if self.fs().resume_key.borrow().capacity() < from.capacity() {
                     *self.fs().resume_key.borrow_mut() = from;
                 }
-                self.fs().walk_cut.set(false);
+                self.fs().walk_cut.set(0);
                 return walked.map(|_| seen);
             }
         }
@@ -37266,43 +37282,46 @@ impl Reader {
     /// a walk that is the same scan going on (`scan_blocks_resumed`): the
     /// tick, and where the store keeps forms beside its commits the scan
     /// the writer's own handle says happened and the look at the canonical
-    /// forms. A handle with a slot says a scan once a commit, by compare,
-    /// and says none again.
+    /// forms, its hit where `hit` says the walk counted one -- the walk's
+    /// own word (`FormsState::walk_cut`), since the forms' position may
+    /// have moved since the walk read it, and a hit taken back that was
+    /// never counted wraps the count. A handle with a slot says a scan once
+    /// a commit, by compare, and is left to say none for the walk made
+    /// again whatever committed meanwhile: the one scan was said.
     #[cold]
-    fn uncount_scan(&self) {
+    fn uncount_scan(&self, hit: bool) {
         let fs = self.fs();
         fs.scan_tick.set(fs.scan_tick.get().wrapping_sub(1));
         if !self.opts.commit_forms {
             return;
         }
         let st = self.state();
-        if self.slot.is_none() {
-            st.scans.fetch_sub(1, AtomicOrdering::Relaxed);
-            self.shared.scans_life.fetch_sub(1, AtomicOrdering::Relaxed);
-            if self.counted {
-                st.reader_scans.fetch_sub(1, AtomicOrdering::Relaxed);
-            }
-        }
-        if let Some(n) = self.forms_bound() {
-            let canonical = st.forms_at.load(AtomicOrdering::Acquire) == n;
-            match self.slot {
-                Some(slot) => {
-                    let s = &self.shared.readers.slots[slot];
-                    s.tried.fetch_sub(1, AtomicOrdering::Relaxed);
-                    if canonical {
-                        s.hit.fetch_sub(1, AtomicOrdering::Relaxed);
-                    }
+        match self.slot {
+            Some(slot) => {
+                self.signalled.set((st.gen, self.mem().committed_log()));
+                let s = &self.shared.readers.slots[slot];
+                s.tried.fetch_sub(1, AtomicOrdering::Relaxed);
+                if hit {
+                    s.hit.fetch_sub(1, AtomicOrdering::Relaxed);
                 }
-                None => {
-                    self.shared
-                        .canon_tried
-                        .fetch_sub(1, AtomicOrdering::Relaxed);
-                    if canonical {
-                        self.shared.canon_hit.fetch_sub(1, AtomicOrdering::Relaxed);
-                    }
+            }
+            None => {
+                st.scans.fetch_sub(1, AtomicOrdering::Relaxed);
+                self.shared.scans_life.fetch_sub(1, AtomicOrdering::Relaxed);
+                if self.counted {
+                    st.reader_scans.fetch_sub(1, AtomicOrdering::Relaxed);
                 }
             }
         }
+    }
+
+    /// A test's: while `on`, the forms' position reads as this handle's own
+    /// at a resumed walk's take-back and is put back after it, as where the
+    /// writer's settle reaches the handle's position between a walk and
+    /// the walk made again (`Reader::uncount_scan`).
+    #[doc(hidden)]
+    pub fn move_forms_at_resume(&self, on: bool) {
+        self.shared.resume_forms.store(on, AtomicOrdering::Relaxed);
     }
 
     /// PROTOTYPE: the scan over partitions and everything above them,
@@ -37863,7 +37882,7 @@ impl Reader {
                 if resumed {
                     self.count_takes(takes);
                     self.fs().window_resumes.add(0, 1);
-                    self.fs().walk_cut.set(true);
+                    self.fs().walk_cut.set(1 | (u8::from(canonical) << 1));
                     return Ok(seen);
                 }
                 b += 1;
@@ -40617,6 +40636,7 @@ impl Db {
             snap_sealed: AtomicU64::new(0),
             snap_on_table: AtomicU64::new(0),
             apply_abandons: AtomicU64::new(0),
+            resume_forms: std::sync::atomic::AtomicBool::new(false),
             upkeep: Lend::default(),
             upkeep_lives: AtomicU64::new(u64::MAX),
             keep_bytes: Db::resolve_keep_bytes(&opts),
@@ -42004,6 +42024,7 @@ impl Db {
             snap_sealed: AtomicU64::new(0),
             snap_on_table: AtomicU64::new(0),
             apply_abandons: AtomicU64::new(0),
+            resume_forms: std::sync::atomic::AtomicBool::new(false),
             upkeep: Lend::default(),
             upkeep_lives: AtomicU64::new(u64::MAX),
             keep_bytes: Db::resolve_keep_bytes(&opts),
