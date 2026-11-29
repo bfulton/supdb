@@ -2892,15 +2892,48 @@ fn a_look_that_lands_inside_a_freeze_asks_the_upkeep_to_give_nothing_up() {
         let abandons = db.upkeep_abandons();
         let merges_before = db.seal_waits().merges;
         db.hold_seal_durable(true);
+        // The upkeep is home after the fixture's scan: the passes counted
+        // from here are the rounds' own.
+        let passes = db.upkeep_counts()[0];
         for round in 0..2u8 {
             if round == 1 {
+                // The pass the first round's commit lent has ended, and no
+                // pass is in flight or posted: a sixty-write pass is never
+                // cut short and re-posted, so the hold below holds the
+                // second round's pass and no other.
+                let t = std::time::Instant::now();
+                while db.upkeep_counts()[0] == passes {
+                    assert!(
+                        t.elapsed().as_secs() < 60,
+                        "{between_the_reads}: the first round's pass"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
                 db.look_inside_a_freeze(between_the_reads);
+                db.hold_upkeep_pinned(true);
             }
             for k in keys.iter().step_by(5) {
                 db.put(k, &[b'a' + round; 100]);
                 want.insert(k.clone(), vec![vec![b'a' + round; 100]]);
             }
             db.commit().unwrap();
+            if round == 1 {
+                // The pass the commit lent pinned its state before the
+                // seal's freeze publishes the next one. Sixty writes wake
+                // nobody (`UPKEEP_WAKE_WRITES`), so the pass begins at the
+                // thread's next poll, and one that pinned after the freeze
+                // found another table live and was skipped: no look came,
+                // and the writer waited out the hold's minute.
+                let t = std::time::Instant::now();
+                while !db.upkeep_holding() {
+                    assert!(
+                        t.elapsed().as_secs() < 60,
+                        "{between_the_reads}: the second round's pass pinned"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                db.hold_upkeep_pinned(false);
+            }
             db.seal().unwrap();
         }
         let both = db.look_inside_a_freeze_held();
