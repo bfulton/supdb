@@ -1336,6 +1336,7 @@ pub struct Options {
     /// point at 5.66x-5.96x, for ycsb-F at 0.834x-0.907x. That trade is
     /// one-sided on the ladder: ycsb-E is the only mix this engine loses
     /// to LMDB, at 0.74x-0.87x, and ycsb-F it wins by 2.84x-6.27x.
+    #[doc(hidden)]
     pub seal_max_pct: usize,
     /// Ordered ingest goes straight into a segment. Keys arriving above the
     /// store's greatest, with values the record holds inline
@@ -1349,6 +1350,7 @@ pub struct Options {
     /// a piece for promotion by rename, as a seal's does. `false` is the
     /// path before it, every batch through the WAL and the seal, kept as
     /// the comparison arm.
+    #[doc(hidden)]
     pub direct_ingest: bool,
     /// SegmentOptions for the segment writer. Fixed to `redo_log: false, shards: 1`
     /// regardless of what is passed, because a sealed segment is written
@@ -1361,6 +1363,7 @@ pub struct Options {
     pub l0_trigger: usize,
     /// The measurement instrument: false keeps every segment in the
     /// unrouted L0 fan, which is milestone 3's behaviour exactly.
+    #[doc(hidden)]
     pub compact: bool,
     /// Whether `flush` partitions what it sealed before returning.
     ///
@@ -1376,6 +1379,7 @@ pub struct Options {
     /// Find the keys a merge writes by a k-way walk of the inputs' rank
     /// order (the default) rather than by collecting, sorting and probing
     /// them. The probe path is kept as the comparison arm.
+    #[doc(hidden)]
     pub cursor_merge: bool,
     /// REFUTED: the store's open fixes glibc's mmap threshold for the
     /// process at this many bytes (`mallopt(M_MMAP_THRESHOLD)`), where
@@ -1419,6 +1423,7 @@ pub struct Options {
     /// (`Blob::willneed_at`), 74 MB a second, a seventh of the faults, and
     /// 39 pieces. Zero asks nothing; `supdb-cipherautomergeapart` is the
     /// shape before.
+    #[doc(hidden)]
     pub merge_read_ahead_cipher: usize,
     /// A merge's asks ahead (`merge_read_ahead_cipher`)
     /// by each input's share of the walk and over its directory as well as
@@ -1447,6 +1452,7 @@ pub struct Options {
     /// mutually disjoint, become partitions by rename, and the partition's
     /// fence closes below them. Nothing is rewritten. Ordered ingest -- a
     /// log -- is all promotion; uniform keys never qualify.
+    #[doc(hidden)]
     pub promote: bool,
     /// Whether a flush that does not partition (`partition_on_flush`
     /// false) schedules the partitioning it skipped: what promotion alone
@@ -1460,6 +1466,7 @@ pub struct Options {
     /// pieces for good, its every scan took the merge path, and the block
     /// cache, which caches partition blocks, had nothing to hold. `false`
     /// is that shape, kept as an arm.
+    #[doc(hidden)]
     pub flush_schedules: bool,
     /// EXPERIMENT: the pin is a plain store and a load, and the sweep
     /// that frees fences for it, once, through `membarrier` (`Readers`);
@@ -1469,6 +1476,7 @@ pub struct Options {
     /// sittings at a hundred thousand keys read the fence's removal
     /// 1.1x and 0.97x on reads, so the fence stays and this is the arm.
     /// A kernel without `membarrier` has the fence whatever this says.
+    #[doc(hidden)]
     pub asym_pins: bool,
     /// EXPERIMENT: a point read of a partition whose ordered index holds
     /// whole keys (`OrdIndex::uniform`: every key one length, no longer
@@ -1488,6 +1496,7 @@ pub struct Options {
     /// memory the seek costs more than the probe it replaces, so this is
     /// chosen by hand for a store that does not fit and is not the
     /// default. `supdb-nocacheordread`.
+    #[doc(hidden)]
     pub point_via_ord: bool,
     /// The partitions' second form (`ZPages`). `Auto`, the default: the
     /// controller builds and reads the form where the store's reads block
@@ -1681,6 +1690,7 @@ pub struct Options {
     /// read again it is a probe of a table the core's cache does not
     /// hold, for nothing, the pairing in `docs/engine.md`.
     /// `supdb-znopointkeys` has no table.
+    #[doc(hidden)]
     pub zpages_point_keys: bool,
     /// A point read through a form file asks the form file's filter before
     /// its fence, so a key the partition does not hold is answered with no
@@ -1707,6 +1717,7 @@ pub struct Options {
     /// the cursor's ask (`zpages_group_ahead`) on the path the cursor's was
     /// never given: the core's prefetcher streams a page's bytes and stops
     /// at its end. `supdb-zbulknoahead` asks for nothing, the shape before.
+    #[doc(hidden)]
     pub zpages_bulk_ahead: bool,
     /// The bulk walk's ask made for the next group of the same page too,
     /// at every open it walks on past. Paired at ten million keys under
@@ -1714,6 +1725,7 @@ pub struct Options {
     /// single-threaded scan 0.94-0.97x in two sittings, the next group's
     /// bytes following the one being walked, which the core's prefetcher
     /// already fetches. `supdb-zbulkaheadwithin` is the arm.
+    #[doc(hidden)]
     pub zpages_bulk_ahead_within: bool,
     /// EXPERIMENT: the block path's cursor over a form file
     /// (`zfile::ZCursor`) steps the fence to the next entry where its walk
@@ -2113,6 +2125,7 @@ pub struct Options {
     /// so a commit joins nothing and a seal's publish is off the writer's
     /// thread. `false` is the shape before it: the writer drives the same
     /// work inline, at its commits, seals and flushes.
+    #[doc(hidden)]
     pub publish_in_background: bool,
     /// EXPERIMENT: a store with pieces and no partition is partitioned by
     /// the segment work rather than when `l0_trigger` pieces have piled
@@ -2131,6 +2144,7 @@ pub struct Options {
     /// piece whose keys lie above its partition's last is promoted by link
     /// at its landing. Everything but the durable write is the segment
     /// work's, and inline the writer would be doing it itself.
+    #[doc(hidden)]
     pub adaptive_shape: bool,
     /// Whether a seal rotates the WAL, the shape before seals kept it,
     /// kept as the comparison arm (`supdb-rotate`, `supdb-shaperotate`).
@@ -2173,6 +2187,7 @@ pub struct Options {
     /// such a stretch with no scan near files no backlog into the forms
     /// either, since the idle seals put partitions under a load nobody
     /// reads.
+    #[doc(hidden)]
     pub seal_idle: bool,
     /// Runs of values up to this many bytes are stored inline in the index
     /// record rather than in a block, so a point read of such a key touches
@@ -2240,6 +2255,7 @@ pub struct Options {
     /// to create a store, and 32 MiB at rest in every store however
     /// little it holds. Under any other policy only the retired files are
     /// recycled, whose blocks their last life wrote.
+    #[doc(hidden)]
     pub wal_ahead_bytes: usize,
     /// PROTOTYPE, on by default: keep merged copies of the partition
     /// blocks that scans read over unsealed keys, so a scan over them
@@ -2289,6 +2305,7 @@ pub struct Options {
     /// The automatic budget (`scan_cache_auto`), or 0, the default, for an
     /// eighth of the memory available, and no budget where that cannot be
     /// read.
+    #[doc(hidden)]
     pub scan_cache_auto_bytes: usize,
     /// Where the cache passes the store's own budget, the budget grows into
     /// the room the partitions leave of the page cache's, instead of binding
@@ -2345,6 +2362,7 @@ pub struct Options {
     /// stops at the budget, and a store whose partitions hold fewer than
     /// `scan_cache_ahead_min_blocks` gets none. `false` is the arm
     /// without the thread.
+    #[doc(hidden)]
     pub scan_cache_ahead: bool,
     /// A block wide by its count of keys above the partition -- the last
     /// block, where every insert past the store's greatest key lands --
@@ -2413,6 +2431,7 @@ pub struct Options {
     /// ones, and a reader at the last commit walks them as one structure
     /// and builds nothing; see `CanonicalForm`. `false` is the arm where
     /// every handle builds and settles its own.
+    #[doc(hidden)]
     pub commit_forms: bool,
     /// Scans over a state, through handles the caller made, before the
     /// writer keeps the canonical forms current at its commits. The
@@ -2457,6 +2476,7 @@ pub struct Options {
     /// use it are the same. The cost that is left is memory on a small
     /// store -- 162 KB of forms against 1.52 MB at ten thousand keys --
     /// and `scan_cache_bytes` is the bound for a caller who minds.
+    #[doc(hidden)]
     pub forms_from_reader_scans: usize,
     /// Whether the writer, having settled its batch into the blocks it
     /// landed in, also builds a form for every block an unsealed key
@@ -2472,12 +2492,14 @@ pub struct Options {
     /// one option: what the forms at a commit are worth is 1.71x there,
     /// against 1.172x on `scan-lag` at full lag and 1.130x on ycsb-E for
     /// not paying for them.
+    #[doc(hidden)]
     pub commit_forms_build: bool,
     /// Publish the scan snapshot in the state, where every handle adopts
     /// it instead of sorting the unsealed keys again. Off is the shape
     /// before it, kept as the comparison arm: measured against it over
     /// two roster positions, the threaded scan mix read 1.145x and
     /// 1.212x and nothing else moved, so this is on.
+    #[doc(hidden)]
     pub share_snapshot: bool,
     /// EXPERIMENT: the most live keys a published snapshot may lack
     /// before a handle sorts its own instead. A published snapshot stops
@@ -2485,6 +2507,7 @@ pub struct Options {
     /// stay in the adopting handle's added list, where each is carried
     /// into the block it overlays: adopting saves the sort and buys that
     /// list. See the sweep in the pull request for where the two cross.
+    #[doc(hidden)]
     pub snapshot_adopt_behind: usize,
     /// EXPERIMENT: unfiled writes, as a share of the partitions' keys,
     /// past which a commit settles into the forms whether or not a scan
@@ -2632,12 +2655,14 @@ pub struct Options {
     /// the durable store, whose fsyncs gave the thread its window, read
     /// 1.3x. Off, the arm `supdb-noalert` and `supdb-ingestnoalert`: the
     /// back-off as it was.
+    #[doc(hidden)]
     pub upkeep_alert: bool,
     /// The longest the alert thread parks for, in microseconds: how soon
     /// after a lent batch it files and builds, against how often its
     /// passes re-read the entries the writer is rewriting, each re-read
     /// an ownership the writer's next update pays for. Priced in one
     /// process over a sweep of lengths (`docs/engine.md`).
+    #[doc(hidden)]
     pub upkeep_alert_poll_us: u32,
     /// With reads around, a commit that does not sync and whose batch is
     /// large enough to wake the upkeep thread for files the batch itself
@@ -2679,6 +2704,7 @@ pub struct Options {
     /// batch too small to wake the thread for is handed as under every
     /// policy. Off: a burst under the held log filed by its commits, as
     /// under any other; `supdb-heldfiles` is the arm.
+    #[doc(hidden)]
     pub held_bursts_lend: bool,
     /// A syncing commit's batch of a burst lent and paced, within this
     /// share of the store's keys in basis points, while the store is in
@@ -2730,6 +2756,7 @@ pub struct Options {
     /// callgrind), so the phases are timed only when asked for: the suite
     /// asks under `SUPDB_LAG_COUNTERS` and `SUPDB_MIX_COUNTERS`, and
     /// `supdb-timers` and `supdb-ingesttimers` price the asking.
+    #[doc(hidden)]
     pub scan_timers: bool,
     /// Out of core -- the compact form installed -- the writer whose scans
     /// start in the blocks recent scans started in under an eighth of the
@@ -2824,6 +2851,7 @@ pub struct Options {
     /// is one the fill walks its bounds against there rather than at the
     /// first scan after -- so what it buys is the pass and what it costs
     /// is the burst. `supdb-snapcarry` prices it.
+    #[doc(hidden)]
     pub snapshot_carry: bool,
     /// The bytes the live tables kept for the writer's upkeep's next look
     /// (`State::replaced`) may take, each counted at twice its capacity,
@@ -2834,6 +2862,7 @@ pub struct Options {
     /// machine's memory), and where that cannot be read the count alone
     /// bounds them. A look further behind than the tables kept drops the
     /// writer's tables, as it does past the count.
+    #[doc(hidden)]
     pub upkeep_keep_bytes: usize,
     /// The bytes the frozen tables may take, each counted as
     /// `upkeep_keep_bytes` counts a kept one, at twice its capacity, the
@@ -2880,6 +2909,7 @@ pub struct Options {
     /// itself where the thread, left to finish, had it built as well; in
     /// core level, two passes cut a rep. Off, the default: the writer
     /// waits a pass out. `supdb-passyield` is the arm that yields.
+    #[doc(hidden)]
     pub upkeep_yields: bool,
     /// A memtable's hash index, a zeroed block mapped fresh at every
     /// doubling, is populated for writing as it is mapped
@@ -2900,6 +2930,7 @@ pub struct Options {
     /// Off, the index's pages fault as they are probed:
     /// `supdb-indexzeropage`, and `supdb-heldindexzeropage` under the held
     /// log with no frames.
+    #[doc(hidden)]
     pub index_populated: bool,
     /// PROTOTYPE: under the held log (`SyncPolicy::Explicit`), which
     /// promises nothing of isolation, a put to a key whose live-table chain
@@ -2919,6 +2950,7 @@ pub struct Options {
     /// thread (`scan_block_cache`, `Upkeep::Inline` alone), the run keeper
     /// and the kept merge snapshot. Off: `supdb-held`'s shape, a put
     /// appending.
+    #[doc(hidden)]
     pub put_in_place: bool,
     /// EXPERIMENT: the live table takes writes from handles on any thread
     /// at once, beside the writer's and with no lock between them
@@ -2938,10 +2970,12 @@ pub struct Options {
     /// `snapshot_runs`, `direct_ingest` and
     /// `put_in_place` off. Off: the one writer's table, and a handle that
     /// writes is refused.
+    #[doc(hidden)]
     pub shared_writers: bool,
     /// EXPERIMENT, under `shared_writers`: the bytes of values a fresh
     /// shared live table takes before a write finds it full; zero takes
     /// the seal's threshold, a share of the store (`seal_max_pct`).
+    #[doc(hidden)]
     pub shared_table_bytes: usize,
     /// EXPERIMENT, under `shared_writers`: the slots a shared table's index
     /// is made with, rounded up to a power of two; zero sizes it from the
@@ -2952,10 +2986,12 @@ pub struct Options {
     /// where FASTER's is 16, every probe on a page of its own. A table
     /// finds itself full where its entries pass half its slots, as by the
     /// cap.
+    #[doc(hidden)]
     pub shared_index_slots: usize,
     /// EXPERIMENT: every read asks for its
     /// partition's slot ahead of the live table's probe, whatever the last
     /// read found.
+    #[doc(hidden)]
     pub shared_fall_always: bool,
     /// The live table shared by the handles' writes while handles write,
     /// and the one writer's otherwise: the form of the table follows who
@@ -2988,6 +3024,7 @@ pub struct Options {
     /// handle that writes is refused, as it was: on, the option changes
     /// nothing of a store no handle writes. Off:
     /// `supdb-heldnoshare`, whose threads take the one writer in turn.
+    #[doc(hidden)]
     pub share_on_write: bool,
     /// EXPERIMENT: a new store's segments kept in one file. A seal's and a
     /// merge's outputs, their ordered indexes and their form files are
@@ -3027,6 +3064,7 @@ pub struct Options {
     /// converted through the burst. A yield only while the thread is
     /// behind would take both; `supdb-noyield` and `supdb-ingestnoyield`
     /// keep the fill that does not yield (`docs/engine.md`).
+    #[doc(hidden)]
     pub forms_convert_yield: bool,
     /// Whether a sparse form outlives the merge that rewrites its
     /// partition over the same blocks, as a copy does. A delta names its
@@ -3077,6 +3115,7 @@ pub struct Options {
     /// thousand keys within a few percent either way. Off, the default: the
     /// slot written after the seal's fsync returns, one round trip behind
     /// it. On, `supdb-manifestpending` and `supdb-ingestmanifestpending`.
+    #[doc(hidden)]
     pub manifest_pending: bool,
     /// A flush whose writes were all durable before it -- every commit
     /// synced, by `SyncPolicy::Always`, so that nothing is owed a sync
@@ -3104,6 +3143,7 @@ pub struct Options {
     /// close land every seal whole, and a store dropped with such a seal in
     /// flight lands it whole at its stop. Off, every flush waits for its
     /// seal's fsync and slot, as before: `supdb-drainstrict`.
+    #[doc(hidden)]
     pub drain_answers_readable: bool,
     /// A flush over writes no sync has covered pays the sync it owes on
     /// the writer's thread while the seal thread writes the segment --
@@ -3349,10 +3389,12 @@ pub struct Options {
     /// default, the index is written and renamed into place unsynced.
     /// On, the fsync, kept for pricing as `supdb-oidxsync` and
     /// `supdb-ingestoidxsync`.
+    #[doc(hidden)]
     pub ord_durable: bool,
     /// Bytes the mapping of a direct run's segment starts with; zero, the
     /// default, twice `seal_bytes`. The mapping grows when the run's file
     /// outgrows it. For a test of the growth.
+    #[doc(hidden)]
     pub direct_map_bytes: usize,
     /// Whether the freeze carries the forms itself, as the carry first
     /// did: it takes the upkeep home, waiting for a pass in flight, files
@@ -3387,6 +3429,7 @@ pub struct Options {
     /// next was asked for whole where the scan wants its first few
     /// entries. A copy the walk searches is asked for whole as before.
     /// Off; `supdb-copyspan` and `supdb-ingestcopyspan` are the arms.
+    #[doc(hidden)]
     pub copy_prefetch_span: bool,
     /// The deltas a sparse form the patches grew must hold before a fill
     /// converts it to a merged copy; zero is `CACHE_DENSE`. A copy is walked
@@ -3412,6 +3455,7 @@ pub struct Options {
     /// count of entries read (`forms_convert_at_walk`) the scrambled E read
     /// 0.85x, as the promotion did. `supdb-convert16`
     /// and `supdb-ingestconvert16` keep the dense count.
+    #[doc(hidden)]
     pub forms_convert_from: usize,
     /// EXPERIMENT: entries the walks must have taken from a light sparse
     /// form, one under `CACHE_DENSE` deltas and at least
@@ -3423,6 +3467,7 @@ pub struct Options {
     /// the copies walked there were 1,513-1,562 of 8,199 walks at thirty
     /// thousand keys against the default's 1,303. Zero, the default,
     /// converts by the deltas alone.
+    #[doc(hidden)]
     pub forms_convert_reads: u32,
     /// EXPERIMENT, refuted: the light form whose reads cross
     /// `forms_convert_reads` converted by the walk that took them across,
@@ -3433,6 +3478,7 @@ pub struct Options {
     /// 0.90x in twenty pairs at a hundred thousand keys, as the promotion
     /// did. Off, the walk marks the tables for the next
     /// fill.
+    #[doc(hidden)]
     pub forms_convert_at_walk: bool,
     /// The block cache costs what its forms' buffers allocate, and its
     /// budget (`scan_cache_bytes`) bounds that. A form's bytes were
@@ -3462,6 +3508,7 @@ pub struct Options {
     /// published, as a shed from the table in hand does, whatever this
     /// option says: left standing, the form was one the writer filed
     /// nothing into, and a reader's handle took it as the block.
+    #[doc(hidden)]
     pub forms_to_fit: bool,
     /// With `forms_to_fit`: the budget is kept where forms grow and not
     /// only where a scan builds one or an install adds one -- after a
@@ -3469,6 +3516,7 @@ pub struct Options {
     /// longer builds the cache to the size of the store for the first
     /// scan after it to shed. Off: the budget is kept at a scan's build
     /// and an install.
+    #[doc(hidden)]
     pub forms_fit_shed: bool,
     /// With `forms_to_fit`: the snapshots and forms a publish replaced
     /// are swept when an engine thread's operation ends -- the writer's,
@@ -3480,6 +3528,7 @@ pub struct Options {
     /// pin having kept them then, until `FIT_SWEEP_RETRY` operation ends
     /// have gone by, so a pin that has gone is found. Off: they wait for
     /// the commit's sweep or the next publish's.
+    #[doc(hidden)]
     pub forms_fit_sweep: bool,
     /// With `forms_to_fit`: one stride, counted twice. A handle that has
     /// freed this many bytes of forms, by a shed or by dropping its
@@ -3502,6 +3551,7 @@ pub struct Options {
     /// glibc's, or is older than 2.33, which has no `mallinfo2` to count
     /// the free bytes by; the engine does not link against it, so such a
     /// build still links.
+    #[doc(hidden)]
     pub forms_trim_bytes: usize,
     /// The forms are built and grown to fit, with their three parts
     /// (`forms_fit_shed`, `forms_fit_sweep`, `forms_trim_bytes`), while
@@ -3522,6 +3572,7 @@ pub struct Options {
     /// (`docs/engine.md`, ycsb-E taken apart). Off: fitted only by
     /// `forms_to_fit` or a bound budget; `supdb-nofitshort` is that shape,
     /// and `supdb-nozpagesnofitshort` beside `supdb-nozpages`.
+    #[doc(hidden)]
     pub forms_fit_when_short: bool,
     /// Under `SyncPolicy::Explicit`, the most bytes of committed frames
     /// the log keeps in the process before it writes them to its file,
@@ -3545,6 +3596,7 @@ pub struct Options {
     /// sync has covered, for whatever asks the log (`Db::owes_sync`, a
     /// run's note, a drain's wait for its slot, a rotation's header).
     /// Refused under every other policy, whose promise is the log.
+    #[doc(hidden)]
     pub held_frames: bool,
     /// How many of the controller's builds ahead run at once
     /// (`zpages_land_pct`): the second in a slot of its own beside the
@@ -3600,6 +3652,7 @@ pub struct Options {
     /// regime (`ROADMAP.md`). In memory it builds nothing and steps alone.
     /// `supdb-ciphernoauto` and `supdb-ingestciphernoauto` are the arms with
     /// it off.
+    #[doc(hidden)]
     pub zpages_under_cipher: bool,
     /// The controller suspects at the moment the store crosses
     /// the selector's line to suspect, where it suspected on two hot model
@@ -3668,6 +3721,7 @@ pub struct Options {
     /// nothing past the third was released before E's own scans made them
     /// hot, and E's half second is too short for the asks to land. On;
     /// `supdb-zhotline` is the line and the look's own window.
+    #[doc(hidden)]
     pub zpages_hot_raw_slack: bool,
     /// With `zpages_hot_raw_slack`, the share of the budget a release leaves
     /// of the group's unused memory for the process's growth through a
@@ -3675,6 +3729,7 @@ pub struct Options {
     /// budget fell by through the suite's write mixes at ten million keys
     /// under 1.25 GiB. `supdb-zhotgrowth5` leaves five, a release more
     /// where the room allows.
+    #[doc(hidden)]
     pub zpages_hot_growth_pct: u8,
     /// How many of a settle's keys ahead the header of the block form a
     /// key will be patched into is asked for, before the form's buffers
@@ -3690,6 +3745,7 @@ pub struct Options {
     /// few keys ahead by the slot's pointer alone, which is in the table,
     /// the header is in the core when the buffers are asked for.
     /// `supdb-settleformnear` is the one ask.
+    #[doc(hidden)]
     pub settle_form_ahead: usize,
     /// How many of a settle's keys ahead the stride of heads a raw
     /// resolve will search is named from the ordered index's top level,
@@ -3708,6 +3764,7 @@ pub struct Options {
     /// apart (`docs/engine.md`); named a few keys ahead, the lines arrive
     /// while the keys before are resolved. `supdb-settlegallop` is the
     /// gallop.
+    #[doc(hidden)]
     pub settle_seek_ahead: usize,
     /// A settle's patch into a copy block asks for the lines it touches
     /// by the key's cut, in place of the whole form. The patch loop asked
@@ -3728,6 +3785,7 @@ pub struct Options {
     /// and the run it names one key ahead; every other form, and a group
     /// with a key the copy must be searched for, is asked for whole as it
     /// was. `supdb-settlepatchwhole` asks for every form whole.
+    #[doc(hidden)]
     pub settle_patch_at_cut: bool,
     /// The bytes of a written value a settle asks for with the chunk's
     /// header, four keys ahead of the patch that copies the value into its
@@ -3736,6 +3794,7 @@ pub struct Options {
     /// a line the writer's core holds: the header's line was asked for
     /// and the value's other lines were the copy's to wait on.
     /// `supdb-settlevaluenear` asks for the header alone.
+    #[doc(hidden)]
     pub settle_value_ahead: usize,
     /// How many of a settle's keys ahead the block table's own lines for
     /// a key are asked for: the slot that names its block's form, the
@@ -3749,6 +3808,7 @@ pub struct Options {
     /// list's header a seventh of them, the slot's load ahead of the
     /// form's header as much again. `supdb-settletablenear` asks for
     /// none.
+    #[doc(hidden)]
     pub settle_table_ahead: usize,
     /// Whether a settle that converted a form leaves
     /// the fill its walk of the tables, as the patch that left a form at
@@ -3761,6 +3821,7 @@ pub struct Options {
     /// the walk a dense form started had left one -- and the scrambled E
     /// walked them. `supdb-settleconvertquiet` is the conversion with no
     /// walk left.
+    #[doc(hidden)]
     pub settle_convert_fills: bool,
     /// Whether a partition's ordered-index heads are held in anonymous
     /// memory while the store reads as out of core and the controller
@@ -3777,6 +3838,7 @@ pub struct Options {
     /// as it lies, and a store under a cipher reads its index by the piece
     /// through its own cache (`OrdIndex::mapped_heads`).
     /// `supdb-headsmapped` reads the mapping throughout.
+    #[doc(hidden)]
     pub heads_owned: bool,
     /// Under the hot-raw policy with its room read from the
     /// group (`zpages_hot_raw`, `zpages_hot_raw_slack`), the policy fills
@@ -3863,6 +3925,7 @@ pub struct Options {
     /// is a fresh one the host prices (`docs/engine.md`). On the rewarm's
     /// own thread; an arena's lock is held while its pages go. Off;
     /// `supdb-rewarmtrim` trims.
+    #[doc(hidden)]
     pub zpages_rewarm_trims: bool,
     /// The rewarm's look (`Maint::z_rewarm_look`) is taken at every turn of
     /// the segment work's loop, a hundredth of a second, where off it is
