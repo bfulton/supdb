@@ -19802,7 +19802,12 @@ impl MemTable {
     /// by the commit after next, which names the other one first: so a
     /// read that finds `mark` unmoved across its loads read one commit.
     /// A reader never waits on the writer; it goes round again only when
-    /// two commits landed inside its three loads.
+    /// two commits landed inside its three loads. Inlined whatever its
+    /// size: it is every operation's entry (`Reader::enter_by`), and a call
+    /// of it gave the writer's entry a frame on its fast path too, two
+    /// instructions an operation (`cost`, `Db::op`), once the settled
+    /// table's count made it too large for the compiler to inline.
+    #[inline(always)]
     fn committed_at(&self) -> (usize, usize, u64) {
         // Writers on every thread, each its own commit: a shared table
         // promises its readers no isolation (`Options::shared_writers`), and
