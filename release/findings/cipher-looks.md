@@ -81,32 +81,26 @@ a thread the scheduler does not run while normal threads keep the cores.
 The test's allowance for an evictor off its core (`2dc6ff2`) does not
 cover this, and should not: the evictor was on its core, waiting.
 
-**Fix (`089a560`, placed in `0ffb136`).** Under a cipher the builder
-keeps the readers' scheduling class; its I/O keeps the idle class, and a
-plain store's builder is as it was. `089a560` decided it in
-`Maint::z_start` by the store's pager, which the wall between the forms
-and the cipher counts (`tests/source.rs`); `0ffb136` moves the choice
-into the build: `BuildPlan::idle_cpu`, taken by `zfile::build_file`'s arm
-that maps its segment itself, before the walk, and not by the kept arm
-(an unprivileged thread cannot leave the idle class, so the class is
-chosen before the walk and not undone after). Only this builder both takes a hold and the idle
-class: the merge-finish builds (`ZFinish::build`) never set it, and the
-warm thread (`z_warm`) is idle but reads no paged file (`warm_file`
-touches no page of a paged mapping).
+**Fix: cipher-bound's `c1d93ba`, not this branch's.** The cipher-bound
+pass found the same cause for its compact-form test and fixed it
+(`c1d93ba`, on the coordination branch): under a cipher the builder of a
+segment read through the cache stays in the normal class, and under
+debug assertions a hold's pin asserts that its thread is not in the idle
+class. This branch fixed it too (`089a560`, placed in `0ffb136`, with
+`db::cipher_looks::a_form_build_under_a_cipher_keeps_the_readers_class`,
+which read each builder's class from the kernel with the builds parked
+before their rename and failed 3 of 3 under its mutants), before the
+coordinator's note that the fix was cipher-bound's reached it. `5814eef6`
+takes this branch's fix and test off, so the merge carries one.
 
-**Test.** `db::cipher_looks::a_form_build_under_a_cipher_keeps_the_readers_class`
-parks the builds before their rename (`Db::hold_zpage_rename`), past the
-walk and the class's choice, every partition built (`zpages_min_bytes`
-0), and reads each `supdb-zbuild` thread's policy from
-`/proc/self/task/*/stat`: `SCHED_IDLE` for a plain store's, which is the
-reading's premise, and not `SCHED_IDLE` under a cipher. Mutant at `089a560` (the cipher's exception taken out, `if
-io_ev.pager.is_none() || true`): red 3 of 3, `a builder under a cipher in
-the idle class: [("32412", 5)]`; at `0ffb136` (the kept arm taking the
-class too): red 3 of 3, `[("7002", 5)]`.
-
-**After.** The settle test beside four busy loops, 32 runs: 0 past the
-bound (7 of 32 before, six of them the bound). The longest wait any run's
-sampler saw was 109 ms, on a holder of policy 0, against 1.4 s before.
+**`c1d93ba` alone covers it.** In a scratch worktree, this branch at
+`5814eef6` with `c1d93ba` cherry-picked and the class test above added
+back: the class test green 3 of 3, and the settle test beside four busy
+loops (`loop.sh $LIB db::cipher_looks::a_reads_settle_ahead_of_its_walk_gives_the_cache_back
+8 4 <dir>`) 0 of 32 red, against 7 of 32 at `1701c3f`. With this branch's
+own fix in its place the same loop was 0 of 32 too, and the longest wait
+any run's sampler saw was 109 ms, on a holder of policy 0, against 1.4 s
+before.
 
 **Not forced.** I did not find a phase that makes the bound fail every
 time. A builder in the idle class blocks the evictor only when it is
@@ -253,10 +247,28 @@ own and nothing else on the machine:
   --profile checked --test fuzz fuzz_range -- --exact` under
   `ZFUZZ_CIPHER=1`, `ZFUZZ_CIPHER=1 ZFUZZ_ZPAGES=1`, `ZFUZZ_ONEFILE=1` and
   `ZFUZZ_ONEFILE=1 ZFUZZ_CIPHER=1`: each `ok`.
-- `sh scripts/cost.sh` not run here (the coordinator's). Every engine
-  change is on a cipher path: the vault exists only under a cipher, and
-  `BuildPlan::idle_cpu` is read in the plain arm as the class call was
-  made before.
+- `sh scripts/cost.sh` not run here (the coordinator's). The one engine
+  change left on the branch is the vault's, which exists only under a
+  cipher.
+
+**Again at `5814eef6`**, which took the class fix off, the same way:
+
+- `sh scripts/check.sh`, whole, twice. The first stopped in `test` on
+  `db::threading::a_reader_takes_a_commit_whole` (`src/db.rs:62028`, `the
+  reader read beside the writer: 0`): a memtable over two threads with no
+  store, which nothing changed here reaches. The second passed `build`,
+  `test` and `stride` and stopped in `onefile` on
+  `db::pager::tests::a_cache_that_follows_its_room_gives_way_as_the_room_does`
+  (`src/db/pager.rs:3936`, `premise: more held than the room is about to
+  be: 6365184`): a pager unit test over no store; `src/db/pager.rs` is
+  unchanged here. Neither read further: db-flakes' and cipher-bound's.
+- The groups after the stop, run by name: `sh scripts/check.sh lint wasm
+  bench lists`: `all checks passed: lint wasm bench lists` (`ratchet:
+  green`); `sh scripts/check.sh onefile`: `all checks passed: onefile`.
+  So each default group passed at `5814eef6`, in one of those runs.
+- `RUST_BACKTRACE=0 sh scripts/check.sh cross-arm`: `625 passed; 0
+  failed`, `all checks passed: cross-arm`.
+- The fuzz past the gate's ranges as above, all four shapes: `ok`.
 
 The first whole gate, at `b504e3d`, stopped in its `test` group on three
 targets. `tests/source.rs` was this session's: the wall counted the
