@@ -147,6 +147,16 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   keys under 1.25 GiB (`26315ea`). Done when ten sittings of the lag sweep
   and the mixes, over numbered keys and ids, kill nothing at three and ten
   million keys under 1 GiB and 1.25 GiB.
+- [ ] **A rotation of a cipher store's own key.** `cipher_rewrap` moves a
+  store to another of the caller's keys and leaves the store's key as it
+  was, so whoever holds the old caller key and an earlier copy of the
+  marker reads the store from then on. Wanted: a new store key drawn, every
+  file's key wrapped again under it in a new slot, the log rotated onto it,
+  and the old marker's key gone; files written before stay readable to the
+  old store key until they are written again, which a full rewrite does.
+  Done when a store rotated opens under the new keys alone, the old marker
+  with the old caller key unwraps nothing a slot names, and each step's
+  crash window is tested.
 - [ ] **The page layer.** The cipher runs through the engine as an envelope
   a file, a memory file while it is written and a sealed record in the log,
   so a run's double write, an envelope written after its segment, a form
