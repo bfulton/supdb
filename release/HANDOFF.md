@@ -125,6 +125,20 @@ branch at `1701c3f`, each pushing its own branch and reporting to the
 coordinating session when done. Merge each with the three checks
 (`release/tools/merge3.py`), and run a round after each batch.
 
+Cleaning up (Bright, 2026-11-29): a session is archived as soon as its
+list is done and its branch's head is an ancestor of the coordination
+branch, and its branch is deleted then, always. This environment's git
+access refuses a branch's deletion (403), no GitHub tool here deletes
+one, and the repository's own rule holds a workflow to `contents: read`
+(`tests/source.rs`), so the deletion is Bright's one command: give him
+the exact branch names in the message that says a session is archived,
+and at the end one line with whatever is left. Archived and deleted so
+far: docs, db-flakes, cipher-bound, guarantees, crypto. Merged and still
+on GitHub: `claude/supdb-pretag-p1-d`. `release-measure` is not merged
+and is kept for phase 6. A new session's brief says it deletes its own
+branch once the coordinator confirms the merge, in case its access
+allows what this one's does not.
+
 | session | branch | what |
 |---|---|---|
 | cipher-bound | `claude/supdb-pretag-cipher-bound` | **done, merged** (`2c8a525`, `921339d`): the compact form's cache test was a priority inversion (the evictor waiting on the hold of a form builder in the idle scheduling class); under a cipher the builder stays in the normal class, and a hold refuses an idle-class thread under debug assertions. A scoped hold the evictor passes was built and did not cure it (`release/findings/flakes/cipher-scoped-hold.diff`). Its price on three cipher cells is open work in `ROADMAP.md`. The wide builders' test was its premise. Record: `release/findings/cipher-bound.md` |
