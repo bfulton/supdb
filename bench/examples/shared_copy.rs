@@ -109,11 +109,11 @@ impl Sink {
     fn take(&mut self, v: &[u8]) {
         if self.words {
             let mut a = 0u64;
-            let mut c = v.chunks_exact(8);
-            for w in &mut c {
-                a = a.wrapping_add(u64::from_le_bytes(w.try_into().unwrap()));
+            let (words, rest) = v.as_chunks::<8>();
+            for w in words {
+                a = a.wrapping_add(u64::from_le_bytes(*w));
             }
-            for &b in c.remainder() {
+            for &b in rest {
                 a = a.wrapping_add(u64::from(b));
             }
             self.sum = self.sum.wrapping_add(a);
