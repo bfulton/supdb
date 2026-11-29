@@ -157,6 +157,18 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   Done when a store rotated opens under the new keys alone, the old marker
   with the old caller key unwraps nothing a slot names, and each step's
   crash window is tested.
+- [ ] **An export and an import in a standard format.** A store under a
+  cipher keeps no reader of an earlier layout (`README.md`), so the way
+  across a release that moves the layout is the caller's own scan and load.
+  Wanted: one call that writes every key with its values, in key order, as
+  JSON Lines, a key a line with the key and each value in base64, since
+  both are any bytes, streamed; and one that loads such a file into an
+  empty store. An export of a store under a cipher is sealed in an envelope
+  where the caller asks. Open: CSV beside it, and whether a value past some
+  size is written in parts. Done when a file one release exported is kept
+  in `tests/data` and every later release imports it to the same store, and
+  a store exported and imported reads back equal under the differential
+  fuzz.
 - [ ] **A log under a cipher bound to its history.** A log file put back
   from a history the store left after a cut (the copy taken before the
   cut, the store run on from it) replays where no later file holds the
