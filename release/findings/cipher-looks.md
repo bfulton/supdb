@@ -237,3 +237,41 @@ rest with it in).
   all (a seal's partition, readable before its persist) would meet the
   same `Ok(false)`. No run here showed it: every `Ok(false)` traced was
   the renamed segment. Not tested.
+
+## The gate
+
+At `e15742d` (the fixes as placed at `0ffb136`, and this file), with
+`sh scripts/deps.sh` (`all deps ready`), `git fetch --unshallow origin`
+and `git fetch origin main:refs/remotes/origin/main`, a `TMPDIR` of its
+own and nothing else on the machine:
+
+- `sh scripts/check.sh`: `all checks passed: build test stride onefile
+  lint wasm bench lists`.
+- `RUST_BACKTRACE=0 sh scripts/check.sh cross-arm`: `test result: ok. 626
+  passed; 0 failed`, `all checks passed: cross-arm`.
+- The fuzz past the gate's ranges, `ZFUZZ_FROM=24 ZFUZZ_TO=120 cargo test
+  --profile checked --test fuzz fuzz_range -- --exact` under
+  `ZFUZZ_CIPHER=1`, `ZFUZZ_CIPHER=1 ZFUZZ_ZPAGES=1`, `ZFUZZ_ONEFILE=1` and
+  `ZFUZZ_ONEFILE=1 ZFUZZ_CIPHER=1`: each `ok`.
+- `sh scripts/cost.sh` not run here (the coordinator's). Every engine
+  change is on a cipher path: the vault exists only under a cipher, and
+  `BuildPlan::idle_cpu` is read in the plain arm as the class call was
+  made before.
+
+The first whole gate, at `b504e3d`, stopped in its `test` group on three
+targets. `tests/source.rs` was this session's: the wall counted the
+class fix naming the pager in `Maint::z_start` and the new tests'
+tokens, which `0ffb136` answers. The other two are not this session's
+and were green in the second gate:
+
+- `db::pager::tests::threads_read_the_plaintext_while_the_cache_turns_over`
+  (`src/db/pager.rs:4276`, `c.evicted_units > 0`): `PagerCounts { budget:
+  4177920, held: 41938320, passes: 19, stalls: 0, rescues: 456,
+  evicted_units: 0, waited_us: 572286, ... }`: every unit marked in 19
+  passes was taken back by a reader before its pages went. A pager test
+  over no store; `src/db/pager.rs` is unchanged on this branch. Not read
+  further: the cipher cache's bound is the cipher-bound session's.
+- `tests/db.rs` `a_syncing_commits_burst_batches_are_paced_behind_the_thread`
+  (`tests/db.rs:19163`): `unpaced-sync-burst: the thread filed the lent
+  batches: 0 passes`. A plain store with the compact form off, which no
+  change here reaches. Not read further: the db-flakes session's.
