@@ -1446,6 +1446,13 @@ impl ExtFile {
         ExtFile::over(self.u.again(), false)
     }
 
+    /// The data file's metadata, through this handle's description: the
+    /// inode every file of the table is a part of, which a test's mark of
+    /// a failed sync is kept by (`vault::mark_failed`).
+    pub(crate) fn data_metadata(&self) -> Result<std::fs::Metadata> {
+        self.os.metadata()
+    }
+
     /// Room for the file to reach `end`: nothing where it has it, else
     /// more where it stands if what follows is free or is the data file's
     /// end, else the file moved to room found for it, its bytes copied.

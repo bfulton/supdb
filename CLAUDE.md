@@ -324,6 +324,11 @@ Durability
   error) is shared by everything made through it: each reader or syncing
   thread gets an open of its own, and a file is named only after its
   writer's handle synced.
+- A writeback error is reported once to each description open when the
+  kernel recorded it: a party that syncs a file or a directory others sync
+  too holds its own open from before anything its syncs cover, since one
+  opened after another's sync reported the error answers `Ok` over what
+  that sync lost.
 - Of two copies kept so one stands while the other is written, the one
   written is the one not known durable by a sync that returned, never one
   chosen by a counter.
