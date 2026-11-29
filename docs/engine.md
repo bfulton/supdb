@@ -1751,6 +1751,23 @@ the one writer's table serves: the single-threaded update mixes, F at
 0.50 to 0.77 at every rung in both orders, and the lag sweep's bursts at
 0.29 to 0.93.
 
+The quick row at `33bc663` read A on one thread at three hundred thousand
+keys at 0.84x of FASTER, and its reps were two shapes in both arms, ours
+3.4-3.6M and 4.6M operations a second and FASTER's 3.0-3.1M and 4.3-4.5M,
+ours ahead in three reps of five. Paired at that commit in the row's order
+(`pair.sh supdb-heldnoframes faster 300000 --passes
+load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag,recover,mixes-threaded
+--reps 5`), the cell read 1.03x and 1.10x ours; at `ac33a8c` every
+threaded cell read ours in both orders of two sittings (the same command,
+and with `--reps 10`), the least 1.03x and 1.12x, then 1.09x and 1.08x. The
+row's shape reproduced at that rung (`bench run --scale quick --top 300000
+--bottom 300000 --reps 5`, at `ac33a8c`) read the threaded mixes between
+0.86x and 1.22x of FASTER by their medians, with the two arms' reps a
+quarter apart and fast in alternate reps, while the default arm's own
+threaded read on three threads read 9.0M to 12.4M a second across its five
+reps: in a roster the two arms run minutes apart, and the cell is the
+host's speed at each.
+
 The way back is the writer's. A seal makes the next table, so a seal that
 finds no handle that writes makes the one writer's, at no cost of its own.
 A commit that finds none counts the writer's own writes into the table and
