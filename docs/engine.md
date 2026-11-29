@@ -9423,7 +9423,7 @@ length of the newest log file: in one of them at least the oracle must
 see an acknowledged, synced commit lost, which is how it is known to be
 able to see one.
 
-It found one thing before it held. A seal then rotated to a fresh WAL (seals keep the WAL now and the log rotates by size; `Options::seal_rotates_wal` is the arm that rotates at every seal) whose
+The crash-injection test these replaced, a child that aborted at a chosen operation and a parent that tore the live log's unsynced tail, found one thing before it held. A seal then rotated to a fresh WAL (seals keep the WAL now and the log rotates by size; `Options::seal_rotates_wal` is the arm that rotates at every seal) whose
 eight-byte header is written and not synced until the first commit into
 it, and replay refused a WAL shorter than its magic -- so a power loss in
 that window left a store that would not open. A prefix of the magic is

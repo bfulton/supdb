@@ -232,6 +232,18 @@ a tenth behind its comparator or behind a shape the engine already reaches.
 
 ## Low priority
 
+- [ ] **A failed sync of a store in one file's table is looked at again.**
+  After the segment work's sync of the data file through the table's
+  description fails, its look does not ask again until something new
+  rides or syncs, so a file that rode stays unlisted until then: rebuilt
+  at the next open, not lost. Done when a failed table sync is followed
+  by another within `ONE_RIDE_WAIT`, held to by
+  `tests/onefile.rs::a_failed_sync_of_the_tables_description_lists_nothing_it_was_for`
+  reading the listing after it.
+- [ ] **The browser's reader says whether it verified a file's blocks.**
+  `Blob::block_checksums` has no export in the wasm module (`web/README.md`).
+  Done when the module answers it and `web/` tests a file written without
+  checksums.
 - [ ] **The first scan after a burst.** It waits for the upkeep thread's
   pass in flight and settles what the thread trailed by, and a merge the
   idle plan starts can run beside it. Done when that scan costs what the

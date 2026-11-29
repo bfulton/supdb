@@ -5890,10 +5890,15 @@ impl Wal {
         Ok(())
     }
 
+    /// The file synced, its held batches written first by the caller
+    /// (`Db::sync_wal`, which spills them and answers a failed write apart
+    /// from a failed sync): a sync acknowledges every commit before it,
+    /// wherever the commit left its frames.
     fn sync(&mut self) -> Result<()> {
-        // What the log holds is written first: a sync acknowledges every
-        // commit before it, wherever the commit left its frames.
-        self.spill()?;
+        debug_assert_eq!(
+            self.batch_at, self.held_from,
+            "a log synced with batches held and not written"
+        );
         self.file.plain().sync_data_at(&self.path)?;
         self.synced = self.written;
         Ok(())

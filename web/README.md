@@ -321,6 +321,11 @@ byte fails the read rather than under-returning. The JS half is that one
 rule, applied at every return, so a corrupt block byte throws on every read
 rather than only the first.
 
+A segment written with `SegmentOptions::checksums` off says so in its
+superblock, and every reader, this one included, reads that file's blocks
+unverified. The module does not export whether it did: a caller in the
+browser cannot tell such a file from one whose blocks were checked.
+
 ## Endianness
 
 Every scalar in the file is written little-endian, but the zero-copy read path

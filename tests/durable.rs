@@ -1544,9 +1544,18 @@ fn a_failed_log_sync_is_kept_until_the_store_is_reopened() {
     reads(&db, "a", "A", "reads go on");
     reads(&db, "b", "B", "reads go on");
     // By the levels, which read the same of a store in one file, closed,
-    // whose segments no listing of the directory names.
+    // whose segments no listing of the directory names; and in a store of
+    // files by the listing too, which sees a piece sealed and not named.
     let levels = db.levels();
+    let segs = (!common::one_file_switch()).then(|| seg_names(&d));
     kept(db.close(), "the close");
+    if let Some(segs) = segs {
+        assert_eq!(
+            seg_names(&d),
+            segs,
+            "the close under a kept error sealed nothing"
+        );
+    }
     let mut db = Db::open(&d, opts).unwrap();
     assert_eq!(
         db.levels(),
