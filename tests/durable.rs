@@ -2003,6 +2003,82 @@ fn a_failed_seal_drops_no_held_batch_it_would_have_covered() {
     let _ = std::fs::remove_dir_all(&crash);
 }
 
+/// A seal's failure the segment work meets on its own turn is answered by
+/// the first commit after it, whichever moment of that turn the commit
+/// comes in: held past the landing that failed, the seal counted out of
+/// those in flight and the turn's rest to come (`Db::hold_failed_seal_collect`),
+/// the commit answers the failure and its batch stays staged, seen by no
+/// handle, for the `sync` after it to write and promise; and before the
+/// failure, with the seal held ahead of its fsync, a commit answers `Ok`
+/// and its batch is the log's as its policy makes it. Under the default
+/// policy and the held log.
+#[test]
+fn a_commit_after_a_seal_failed_on_the_segment_works_turn_answers_it() {
+    for (tag, opts) in [("default", base()), ("held", held_opts())] {
+        // A store of files: the power cut takes the seal's piece by name.
+        let opts = common::files(Options {
+            wal_hold_bytes: 64 << 10,
+            ..opts
+        });
+        let d = dir(&format!("dur-seal-turn-{tag}"));
+        let crash = dir(&format!("dur-seal-turn-{tag}-crash"));
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        let before = seg_names(&d);
+        // High to low: the memtable's seal, the log holding the writes.
+        let keys: Vec<String> = (0..20u32).rev().map(key).collect();
+        for k in &keys {
+            held_commit(&mut db, k).unwrap();
+        }
+        db.hold_seal_durable(true);
+        db.seal().unwrap();
+        wait_for("the seal's publish", || db.levels().1 == 1);
+        let piece = seg_names(&d)
+            .into_iter()
+            .find(|n| !before.contains(n))
+            .expect("the seal's piece");
+        // Before the failure: answered Ok.
+        held_commit(&mut db, "before").expect("a commit before the seal's failure");
+        db.hold_failed_seal_collect(true);
+        db.fail_next_seal_sync();
+        db.hold_seal_durable(false);
+        wait_for("the seal counted out, the turn held after it", || {
+            !db.in_flight().0
+        });
+        assert!(!db.seal_sync_fault_pending(), "{tag}: the case was reached");
+        assert!(db.seals_wedged(), "{tag}: the queue stopped");
+        // Inside the turn, after the failure: answered.
+        let e = held_commit(&mut db, "after")
+            .err()
+            .unwrap_or_else(|| panic!("{tag}: a commit after the seal's failure answered Ok"));
+        assert!(e.to_string().contains("fsync"), "{tag}: {e}");
+        let h = db.reader().unwrap();
+        assert!(
+            read_vec(&h, b"after").is_empty(),
+            "{tag}: the batch its commit answered is seen"
+        );
+        drop(h);
+        db.hold_failed_seal_collect(false);
+        db.sync()
+            .expect("a sync answers nothing of a seal's failure");
+        held_reads(&db, "after", &format!("{tag}: written by the sync"));
+        copy_live(&db, &d, &crash);
+        drop(db);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(crash.join(&piece))
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        let db = Db::open(&crash, opts).unwrap();
+        for k in keys.iter().map(String::as_str).chain(["before", "after"]) {
+            held_reads(&db, k, &format!("{tag}: after the power cut"));
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&crash);
+    }
+}
+
 /// A buffered store whose log has rotated by size with frames no sync had
 /// covered: a loose file, synced by the first sync after it, behind the
 /// directory fsync the new file's name is owed.

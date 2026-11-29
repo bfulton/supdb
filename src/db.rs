@@ -45668,6 +45668,16 @@ impl Db {
         self.set_seal_hold(SEAL_HOLD_DURABLE, on);
     }
 
+    /// A test's: while `on`, the segment work's own turn (`Maint::collect`)
+    /// waits once a seal's landing there has failed, the seal counted out
+    /// of those in flight and the turn's rest to come, so a test can call
+    /// the store in that window. The failure is kept and posted for the
+    /// writer's next commit before the wait.
+    #[doc(hidden)]
+    pub fn hold_failed_seal_collect(&self, on: bool) {
+        self.set_seal_hold(SEAL_HOLD_FAILED, on);
+    }
+
     /// A presync a test armed (`Shared::presync_seam`): held while the
     /// hold is on, saying it waits (`PRESYNC_WAITING`), then the injected
     /// failure if one is armed,
@@ -52078,6 +52088,10 @@ const SEAL_HOLD_OWED_SLOT: u8 = 4;
 /// The segment work's poll landing nothing while a seal's readable phase
 /// is due (`Db::hold_readable_landing`).
 const SEAL_HOLD_READABLE: u8 = 8;
+/// The segment work's turn held past a landing that failed, the seal
+/// counted out and the rest of the turn to come
+/// (`Db::hold_failed_seal_collect`).
+const SEAL_HOLD_FAILED: u8 = 16;
 
 /// A test's holds on the merge (`Shared::merge_hold`): the merge thread
 /// held before it returns its outputs; a planned merge made to wait for the
@@ -52640,6 +52654,12 @@ struct Maint {
     /// holds one while a seal is between its phases
     /// (`seal_between_phases`).
     seals_stopped: bool,
+    /// Inside the segment work's own turn (`collect`), whose failures reach
+    /// the writer only as an error posted for its next commit.
+    collecting: bool,
+    /// The failure `stop_seals` posted in this turn, which the turn's end
+    /// posts again for no one.
+    stop_posted: bool,
     /// The store's scan life at the last landing's plan (`Shared::scans_life`
     /// and `scans_merged`): a merge's landing plans the next merge only
     /// where the life has moved since, reads around now
@@ -53227,7 +53247,11 @@ impl Maint {
             return;
         }
         let op = self.op();
+        self.collecting = true;
         let mut done = self.collect_seal();
+        if done.is_err() {
+            seal_hold_wait(&self.shared, SEAL_HOLD_FAILED);
+        }
         // A merge's landing writes the manifest, and a manifest written
         // while a seal is between its phases names segments that are not
         // durable, with a covered sequence past the WAL that holds their
@@ -53270,8 +53294,12 @@ impl Maint {
                 SealCounts::add(&self.shared.seal_counts.plans, 1);
             }
         }
+        self.collecting = false;
+        let posted = std::mem::take(&mut self.stop_posted);
         if let Err(e) = done {
-            self.shared.put_maint_err(e);
+            if !posted {
+                self.shared.put_maint_err(e);
+            }
         }
         drop(op);
     }
@@ -53381,6 +53409,18 @@ impl Maint {
     #[inline(never)]
     fn stop_seals(&mut self, e: &std::io::Error) {
         self.seals_stopped = true;
+        // On the segment work's own turn the failure reaches the writer as
+        // an error its next commit takes: posted here, before the queue is
+        // marked stopped and before the seal is counted out of those in
+        // flight, so that whoever sees either finds it waiting and no
+        // commit after the failure answers Ok while the turn goes on
+        // (`SyncPolicy`: the first commit after it answers it). Posted the
+        // once: the turn's end does not post it again.
+        if self.collecting && !self.stop_posted {
+            self.shared
+                .put_maint_err(std::io::Error::new(e.kind(), e.to_string()));
+            self.stop_posted = true;
+        }
         self.shared.wedge(e);
     }
 
@@ -53649,6 +53689,8 @@ impl Maint {
             compacting: Vec::new(),
             sealing: std::collections::VecDeque::new(),
             seals_stopped: false,
+            collecting: false,
+            stop_posted: false,
             flush_merge: false,
             chain_life: 0,
             idle_life: 0,
