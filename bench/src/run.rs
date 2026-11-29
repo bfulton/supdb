@@ -6219,11 +6219,14 @@ impl std::fmt::Display for Window {
     }
 }
 
-/// The churn's buffers, made on the first churn and held for the process,
-/// so that a churn is a walk of memory and not the faults and zeroing of
-/// fresh pages: the machine's last-level cache in all -- the L3 where
-/// `Machine` read one, the L2 where it read no L3 -- split across a
-/// buffer a core.
+/// The churn's buffers, made on a cell's first churn and held for its
+/// rounds, so that a churn is a walk of memory and not the faults and
+/// zeroing of fresh pages: the machine's last-level cache in all -- the L3
+/// where `Machine` read one, the L2 where it read no L3 -- split across a
+/// buffer a core. Given back at the cell's end (`release_churn_buffers`):
+/// held for the process, they moved FASTER's lag bursts on the fresh store
+/// after the cell 1.11-1.37x faster in two sittings with the cells before
+/// it at 1.00-1.10, and given back, 0.82-1.14x either way.
 static CHURN_BUFS: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
 
 /// Every core's caches walked over by memory of no store's: a thread a
@@ -6357,6 +6360,7 @@ pub fn cold_reads(
             first: first.take().map(Box::new),
         };
         if cold_premise_holds(slower) {
+            release_churn_buffers();
             return Ok(got);
         }
         // An attempt the machine disturbed is taken again once, the
@@ -6369,6 +6373,7 @@ pub fn cold_reads(
         // doubled across it with the engine's counts unchanged; every
         // other arm's, once in some eight hundred.
         if attempt == 1 {
+            release_churn_buffers();
             let was = got.first.as_ref().map_or(String::new(), |f| {
                 format!(
                     "; the attempt before it slower in {} of {COLD_ROUNDS}, {:.0} ns against {:.0}",
@@ -6411,9 +6416,28 @@ pub fn churn_before_cold(step: ColdStep) {
     }
 }
 
+/// The bytes the cold reads' buffers hold, the churn's and the calling
+/// thread's own: none outside a cell.
+pub fn churn_buffer_bytes() -> usize {
+    let churn: usize = CHURN_BUFS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(Vec::len)
+        .sum();
+    churn + OWN_BUF.with(|b| b.borrow().len())
+}
+
+/// The cold reads' buffers given back, the churn's and the reading
+/// thread's own, at the end of the cell that made them.
+fn release_churn_buffers() {
+    *CHURN_BUFS.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+    OWN_BUF.with(|b| *b.borrow_mut() = Vec::new());
+}
+
 thread_local! {
     /// The reading thread's buffer for `flush_own_caches`, made on its
-    /// first walk and held.
+    /// first walk and held to the cell's end.
     static OWN_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 

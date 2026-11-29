@@ -11,8 +11,8 @@
 
 use supdb_bench::engines::{self, Batch};
 use supdb_bench::run::{
-    churn_before_cold, churn_caches, cold_premise_holds, cold_reads, flush_own_caches, ColdStep,
-    Plan, COLD_ROUND, COLD_ROUNDS, KEY_SIZE,
+    churn_before_cold, churn_buffer_bytes, churn_caches, cold_premise_holds, cold_reads,
+    flush_own_caches, ColdStep, Plan, COLD_ROUND, COLD_ROUNDS, KEY_SIZE,
 };
 use supdb_bench::workload::{Payload, Rng};
 use supdb_bench::Scale;
@@ -58,6 +58,7 @@ fn cold_reads_whose_churn_did_not_take_are_refused() {
     .unwrap_or_else(|err| panic!("the machine's churn: {err}"));
     assert_eq!((got.round, got.rounds), (COLD_ROUND, COLD_ROUNDS));
     assert_eq!(got.reads, COLD_ROUND * COLD_ROUNDS as u64);
+    assert_eq!(churn_buffer_bytes(), 0, "a cell gives its buffers back");
     assert!(got.slower * 2 > got.rounds && got.cold_ns > got.unchurned_ns);
     // An attempt whose control the churn reached, as the machine
     // disturbs one: taken again, the second attempt's control left
@@ -104,6 +105,11 @@ fn cold_reads_whose_churn_did_not_take_are_refused() {
     };
     assert!(err.contains("cannot say its reads were cold"), "{err}");
     assert!(err.contains("the attempt before it"), "{err}");
+    assert_eq!(
+        churn_buffer_bytes(),
+        0,
+        "a refused cell gives its buffers back"
+    );
     let err = cold_reads(e.as_mut(), "lmdb-nosync", 63, &km, &plan, &mut |_| {}).err();
     assert!(err.is_some_and(|e| e.contains("need 64 keys")));
     drop(e);
