@@ -2095,6 +2095,11 @@ pub struct OnePass {
     /// paired, never banked.
     #[serde(with = "nan_null")]
     prime_us_per_page: f64,
+    /// The read-throughs of its store the pass made before its timed
+    /// phases (`rewarm`): what the test of their places counts, never
+    /// banked.
+    #[serde(default)]
+    rewarms: u32,
     #[serde(with = "nan_null")]
     load_ops_s: f64,
     #[serde(with = "nan_null")]
@@ -3346,9 +3351,14 @@ fn one_pass(
         scan_entries_s_threaded.push((threads, (ops * plan.scan_len as u64) as f64 / got.secs));
     }
 
+    let rewarm_at = RewarmAt::from_env();
+    let mut rewarms = 0u32;
     let mut inserted = 0u64;
     let mix_ops = plan.divided(ycsb_ops(size));
     let ycsb_ops_s = if passes.mixes {
+        if rewarm_at.mixes {
+            rewarms += rewarm(e.as_mut(), arm, size, &km, plan)?;
+        }
         mix_family(
             e.as_mut(),
             arm,
@@ -3435,6 +3445,9 @@ fn one_pass(
     // The second family, with YCSB's own key distributions, on the store
     // the first family and the threaded scans after it leave (`YCSBS`).
     let ycsbs_ops_s = if passes.mixes_scrambled {
+        if rewarm_at.scrambled {
+            rewarms += rewarm(e.as_mut(), arm, size, &km, plan)?;
+        }
         mix_family(
             e.as_mut(),
             arm,
@@ -3489,7 +3502,7 @@ fn one_pass(
         // on what the pass before it left.
         release_freed_memory();
         if passes.lag {
-            lag_sweep(
+            rewarms += lag_sweep(
                 e.as_mut(),
                 arm,
                 dir,
@@ -3501,6 +3514,7 @@ fn one_pass(
                 &mut counting,
                 &mut scan_lag,
                 &mut burst_lag,
+                rewarm_at.lag,
             )?;
         }
         for (name, v) in e.counters() {
@@ -3585,6 +3599,7 @@ fn one_pass(
         start_process_bytes: None,
         bound_room_above: None,
         prime_us_per_page: prime_a.max(prime_b),
+        rewarms,
         load_ops_s: if passes.load {
             size as f64 / load_s
         } else {
@@ -3932,7 +3947,9 @@ fn lag_sweep(
     counting: &mut Counting<'_>,
     scan_lag: &mut Vec<(u64, f64)>,
     burst_lag: &mut Vec<(u64, f64)>,
-) -> Result<(), String> {
+    rewarm_bursts: bool,
+) -> Result<u32, String> {
+    let mut rewarms = 0u32;
     let mut kb = [0u8; KEY_SIZE];
     let km = plan.keymap(size);
     let mut vrng = Rng::new(0x1A5);
@@ -3970,6 +3987,11 @@ fn lag_sweep(
         // store's files went to the device, in the burst and in the pass
         // apart, where `lagdev` has the group's whole count over the pass.
         let mf0 = if counting_store { lag_majflt() } else { [0; 3] };
+        // A burst follows the scans of the point before, or for an arm
+        // with no ordered scan the burst before (`RewarmAt`).
+        if rewarm_bursts && wrote > 0 {
+            rewarms += rewarm(e, arm, size, &km, plan)?;
+        }
         let cb = if wrote > 0 { counting.begin() } else { None };
         let burst_cpu0 = thread_cpu_us();
         let tw = Instant::now();
@@ -4271,7 +4293,7 @@ fn lag_sweep(
             eprintln!("lagdrops {arm} {pct} end {}", e.forms_drop_reasons());
         }
     }
-    Ok(())
+    Ok(rewarms)
 }
 
 /// With `SUPDB_LAG_COUNTERS`, the lines after a point's `lagmem`: the
@@ -5945,6 +5967,105 @@ impl Drop for FreshPages {
     }
 }
 
+/// Where the runner reads every arm's store through before a timed phase
+/// (`rewarm`): before each mix family, the phases whose predecessor
+/// differs by arm and whose cells move with it. An arm with no ordered
+/// scan runs neither the scan passes nor E nor the lag sweep's scans, so
+/// FASTER's first mix follows its threaded reads where every other arm's
+/// follows its threaded scans, and its scrambled family follows its D
+/// where theirs follows the threaded scans after the mixes. Three threads
+/// scanning the store a hundred times over push out of the last-level
+/// cache what scans never read, a point read's slot table among it, and
+/// the first touches of the mix after them wait on memory where the arm
+/// with no scans has its index in the cache (`bench/CLAUDE.md`, the pass
+/// an arm skips). A lag point's burst follows the scans of the point
+/// before, or for FASTER the burst before, and is not read through: the
+/// scanning arm's bursts read the same with or without it, and FASTER's
+/// read a half to two thirds faster after one, so there it would be a
+/// condition added and not one taken away. `SUPDB_REWARM` prices it,
+/// never set for a row: `none`, or the places to read through at,
+/// comma-separated, of `mixes`, `scrambled` and `lag`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RewarmAt {
+    mixes: bool,
+    scrambled: bool,
+    lag: bool,
+}
+
+impl RewarmAt {
+    fn from_env() -> RewarmAt {
+        RewarmAt::parse(std::env::var("SUPDB_REWARM").ok().as_deref())
+    }
+
+    /// The two families where the variable is unset, and the places it
+    /// names where it is set, so that `none` or an empty value names none.
+    fn parse(v: Option<&str>) -> RewarmAt {
+        match v {
+            None => RewarmAt {
+                mixes: true,
+                scrambled: true,
+                lag: false,
+            },
+            Some(v) => {
+                let has = |p: &str| v.split(',').any(|x| x.trim() == p);
+                RewarmAt {
+                    mixes: has("mixes"),
+                    scrambled: has("scrambled"),
+                    lag: has("lag"),
+                }
+            }
+        }
+    }
+}
+
+/// The seed of the read-through's keys (`rewarm`), apart from the read
+/// pass's and every mix's.
+const REWARM_SEED: u64 = 0x2E3A;
+
+/// Every arm's store read through outside every clock, the same for every
+/// arm: the read pass's count of point reads, each of a key drawn
+/// uniformly over the loaded set, each of which holds a value of the
+/// suite's size whatever the mixes before wrote over it -- a mix only
+/// replaces a loaded key's value and inserts above them -- so the bytes are
+/// held to that, as the threaded reads' are. What the phase after it meets
+/// is then the store a read pass has just been through, whatever ran
+/// before: the state an arm with no scans was always in before its mixes,
+/// its threaded reads being their predecessor, and one no replacement
+/// policy of the cache can keep from a scanning arm, since it reads the
+/// arm's own structures with the arm's own reads. A sweep of a buffer of
+/// no store's, twice the last-level cache, was the first form of the step
+/// and did not do it: read once a line at a time, the buffer did not
+/// displace the lines the reads before had reused, and the mix after the
+/// threaded scans waited on its slot table as before. One, the count
+/// `OnePass::rewarms` takes.
+fn rewarm(
+    e: &mut dyn Engine,
+    arm: &str,
+    size: u64,
+    km: &KeyMap,
+    plan: &Plan,
+) -> Result<u32, String> {
+    let reads = plan.divided(size);
+    let mut kb = [0u8; KEY_SIZE];
+    let mut g = KeyGen::new(KeyDist::Uniform, size, REWARM_SEED);
+    let mut bytes = 0u64;
+    phase_mark(arm, "rewarm", "start");
+    for _ in 0..reads {
+        km.key_into(g.next(), &mut kb);
+        bytes += e.get(&kb)? as u64;
+    }
+    phase_mark(arm, "rewarm", "end");
+    let want = reads * plan.value_size as u64;
+    if bytes != want {
+        return Err(format!(
+            "{arm} at {size}: the read-through before a phase read back {bytes} bytes \
+             over {reads} loaded keys of {} bytes each; a read over a different store is not one",
+            plan.value_size
+        ));
+    }
+    Ok(1)
+}
+
 /// The pool to prime for a rung of `size` keys (`PRIME_BYTES_PER_KEY`),
 /// and under a bound of `bound` bytes never more than an eighth of it:
 /// the prime's pages are charged to the group like every other, and a
@@ -7560,6 +7681,85 @@ mod tests {
             assert!(flat.contains(&name), "the pairing leaves out {name}");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Every arm's pass reads its store through before each mix family
+    /// (`RewarmAt`), two a pass, whether or not the arm scans -- the arm with
+    /// no ordered scan is the one whose predecessors differ -- and a pass of
+    /// neither family reads nothing through, the lag sweep's bursts
+    /// included; asked for them as well, the pass reads through before each
+    /// of the three bursts that write.
+    #[test]
+    fn a_pass_reads_its_store_through_before_each_phase_an_arm_reaches_by_another_road() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-rewarm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut plan = Plan::new(Scale::Quick, vec![], 30_000, 4);
+        let payload = Payload::new(plan.value_size, plan.compress, 0xE1);
+        plan.passes = Passes::parse("load,mixes,scan-mixed,mixes-scrambled,lag").unwrap();
+        #[allow(unused_mut)]
+        let mut arms = vec!["supdb", "lmdb-nosync"];
+        #[cfg(faster)]
+        arms.push("faster");
+        for arm in arms {
+            let one = one_pass(arm, &root.join(arm), 2_000, 1, &plan, &payload, None).unwrap();
+            assert_eq!(one.rewarms, 2, "{arm}: the two families");
+        }
+        plan.passes = Passes::parse("load,read,scan,scan-threaded,lag").unwrap();
+        let none = one_pass("supdb", &root.join("none"), 2_000, 1, &plan, &payload, None).unwrap();
+        assert_eq!(none.rewarms, 0, "no family");
+        let places = RewarmAt::parse(Some("mixes,scrambled,lag"));
+        assert!(places.lag);
+        // The lag sweep's bursts, read through where asked: those that write.
+        std::fs::create_dir_all(root.join("lag")).unwrap();
+        crate::engines::set_store_keys(2_000);
+        let mut e = crate::engines::open("supdb", &root.join("lag"), 1).unwrap();
+        load(e.as_mut(), 2_000, &plan, &payload, |i| i).unwrap();
+        let (mut scan_lag, mut burst_lag) = (Vec::new(), Vec::new());
+        let mut counting = Counting::new(None, &root.join("lag"), None).unwrap();
+        let n = lag_sweep(
+            e.as_mut(),
+            "supdb",
+            &root.join("lag"),
+            2_000,
+            20,
+            2_000 - plan.scan_len as u64,
+            &plan,
+            &payload,
+            &mut counting,
+            &mut scan_lag,
+            &mut burst_lag,
+            places.lag,
+        )
+        .unwrap();
+        assert_eq!(n, 3, "the bursts that write");
+        drop(e);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The places the variable names, and the two families where it is
+    /// unset.
+    #[test]
+    fn the_read_throughs_places_are_the_families_unless_named() {
+        let unset = RewarmAt::parse(None);
+        assert!(unset.mixes && unset.scrambled && !unset.lag);
+        for none in ["none", ""] {
+            assert_eq!(
+                RewarmAt::parse(Some(none)),
+                RewarmAt {
+                    mixes: false,
+                    scrambled: false,
+                    lag: false
+                }
+            );
+        }
+        assert_eq!(
+            RewarmAt::parse(Some("mixes, lag")),
+            RewarmAt {
+                mixes: true,
+                scrambled: false,
+                lag: true
+            }
+        );
     }
 
     /// The second family runs in a pass after the threaded scans on the

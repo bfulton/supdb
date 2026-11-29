@@ -1061,6 +1061,50 @@ control the row carries, and it is read when a cell and its pairing
 disagree; and a difference between a row and a pairing of the same two
 arms is the harness's until the row's shape is reproduced in the pairing.
 
+**A pass an arm skips.** A pairing of the held arm against FASTER at a
+hundred thousand keys read C at 1.09-1.23x FASTER's with the row's passes
+and at 0.86-0.93x with `scan-threaded` left out, in eight alternated
+sittings of thirty reps, both orders, every sitting the same way (`bench ab
+--arms supdb-heldnoframes,faster --size 100000 --reps 30 --passes
+load,read,read-threaded,scan[,scan-threaded],mixes`, at `55a6359`), and the
+gets took the same instructions either way, 28,485,756 under callgrind
+toggled on the arm's `get` over a whole pairing at thirty thousand keys.
+FASTER has no ordered scan, so it skips the scan passes, E, `scan-mixed`
+and the lag sweep's scans, and every pass after one of those follows
+something else for it: its first mix its threaded reads, its scrambled
+family its D. The probe that reads its arms by turns in one process said
+what the threaded scans leave (`examples/point_ops.rs`,
+`POINT_OPS_SCAN_THREADS=3`, one round, the first touches): FASTER's first
+reads beside a store three threads had scanned went from 108-230 ns to
+152-298, its index pushed out of the last-level cache by scans that never
+read it. Cut to C's windows on the writer's thread, a profile put the whole
+excess on one instruction, the wait on the partition's slot-table load,
+2,952 samples against 1,484, the record's load beside it unchanged: the
+scans re-read the records a hundred times and never the slots. The first
+step was a sweep before each mix family of a buffer twice the cache, read a
+line at a time on a thread a CPU, and it moved FASTER's scrambled C and not
+the held arm's C, which read 5.95-5.99 million a second after the threaded
+scans and 7.06-7.34 without them with the sweep in both: read once, the
+buffer did not displace lines the reads before had reused, and the cache's
+replacement policy is not the runner's to know. What every arm's mixes
+begin on now is the store read through by the arm's own reads, the read
+pass's count, outside the clock and before each family (`run::rewarm`),
+which is what FASTER's mixes always began on; the held arm's C read
+1.25-1.33x and FASTER's 1.02-1.11x with it, alternated in both orders, the
+cells before it 0.91-1.13x (DESIGN.md, the pass an arm skips). The lag
+bursts were priced the same way and kept out: the held arm's bursts read
+the same with the read-through and FASTER's a half to two thirds faster,
+so there the step would have been a condition of its own. The threaded
+mixes needed none, their store loaded fresh before them for every arm. The
+rules: a pass an arm cannot run makes the pass after it a different
+machine for that arm, so every timed phase whose predecessor differs by arm
+is listed and priced for the step, and a step goes where a cell moves
+with it and no further; a step that makes the machine one state is the
+arm's own work where the state is the arm's own memory, since a buffer of
+no store's leaves what the cache's policy keeps; and a cell whose two
+pass lists disagree is read by the instruction that took the difference
+before a mechanism is named for it.
+
 **One profile, two builds.** The engine's Rust and the comparators' C and
 C++ were compiled under one release profile, which was taken for one build,
 and the comparators' objects said otherwise (GCC records what it was handed

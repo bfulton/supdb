@@ -116,6 +116,42 @@ which is the price the loads then pay. The scan floor's file fits in memory at `
 and is served from the page cache after its first walk, which is also what a
 store that fits in memory sees; at `full` neither fits.
 
+A pass an arm skips leaves the next pass a different machine for that
+arm. FASTER has no ordered scan and runs neither scan pass, nor E, nor
+`scan-mixed`, nor the lag sweep's scans, so its first mix follows its
+threaded reads where every other arm's follows its threaded scans, its
+scrambled family follows its D where theirs follows `scan-mixed`, and
+its lag bursts follow its own bursts where theirs follow their scans.
+Three threads scanning a store a hundred times over push out of the
+last-level cache what scans never read, a point read's slot table among
+it, and the C after them waited on memory where FASTER's C found its
+index in the cache. So before each mix family the runner reads every
+arm's store through, outside the clock (`run::rewarm`): the read pass's
+count of point reads, each of a key drawn uniformly over the loaded set,
+the bytes held to a value of the suite's size each, as the threaded
+reads' are. Every arm's mixes then begin on a store a read pass has just
+been through, the state the arm with no scans always began them in, and
+reached by the arm's own reads, so no replacement policy of the cache
+can keep it from a scanning arm; a sweep of a buffer twice the
+last-level cache, the first form of the step, read once a line at a
+time, did not displace what the reads before had reused, and the C after
+the threaded scans waited on its slot table as before. The lag bursts
+are not read through: a scanning arm's bursts read the same with or
+without it and FASTER's a half to two thirds faster after one, a
+condition the step would add and not one it takes away. The threaded
+mixes run on a store of their own, which every arm loads before them,
+so their predecessor is the same for every arm already. Priced by
+alternated runs with and without it at a hundred thousand keys, both
+orders, two rounds, the cells before the first read-through as the
+control, 0.91-1.13x of themselves (`SUPDB_REWARM=none` against
+`SUPDB_REWARM=mixes,scrambled,lag`, `bench ab --arms
+supdb-heldnoframes,faster --size 100000 --reps 30`): the scanning arm's
+first C read 1.25-1.33x and its scrambled C 1.22-1.40x, FASTER's 1.02-1.11x
+and 0.96-1.16x, the scanning arm's B, D and scrambled B 1.03-1.22x, and
+the rest of both families within the control's spread. The first row with the
+read-through is a definition step for the mixes, banked on its controls
+(`bench/CLAUDE.md`, the pass an arm skips).
+
 A bounded row (`ooc`, below) carries two floors more, the seek floors,
 and five counts beside every timed phase of every arm. The counts are
 per operation of the phase, read before its first operation and after
