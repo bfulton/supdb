@@ -365,3 +365,15 @@ That helper now carries the same `cfg`, and on that commit `lint` is green
 and the pager's unit tests pass under `checked`, where the attribute
 changes nothing. The fuzz past the gate's ranges is in the next section.
 `sh scripts/cost.sh` was not run (the coordinator counts).
+
+## Fuzz past the gate's ranges
+
+At `0312a88`, `TMPDIR` of its own, each
+`ZFUZZ_FROM=24 ZFUZZ_TO=1024 cargo test --profile checked --test fuzz fuzz_range -- --exact`:
+
+- `ZFUZZ_CIPHER=1`: ok, 299 s.
+- `ZFUZZ_CIPHER=1 ZFUZZ_ZPAGES=1`: ok, 294 s. Form files are built under
+  the cipher here, and the range itself fails where no read went through a
+  form file (`zreads > 0`), so the builder's holds, and the idle-class
+  check at each, were exercised.
+- `ZFUZZ_ONEFILE=1`: ok, 201 s.
