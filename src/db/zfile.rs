@@ -6545,6 +6545,9 @@ pub(super) struct ZEvents {
     pub sampled: AtomicU64,
     pub sample_declined: AtomicU64,
     pub sample_us: AtomicU64,
+    /// The sampler's jobs taken in by the tick (`Maint::z_sample_collect`),
+    /// whatever came of them: `samples` less this is the job in flight.
+    pub samples_collected: AtomicU64,
     /// Readings refreshed from the last sample's costs and a count of the
     /// form files on disk, in place of a sample (`Maint::z_sample_refresh`).
     pub sample_refreshed: AtomicU64,
