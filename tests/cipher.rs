@@ -2926,3 +2926,45 @@ fn a_refused_second_open_leaves_the_markers_temp_name_and_the_open_after_clears_
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A checkpoint of a store under a cipher is refused, by its words and
+/// before anything moves: the store is not flushed for it -- what it held
+/// unsealed it holds still -- its files are as they were, and the
+/// destination is not made.
+#[test]
+fn a_checkpoint_under_a_cipher_is_refused_and_nothing_changes() {
+    let d = scratch("checkpoint");
+    let dest = std::env::temp_dir().join(format!(
+        "supdb-next-cipher-checkpoint-dest-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dest);
+    let mut db = Db::create(&d, under(31)).unwrap();
+    fill(&mut db, 3_000);
+    holds(&db, 3_000);
+    db.put(b"unsealed", b"held");
+    db.commit().unwrap();
+    let unsealed = db.unsealed_keys();
+    assert!(unsealed > 0, "the premise: a key the log holds unsealed");
+    let before = names(&d);
+    let e = db.checkpoint(&dest).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{e}");
+    assert!(
+        e.to_string()
+            .contains("a checkpoint is of a store in the clear"),
+        "{e}"
+    );
+    assert!(dest.symlink_metadata().is_err(), "the destination was made");
+    assert_eq!(
+        db.unsealed_keys(),
+        unsealed,
+        "the refusal flushed the store"
+    );
+    assert_eq!(names(&d), before, "the store's files moved");
+    let mut got: Vec<Vec<u8>> = Vec::new();
+    db.read_all(b"unsealed", vf(&mut |x| got.push(x.to_vec())))
+        .unwrap();
+    assert_eq!(got, [b"held".to_vec()]);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}

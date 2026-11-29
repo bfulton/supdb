@@ -49,12 +49,10 @@ fn buffered() -> Options {
 }
 
 /// The options of a store whose files a test cuts after its crash: the
-/// compact form off. `Db::crash` leaves a store's threads running, and
-/// under the stride switch (`SUPDB_TEST_STRIDE`) a form file's build reads
-/// a landed segment through a mapping, so a segment cut under it ends the
-/// binary in a SIGBUS -- once in a gate's stride group, in none of ten
-/// runs of the binary or thirty-six of its tests alone, the shape the
-/// `db` tests' tears were given the same answer for.
+/// compact form off, so that under the stride switch (`SUPDB_TEST_STRIDE`)
+/// no form file is built over the segments the test cuts. `Db::crash`
+/// returns once no thread of the store touches its files, so none reads
+/// a file while it is cut.
 fn torn(o: Options) -> Options {
     Options {
         zpages: supdb::ZPages::Off,
@@ -63,9 +61,7 @@ fn torn(o: Options) -> Options {
 }
 
 /// The options of a store that is read and then stopped as a crash stops
-/// it: its segment work inline, since `Db::crash` leaves a store's threads
-/// running, and a thread that shapes what the reads touched would go on
-/// publishing beside the store opened next.
+/// it: its segment work inline, on the writer's thread.
 fn inline(o: Options) -> Options {
     Options {
         publish_in_background: false,
