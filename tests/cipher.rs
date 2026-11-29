@@ -494,6 +494,12 @@ fn tiny(n: u8) -> Options {
 /// store is dropped. What the store held after each commit, as a digest:
 /// every state it ever acknowledged.
 fn with_a_history(dir: &Path, n: u8) -> Vec<u64> {
+    with_a_history_and_its_log(dir, n).0
+}
+
+/// `with_a_history`, and the live log file's name and how far its records
+/// run, which a recycled file's last life may lie past.
+fn with_a_history_and_its_log(dir: &Path, n: u8) -> (Vec<u64>, String, u64) {
     let mut db = Db::create(dir, tiny(n)).unwrap();
     let mut model = BTreeMap::new();
     let mut history = vec![digest_of_model(&model)];
@@ -515,8 +521,10 @@ fn with_a_history(dir: &Path, n: u8) -> Vec<u64> {
         commit(&mut db, c, 2);
     }
     assert_eq!(digest_of(&db), *history.last().unwrap());
+    let (live, _, written) = db.wal_durable();
+    let live = live.file_name().unwrap().to_string_lossy().into_owned();
     drop(db);
-    history
+    (history, live, written)
 }
 
 /// The plaintext a directory's files hold under their envelopes: what a
@@ -913,16 +921,22 @@ fn builders_build_through_a_small_cache(
 /// walked, and each of the four outcomes has to occur: a store refused at
 /// its open, a store that refuses to be read, a store that lost its log's
 /// tail, and a store whole where the byte was in a file nothing durable
-/// rests on.
+/// rests on. A log loses its tail only where the byte is in its last
+/// record, with nothing whole behind it: a record with a whole one behind
+/// it is damage, and refused (`Wal::replay`). So the live log's last
+/// record's last byte is walked beside the steps.
 #[test]
 fn a_changed_byte_is_refused_or_is_where_the_log_ends() {
     let dir = scratch("tamper");
-    let history = with_a_history(&dir, 3);
+    let (history, live, written) = with_a_history_and_its_log(&dir, 3);
     let pristine = snapshot(&dir);
     let (mut refused, mut unread, mut earlier, mut whole) = (0, 0, 0, 0);
     for (name, bytes) in &pristine {
         let stride = (bytes.len() / 24).max(1);
         let mut ats: Vec<usize> = (0..bytes.len()).step_by(stride).collect();
+        if *name == live {
+            ats.push(written as usize - 1);
+        }
         if name == "store.one" {
             // The data file of a store kept in one: every envelope behind
             // a head of a megabyte, so most of two dozen steps over the
