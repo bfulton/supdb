@@ -11996,7 +11996,10 @@ impl Seg {
                 ..Default::default()
             },
         )
-        .map_err(|e| err(&format!("segment {name}: {e}")))?;
+        // Of its kind: a segment refused as a newer writer's
+        // (`ErrorKind::Unsupported`, its superblock's flags) is not one
+        // refused as damaged.
+        .map_err(|e| std::io::Error::new(e.kind(), format!("segment {name}: {e}")))?;
         if random {
             blob.advise_random();
         } else {
@@ -12018,7 +12021,7 @@ impl Seg {
             .unwrap_or(file_len / DATA_PER_FILE.1 * DATA_PER_FILE.0);
         let oname = Db::ord_name_for(name).ok_or_else(|| err("segment name is malformed"))?;
         let (mut ord, ord_rebuilt) = Seg::open_ord(dir, name, &oname, &blob)
-            .map_err(|e| err(&format!("segment {name}: {e}")))?;
+            .map_err(|e| std::io::Error::new(e.kind(), format!("segment {name}: {e}")))?;
         // The common prefix, once, off the first key, so a seek's prefix
         // check reads no record.
         let mut key0_len = 0u32;
@@ -38934,9 +38937,10 @@ impl Db {
         // Only the newest slot's pending names are in doubt: the slot
         // before it was written by a publish that waited for that seal's
         // durable landing.
-        let skipped = slots
-            .first()
-            .is_some_and(|m| !m.pending.is_empty() && !Db::pending_whole(dir, &opts, &m.pending));
+        let skipped = match slots.first() {
+            Some(m) if !m.pending.is_empty() => !Db::pending_whole(dir, &opts, &m.pending)?,
+            _ => false,
+        };
         if skipped {
             slots.remove(0);
         }
@@ -40569,22 +40573,41 @@ impl Db {
     /// and key section's checksum row at the open, and every block's
     /// checksum over a walk of every record (`Options::manifest_pending`).
     /// A name that is not there, or a segment that is not whole, is a seal
-    /// whose fsync a crash cut short.
-    fn pending_whole(dir: &Path, opts: &Options, names: &[String]) -> bool {
-        // Without block checksums a torn block reads as its bytes: nothing
-        // here can tell it from a whole one, so nothing pending is trusted
-        // and the WAL, kept for this, replays.
-        if !opts.segment.checksums {
-            return false;
-        }
-        names.iter().all(|name| {
-            let Ok(seg) = Seg::open(dir, name, false, false, true, true) else {
-                return false;
+    /// whose fsync a crash cut short. A segment of flags this release does
+    /// not know is a newer release's, and refuses the store
+    /// (`ErrorKind::Unsupported`); an unnamed one of such flags is swept as
+    /// any unnamed segment is (`unnamed_refusals`), its records in the log
+    /// or in the segments a slot names.
+    fn pending_whole(dir: &Path, opts: &Options, names: &[String]) -> Result<bool> {
+        let mut whole = true;
+        for name in names {
+            let seg = match Seg::open(dir, name, false, false, true, true) {
+                Ok(seg) => seg,
+                // A segment a newer writer made, of flags this reader does
+                // not know: not a torn seal, and not this release's to
+                // sweep. The store is refused before anything is removed.
+                Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                    return Err(std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "refused: the newest manifest slot names {name} pending, a segment \
+                             a newer release wrote: {e}; nothing was removed"
+                        ),
+                    ));
+                }
+                Err(_) => {
+                    whole = false;
+                    continue;
+                }
             };
-            // Nor a segment that says its blocks carry none, which a store
-            // opened with checksums on finds where it was written off.
-            if !seg.raw().block_checksums() {
-                return false;
+            // Without block checksums a torn block reads as its bytes:
+            // nothing here can tell it from a whole one, so nothing pending
+            // is trusted and the WAL, kept for this, replays; nor a segment
+            // that says its blocks carry none, which a store opened with
+            // checksums on finds where it was written off.
+            if !opts.segment.checksums || !seg.raw().block_checksums() {
+                whole = false;
+                continue;
             }
             // The walk reads every value through its block's checksum; the
             // limit is a bound the walk never reaches, well under the
@@ -40592,10 +40615,12 @@ impl Db {
             // segments the whole walk refuses: refused, every pending slot
             // read as torn and the slot before it, whose log the pending
             // slot's landing had retired, taken for the store.
-            seg.raw()
+            whole &= seg
+                .raw()
                 .scan_either(0, u32::MAX as usize, &mut |_, _| {})
-                .is_ok()
-        })
+                .is_ok();
+        }
+        Ok(whole)
     }
 
     /// The name of the empty file that says a piece holds the sequence
