@@ -56966,6 +56966,17 @@ impl Maint {
                 self.z_footprint(),
             )
         };
+        // The partitions changed since the last step (a landing, a
+        // promotion, a form attached or retired): the coding's pick taken
+        // again against them as they now stand (`Maint::z_repick`). A
+        // merge's plan takes it against the partitions before the merge,
+        // and the records the merge folds in from its pieces count only
+        // once its outputs are partitions: a store doubled by a merge's
+        // pieces had every output built raw-tailed at its finish, and no
+        // build's plan came after the landing to take the pick back.
+        if generation != self.z_handed_gen {
+            self.z_repick();
+        }
         // A reading the selector would drop at this generation -- one just
         // collected at another, or the one it holds -- or one that refused
         // the attach for want of files a landing has since put on disk, is
