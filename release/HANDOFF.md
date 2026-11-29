@@ -23,22 +23,19 @@ Paste this into a new session:
 > delete branches or close PRs: Bright does those. Read first, in order:
 > `release/HANDOFF.md` (this file), `release/STATUS.md` and
 > `release/phase1.md`, and the repo's `CLAUDE.md` and `bench/CLAUDE.md`,
-> which are authoritative. Round 6 (the rounds table below) is the last
-> verdict: all green but one known flake, I7. Next, in order: (1) finish
-> I7 (`release/findings/flake-hunt-1.md`: force its phase by holding the
-> landing at its swap, then apply `look-landing.diff` with a mutant);
-> (2) merge track D's head
-> `5fd49ec` (PR26 and PR27 gated; PR28 and PR29 as patches) with every hunk
-> held to the three checks below, then a round
-> (`sh release/tools/round.sh <worktree> <base> <logdir>`); (3) finish phase 1 from the hand-off files: PR18
+> which are authoritative. I7 is fixed (`aeca7b4`) and track D's head is
+> merged (`386db9e`); round 7 on that merge is the next verdict (the rounds
+> table below). Next, in order: (1) round 7's verdicts read
+> (`sh release/tools/round.sh <worktree> aeca7b4 <logdir>` if it did not
+> finish); (2) finish phase 1 from the hand-off files: PR18
 > (`release/handoff/p1-c.md`), PR19 (`release/handoff/p1-a-pr19/`), PR28 and
 > PR29 (`release/handoff/p1-d-pr28-29/`, `release/handoff/p1-d.md`),
 > PR30, and the spill pass on the merged tree, counted against C0;
-> (4) every flake to a proven cause (Bright: "track down completely any
+> (3) every flake to a proven cause (Bright: "track down completely any
 > flakiness": a forced phase, a fix, a mutant, never a retry or a wider
 > margin), the open ones with their next steps in
 > `release/findings/flakes.md`, `flake-hunt-1.md` and `flake-hunt-2.md`;
-> (5) then phases 2 to 7 below. Working with Bright: no in-the-weeds
+> (4) then phases 2 to 7 below. Working with Bright: no in-the-weeds
 > process questions (take the default), short statuses every so often
 > with times in US Eastern, and one pull request in all.
 
@@ -69,6 +66,7 @@ Rounds run on the merged tree (`release/tools/round.sh`):
 | 6 | `e3e98aaa` (tracks A, C and D's groups to PR8, PR17 and PR25; both hunts' fixes) | all green but stride, red on one test only: I7 (`tests/settle.rs` `a_look_that_lands_inside_a_freeze_asks_the_upkeep_to_give_nothing_up`, candidate fix `release/findings/flake-hunt-1/look-landing.diff`, not applied) | every probe's total down against round 5 (read −30, read_z −40, scan −133, scan_z −275, scan_long_z −5,419, merge −62, land −28, seal −18, work −12 an op); the functions flagged are each track's read: inlining that moved (`ZFile::open_group_with`, `Reader::pwalk_seek`, `ZCursor::stride_seek`, `SegmentWriter::end_with`, `seal_probe::seal`), block layout (`Db::finish_hand`), and the carried spills (`Reader::sync_log`, `seal_table`'s closure, `append_pinned`) | green |
 | 5 | `0e0ec88d` (track B's PR10 to PR12 and PR20) | all green | red only by track B's known reads: `Reader::build_over` +0.33 (padding), `work_probe::main` +0.17, `BuildCtx::overlay_all` +0.05 (inlining), and `Reader::patch_block` +0.38 an op (carried: `splice_run` inlined); scans down 27 to 112 an op | green |
 | 4 | `68c68ad0` | all green; holds track C's fix to PR14 (`607ed7d0`: removing a flag from `Db::z_attach`'s positional tuple shifted the raw-drop test onto the decode timer's slot, so a store with `zpages_drop_raw` off dropped anyway; now a named struct and a test) and the six hostile-input fixes | red by the hostile-input fixes' checks: `Db::append_batch` +13.8 an op (probes +4.8), `merge_walk::main` +2.0, `SegmentWriter::end_with` +1.0, the open path's few hundred over the run; and `compact_run` +13.5 an op on `merge`, read by instruction as inlining that moved (the k-way walk laid out again around `end_with`, which took `key_hash` and `BigVec::push` in), with the `merge` probe's total down 21 an op once the 4 GiB cut lands | green |
+| 7 | `386db9e` (I7's fix `aeca7b4`; track D's PR26 and PR27, merged with the three checks by `release/tools/merge3.py`) | running | against `aeca7b4` | |
 
 ## Branches still to merge
 
@@ -89,17 +87,27 @@ that remain are ours + theirs - base; the delimiter balance changes by the
 sum of the two sides' changes; each file's line count matches outside the
 hunks resolved by hand. `62ad4f9c` was made so; `72f77695` and `0d6a3309`
 were not; re-checked with the three checks (`603f2034`), they hold no stray.
+`release/tools/merge3.py BASE OURS THEIRS GITFILE OUT [--hand-dir DIR]`
+makes such a merge from each side's own edit script (`git diff
+--histogram` against the base), applies the edits that do not overlap,
+slides an overlapping removal along its run of equal lines, and prints
+the three checks; an overlap left is a conflict, resolved by hand into
+`DIR/N`. Git's own clean text is not trusted: in track D's merge its
+diff took ours' `create_walkeep` for a move and kept, as clean, the
+function theirs removed (`386db9e`). And a count file both sides edited
+alike is read again: both lowered `door.txt`'s thread count to 107 for
+their own removals, and the merged tree holds 105.
 
 | branch | what | state | hand-off |
 |---|---|---|---|
 | `claude/supdb-pretag-p1-a` | PR5 to PR8, PR19 | stopped, session archived. PR5 and PR6 merged (`fdeeb878`); PR7 and PR8 merged (`603f2034`); PR19 written and **not gated**, kept as four patch files in `release/handoff/p1-a-pr19/` (`git am`, gate, count, then take the patches out) | `release/handoff/p1-a.md` |
 | `claude/supdb-pretag-p1-b` | PR9 to PR12, PR20, PR21 | done, session archived; all merged (`0e0ec88d`, `e109b2b8`) | `release/handoff/p1-b.md` |
 | `claude/supdb-pretag-p1-c` | PR13 to PR18 | stopped, session archived. PR13 and PR14 merged; PR15 to PR17 merged (`603f2034`); PR18 not started, its steps in the hand-off file | `release/handoff/p1-c.md` |
-| `claude/supdb-pretag-p1-d` | PR22 to PR29 | stopped, session archived, head `5fd49ec`. PR22 to PR25 merged (`603f2034`); **PR26 (`c881215`) and PR27 (`1f93efc`) gated and counted on the branch, not yet merged** (a trial merge onto the working branch conflicts in `bench/src/engines.rs` 68 hunks, `src/db.rs` 3, `bench/DESIGN.md` 1: hold each to the three checks above, then a round); PR28 and PR29 written and **not gated**, four patch files in `release/handoff/p1-d-pr28-29/` on top of `1f93efc` | `release/handoff/p1-d.md` |
+| `claude/supdb-pretag-p1-d` | PR22 to PR29 | stopped, session archived, head `5fd49ec`. PR22 to PR25 merged (`603f2034`); PR26 (`c881215`) and PR27 (`1f93efc`) merged at `386db9e`, held to the three checks (round 7); PR28 and PR29 written and **not gated**, four patch files in `release/handoff/p1-d-pr28-29/` on top of `1f93efc`: they apply cleanly there (`git am` on `5fd49ec`), and that branch is merged with `merge3.py`, not the patches applied to the merged tree, which refuse | `release/handoff/p1-d.md` |
 | `claude/supdb-pretag-hostile-fixes` | the six highs of `release/findings/hostile-input.md` and `unsafe.md`, and a key's values past 4 GiB in total | done and merged at `68c68ad0` and `f9f267e8` (the writer cuts a run past an extent's 32-bit length into several extents; the real case of 66 appends of 64 MiB answers `Ok` through flush, close, reopen and `read_all`): gate green twice, fuzz past the ranges green; the browser reader opens all 14,364 crafted cases with no trap and no misread; the wasm module grows to 133,566 bytes (cap 131,556 at C0: the reason is the new refusals' checks and their messages); the count is red by those checks on the write and open paths, read paths unmoved | `release/handoff/hostile-fixes.md` |
 | `claude/supdb-pretag-flakes` | the known flakes | stopped, session archived, all merged (`586864a3`). Five fixed in their tests; the pager's placeholder debt fixed in the engine (`58810f2`). Open, each with its exact next step in the file: the cipher cache's adoption overshoot (direction chosen: bound the backed bytes, `peak_backed`, a give-back at `Paged::back`; not written), the builders' rest test, `cipher_looks` close test (reproduces under qemu; no bytes counted without a chunk; next, catch a wait that stands 3 s), `a_reads_rest_waits_for_a_cache_another_reader_holds` | `release/findings/flakes.md` |
 | `claude/supdb-pretag-flake-settle` | the settle copy's abandon | done and merged (`64ee887b`, `f79beb25`): a writer's freeze judged the upkeep by a position read before its publish; `keeps_short` reads the kept list, then the position, at all three sites; the seam `Db::look_inside_a_freeze`; the mutant red; the gate green twice on `4485fca`. The read-order test `cb7a9f9c` was merged before its own count and gates finished (the session was archived mid-check), so its first verdicts are the round's | `release/findings/flake-settle.md` |
-| `claude/supdb-pretag-flake-hunt-1` | `test` and `stride` loops, CI history | fixes to `9f0ed45c` merged (`5862b46e`): the upkeep carry test, forced 4 of 4 by the seam `Reader::upkeep_passes_begun`; the crash's hold seam (`ecaea0a9`, `Life::held_while`) pending its gate and push; the frozen-room watchdog (I3, at C0's code too) and I5 open | `release/findings/flake-hunt-1.md` |
+| `claude/supdb-pretag-flake-hunt-1` | `test` and `stride` loops, CI history | fixes to `9f0ed45c` merged (`5862b46e`): the upkeep carry test, forced 4 of 4 by the seam `Reader::upkeep_passes_begun`; the crash's hold seam (`ecaea0a9`, `Life::held_while`) pending its gate and push; the frozen-room watchdog (I3, at C0's code too) and I5 open. I7 fixed at `aeca7b4`: the cause the hunt named (the first round's landing) is refuted by a probe of every lend, pass and swap; the second round's own freeze published before its pass pinned, and the pass was skipped. Forced both ways, three mutants red, `look-landing.diff` red under the forced phase and not applied; unforced 270 of 270 whole runs against 3 of 36 | `release/findings/flake-hunt-1.md` |
 | `claude/supdb-pretag-flake-hunt-2` | `onefile`, lib, suite, fuzz, environment premises | fixes to `f44fdb03` merged (`e491f42c`): the dead-name sweep in two zpages tests, the five durable tests on tmpfs, the settle-ahead cache test, the shared table's late reader; the 4-busy loop and the premise runs in progress | `release/findings/flake-hunt-2.md` |
 | `release-measure` | the baseline at C0 | stopped, session archived; hand-off in `measure/LOG.md` on that branch (`5b20f0b`). Banked, 2.10GHz class: quick numbered, enc quick, ooc 1.25 GiB numbered, ooc 1 GiB numbered, ooc 1.25 GiB ids. Banked, 2.30GHz class: quick numbered (the bridge), the noise floor in core and bounded (tables), full numbered, full ids. Not run: ooc 1 GiB ids on 2.30GHz (cut in rep 2 of 3M; ledger copied to `measure/rows/inflight/20261129T001828Z-b3a043d`, resume with `sh scripts/ooc.sh 1073741824 --resume <that ledger>` on a 2.30GHz host, from C0's binaries), and the floor band (its table reader is not written) | `measure/LOG.md` on `release-measure` |
 
