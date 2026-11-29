@@ -51,8 +51,12 @@ fn main() {
     let pieces: usize = args.get(2).and_then(|a| a.parse().ok()).unwrap_or(14);
     let rounds: usize = args.get(3).and_then(|a| a.parse().ok()).unwrap_or(3);
     let tmp = std::env::var_os("TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
-    let base = tmp.join(format!("merge-walk-base-{}", std::process::id()));
-    let trial = tmp.join(format!("merge-walk-trial-{}", std::process::id()));
+    // The process id at a fixed width: the store's path is in strings the
+    // engine allocates and copies, and an id one digit longer moved the
+    // allocator's count by a sixth under the cost job's count of one source
+    // (scripts/cost.sh, the probes' toggles).
+    let base = tmp.join(format!("merge-walk-base-{:010}", std::process::id()));
+    let trial = tmp.join(format!("merge-walk-trial-{:010}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     {
         // No merge while the pieces are made.

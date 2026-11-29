@@ -44,7 +44,11 @@ fn main() {
         inline_max: Options::default().inline_bytes,
         ..SegmentWrite::default()
     };
-    let dir = std::env::temp_dir().join(format!("supdb-sealprobe-{}", std::process::id()));
+    // The process id at a fixed width: the store's path is in strings the
+    // engine allocates and copies, and an id one digit longer moved the
+    // allocator's count by a sixth under the cost job's count of one source
+    // (scripts/cost.sh, the probes' toggles).
+    let dir = std::env::temp_dir().join(format!("supdb-sealprobe-{:010}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     for round in 0..rounds {

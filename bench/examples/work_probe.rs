@@ -32,7 +32,11 @@ fn main() {
         .nth(1)
         .and_then(|a| a.parse().ok())
         .unwrap_or(100_000);
-    let dir = std::env::temp_dir().join(format!("supdb-work-probe-{}", std::process::id()));
+    // The process id at a fixed width: the store's path is in strings the
+    // engine allocates and copies, and an id one digit longer moved the
+    // allocator's count by a sixth under the cost job's count of one source
+    // (scripts/cost.sh, the probes' toggles).
+    let dir = std::env::temp_dir().join(format!("supdb-work-probe-{:010}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     // Seals, a partitioning and merges at this size: a megabyte a seal
     // and a partition, two pieces a merge. With `whole` as the second
