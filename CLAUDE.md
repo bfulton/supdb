@@ -9,6 +9,13 @@ holds the open work, and `docs/engine.md` the design and its measurements.
 The incident behind each rule is in this file as it stood at `e40d6283`. A
 pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
 
+## Reporting
+
+- While long work runs, send a status when something lands and about every
+  half hour: the time in US Eastern first, read off the clock, then three
+  or four short bullets: what finished and its verdict, what is running,
+  what is waited on.
+
 ## Writing
 
 - Cite a measurement as the command that reproduces it at the commit it ran
