@@ -20,7 +20,7 @@ use supdb::{
 };
 
 mod common;
-use common::{kv, log_stream, log_unstream, seg_names, vf, Gcm};
+use common::{kv, seg_names, vf, Gcm};
 
 /// The options the tests here build on: the default, and the store kept in
 /// one file under the switch (`common::one_file_switch`), so that the
@@ -15665,7 +15665,7 @@ fn a_sealed_log_with_a_covered_record_changed_reads_past_it() {
     // The sealed header, then forty records of one batch each, in the
     // log's stream (`log_stream`: the page headers taken out).
     let (head, record) = (76, 4 + 12 + 167 + 16);
-    let (mut stream, _) = log_stream(&pristine);
+    let (mut stream, _) = common::log_stream(&pristine);
     assert_eq!(
         stream.len(),
         head + 40 * record,
@@ -15673,7 +15673,7 @@ fn a_sealed_log_with_a_covered_record_changed_reads_past_it() {
     );
     // A byte of the sixth record's ciphertext: covered by the seal.
     stream[head + 5 * record + 40] ^= 1;
-    std::fs::write(&log, log_unstream(&pristine, &stream)).unwrap();
+    std::fs::write(&log, common::log_unstream(&pristine, &stream)).unwrap();
     let db = Db::open(&d, opts.clone()).expect("a sealed log read past a covered record");
     holds_the_first(&db, 40, "all forty, past the changed record");
     drop(db);
@@ -15693,13 +15693,13 @@ fn a_sealed_log_with_a_covered_record_changed_reads_past_it() {
     // In the log's last page, which no header names past it: the
     // contract's limit, read as the log's end.
     let file = std::fs::read(&log).unwrap();
-    let (mut stream, at) = log_stream(&file);
+    let (mut stream, at) = common::log_stream(&file);
     assert!(
         at[head + 29 * record + 40] >= file.len() - file.len() % 4096,
         "premise: the thirtieth record's byte is in the last page"
     );
     stream[head + 29 * record + 40] ^= 1;
-    std::fs::write(&log, log_unstream(&file, &stream)).unwrap();
+    std::fs::write(&log, common::log_unstream(&file, &stream)).unwrap();
     let db = Db::open(&d, opts.clone()).expect("a sealed log reads to the batch before");
     holds_the_first(&db, 29, "to the changed record");
     drop(db);
@@ -16122,8 +16122,8 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
         let since_open = if i32_ >= resume_at { i32_ - resume_at } else { i32_ };
         match policy {
             CutPolicy::Always => ack = i + 1,
-            CutPolicy::EveryN(k) if (since_open + 1) % k == 0 => ack = i + 1,
-            CutPolicy::Explicit(k) if (i32_ + 1) % k == 0 => {
+            CutPolicy::EveryN(k) if (since_open + 1).is_multiple_of(k) => ack = i + 1,
+            CutPolicy::Explicit(k) if (i32_ + 1).is_multiple_of(k) => {
                 db.sync().unwrap();
                 ack = i + 1;
             }

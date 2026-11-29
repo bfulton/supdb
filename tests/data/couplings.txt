@@ -207,15 +207,17 @@ src/db.rs	Wal::begin	vault::LogCipher	code	1	S6	log_begin under vault::under
 src/db.rs	Wal::begin	vault::under	code	1	S6	log_begin under vault::under
 src/db.rs	Wal::chain	sealed log/manifest	code	1	S6	under a cipher the header is written whole as chained, its key wrapped as of that kind (LogCipher::chained)
 src/db.rs	Wal::chain	vault::real	code	1	S6	the log's pass-by-name surfaced in the engine (check 2.3)
+src/db.rs	Wal::durable_named	sealed log/manifest	code	1	S6	the page headers of a sealed log begin past its sealed header
 src/db.rs	Wal::open_append	sealed log/manifest	code	2	S6	sealed header read
 src/db.rs	Wal::open_append	vault::under	code	1	S6	sealed header read
-src/db.rs	Wal::replay	sealed log/manifest	code	3	S6	open_records
+src/db.rs	Wal::replay	sealed log/manifest	code	5	S6	open_records; a paged sealed file read back as its stream behind its sealed header (wal_unlay, wal_file_end)
 src/db.rs	Wal::replay	vault::under	code	1	S6	open_records
 src/db.rs	Wal::sealed	cipher	code	1	S6	log_resume
 src/db.rs	Wal::sealed	sealed log/manifest	code	3	S6	log_resume
 src/db.rs	Wal::sealed	vault::LogCipher	code	1	S6	log_resume
 src/db.rs	Wal::sealed	vault::Vault	code	1	S6	log_resume
 src/db.rs	Wal::write_sealed	sealed log/manifest	code	1	S6	enc.seal_into, split out of Wal::write
+src/db.rs	a_stream_laid_in_pages_reads_back_and_maps_both_ways	sealed log/manifest	test	1	stays	the layout held behind a sealed header as behind a plain one
 src/db.rs	a_census_window_is_given_up_when_the_gate_returns_raw_under_a_cipher	cipher	test	5	stays	cipher_looks: a census window opened under the census gate and given up when the gate returns raw, in the clear and under a cipher, where every read starts out of line for the cipher's looks
 src/db.rs	a_census_window_is_given_up_when_the_gate_returns_raw_under_a_cipher	crypt	test	3	stays	cipher_looks: a census window opened under the census gate and given up when the gate returns raw, in the clear and under a cipher, where every read starts out of line for the cipher's looks
 src/db.rs	a_census_window_is_given_up_when_the_gate_returns_raw_under_a_cipher	vault::tests	test	1	stays	cipher_looks: a census window opened under the census gate and given up when the gate returns raw, in the clear and under a cipher, where every read starts out of line for the cipher's looks

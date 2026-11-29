@@ -5050,7 +5050,7 @@ fn wal_lay(
     let mut i = 0;
     let mut laid = 0;
     while i < bytes.len() {
-        if f % WAL_PAGE == 0 {
+        if f.is_multiple_of(WAL_PAGE) {
             out.extend_from_slice(&wal_page_header(id, f / WAL_PAGE, durable));
             f += WAL_PAGE_HEAD as u64;
             laid += 1;
