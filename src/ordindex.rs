@@ -345,7 +345,7 @@ impl Builder {
 /// prefix is theirs alone, the keys being sorted -- it writes each key's
 /// head as the key is pushed and keeps no key. A direct run's close walks
 /// its table's keys once for the segment's trailer and tells the composer
-/// each (`Options::direct_derive_keys`), so the builder's copy of the keys
+/// each, so the builder's copy of the keys
 /// is never made.
 pub struct Composer {
     out: Vec<u8>,

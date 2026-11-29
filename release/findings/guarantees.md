@@ -146,6 +146,27 @@ How the gate's groups reach these:
 - **Test:** two stores in one process, one with checksums off, sealing and
   merging concurrently. The checksummed store's blocks must verify, and a
   flipped block byte in it must still fail the read.
+- **State: fixed at `855320f`.** The static is gone: `SegmentWriter`
+  carries its flag into its blocks and chunk directories and records it in
+  superblock field 9 (`format::SB_FLAGS`, `SB_NO_BLOCK_SUMS`); a reader
+  verifies a file's blocks only where the file says it has checksums
+  (`Blob::block_checksums`), refuses an unknown flag, and the open's
+  read-back of a pending segment trusts none without them. Tests, each red
+  on `1701c3f`: `tests/checksums_off.rs` (two writers open at once; two
+  stores sealing and merging side by side, the checksummed one's segments
+  verifying and refusing a flipped byte at the store's read; a store
+  written without checksums read back under either setting; an unknown
+  flag refused under a forged FNV), and the pending manifest's test in
+  `tests/db.rs` with a store written without checksums opened with them.
+  `tests/segwriter.rs` no longer serialises its tests. The functions the
+  cost count may see move: `Blob::verify` (one atomic load and a branch
+  fewer a block read), `block::write_chunked_sz` and
+  `SegmentWriter::flush_block` (a field in place of an atomic load, once a
+  chunk and once a block), `SegmentWriter::finish` and `pick_super`/
+  `Super::decode` (the flag word, once a file), `Blob::open_with` and
+  `SparseBlob::open_with` (`BlobOptions::for_file`, once an open) and
+  `Db::pending_whole` (one call a pending name). No test of the flag is in
+  a per-block loop.
 
 **H2. The held log (`SyncPolicy::Explicit`) has no fault-injection test, and its failure semantics are not documented.**
 - `SyncPolicy`'s failure paragraphs say "under either policy", meaning
@@ -168,10 +189,30 @@ How the gate's groups reach these:
   `fail_next_wal_sync` at a `sync`, at the cap and at a rotation;
   `fail_next_seal_sync` with frames held), plus a torn explicit round in the
   oracle.
+- **State: fixed at `bee47f6`, its torn round at `4c8b08c`.**
+  `SyncPolicy::Explicit`'s doc states the contract. Two code changes meet
+  it: a commit whose spill at the cap fails now leaves its batch staged
+  (unframed, unmarked, invisible, closed with the next commit's), where it
+  had stayed held and a drop wrote it; and a sync's or a rotation's write
+  of the held batches that fails is put back and answered, as every other
+  policy's failed write is, where a sync had kept it as a failed sync. The
+  `fail_next_wal_sync` seam now writes the held batches before it fails,
+  as the sync it stands in for does. Tests in `tests/durable.rs`, red on
+  `1701c3f` where a fix stands behind them:
+  `a_held_commit_whose_spill_at_the_cap_fails_is_staged_again`,
+  `a_sync_whose_write_of_the_held_log_fails_is_answered_and_made_by_the_next`,
+  `a_held_write_that_cannot_be_put_back_is_kept` (at a sync, the cap and a
+  rotation), `a_failed_sync_of_the_held_log_is_kept_until_the_store_is_reopened`,
+  and, coverage held to mutants, `a_held_rotation_whose_write_fails_stays_on_its_file_and_is_answered_by_the_next_call`
+  and `a_failed_seal_drops_no_held_batch_it_would_have_covered` (a seal
+  held between its publish and its fsync, commits beside it). The oracle's
+  explicit rounds 36-41 are torn, each log file no shorter than its
+  length at the last promise.
 
 ### Medium
 
 **M1. README's description of `ZPages::Auto` under a cipher is out of date.**
+- **State:** fixed at `ce25c4dd` (`claude/supdb-pretag-docs`): the paragraph says the controller runs under a cipher, names the heads' copy and the checkpoint as what such a store lacks, and names no hidden option.
 - README.md lines 325-328 say `ZPages::Auto` leaves a store under a cipher
   raw "unless `Options::zpages_under_cipher` is set".
 - That option ships `true` (`src/db.rs` line 8705). Its own doc (line 6993
@@ -183,6 +224,7 @@ How the gate's groups reach these:
   the heads' copy and checkpoints are the exceptions.
 
 **M2. `Db::close`'s doc contradicts `SyncPolicy`.**
+- **State:** fixed at `ce25c4dd`: close is `flush` + `settle`, a durability point under every policy; the drop's doc moved onto `impl Drop for Db` and says what a drop does. No new test: `tests/runlog.rs::a_dropped_store_writes_what_it_held_and_a_closed_one_nothing` holds the drop and the close's log; a close held by a crash copy is not written.
 - The doc (`src/db.rs` line 54016) says "Close is a convenience, not a
   durability point -- the WAL already made everything durable".
 - That is false under `EveryN` and `Explicit`. `SyncPolicy::Explicit`
@@ -194,6 +236,7 @@ How the gate's groups reach these:
   commit. This is close to `a_dropped_store_writes_what_it_held_and_a_closed_one_nothing`.
 
 **M3. `Db::commit`'s doc describes a tail-holding behaviour that the code and tests no longer have.**
+- **State:** fixed at `ce25c4dd`: the clause is gone, and the doc says a run's commit not due for a sync writes its batch (`commit_direct`'s `write_out`).
 - The doc (about line 48602) says "under `EveryN` a run's commit that is not
   due leaves the batch's tail short of a whole write piece with the writer".
 - `commit_direct` calls `write_out()` on every commit that is not due
@@ -223,6 +266,19 @@ How the gate's groups reach these:
     last acknowledged commit by at most 8, plus the self-check that tears
     below the mark and must see a loss.
   - Rewrite the engine.md paragraph to name the tests that exist.
+- **State: fixed at `4c8b08c`.** `tests/runlog.rs`'s oracle runs eight
+  rounds under `EveryN(8)` with every write through the log: the child is
+  stopped at a chosen commit and reports, from `Db::trace_wal_syncs`, the
+  last commit a sync covered and each file's synced length; torn no
+  shorter, the store holds every commit through the sync, and the sync was
+  at most eight commits before the last acknowledged one. Four more rounds
+  tear the newest file below its synced length and must see a loss. A
+  mutant syncing three commits late fails the bound. `docs/engine.md`'s
+  "Crash injection" names `tests/kill.rs` and the oracle and what each
+  holds. The floored rounds stop the child rather than kill it anywhere: a
+  first version killed it anywhere, and a sync made inside the commit the
+  kill came in, which no line had said, left the tear held to the sync
+  before it -- a state no device leaves, refused at the open.
 
 **M5. The store in one file has no fault-injection coverage.**
 - `one_file` is a `doc(hidden)` experiment (it is on the roadmap for a
@@ -236,8 +292,26 @@ How the gate's groups reach these:
 - **Fix:** build `tests/durable.rs`'s seal and slot sections on a helper
   that honours `common::one_file_switch()` (or add `_in_one_file` twins), and
   give `onefile.rs` a failed data-file sync and a refused growth.
+- **State: fixed at `8ec9f62`.** `tests/durable.rs` builds on `base()`,
+  the default with `one_file` as the switch says: 218 of its 253 tests run
+  in one file under the `onefile` group (340 distinct stores kept a data
+  file in a run of the binary), the 35 about a store of files' own files or
+  a manifest shape `one_file` refuses say so with `common::files`. Two
+  seams of the data file's: `Db::fail_next_one_sync` (a file's own handle
+  or the table's) and `Db::refuse_one_growth`. `tests/onefile.rs`: a seal
+  whose segment's sync fails is named by no manifest, stops the queue and
+  reopens with every commit after a kill and after a power cut that zeroes
+  its room, in the clear and under a cipher (a mutant ignoring the seal's
+  sync, and one ignoring the envelope's, fail it); a failed sync of the
+  table's description lists nothing it was for; a data file with no room
+  to grow is answered, a seal it fails stopping the queue (the plain store
+  took that branch, the cipher store the other, a refusal answered once).
+  Found: after a failed table sync the segment work does not ask again
+  until something new rides or syncs, so a file that rode stays unlisted
+  until then -- a rebuild at the next open, not data.
 
 **M6. `Db::checkpoint` is refused for every encrypted store, and neither the doc nor a test says so.**
+- **State:** fixed at `ce25c4dd` under a cipher: README says it; `tests/cipher.rs::a_checkpoint_under_a_cipher_is_refused_and_nothing_changes` holds the refusal's kind and words, the store unflushed, its files unmoved and `dest` absent, and fails with the refusal taken out. Open: the same test under `Encryption::Kernel`, which needs the fscrypt set (`release/findings/docs.md`). The `Db::checkpoint` rustdoc says it in the commit after ("Docs: the checkpoint's refusal, and the passages the option pass left stale").
 - The code (`src/db.rs` lines 50880-50886) returns `Unsupported` under a
   cipher or a kernel key.
 - README's checkpoint section and the `Db::checkpoint` rustdoc promise a
@@ -248,6 +322,7 @@ How the gate's groups reach these:
   the store is flushed and that `dest` is not created.
 
 **M7. The meaning of `scan`'s `limit` is undocumented, and the roadmap's top item says it is wrong.**
+- **State:** documented at `ce25c4dd`: `Reader::scan` says `limit` counts keys, not values, a deleted key not yet merged away among them, and returns the keys counted; `Reader::read_all` says it returns the values handed. Read by a probe at head: 8 of the first 16 keys deleted unsealed, a scan of 10 handed 5 and returned 10, and 10 after the flush's merge; a key of two values counted once. The fix stays on ROADMAP.
 - `Reader::scan` and `read_all` have no rustdoc. README shows
   `db.scan(b"user:", 100, …)`.
 - ROADMAP High says `limit` counts deleted keys, so a page comes back short.
@@ -261,41 +336,68 @@ How the gate's groups reach these:
   (`src/db.rs` lines 21-27). It has the seal fsyncing before the rename and
   "then reset the WAL". Seals now publish before their fsyncs, write a
   manifest slot, and keep the WAL, which rotates by size. Line 9 says "There
-  is no checkpoint", but `Db::checkpoint` exists.
+  is no checkpoint", but `Db::checkpoint` exists. **Fixed at `ce25c4dd`**, and
+  the paragraph's standing figures went with it.
 - **`Db::seal`'s doc** says "rotate the WAL", but seals keep it by default
-  (`seal_rotates_wal` is the arm that rotates).
+  (`seal_rotates_wal` is the arm that rotates). **Fixed at `ce25c4dd`.**
 - **`Txn`'s rustdoc** starts with an orphaned paragraph about dropping a
   `Db` (`src/db.rs` lines 54678-54681). Move it onto `impl Drop for Db`. It
   also says a drop "emulates a crash", which is false under `Explicit`.
+  **Fixed at `ce25c4dd`**: rewritten onto `impl Drop for Db`.
 - **`SyncPolicy::Explicit` overstates the loss.** "A process's death …
   takes the commits since the last of those" is not quite true: commits
   spilled at the cap or a rotation survive it
   (`a_log_over_its_cap_writes_what_it_holds`). Say "may take any suffix of
   them".
 - **`docs/engine.md` "What this does not promise"** lists multi-reader
-  snapshots as backlog, but `Reader::snapshot` ships.
+  snapshots as backlog, but `Reader::snapshot` ships. **Fixed at `ed8f472d`**: the
+  paragraph names snapshots as promised.
 - **A damaged key index failing `Db::open`** is held only at the Blob level.
   Add a Db-level test: flip a byte of a named segment's key section and
   expect the open refused with the directory untouched.
+  **Fixed at `c38a1a7`**: `tests/db.rs::a_flipped_byte_in_a_named_segments_key_section_refuses_the_open`
+  (a mutant skipping the open's row check fails it).
 - **Checkpoint durability after it returns** (the parent directory's fsync,
   `checkpoint_into`) is untested; `trace_dir_io` could hold it.
   `a_checkpoint_on_another_filesystem_is_a_copy` passes silently on a host
   with no second filesystem, a verdict it did not earn: make it fail or
   `#[ignore]` there.
+  **Fixed at `2ab6f7f`**: `a_checkpoint_is_durable_once_it_returns` reads
+  the calls (slot under the temp name, its directory synced, the parent's
+  entry last); the copy's test fails without a second filesystem, runs on
+  Linux alone and holds each copy's sync. Mutants dropping the parent's
+  sync and the copy's sync fail them.
 - **A store under a cipher's poisoning** is held for reads only.
   README says "every operation after it", but no commit or flush after the
   poison is asserted.
+  **Fixed at `c38a1a7`**, a defect: a commit after the poison answered
+  `Ok` and made its batch durable, and a settle answered `Ok`. The log's
+  record seal (`LogCipher::seal_into`, at `443eacf`) and the envelope
+  write, both in `vault`, and `Db::settle` now check the pager; the
+  settle's naming of the pager is declared in `scripts/raises.txt`. `tests/cipher.rs::a_store_whose_read_met_a_changed_byte_answers_every_operation_after_it`,
+  red on the tree before. A commit or a sync with nothing to write still
+  answers `Ok`: it writes and acknowledges nothing; README's "every
+  operation" is the docs pass's to narrow or keep. `Db::settle` gains a
+  load and a branch for a store in the clear (not a read path or form).
 - **The cipher's refusal off Linux** ("refused before it writes anything")
   has no test. The macOS CI leg compiles the cipher tests out.
 - **`Encryption::Kernel`** has no crash or durability test on fscrypt; there
   are only the 4 ignored refusal tests in the fscrypt job.
+  **Fixed at `14fa5ff`**: `tests/dirkey.rs::a_store_under_a_key_left_by_a_crash_reopens_with_every_acknowledged_commit`,
+  in the fscrypt group's named list; run here on a loop fscrypt filesystem
+  (`scripts/fscrypt.sh`), green. The crash is `Db::crash`, a process's
+  death; no power-cut state is built on fscrypt. No mutant was run.
 - **README** says a cipher cache size you set "is held whatever the process
   does beside it". The roadmap's "a read of one key larger than the cache"
-  is an exception that README does not state.
+  is an exception that README does not state. **Fixed at `ce25c4dd`**: stated,
+  by the mechanism (`pager`'s module doc, "Who waits").
 - **`Options::sync`**, the most consequential field, has no rustdoc.
+  **Fixed at `ce25c4dd`**, with the other sixteen public fields read again.
 - **`SegmentWriter::finish`** fsyncs the file but not its directory. README's
   write-once example implies a finished file; say that the caller syncs the
   directory.
+  **Documented at `14fa5ff`** in `finish`'s rustdoc as the caller's; README
+  is the docs pass's.
 - **Power-cut states are reasoned, not observed.** Under `Always` with a
   kill, neither oracle tears anything, so power-cut states (unnamed seals,
   unsynced ordered indexes, run temp names before their barrier) are held
@@ -307,6 +409,7 @@ How the gate's groups reach these:
   nothing replayed held to no fdatasync at the syscall").
 - **The doc comment of `tests/runlog.rs::torn`** says "`Db::crash` leaves a
   store's threads running". That is no longer true: `Life` ends them.
+  **Fixed at `ce25c4dd`**, and `inline`'s doc beside it.
 
 ## 4. Recovery: open time and recovering a crashed store
 

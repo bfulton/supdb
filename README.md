@@ -137,6 +137,8 @@ A checkpoint: the store as of the call, made a store of its own at a path
 that does not exist yet. The segments are hard-linked where the path is on
 the store's filesystem, so it costs a flush and takes no space until the
 live store's merges retire what the two share; elsewhere they are copied.
+A checkpoint is of a store in the clear: under either encryption it is
+refused.
 
 ```rust
 db.checkpoint(std::path::Path::new("./store-backup"))?;
@@ -312,7 +314,10 @@ cache follows the room: the memory the process may use, less what the
 process itself holds and a margin, read again as the store runs. What the
 store holds in plaintext is memory the kernel cannot take back, as it can
 take back a plain store's page cache, so the store gives way itself as the
-process grows. A size you set is held whatever the process does beside it.
+process grows. A size you set is held whatever the process does beside it,
+except while one read holds more than it: what a read is lent stays until
+the read ends or rests, and a key's values are read in one piece, so a key
+whose values outrun the cache holds it past its size for that read.
 A file being written is in memory whole until it is sealed into the
 directory, so beside the cache the store holds what it has in flight, a
 seal's or a merge's output (`Options::seal_bytes`, `partition_bytes`). The
@@ -366,13 +371,13 @@ newest file for one: the store can open as a mix of the two histories.
 
 What it costs beside the cipher: an ordered load is written to the log as
 well as to its segment, and it is Linux only. Every option a store in the
-clear runs with, a store under a cipher runs with; one choice is made
-differently, in that `ZPages::Auto` leaves such a store in the raw form
-unless `Options::zpages_under_cipher` is set, and `ZPages::Always` builds
-the compact form there as anywhere, in either of its layouts. One mechanism
+clear runs with, a store under a cipher runs with, the compact form's
+controller under `ZPages::Auto` among them; `ZPages::Always` builds the
+compact form there as anywhere, in either of its layouts. One mechanism
 that reads a file as its mapping lies does not act under a cipher: the
-copy of the ordered index's heads (`Options::heads_owned`) is not made.
-`Db::cipher_counts` says what
+copy of the ordered index's heads is not made. And `Db::checkpoint` is
+refused, under a cipher as under `Encryption::Kernel`, before it touches
+the store or the destination. `Db::cipher_counts` says what
 the cache holds, has decrypted and has given back. `cargo run --release
 --example cipher_store` has the adapter and opens a store under a cache
 smaller than it, and the `supdb::db::vault` module docs have the layout,

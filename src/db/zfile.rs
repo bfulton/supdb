@@ -46,7 +46,7 @@ use super::zpages::{
 };
 use super::zpages::{trailer_crc, trailer_magic};
 use crate::blob::{Blob, BlobOptions, Records, ZSource};
-use crate::bytes::{Bytes, MmapBytes};
+use crate::bytes::{AskedRange, Bytes, MmapBytes};
 use crate::flatindex::{
     compact_fixed_at, compact_fixed_tomb_at, parse_record, parse_record_tail, rd_u32, record_key,
     record_key_next,
@@ -262,7 +262,7 @@ pub(super) struct ZScan {
     /// (`Options::zpages_bulk_ahead`).
     pub aheads: u64,
     /// The entries the walk took by stepping the fence, and the groups it
-    /// opened without asking the memo again (`Options::zpages_bulk_steps`).
+    /// opened without asking the memo again.
     pub stepped: u64,
     pub absent: u64,
     /// Whether the walk's first entry was the one the handle's last seek
@@ -524,7 +524,7 @@ fn coded_record_to<F: FnMut(&[u8], &[u8])>(
 /// covered partition made inside the walk makes a buffer of its own, as a
 /// callback's nested read does.
 /// The bytes of the next entry's page a cursor asks for at the last group
-/// of a page (`Options::zpages_group_ahead`): the header, the directory and
+/// of a page: the header, the directory and
 /// the start of the first group, sixteen lines.
 const ZGROUP_AHEAD: usize = 1024;
 
@@ -822,7 +822,7 @@ impl<'a> ZCursor<'a> {
         }
         self.page = entry.page as usize;
         self.gidx = j;
-        // A walk's first touch of a group (`Options::zpages_scan_admit`):
+        // A walk's first touch of a group:
         // decoded into this cursor's own buffer, nothing put in the memo,
         // which takes a group at its second touch while the first's tag
         // stands (`Memo::admit`), as it does for a point read's. A scan
@@ -1401,7 +1401,7 @@ impl<'a> ZCursor<'a> {
     }
 
     /// The bulk walk from the position, for the overlay walk
-    /// (`Reader::scan_partitions` under `Options::zpages_walk_cursor`):
+    /// (`Reader::scan_partitions`):
     /// every record from here handed to `f` as `ZFile::scan_at` hands
     /// them, until `limit` records have been, or the key under the cursor
     /// is not below `until`, or the partition ends; the cursor stands at
@@ -1443,7 +1443,7 @@ impl<'a> ZCursor<'a> {
     /// unsealed key with the scan's limit still ahead. A group the run
     /// ends in is decoded as far as the run and those records reach, which
     /// for every group but the scan's last is the whole of it, in one call
-    /// (`Options::zpages_walk_part`). The first shape wanted the run alone,
+    /// (`ZMemo::scans`). The first shape wanted the run alone,
     /// and a scan's groups were begun in part at every such cut and taken
     /// on at the next run: 1.2 groups a scan begun in part in the scrambled
     /// E mix at ten million keys, at three quarters of their bytes.
@@ -2025,9 +2025,13 @@ impl<'a> ZCursor<'a> {
         self.page_end = self.zfile.nkeys;
         let (zfile, memo, rank) = (self.zfile, self.memo, self.rank as u64);
         let file = zfile.stride_bytes();
-        let len = match body.key_at_into(file, rank, self.stride_key(), &mut |p| {
-            zfile.stride_page(body, memo, p)
-        }) {
+        // SAFETY: the file the body was opened over, and `stride_page` answers ok only for a page
+        // verified over a mapped file or asked for under this read's pin (`stride_page_asked`).
+        let len = match unsafe {
+            body.key_at_into(file, rank, self.stride_key(), &mut |p| {
+                zfile.stride_page(body, memo, p)
+            })
+        } {
             Ok(k) => k.map(<[u8]>::len),
             // A sparse form's page of numbers failed its check, which took
             // the file out of service: the rest is the raw form's.
@@ -2059,7 +2063,10 @@ impl<'a> ZCursor<'a> {
     ) -> std::result::Result<ZCursor<'a>, ZSeek> {
         let mut c = ZCursor::new(memo, zfile, raw);
         let file = zfile.stride_bytes();
-        let Ok((rank, _)) = body.lower_bound(file, key, &mut |p| zfile.stride_page(body, memo, p))
+        // SAFETY: the file the body was opened over, and `stride_page` answers ok only for a page
+        // verified over a mapped file or asked for under this read's pin (`stride_page_asked`).
+        let Ok((rank, _)) =
+            (unsafe { body.lower_bound(file, key, &mut |p| zfile.stride_page(body, memo, p)) })
         else {
             return Err(ZSeek::Fallback);
         };
@@ -2078,7 +2085,10 @@ impl<'a> ZCursor<'a> {
         let (zfile, memo) = (self.zfile, self.memo);
         let file = zfile.stride_bytes();
         let Ok((rank, at)) =
-            body.lower_bound(file, until, &mut |p| zfile.stride_page(body, memo, p))
+            // SAFETY: the file the body was opened over, and `stride_page` answers ok only for a
+            // page verified over a mapped file or asked for under this read's pin
+            // (`stride_page_asked`).
+            (unsafe { body.lower_bound(file, until, &mut |p| zfile.stride_page(body, memo, p)) })
         else {
             // A sparse form's page of numbers failed its check: the cut is
             // the raw form's, as it is from a cursor fallen any other way.
@@ -2104,13 +2114,17 @@ impl<'a> ZCursor<'a> {
         let (zfile, memo, rank, len) = (self.zfile, self.memo, self.rank as u64, self.key_at.1);
         let file = zfile.stride_bytes();
         let direct = memo.stride_direct;
-        let stepped = body.step_key(
-            file,
-            rank,
-            &mut self.stride_key()[..len],
-            direct,
-            &mut |p| zfile.stride_page(body, memo, p),
-        );
+        // SAFETY: the file the body was opened over, and `stride_page` answers ok only for a page
+        // verified over a mapped file or asked for under this read's pin (`stride_page_asked`).
+        let stepped = unsafe {
+            body.step_key(
+                file,
+                rank,
+                &mut self.stride_key()[..len],
+                direct,
+                &mut |p| zfile.stride_page(body, memo, p),
+            )
+        };
         match stepped {
             Err(_) => self.fall(),
             Ok(by_field) => memo.count_stride_direct(u64::from(by_field)),
@@ -2138,9 +2152,13 @@ impl<'a> ZCursor<'a> {
         }
         let memo = self.memo;
         let file = zfile.stride_bytes();
-        match body.values_at(file, self.rank as u64, &mut |p| {
-            zfile.stride_page(body, memo, p)
-        }) {
+        // SAFETY: the file the body was opened over, and `stride_page` answers ok only for a page
+        // verified over a mapped file or asked for under this read's pin (`stride_page_asked`).
+        match unsafe {
+            body.values_at(file, self.rank as u64, &mut |p| {
+                zfile.stride_page(body, memo, p)
+            })
+        } {
             StrideAt::Value(v) => {
                 memo.count_stride_cursor(1);
                 zfile.count_stride_touch_at(self.rank);
@@ -2183,9 +2201,14 @@ impl<'a> ZCursor<'a> {
         let (ur, uat) = match until {
             Some(u) => {
                 let memo = self.memo;
-                let cut = body.lower_bound(zfile.stride_bytes(), u, &mut |p| {
-                    zfile.stride_page(body, memo, p)
-                });
+                // SAFETY: the file the body was opened over, and `stride_page` answers ok only for
+                // a page verified over a mapped file or asked for under this read's pin
+                // (`stride_page_asked`).
+                let cut = unsafe {
+                    body.lower_bound(zfile.stride_bytes(), u, &mut |p| {
+                        zfile.stride_page(body, memo, p)
+                    })
+                };
                 let Ok((r, at)) = cut else {
                     // A sparse form's page of numbers failed its check
                     // before a key was handed over.
@@ -2217,7 +2240,12 @@ impl<'a> ZCursor<'a> {
         // The keys stepped by their field, for the handle's count.
         let mut steps = 0u64;
         while r < to {
-            match body.values_at(file, r as u64, &mut |p| zfile.stride_page(body, memo, p)) {
+            // SAFETY: the file the body was opened over, and `stride_page` answers ok only for a
+            // page verified over a mapped file or asked for under this read's pin
+            // (`stride_page_asked`).
+            match unsafe {
+                body.values_at(file, r as u64, &mut |p| zfile.stride_page(body, memo, p))
+            } {
                 StrideAt::Value(v) => f(key, v),
                 // A page taken out of service by its check
                 // (`ZFile::stride_page`); never `Absent`, every rank of the
@@ -2229,9 +2257,14 @@ impl<'a> ZCursor<'a> {
             }
             r += 1;
             if r < end {
-                match body.step_key(file, r as u64, key, direct, &mut |p| {
-                    zfile.stride_page(body, memo, p)
-                }) {
+                // SAFETY: the file the body was opened over, and `stride_page` answers ok only for
+                // a page verified over a mapped file or asked for under this read's pin
+                // (`stride_page_asked`).
+                match unsafe {
+                    body.step_key(file, r as u64, key, direct, &mut |p| {
+                        zfile.stride_page(body, memo, p)
+                    })
+                } {
                     Ok(by_field) => steps += u64::from(by_field),
                     // The key of the rank the walk now stands at is a
                     // sparse form's page of numbers that failed: fallen
@@ -2602,10 +2635,10 @@ pub(super) struct PointCounts {
     /// (`Options::zpages_point_keys`).
     pub(super) key_hits: u64,
     /// Groups a walk decoded into its cursor's own buffer, each a decode
-    /// the memo would have taken (`Options::zpages_scan_admit`).
+    /// the memo would have taken.
     pub(super) owned: u64,
-    /// Of those, groups a walk decoded only as far as it read
-    /// (`Options::zpages_walk_part`), the bytes those decodes wrote, and
+    /// Of those, groups a walk decoded only as far as it read, the bytes
+    /// those decodes wrote, and
     /// the bytes the groups hold.
     pub(super) walk_parts: u64,
     pub(super) walk_part_bytes: u64,
@@ -3025,15 +3058,14 @@ pub(super) struct ZMemo {
     /// searched before the filter is (`Options::zpages_filter_ahead`).
     filter_ahead: bool,
     /// A walk's first touch of a group is decoded into the cursor's own
-    /// buffer and the memo takes it at its second
-    /// (`Options::zpages_scan_admit`).
+    /// buffer and the memo takes it at its second.
     scan_admit: bool,
     /// A walk's own decode of a group it wants less than the whole of goes
-    /// only as far as the walk reads (`Options::zpages_walk_part`).
+    /// only as far as the walk reads.
     walk_part: bool,
     /// The bulk walk's (`ZFile::scan_at`) first touch of a group is decoded
     /// into the thread's buffer and the memo takes it at its second, the
-    /// cursor's rule (`Options::zpages_bulk_admit`); and it asks for the
+    /// cursor's rule; and it asks for the
     /// next group's lines at each open (`Options::zpages_bulk_ahead`).
     bulk_admit: bool,
     bulk_ahead: bool,
@@ -3041,7 +3073,7 @@ pub(super) struct ZMemo {
     /// well as for the next page's head (`Options::zpages_bulk_ahead_within`).
     bulk_within: bool,
     /// The bulk walk steps the fence to the next entry where it ran to the
-    /// end of one, and asks the memo once a group (`Options::zpages_bulk_steps`).
+    /// end of one, and asks the memo once a group.
     bulk_steps: bool,
     /// A cursor at the end of a fence entry's records takes the entry after
     /// it where the rank is its first, and searches the fence by rank only
@@ -3052,7 +3084,7 @@ pub(super) struct ZMemo {
     stride_direct: bool,
     /// The form file and the fence entry this handle's last seek found
     /// (`ZFile::seek`), which a scan's walk starts in: under
-    /// `Options::zpages_bulk_steps` the walk takes it where it covers the
+    /// `bulk_steps` the walk takes it where it covers the
     /// rank it starts at, and searches the fence otherwise.
     seek_at: Cell<Option<(u64, usize)>>,
     /// What a stride file counted since the last take (`StrideCounts`),
@@ -3110,7 +3142,7 @@ impl ZMemo {
         self
     }
 
-    /// The memo with a walk's admission set (`Options::zpages_scan_admit`),
+    /// The memo with a walk's admission and partial decode set,
     /// as `point` sets the point reads' options.
     pub(super) fn scans(mut self, admit: bool, part: bool) -> ZMemo {
         self.scan_admit = admit;
@@ -3119,7 +3151,7 @@ impl ZMemo {
     }
 
     /// The memo with the bulk walk's two options set
-    /// (`Options::zpages_bulk_admit`, `Options::zpages_bulk_ahead`); a memo
+    /// (its admission, `Options::zpages_bulk_ahead`); a memo
     /// made without it has them off, the shape before them.
     pub(super) fn bulk(mut self, admit: bool, ahead: bool) -> ZMemo {
         self.bulk_admit = admit;
@@ -3134,8 +3166,7 @@ impl ZMemo {
         self
     }
 
-    /// The memo with the bulk walk's fence steps and single memo ask set
-    /// (`Options::zpages_bulk_steps`).
+    /// The memo with the bulk walk's fence steps and single memo ask set.
     pub(super) fn bulk_steps(mut self, steps: bool) -> ZMemo {
         self.bulk_steps = steps;
         self
@@ -3585,13 +3616,12 @@ pub(super) struct ZFile {
     /// checked, the shape before.
     trusted: bool,
     /// A raw-tail coded group read where it lies, record by record, by the
-    /// cursor (`Options::zpages_inplace_walk`; `Group::Coded`), instead of
+    /// cursor (`Group::Coded`), instead of
     /// decoded whole into the buffer.
     pub(super) inplace: bool,
     /// Whether the cursor holds a page's view across its groups and asks
-    /// the memo before any view (`Options::zpages_cursor_view`), and
-    /// whether it asks for the next group's lines at an open
-    /// (`Options::zpages_group_ahead`, `ZCursor::ask_group_ahead`).
+    /// the memo before any view, and whether it asks for the next group's
+    /// lines at an open (`ZCursor::ask_group_ahead`).
     pub(super) cursor_view: bool,
     pub(super) group_ahead: bool,
     /// Whether a decode asks for the line of the memo entry its put will
@@ -3978,13 +4008,14 @@ impl ZFile {
         // first where the mapping lends nothing whole: the trailer, the
         // resident part, and each page a sampled slot or number lies in,
         // under the attach's hold. Nothing asked of a mapped file.
-        let bytes: &[u8] = map.lend_asked_map(lend_seal::Token::new());
+        let bytes = map.lend_asked_map(lend_seal::Token::new());
         let had = |off: u64, len: usize| !asks || map.slice_at(off, len).is_some();
         let len = bytes.len() as u64;
         if len < ZTRAILER as u64 || !had(len - ZTRAILER as u64, ZTRAILER) {
             return Err(damage(ZError::Length));
         }
-        let (trailer, layout) = StrideBody::open(bytes).map_err(damage)?;
+        // SAFETY: the trailer, asked for above where the file asks.
+        let (trailer, layout) = unsafe { StrideBody::open(bytes) }.map_err(damage)?;
         let facts = blob
             .z_source_facts()
             .ok_or_else(|| identity("the segment has no checksum row to be bound to"))?;
@@ -3995,13 +4026,20 @@ impl ZFile {
         if !had(layout.res_off, res_bytes) {
             return Err(damage(ZError::ResidentCrc));
         }
-        let body = StrideBody::with_row(bytes, trailer, layout).map_err(damage)?;
+        // SAFETY: the resident part, asked for above where the file asks.
+        let body = unsafe { StrideBody::with_row(bytes, trailer, layout) }.map_err(damage)?;
         // A page held to its check, asked for first where the file asks.
         let page_good = |q: u32| {
-            PageOk::from(had(u64::from(q) * ZPAGE as u64, ZPAGE) && body.page_ok(bytes, q))
+            // SAFETY: page `q`, asked for by `had` first where the file
+            // asks, under the attach's hold.
+            PageOk::from(
+                had(u64::from(q) * ZPAGE as u64, ZPAGE) && unsafe { body.page_ok(bytes, q) },
+            )
         };
         if let StrideAttach::Trust(seal) = *stride {
-            if trailer_crc(&bytes[bytes.len() - ZTRAILER..]) == Some(seal) {
+            // SAFETY: the trailer, asked for above.
+            let tail = unsafe { bytes.span(bytes.len() - ZTRAILER..bytes.len()) };
+            if trailer_crc(tail) == Some(seal) {
                 return Ok(StrideAttached {
                     body,
                     trusted: true,
@@ -4014,7 +4052,9 @@ impl ZFile {
         // number for a whole run, and for a sparse form from the number its
         // page holds, the page checked first and its failure damage.
         let key_of = |rank: u64, kbuf: &mut [u8; STRIDE_KEY_MAX]| {
-            body.key_at_into(bytes, rank, kbuf, &mut |q| page_good(q))
+            // SAFETY: the file the body was opened over, and `page_good`
+            // answers ok only for a page `had` asked for.
+            unsafe { body.key_at_into(bytes, rank, kbuf, &mut |q| page_good(q)) }
                 .map(|k| k.map(<[u8]>::to_vec))
                 .map_err(|_| damage(ZError::PageCrc))
         };
@@ -4034,7 +4074,8 @@ impl ZFile {
             let rank = body.rank_on_page(p);
             // Every page the slot spans, the sampled one among them, against
             // its word of the row before the slot is read.
-            let value = match body.values_at(bytes, rank, &mut |q| page_good(q)) {
+            // SAFETY: as `key_of`'s.
+            let value = match unsafe { body.values_at(bytes, rank, &mut |q| page_good(q)) } {
                 StrideAt::Value(value) => value,
                 StrideAt::Absent | StrideAt::Bad(_) => return Err(damage(ZError::PageCrc)),
             };
@@ -4280,7 +4321,7 @@ impl ZFile {
                 // a count every reader thread bumps at every such decode
                 // is a line they all write, and the threaded scan pass
                 // read a tenth slower for it once a walk's first touches
-                // were its own (`Options::zpages_scan_admit`).
+                // were its own.
                 memo.count_owned();
             } else {
                 // The entry this decode's put will displace, its line asked for
@@ -4867,7 +4908,7 @@ impl ZFile {
         // The key of a record read in place, assembled (`Opened::Coded`).
         let mut key: Vec<u8> = Vec::new();
         // The entry after the one the walk ran to the end of, under
-        // `Options::zpages_bulk_steps`: the next entry's first rank is the
+        // `bulk_steps`: the next entry's first rank is the
         // rank the walk stands at, so the fence is stepped and not searched.
         // The walk's first entry is the one this handle's last seek found
         // where it is this file's: a scan seeks its start and then walks
@@ -4947,7 +4988,7 @@ impl ZFile {
             // opened once and walked to its end, the limit or the entry's
             // end.
             while out.seen < limit && rank < end {
-                // The walk's first touch of a group (`Options::zpages_bulk_admit`):
+                // The walk's first touch of a group:
                 // decoded into the thread's buffer, which the walk below
                 // reads before the next open overwrites it, and put nowhere;
                 // the memo takes a group at its second touch while the
@@ -4964,7 +5005,7 @@ impl ZFile {
                         held || memo.admit(self.id, entry.page, index)
                     });
                 // Found absent just now: the open asks the memo nothing
-                // more for it (`Options::zpages_bulk_steps`).
+                // more for it.
                 let absent = memo.bulk_steps && memo.bulk_admit && self.memo && !held;
                 if absent {
                     out.absent += 1;
@@ -5735,8 +5776,8 @@ impl ZFile {
     /// The body and coding this form file holds, as its attach read it: the
     /// stride body, or the block body whose sampled groups are record-coded
     /// (`ZFile::coded`, the coding the selector's raw-tail pick names) or
-    /// not. A record coding with compressed tails, which only
-    /// `Options::zpages_record_coding` makes, reads as `RawTails` here, as
+    /// not. A record coding with compressed tails, which the store's
+    /// builds never make, reads as `RawTails` here, as
     /// `coded` has it: the attach reads the record flag and not the tails.
     pub(super) fn kind(&self) -> FileCoding {
         if self.is_stride() {
@@ -5761,7 +5802,7 @@ impl ZFile {
     /// a mapped file's bytes, and for a file that asks (`ZFile::asks`) the
     /// range its pages are asked into, a page of which is the file's only
     /// once that check has asked for it (`MmapBytes::lend_asked_map`).
-    fn stride_bytes(&self) -> &[u8] {
+    fn stride_bytes(&self) -> AskedRange<'_> {
         self.map.lend_asked_map(lend_seal::Token::new())
     }
 
@@ -5811,7 +5852,9 @@ impl ZFile {
     #[inline(never)]
     fn stride_page_check(&self, body: &StrideBody, p: u32) -> PageOk {
         let i = p as usize;
-        if body.page_ok(self.stride_lent(), p) {
+        // SAFETY: a mapped file's bytes, which never change under a name
+        // (a file that asks lends none whole, and its check fails here).
+        if unsafe { body.page_ok(AskedRange::of(self.stride_lent()), p) } {
             let mask = 1u64 << (i & 63);
             self.verified[i >> 6].fetch_or(mask, Ordering::Relaxed);
             PageOk(mask)
@@ -5845,7 +5888,9 @@ impl ZFile {
         if had
             && self
                 .stride()
-                .is_some_and(|body| body.page_ok(self.stride_bytes(), i as u32))
+                // SAFETY: page `i`, asked for just above (`had`) under this
+                // read's pin or hold.
+                .is_some_and(|body| unsafe { body.page_ok(self.stride_bytes(), i as u32) })
         {
             set_bit(&self.asked_ok, i);
             return PageOk::YES;
@@ -5869,12 +5914,16 @@ impl ZFile {
         }
         let file = self.stride_bytes();
         // A page that fails was taken out of service by its check.
-        match body.read_all(
-            file,
-            key,
-            &mut |p| self.stride_page(body, memo, p),
-            &mut |v| f(v),
-        ) {
+        // SAFETY: the file the body was opened over, and `stride_page` answers ok only for a page
+        // verified over a mapped file or asked for under this read's pin (`stride_page_asked`).
+        match unsafe {
+            body.read_all(
+                file,
+                key,
+                &mut |p| self.stride_page(body, memo, p),
+                &mut |v| f(v),
+            )
+        } {
             StrideRead::Served(n) => {
                 memo.count_stride_read();
                 self.count_stride_touch(1);
@@ -5903,7 +5952,9 @@ impl ZFile {
             return ZRead::Out;
         }
         let file = self.stride_bytes();
-        match body.rank_of(file, key, &mut |p| self.stride_page_uncounted(body, p)) {
+        // SAFETY: the file the body was opened over, and `stride_page` answers ok only for a page
+        // verified over a mapped file or asked for under this read's pin (`stride_page_asked`).
+        match unsafe { body.rank_of(file, key, &mut |p| self.stride_page_uncounted(body, p)) } {
             Ok(rank) => ZRead::Served {
                 n: u64::from(rank.is_some()),
                 decoded: false,
@@ -5951,8 +6002,14 @@ impl ZFile {
         // fails ends the walk as a value page that fails does, before the
         // rank whose key it held.
         if !matches!(
-            body.key_at_into(file, from, &mut kbuf, &mut |p| self
-                .stride_page(body, memo, p)),
+            // SAFETY: the file the body was opened over, and `stride_page` answers ok only for a
+            // page verified over a mapped file or asked for under this read's pin
+            // (`stride_page_asked`).
+            unsafe {
+                body.key_at_into(file, from, &mut kbuf, &mut |p| {
+                    self.stride_page(body, memo, p)
+                })
+            },
             Ok(Some(_))
         ) {
             out.end = ScanEnd::Fallback;
@@ -5963,9 +6020,14 @@ impl ZFile {
         let mut steps = 0u64;
         for rank in from..from + want {
             if rank > from {
-                match body.step_key(file, rank, &mut kbuf[..len], direct, &mut |p| {
-                    self.stride_page(body, memo, p)
-                }) {
+                // SAFETY: the file the body was opened over, and `stride_page` answers ok only for
+                // a page verified over a mapped file or asked for under this read's pin
+                // (`stride_page_asked`).
+                match unsafe {
+                    body.step_key(file, rank, &mut kbuf[..len], direct, &mut |p| {
+                        self.stride_page(body, memo, p)
+                    })
+                } {
                     Ok(by_field) => steps += u64::from(by_field),
                     Err(_) => {
                         memo.count_stride_direct(steps);
@@ -5974,7 +6036,10 @@ impl ZFile {
                     }
                 }
             }
-            match body.values_at(file, rank, &mut |p| self.stride_page(body, memo, p)) {
+            // SAFETY: the file the body was opened over, and `stride_page` answers ok only for a
+            // page verified over a mapped file or asked for under this read's pin
+            // (`stride_page_asked`).
+            match unsafe { body.values_at(file, rank, &mut |p| self.stride_page(body, memo, p)) } {
                 StrideAt::Value(v) => f(&kbuf[..len], v),
                 // A page taken out of service by its check; never `Absent`,
                 // every rank of the walk being below the key count.
@@ -6033,7 +6098,10 @@ impl ZFile {
             return ZRead::Out;
         }
         let file = self.stride_bytes();
-        match body.values_at(file, rank as u64, &mut |p| self.stride_page(body, memo, p)) {
+        // SAFETY: the file the body was opened over, and `stride_page` answers ok only for a page
+        // verified over a mapped file or asked for under this read's pin (`stride_page_asked`).
+        match unsafe { body.values_at(file, rank as u64, &mut |p| self.stride_page(body, memo, p)) }
+        {
             StrideAt::Value(v) => {
                 self.count_stride_touch_at(rank);
                 f(v);
@@ -6067,9 +6135,13 @@ impl ZFile {
         }
         let mut kbuf = [0u8; STRIDE_KEY_MAX];
         let file = self.stride_bytes();
-        match body.key_at_into(file, rank as u64, &mut kbuf, &mut |p| {
-            self.stride_page(body, memo, p)
-        }) {
+        // SAFETY: the file the body was opened over, and `stride_page` answers ok only for a page
+        // verified over a mapped file or asked for under this read's pin (`stride_page_asked`).
+        match unsafe {
+            body.key_at_into(file, rank as u64, &mut kbuf, &mut |p| {
+                self.stride_page(body, memo, p)
+            })
+        } {
             Ok(Some(k)) => {
                 out.clear();
                 out.extend_from_slice(k);
@@ -6097,7 +6169,9 @@ impl ZFile {
             return ZSeek::Out;
         }
         let file = self.stride_bytes();
-        match body.lower_bound(file, key, &mut |p| self.stride_page(body, memo, p)) {
+        // SAFETY: the file the body was opened over, and `stride_page` answers ok only for a page
+        // verified over a mapped file or asked for under this read's pin (`stride_page_asked`).
+        match unsafe { body.lower_bound(file, key, &mut |p| self.stride_page(body, memo, p)) } {
             Ok((rank, at)) => ZSeek::Served {
                 rank: rank as usize,
                 at,
@@ -6123,9 +6197,11 @@ impl ZFile {
         let file = self.stride_bytes();
         // A sparse form's page of numbers that fails its check leaves the
         // key no span the form can name, as a file out of service does.
-        let (rank, at) = body
-            .lower_bound(file, key, &mut |p| self.stride_page_uncounted(body, p))
-            .ok()?;
+        // SAFETY: the file the body was opened over, and
+        // `stride_page_uncounted` answers ok as `stride_page` does.
+        let (rank, at) =
+            unsafe { body.lower_bound(file, key, &mut |p| self.stride_page_uncounted(body, p)) }
+                .ok()?;
         let r = rank as usize;
         Some(if at == KeyOrder::Equal {
             (r, r + 1)
@@ -6469,6 +6545,9 @@ pub(super) struct ZEvents {
     pub sampled: AtomicU64,
     pub sample_declined: AtomicU64,
     pub sample_us: AtomicU64,
+    /// The sampler's jobs taken in by the tick (`Maint::z_sample_collect`),
+    /// whatever came of them: `samples` less this is the job in flight.
+    pub samples_collected: AtomicU64,
     /// Readings refreshed from the last sample's costs and a count of the
     /// form files on disk, in place of a sample (`Maint::z_sample_refresh`).
     pub sample_refreshed: AtomicU64,
@@ -6482,7 +6561,7 @@ pub(super) struct ZEvents {
     /// The sampler's estimate of the form's bytes over the partitions it
     /// counted, at its last reading (`Sample::w_z` summed).
     pub sample_w_z: AtomicU64,
-    /// Where the selector chooses the coding (`Options::zpages_coding_auto`):
+    /// Where the selector chooses the coding (`zselect::choose_coding`):
     /// the raw-tail form's bytes at the same reading, the codings chosen
     /// (block, then raw tails) and the builds started under the raw tails.
     pub sample_w_z_raw: AtomicU64,
@@ -7293,7 +7372,7 @@ pub(super) struct BuildPlan {
     /// and the walk's page faults fetch the device's readahead and no more.
     pub ahead: usize,
     /// The decoded bytes a page's groups are cut at
-    /// (`Options::zpages_group_bytes`, `FillScratch::group_bytes`); zero is
+    /// (`zpages::ZGROUP_BYTES`, `FillScratch::group_bytes`); zero is
     /// one group a page.
     pub group_bytes: usize,
     /// The coding of the groups that compress (`FillScratch::coding`):
@@ -8952,20 +9031,22 @@ fn check_stride<I: Images, W: StrideWalked>(
     // build's own output, with no envelope yet, which the store's cache
     // holds whole until it has one, so a rest between two ranks gives
     // nothing of it back.
-    let bytes: &[u8] = map.lend_asked_map(lend_seal::Token::new());
+    let bytes = map.lend_asked_map(lend_seal::Token::new());
     let had = |off: u64, len: usize| !W::ASKS || map.slice_at(off, len).is_some();
     let len = bytes.len() as u64;
     if len < ZTRAILER as u64 || !had(len - ZTRAILER as u64, ZTRAILER) {
         return Ok(refused);
     }
-    let Ok((trailer, layout)) = StrideBody::open(bytes) else {
+    // SAFETY: the trailer, asked for above where the build's mapping asks.
+    let Ok((trailer, layout)) = (unsafe { StrideBody::open(bytes) }) else {
         return Ok(refused);
     };
     let res_bytes = usize::try_from(layout.res_pages * ZPAGE as u64).unwrap_or(usize::MAX);
     if !had(layout.res_off, res_bytes) {
         return Ok(refused);
     }
-    let Ok(body) = StrideBody::with_row(bytes, trailer, layout) else {
+    // SAFETY: the resident part, asked for above.
+    let Ok(body) = (unsafe { StrideBody::with_row(bytes, trailer, layout) }) else {
         return Ok(refused);
     };
     if same_segment(&body.trailer().seg_ident(), facts, id, end_seq).is_err() {
@@ -9003,14 +9084,20 @@ fn check_stride<I: Images, W: StrideWalked>(
         let mut good = |p: u32| {
             let i = p as usize;
             if !verified[i] {
-                verified[i] = had(u64::from(p) * ZPAGE as u64, ZPAGE) && body.page_ok(bytes, p);
+                // SAFETY: page `p`, asked for by `had` first where the
+                // build's mapping asks.
+                verified[i] =
+                    had(u64::from(p) * ZPAGE as u64, ZPAGE) && unsafe { body.page_ok(bytes, p) };
             }
             PageOk::from(verified[i])
         };
-        if body.values_at(bytes, rank, &mut good) != StrideAt::Value(value) {
+        // SAFETY: the file the body was opened over, and `good` answers ok
+        // only for a page `had` asked for.
+        if unsafe { body.values_at(bytes, rank, &mut good) } != StrideAt::Value(value) {
             return Ok(refused);
         }
-        if body.key_at_into(bytes, rank, &mut kbuf, &mut good) != Ok(Some(key)) {
+        // SAFETY: as above.
+        if unsafe { body.key_at_into(bytes, rank, &mut kbuf, &mut good) } != Ok(Some(key)) {
             return Ok(refused);
         }
     }
@@ -9096,8 +9183,11 @@ impl StrideBody {
     /// against the row where a read first touches it (`StrideBody::page_ok`).
     #[cfg(test)]
     pub(super) fn from_bytes(file: &[u8]) -> std::result::Result<StrideBody, ZError> {
-        let (trailer, layout) = StrideBody::open(file)?;
-        StrideBody::with_row(file, trailer, layout)
+        let file = AskedRange::of(file);
+        // SAFETY: a slice's bytes, which nothing writes while it stands.
+        let (trailer, layout) = unsafe { StrideBody::open(file) }?;
+        // SAFETY: as above.
+        unsafe { StrideBody::with_row(file, trailer, layout) }
     }
 
     /// The trailer of the stride form whose file's bytes these are and its
@@ -9105,12 +9195,20 @@ impl StrideBody {
     /// and the file the length its sizes say. Nothing of the row, which an
     /// attach reads only once the trailer names the live segment, since a
     /// row is checked under the hash of the segment its trailer names.
-    pub(super) fn open(file: &[u8]) -> std::result::Result<(StrideTrailer, StrideLayout), ZError> {
+    ///
+    /// # Safety
+    /// The trailer's bytes, the last `ZTRAILER` of `file`, are bytes no
+    /// thread writes while the call stands (`AskedRange::span`): asked for
+    /// under a pin or hold that stands, or a mapped file's or a slice's.
+    pub(super) unsafe fn open(
+        file: AskedRange<'_>,
+    ) -> std::result::Result<(StrideTrailer, StrideLayout), ZError> {
         let len = file.len();
         if len < ZTRAILER || !len.is_multiple_of(ZPAGE) {
             return Err(ZError::Length);
         }
-        let trailer = StrideTrailer::decode(&file[len - ZTRAILER..])?;
+        // SAFETY: the trailer's bytes, the caller's.
+        let trailer = StrideTrailer::decode(unsafe { file.span(len - ZTRAILER..len) })?;
         let layout = trailer.layout()?;
         if layout.file_len != len as u64 {
             return Err(ZError::Length);
@@ -9127,8 +9225,11 @@ impl StrideBody {
     /// key's -- what makes a search of them a search of an ordered list,
     /// whatever the numbers' pages turn out to hold when they are read
     /// (`StrideBody::page_ok`).
-    pub(super) fn with_row(
-        file: &[u8],
+    ///
+    /// # Safety
+    /// As `open`'s, for the resident part's pages.
+    pub(super) unsafe fn with_row(
+        file: AskedRange<'_>,
         trailer: StrideTrailer,
         layout: StrideLayout,
     ) -> std::result::Result<StrideBody, ZError> {
@@ -9136,11 +9237,13 @@ impl StrideBody {
         // Inside a file of the layout's length: the resident part and its
         // padding lie before the trailer.
         let at = layout.res_off as usize;
-        let res = &file[at..at + layout.res_len as usize];
+        // SAFETY: the resident part, the caller's.
+        let res = unsafe { file.span(at..at + layout.res_len as usize) };
         if stride_row_crc(res, bind) != trailer.res_crc {
             return Err(ZError::ResidentCrc);
         }
-        let pad = &file[at + res.len()..at + (layout.res_pages as usize) * ZPAGE];
+        // SAFETY: the resident part's pages, the caller's.
+        let pad = unsafe { file.span(at + res.len()..at + (layout.res_pages as usize) * ZPAGE) };
         if pad.iter().any(|&b| b != 0) {
             return Err(ZError::Resident("a byte after the row is not zero"));
         }
@@ -9262,9 +9365,15 @@ impl StrideBody {
     /// key's place among the field's (`KeyCodec::at_or_after`,
     /// `StrideBody::search`), whose pages are held to `good` first, the
     /// page that failed the answer where one does.
-    pub(super) fn lower_bound(
+    ///
+    /// # Safety
+    /// `file` is the range the body was opened over, and `good` answers ok
+    /// only for a page no thread writes while the call stands
+    /// (`AskedRange::span`): asked for under the read's pin or hold, or a
+    /// mapped file's (`ZFile::stride_page`).
+    pub(super) unsafe fn lower_bound(
         &self,
-        file: &[u8],
+        file: AskedRange<'_>,
         key: &[u8],
         good: &mut dyn FnMut(u32) -> PageOk,
     ) -> std::result::Result<(u64, KeyOrder), u32> {
@@ -9303,9 +9412,14 @@ impl StrideBody {
     /// checksum, send a key's search to a run the key is not in and answer
     /// it absent; held to each other at a page's first touch, a search
     /// that reads a run reads the one its samples name.
-    pub(super) fn page_ok(&self, file: &[u8], p: u32) -> bool {
+    ///
+    /// # Safety
+    /// As `open`'s, for page `p`.
+    pub(super) unsafe fn page_ok(&self, file: AskedRange<'_>, p: u32) -> bool {
         let at = p as usize * ZPAGE;
-        let page = match (file.get(at..at + ZPAGE), self.row.get(p as usize)) {
+        // SAFETY: page `p`, the caller's, where it lies inside the range.
+        let page = (at + ZPAGE <= file.len()).then(|| unsafe { file.span(at..at + ZPAGE) });
+        let page = match (page, self.row.get(p as usize)) {
             (Some(page), Some(&word)) if stride_page_crc(page, self.bind, p) == word => page,
             _ => return false,
         };
@@ -9337,10 +9451,16 @@ impl StrideBody {
 
     /// Rank `rank`'s number in a sparse form's `file`, its page held to
     /// `good` first: `Err` with the page where that fails.
+    ///
+    /// # Safety
+    /// `file` is the range the body was opened over, and `good` answers ok
+    /// only for a page no thread writes while the call stands
+    /// (`AskedRange::span`): asked for under the read's pin or hold, or a
+    /// mapped file's (`ZFile::stride_page`).
     #[inline]
-    fn number_at(
+    unsafe fn number_at(
         &self,
-        file: &[u8],
+        file: AskedRange<'_>,
         rank: u64,
         good: &mut dyn FnMut(u32) -> PageOk,
     ) -> std::result::Result<u64, u32> {
@@ -9352,7 +9472,10 @@ impl StrideBody {
         }
         let at = at as usize;
         Ok(u64::from_le_bytes(
-            file[at..at + 8].try_into().expect("eight bytes of a page"),
+            // SAFETY: inside page `p`, which `good` held, the caller's.
+            unsafe { file.span(at..at + 8) }
+                .try_into()
+                .expect("eight bytes of a page"),
         ))
     }
 
@@ -9373,9 +9496,15 @@ impl StrideBody {
     /// samples say is above `x`: that number is read where it lies, on
     /// this page or the next, so that the bound too is the file's numbers'
     /// and not the samples' word alone.
-    fn search(
+    ///
+    /// # Safety
+    /// `file` is the range the body was opened over, and `good` answers ok
+    /// only for a page no thread writes while the call stands
+    /// (`AskedRange::span`): asked for under the read's pin or hold, or a
+    /// mapped file's (`ZFile::stride_page`).
+    unsafe fn search(
         &self,
-        file: &[u8],
+        file: AskedRange<'_>,
         x: u64,
         good: &mut dyn FnMut(u32) -> PageOk,
     ) -> std::result::Result<(u64, bool), u32> {
@@ -9409,7 +9538,9 @@ impl StrideBody {
         if !good(p).ok() {
             return Err(p);
         }
-        let run = file[at..at + len * 8].as_chunks::<8>().0;
+        // SAFETY: inside page `p`, which `good` held, the caller's: a run
+        // of numbers is inside one page.
+        let run = unsafe { file.span(at..at + len * 8) }.as_chunks::<8>().0;
         prefetch_run(run);
         let i = run.partition_point(|w| u64::from_le_bytes(*w) < x);
         if i < len {
@@ -9434,9 +9565,15 @@ impl StrideBody {
     /// no page is touched; for a sparse form the rank its number is found
     /// at (`StrideBody::search`), `Err` with the page of numbers that
     /// failed `good`.
-    pub(super) fn rank_of(
+    ///
+    /// # Safety
+    /// `file` is the range the body was opened over, and `good` answers ok
+    /// only for a page no thread writes while the call stands
+    /// (`AskedRange::span`): asked for under the read's pin or hold, or a
+    /// mapped file's (`ZFile::stride_page`).
+    pub(super) unsafe fn rank_of(
         &self,
-        file: &[u8],
+        file: AskedRange<'_>,
         key: &[u8],
         good: &mut dyn FnMut(u32) -> PageOk,
     ) -> std::result::Result<Option<u64>, u32> {
@@ -9457,9 +9594,15 @@ impl StrideBody {
     /// number the run's first and the rank for a whole run, no page
     /// touched, and the number a sparse form holds at the rank, `Err`
     /// with its page where that fails `good`.
-    pub(super) fn key_at_into<'b>(
+    ///
+    /// # Safety
+    /// `file` is the range the body was opened over, and `good` answers ok
+    /// only for a page no thread writes while the call stands
+    /// (`AskedRange::span`): asked for under the read's pin or hold, or a
+    /// mapped file's (`ZFile::stride_page`).
+    pub(super) unsafe fn key_at_into<'b>(
         &self,
-        file: &[u8],
+        file: AskedRange<'_>,
         rank: u64,
         buf: &'b mut [u8; STRIDE_KEY_MAX],
         good: &mut dyn FnMut(u32) -> PageOk,
@@ -9491,10 +9634,16 @@ impl StrideBody {
     /// a walk calls each once a record with the same check of a page
     /// (`good`), and out of line that check is a call through a pointer a
     /// record where inlined it is a bit's test.
+    ///
+    /// # Safety
+    /// `file` is the range the body was opened over, and `good` answers ok
+    /// only for a page no thread writes while the call stands
+    /// (`AskedRange::span`): asked for under the read's pin or hold, or a
+    /// mapped file's (`ZFile::stride_page`).
     #[inline]
-    pub(super) fn step_key(
+    pub(super) unsafe fn step_key(
         &self,
-        file: &[u8],
+        file: AskedRange<'_>,
         next: u64,
         key: &mut [u8],
         direct: bool,
@@ -9528,10 +9677,16 @@ impl StrideBody {
     /// the file the body was opened over, whose length the open held to the
     /// layout's (`StrideBody::open`), every value page inside it: a slot of a
     /// rank of the run lies in it, and is indexed where it lies.
+    ///
+    /// # Safety
+    /// `file` is the range the body was opened over, and `good` answers ok
+    /// only for a page no thread writes while the call stands
+    /// (`AskedRange::span`): asked for under the read's pin or hold, or a
+    /// mapped file's (`ZFile::stride_page`).
     #[inline]
-    pub(super) fn values_at<'f>(
+    pub(super) unsafe fn values_at<'f>(
         &self,
-        file: &'f [u8],
+        file: AskedRange<'f>,
         rank: u64,
         good: &mut dyn FnMut(u32) -> PageOk,
     ) -> StrideAt<'f> {
@@ -9546,7 +9701,9 @@ impl StrideBody {
         }
         let w = u64::from(self.trailer.w);
         let at = rank * w;
-        StrideAt::Value(&file[at as usize..(at + w) as usize])
+        // SAFETY: inside the slot's pages, each of which `good` held, the
+        // caller's.
+        StrideAt::Value(unsafe { file.span(at as usize..(at + w) as usize) })
     }
 
     /// The first and the last value page the slots of `count` ranks from
@@ -9563,9 +9720,15 @@ impl StrideBody {
     /// `key`'s value in `file` handed to `f`, after its pages' checks: one
     /// for a key of the run, none for any other, and nothing handed over
     /// where a page failed.
-    pub(super) fn read_all(
+    ///
+    /// # Safety
+    /// `file` is the range the body was opened over, and `good` answers ok
+    /// only for a page no thread writes while the call stands
+    /// (`AskedRange::span`): asked for under the read's pin or hold, or a
+    /// mapped file's (`ZFile::stride_page`).
+    pub(super) unsafe fn read_all(
         &self,
-        file: &[u8],
+        file: AskedRange<'_>,
         key: &[u8],
         good: &mut dyn FnMut(u32) -> PageOk,
         f: &mut dyn FnMut(&[u8]),
@@ -10200,7 +10363,9 @@ pub(super) fn file_facts(
         if *stride == StrideAttach::Refuse {
             return None;
         }
-        let (t, lay) = StrideBody::open(map.lend_whole_map(lend_seal::Token::new())).ok()?;
+        let whole = AskedRange::of(map.lend_whole_map(lend_seal::Token::new()));
+        // SAFETY: a mapped file's bytes, or none of a file that asks.
+        let (t, lay) = unsafe { StrideBody::open(whole) }.ok()?;
         same_segment(&t.seg_ident(), &blob.z_source_facts()?, id, end_seq).ok()?;
         return Some(FileFacts {
             bytes: len,
@@ -10713,7 +10878,8 @@ mod tests {
         let fx = stride_fixture("stride-facts", 3000, 100, 0x3f);
         stride_built(&fx);
         let bytes = std::fs::read(&fx.out).unwrap();
-        let (_, lay) = StrideBody::open(&bytes).unwrap();
+        // SAFETY: a slice's bytes, which nothing writes while it stands.
+        let (_, lay) = unsafe { StrideBody::open(AskedRange::of(&bytes)) }.unwrap();
         for stride in [StrideAttach::Check, StrideAttach::Trust(0)] {
             let f = file_facts(&fx.out, &fx.blob, ID, END, true, &stride).expect("its facts");
             assert_eq!(
@@ -11872,7 +12038,7 @@ mod tests {
         assert_eq!(memo.take_point(), PointCounts::default());
     }
 
-    /// A walk's admission (`Options::zpages_scan_admit`): a cursor's first
+    /// A walk's admission (`ZMemo::scans`): a cursor's first
     /// touch of a group is decoded into its own buffer and counted the
     /// walk's own, its second is the memo's, and its third a hit; every
     /// walk reads every key in order. Off, every open is the memo's.
@@ -12037,7 +12203,7 @@ mod tests {
         assert_eq!(keys, want, "three of the first group, then the second's");
     }
 
-    /// A walk's partial decode (`Options::zpages_walk_part`): a walk that
+    /// A walk's partial decode (`ZMemo::scans`): a walk that
     /// wants fewer records of a group than it holds begins the group's
     /// decode and takes it only as far as it reads, and every read after --
     /// another run, a step, the key and the values under the position, a
@@ -14143,7 +14309,7 @@ mod tests {
             let limits = [0usize, 1, 2, 3, 5, 17, 56, 57, 58, 114, 1000, usize::MAX];
             // The walk under each of its shapes: the memo taking every
             // decode, the first touch the walk's own, and the fence stepped
-            // with the memo asked once (`Options::zpages_bulk_steps`), with
+            // with the memo asked once, with
             // the first touch the walk's own and without.
             let memos = [
                 ("memo", ZMemo::new()),
@@ -15417,34 +15583,44 @@ mod tests {
             Ok(())
         );
         assert_eq!(body.keys(), fx.recs.len() as u64);
-        let mut good = |p: u32| PageOk::from(body.page_ok(&bytes, p));
+        // SAFETY: a slice's bytes, which nothing writes while it stands.
+        let mut good = |p: u32| PageOk::from(unsafe { body.page_ok(AskedRange::of(&bytes), p) });
         let mut kbuf = [0u8; STRIDE_KEY_MAX];
         for (r, (key, vals, _)) in fx.recs.iter().enumerate() {
             let rank = r as u64;
             assert_eq!(vals.len(), 1, "rank {r}");
             assert_eq!(
-                body.values_at(&bytes, rank, &mut good),
+                // SAFETY: a slice's bytes, which nothing writes while it stands.
+                unsafe { body.values_at(AskedRange::of(&bytes), rank, &mut good) },
                 StrideAt::Value(&vals[0][..]),
                 "rank {r}"
             );
             assert_eq!(
-                body.key_at_into(&bytes, rank, &mut kbuf, &mut good),
+                // SAFETY: a slice's bytes, which nothing writes while it stands.
+                unsafe { body.key_at_into(AskedRange::of(&bytes), rank, &mut kbuf, &mut good) },
                 Ok(Some(&key[..])),
                 "rank {r}"
             );
             assert_eq!(
-                body.rank_of(&bytes, key, &mut good),
+                // SAFETY: a slice's bytes, which nothing writes while it stands.
+                unsafe { body.rank_of(AskedRange::of(&bytes), key, &mut good) },
                 Ok(Some(rank)),
                 "rank {r}"
             );
             assert_eq!(
-                body.lower_bound(&bytes, key, &mut good),
+                // SAFETY: a slice's bytes, which nothing writes while it stands.
+                unsafe { body.lower_bound(AskedRange::of(&bytes), key, &mut good) },
                 Ok((rank, KeyOrder::Equal)),
                 "rank {r}"
             );
             let mut got = Vec::new();
             assert_eq!(
-                body.read_all(&bytes, key, &mut good, &mut |v| got.push(v.to_vec())),
+                // SAFETY: a slice's bytes, which nothing writes while it stands.
+                unsafe {
+                    body.read_all(AskedRange::of(&bytes), key, &mut good, &mut |v| {
+                        got.push(v.to_vec())
+                    })
+                },
                 StrideRead::Served(1),
                 "rank {r}"
             );
@@ -15452,8 +15628,16 @@ mod tests {
             assert_eq!(&raw_values(&fx.blob, key), vals, "the raw form's, rank {r}");
         }
         let n = body.keys();
-        assert_eq!(body.values_at(&bytes, n, &mut good), StrideAt::Absent);
-        assert_eq!(body.key_at_into(&bytes, n, &mut kbuf, &mut good), Ok(None));
+        // SAFETY: a slice's bytes, which nothing writes while it stands.
+        assert_eq!(
+            unsafe { body.values_at(AskedRange::of(&bytes), n, &mut good) },
+            StrideAt::Absent
+        );
+        // SAFETY: a slice's bytes, which nothing writes while it stands.
+        assert_eq!(
+            unsafe { body.key_at_into(AskedRange::of(&bytes), n, &mut kbuf, &mut good) },
+            Ok(None)
+        );
         let (first, last) = (&fx.recs[0].0, &fx.recs[fx.recs.len() - 1].0);
         let codec = body.trailer().codec;
         let mut beside = vec![
@@ -15493,9 +15677,15 @@ mod tests {
         }
         let sorted: Vec<&[u8]> = fx.recs.iter().map(|r| r.0.as_slice()).collect();
         for k in &beside {
-            assert_eq!(body.rank_of(&bytes, k, &mut good), Ok(None), "{k:?}");
+            // SAFETY: a slice's bytes, which nothing writes while it stands.
             assert_eq!(
-                body.lower_bound(&bytes, k, &mut good),
+                unsafe { body.rank_of(AskedRange::of(&bytes), k, &mut good) },
+                Ok(None),
+                "{k:?}"
+            );
+            assert_eq!(
+                // SAFETY: a slice's bytes, which nothing writes while it stands.
+                unsafe { body.lower_bound(AskedRange::of(&bytes), k, &mut good) },
                 Ok((
                     sorted.partition_point(|s| *s < k.as_slice()) as u64,
                     KeyOrder::Greater
@@ -15503,7 +15693,12 @@ mod tests {
                 "{k:?}"
             );
             assert_eq!(
-                body.read_all(&bytes, k, &mut good, &mut |_| panic!("a value for {k:?}")),
+                // SAFETY: a slice's bytes, which nothing writes while it stands.
+                unsafe {
+                    body.read_all(AskedRange::of(&bytes), k, &mut good, &mut |_| {
+                        panic!("a value for {k:?}")
+                    })
+                },
                 StrideRead::Served(0),
                 "{k:?}"
             );
@@ -17042,7 +17237,8 @@ mod tests {
         let body = StrideBody::from_bytes(&good).unwrap();
         let (v, pages) = (body.pages() as u32, body.checked_pages() as u32);
         assert_eq!(pages, v + 3, "three pages of numbers");
-        assert!((0..pages).all(|p| body.page_ok(&good, p)));
+        // SAFETY: a slice's bytes, which nothing writes while it stands.
+        assert!((0..pages).all(|p| unsafe { body.page_ok(AskedRange::of(&good), p) }));
         let last = body.sparse().unwrap().last;
         type Edit = fn(&mut [u8], &mut StrideTrailer, &StrideLayout);
         let forged = |reword: Option<u32>, edit: Edit| -> Vec<u8> {
@@ -17127,7 +17323,12 @@ mod tests {
             let body = StrideBody::from_bytes(&b)
                 .unwrap_or_else(|e| panic!("{name}: every checksum is good: {e:?}"));
             for p in 0..pages {
-                assert_eq!(body.page_ok(&b, p), p != v + k, "{name}: page {p}");
+                // SAFETY: a slice's bytes, which nothing writes while it stands.
+                assert_eq!(
+                    unsafe { body.page_ok(AskedRange::of(&b), p) },
+                    p != v + k,
+                    "{name}: page {p}"
+                );
             }
         }
         // A byte between the row and the samples: a file whose row's words
@@ -17184,18 +17385,24 @@ mod tests {
         let mut touched = Vec::new();
         let mut good = |p: u32| {
             touched.push(p);
-            PageOk::from(body.page_ok(&bytes, p))
+            // SAFETY: a slice's bytes, which nothing writes while it stands.
+            PageOk::from(unsafe { body.page_ok(AskedRange::of(&bytes), p) })
         };
         // The last key of the first page of numbers, in the run before the
         // lie: found, on its own page.
         assert_eq!(
-            body.rank_of(&bytes, &fx.recs[511].0, &mut good),
+            // SAFETY: a slice's bytes, which nothing writes while it stands.
+            unsafe { body.rank_of(AskedRange::of(&bytes), &fx.recs[511].0, &mut good) },
             Ok(Some(511))
         );
         // The key at rank 512: the samples send it to the run before, the
         // run does not hold it, and the next run's first number is on the
         // page whose sample lies.
-        assert_eq!(body.rank_of(&bytes, &fx.recs[512].0, &mut good), Err(v + 1));
+        // SAFETY: a slice's bytes, which nothing writes while it stands.
+        assert_eq!(
+            unsafe { body.rank_of(AskedRange::of(&bytes), &fx.recs[512].0, &mut good) },
+            Err(v + 1)
+        );
         // A key in the gap between the two runs, which the form does not
         // hold: not absent on the samples' word, but the same page's
         // failure.
@@ -17204,11 +17411,23 @@ mod tests {
         let between = codec.decode(&fx.recs[511].0).unwrap() + 1;
         assert!(between < codec.decode(&fx.recs[512].0).unwrap());
         let gap = codec.render(between, &mut kbuf).to_vec();
-        assert_eq!(body.rank_of(&bytes, &gap, &mut good), Err(v + 1));
-        assert_eq!(body.lower_bound(&bytes, &gap, &mut good), Err(v + 1));
+        // SAFETY: a slice's bytes, which nothing writes while it stands.
+        assert_eq!(
+            unsafe { body.rank_of(AskedRange::of(&bytes), &gap, &mut good) },
+            Err(v + 1)
+        );
+        // SAFETY: a slice's bytes, which nothing writes while it stands.
+        assert_eq!(
+            unsafe { body.lower_bound(AskedRange::of(&bytes), &gap, &mut good) },
+            Err(v + 1)
+        );
         // A key further into the second page's first run is sent there, and
         // the page fails as itself.
-        assert_eq!(body.rank_of(&bytes, &fx.recs[530].0, &mut good), Err(v + 1));
+        // SAFETY: a slice's bytes, which nothing writes while it stands.
+        assert_eq!(
+            unsafe { body.rank_of(AskedRange::of(&bytes), &fx.recs[530].0, &mut good) },
+            Err(v + 1)
+        );
         assert!(
             touched.contains(&v) && touched.contains(&(v + 1)),
             "{touched:?}"
@@ -17275,7 +17494,12 @@ mod tests {
         let mut value = bytes.clone();
         value[ZPAGE + 3] ^= 1;
         for p in 0..body.pages() as u32 {
-            assert_eq!(body.page_ok(&value, p), p != 1, "page {p}");
+            // SAFETY: a slice's bytes, which nothing writes while it stands.
+            assert_eq!(
+                unsafe { body.page_ok(AskedRange::of(&value), p) },
+                p != 1,
+                "page {p}"
+            );
         }
         // A slot across a page's end, at a hundred bytes a value: the
         // first page's failure and the second's are each the read's.
@@ -17286,7 +17510,12 @@ mod tests {
         let first = (rank * w / ZPAGE as u64) as u32;
         for bad in [first, first + 1] {
             assert_eq!(
-                body.values_at(&bytes, rank, &mut |p| PageOk::from(p != bad)),
+                // SAFETY: a slice's bytes, which nothing writes while it stands.
+                unsafe {
+                    body.values_at(AskedRange::of(&bytes), rank, &mut |p| {
+                        PageOk::from(p != bad)
+                    })
+                },
                 StrideAt::Bad(bad),
                 "page {bad} of rank {rank}'s two"
             );

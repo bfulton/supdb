@@ -166,3 +166,9 @@ tests/data/couplings.txt	src/db/vault.rs file name prefix/suffix test	180	182	th
 tests/data/couplings.txt	src/db/vault.rs seg/ord/form ident test	54	55	the crypto pass: the same test's segment, by its stored name
 tests/data/couplings.txt	src/db/vault.rs log record test	12	14	the crypto pass: a log file's key held to its kind in the vault's own log test (log_resume as of another kind, and as of the chained kind)
 tests/data/couplings.txt	src/db.rs sealed log/manifest code	15	16	the crypto pass: under a cipher Wal::chain writes the header whole, its key wrapped as of the chained kind (LogCipher::chained), so that the kind is bound to the key and a header the store chained opens as written
+tests/data/couplings.txt	src/db.rs pager code	39	40	guarantees L: a store under a cipher whose read met a changed byte answers every operation after it, and a settle reads nothing of its own to meet the failure by; Db::settle asks the pager (Pager::check), off every read path and form, one load and a branch a settle in the clear
+tests/data/cost-entries.txt	Blob::block_checksums	0	1	guarantees: a test seam or an accessor read once an open, at no key, entry, block or step of an operation
+tests/data/cost-entries.txt	Db::fail_next_one_sync	0	1	guarantees: a test seam or an accessor read once an open, at no key, entry, block or step of an operation
+tests/data/cost-entries.txt	Db::one_sync_fault_pending	0	1	guarantees: a test seam or an accessor read once an open, at no key, entry, block or step of an operation
+tests/data/cost-entries.txt	Db::refuse_one_growth	0	1	guarantees: a test seam or an accessor read once an open, at no key, entry, block or step of an operation
+tests/data/cost-entries.txt	Db::wal_owed	0	1	guarantees: a test seam or an accessor read once an open, at no key, entry, block or step of an operation

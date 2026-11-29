@@ -179,8 +179,8 @@
 //! file like any other being written, so its commits go to the log as
 //! well, sealed as any commit's are, and the file gets its envelope once
 //! the run closes. A file a writer has mapped for itself
-//! ([`open_mapped`]) is held in memory for as long as the mapping stands
-//! ([`Mapped`]): its envelope is written where the file is finished, and
+//! (`open_mapped`) is held in memory for as long as the mapping stands
+//! (`Mapped`): its envelope is written where the file is finished, and
 //! the cache takes the file over, to give its pages back, only once the
 //! last such mapping has gone.
 
@@ -1938,6 +1938,9 @@ impl Vault {
         key: &Key,
         sync: bool,
     ) -> Result<u64> {
+        // Nothing is made durable in a store whose read met a changed
+        // byte: the seal that would write this answers the failure.
+        self.pager.check()?;
         let aead = (self.data)(&key.0);
         let len = mem.metadata()?.len();
         // Under a key of the file's own, which has no name of the caller's.
@@ -2687,7 +2690,7 @@ impl Vault {
         let wrapped = self.wrap(&log_aad(id, kind), &key)?;
         let as_chained = self.wrap(&log_aad(id, chained), &key)?;
         Ok((
-            LogCipher::new((self.data)(&key.0), id, as_chained)?,
+            LogCipher::new((self.data)(&key.0), id, as_chained, self.pager.clone())?,
             wrapped,
         ))
     }
@@ -2707,7 +2710,12 @@ impl Vault {
             return Ok(None);
         };
         let as_chained = self.wrap(&log_aad(id, chained), &key)?;
-        Ok(Some(LogCipher::new((self.data)(&key.0), id, as_chained)?))
+        Ok(Some(LogCipher::new(
+            (self.data)(&key.0),
+            id,
+            as_chained,
+            self.pager.clone(),
+        )?))
     }
 }
 
@@ -2799,15 +2807,24 @@ pub(crate) struct LogCipher {
     /// The file's key wrapped as of the chained kind, which the header is
     /// written with where a loose file is chained (`Wal::chain`).
     chained: [u8; WRAPPED],
+    /// The store's cache, whose word on a read that failed its check the
+    /// log is held to before it seals a record (`seal_into`).
+    pager: Arc<Pager>,
 }
 
 impl LogCipher {
-    fn new(aead: Box<DynAead>, id: u64, chained: [u8; WRAPPED]) -> Result<LogCipher> {
+    fn new(
+        aead: Box<DynAead>,
+        id: u64,
+        chained: [u8; WRAPPED],
+        pager: Arc<Pager>,
+    ) -> Result<LogCipher> {
         Ok(LogCipher {
             aead,
             id,
             nonces: Nonces::new()?,
             chained,
+            pager,
         })
     }
 
@@ -2835,6 +2852,11 @@ impl LogCipher {
     /// `plain` as the record that lands at `at` in the file, into `out`:
     /// `len u32 | nonce | ciphertext | tag`.
     pub(crate) fn seal_into(&mut self, at: u64, plain: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        // A store whose read met a changed byte writes nothing more to its
+        // log: the record is refused with the read's failure, as every
+        // operation after it is (`Pager::check`), so nothing a caller gives
+        // it is acknowledged over it.
+        self.pager.check()?;
         let len = u32::try_from(plain.len())
             .map_err(|_| refused("a commit too large for one log record"))?;
         let nonce = self.nonces.take()?;

@@ -89,6 +89,7 @@ Ordered by severity. Each finding gives where it is, why it matters, and the fix
   - Two stores in one process with different settings write zero CRCs into the store that wants them; `tests/checksums_off.rs` puts its test in a process of its own because of this.
   - The option is `keep-stable` and public, so this ships.
 - **Fix:** record "no checksums" in the file: a BlockRec flag bit, which is free today, or a superblock field such as f9, which is unread. Then drop the static and pass the setting per writer.
+- **State: fixed at `855320f`.** A reader cannot tell a block stored without a checksum from a damaged one (a zero CRC is a value CRC32C takes, and LZ4 decodes damage into plausible bytes), so the file says it: superblock field 9 is the file's flags (`format::SB_FLAGS`), bit 0 `SB_NO_BLOCK_SUMS`, under the superblock's FNV. A reader skips the block checks of a file that sets it whatever its options, and refuses a flag it does not know as `Unsupported`. The magic does not move: a reader from before the flag errors on such a file (its blocks fail their checksums) and never misreads it, which is the rule's case for no move. The static is gone; the flag is per writer. Field 9 is no longer unchecked (F8): any bit but 0 is refused. Tests in `tests/checksums_off.rs`.
 
 **F6. Medium. The public writer API reaches layout variants the engine never writes, so the promise would cover them.**
 - **Where:** `pub mod flatindex` exports `encode` / `encode_inline` with `prev` checkpoint words, `insert_slack` (a second directory and the `dir_state` publish word) and `record_slack` (`recs_cap` and `bump`) (`flatindex.rs:1725-1815`). Every reader still parses these (`parse_head` at `2168-2206`). They are the old in-place `Store`'s.
@@ -100,7 +101,7 @@ Ordered by severity. Each finding gives where it is, why it matters, and the fix
 
 **F8. Low. Spare fields are not checked, so none of them is spare.**
 - **Unchecked fields:**
-  - superblock f1, f9-11 and f15, and the zero page outside its parts;
+  - superblock f1, f10-11 and f15, and the zero page outside its parts (f9 is the file's flags since `855320f`, its unknown bits refused);
   - SX word 19;
   - key-section words 176-191;
   - BlockRec flags bits 3-7 and its pad (under no checksum at all);

@@ -1,0 +1,114 @@
+diff --git a/src/db.rs b/src/db.rs
+index d6e99f4b..66cefc0e 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -30089,6 +30089,10 @@ impl Reader {
+             return p.crowded();
+         };
+         self.shared.readers.page_pin(slot);
++        if pager::probe_on() {
++            let r = pager::PROBE_REST.with(|r| r.replace(0));
++            pager::PROBE_MAXREST.fetch_max(r, AtomicOrdering::Relaxed);
++        }
+         if !p.crowded() {
+             return false;
+         }
+@@ -37448,6 +37452,10 @@ impl Db {
+     /// own work at its first, so a test of the second kind of reader
+     /// cannot read its peak over a life that had the first in it.
+     #[doc(hidden)]
++    #[doc(hidden)]
++    pub fn probe_cipher_line(&self) -> String {
++        format!("PROBE fillers {:?} max_rest {} breaths_out {}", pager::PROBE_FILLERS.lock().unwrap(), pager::PROBE_MAXREST.load(AtomicOrdering::Relaxed), pager::PROBE_OUT.load(AtomicOrdering::Relaxed))
++    }
+     pub fn restart_cipher_peak(&self) {
+         if let Some(h) = self.vault.as_ref() {
+             h.vault().pager().restart_peak();
+diff --git a/src/db/pager.rs b/src/db/pager.rs
+index 55217302..0c69f6c9 100644
+--- a/src/db/pager.rs
++++ b/src/db/pager.rs
+@@ -289,6 +289,20 @@ pub(crate) trait Grace: Send + Sync {
+ 
+ // ------------------------------------------------------------------ pager --
+ 
++pub(crate) fn probe_on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("SUPDB_PROBE_PASS").is_some())
++}
++fn probe_hold() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("SUPDB_PROBE_HOLD_EVICTOR").is_some())
++}
++thread_local! { pub(crate) static PROBE_REST: Cell<u64> = const { Cell::new(0) }; }
++pub(crate) static PROBE_FILLERS: Mutex<std::collections::BTreeMap<String, u64>> = Mutex::new(std::collections::BTreeMap::new());
++pub(crate) static PROBE_MAXREST: AtomicU64 = AtomicU64::new(0);
++pub(crate) static PROBE_OUT: AtomicU64 = AtomicU64::new(0);
++pub(crate) static PROBE_ARM: AtomicBool = AtomicBool::new(false);
++
+ /// What a pager counts of its own work.
+ #[derive(Default)]
+ struct Counts {
+@@ -770,6 +784,12 @@ impl Pager {
+     /// that holds one phase of a store's life to a line, where an earlier
+     /// phase was held to another (`Db::restart_cipher_peak`).
+     pub(crate) fn restart_peak(&self) {
++        if probe_on() {
++            lock(&PROBE_FILLERS).clear();
++            PROBE_MAXREST.store(0, Ordering::Relaxed);
++            PROBE_OUT.store(0, Ordering::Relaxed);
++            PROBE_ARM.store(true, Ordering::SeqCst);
++        }
+         self.peak.store(self.held(), Ordering::Relaxed);
+     }
+ 
+@@ -997,6 +1017,9 @@ impl Pager {
+             self.nudge();
+             std::thread::sleep(Duration::from_micros(200));
+         }
++        if probe_on() && self.crowded() {
++            PROBE_OUT.fetch_add(1, Ordering::Relaxed);
++        }
+     }
+ 
+     // -- the evictor ---------------------------------------------------
+@@ -1018,6 +1041,15 @@ impl Pager {
+             // Cleared before the look: a fill counted before this is in
+             // what the look reads, and one after it tells again (`nudge`).
+             p.told.store(false, Ordering::Release);
++            if probe_hold() && PROBE_ARM.load(Ordering::SeqCst) && p.over() > 0 {
++                let b0 = p.counts.breaths.load(Ordering::SeqCst);
++                eprintln!("HOLDING evictor at held {} breaths {b0}", p.held());
++                while p.counts.breaths.load(Ordering::SeqCst) == b0 && p.could_give() < p.hard.load(Ordering::Relaxed) + 2 * (unit_chunks() * CHUNK) as u64 {
++                    std::thread::sleep(Duration::from_micros(50));
++                }
++                PROBE_ARM.store(false, Ordering::SeqCst);
++                eprintln!("RELEASED evictor at held {} could_give {} hard {}", p.held(), p.could_give(), p.hard.load(Ordering::Relaxed));
++            }
+             p.follow_room();
+             let idle = !p.pass();
+             if idle {
+@@ -1816,6 +1848,11 @@ impl Paged {
+                             state.store(COLD, Ordering::SeqCst);
+                             Counts::bump(&self.pager.counts.fills);
+                             self.pager.add(self.chunk_len(c) as u64);
++                            if probe_on() {
++                                PROBE_REST.with(|r| r.set(r.get() + self.chunk_len(c) as u64));
++                                let n = format!("{:?}", std::thread::current().name());
++                                *lock(&PROBE_FILLERS).entry(n).or_insert(0) += self.chunk_len(c) as u64;
++                            }
+                             return true;
+                         }
+                         Err(e) => {
+diff --git a/tests/cipher.rs b/tests/cipher.rs
+index b13d8fc0..e651dcc2 100644
+--- a/tests/cipher.rs
++++ b/tests/cipher.rs
+@@ -809,6 +809,7 @@ fn builders_build_through_a_small_cache(
+     let ev = db.forms_events();
+     let blocks = u64::from(n) / 64;
+     let c = db.cipher_counts().unwrap().cache;
++    eprintln!("{} peak {} hard {}", db.probe_cipher_line(), c.peak, cache + 4 * 1044480);
+     if inline {
+         let built = db.blocks_built().1 - before;
+         assert!(

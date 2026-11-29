@@ -65,6 +65,56 @@ impl whole_map_readers::Reader for OrdLendToken {}
 #[cfg(not(target_family = "wasm"))]
 impl whole_map_readers::Reader for StrideLendToken {}
 
+/// A range of address space lent by its address and length
+/// (`MmapBytes::lend_asked_map`), whose bytes are read a span at a time,
+/// each span inside the pages its reader asked for: no reference is made
+/// over the rest, which other threads fill and give back. Also a plain
+/// slice's bytes, for the readers that check a file in memory.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Copy)]
+pub(crate) struct AskedRange<'a> {
+    ptr: *const u8,
+    len: usize,
+    _lent: std::marker::PhantomData<&'a [u8]>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl<'a> AskedRange<'a> {
+    /// A slice's bytes as a range, every span of which may be read.
+    pub(crate) fn of(bytes: &'a [u8]) -> AskedRange<'a> {
+        AskedRange {
+            ptr: bytes.as_ptr(),
+            len: bytes.len(),
+            _lent: std::marker::PhantomData,
+        }
+    }
+
+    /// The range's length.
+    #[inline(always)]
+    pub(crate) fn len(self) -> usize {
+        self.len
+    }
+
+    /// The bytes of `r`, inside the range or a panic, as a slice's index
+    /// checks it.
+    ///
+    /// # Safety
+    /// Every byte of `r` is one no thread writes while the slice stands: a
+    /// slice's (`AskedRange::of`), a mapped file's, or a paged mapping's
+    /// inside a page the caller asked for under a pin or hold that stands
+    /// as long as the slice does.
+    #[inline(always)]
+    pub(crate) unsafe fn span(self, r: std::ops::Range<usize>) -> &'a [u8] {
+        assert!(
+            r.start <= r.end && r.end <= self.len,
+            "a span past the range"
+        );
+        // SAFETY: inside the range, which `'a` keeps mapped; the bytes are
+        // the caller's to vouch for.
+        unsafe { std::slice::from_raw_parts(self.ptr.add(r.start), r.end - r.start) }
+    }
+}
+
 /// A synchronous, random-access source of bytes.
 ///
 /// Implementors must be consistent for the life of the reader: supdb's file
@@ -580,19 +630,20 @@ impl MmapBytes {
     /// borrow is read out of a page asked for under the read's own pin. A
     /// reader with no such check a page asks with `slice_at` and reads what
     /// it is handed.
+    ///
+    /// Lent as an `AskedRange`, an address and a length that make no
+    /// reference: a paged mapping's pages are filled by the thread that
+    /// first asks for one and given back once no pinned reader could hold
+    /// it, so a slice over the whole range would be a shared borrow of
+    /// bytes other threads write. A reader takes a slice of the bytes it
+    /// reads, each inside a page it asked for (`AskedRange::span`).
     #[inline]
-    pub(crate) fn lend_asked_map(&self, _: StrideLendToken) -> &[u8] {
-        // SAFETY: `len` bytes at `ptr` are the mapping's address range,
-        // kept mapped by `own` for as long as `self` stands. A mapped
-        // file's bytes never change under a name. A paged mapping's do: a
-        // page is filled by the thread that first asks for it and given
-        // back once no pinned reader could hold it, so this borrow spans
-        // bytes other threads write, and it is sound by what is read
-        // through it and not by its type. Nothing reads through a slice
-        // but at the offsets its reader wrote, the seal's readers read
-        // only inside a page they asked for under a pin that still stands,
-        // and no thread writes such a page.
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len as usize) }
+    pub(crate) fn lend_asked_map(&self, _: StrideLendToken) -> AskedRange<'_> {
+        AskedRange {
+            ptr: self.ptr,
+            len: self.len as usize,
+            _lent: std::marker::PhantomData,
+        }
     }
 
     /// The first byte of each system page of `len` bytes at `off` read,
