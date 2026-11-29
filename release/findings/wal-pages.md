@@ -330,3 +330,46 @@ with `--toggle-collect='<supdb::db::Wal>::durable_named'` for the second.
 The prediction missed by taking the copy at 32 bytes an instruction; under
 callgrind it ran at 7.6, 537 instructions a page. The walk itself is the
 same to one instruction (`replay_frames`, 31,290,711 and 31,290,712).
+
+### The pages paired, in the engine
+
+The prototype against itself with the pages taken away (`SUPDB_WAL_UNPAGED`,
+a switch for this pricing alone, which comes out before anything lands):
+one binary at `ae142443`, the two arms alternated round by round, four rounds
+a sitting, the order reversed in the second sitting, each run
+
+    [SUPDB_WAL_UNPAGED=1] bench ab --arms supdb,supdb --size 1000000 \
+      --passes load,read,mixes --reps 2
+
+The paged arm laid 40,610 page headers a run, the unpaged arm none. Paged
+over unpaged, the median of the rounds:
+
+| cell | sitting 1 | sitting 2 |
+|---|---|---|
+| the ordered load | 1.037 | 0.994 |
+| the shuffled load | 1.000 | 1.030 |
+| point reads (the control: nothing a header reaches) | 1.009 | 1.011 |
+| ycsb-A | 1.035 | 1.018 |
+| ycsb-F | 1.036 | 1.021 |
+| device bytes a byte stored, the load | 1.000 | 1.000 |
+
+No cell moves past the control's lean in both sittings: the one header a
+page begun is not resolved here. The first pairing of it, at `e22a7bba`,
+read the shuffled load at 0.925 and 0.935, and that was the prototype's
+bug, not the pages' price: `Wal::recycle` read a spare's header through an
+open that writes, the read failed, every spare was cut to nothing, and no
+recycled log was pre-written. `strace -f -tt -T -y` over the load at a
+million keys named it, the unpaged log seeking back after a padded write
+about 495 times a store and the paged one 3 times; at `ae142443` the two
+make the same calls, 971-981 fdatasyncs, 498-501 seeks and 1,001-1,005
+writes a store, the syncs' total 1.12-1.25 s a load in both.
+
+The probe of single durable commits (`commitprobe/`, `probe DIR vda V 1 N`
+for V of 128, 16,384 and 131,072 bytes, the engine at 6163432b against the
+prototype at `abda666a`, alternated in two sittings) reads the device's
+bytes a commit within a few tenths of a percent at each size, with 27,
+2,019 and 6,429 headers laid a run, and its latencies move by a tenth
+within each binary, so they resolve nothing. Its stores never rotate, so
+the bug above did not reach it.
+
+The header raised at each append is priced in the engine next.
