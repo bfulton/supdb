@@ -13876,8 +13876,9 @@ fn racy_cut(a: usize, len: usize, mut step: impl FnMut(usize, usize)) {
 ///
 /// # Safety
 /// `src..src + len` lies in one live allocation, and every access to it
-/// that may race this copy is atomic (`racy_copy_in`); `dst..dst + len` is
-/// writable and no other thread reaches it.
+/// that may race this copy is a `racy_copy_in` of the same start and length,
+/// so that each byte is read at the size and address it is written;
+/// `dst..dst + len` is writable and no other thread reaches it.
 #[inline(always)]
 unsafe fn racy_copy_out(src: *const u8, dst: *mut u8, len: usize) {
     use std::sync::atomic::{AtomicU16, AtomicU8};
@@ -13886,6 +13887,10 @@ unsafe fn racy_copy_out(src: *const u8, dst: *mut u8, len: usize) {
         // (`racy_cut`); the caller's.
         unsafe {
             let (s, d) = (src.add(i), dst.add(i));
+            debug_assert!(
+                (s as usize).is_multiple_of(n),
+                "a racy load of {n} at an address it does not divide"
+            );
             match n {
                 1 => *d = AtomicU8::from_ptr(s as *mut u8).load(AtomicOrdering::Relaxed),
                 2 => (d as *mut u16).write_unaligned(
@@ -13910,7 +13915,8 @@ unsafe fn racy_copy_out(src: *const u8, dst: *mut u8, len: usize) {
 /// # Safety
 /// `dst..dst + len` lies in one live allocation, this thread is the one
 /// writer of it (the record's lock is held), and every access to it that
-/// may race this copy is atomic; `src..src + len` is readable.
+/// may race this copy is a `racy_copy_out` of the same start and length;
+/// `src..src + len` is readable.
 #[inline(always)]
 unsafe fn racy_copy_in(src: *const u8, dst: *mut u8, len: usize) {
     use std::sync::atomic::{AtomicU16, AtomicU8};
@@ -13919,6 +13925,10 @@ unsafe fn racy_copy_in(src: *const u8, dst: *mut u8, len: usize) {
         // (`racy_cut`); the caller's.
         unsafe {
             let (s, d) = (src.add(i), dst.add(i));
+            debug_assert!(
+                (d as usize).is_multiple_of(n),
+                "a racy store of {n} at an address it does not divide"
+            );
             match n {
                 1 => AtomicU8::from_ptr(d).store(*s, AtomicOrdering::Relaxed),
                 2 => AtomicU16::from_ptr(d as *mut u16)

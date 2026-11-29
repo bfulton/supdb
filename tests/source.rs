@@ -4866,10 +4866,16 @@ const CI_ON: &[(&str, &str, &str)] = &[
 ];
 
 /// Groups of scripts/check.sh no CI job runs, each with why.
-const CI_NOT_RUN: &[(&str, &str)] = &[(
-    "cost",
-    "most of an hour under valgrind, and red by function against a line the branch has grown apart from: run by hand, cost.yml",
-)];
+const CI_NOT_RUN: &[(&str, &str)] = &[
+    (
+        "cost",
+        "most of an hour under valgrind, and red by function against a line the branch has grown apart from: run by hand, cost.yml",
+    ),
+    (
+        "tsan",
+        "a nightly toolchain, which no workflow pins, and the standard library built twice under the sanitizer: run by hand where a change reaches the shared table's copies",
+    ),
+];
 
 /// The groups scripts/check.sh's loop knows, by its case's labels (`a)` or
 /// `a | b)`, at the first label's indent, a case inside a group read past
@@ -7690,4 +7696,123 @@ fn a_maps_reader_or_a_backtrace_in_the_library_fails() {
         format!("{t}\n// reads /proc/self/maps for a Backtrace under RUST_BACKTRACE\n")
     });
     assert_eq!(maps_readers(&src), Vec::<String>::new());
+}
+
+// The shared table's sequence lock (`release/findings/unsafe.md`, US-1):
+// the four places a value is copied beside the writers that overwrite it
+// in place copy it by relaxed atomics, the readers' two by atomic loads
+// and the writers' two by atomic stores, each through the function that
+// does so. A plain copy at any of them races the other side's accesses,
+// which the memory model makes undefined however the lock's fences order
+// them, and passes every test: a torn copy is thrown away. So each body is
+// held here to naming its atomic copy and no plain one.
+
+/// Each site, the scope the lexer keys it by in `src/db.rs`, and the
+/// atomic copy it makes.
+const RACY_SITES: &[(&str, &str)] = &[
+    ("MemTable::lean_read", "racy_copy_out"),
+    ("MemTable::copy_chain", "copy_racy_into"),
+    ("MemTable::lean_overwrite", "racy_copy_in"),
+    ("MemTable::rewrite_in_place", "overwrite_racy"),
+];
+
+/// The plain copies: of a slice, into a vector, a chunk's value lent as a
+/// slice, an arena's range filled through one.
+const RACY_PLAIN: &[&str] = &[
+    "copy_nonoverlapping",
+    "copy_from_slice",
+    "extend_from_slice",
+    ".value()",
+    "fill(",
+    ".write(",
+];
+
+/// Where a site's body breaks the rule, or names a site no longer there.
+fn racy_check(db_rs: &str) -> Result<(), String> {
+    let lines = lex::regions(db_rs);
+    let mut bad = Vec::new();
+    for (scope, copy) in RACY_SITES {
+        let body: String = lines
+            .iter()
+            .filter(|l| !l.test && l.scope == *scope)
+            .map(|l| format!("{}\n", l.code))
+            .collect();
+        if body.is_empty() {
+            bad.push(format!("{scope}: no such scope in src/db.rs"));
+            continue;
+        }
+        if !body.contains(&format!("{copy}(")) {
+            bad.push(format!("{scope}: does not copy by `{copy}`"));
+        }
+        for plain in RACY_PLAIN {
+            if body.contains(plain) {
+                bad.push(format!("{scope}: a plain copy, `{plain}`"));
+            }
+        }
+    }
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(bad.join("\n"))
+    }
+}
+
+#[test]
+fn the_sequence_locks_copies_are_atomic_on_both_sides() {
+    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    if let Err(e) = racy_check(&text) {
+        panic!("{e}\nEach copy of a value a shared table overwrites in place is made by its atomic copy (US-1).");
+    }
+}
+
+/// The check's red inputs: each site with its atomic copy swapped for the
+/// plain one it replaced, and a plain copy added beside one.
+#[test]
+fn a_plain_copy_at_a_sequence_locks_site_fails() {
+    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    let swaps = [
+        (
+            "unsafe { racy_copy_out(src, buf.as_mut_ptr() as *mut u8, len) }",
+            "unsafe { std::ptr::copy_nonoverlapping(src, buf.as_mut_ptr() as *mut u8, len) }",
+            "MemTable::lean_read",
+        ),
+        (
+            "unsafe { racy_copy_in(value.as_ptr(), old as *mut u8, len) }",
+            "unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), old as *mut u8, len) }",
+            "MemTable::lean_overwrite",
+        ),
+        (
+            "c.copy_racy_into(&mut out.bytes);",
+            "out.bytes.extend_from_slice(c.value());",
+            "MemTable::copy_chain",
+        ),
+        (
+            "self.vals.overwrite_racy(head as usize + CHUNK_HDR, value);",
+            "self.vals.fill(head as usize + CHUNK_HDR, value.len(), |b| b.copy_from_slice(value));",
+            "MemTable::rewrite_in_place",
+        ),
+    ];
+    for (from, to, scope) in swaps {
+        assert_eq!(
+            text.matches(from).count(),
+            1,
+            "the red input's anchor: {from}"
+        );
+        let e = racy_check(&text.replacen(from, to, 1)).expect_err(scope);
+        assert!(
+            e.contains(&format!("{scope}: does not copy by")),
+            "{scope}: {e}"
+        );
+        assert!(
+            e.contains(&format!("{scope}: a plain copy")),
+            "{scope}: {e}"
+        );
+    }
+    let (from, _, scope) = swaps[0];
+    let added = format!("{from};\n        unsafe {{ std::ptr::copy_nonoverlapping(src, buf.as_mut_ptr() as *mut u8, len) }}");
+    let e = racy_check(&text.replacen(from, &added, 1)).expect_err("a plain copy beside");
+    assert!(
+        e.contains(&format!("{scope}: a plain copy, `copy_nonoverlapping`")),
+        "{e}"
+    );
 }
