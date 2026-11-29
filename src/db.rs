@@ -59590,7 +59590,17 @@ impl Maint {
                     .z
                     .build_io_class
                     .store(io_priority_class(), AtomicOrdering::Relaxed);
-                idle_cpu_priority();
+                // Under a cipher the build reads its segment through the
+                // store's cache under a hold (`pager::Hold`), and the
+                // evictor waits for the hold to rest before it gives back
+                // anything: a thread of the idle class, preempted between
+                // two rests by readers that keep the cores, stood at its
+                // era for a second and more while the cache took in
+                // twelve times its budget. There the build keeps the
+                // readers' class, and its I/O the idle one.
+                if io_ev.pager.is_none() {
+                    idle_cpu_priority();
+                }
                 let r = if zbuild_hold_wait(&hold, ZHOLD_START, Some(&io_ev.life)) {
                     Ok(zfile::Outcome::Cancelled)
                 } else if fail {
@@ -61318,6 +61328,103 @@ mod cipher_looks {
                 live - 1,
                 "away {away}: a seek reads the level of the index it seeks"
             );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A partition's form file under a cipher is built through the store's
+    /// cache under a hold (`pager::Hold`), and the cache's evictor waits
+    /// for every hold to rest before it gives anything back: the builder's
+    /// thread keeps the readers' scheduling class there, where a plain
+    /// store's takes the idle one. In the idle class, beside readers that
+    /// kept every core, the builder was preempted between two rests and
+    /// stood at its era for a second and more, and the cache took in
+    /// twelve times its budget behind it. The builds are parked at their
+    /// start, after the thread has chosen its class, and the class read
+    /// from the kernel's account of each builder's thread.
+    #[test]
+    fn a_form_build_under_a_cipher_keeps_the_readers_class() {
+        // The scheduling policy of each of this process's threads named
+        // `supdb-zbuild`, from its `stat` (field 41).
+        fn builders() -> Vec<(String, u32)> {
+            let mut out = Vec::new();
+            for e in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+                let task = e.path();
+                let comm = std::fs::read_to_string(task.join("comm")).unwrap_or_default();
+                if comm.trim() != "supdb-zbuild" {
+                    continue;
+                }
+                let stat = std::fs::read_to_string(task.join("stat")).unwrap_or_default();
+                let policy = stat
+                    .rsplit(')')
+                    .next()
+                    .and_then(|r| r.split_whitespace().nth(38))
+                    .and_then(|p| p.parse().ok());
+                if let Some(p) = policy {
+                    out.push((e.file_name().to_string_lossy().into_owned(), p));
+                }
+            }
+            out
+        }
+        for paged in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "supdb-next-cipher-zclass-{paged}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let opts = Options {
+                encryption: if paged {
+                    Encryption::Cipher(vault::tests::cipher(13))
+                } else {
+                    Encryption::None
+                },
+                zpages: ZPages::Always,
+                zpages_under_cipher: true,
+                partition_bytes: Some(256 << 10),
+                ..Options::default()
+            };
+            let mut db = Db::create(&dir, opts).unwrap();
+            db.hold_zpage_build(true);
+            for i in 0..60_000u32 {
+                let mut v = format!("value {i:08} ").into_bytes();
+                v.resize(100, b'x');
+                db.append(format!("k{i:08}").as_bytes(), &v);
+                if i % 500 == 499 {
+                    db.commit().unwrap();
+                }
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+            let t = std::time::Instant::now();
+            while !db.zpage_build_held() {
+                assert!(
+                    t.elapsed() < std::time::Duration::from_secs(60),
+                    "paged {paged}: no build parked at its start: {:?}",
+                    db.zpage_counts()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let found = builders();
+            db.hold_zpage_build(false);
+            db.zpages_settle().unwrap();
+            assert!(
+                !found.is_empty(),
+                "paged {paged}: a build parked with no builder's thread to read"
+            );
+            if paged {
+                assert!(
+                    found.iter().all(|&(_, p)| p != libc::SCHED_IDLE as u32),
+                    "a builder under a cipher in the idle class: {found:?}"
+                );
+            } else {
+                // The reading's premise: the class a plain store's builder
+                // takes is the one it reads.
+                assert!(
+                    found.iter().any(|&(_, p)| p == libc::SCHED_IDLE as u32),
+                    "a plain store's builder not read in the idle class: {found:?}"
+                );
+            }
             drop(db);
             let _ = std::fs::remove_dir_all(&dir);
         }
