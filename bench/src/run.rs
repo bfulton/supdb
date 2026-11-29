@@ -3503,8 +3503,12 @@ fn one_pass(
     // The cold point reads, last on this store, so that no cell timed on
     // it follows a churn of the machine's caches; in core alone, since
     // under a bound the churn's buffer would be charged to the pass's
-    // group, and out of core every first touch is the device's anyway.
-    let read_cold_s = if passes.read_cold && plan.bound.is_none() {
+    // group, and out of core every first touch is the device's anyway;
+    // and on a machine whose last-level cache was read.
+    if passes.read_cold && plan.bound.is_none() && cold_cache_bytes().is_none() {
+        eprintln!("coldread {arm} {size}: left out, the machine read no last-level cache");
+    }
+    let read_cold_s = if cold_reads_run(&passes, plan) {
         let c0 = counting.begin();
         let got = cold_reads(e.as_mut(), arm, size, &km, plan, &mut churn_before_cold)?;
         counting.end(c0, COLD_WORKLOAD, "", None, got.reads);
@@ -6222,12 +6226,30 @@ impl std::fmt::Display for Window {
 /// The churn's buffers, made on a cell's first churn and held for its
 /// rounds, so that a churn is a walk of memory and not the faults and
 /// zeroing of fresh pages: the machine's last-level cache in all -- the L3
-/// where `Machine` read one, the L2 where it read no L3 -- split across a
-/// buffer a core. Given back at the cell's end (`release_churn_buffers`):
+/// as `Machine` read it (`cold_cache_bytes`) -- split across a buffer a
+/// core. Given back at the cell's end (`release_churn_buffers`):
 /// held for the process, they moved FASTER's lag bursts on the fresh store
 /// after the cell 1.11-1.37x faster in two sittings with the cells before
 /// it at 1.00-1.10, and given back, 0.82-1.14x either way.
 static CHURN_BUFS: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+
+/// The last-level cache the churn walks over, as `Machine` read it: the
+/// L3, and none where it read no L3. Apple's chips report none, their
+/// cache past the cores' L2 being one no counter names, and a churn the
+/// size of their L2 did not take: the macOS runner refused the cell in both
+/// attempts, the churned rounds the slower in 11 and 15 of 32. Where none
+/// was read the cell is left out (`cold_reads_run`), as the device's bytes
+/// are where no device can be read, and never sized from another cache.
+pub fn cold_cache_bytes() -> Option<usize> {
+    let l3 = crate::machine::Machine::detect().l3;
+    (l3 > 0).then_some(l3)
+}
+
+/// Whether a pass reads the cold cell: asked for, in core, and on a
+/// machine whose last-level cache was read (`cold_cache_bytes`).
+pub fn cold_reads_run(passes: &Passes, plan: &Plan) -> bool {
+    passes.read_cold && plan.bound.is_none() && cold_cache_bytes().is_some()
+}
 
 /// Every core's caches walked over by memory of no store's: a thread a
 /// core, each over its share of the last-level cache's bytes a cache line
@@ -6238,7 +6260,7 @@ static CHURN_BUFS: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::n
 pub fn churn_caches() {
     let m = crate::machine::Machine::detect();
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let llc = if m.l3 > 0 { m.l3 } else { m.l2 };
+    let llc = cold_cache_bytes().expect("a churn on a machine that read its last-level cache");
     let share = (llc / cores).max(m.cache_line.max(64));
     let mut bufs = CHURN_BUFS.lock().unwrap_or_else(|e| e.into_inner());
     if bufs.len() != cores || bufs.iter().any(|b| b.len() != share) {
@@ -6917,7 +6939,8 @@ mod tests {
     /// The cold point reads enter a row through the one push that refuses a
     /// quantity with no direction (`Samples::push`), for an arm that scans
     /// and for one that does not, as a sample a pass; a pass under a bound,
-    /// or one that leaves them out, carries none.
+    /// or one that leaves them out, carries none, and on a machine that read
+    /// no last-level cache no pass carries one.
     #[test]
     fn a_passes_cold_reads_enter_the_row() {
         let root = std::env::temp_dir().join(format!("supdb-next-coldrow-{}", std::process::id()));
@@ -6934,6 +6957,13 @@ mod tests {
             let one = one_pass(arm, &root.join(arm), 5_000, 1, &plan, &payload, None).unwrap();
             let g = engines::guarantee(arm).unwrap();
             let ms = pass_measurements(5_000, arm, g, &one);
+            if cold_cache_bytes().is_none() {
+                assert!(
+                    !row_has(&ms, COLD_WORKLOAD),
+                    "{arm}: no cache read, no cell"
+                );
+                continue;
+            }
             let m = ms
                 .iter()
                 .find(|m| m.workload == COLD_WORKLOAD && m.quantity == "reads_per_s")
@@ -8129,12 +8159,13 @@ mod tests {
         )
         .unwrap();
         let one = one_pass("supdb", &root.join("one"), 2_000, 1, &plan, &payload, None).unwrap();
-        assert!(
+        assert_eq!(
             row_has(
                 &pass_measurements(2_000, "supdb", Guarantee::Durable, &one),
                 COLD_WORKLOAD
             ),
-            "the pass ran the cold reads"
+            cold_reads_run(&plan.passes, &plan),
+            "the pass ran the cold reads where the machine has the cell"
         );
         let flat: std::collections::BTreeSet<String> =
             one.flat().into_iter().map(|(n, _)| n).collect();

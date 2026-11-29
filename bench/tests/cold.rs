@@ -11,8 +11,8 @@
 
 use supdb_bench::engines::{self, Batch};
 use supdb_bench::run::{
-    churn_before_cold, churn_buffer_bytes, churn_caches, cold_premise_holds, cold_reads,
-    flush_own_caches, ColdStep, Plan, COLD_ROUND, COLD_ROUNDS, KEY_SIZE,
+    churn_before_cold, churn_buffer_bytes, churn_caches, cold_cache_bytes, cold_premise_holds,
+    cold_reads, flush_own_caches, ColdStep, Plan, COLD_ROUND, COLD_ROUNDS, KEY_SIZE,
 };
 use supdb_bench::workload::{Payload, Rng};
 use supdb_bench::Scale;
@@ -25,6 +25,13 @@ use supdb_bench::Scale;
 /// the rounds is refused before a get.
 #[test]
 fn cold_reads_whose_churn_did_not_take_are_refused() {
+    // A machine that read no last-level cache has no cold cell
+    // (`run::cold_cache_bytes`), which the library's test of the row holds;
+    // there is no churn here to hold to its premise.
+    if cold_cache_bytes().is_none() {
+        eprintln!("the machine read no last-level cache: no cold cell to test");
+        return;
+    }
     let root = std::env::temp_dir().join(format!("supdb-next-coldliar-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();

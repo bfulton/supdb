@@ -191,9 +191,12 @@ clock and then timed, last on the store the mixes leave (`run::cold_reads`):
   and never in the rate.
 - Thirty-two rounds more of as many fresh keys, each after a churn of
   every core's caches by memory of no store's (`run::churn_caches`): the
-  last-level cache's bytes in all as `Machine` reads them (the L3, or the
-  L2 where it read no L3), split across a thread a core, each walking its
-  share a line at a time, writing, twice. These are the cell.
+  last-level cache's bytes in all as `Machine` reads them, split across a
+  thread a core, each walking its share a line at a time, writing, twice.
+  These are the cell. Where `Machine` reads no L3 the cell is left out, as
+  the device's bytes are where no device can be read: Apple's chips report
+  none, and a churn the size of their L2 did not take there, the churned
+  rounds the slower in 11 and 15 of 32 on the hosted macOS runner.
 
 The sizes are counts (`examples/cold_curve.rs`, the price of a get by its
 place after a churn beside the same keys again, at `33d3a8c`). A store
