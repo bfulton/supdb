@@ -165,6 +165,19 @@ if (large === 0) fails.push("LARGE: no pristine case was opened past the limit")
     if (r !== 0 || seen.at(-1) !== off) fails.push(`HOSTREAD at ${off}: ${r}, saw ${seen.at(-1)}`);
   }
   if (new Uint8Array(memory.buffer)[4] !== 7) fails.push("HOSTREAD wrote nothing");
+  // A pointer at or past 2^31 into the module's memory, which a memory
+  // past 2 GiB holds: it arrived negative, and the write into the memory
+  // was refused. The buffer is allocated lazily; one page of it is touched.
+  const big = { buffer: new ArrayBuffer(2 ** 31 + 4096) };
+  const into = hostImports(
+    16,
+    (_off, dst) => dst.fill(9),
+    () => big,
+    (e) => fails.push(`HOSTREAD ptr ${e.message}`),
+  );
+  const ptr = 2 ** 31 + 8;
+  if (into.supdb_host_read(0, ptr | 0, 4) !== 0) fails.push("HOSTREAD ptr: the read refused");
+  if (new Uint8Array(big.buffer)[ptr] !== 9) fails.push("HOSTREAD ptr: nothing written at 2^31 + 8");
 }
 
 for (const f of fails.slice(0, 40)) console.log(f);

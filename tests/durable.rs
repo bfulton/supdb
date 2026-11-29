@@ -5130,6 +5130,12 @@ fn a_changed_byte_inside_the_log(tag: &str, base: Options) {
             match Db::open(&d, opts.clone()) {
                 Ok(db) if sealed => {
                     holds_the_first(&db, 10, &format!("{tag}: byte {at} bit {bit}"));
+                    // Read short, and said, the sealed bytes kept.
+                    assert_eq!(
+                        said(&db),
+                        vec![(wal.clone(), Some(format!("{wal}.aside")))],
+                        "{tag}: byte {at} bit {bit}: said"
+                    );
                     drop(db);
                     // The directory as it was before the open cut the log.
                     for e in std::fs::read_dir(&d).unwrap() {
@@ -5175,6 +5181,7 @@ fn a_changed_byte_inside_the_log(tag: &str, base: Options) {
     std::fs::write(&log, &bytes).unwrap();
     let db = Db::open(&d, opts.clone()).expect("a change in the last batch reads as a tear");
     holds_the_first(&db, 39, &format!("{tag}: a torn last batch"));
+    assert!(said(&db).is_empty(), "{tag}: a tear, nothing said");
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }

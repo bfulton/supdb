@@ -167,19 +167,20 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   an epoch an open draws and the sealed slot carries). Done when the case
   is refused in a store test, every crash window of a rotation still opens,
   and the README's sentence on it goes.
-- [ ] **A sealed log's lost first sector told from damage.** Under a
-  cipher a log file whose first sector reads as zeroes opens as a log with
-  nothing in it, and nothing is said: the sector held the file's key, so
-  no record behind it can be opened to say whether acknowledged commits
-  stood there, and a power cut that lost the unsynced first page of a
-  file a rotation began leaves the same bytes. In the clear the open keeps
-  the file's bytes and says so where a commit of the file's verifies
-  behind the sector (`Db::log_read_short`). Wanted: what the store knows
-  of the file from elsewhere (the manifest's word that the log is needed,
-  the next file's chained header) held against a zeroed header. Done when
-  a store test zeroes the live sealed log's first sector over forty
-  acknowledged commits and the open refuses or says so, and every crash
-  window of a rotation still opens
+- [ ] **A log's lost first sector told from damage.** A log file whose
+  first sector reads as zeroes opens as a log with nothing in it: the
+  sector held the file's salt, or under a cipher its key, so nothing
+  behind it can be verified, and a power cut that lost the unsynced first
+  page of a file a rotation began leaves the same bytes. The open keeps
+  the file's bytes and says so wherever anything stands behind the sector
+  (`Db::log_read_short`), and goes on without them, under `Always` too,
+  where a damaged first sector over synced frames drops acknowledged
+  commits. Wanted: what the store knows of the file from elsewhere (the
+  manifest's word that the log is needed, the next file's chained header)
+  held against a zeroed header, so that a zeroed first sector over frames
+  a sync acknowledged is refused. Done when a store test zeroes the live
+  log's first sector over forty acknowledged commits, plain and sealed,
+  and the open refuses, and every crash window of a rotation still opens
   (`release/findings/hostile-input.md`, "The sealed log's states").
 - [ ] **Nonces under a cipher across copies of a process the process
   cannot see.** A fork draws a fresh prefix; a virtual machine's snapshot

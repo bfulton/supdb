@@ -6595,12 +6595,15 @@ impl Wal {
     /// covered every record in it -- a gap is a record lost, and the
     /// open refuses as it always did.
     ///
-    /// The fourth answer is whether a whole batch of this file's stands
-    /// behind where its walk ended, past the sequence it reached, over
-    /// bytes a lost sector may explain: the file cannot say whether it
-    /// was torn or damaged there, and the open keeps its bytes before it
-    /// cuts them (`wal_set_aside`). Where no lost sector explains them,
-    /// the replay refuses (`replay_frames`).
+    /// The fourth answer is whether the file was read short: a whole
+    /// batch of this file's stands behind where its walk ended, past the
+    /// sequence it reached, in a file that cannot say whether it was torn
+    /// or damaged there, or the look for one spent the work a log's own
+    /// tail asks; the open keeps its bytes before it cuts them
+    /// (`wal_set_aside`). Where the header is salted and says each frame
+    /// was synced before the next was written, such a batch is damage and
+    /// the replay refuses; where the batch begins at or below `from`,
+    /// nothing was lost and the walk goes on past it (`replay_frames`).
     ///
     /// A run of ordered ingest takes sequence numbers and writes no frame
     /// (`Db::commit_direct`), so the batch after one begins past a gap.
@@ -7064,7 +7067,8 @@ fn wal_commit_at(buf: &[u8], q: usize, seed: u32) -> Option<u64> {
 /// about none -- only a batch of its own behind the end is checked whole --
 /// and a file made so that every offset leads to a long check would
 /// otherwise cost the square of its length (`wal_whole_batch_behind`,
-/// `vault::LogCipher::open_record_after`).
+/// `vault::LogCipher::records_behind`). Spent, it ends the look, and the
+/// file is read short and said, never refused.
 pub(crate) struct WalBudget {
     left: u64,
     spent: bool,
@@ -25687,8 +25691,8 @@ pub struct Db {
     /// (`Db::trace_wal_syncs`); `None` where the open cut nothing.
     wal_opened: Option<(PathBuf, u64)>,
     /// The log files this open read to an end it could not tell from
-    /// damage (`Db::log_read_short`).
-    log_short: Vec<LogReadShort>,
+    /// damage, and what it kept of them (`Db::log_read_short`).
+    read_short: Vec<LogReadShort>,
     /// A test's failure (`RUN_FAULT_*`) for the next direct run to open,
     /// handed to its writer where it opens: `Db::fail_next_run_write`
     /// with no run open.
@@ -40215,7 +40219,7 @@ impl Db {
             fail_guard: 0,
             wal_trace: None,
             wal_opened: None,
-            log_short: Vec::new(),
+            read_short: Vec::new(),
             run_fault_open: 0,
             wal_dir_unsynced: false,
             upkeeper: None,
@@ -40283,8 +40287,10 @@ impl Db {
     /// `sync` or `flush` after an open that replayed frames makes them
     /// durable as it would frames committed since. A log file that begins
     /// with a sector of zeroes, the first page of a file no sync ever
-    /// covered and a power cut lost, is a log with nothing in it; a header
-    /// that is neither a log's nor zeroes over its first sector is refused.
+    /// covered and a power cut lost, is a log with nothing in it, its
+    /// bytes kept and said where anything stands behind the sector; a
+    /// header that is neither a log's nor zeroes over its first sector is
+    /// refused, and so is a salted header that fails its CRC.
     ///
     /// The manifest slots are read out of the page cache too, and both
     /// are fdatasynced as the open found them before it removes any file
@@ -41005,9 +41011,10 @@ impl Db {
         // out of the page cache, after a process kill, as readily as off
         // the device, so none of them is known durable.
         let mut applied: Vec<bool> = Vec::with_capacity(wal_ids.len());
-        // Which files a whole batch of their own stands behind the end of
-        // their walk in, over bytes a lost sector may explain
-        // (`Wal::replay`): kept before the cut, as a lost first sector's.
+        // Which files were read short (`Wal::replay`): a whole batch of
+        // their own behind the end of their walk in a file that cannot say
+        // whether it was torn or damaged, or a look that spent its work;
+        // kept before the cut, as a lost first sector's.
         let mut wal_behind: Vec<u64> = Vec::new();
         // The numbers the pieces of runs taken at an open hold, here or
         // above: no frame has them, and none is missing.
@@ -41088,9 +41095,9 @@ impl Db {
             .into_iter()
             .chain(wal_later.iter().copied())
             .collect();
-        let mut log_short = wal_set_aside(dir, &wal_ids, &wal_behind, &past_end)?;
-        log_short.append(&mut runs_kept);
-        let set_aside = log_short.iter().filter(|r| r.kept.is_some()).count() as u64;
+        let mut read_short = wal_set_aside(dir, &wal_ids, &wal_behind, &past_end)?;
+        read_short.append(&mut runs_kept);
+        let set_aside = read_short.iter().filter(|r| r.kept.is_some()).count() as u64;
         wal_ids.truncate(live_wal + 1);
         // The older files whose frames replay applied are loose, as a
         // rotation that left them unsynced would have left them: the first
@@ -41598,7 +41605,7 @@ impl Db {
             fail_guard: 0,
             wal_trace: None,
             wal_opened,
-            log_short,
+            read_short,
             run_fault_open: 0,
             wal_dir_unsynced: false,
             upkeeper: None,
@@ -46695,7 +46702,7 @@ impl Db {
     /// file it began, whose every frame was synced before the next was
     /// written: there they are damage and nothing else.
     pub fn log_read_short(&self) -> &[LogReadShort] {
-        &self.log_short
+        &self.read_short
     }
 
     /// A test's: the most plaintext a sealed log record of the live log
