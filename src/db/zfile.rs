@@ -18175,7 +18175,10 @@ mod tests {
         assert!(b.file_bytes > 16 * ZPAGE as u64, "pages to read back in");
         assert!(
             b.stride_device && b.left_seal().is_some(),
-            "pages read back in after the drop left the build with no word"
+            "pages read back in after the drop left the build with no word: read the \
+             device {}, {:?}",
+            b.stride_device,
+            b.drops
         );
     }
 
