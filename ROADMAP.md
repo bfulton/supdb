@@ -20,11 +20,17 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   the thread costs A a sixth less and E an unresolved amount. Done when E's
   price is counted at ten, a hundred and three hundred thousand keys and
   the alert is keyed on what E needs. Design: as above.
-- [ ] **The one writer's get beside FASTER's.** C on a clean store reads
-  ahead in the quick row at `33bc663`; F's gets still trail. Done when C
-  and F's gets read level or ahead in both orders of a pairing at a hundred
-  thousand keys. Design: `docs/engine.md`, "Past FASTER: what an operation
-  costs".
+- [ ] **The one writer's get beside FASTER's.** C reads ahead in both
+  orders at a hundred thousand keys on the store read through before each
+  mix family (`cdf0f3c`); on a store both arms meet cold, FASTER's first
+  touches lead. F's gets trail 1.44x by kind: about seven tenths is the
+  forms kept beside the commits and the appends that seal the table under
+  the mix, the rest the one writer's three dependent loads to a value
+  against the shared table's two, and the shared table reads them level.
+  Done when F's gets read level or ahead in both orders of a pairing at a
+  hundred thousand keys, which the item above closes with it if it stands
+  the forms down onto the shared table. Design: `docs/engine.md`, "Past
+  FASTER: what an operation costs".
 - [ ] **The held log's small bursts.** The one-percent burst at ten
   thousand keys reads 0.85x of FASTER and the full rewrite at a hundred
   thousand 0.96x in the quick row at `33bc663`. Done when both read level
@@ -69,14 +75,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   returns the memos' memory and is off, since the hot-raw policy's room is
   drawn from memory the slab moves. Done when the room is drawn from
   something else and the slab is priced again at both ten-million bounds.
-- [ ] **A fall back held by a segment's last key.** In the clear an open
-  sweeps an unnamed segment newer than every segment its slot names where
-  that slot's segments or a run's temp name hold its last key. A merge
-  output past what the slot covers that folded in a run's piece, whose temp
-  name the newer slot retired, reads as a seal's and is swept: under media
-  damage, its writes are lost. Done when a segment says in its bytes that it
-  is a merge's output and an open shows no merge in the crash window past
-  its slot.
 - [ ] **A store under a cipher under a bound.** Its close and a read's
   settle, which killed it at five million keys under 640 MiB, hold nothing
   of the cache: twelve lag sweeps of twelve passed at `471ec44`, at worst
