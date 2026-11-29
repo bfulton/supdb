@@ -212,7 +212,22 @@ supdb,supdb-cipher --size 1000000 --reps 2`, with nothing else on the
 machine. Sitting 1 ran in ABBA order (base first), six runs of each
 binary; sitting 2 reversed it (head first). `supdb` is the control: its
 code is the same in both binaries. The table is `supdb-cipher`'s median
-rate head over base, with the control's beside it. Form builds ran in both
+rate head over base, with the control's beside it. The commands, from a
+checkout with both binaries built (`cd bench && cargo build --release
+--bin bench` at `1701c3f`, copied to `bench-base`, and at `9c7f144`, copied
+to `bench-head`; `bench stamp` names each one's commit):
+
+```
+# sitting 1; sitting 2 is the same with the order
+# "head base base head head base base head head base base head" and prefix s2
+i=0; for b in base head head base base head head base base head head base; do
+  i=$((i+1)); rm -rf "$TMPDIR"/supdb-*
+  ./bench-$b ab --arms supdb,supdb-cipher --size 1000000 --reps 2 > s1-$i-$b.out 2> s1-$i-$b.err
+done
+python3 release/findings/cipher-bound/pairread.py s1
+```
+
+Form builds ran in both
 binaries (`convert_build_us` counted). The `enc` arms were not run: the
 encrypted comparators need a second build with OpenSSL
 (`deps.sh openssl`), and the change reaches no comparator.
