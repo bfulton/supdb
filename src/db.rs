@@ -5243,9 +5243,8 @@ impl Wal {
     /// either fails its tag, which is where a sealed log ends. The name
     /// is the journal's and the header's bytes are the page cache's, so a
     /// crash can leave the log's name on the last life's header, whole: a
-    /// key wrapped for another file, which a store that recycles reads as
-    /// a log with nothing in it (`replay`), as a plain log's old header
-    /// reads.
+    /// key wrapped for another file, which an open reads as a log with
+    /// nothing in it (`replay`), as a plain log's old header reads.
     fn recycle(spare: &Path, path: &Path, id: u64, kind: u8) -> Result<Wal> {
         if let (Some(enc), head) = Wal::begin(path, id, kind)? {
             let mut file = vault::open_write(spare)?;
@@ -5978,13 +5977,14 @@ impl Wal {
     /// sequence answered with an end is the one the fill reached: what a
     /// short run did hold is before the end.
     ///
-    /// `recycles` is a store whose log files are written again in place
-    /// (`Options::recycle_wal`): under a cipher, a file there whose header
-    /// is a sealed log's with a key that is not this file's is the last
-    /// life's header under the next life's name, the state a crash at a
-    /// rotation leaves (`recycle`), and a log with nothing in it. A store
-    /// that recycles nothing refuses such a header, which only a changed
-    /// byte makes there.
+    /// Under a cipher, a file whose header is a sealed log's with a key
+    /// that is not this file's is the last life's header under the next
+    /// life's name, the state a crash at a rotation leaves where the log's
+    /// files are written again in place (`recycle`), and a log with
+    /// nothing in it. It is read so whatever `Options::recycle_wal` says
+    /// at this open, since the policy that wrote the directory was the
+    /// last open's: a store that recycled and is opened recycling nothing
+    /// meets the state its recycling left.
     // The door (tests/data/door.txt): the log mapped through a handle vault::open gave.
     #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     fn replay(
@@ -5992,7 +5992,6 @@ impl Wal {
         id: u64,
         from: u64,
         first: bool,
-        recycles: bool,
         apply: impl FnMut(u8, u64, &[u8], &[u8]),
         fill: impl FnMut(u64, u64) -> Result<u64>,
     ) -> Result<(u64, u64, bool)> {
@@ -6032,7 +6031,7 @@ impl Wal {
         // log's are; and the length answered in the file's own bytes, the
         // end of the last record the walk kept all of.
         let resumed = match Wal::resume(&v, id, buf) {
-            Err(_) if recycles && wal_kind_named(WAL_HEAD_SEALED, buf).is_some() => None,
+            Err(_) if wal_kind_named(WAL_HEAD_SEALED, buf).is_some() => None,
             resumed => resumed?,
         };
         let Some((enc, kind)) = resumed else {
@@ -39322,7 +39321,6 @@ impl Db {
                         id,
                         at,
                         i == 0,
-                        opts.recycle_wal,
                         |_, _, _, _| {},
                         &mut fill,
                     )?;
@@ -39431,7 +39429,6 @@ impl Db {
                 id,
                 from,
                 i == 0,
-                opts.recycle_wal,
                 |kind, seq, k, v| {
                     // A delete older than a run taken at this open, of a key
                     // at or above the run's first: written by a writer from
@@ -64277,7 +64274,6 @@ mod wal_frames {
             7,
             from,
             true,
-            false,
             |kind, _, k, v| {
                 got.push(match kind {
                     WAL_PUT => format!("{}={}", s(k), s(v)),

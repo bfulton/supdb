@@ -1273,8 +1273,9 @@ fn a_recycled_log_under_a_cipher_holds_what_was_committed_and_no_more() {
     // A crash at a rotation, as it leaves the directory: the spare under
     // the next log's name, and its new header not on the device, so the
     // header there is its last life's, a key wrapped for another file.
-    // A store that recycles reads that as a log with nothing in it; one
-    // that does not has no such file to meet and refuses it.
+    // That reads as a log with nothing in it, whatever the open's own
+    // policy: a store opened with recycling off after one that recycled
+    // meets the state the recycling left.
     let live: u64 = names(&dir)
         .iter()
         .filter_map(|n| n.strip_prefix("wal-")?.parse().ok())
@@ -1287,21 +1288,25 @@ fn a_recycled_log_under_a_cipher_holds_what_was_committed_and_no_more() {
     let next = dir.join(format!("wal-{:08}", live + 1));
     std::fs::rename(dir.join(&spare_name), &next).unwrap();
     let kept = std::fs::read(&next).unwrap();
-    let refused = Db::open(
-        &dir,
-        Options {
-            recycle_wal: false,
-            ..opts()
-        },
-    )
-    .err()
-    .expect("a log under another file's key, in a store that recycles none");
-    assert!(
-        refused.to_string().contains("not this store's log"),
-        "{refused}"
-    );
+    let crashed = snapshot(&dir);
+    {
+        let db = Db::open(
+            &dir,
+            Options {
+                recycle_wal: false,
+                ..opts()
+            },
+        )
+        .unwrap_or_else(|e| panic!("a crash at a rotation, opened recycling nothing: {e}"));
+        holds_model(
+            &db,
+            &model,
+            "after the crash at a rotation, opened recycling nothing",
+        );
+    }
+    restore(&dir, &crashed);
     // And a file there that is no sealed log's at all is nobody's last
-    // life: refused by a store that recycles too.
+    // life: refused.
     let mut strange = kept.clone();
     strange[0] ^= 0x55;
     std::fs::write(&next, &strange).unwrap();
