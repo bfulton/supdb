@@ -7239,8 +7239,21 @@ fn a_sync_after_a_seals_owed_directory_fsync_failed_answers_ok() {
 /// its segment, and the log that holds its commits stays.
 #[test]
 fn a_seal_whose_landing_follows_a_failed_barrier_of_the_writers_is_named_by_no_manifest() {
-    let d = dir("dur-sy-barrier-then-seal");
+    sy_barrier_then_seal(false);
+}
+
+/// The same under `Options::manifest_pending`, where the seal's names are
+/// made durable by the segment work's sync helper beside the seal's fsync,
+/// through the segment work's description.
+#[test]
+fn a_seal_whose_pending_landing_follows_a_failed_barrier_of_the_writers_is_named_by_no_manifest() {
+    sy_barrier_then_seal(true);
+}
+
+fn sy_barrier_then_seal(pending: bool) {
+    let d = dir(&format!("dur-sy-barrier-then-seal-{pending}"));
     let opts = Options {
+        manifest_pending: pending,
         direct_ingest: false,
         sync: SyncPolicy::EveryN(1_000_000),
         seal_bytes: 1 << 20,
@@ -7283,12 +7296,22 @@ fn a_seal_whose_landing_follows_a_failed_barrier_of_the_writers_is_named_by_no_m
     let flushed = db.flush();
     ss_check(&db, &model, "after the failure");
     drop(db);
-    let names = ss_names(&d);
+    // Named durable by no slot: under the pending shape the slot written at
+    // the readable landing names the segment pending, which an open takes
+    // only where the segment reads back whole, and the log stays.
+    let (_, covered, names) = ss_newest(&d).expect("a manifest");
     for n in seg_names(&d) {
         if !before.contains(&n) {
             assert!(
-                !names.contains(&n),
-                "a slot names {n}, a segment landed after the failed barrier: {names:?}"
+                !names.iter().any(|(m, p)| *m == n && !(pending && *p)),
+                "a slot names {n} durable, a segment landed after the failed barrier: {names:?}"
+            );
+            // A pending slot's sequence covers the segment's writes only
+            // where the segment reads back whole, and the open takes the
+            // slot before otherwise: the reopen below is the check.
+            assert!(
+                pending || covered < ss_end_seq(&n),
+                "a slot covers sequence {covered}, past {n}'s writes"
             );
             let _ = std::fs::remove_file(d.join(&n));
         }

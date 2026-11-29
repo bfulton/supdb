@@ -64216,6 +64216,15 @@ impl Maint {
         Ok(false)
     }
 
+    /// The store's directory fsynced through the segment work's own
+    /// description (`dir_held`): every fsync of the directory it makes --
+    /// a seal's names, a promotion's, the spare run file's -- but the
+    /// rename shape's publish and the sync helper's, which take the
+    /// description itself.
+    fn dir_sync(&mut self) -> Result<()> {
+        self.dir_held.sync()
+    }
+
     /// The directory's fsync for a seal's names under the slots, at its
     /// readable landing or at the durable one where the readable landing
     /// left it owed (`dir_owed`), with the spare run file's
@@ -65399,7 +65408,7 @@ impl Maint {
             segs[si] = std::sync::Arc::new(seg);
             old_names.push(old);
         }
-        self.dir_held.sync()?;
+        self.dir_sync()?;
         self.rank_before_publish(&segs)?;
         self.publish_segs(segs);
         self.publish()?;
@@ -71855,7 +71864,7 @@ impl Maint {
     /// saved the first.
     fn sync_dir_and_spare(&mut self) -> Result<()> {
         let made = self.run_spare_make();
-        self.dir_held.sync()?;
+        self.dir_sync()?;
         // A test's hold between the sync and the slot's step
         // (`Db::hold_spare_named`): the window a run may begin in, taking
         // the file as one it made itself.
@@ -71896,7 +71905,7 @@ impl Maint {
                 "the directory's sync failed (injected)",
             ))
         } else {
-            self.dir_held.sync()
+            self.dir_sync()
         };
         if synced.is_ok() {
             self.run_spare_named(Some(id));
