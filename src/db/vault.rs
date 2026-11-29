@@ -1736,7 +1736,7 @@ impl Vault {
         }
         // And to the shape the store writes, as the cache's open of it
         // holds it (`pager::Back::over`).
-        if hdr.chunk_shift() != pager::CHUNK_SHIFT || hdr.version() != crypt::VERSION {
+        if hdr.chunk_shift() != pager::CHUNK_SHIFT {
             return Err(refused(&format!(
                 "{}: an envelope of another shape than a store's files are written in",
                 label(name, Some(&disk))
@@ -5763,6 +5763,20 @@ pub(crate) mod tests {
             let (_held, path) = opened();
             let e = len(&path).unwrap_err().to_string();
             assert!(e.contains("another shape"), "{e}");
+        }
+        // And one of the envelope's version before this, which nothing
+        // reads: refused by the version, at the header.
+        let mut bad = good.clone();
+        bad[8..12].copy_from_slice(&1u32.to_le_bytes());
+        std::fs::write(&env, &bad).unwrap();
+        {
+            let (_held, path) = opened();
+            let e = len(&path).unwrap_err().to_string();
+            assert!(
+                e.contains("of version 1; this reader reads version 2"),
+                "{e}"
+            );
+            assert!(read(&path).is_err());
         }
         // A header that says a file of gibibytes over a sparse one that
         // agrees: the cache's view of it is refused at the first chunk's

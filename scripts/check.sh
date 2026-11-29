@@ -302,9 +302,8 @@ for g in $groups; do
       # sizes; the check is that the module still links, and builds clean.
       sh web/build.sh
       # The envelope's layout is written down in src/crypt.rs and again in
-      # web/crypt.mjs; tests/data/crypt-v1.bin and crypt-v2.bin are what hold
-      # the two to one answer, and this is the half of that the test group
-      # does not run.
+      # web/crypt.mjs; tests/data/crypt-v2.bin is what holds the two to one
+      # answer, and this is the half of that the test group does not run.
       node web/crypt.test.mjs
       # The browser reader held to the hostile-input cases the segment
       # readers are held to (tests/hostile.rs writes them, the module reads

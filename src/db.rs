@@ -169,9 +169,9 @@ const WAL_RECORD_HEAD: usize = 8 + 1 + 3;
 // and no value's length is the live table's tombstone (`TOMB_LEN`).
 const _: () = assert!(WAL_RECORD_HEAD + MAX_KEY_LEN + MAX_VALUE_LEN == u32::MAX as usize);
 const _: () = assert!(MAX_VALUE_LEN < TOMB_LEN as usize);
-// `batch_fits` reads each limit as the bits past it: the key's is a shift,
-// and the value's a shift once the room above it is added.
-const VALUE_ROOM: u64 = u32::MAX as u64 - MAX_VALUE_LEN as u64;
+// `batch_fits` gathers a batch's key lengths by an or, which says whether
+// any is past the limit only where the limit is every bit below a power of
+// two.
 const _: () = assert!(MAX_KEY_LEN as u64 == (1 << 16) - 1);
 
 /// Whether a write of `key` and `value` is one the store can hold: the
@@ -195,10 +195,30 @@ fn write_fits(key: &[u8], value: &[u8]) -> Result<()> {
 /// then cleared them before every record's call.
 #[inline(never)]
 fn batch_fits(items: &[(&[u8], &[u8])]) -> bool {
-    let past = items.iter().fold(0u64, |m, &(k, v)| {
-        m | (k.len() as u64 >> 16) | ((v.len() as u64 + VALUE_ROOM) >> 32)
+    // No length is past a limit that the lengths gathered by an or are not
+    // past, so a batch whose gathered lengths fit is one whose every record
+    // does: two ors a record, where the value's limit, which is no power
+    // of two since a log record's length bounds it, cost an add a record
+    // as the bits past it. Gathered lengths past a limit are a record past
+    // it, or values of two gibibytes and more that are past it only
+    // together, and are asked again a record at a time.
+    let (keys, values) = items.iter().fold((0usize, 0usize), |(mk, mv), &(k, v)| {
+        (mk | k.len(), mv | v.len())
     });
-    past == 0
+    if keys <= MAX_KEY_LEN && values <= MAX_VALUE_LEN {
+        return true;
+    }
+    batch_fits_each(items)
+}
+
+/// `batch_fits` a record at a time: off the loads' path, for a batch
+/// whose gathered lengths did not say.
+#[cold]
+#[inline(never)]
+fn batch_fits_each(items: &[(&[u8], &[u8])]) -> bool {
+    items
+        .iter()
+        .all(|&(k, v)| k.len() <= MAX_KEY_LEN && v.len() <= MAX_VALUE_LEN)
 }
 
 /// F9 of the format review: the longest record a write takes is the one
@@ -252,6 +272,18 @@ mod value_bound {
         }
         assert!(write_fits(&key, at(1)).is_ok());
         assert!(write_fits(&vec![0; MAX_KEY_LEN + 1], at(1)).is_err());
+        // Two values that fit, whose lengths gathered by an or do not: the
+        // batch is asked a record at a time, and fits; with a third that
+        // does not fit, it does not.
+        let (a, b) = (1usize << 31, (1usize << 31) - 1);
+        assert!(a <= MAX_VALUE_LEN && (a | b) > MAX_VALUE_LEN);
+        assert!(batch_fits(&[(b"a", at(a)), (b"b", at(b))]));
+        assert!(!batch_fits(&[
+            (b"a", at(a)),
+            (b"b", at(b)),
+            (b"c", at(MAX_VALUE_LEN + 1))
+        ]));
+        assert!(!batch_fits(&[(&vec![0; MAX_KEY_LEN + 1][..], at(1))]));
     }
 
     fn put_uvarint_len(v: u64) -> usize {
@@ -25557,6 +25589,13 @@ pub struct Db {
     /// never lowered, so it is at or above every key a frame in the log
     /// names.
     max_key: Vec<u8>,
+    /// The longest run a write into a direct run may hold inline: the
+    /// store's `inline_bytes`, held to what the run's table names a value's
+    /// length in (`REF_LEN_BITS`, `ref_pack`), past which a value goes the
+    /// general way whatever the option says. Made once where the store is:
+    /// taken on every write as the lesser of the two (`goes_direct`), the
+    /// bound cost a write an instruction.
+    direct_inline: usize,
     /// A test's (`Db::emulate_unraised_deletes`): a delete above the
     /// greatest key leaves it where it is, as a writer from before deletes
     /// raised it did. Read only where the delete's key is above it.
@@ -26178,7 +26217,20 @@ impl Reader {
                         self.lean_fell.set(true);
                         self.rmw_below.set(self.rmw_below.get() + 1);
                         self.read_begin();
-                        self.read_below(st, key, true, pre, &mut f)?;
+                        let read = self.read_below(st, key, true, pre, &mut f);
+                        // The read ends here, its answer in hand, and the
+                        // put comes after it: in a store under a cipher
+                        // the answer is the failure a file of the store
+                        // met while it was read (`end_slow`), at any
+                        // depth, and nothing is put over a key whose
+                        // values did not read. Behind the handle's byte,
+                        // which a store in the clear has zero in.
+                        let read = if self.attn & ATTN_PAGED != 0 {
+                            self.end_slow(read)
+                        } else {
+                            read
+                        };
+                        read?;
                         // The put into the table the probe found the key
                         // absent from, with the hash taken for it, as a
                         // handle's put lays it down past its lean probe.
@@ -40094,6 +40146,7 @@ impl Db {
         // SAFETY: the one key of the store this create makes, moved into
         // the `Db` it returns.
         let wkey = unsafe { WriterKey::new() };
+        let direct_inline = Db::direct_inline_of(&r.opts);
         let mut db = Db {
             r,
             wkey,
@@ -40111,6 +40164,7 @@ impl Db {
             mem_handed: None,
             read_mode: (0, 0, true),
             max_key: Vec::new(),
+            direct_inline,
             unraised_deletes: false,
             shared_local: TableLocal::default(),
             share_next: false,
@@ -41444,6 +41498,7 @@ impl Db {
             slot,
             needs_log,
         )));
+        let direct_inline = Db::direct_inline_of(&r.opts);
         let mut db = Db {
             r,
             wkey,
@@ -41461,6 +41516,7 @@ impl Db {
             mem_handed: None,
             read_mode: (0, 0, true),
             max_key,
+            direct_inline,
             unraised_deletes: false,
             shared_local: TableLocal::default(),
             share_next: false,
@@ -42237,6 +42293,11 @@ impl Db {
         self.opts.direct_ingest && self.mem().is_empty() && !self.wal.staged()
     }
 
+    /// `direct_inline` under `opts`.
+    fn direct_inline_of(opts: &Options) -> usize {
+        opts.inline_bytes.min(REF_LEN_MASK as usize)
+    }
+
     /// Whether a write goes into the direct run: a key above the store's
     /// greatest -- not the empty key, which is below every other and is
     /// the shape a direct segment's marker takes -- with a value the
@@ -42249,13 +42310,9 @@ impl Db {
         }
         // One value's run is the value itself (`encode_run`'s fixed form),
         // or a one-byte length for an empty value: its size, without the
-        // encoding the record's end makes again. The run's table names a
-        // value's length in `REF_LEN_BITS` (`ref_pack`), so a longer one
-        // goes the general way whatever `inline_bytes` says.
-        inlines(
-            self.opts.inline_bytes.min(REF_LEN_MASK as usize),
-            value.len().max(1),
-        )
+        // encoding the record's end makes again, against `inline_bytes`
+        // held to what the run's table names a length in (`direct_inline`).
+        inlines(self.direct_inline, value.len().max(1))
     }
 
     /// The batch has written something the run cannot take. The run's

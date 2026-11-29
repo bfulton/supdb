@@ -1321,7 +1321,13 @@ fn a_seal_whose_data_file_sync_fails_is_named_by_no_manifest_in(
 /// form files -- lists none of them, and a store killed then reopens as
 /// itself, those files made again where it wants them; the store goes on
 /// sealing after it. The store in the clear alone: under a cipher the
-/// files that ride are envelopes its vault keeps.
+/// files that ride are envelopes its vault keeps. Linux's: a form build
+/// waits for its file's writeback before it reads it back, and off Linux,
+/// where nothing waits for a range, that wait is the file's own sync
+/// (`vault::File::written_back`), which covers the form file and every
+/// file that rode before it, so no file is left for the table's sync and
+/// the failure asked for is never taken.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_failed_sync_of_the_tables_description_lists_nothing_it_was_for() {
     let root = tdir("", "table-sync");

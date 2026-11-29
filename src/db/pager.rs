@@ -1287,7 +1287,7 @@ impl Back {
         // that agrees with it had the view allocate gigabytes, an abort and
         // not a refusal. The price is a chunk decrypted a file, at its open.
         let hdr = crypt::checked_header(&crate::bytes::SliceBytes(&map))?;
-        if hdr.chunk_shift() != CHUNK_SHIFT || hdr.version() != crypt::VERSION {
+        if hdr.chunk_shift() != CHUNK_SHIFT {
             return Err(Error::new(
                 ErrorKind::InvalidData,
                 "an envelope of another shape than a store's files are written in",
@@ -1297,7 +1297,7 @@ impl Back {
         // from it: the kernel's read-ahead would be pages nobody asked for.
         let _ = map.advise(memmap2::Advice::Random);
         Ok(Back {
-            aad: hdr.aad(context)?.into_boxed_slice(),
+            aad: hdr.aad(context).into_boxed_slice(),
             map,
             hdr,
             aead,

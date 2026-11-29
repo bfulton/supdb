@@ -289,8 +289,10 @@ let mut db = Db::create(std::path::Path::new("./store"), opts)?;
 ```
 
 Everything the store writes to its directory is sealed and authenticated:
-the segments, the log, the manifest, and the names of the files, which in
-a plain store carry the first bytes of keys. Your cipher wraps one key, the
+the segments, the log and the manifest. What that hides is the store's
+contents, not its files' names or their sizes; a segment's file goes under
+a name of the store's own making, where a plain store's carries the first
+bytes of keys. Your cipher wraps one key, the
 store's own, at `create` and at each `open`, so your key can be slow to
 reach or kept elsewhere; the store draws a key for each file and makes
 their ciphers with your constructor. It needs no filesystem feature and no
@@ -302,11 +304,6 @@ one of your keys to another by rewriting that one wrapped key. That is not
 a revocation: the store's own key does not change, so whoever holds the old
 key and an earlier copy of the marker (a backup, a snapshot) can still read
 the store, what it writes later included.
-
-The layout of a store under a cipher can change from one release to the
-next and keeps no reader of the one before: `open` refuses a store of
-another layout by its version and leaves the directory as it found it. An
-envelope keeps its readers: a file an earlier release sealed is read.
 
 The cipher is in your process, so the kernel's page cache cannot hold the
 store's plaintext, and the store keeps a cache of its own: a chunk of a
@@ -330,6 +327,11 @@ store's own work waits for a cache that has run past its budget, and a read
 of yours waits only for one further past it. What the cache does not count is what any store holds
 in the process: its unsealed writes and the block cache, which has a bound
 of its own (`Options::scan_cache_bytes`).
+
+What the store holds decrypted is the process's own memory. The kernel may
+write it to swap, and it and the store's keys are left out of a core file
+on Linux only as far as an advice goes: where either matters, the
+machine's swap is encrypted or off.
 
 A file's bytes are checked where they are decrypted. What a change to the
 directory made without the key does, each held by the test named
@@ -365,7 +367,8 @@ directory made without the key does, each held by the test named
 
 The layout of a store under a cipher is not yet one a release promises to
 read: its marker names the layout's version, and a build refuses a store
-of a version it does not read, by name, before it touches anything.
+of a version it does not read, by name, before it touches anything. An
+envelope names its version the same way, and is refused the same way.
 
 What is not detected is the store taken back to an earlier state of
 itself: the directory, or files of it, put back from an older copy, or the
@@ -432,6 +435,12 @@ open, naming both versions, before it sweeps, replays or rewrites
 anything; it never opens a store it would misread. Each file also carries
 a magic that moves whenever an older reader would misread it, so a reader
 refuses the file rather than serving wrong bytes.
+
+The layout on disk is not settled. A store is a directory of files today,
+and a later release may keep it another way and refuse this one's stores
+by their version, as a release already may a store under a cipher.
+`ROADMAP.md` has the store kept in one file, and the export and import
+that carry a store across such a release.
 
 A store is open in one place at a time. A second open, from another process
 or from the same one, fails at once while the first holds the store's
