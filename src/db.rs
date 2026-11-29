@@ -49110,10 +49110,15 @@ impl Db {
             let (Some(id), Some(end)) = (Db::name_id(u), Db::name_end_seq(u)) else {
                 continue;
             };
-            // What the segment says it is, in its first page: a run's
-            // piece, a merge's output, or neither -- a seal's. One that
-            // cannot be read says nothing.
-            let head = SegmentWriter::head_of(&dir.join(u)).unwrap_or_default();
+            // What a segment past what the slot covers says it is, in its
+            // first page: a run's piece, a merge's output, or neither -- a
+            // seal's. Read only there, where both questions are asked; one
+            // that cannot be read says nothing.
+            let head = if end > sealed {
+                SegmentWriter::head_of(&dir.join(u)).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let run = run_note_start(&head).is_some();
             let merge = merge_note_end(&head).is_some();
             // A run's piece past what the slot covers holds records no log
