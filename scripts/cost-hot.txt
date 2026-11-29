@@ -133,8 +133,12 @@ supdb::db::zlz4::
 # file is made so that a sync of a run that closed loose hears of a failed
 # sync of the file whoever made it (`Direct::watch`): one open a run, the
 # commit probes' two opens become three (`_open` 340 -> 510 over the run,
-# `scripts/cost.sh ac33a8c commit_durable commit_buffered`).
-~commit_durable,commit_buffered: std::fs::OpenOptions::_open 0.002
+# `scripts/cost.sh ac33a8c commit_durable commit_buffered`). The open's
+# count follows the length of the path it is handed, and the hosted runner's
+# store path is longer: +205 there in two sittings against e92b32a6 (cost.yml
+# runs 46287303989 and 46293264077, base e92b32a6), against this machine's
+# +170.
+~commit_durable,commit_buffered: std::fs::OpenOptions::_open 0.003
 # The writer (load_durable, load_buffered, work, merge): a commit, its log,
 # the memtable and the ordered run's stream.
 supdb::db::Db::commit
