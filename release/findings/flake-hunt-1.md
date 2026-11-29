@@ -72,6 +72,12 @@ right 1). That test is the flakes session's, fixed on
 `sh scripts/check.sh stride onefile lint wasm bench lists` passed whole,
 `stride` included.
 
+## The gate on `427949e2` (branch `claude/supdb-pretag-db-flakes`)
+
+In a worktree of its own (`git switch -C gate-db-flakes 427949e2`, its own target directory, FASTER's sources copied in, `TMPDIR` of its own), nothing else on the machine. `sh scripts/check.sh`: `build` passed; `test` failed on one test, `tests/zpages.rs` `a_settle_waits_for_the_form_files_the_store_asked_for` (zpages.rs:10430, "settle joins asks, Evicted: the files were not put out: 430080 of 1478656"), a flake on no list, the zpages-flakes session's, sent to the coordinator and not taken up here. Then `sh scripts/check.sh stride onefile lint wasm bench lists`: `all checks passed: stride onefile lint wasm bench lists` (`lists` signed 281 commits after the base). Then `sh scripts/check.sh test` again: `all checks passed: test`. The fuzz past the gate's ranges: `ZFUZZ_CIPHER=1` and `ZFUZZ_ONEFILE=1`, each `ZFUZZ_FROM=48 ZFUZZ_TO=144 cargo test --profile checked --test fuzz fuzz_range -- --exact` and `ZFUZZ_FROM=8 ZFUZZ_TO=24 ... concurrent_range`: all four green.
+
+The first whole gate, on `aa9819c4`, passed `build` and `test` and stopped in `stride` on the durable test above (`0c4716c3`).
+
 ## The CI history
 
 Read through the Actions API: every workflow, every page, and the jobs of
