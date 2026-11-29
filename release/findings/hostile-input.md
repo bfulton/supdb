@@ -237,3 +237,20 @@ Each way bytes can come to stand behind where a plain log's walk ends, and what 
 | frames in the file the log ended at a loose boundary in, or in the files after it, and runs of ordered ingest past a log read short | no loose boundary is met, a file begun under `Always` being chained; a run past a log read short (a look that spent its work) is kept and said | kept and said before the cut or the removal (item 5) | `tests/db.rs` `a_loose_rotation_syncs_nothing_and_a_gap_at_its_boundary_ends_the_log`, `a_run_past_a_log_read_short_is_kept_and_said` |
 
 The price of the look where nothing is wrong (the second review's nit): under a salt the look reads past a recycled file's last life to the file's end at every open whose walk ends before it. `release/findings/hostile-input/harness`, `cargo build --release`, then `./target/release/hostile walscan 0 9`: a store under the default options driven until its live log is a recycled file (33,685,504 bytes, 27,920 of them this life's), closed, and opened nine times; the median printed. Paired against the same binary with the look taken away (`if false &&` on the look in `Wal::replay_frames`), three alternated pairs, one sitting: with the look 106.7, 88.3 and 98.4 ms, without it 100.1, 104.8 and 85.4 ms. Unresolved: the scan's cost is inside the open's spread in this shape, and no verdict is drawn from one sitting.
+
+#### The harness on the merged head, beside the prediction (`8bad2bba`)
+
+`release/findings/hostile-input/harness`, `cargo build --release`, `HOSTILE_WHY=1`, a `TMPDIR` of its own; "said" is an earlier-state open whose store's `log_read_short` named the file, a truncation is a tear. Classified against the pristine log's record boundaries (`HOSTILE_KEEP`).
+
+| run | earlier-state opens | with a truncation | said | not said, no truncation |
+|---|---|---|---|---|
+| `walhead 0 512`, `walhead-onefile 0 512` | 0 (512 refused: the header's kind, salt and CRC included) | | | |
+| `walhead-cipher 0 512` | 436 | 0 | 436 | **0**: predicted 4 (the first record's length at 76..79); those are said now, the failed record's own nonce looked for (the second review's item 11). The 76 header bytes refused, as predicted |
+| `store 0 3000 wal`, `onefile 0 3000 wal` | 104, 104 | 104, 104 | 0 | 0 (at `305851e`: 1, damage in the last batch) |
+| `cipher 0 3000 wal` | 902 | 113 | 785 | 4, all in the log's last record (bytes 7800..7989, nothing written behind it): tears, predicted unchanged. The 5 in the header refused, as predicted; the 6 that took a record's whole head, predicted unchanged, are said |
+| `store 0 3000`, `onefile 0 3000` | 22, 29 | 22, 29 | 0 | 0 |
+| `cipher 0 3000` | 165 | 20 | 144 | 1, the last record (seed 813) |
+
+0 failures in every run. `pristine`: 18 cases, 0 errors, shape 4's 178 gone with the process-wide checksum switch (HL-4, the guarantees session).
+
+The gate, each group with a `TMPDIR` of its own: build, test, stride, onefile, lint and wasm passed at `43ad2ffb`; bench failed there on the suite's own count of a log's frames past an eight-byte header, and passed with lists at `8bad2bba`, which changes that test alone. Past the gate's ranges, `fuzz-long.sh cipher 24 1024 50 3` and `... onefile 24 1024 50 3` at `8bad2bba`: 20 blocks ok of 20 each, 57,688 chunks decrypted summed over the cipher's.
