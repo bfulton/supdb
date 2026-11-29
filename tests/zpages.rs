@@ -11232,8 +11232,14 @@ fn a_form_file_built_at_a_merges_finish_in_a_coding_taken_back_is_built_again() 
         db.zpage_counts().finish_live == 0 && db.merges_in_flight() == 0
     });
     db.settle().unwrap();
+    // Every live partition served, by the files installed now
+    // (`ZCounts::form_files`) and not by the attaches ever made, which the
+    // partitions the merges retired attached once each: seven attaches over
+    // six partitions read every partition served with the two outputs of
+    // the merge not yet attached, and with nothing given back yet. A settle
+    // joins the finish builds and attaches nothing.
     assert!(
-        tick_until(&db, 400, |c| c.attached >= c.partitions
+        tick_until(&db, 400, |c| c.form_files + c.small_partitions >= c.partitions
             && codings(&db).iter().all(|&raw| !raw)),
         "every partition block-coded: {:?} {:?}",
         db.zpage_counts(),
