@@ -639,9 +639,16 @@ fn handle_refuses(key: &[u8], value: &[u8]) {
     )
     .unwrap();
     let h = db.writer().unwrap();
-    let mut answers = vec![h.put(key, value), h.append(key, value)];
+    let mut answers = vec![
+        h.put(key, value),
+        h.append(key, value),
+        // The writes on a condition, and the read-modify-write.
+        h.put_if(key, None, value).map(|_| true),
+        h.rmw(key, value, common::vf(&mut |_| {})),
+    ];
     if value.len() <= supdb::MAX_VALUE_LEN {
         answers.push(h.delete(key));
+        answers.push(h.delete_if(key, None).map(|_| true));
     }
     for r in answers {
         let e = r.expect_err("a handle's write");
@@ -702,6 +709,9 @@ fn a_key_past_65535_bytes_is_refused_at_every_write() {
             refused(db.commit(), "put");
             db.delete(&long);
             refused(db.commit(), "delete");
+            // The writes on a condition answer the refusal themselves.
+            refused(db.put_if(&long, None, b"long").map(|_| ()), "put_if");
+            refused(db.delete_if(&long, None).map(|_| ()), "delete_if");
             // A batch is refused whole: its key that fits is not written.
             db.append_batch(&[(b"b-fits", b"1"), (&long, b"2")]);
             refused(db.commit(), "append_batch");

@@ -26430,6 +26430,15 @@ impl Reader {
         expect: Option<&[u8]>,
         w: SharedWrite<'_>,
     ) -> Result<CondWrite> {
+        // Refused as `write_shared` refuses a key or a value past its
+        // limit, before anything is read.
+        write_fits(
+            key,
+            match w {
+                SharedWrite::Put(v) | SharedWrite::Append(v) => v,
+                SharedWrite::Delete => &[],
+            },
+        )?;
         self.may_write_shared()?;
         let _e = self.enter();
         let st = self.state();
@@ -26801,6 +26810,8 @@ impl Reader {
     /// made over. `false` where the live table is full, as `put` answers,
     /// nothing written, and what `f` was given then no read of the key's.
     pub fn rmw(&self, key: &[u8], value: &[u8], mut f: impl FnMut(&[u8])) -> Result<bool> {
+        // As `put` refuses a key or a value past its limit.
+        write_fits(key, value)?;
         self.may_write_shared()?;
         let _e = self.enter();
         let st = self.state();
@@ -43549,6 +43560,16 @@ impl Db {
     }
 
     fn write_if(&mut self, key: &[u8], expect: Option<&[u8]>, w: SharedWrite<'_>) -> Result<bool> {
+        // A key or a value past its limit is refused here, to the caller,
+        // with nothing read or staged: the write below is the pinned one,
+        // past the check `put` and `append` make at their door.
+        write_fits(
+            key,
+            match w {
+                SharedWrite::Put(v) | SharedWrite::Append(v) => v,
+                SharedWrite::Delete => &[],
+            },
+        )?;
         let _op = self.op();
         if self.mem().shared.is_some() {
             return self.write_shared_own_if(key, expect, w);
