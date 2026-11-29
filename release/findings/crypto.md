@@ -221,3 +221,12 @@ here; the coordinator counts.
 | F7, F8 | The crate docs say "by chance" is of ids nobody chose to collide, and name the v1/v2 collision. `pthread_atfork`'s return is checked (a store that cannot watch for a fork draws no nonce), and a raw `clone` is named as unseen. |
 | F9 | `log_resume` returns a failed draw as an error (with item 8 above). |
 | `parseHeader` over a view | Real: a Node `Buffer` view at an offset read as version 0 (`web/crypt.test.mjs`, red). It copies the header and reads it by its own offset. |
+
+The gate after both reviews, at `9e2f74d5`, each group on its own under a
+TMPDIR of its own, each by its own last line: build, test, stride,
+onefile, lint, wasm (the browser reader's test, 10,843 checks), bench,
+lists and enc, all passed. The fuzz past the gate's ranges,
+`sh release/findings/hostile-input/fuzz-long.sh MODE 24 1024 50 3`:
+`cipher` 20 blocks ok, 0 failed, 57,719 chunks decrypted over the blocks'
+lines; `onefile` 20 blocks ok, 0 failed (the range asserts a store kept
+files in its data file).
