@@ -5843,6 +5843,9 @@ impl Engine for Supdb {
             ("wal_dropped", db.wal_held().dropped as f64),
             ("wal_spilled", db.wal_held().spilled as f64),
             ("wal_spills", db.wal_held().spills as f64),
+            // The page headers the log laid: the count that says the
+            // paged log's mechanism fired in an arm.
+            ("wal_pages", db.wal_held().pages as f64),
             ("snapshot_builds", db.snapshot_builds() as f64),
             ("snapshots_stood", db.snapshots_stood() as f64),
             ("snapshot_extends", db.snapshot_extends() as f64),
