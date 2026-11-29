@@ -6931,33 +6931,72 @@ fn sy_hashed(step: SyHashed) {
     } else {
         Options::default()
     };
+    // Above both batches together, so the seal below is the only one: a
+    // commit past it seals as well, and the failure armed for the next
+    // seal's fsync was taken by whichever reached it first, or by none.
+    // On the directory's failure a run of ordered ingest follows the
+    // hashed table, its temp name made before the failed fsync and owed
+    // its barrier after it; the hashed table's writes are puts, which no
+    // run takes, and the run's file is its own (`run_spare` off).
+    let dir_step = step == SyHashed::Dir;
     let opts = Options {
-        direct_ingest: false,
+        direct_ingest: dir_step,
+        run_spare: false,
         sync: SyncPolicy::EveryN(1_000_000),
-        seal_bytes: 1 << 20,
+        seal_bytes: 8 << 20,
         l0_trigger: 1000,
         ..base
     };
     let mut model = SsModel::new();
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let value = "v".repeat(200);
+    let put = |db: &mut Db, model: &mut SsModel, k: u32| {
+        db.put(&ss_key(k), value.as_bytes());
+        model.insert(ss_key(k), vec![value.as_bytes().to_vec()]);
+    };
     for k in 0..3000 {
-        ss_put(&mut db, &mut model, &ss_key(k), &value);
+        put(&mut db, &mut model, k);
     }
     db.commit().unwrap();
     db.sync().unwrap();
     let before = seg_names(&d);
     let guards = db.dir_guards();
     for k in 10_000..12_000 {
-        ss_put(&mut db, &mut model, &ss_key(k), &value);
+        put(&mut db, &mut model, k);
     }
     db.commit().unwrap();
+    assert_eq!(
+        (db.levels(), db.in_flight().0),
+        ((0, 0), false),
+        "{tag}: premise: nothing sealed before the seal the failure is armed for"
+    );
     match step {
         SyHashed::Landing => db.fail_next_landing(),
         SyHashed::Dir => db.fail_next_seal_dir_sync(),
         SyHashed::Data | SyHashed::Envelope => db.fail_next_seal_sync(),
     }
+    if dir_step {
+        db.hold_readable_landing(true);
+    }
     db.seal().unwrap();
+    // Keys above every one, appended: the run after the hashed table.
+    let mut next = 50_000u32;
+    if dir_step {
+        for _ in 0..200 {
+            ss_put(&mut db, &mut model, &ss_key(next), &value);
+            next += 1;
+        }
+        db.commit().unwrap();
+        assert!(
+            std::fs::read_dir(&d).unwrap().any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("direct-")),
+            "{tag}: premise: a run's temp name stands before the seal's directory fsync"
+        );
+        db.hold_readable_landing(false);
+    }
     wait_for("the failed seal's stop", || {
         db.seals_wedged() && !db.in_flight().0
     });
@@ -6965,20 +7004,22 @@ fn sy_hashed(step: SyHashed) {
     // The commit that answers the segment work's error, and one after it
     // that takes a batch, durable in the log at the sync.
     let _ = ss_commit_answer(&mut db);
-    for k in 20_000..20_500 {
-        ss_put(&mut db, &mut model, &ss_key(k), &value);
+    for _ in 0..500 {
+        ss_put(&mut db, &mut model, &ss_key(next), &value);
+        next += 1;
     }
     db.commit().unwrap();
     sy_ok(db.sync(), &format!("{tag}: the sync after the failure"));
-    if step == SyHashed::Dir {
+    if dir_step {
         assert!(
             db.dir_guards() > guards,
             "{tag}: the sync's barrier did not hear of the seal's failed directory fsync, \
-             and promised the log's new name over it"
+             and promised the run's temp name over it"
         );
     }
-    for k in 30_000..30_100 {
-        ss_put(&mut db, &mut model, &ss_key(k), &value);
+    for _ in 0..100 {
+        ss_put(&mut db, &mut model, &ss_key(next), &value);
+        next += 1;
     }
     sy_ok(db.commit(), &format!("{tag}: a commit after the sync"));
     sy_ok(db.sync(), &format!("{tag}: the sync after that"));
@@ -6988,7 +7029,7 @@ fn sy_hashed(step: SyHashed) {
     ss_wedged(flushed, "a test failed this", &format!("{tag}: the flush"));
     // The power cut: the failed seal's segments gone, whose names or
     // bytes no fsync that returned covered, and on the directory's failure
-    // every name it was for, the log's new one among them, back from its
+    // every name it was for, the run's temp name among them, back from its
     // guard alone. Under a cipher the files are envelopes, and the store is
     // reopened as the close left it.
     if step != SyHashed::Envelope {
