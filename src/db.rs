@@ -169,9 +169,9 @@ const WAL_RECORD_HEAD: usize = 8 + 1 + 3;
 // and no value's length is the live table's tombstone (`TOMB_LEN`).
 const _: () = assert!(WAL_RECORD_HEAD + MAX_KEY_LEN + MAX_VALUE_LEN == u32::MAX as usize);
 const _: () = assert!(MAX_VALUE_LEN < TOMB_LEN as usize);
-// `batch_fits` reads each limit as the bits past it: the key's is a shift,
-// and the value's a shift once the room above it is added.
-const VALUE_ROOM: u64 = u32::MAX as u64 - MAX_VALUE_LEN as u64;
+// `batch_fits` gathers a batch's key lengths by an or, which says whether
+// any is past the limit only where the limit is every bit below a power of
+// two.
 const _: () = assert!(MAX_KEY_LEN as u64 == (1 << 16) - 1);
 
 /// Whether a write of `key` and `value` is one the store can hold: the
@@ -195,10 +195,30 @@ fn write_fits(key: &[u8], value: &[u8]) -> Result<()> {
 /// then cleared them before every record's call.
 #[inline(never)]
 fn batch_fits(items: &[(&[u8], &[u8])]) -> bool {
-    let past = items.iter().fold(0u64, |m, &(k, v)| {
-        m | (k.len() as u64 >> 16) | ((v.len() as u64 + VALUE_ROOM) >> 32)
+    // No length is past a limit that the lengths gathered by an or are not
+    // past, so a batch whose gathered lengths fit is one whose every record
+    // does: two ors a record, where the value's limit, which is no power
+    // of two since a log record's length bounds it, cost an add a record
+    // as the bits past it. Gathered lengths past a limit are a record past
+    // it, or values of two gibibytes and more that are past it only
+    // together, and are asked again a record at a time.
+    let (keys, values) = items.iter().fold((0usize, 0usize), |(mk, mv), &(k, v)| {
+        (mk | k.len(), mv | v.len())
     });
-    past == 0
+    if keys <= MAX_KEY_LEN && values <= MAX_VALUE_LEN {
+        return true;
+    }
+    batch_fits_each(items)
+}
+
+/// `batch_fits` a record at a time: off the loads' path, for a batch
+/// whose gathered lengths did not say.
+#[cold]
+#[inline(never)]
+fn batch_fits_each(items: &[(&[u8], &[u8])]) -> bool {
+    items
+        .iter()
+        .all(|&(k, v)| k.len() <= MAX_KEY_LEN && v.len() <= MAX_VALUE_LEN)
 }
 
 /// F9 of the format review: the longest record a write takes is the one
@@ -252,6 +272,18 @@ mod value_bound {
         }
         assert!(write_fits(&key, at(1)).is_ok());
         assert!(write_fits(&vec![0; MAX_KEY_LEN + 1], at(1)).is_err());
+        // Two values that fit, whose lengths gathered by an or do not: the
+        // batch is asked a record at a time, and fits; with a third that
+        // does not fit, it does not.
+        let (a, b) = (1usize << 31, (1usize << 31) - 1);
+        assert!(a <= MAX_VALUE_LEN && (a | b) > MAX_VALUE_LEN);
+        assert!(batch_fits(&[(b"a", at(a)), (b"b", at(b))]));
+        assert!(!batch_fits(&[
+            (b"a", at(a)),
+            (b"b", at(b)),
+            (b"c", at(MAX_VALUE_LEN + 1))
+        ]));
+        assert!(!batch_fits(&[(&vec![0; MAX_KEY_LEN + 1][..], at(1))]));
     }
 
     fn put_uvarint_len(v: u64) -> usize {
