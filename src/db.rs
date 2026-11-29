@@ -50073,6 +50073,18 @@ impl Db {
         }
     }
 
+    /// The writer's watch on a run's file, opened as the file is made
+    /// (`Direct::watch`): none for a memory file. Once a run, out of the
+    /// commit's line.
+    #[cold]
+    #[inline(never)]
+    fn run_watch(tmp: &Path, memory_file: bool) -> Result<Option<vault::Watch>> {
+        if memory_file {
+            return Ok(None);
+        }
+        vault::watch(tmp).map(Some)
+    }
+
     /// The batch -- the ordered memtable's entries since the last commit
     /// -- written to the direct segment, opened here on the first: each
     /// key and its one value, then a commit marker, then the sync the
@@ -50145,11 +50157,7 @@ impl Db {
             // A run whose file is a memory file until its envelope has no
             // file to watch.
             let memory_file = self.r.mem().after & RUN_LOGGED != 0;
-            let watch = if memory_file {
-                None
-            } else {
-                Some(vault::watch(&tmp)?)
-            };
+            let watch = Db::run_watch(&tmp, memory_file)?;
             // Where the run stands in the history: its records take the
             // sequence numbers from here, one each, as they commit. And
             // whether everything before it is behind a sync as it begins
