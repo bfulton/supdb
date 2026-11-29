@@ -9406,7 +9406,18 @@ mod tests {
                 .unwrap()
                 .map(|e| e.unwrap())
                 .filter(|e| e.file_name().to_string_lossy().starts_with("wal-"))
-                .map(|e| e.metadata().unwrap().len().saturating_sub(8))
+                // A header is eight bytes, and twenty where its kind's 0x20
+                // says a salt and their CRC follow it (the engine's
+                // `WAL_SALTED`).
+                .map(|e| {
+                    let b = std::fs::read(e.path()).unwrap();
+                    let head = if b.get(7).is_some_and(|k| k & 0x20 != 0) {
+                        20
+                    } else {
+                        8
+                    };
+                    (b.len() as u64).saturating_sub(head)
+                })
                 .sum()
         };
         let count = |e: &Supdb, name: &str| -> f64 {
