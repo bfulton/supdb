@@ -13588,6 +13588,16 @@ impl ByteArena {
         f(unsafe { std::slice::from_raw_parts_mut(p.add(w), len) })
     }
 
+    /// Shared, under a record's lock: `bytes` over published bytes at
+    /// `off`, which readers copy as they are written (`racy_copy_out`).
+    fn overwrite_racy(&self, off: usize, bytes: &[u8]) {
+        let (p, w) = self.block(off, bytes.len());
+        // SAFETY: inside the block, as `block` checked; the caller holds
+        // the lock that makes this thread the range's one writer, and
+        // every reader of it copies it by atomic loads.
+        unsafe { racy_copy_in(bytes.as_ptr(), p.add(w), bytes.len()) }
+    }
+
     /// Writer: `bytes` into a reserved range at `off`.
     fn write(&self, off: usize, bytes: &[u8]) {
         let (p, w) = self.block(off, bytes.len());
@@ -13688,6 +13698,138 @@ impl<'a> ArenaChunk<'a> {
         // wrote with the header, before publishing the offset that names
         // them.
         unsafe { std::slice::from_raw_parts(self.value, len) }
+    }
+
+    /// The value appended to `out` where a writer may be overwriting it
+    /// in place, under its record's lock (`racy_copy_out`); not for a
+    /// tombstone.
+    fn copy_racy_into(&self, out: &mut Vec<u8>) {
+        let len = self.len as usize;
+        assert!(len <= self.room, "memtable arena: a read past its block");
+        out.reserve(len);
+        let at = out.len();
+        // SAFETY: inside the chunk's block, as checked; the vector's spare
+        // room, reserved above, which only this thread reaches. The bytes
+        // are its own once copied.
+        unsafe {
+            racy_copy_out(self.value, out.as_mut_ptr().add(at), len);
+            out.set_len(at + len);
+        }
+    }
+}
+
+/// `len` bytes at `src`, which other threads may be writing (a value a
+/// shared table overwrites in place under its record's sequence lock),
+/// copied to `dst` by relaxed atomic loads: a byte, a half and a word up to
+/// `src`'s eight-byte alignment, eight-byte words, then the tail the same
+/// way down. Each is a plain load's instruction; as plain loads they would
+/// race the writer's stores, which the memory model makes undefined
+/// however the lock's fences order them and whatever copy is kept.
+/// `racy_copy_in` cuts a range into the same accesses, so each byte is
+/// read at the size it is written. Whether the copy is whole is the lock's
+/// to say.
+///
+/// # Safety
+/// `src..src + len` lies in one live allocation, and every access to it
+/// that may race this copy is atomic (`racy_copy_in`); `dst..dst + len` is
+/// writable and no other thread reaches it.
+#[inline(always)]
+unsafe fn racy_copy_out(src: *const u8, dst: *mut u8, len: usize) {
+    use std::sync::atomic::{AtomicU16, AtomicU8};
+    let mut i = 0;
+    // SAFETY: each access is inside both ranges, at its own size's
+    // alignment in `src` as the tests on the address hold; the caller's.
+    unsafe {
+        let a = src as usize;
+        if a & 1 != 0 && i < len {
+            *dst.add(i) = AtomicU8::from_ptr(src.add(i) as *mut u8).load(AtomicOrdering::Relaxed);
+            i += 1;
+        }
+        if (a + i) & 2 != 0 && i + 2 <= len {
+            let v = AtomicU16::from_ptr(src.add(i) as *mut u16).load(AtomicOrdering::Relaxed);
+            (dst.add(i) as *mut u16).write_unaligned(v);
+            i += 2;
+        }
+        if (a + i) & 4 != 0 && i + 4 <= len {
+            let v = AtomicU32::from_ptr(src.add(i) as *mut u32).load(AtomicOrdering::Relaxed);
+            (dst.add(i) as *mut u32).write_unaligned(v);
+            i += 4;
+        }
+        if (a + i) & 7 == 0 {
+            while i + 8 <= len {
+                let v = AtomicU64::from_ptr(src.add(i) as *mut u64).load(AtomicOrdering::Relaxed);
+                (dst.add(i) as *mut u64).write_unaligned(v);
+                i += 8;
+            }
+        }
+        if (a + i) & 3 == 0 && i + 4 <= len {
+            let v = AtomicU32::from_ptr(src.add(i) as *mut u32).load(AtomicOrdering::Relaxed);
+            (dst.add(i) as *mut u32).write_unaligned(v);
+            i += 4;
+        }
+        if (a + i) & 1 == 0 && i + 2 <= len {
+            let v = AtomicU16::from_ptr(src.add(i) as *mut u16).load(AtomicOrdering::Relaxed);
+            (dst.add(i) as *mut u16).write_unaligned(v);
+            i += 2;
+        }
+        while i < len {
+            *dst.add(i) = AtomicU8::from_ptr(src.add(i) as *mut u8).load(AtomicOrdering::Relaxed);
+            i += 1;
+        }
+    }
+}
+
+/// `len` bytes from `src`, which no other thread writes, stored over
+/// `dst`, which other threads may be reading (`racy_copy_out`), by relaxed
+/// atomic stores cut as `racy_copy_out` cuts its loads. The lock's fences
+/// order them around the lock word.
+///
+/// # Safety
+/// `dst..dst + len` lies in one live allocation, this thread is the one
+/// writer of it (the record's lock is held), and every access to it that
+/// may race this copy is atomic; `src..src + len` is readable.
+#[inline(always)]
+unsafe fn racy_copy_in(src: *const u8, dst: *mut u8, len: usize) {
+    use std::sync::atomic::{AtomicU16, AtomicU8};
+    let mut i = 0;
+    // SAFETY: as `racy_copy_out`'s, with the ranges' roles swapped.
+    unsafe {
+        let a = dst as usize;
+        if a & 1 != 0 && i < len {
+            AtomicU8::from_ptr(dst.add(i)).store(*src.add(i), AtomicOrdering::Relaxed);
+            i += 1;
+        }
+        if (a + i) & 2 != 0 && i + 2 <= len {
+            let v = (src.add(i) as *const u16).read_unaligned();
+            AtomicU16::from_ptr(dst.add(i) as *mut u16).store(v, AtomicOrdering::Relaxed);
+            i += 2;
+        }
+        if (a + i) & 4 != 0 && i + 4 <= len {
+            let v = (src.add(i) as *const u32).read_unaligned();
+            AtomicU32::from_ptr(dst.add(i) as *mut u32).store(v, AtomicOrdering::Relaxed);
+            i += 4;
+        }
+        if (a + i) & 7 == 0 {
+            while i + 8 <= len {
+                let v = (src.add(i) as *const u64).read_unaligned();
+                AtomicU64::from_ptr(dst.add(i) as *mut u64).store(v, AtomicOrdering::Relaxed);
+                i += 8;
+            }
+        }
+        if (a + i) & 3 == 0 && i + 4 <= len {
+            let v = (src.add(i) as *const u32).read_unaligned();
+            AtomicU32::from_ptr(dst.add(i) as *mut u32).store(v, AtomicOrdering::Relaxed);
+            i += 4;
+        }
+        if (a + i) & 1 == 0 && i + 2 <= len {
+            let v = (src.add(i) as *const u16).read_unaligned();
+            AtomicU16::from_ptr(dst.add(i) as *mut u16).store(v, AtomicOrdering::Relaxed);
+            i += 2;
+        }
+        while i < len {
+            AtomicU8::from_ptr(dst.add(i)).store(*src.add(i), AtomicOrdering::Relaxed);
+            i += 1;
+        }
     }
 }
 
@@ -16556,9 +16698,7 @@ impl MemTable {
         if self.rewrite_hold.load(AtomicOrdering::Acquire) & 1 != 0 {
             self.hold_rewrite();
         }
-        self.vals.fill(head as usize + CHUNK_HDR, value.len(), |b| {
-            b.copy_from_slice(value)
-        });
+        self.vals.overwrite_racy(head as usize + CHUNK_HDR, value);
         true
     }
 
@@ -16732,10 +16872,12 @@ impl MemTable {
             }
             let len = match self.lean_chain(head_at()) {
                 LeanChain::One(src, len, _) if len <= LEAN_COPY => {
-                    // SAFETY: the value's bytes in their block and the frame's
-                    // buffer, which holds them; bytes a writer may be writing,
-                    // kept only where the lock says none was.
-                    unsafe { std::ptr::copy_nonoverlapping(src, buf.as_mut_ptr() as *mut u8, len) };
+                    // SAFETY: the value's bytes in their block (`lean_chain`
+                    // held the length to the room) and the frame's buffer,
+                    // which holds them; bytes a writer may be writing, by
+                    // atomic stores (`racy_copy_in`), kept only where the
+                    // lock says none was.
+                    unsafe { racy_copy_out(src, buf.as_mut_ptr() as *mut u8, len) };
                     len
                 }
                 // A head is loaded once and the chunks it names never
@@ -16808,9 +16950,11 @@ impl MemTable {
         if self.rewrite_hold.load(AtomicOrdering::Acquire) & 1 != 0 {
             self.hold_rewrite();
         }
-        // SAFETY: the value's bytes in their block, this writer's under the
-        // record's lock; readers copy them between two readings of it.
-        unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), old as *mut u8, len) };
+        // SAFETY: the value's bytes in their block (`lean_chain` held the
+        // length to the room), this writer's under the record's lock;
+        // readers copy them by atomic loads (`racy_copy_out`) between two
+        // readings of it.
+        unsafe { racy_copy_in(value.as_ptr(), old as *mut u8, len) };
         lock.store(v + 2, AtomicOrdering::Release);
         l.rewrites += 1;
         LeanWrite::Done
@@ -16820,10 +16964,11 @@ impl MemTable {
     /// copied into `out` oldest first between two equal, even readings of
     /// the record's lock, as a sequence lock's reader reads: a writer that
     /// overwrote a value or moved the head between them makes the copy
-    /// again. Whether a tombstone cut the chain. The bytes are copied while
-    /// a writer may be writing them and kept only where the lock says none
-    /// was, crossbeam's `AtomicCell` reads a value too large for an atomic
-    /// the same way.
+    /// again. Whether a tombstone cut the chain. The bytes are copied by
+    /// atomic loads while a writer may be writing them by atomic stores
+    /// (`racy_copy_out`, `racy_copy_in`) and kept only where the lock says
+    /// none was, as crossbeam's `AtomicCell` reads a value too large for an
+    /// atomic.
     fn copy_chain(&self, e: Entry<'_>, out: &mut ChainCopy) -> bool {
         debug_assert!(self.records, "a table that rewrites keeps records");
         let r = e.key_off as usize - REC_HDR;
@@ -16848,7 +16993,7 @@ impl MemTable {
                     tomb = true;
                     break;
                 }
-                out.bytes.extend_from_slice(c.value());
+                c.copy_racy_into(&mut out.bytes);
                 out.ends.push(out.bytes.len());
                 at = c.prev;
             }
@@ -63078,6 +63223,34 @@ mod shared_table {
             );
             assert_eq!(lean(&m, &a), ("absent", vec![]));
             idx.slots[i].store(0, Relaxed);
+        }
+    }
+
+    /// The sequence lock's copies (`racy_copy_out`, `racy_copy_in`) move
+    /// every byte of every range, at every alignment of either end and every
+    /// length to past four words, and nothing outside it.
+    #[test]
+    fn the_racy_copies_move_every_byte_at_every_alignment_and_length() {
+        let src: Vec<u8> = (0..96u32).map(|i| (i * 7 + 3) as u8).collect();
+        for so in 0..16 {
+            for d in 0..16 {
+                for len in 0..=40 {
+                    let mut out = vec![0xeeu8; 96];
+                    // SAFETY: both ranges inside their vectors, one thread.
+                    unsafe {
+                        super::racy_copy_out(src.as_ptr().add(so), out.as_mut_ptr().add(d), len)
+                    };
+                    assert_eq!(&out[d..d + len], &src[so..so + len], "out {so} {d} {len}");
+                    assert!(out[..d].iter().chain(&out[d + len..]).all(|&b| b == 0xee));
+                    let mut over = vec![0xeeu8; 96];
+                    // SAFETY: as above.
+                    unsafe {
+                        super::racy_copy_in(src.as_ptr().add(so), over.as_mut_ptr().add(d), len)
+                    };
+                    assert_eq!(&over[d..d + len], &src[so..so + len], "in {so} {d} {len}");
+                    assert!(over[..d].iter().chain(&over[d + len..]).all(|&b| b == 0xee));
+                }
+            }
         }
     }
 
