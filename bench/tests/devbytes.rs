@@ -152,90 +152,64 @@ fn diskio_written() -> u64 {
     ri.ri_diskio_byteswritten
 }
 
-/// A file of `n` bytes written three ways and removed before any sync --
-/// in order a mebibyte at a time, the same pieces from the last back, and
-/// through a shared mapping -- with the device's count and the process's
-/// read after the writes, after the file is closed, after its removal
-/// and after the volume's sync. The one through the mapping is held to
-/// what the device must not have written; every reading is in the
-/// message, since which of the others the kernel writes back early is
-/// its own.
+/// A file of `n` bytes written through a shared mapping and removed before
+/// any sync: the device writes none of it, which is the case the process's
+/// count gets wrong. Written by `write` calls instead, a file is written
+/// back before its removal on macOS, all of it: the runner's counter read
+/// 33,681,408 bytes for such a file of 32 MiB removed unsynced (`ci.yml` at
+/// `f8d6a13`), and the mapping makes no write call to be written behind.
+/// The device's count and the process's own disk writes
+/// (`ri_diskio_byteswritten`) are read after the writes, after the close,
+/// after the removal and after the volume's sync, and are in the message.
 #[cfg(target_os = "macos")]
 fn macos_dropped(dir: &std::path::Path, device: &dyn Fn() -> u64, n: u64) {
-    use std::io::{Seek as _, SeekFrom, Write as _};
     use std::os::unix::io::AsRawFd as _;
-    let mut lines = Vec::new();
-    let mut mapped_dev = u64::MAX;
-    for way in ["in order", "backwards", "mapped"] {
-        let path = dir.join("dropped");
-        let (d0, p0) = (device(), diskio_written());
-        let f = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-            .unwrap();
-        let piece = vec![0x5au8; 1 << 20];
-        let pieces = n as usize / piece.len();
-        match way {
-            "in order" => {
-                let mut f = &f;
-                for _ in 0..pieces {
-                    f.write_all(&piece).unwrap();
-                }
-            }
-            "backwards" => {
-                let mut f = &f;
-                for i in (0..pieces).rev() {
-                    f.seek(SeekFrom::Start((i * piece.len()) as u64)).unwrap();
-                    f.write_all(&piece).unwrap();
-                }
-            }
-            _ => {
-                f.set_len(n).unwrap();
-                // SAFETY: a shared mapping of the file's `n` bytes, written
-                // whole and unmapped before the file is closed.
-                unsafe {
-                    let p = libc::mmap(
-                        std::ptr::null_mut(),
-                        n as usize,
-                        libc::PROT_READ | libc::PROT_WRITE,
-                        libc::MAP_SHARED,
-                        f.as_raw_fd(),
-                        0,
-                    );
-                    assert_ne!(
-                        p,
-                        libc::MAP_FAILED,
-                        "mmap: {}",
-                        std::io::Error::last_os_error()
-                    );
-                    std::ptr::write_bytes(p.cast::<u8>(), 0x5a, n as usize);
-                    libc::munmap(p, n as usize);
-                }
-            }
-        }
-        let written = (device() - d0, diskio_written() - p0);
-        drop(f);
-        let closed = (device() - d0, diskio_written() - p0);
-        std::fs::remove_file(&path).unwrap();
-        let removed = (device() - d0, diskio_written() - p0);
-        supdb_bench::env::sync_filesystem(dir).unwrap();
-        let synced = (device() - d0, diskio_written() - p0);
-        let line = format!(
-            "dropped {way}: (device, process) written {written:?} closed {closed:?} \
-             removed {removed:?} synced {synced:?}"
+    let path = dir.join("dropped");
+    let (d0, p0) = (device(), diskio_written());
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .unwrap();
+    f.set_len(n).unwrap();
+    // SAFETY: a shared mapping of the file's `n` bytes, written whole and
+    // unmapped before the file is closed.
+    unsafe {
+        let p = libc::mmap(
+            std::ptr::null_mut(),
+            n as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            f.as_raw_fd(),
+            0,
         );
-        eprintln!("{line}");
-        lines.push(line);
-        if way == "mapped" {
-            mapped_dev = synced.0;
-        }
+        assert_ne!(
+            p,
+            libc::MAP_FAILED,
+            "mmap: {}",
+            std::io::Error::last_os_error()
+        );
+        std::ptr::write_bytes(p.cast::<u8>(), 0x5a, n as usize);
+        libc::munmap(p, n as usize);
     }
+    let written = (device() - d0, diskio_written() - p0);
+    drop(f);
+    let closed = (device() - d0, diskio_written() - p0);
+    std::fs::remove_file(&path).unwrap();
+    let removed = (device() - d0, diskio_written() - p0);
+    supdb_bench::env::sync_filesystem(dir).unwrap();
+    let synced = (device() - d0, diskio_written() - p0);
+    let line = format!(
+        "dropped: (device, process) written {written:?} closed {closed:?} removed {removed:?} \
+         synced {synced:?}"
+    );
+    eprintln!("{line}");
     assert!(
-        mapped_dev < n / 4,
-        "the device wrote {mapped_dev} of a file it was never given: {lines:#?}"
+        synced.0 < n / 4,
+        "the device wrote {} of a file it was never given: {line}",
+        synced.0
     );
 }
 

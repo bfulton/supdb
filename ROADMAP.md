@@ -566,9 +566,3 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   differential fuzz found the empty key and the long common prefix; the
   guarantee is stated nowhere. Done when the crate docs state it and the
   fuzz draws from the whole of the key and value space under it.
-- [ ] **Device bytes off Linux.** The load's device bytes are read from
-  the Linux kernel's count of the store's block device, and a row from
-  macOS has no cell there. Done when a macOS row reads its disk's own
-  counter (IOKit's `IOBlockStorageDriver` statistics), held to a synced
-  write and a dropped one on a macOS host as `bench/tests/devbytes.rs` is
-  on Linux.

@@ -13909,6 +13909,11 @@ fn a_runs_commits_its_close_synced_before_a_due_one_outlive_older_log_frames() {
     let traced = db.wal_syncs_traced();
     let h = db.reader().unwrap();
     let (dd, cc) = (d.clone(), crash.clone());
+    // The flush waits on the held seal and the lifter on the run's link;
+    // a flush that answered first lets the lifter stop waiting, and the
+    // flush's own answer is read before the lifter's, since it is why.
+    let answered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flush_done = answered.clone();
     let lifter = std::thread::spawn(move || {
         // Released on the lifter's own failure as well, so the flush the
         // hold keeps waiting goes on to the test's failure.
@@ -13923,7 +13928,20 @@ fn a_runs_commits_its_close_synced_before_a_due_one_outlive_older_log_frames() {
                     e.file_name() != tmp && e.metadata().map(|m| m.ino()).ok() == Some(ino)
                 })
             };
-            wait_for("the closed run's link", || linked(&dd));
+            wait_for("the closed run's link", || {
+                linked(&dd) || flush_done.load(std::sync::atomic::Ordering::Acquire)
+            });
+            assert!(
+                linked(&dd),
+                "the flush answered with the closed run's file linked under no name: {:?}",
+                std::fs::read_dir(&dd)
+                    .unwrap()
+                    .map(|e| {
+                        let e = e.unwrap();
+                        (e.file_name(), e.metadata().map(|m| m.ino()).ok())
+                    })
+                    .collect::<Vec<_>>()
+            );
             // The seal held between its phases (`hold_seal_durable`) lands
             // nothing, and the writer waits in its flush for it.
             copy_held(&dd, &cc);
@@ -13953,8 +13971,15 @@ fn a_runs_commits_its_close_synced_before_a_due_one_outlive_older_log_frames() {
         }
     });
     let flushed = db.flush();
-    lifter.join().expect("the lifter");
-    flushed.unwrap();
+    answered.store(true, std::sync::atomic::Ordering::Release);
+    let lifted = lifter.join();
+    if let Err(e) = &flushed {
+        panic!(
+            "the flush answered {e} with the run's seal held (waits {:?})",
+            db.seal_waits()
+        );
+    }
+    lifted.expect("the lifter");
     assert_eq!(
         db.wal_syncs_traced().len(),
         traced.len(),
