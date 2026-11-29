@@ -75,12 +75,17 @@
 #   C. the job over a scratch copy whose probe, and nothing else, reads
 #      every key twice, against HEAD: exit 0, `cost: green` -- the probe is
 #      the head's on both sides, so a probe that changes is no cost.
-# S, B, T and C count the point read alone, U the scan and K the ordered
-# load, and all six build in the count's own target, at its fixed path
+#   Q. the job's shared-table probes, the read and the update at the
+#      suite's shape, over a scratch copy whose sequence-lock copy
+#      (`copy_bytewise`) begins with the load and the branch of B, against
+#      HEAD: exit 1, `cost: RED`, the gain reported in the read's function
+#      and in the update's, which the copy is inlined into.
+# S, B, T and C count the point read alone, U the scan, K the ordered load
+# and Q the shared table, and all seven build in the count's own target, at its fixed path
 # (scripts/cost.sh), which keeps RocksDB built from one run to the next.
 # Everything else is made under COST_RED_DIR (default
 # $TMPDIR/supdb-cost-red-PID) and removed at the end, pass or fail.
-# COST_RED_STEPS (default `A G V S B U K T C`) runs the steps it names, in the order
+# COST_RED_STEPS (default `A G V S B U K T C Q`) runs the steps it names, in the order
 # named, and each step's checks are the ones above whichever runs. The last
 # line is `cost-red: ok` or names the step that went wrong; exit 0 or 1.
 #
@@ -548,11 +553,39 @@ echo "cost-red: C ok"
 rm -rf "$R/h"
 }
 
+step_Q() {
+same_as_head Q
+# Q. A load and a branch at the top of the sequence lock's copy, which the
+# shared table's read and its overwrite in place both make.
+copy "$R/h"
+edit "$R/h/src/db.rs" \
+    '    unsafe {
+        if len > 64 {
+            asm!(' \
+    '    unsafe {
+        if std::hint::black_box(len) == usize::MAX {
+            std::hint::black_box(());
+        }
+        if len > 64 {
+            asm!('
+st=$(job "$R/h" Q "shared_read shared_update")
+if anchored; then echo "cost-red: Q's edits apply"; rm -rf "$R/h"; return 0; fi
+shown Q
+[ "$st" = 1 ] || fail "Q: the job exited $st over a copy that pays a load and a branch"
+tail -1 "$R/Q.log" | grep -qx 'cost: RED' || fail "Q: the verdict line is not cost: RED"
+grep -q 'HOT GAINED: supdb::db::Reader::read_shared_records ' "$R/Q.log" ||
+    fail "Q: the gain was not reported in the shared read"
+grep -q 'HOT GAINED: supdb::db::Reader::write_shared ' "$R/Q.log" ||
+    fail "Q: the gain was not reported in the overwrite"
+echo "cost-red: Q ok"
+rm -rf "$R/h"
+}
+
 # The steps with no edit of the tree have nothing to anchor.
-anchored && default="V B U K T C" || default="A G V S B U K T C"
+anchored && default="V B U K T C Q" || default="A G V S B U K T C Q"
 for step in ${COST_RED_STEPS:-$default}; do
     case $step in
-    A | G | V | S | B | U | K | T | C) "step_$step" ;;
+    A | G | V | S | B | U | K | T | C | Q) "step_$step" ;;
     *) fail "no step $step" ;;
     esac
 done

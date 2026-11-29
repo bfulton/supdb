@@ -4,7 +4,8 @@
 # standard library rebuilt under the sanitizer, run by the `tsan` group of
 # scripts/check.sh.
 #
-#   sh scripts/tsan.sh        # prints `tsan: ok (...)`
+#   sh scripts/tsan.sh            # prints `tsan: ok (...)`
+#   sh scripts/tsan.sh --install  # installs the pinned nightly and stops
 #
 # The sequence lock's copies (`racy_copy_out`, `racy_copy_in`) are atomic
 # on both sides, and a plain copy at any of them is a data race that every
@@ -21,11 +22,19 @@
 # target/tsan, so cargo reads the configuration the tree's builds read, and
 # is removed at the end.
 #
-# Needs a nightly toolchain with its sources (`-Zsanitizer`, `-Zbuild-std`):
-# `rustup toolchain install nightly --profile minimal -c rust-src`. The
-# sanitizer exists only there, so this group alone runs outside
-# rust-toolchain.toml. A host without it fails, saying so.
+# Needs a nightly toolchain with its sources (`-Zsanitizer`, `-Zbuild-std`),
+# where alone the sanitizer is, so this group alone runs outside
+# rust-toolchain.toml: the nightly named by NIGHTLY below, its one
+# definition, which `--install` installs (CI's tsan job calls it) and which
+# a run without it refuses, saying how to get it. Moving it is one commit,
+# with this group run whole on the new one.
+#
+# The x86-64 build copies a shared table's values in assembly
+# (`copy_bytewise`), which the sanitizer cannot see, so the group builds
+# with `--cfg supdb_tsan`, under which the copies are the atomics it does
+# see (`racy_copy_out_seen`, `racy_copy_in_seen`).
 set -u
+NIGHTLY=nightly-2026-11-29
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
 fail() {
   echo "tsan: $*" >&2
@@ -33,16 +42,27 @@ fail() {
 }
 host=x86_64-unknown-linux-gnu
 [ "$(uname -m)" = x86_64 ] && [ "$(uname -s)" = Linux ] || fail "x86-64 Linux only"
-cargo +nightly --version >/dev/null 2>&1 ||
-  fail "did not run: no nightly toolchain (rustup toolchain install nightly --profile minimal -c rust-src)"
-src=$(rustc +nightly --print sysroot)/lib/rustlib/src/rust/library
-[ -d "$src" ] || fail "did not run: the nightly has no rust-src (rustup component add rust-src --toolchain nightly)"
+command -v rustup >/dev/null 2>&1 || fail "did not run: no rustup (https://rustup.rs)"
+if [ "${1:-}" = --install ]; then
+  rustup toolchain install "$NIGHTLY" --profile minimal --component rust-src ||
+    fail "rustup could not install $NIGHTLY"
+  echo "tsan: $NIGHTLY installed: $(rustc +"$NIGHTLY" --version)"
+  exit 0
+fi
+[ $# -eq 0 ] || fail "usage: sh scripts/tsan.sh [--install]"
+# A `+toolchain` rustup does not have it installs unasked, without the
+# sources; a check installs nothing.
+export RUSTUP_AUTO_INSTALL=0
+rustup toolchain list | grep -q "^$NIGHTLY-" ||
+  fail "did not run: no $NIGHTLY toolchain (sh scripts/tsan.sh --install)"
+src=$(rustc +"$NIGHTLY" --print sysroot)/lib/rustlib/src/rust/library
+[ -d "$src" ] || fail "did not run: $NIGHTLY has no rust-src (sh scripts/tsan.sh --install)"
 work="$root/target/tsan"
 mkdir -p "$work" || fail "no target/tsan"
 copy="$(mktemp -d "$work/red.XXXXXX")" || fail "no temporary directory"
 trap 'rm -rf "$copy"' EXIT
 trap 'exit 130' INT TERM
-export RUSTFLAGS="-Zsanitizer=thread -Cforce-frame-pointers=yes"
+export RUSTFLAGS="-Zsanitizer=thread -Cforce-frame-pointers=yes --cfg supdb_tsan"
 export RUSTDOCFLAGS="-Zsanitizer=thread"
 export TSAN_OPTIONS="halt_on_error=0 report_signal_unsafe=0 second_deadlock_stack=1"
 unset RUSTUP_TOOLCHAIN
@@ -57,7 +77,7 @@ run() {
   # the red copy's build of the crate for the tree's.
   side=tree
   [ "$d" = "$copy" ] && side=red
-  (cd "$d" && CARGO_TARGET_DIR="$work/target-$side" cargo +nightly test -Zbuild-std --target $host --profile checked "$@" \
+  (cd "$d" && CARGO_TARGET_DIR="$work/target-$side" cargo +"$NIGHTLY" test -Zbuild-std --target $host --profile checked "$@" \
     --test-threads=2 > "$log" 2>&1)
   res=$(grep -m1 '^test result' "$log") || fail "$name: did not run (no test result; $log)"
   case "$res" in

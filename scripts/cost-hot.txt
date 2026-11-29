@@ -193,6 +193,23 @@ supdb::db::zlz4::
 ~scan_z: unlink_chunk.isra.0 20
 ~land: _int_malloc 14
 ~land: __memcpy_avx_unaligned_erms 30
+# The shared table (shared_read, shared_read_mixed, shared_update,
+# shared_update_mixed): a handle's point read, whose lean path copies the
+# value out under the record's sequence lock, and its put over a value of
+# the same length, which copies it in under the lock. The lean read, the
+# lean overwrite and both copies (`racy_copy_out`, `racy_copy_in`,
+# `copy_bytewise`) are inlined into the first two lines' functions and
+# have no symbol of their own; the layered path's overwrite and copy, out
+# of line, are a value's past the lean read's 256 bytes.
+supdb::db::Reader::read_shared_records
+supdb::db::Reader::write_shared
+supdb::db::Reader::may_write_shared
+supdb::db::mem_hash
+supdb::db::MemTable::lean_read
+supdb::db::MemTable::lean_overwrite
+supdb::db::MemTable::write_shared
+supdb::db::MemTable::rewrite_in_place
+supdb::db::MemTable::copy_chain
 # The writer (load_durable, load_buffered, work, merge): a commit, its log,
 # the memtable and the ordered run's stream.
 supdb::db::Db::commit

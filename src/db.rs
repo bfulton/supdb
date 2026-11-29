@@ -13985,6 +13985,15 @@ impl<'a> ArenaChunk<'a> {
 /// under eight down by a word, a half and a byte. Decided by `a` and `len`
 /// alone, so a copy out and a copy in of one range make the same accesses
 /// and each byte is read at the size it is written.
+///
+/// The cut of every target but x86-64, and of x86-64 under the
+/// sanitizer's group (`supdb_tsan`), where `copy_bytewise` copies instead.
+/// Its branches on the address's and the length's low bits are taken at
+/// random where values' lengths vary, about four mispredicted a copy
+/// (callgrind's model); a cut that took every step and chose a scratch
+/// word by a select where its bit was clear read slower still, every shape
+/// and the suite's most of all (`bench/examples/shared_copy.rs`).
+#[cfg(any(test, not(all(target_arch = "x86_64", not(supdb_tsan)))))]
 #[inline(always)]
 fn racy_cut(a: usize, len: usize, mut step: impl FnMut(usize, usize)) {
     if len < 8 {
@@ -14035,23 +14044,222 @@ fn racy_cut(a: usize, len: usize, mut step: impl FnMut(usize, usize)) {
     }
 }
 
+/// `len` bytes copied from `src` to `dst` as the C library's copy of a
+/// small range copies them, in assembly: by its size, the first, last and
+/// middle byte of up to three, two overlapping moves of 4, 8 or 16 bytes
+/// from both ends, four of sixteen past thirty-two, and past sixty-four a
+/// loop of sixty-four-byte blocks and one more ending at the range's end.
+/// Every access is inside the range.
+///
+/// An access made in assembly is a sequence of byte-wise atomic accesses:
+/// each byte is read or written whole, which a byte cannot fail to be, and
+/// no access reaches a byte outside `src..src + len` or `dst..dst + len`.
+/// So both sides of the sequence lock copying this way are the byte-wise
+/// atomic copy (RFC 3301's per-byte atomic memcpy), a byte the overlap
+/// writes twice written with the same value both times, and what a plain
+/// copy's race would be is not one. The plain copy before the sequence
+/// lock's fix compiled to the C library's copy, and this is that copy's
+/// shape: one branch on the length's class, none on the address.
+///
+/// The sanitizer sees nothing of an assembly access, so its group builds
+/// with `supdb_tsan` and copies by `racy_cut` instead, whose atomics it
+/// sees (`scripts/tsan.sh`).
+///
+/// # Safety
+/// `src..src + len` is readable and `dst..dst + len` writable, and every
+/// access to either that may race this one is one of this copy's or of a
+/// byte-wise atomic one.
+#[cfg(all(target_arch = "x86_64", not(supdb_tsan)))]
+#[inline(always)]
+unsafe fn copy_bytewise(src: *const u8, dst: *mut u8, len: usize) {
+    use core::arch::asm;
+    // SAFETY: every load is inside `src..src + len` and every store inside
+    // `dst..dst + len`, by the bounds each arm's test of `len` sets; SSE2
+    // is x86-64's baseline; the caller's.
+    unsafe {
+        if len > 64 {
+            asm!(
+                "2:",
+                "movdqu xmm0, [{s} + {i}]",
+                "movdqu xmm1, [{s} + {i} + 16]",
+                "movdqu xmm2, [{s} + {i} + 32]",
+                "movdqu xmm3, [{s} + {i} + 48]",
+                "movdqu [{d} + {i}], xmm0",
+                "movdqu [{d} + {i} + 16], xmm1",
+                "movdqu [{d} + {i} + 32], xmm2",
+                "movdqu [{d} + {i} + 48], xmm3",
+                "add {i}, 64",
+                "cmp {i}, {last}",
+                "jb 2b",
+                "movdqu xmm0, [{s} + {last}]",
+                "movdqu xmm1, [{s} + {last} + 16]",
+                "movdqu xmm2, [{s} + {last} + 32]",
+                "movdqu xmm3, [{s} + {last} + 48]",
+                "movdqu [{d} + {last}], xmm0",
+                "movdqu [{d} + {last} + 16], xmm1",
+                "movdqu [{d} + {last} + 32], xmm2",
+                "movdqu [{d} + {last} + 48], xmm3",
+                s = in(reg) src,
+                d = in(reg) dst,
+                i = inout(reg) 0usize => _,
+                last = in(reg) len - 64,
+                out("xmm0") _,
+                out("xmm1") _,
+                out("xmm2") _,
+                out("xmm3") _,
+                options(nostack),
+            );
+        } else if len > 32 {
+            asm!(
+                "movdqu xmm0, [{s}]",
+                "movdqu xmm1, [{s} + 16]",
+                "movdqu xmm2, [{s} + {l} - 32]",
+                "movdqu xmm3, [{s} + {l} - 16]",
+                "movdqu [{d}], xmm0",
+                "movdqu [{d} + 16], xmm1",
+                "movdqu [{d} + {l} - 32], xmm2",
+                "movdqu [{d} + {l} - 16], xmm3",
+                s = in(reg) src,
+                d = in(reg) dst,
+                l = in(reg) len,
+                out("xmm0") _,
+                out("xmm1") _,
+                out("xmm2") _,
+                out("xmm3") _,
+                options(nostack, preserves_flags),
+            );
+        } else if len >= 16 {
+            asm!(
+                "movdqu xmm0, [{s}]",
+                "movdqu xmm1, [{s} + {l} - 16]",
+                "movdqu [{d}], xmm0",
+                "movdqu [{d} + {l} - 16], xmm1",
+                s = in(reg) src,
+                d = in(reg) dst,
+                l = in(reg) len,
+                out("xmm0") _,
+                out("xmm1") _,
+                options(nostack, preserves_flags),
+            );
+        } else if len >= 8 {
+            asm!(
+                "mov {a}, [{s}]",
+                "mov {b}, [{s} + {l} - 8]",
+                "mov [{d}], {a}",
+                "mov [{d} + {l} - 8], {b}",
+                s = in(reg) src,
+                d = in(reg) dst,
+                l = in(reg) len,
+                a = out(reg) _,
+                b = out(reg) _,
+                options(nostack, preserves_flags),
+            );
+        } else if len >= 4 {
+            asm!(
+                "mov {a:e}, [{s}]",
+                "mov {b:e}, [{s} + {l} - 4]",
+                "mov [{d}], {a:e}",
+                "mov [{d} + {l} - 4], {b:e}",
+                s = in(reg) src,
+                d = in(reg) dst,
+                l = in(reg) len,
+                a = out(reg) _,
+                b = out(reg) _,
+                options(nostack, preserves_flags),
+            );
+        } else if len > 0 {
+            // One to three bytes: the first, the last and the middle one,
+            // which between them are every byte of the range.
+            asm!(
+                "movzx {a:e}, byte ptr [{s}]",
+                "movzx {b:e}, byte ptr [{s} + {l} - 1]",
+                "movzx {c:e}, byte ptr [{s} + {h}]",
+                "mov byte ptr [{d}], {a:l}",
+                "mov byte ptr [{d} + {l} - 1], {b:l}",
+                "mov byte ptr [{d} + {h}], {c:l}",
+                s = in(reg) src,
+                d = in(reg) dst,
+                l = in(reg) len,
+                h = in(reg) len / 2,
+                a = out(reg) _,
+                b = out(reg) _,
+                c = out(reg) _,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+}
+
 /// `len` bytes at `src`, which other threads may be writing (a value a
 /// shared table overwrites in place under its record's sequence lock),
-/// copied to `dst` by relaxed atomic loads cut as `racy_cut` cuts them:
-/// each a plain load's instruction. As plain loads they would race the
-/// writer's stores, which the memory model makes undefined however the
-/// lock's fences order them and whatever copy is kept. Whether the copy is
-/// whole is the lock's to say.
+/// copied to `dst` by accesses that race nothing: the byte-wise atomic copy
+/// on x86-64 (`copy_bytewise`), and elsewhere relaxed atomic loads cut as
+/// `racy_cut` cuts them (`racy_copy_out_seen`). As plain loads they would
+/// race the writer's stores, which the memory model makes undefined
+/// however the lock's fences order them and whatever copy is kept. Whether
+/// the copy is whole is the lock's to say.
 ///
 /// # Safety
 /// `src..src + len` lies in one live allocation, and every access to it
 /// that may race this copy is a `racy_copy_in` of the same start and length,
-/// so that each byte is read at the size and address it is written;
-/// `dst..dst + len` is writable and no other thread reaches it.
+/// so that each byte is read the way it is written; `dst..dst + len` is
+/// writable and no other thread reaches it.
 #[inline(always)]
 unsafe fn racy_copy_out(src: *const u8, dst: *mut u8, len: usize) {
-    use std::sync::atomic::{AtomicU16, AtomicU8};
+    // SAFETY: the caller's, which is what the copy asks.
+    #[cfg(all(target_arch = "x86_64", not(supdb_tsan)))]
+    unsafe {
+        copy_bytewise(src, dst, len)
+    }
+    // SAFETY: the caller's.
+    #[cfg(not(all(target_arch = "x86_64", not(supdb_tsan))))]
+    unsafe {
+        racy_copy_out_seen(src, dst, len, |_, _| {})
+    }
+}
+
+/// `len` bytes from `src`, which no other thread writes, stored over
+/// `dst`, which other threads may be reading (`racy_copy_out`), by the copy
+/// `racy_copy_out` makes on this target. The lock's fences order its stores
+/// around the lock word.
+///
+/// # Safety
+/// `dst..dst + len` lies in one live allocation, this thread is the one
+/// writer of it (the record's lock is held), and every access to it that
+/// may race this copy is a `racy_copy_out` of the same start and length;
+/// `src..src + len` is readable.
+#[inline(always)]
+unsafe fn racy_copy_in(src: *const u8, dst: *mut u8, len: usize) {
+    // SAFETY: the caller's, which is what the copy asks.
+    #[cfg(all(target_arch = "x86_64", not(supdb_tsan)))]
+    unsafe {
+        copy_bytewise(src, dst, len)
+    }
+    // SAFETY: the caller's.
+    #[cfg(not(all(target_arch = "x86_64", not(supdb_tsan))))]
+    unsafe {
+        racy_copy_in_seen(src, dst, len, |_, _| {})
+    }
+}
+
+/// The copy out by relaxed atomic loads cut as `racy_cut` cuts them, with
+/// each access it makes on `src` handed to `seen` as its offset and size:
+/// nothing in the engine, the accesses' record in the test that holds both
+/// sides to the same ones.
+///
+/// # Safety
+/// `racy_copy_out`'s, its racing accesses this copy's twin's
+/// (`racy_copy_in_seen`).
+#[cfg(any(test, not(all(target_arch = "x86_64", not(supdb_tsan)))))]
+#[inline(always)]
+unsafe fn racy_copy_out_seen(
+    src: *const u8,
+    dst: *mut u8,
+    len: usize,
+    mut seen: impl FnMut(usize, usize),
+) {
     racy_cut(src as usize, len, |i, n| {
+        seen(i, n);
         // SAFETY: inside both ranges, at `n`'s alignment in `src`
         // (`racy_cut`); the caller's.
         unsafe {
@@ -14061,9 +14269,13 @@ unsafe fn racy_copy_out(src: *const u8, dst: *mut u8, len: usize) {
                 "a racy load of {n} at an address it does not divide"
             );
             match n {
-                1 => *d = AtomicU8::from_ptr(s as *mut u8).load(AtomicOrdering::Relaxed),
+                1 => {
+                    *d = std::sync::atomic::AtomicU8::from_ptr(s as *mut u8)
+                        .load(AtomicOrdering::Relaxed)
+                }
                 2 => (d as *mut u16).write_unaligned(
-                    AtomicU16::from_ptr(s as *mut u16).load(AtomicOrdering::Relaxed),
+                    std::sync::atomic::AtomicU16::from_ptr(s as *mut u16)
+                        .load(AtomicOrdering::Relaxed),
                 ),
                 4 => (d as *mut u32).write_unaligned(
                     AtomicU32::from_ptr(s as *mut u32).load(AtomicOrdering::Relaxed),
@@ -14076,20 +14288,22 @@ unsafe fn racy_copy_out(src: *const u8, dst: *mut u8, len: usize) {
     })
 }
 
-/// `len` bytes from `src`, which no other thread writes, stored over
-/// `dst`, which other threads may be reading (`racy_copy_out`), by relaxed
-/// atomic stores cut as `racy_cut` cuts them. The lock's fences order them
-/// around the lock word.
+/// The copy in by relaxed atomic stores cut as `racy_cut` cuts them, with
+/// each access it makes on `dst` handed to `seen`, as
+/// `racy_copy_out_seen`'s.
 ///
 /// # Safety
-/// `dst..dst + len` lies in one live allocation, this thread is the one
-/// writer of it (the record's lock is held), and every access to it that
-/// may race this copy is a `racy_copy_out` of the same start and length;
-/// `src..src + len` is readable.
+/// `racy_copy_in`'s, its racing accesses this copy's twin's.
+#[cfg(any(test, not(all(target_arch = "x86_64", not(supdb_tsan)))))]
 #[inline(always)]
-unsafe fn racy_copy_in(src: *const u8, dst: *mut u8, len: usize) {
-    use std::sync::atomic::{AtomicU16, AtomicU8};
+unsafe fn racy_copy_in_seen(
+    src: *const u8,
+    dst: *mut u8,
+    len: usize,
+    mut seen: impl FnMut(usize, usize),
+) {
     racy_cut(dst as usize, len, |i, n| {
+        seen(i, n);
         // SAFETY: inside both ranges, at `n`'s alignment in `dst`
         // (`racy_cut`); the caller's.
         unsafe {
@@ -14099,8 +14313,8 @@ unsafe fn racy_copy_in(src: *const u8, dst: *mut u8, len: usize) {
                 "a racy store of {n} at an address it does not divide"
             );
             match n {
-                1 => AtomicU8::from_ptr(d).store(*s, AtomicOrdering::Relaxed),
-                2 => AtomicU16::from_ptr(d as *mut u16)
+                1 => std::sync::atomic::AtomicU8::from_ptr(d).store(*s, AtomicOrdering::Relaxed),
+                2 => std::sync::atomic::AtomicU16::from_ptr(d as *mut u16)
                     .store((s as *const u16).read_unaligned(), AtomicOrdering::Relaxed),
                 4 => AtomicU32::from_ptr(d as *mut u32)
                     .store((s as *const u32).read_unaligned(), AtomicOrdering::Relaxed),
@@ -63899,23 +64113,61 @@ mod shared_table {
         }
     }
 
+    /// The two sides of the sequence lock make the same accesses on the
+    /// shared bytes: for every start at every address modulo eight and every
+    /// length to past ten words, the loads a copy out makes from a range and
+    /// the stores a copy in makes over it are one list, offset and size,
+    /// each aligned for its size, covering the range once in order.
+    #[test]
+    fn the_racy_copies_make_the_same_accesses_on_both_sides() {
+        let mut shared = [0u64; 16];
+        let mut private = [0u8; 128];
+        let base = shared.as_mut_ptr() as *mut u8;
+        for so in 0..8 {
+            for len in 0..=80 {
+                let (mut out, mut inn) = (Vec::new(), Vec::new());
+                // SAFETY: both ranges inside their arrays, one thread.
+                unsafe {
+                    super::racy_copy_out_seen(base.add(so), private.as_mut_ptr(), len, |i, n| {
+                        out.push((i, n))
+                    });
+                    super::racy_copy_in_seen(private.as_ptr(), base.add(so), len, |i, n| {
+                        inn.push((i, n))
+                    });
+                }
+                assert_eq!(out, inn, "start {so} len {len}: the sides' accesses differ");
+                let mut at = 0;
+                for &(i, n) in &out {
+                    assert_eq!(i, at, "start {so} len {len}: out of order");
+                    assert_eq!(
+                        (base as usize + so + i) % n,
+                        0,
+                        "start {so} len {len}: {n} at {i}"
+                    );
+                    at += n;
+                }
+                assert_eq!(at, len, "start {so} len {len}: the accesses cover {at}");
+            }
+        }
+    }
+
     /// The sequence lock's copies (`racy_copy_out`, `racy_copy_in`) move
     /// every byte of every range, at every alignment of either end and every
     /// length to past four words, and nothing outside it.
     #[test]
     fn the_racy_copies_move_every_byte_at_every_alignment_and_length() {
-        let src: Vec<u8> = (0..96u32).map(|i| (i * 7 + 3) as u8).collect();
+        let src: Vec<u8> = (0..340u32).map(|i| (i * 7 + 3) as u8).collect();
         for so in 0..16 {
             for d in 0..16 {
-                for len in 0..=40 {
-                    let mut out = vec![0xeeu8; 96];
+                for len in 0..=300 {
+                    let mut out = vec![0xeeu8; 340];
                     // SAFETY: both ranges inside their vectors, one thread.
                     unsafe {
                         super::racy_copy_out(src.as_ptr().add(so), out.as_mut_ptr().add(d), len)
                     };
                     assert_eq!(&out[d..d + len], &src[so..so + len], "out {so} {d} {len}");
                     assert!(out[..d].iter().chain(&out[d + len..]).all(|&b| b == 0xee));
-                    let mut over = vec![0xeeu8; 96];
+                    let mut over = vec![0xeeu8; 340];
                     // SAFETY: as above.
                     unsafe {
                         super::racy_copy_in(src.as_ptr().add(so), over.as_mut_ptr().add(d), len)
