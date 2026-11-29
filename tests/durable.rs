@@ -20,7 +20,7 @@ use supdb::{
 };
 
 mod common;
-use common::{kv, seg_names, vf, Gcm};
+use common::{kv, log_stream, log_unstream, seg_names, vf, Gcm};
 
 /// The options the tests here build on: the default, and the store kept in
 /// one file under the switch (`common::one_file_switch`), so that the
@@ -3831,10 +3831,12 @@ fn a_cipher_runs_batch_written_again_by_a_commit_of_nothing_is_synced_in_its_log
 // with nothing in it and never a refusal.
 // ---------------------------------------------------------------------
 
-/// A plain log's header length; the kind byte is its last.
-const WAL_HEAD: u64 = 8;
+/// A plain log's header length: its own eight bytes, the kind byte their
+/// last, and page 0's header behind them, the log being laid in pages; and
+/// the loose kind, its paged bit set.
+const WAL_HEAD: u64 = 8 + 16;
 const WAL_KIND_AT: u64 = 7;
-const WAL_LOOSE_KIND: u8 = 5;
+const WAL_LOOSE_KIND: u8 = 0x10 | 5;
 
 fn bkey(batch: char, i: u32) -> Vec<u8> {
     format!("{batch}{i:04}").into_bytes()
@@ -4973,26 +4975,53 @@ fn frames_behind_a_lost_first_sector_are_dropped_as_unsynced() {
 
 /// A first sector of zeroes over commit frames that verify behind it: a
 /// power cut that kept a page no sync covered leaves it, and so does damage
-/// to a synced sector over acknowledged frames, and the file cannot say
-/// which. The open goes on as it did, the log read as having nothing in
-/// it, and keeps the file's bytes first under `wal-<id>.aside` and counts
-/// them, so the acknowledged frames are not cut out of existence; a sector
-/// of zeroes with nothing behind it keeps nothing.
+/// to a synced sector over acknowledged frames. Where the log runs past its
+/// first page, the headers of the pages behind the sector say which: they
+/// name the commits a sync had covered when each was laid, so a sector of
+/// zeroes before them is damage, and the open refuses, in words, before it
+/// keeps or cuts anything. Where the log is one page, nothing behind the
+/// sector can say, and the open reads the log as having nothing in it, as
+/// it did, keeping the file's bytes first under `wal-<id>.aside` and
+/// counting them, so the acknowledged frames are not cut out of existence;
+/// a sector of zeroes with nothing behind it keeps nothing.
 #[test]
 fn a_lost_first_sector_over_frames_that_verify_is_set_aside_and_not_cut() {
-    let d = dir("dur-header-aside");
     let opts = Options {
         direct_ingest: false,
         ..base()
     };
+    // Past its first page: refused, the directory as found.
+    let d = dir("dur-header-paged");
     let mut db = Db::create(&made(&d), opts.clone()).unwrap();
     for i in 0..40u32 {
         put_commit(&mut db, &format!("k{i:04}"), &"v".repeat(100)).unwrap();
     }
     killed(db, &d);
     let log = d.join("wal-00000000");
+    assert!(std::fs::read(&log).unwrap().len() > 4096, "premise: commits behind the first page");
+    zero_prefix(&log, 512);
+    let found = files_of(&d);
+    match Db::open(&d, opts.clone()) {
+        Ok(_) => panic!("a zeroed first sector before pages that name its commits opened"),
+        Err(e) => assert!(
+            e.to_string().contains("a page of the log says every commit below sequence")
+                && e.to_string().contains("a durable commit is missing"),
+            "refused in words: {e}"
+        ),
+    }
+    assert_eq!(files_of(&d), found, "a refused open leaves the files, and keeps no copy");
+    let _ = std::fs::remove_dir_all(&d);
+
+    // One page: nothing behind the sector says, and the file is set aside.
+    let d = dir("dur-header-aside");
+    let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+    for i in 0..20u32 {
+        put_commit(&mut db, &format!("k{i:04}"), &"v".repeat(100)).unwrap();
+    }
+    killed(db, &d);
+    let log = d.join("wal-00000000");
     let was = std::fs::read(&log).unwrap();
-    assert!(was.len() > 4096, "premise: commits behind the first sector");
+    assert!(was.len() > 512 && was.len() <= 4096, "premise: commits behind the first sector, in one page");
     zero_prefix(&log, 512);
     let damaged = std::fs::read(&log).unwrap();
     let db = Db::open(&d, opts.clone()).expect("a lost first sector opens as a log of nothing");
@@ -5052,7 +5081,9 @@ fn a_zeroed_header_over_frames_in_its_first_sector_is_refused_as_damage() {
 }
 
 /// A header that is neither a log's nor zeroes is refused, in words, with
-/// the files left as they were: a power cut leaves a page lost or whole.
+/// the files left as they were: a power cut leaves a page lost or whole. A
+/// header of a log's name and a kind this release does not read is refused
+/// as maybe a newer release's, unsupported, and not as no log.
 #[test]
 fn a_foreign_log_header_is_refused() {
     for (tag, head) in [
@@ -5075,6 +5106,12 @@ fn a_foreign_log_header_is_refused() {
         let found = files_of(&d);
         match Db::open(&d, opts) {
             Ok(_) => panic!("{tag}: a foreign log header opened"),
+            Err(e) if tag == "other-kind" => assert!(
+                e.kind() == std::io::ErrorKind::Unsupported
+                    && e.to_string().contains("of kind 9")
+                    && e.to_string().contains("an older format or a newer release's"),
+                "{tag}: refused as a log of a kind this release does not read: {e}"
+            ),
             Err(e) => assert!(
                 e.to_string().contains("not a supdb WAL"),
                 "{tag}: refused as a log that is not one: {e}"
@@ -15625,17 +15662,18 @@ fn a_sealed_log_with_a_covered_record_changed_reads_past_it() {
     killed(db, &d);
     let log = d.join(&wal);
     let pristine = std::fs::read(&log).unwrap();
-    // The sealed header, then forty records of one batch each.
+    // The sealed header, then forty records of one batch each, in the
+    // log's stream (`log_stream`: the page headers taken out).
     let (head, record) = (76, 4 + 12 + 167 + 16);
+    let (mut stream, _) = log_stream(&pristine);
     assert_eq!(
-        pristine.len(),
+        stream.len(),
         head + 40 * record,
         "premise: the records' size"
     );
     // A byte of the sixth record's ciphertext: covered by the seal.
-    let mut bytes = pristine.clone();
-    bytes[head + 5 * record + 40] ^= 1;
-    std::fs::write(&log, &bytes).unwrap();
+    stream[head + 5 * record + 40] ^= 1;
+    std::fs::write(&log, log_unstream(&pristine, &stream)).unwrap();
     let db = Db::open(&d, opts.clone()).expect("a sealed log read past a covered record");
     holds_the_first(&db, 40, "all forty, past the changed record");
     drop(db);
@@ -15652,9 +15690,16 @@ fn a_sealed_log_with_a_covered_record_changed_reads_past_it() {
     let wal = live_wal_name(&db);
     killed(db, &d);
     let log = d.join(&wal);
-    let mut bytes = std::fs::read(&log).unwrap();
-    bytes[head + 29 * record + 40] ^= 1;
-    std::fs::write(&log, &bytes).unwrap();
+    // In the log's last page, which no header names past it: the
+    // contract's limit, read as the log's end.
+    let file = std::fs::read(&log).unwrap();
+    let (mut stream, at) = log_stream(&file);
+    assert!(
+        at[head + 29 * record + 40] >= file.len() - file.len() % 4096,
+        "premise: the thirtieth record's byte is in the last page"
+    );
+    stream[head + 29 * record + 40] ^= 1;
+    std::fs::write(&log, log_unstream(&file, &stream)).unwrap();
     let db = Db::open(&d, opts.clone()).expect("a sealed log reads to the batch before");
     holds_the_first(&db, 29, "to the changed record");
     drop(db);
