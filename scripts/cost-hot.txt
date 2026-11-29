@@ -112,6 +112,12 @@ supdb::db::zlz4::
 ~land: supdb::db::Maint::join_seal 0.04
 ~land: std::sys::pal::unix::time::Timespec::now 0.002
 ~commit_durable,commit_buffered: supdb::db::AlignedWriter::landed 0.002
+# The writer's watch on a run's file, its own description opened as the
+# file is made so that a sync of a run that closed loose hears of a failed
+# sync of the file whoever made it (`Direct::watch`): one open a run, the
+# commit probes' two opens become three (`_open` 340 -> 510 over the run,
+# `scripts/cost.sh ac33a8c commit_durable commit_buffered`).
+~commit_durable,commit_buffered: std::fs::OpenOptions::_open 0.002
 # The writer (load_durable, load_buffered, work, merge): a commit, its log,
 # the memtable and the ordered run's stream.
 supdb::db::Db::commit
