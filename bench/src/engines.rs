@@ -539,18 +539,12 @@ pub struct Supdb {
     cipher_cache: u64,
     /// `Policy::cipher_log`.
     cipher_log: bool,
-    /// `Policy::cipher_apart`.
-    cipher_apart: bool,
-    /// `Policy::cipher_half`.
-    cipher_half: bool,
     /// `Policy::cipher_land_model`.
     cipher_land_model: bool,
     /// `Policy::cipher_merge_apart`.
     cipher_merge_apart: bool,
     /// `Policy::cipher_merge_stream`.
     cipher_merge_stream: bool,
-    /// `Policy::cipher_drops_keep`.
-    cipher_drops_keep: bool,
     /// False for the ingest-first arm: a flush stops partitioning what it
     /// sealed and leaves that to the background -- promotion at once, a
     /// merge for the rest (`Options::flush_schedules`). Both arms exist so
@@ -636,10 +630,6 @@ pub struct Supdb {
     /// (`Options::background_io` Idle), so the readers' faults are served
     /// before the merges' reads and writes. `supdb-bgidle`, durable.
     bgidle: bool,
-    /// The merge's second pass asks the kernel for its inputs' records a
-    /// window ahead of its walk (`Options::merge_read_ahead` at
-    /// `MERGE_AHEAD_WINDOW`). `supdb-mergeahead`, durable.
-    mergeahead: bool,
     /// The settle's patch loop asking for the next block form's buffers
     /// alone, its header read cold (`Options::settle_form_ahead` zero):
     /// `supdb-settleformnear`.
@@ -717,10 +707,6 @@ pub struct Supdb {
     /// alone it prices what the sweep returns.
     /// `supdb-cache256tofitnosweep`.
     nosweep: bool,
-    /// The manifest published by a temp file, a rename and a directory
-    /// fsync, as before the two slots (`Options::manifest_slots` off).
-    /// `supdb-manifestrename`, and `supdb-ingestmanifestrename` buffered.
-    manifestrename: bool,
     /// A seal's manifest slot written at its readable landing, naming its
     /// segments pending (`Options::manifest_pending`). `supdb-manifestpending`,
     /// and `supdb-ingestmanifestpending` buffered.
@@ -803,10 +789,6 @@ pub struct Supdb {
     /// The segment work driven inline by the writer, as before
     /// `Options::publish_in_background`. `supdb-inlinemaint`.
     inlinemaint: bool,
-    /// A manifest publish that renames over the old manifest and frees it
-    /// on the path, as before `Options::manifest_spare`. `supdb-manifestfree`,
-    /// and `supdb-ingestmanifestfree` buffered.
-    manifestfree: bool,
     /// The ordered index fsynced where it is written, as before
     /// `Options::ord_durable`. `supdb-oidxsync`, and `supdb-ingestoidxsync`
     /// buffered.
@@ -1157,18 +1139,6 @@ struct Policy {
     /// `supdb-ingestciphernoauto`, the shape before, a store under a
     /// cipher left in the raw form.
     cipher_auto: Option<bool>,
-    /// The store under a cipher with each chunk's ciphertext left to its
-    /// own read of the device (`StoreCipher::chunks_apart`), where the
-    /// store as shipped asks for the ciphertext of an ask's chunks
-    /// together: `supdb-cipherzstrideapart`, beside `supdb-cipherzstride`,
-    /// whose every page is two chunks.
-    cipher_apart: bool,
-    /// The store under a cipher with its cache of plaintext half of what
-    /// the process may use as the store opens, read once
-    /// (`StoreCipher::cache_half_at_open`), where the store as shipped
-    /// follows the room as the process runs: `supdb-cipherzstridehalf`,
-    /// beside `supdb-cipherzstride`.
-    cipher_half: bool,
     /// The store under a cipher with the controller on and its builds
     /// ahead at landing started by the controller's budget alone
     /// (`Options::zpages_land_cache_pct` at zero), where the engine starts
@@ -1187,12 +1157,6 @@ struct Policy {
     /// (`StoreCipher::merges_beside_cache`): `supdb-cipherautomergestream`,
     /// beside `supdb-cipherauto`, which reads them through it.
     cipher_merge_stream: bool,
-    /// The store under a cipher with the controller on and a drop of a
-    /// file's pages leaving the plaintext it covers in the store's cache
-    /// (`StoreCipher::drops_keep_plaintext`), where the store as shipped
-    /// gives the units it covers back: `supdb-cipherautodropskeep`, beside
-    /// `supdb-cipherauto`, the shape before.
-    cipher_drops_keep: bool,
     partition: bool,
     drain: bool,
     advice: Option<supdb::ReadAdvice>,
@@ -1234,10 +1198,6 @@ struct Policy {
     /// (`Options::background_io` Idle), so the readers' faults are served
     /// before the merges' reads and writes. `supdb-bgidle`, durable.
     bgidle: bool,
-    /// The merge's second pass asks the kernel for its inputs' records a
-    /// window ahead of its walk (`Options::merge_read_ahead` at
-    /// `MERGE_AHEAD_WINDOW`). `supdb-mergeahead`, durable.
-    mergeahead: bool,
     /// The settle's patch loop asking for the next block form's buffers
     /// alone, its header read cold (`Options::settle_form_ahead` zero):
     /// `supdb-settleformnear`.
@@ -1315,10 +1275,6 @@ struct Policy {
     /// alone it prices what the sweep returns.
     /// `supdb-cache256tofitnosweep`.
     nosweep: bool,
-    /// The manifest published by a temp file, a rename and a directory
-    /// fsync, as before the two slots (`Options::manifest_slots` off).
-    /// `supdb-manifestrename`, and `supdb-ingestmanifestrename` buffered.
-    manifestrename: bool,
     /// A seal's manifest slot written at its readable landing, naming its
     /// segments pending (`Options::manifest_pending`). `supdb-manifestpending`,
     /// and `supdb-ingestmanifestpending` buffered.
@@ -1400,10 +1356,6 @@ struct Policy {
     /// The segment work driven inline by the writer, as before
     /// `Options::publish_in_background`. `supdb-inlinemaint`.
     inlinemaint: bool,
-    /// A manifest publish that renames over the old manifest and frees it
-    /// on the path, as before `Options::manifest_spare`. `supdb-manifestfree`,
-    /// and `supdb-ingestmanifestfree` buffered.
-    manifestfree: bool,
     /// The ordered index fsynced where it is written, as before
     /// `Options::ord_durable`. `supdb-oidxsync`, and `supdb-ingestoidxsync`
     /// buffered.
@@ -1643,12 +1595,9 @@ impl Default for Policy {
             cipher_auto: None,
             cipher_cache: 0,
             cipher_log: false,
-            cipher_apart: false,
-            cipher_half: false,
             cipher_land_model: false,
             cipher_merge_apart: false,
             cipher_merge_stream: false,
-            cipher_drops_keep: false,
             partition: true,
             drain: true,
             advice: None,
@@ -1662,13 +1611,11 @@ impl Default for Policy {
             l0: None,
             asympin: false,
             inlinemaint: false,
-            manifestfree: false,
             oidxsync: false,
             heldfiles: false,
             mmapthr: false,
             nofitshort: false,
             bgidle: false,
-            mergeahead: false,
             settleformnear: false,
             settlegallop: false,
             settlepatchwhole: false,
@@ -1688,7 +1635,6 @@ impl Default for Policy {
             notrim: false,
             noshed: false,
             nosweep: false,
-            manifestrename: false,
             manifestpending: false,
             piece256: false,
             passyield: false,
@@ -1892,10 +1838,7 @@ impl Policy {
 /// (`StoreCipher`), each the policy's field of the same name.
 #[derive(Clone, Copy, Default)]
 struct CipherShape {
-    apart: bool,
-    half: bool,
     merge_stream: bool,
-    drops_keep: bool,
 }
 
 /// The encryption an arm's store is under: the kernel's key for the arm
@@ -1912,10 +1855,7 @@ fn encryption_of(
         (true, _) => supdb::Encryption::Kernel(supdb::DirKey::new([0x5a; 32])),
         (false, true) => {
             let c = supdb::StoreCipher::new(Gcm::new(), Gcm::of)
-                .chunks_apart(shape.apart)
-                .cache_half_at_open(shape.half)
-                .merges_beside_cache(shape.merge_stream)
-                .drops_keep_plaintext(shape.drops_keep);
+                .merges_beside_cache(shape.merge_stream);
             supdb::Encryption::Cipher(match cipher_cache {
                 0 => c,
                 bytes => c.cache_bytes(bytes),
@@ -2099,21 +2039,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb-cipherauto` with a drop of a file's pages leaving its
-    /// plaintext in the store's cache (`Policy::cipher_drops_keep`):
-    /// `supdb-cipherautodropskeep`.
-    pub fn create_cipherauto_dropskeep(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                cipher: true,
-                cipher_auto: Some(true),
-                cipher_drops_keep: true,
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb-cipherauto` with its merges asking ahead in one window for
     /// every input and over their records alone (`Policy::aheadflat`,
     /// `Options::merge_ahead_shares` off): `supdb-cipherautoaheadflat`.
@@ -2174,58 +2099,6 @@ impl Supdb {
                 cipher: true,
                 zpages: true,
                 zstride: Some(supdb::ZStride::Forced),
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-cipherzstride` with each chunk's ciphertext left to its own
-    /// read (`StoreCipher::chunks_apart`): `supdb-cipherzstrideapart`. A
-    /// stride page lies across two chunks of its envelope, so the pair
-    /// prices the one read of both against two, read by the cache's count
-    /// of asks made together (`cipher_asked_together`) and the passes'
-    /// major faults before their rates.
-    pub fn create_cipher_zstride_apart(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                cipher: true,
-                cipher_apart: true,
-                zpages: true,
-                zstride: Some(supdb::ZStride::Forced),
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-cipherzstride` with its cache half of what the process may
-    /// use at the open (`StoreCipher::cache_half_at_open`):
-    /// `supdb-cipherzstridehalf`, the cache as it was before it followed
-    /// the room, read by the cache's budget and its readings of the room
-    /// (`cipher_budget_at_end`, `cipher_room_readings`) before its rates.
-    pub fn create_cipher_zstride_half(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                cipher: true,
-                cipher_half: true,
-                zpages: true,
-                zstride: Some(supdb::ZStride::Forced),
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-cipher` with its cache half of what the process may use at
-    /// the open (`StoreCipher::cache_half_at_open`): `supdb-cipherhalf`,
-    /// the store under a cipher as it was before its cache followed the
-    /// room.
-    pub fn create_cipher_half(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                cipher: true,
-                cipher_half: true,
                 ..Policy::default()
             },
         )
@@ -3242,33 +3115,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb` whose manifest publish frees the old manifest on its path,
-    /// as before `Options::manifest_spare`: against `supdb` it prices the
-    /// spare link and the deferred unlink.
-    pub fn create_manifestfree(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                manifestfree: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` freeing the old manifest on the path, as
-    /// `supdb-manifestfree`.
-    pub fn create_ingest_manifestfree(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                manifestfree: true,
-                ..Policy::default()
-            },
-        )
-    }
-
     /// The ordered index fsynced where it is written, as before
     /// `Options::ord_durable`: against `supdb` it prices the fsync of a
     /// file the open can rebuild, on every seal's and merge's landing.
@@ -3319,22 +3165,6 @@ impl Supdb {
             path,
             Policy {
                 bgidle: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` whose merges ask the kernel for their inputs' records four
-    /// mebibytes ahead of their second pass (`Options::merge_read_ahead`),
-    /// `supdb-mergeahead`: against `supdb` it prices the ask where the
-    /// full rewrite's chain reads its inputs behind the scans' faults one
-    /// readahead window a wait, and in core, where every window is resident
-    /// and the ask is a residency probe.
-    pub fn create_mergeahead(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                mergeahead: true,
                 ..Policy::default()
             },
         )
@@ -3543,31 +3373,6 @@ impl Supdb {
                 budget: 256 << 20,
                 tofit: true,
                 nosweep: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` publishing its manifest by a temp file, a rename and a
-    /// directory fsync, as before the two slots.
-    pub fn create_manifestrename(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                manifestrename: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` as `supdb-manifestrename`.
-    pub fn create_ingest_manifestrename(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                manifestrename: true,
                 ..Policy::default()
             },
         )
@@ -4429,12 +4234,9 @@ impl Supdb {
             cipher_auto,
             cipher_cache,
             cipher_log,
-            cipher_apart,
-            cipher_half,
             cipher_land_model,
             cipher_merge_apart,
             cipher_merge_stream,
-            cipher_drops_keep,
             partition,
             drain,
             advice,
@@ -4448,13 +4250,11 @@ impl Supdb {
             l0,
             asympin,
             inlinemaint,
-            manifestfree,
             oidxsync,
             heldfiles,
             mmapthr,
             nofitshort,
             bgidle,
-            mergeahead,
             settleformnear,
             settlegallop,
             settlepatchwhole,
@@ -4474,7 +4274,6 @@ impl Supdb {
             notrim,
             noshed,
             nosweep,
-            manifestrename,
             manifestpending,
             piece256,
             passyield,
@@ -4630,7 +4429,6 @@ impl Supdb {
             commit_forms_build: !settle,
             // The forms carried across a seal, or the table started
             // afresh at every publish as it was.
-            manifest_spare: !manifestfree,
             ord_durable: oidxsync,
             forms_convert_yield: !noyield,
             // The upkeep where the arm puts it, or where the engine does.
@@ -4642,11 +4440,6 @@ impl Supdb {
                 supdb::BackgroundIo::Idle
             } else {
                 supdb::BackgroundIo::Normal
-            },
-            merge_read_ahead: if mergeahead {
-                supdb::MERGE_AHEAD_WINDOW
-            } else {
-                0
             },
             settle_form_ahead: if settleformnear {
                 0
@@ -4685,7 +4478,6 @@ impl Supdb {
             },
             forms_fit_shed: !noshed,
             forms_fit_sweep: !nosweep,
-            manifest_slots: !manifestrename,
             manifest_pending: manifestpending,
             upkeep_yields: passyield,
             settle_lazy_raw: settlelazyraw,
@@ -4913,10 +4705,7 @@ impl Supdb {
             cipher,
             cipher_cache,
             CipherShape {
-                apart: cipher_apart,
-                half: cipher_half,
                 merge_stream: cipher_merge_stream,
-                drops_keep: cipher_drops_keep,
             },
         );
         let db = if REOPEN.with(|r| r.get()) {
@@ -4933,12 +4722,9 @@ impl Supdb {
             cipher_auto,
             cipher_cache,
             cipher_log,
-            cipher_apart,
-            cipher_half,
             cipher_land_model,
             cipher_merge_apart,
             cipher_merge_stream,
-            cipher_drops_keep,
             partition,
             drain,
             advice,
@@ -4952,13 +4738,11 @@ impl Supdb {
             l0,
             asympin,
             inlinemaint,
-            manifestfree,
             oidxsync,
             heldfiles,
             mmapthr,
             nofitshort,
             bgidle,
-            mergeahead,
             settleformnear,
             settlegallop,
             settlepatchwhole,
@@ -4978,7 +4762,6 @@ impl Supdb {
             notrim,
             noshed,
             nosweep,
-            manifestrename,
             manifestpending,
             piece256,
             passyield,
@@ -5327,9 +5110,6 @@ impl Engine for Supdb {
                     "supdb-ingestcipherautoonefile"
                 }
                 true if self.onefile => "supdb-cipheronefile",
-                true if self.zpages && zstride && self.cipher_apart => "supdb-cipherzstrideapart",
-                true if self.zpages && zstride && self.cipher_half => "supdb-cipherzstridehalf",
-                true if self.cipher_half => "supdb-cipherhalf",
                 true if self.zpages && zstride => "supdb-cipherzstride",
                 true if self.zpages => "supdb-cipherzpages",
                 true if self.cipher_log => "supdb-cipherlog",
@@ -5342,9 +5122,6 @@ impl Engine for Supdb {
                 }
                 true if self.cipher_auto == Some(true) && self.cipher_merge_stream => {
                     "supdb-cipherautomergestream"
-                }
-                true if self.cipher_auto == Some(true) && self.cipher_drops_keep => {
-                    "supdb-cipherautodropskeep"
                 }
                 true if self.cipher_auto == Some(true) && self.aheadflat => {
                     "supdb-cipherautoaheadflat"
@@ -5648,13 +5425,6 @@ impl Engine for Supdb {
         if self.asympin {
             return "supdb-asympin";
         }
-        if self.manifestfree {
-            return if self.partition {
-                "supdb-manifestfree"
-            } else {
-                "supdb-ingestmanifestfree"
-            };
-        }
         if self.oidxsync {
             return if self.partition {
                 "supdb-oidxsync"
@@ -5716,9 +5486,6 @@ impl Engine for Supdb {
         }
         if self.bgidle {
             return "supdb-bgidle";
-        }
-        if self.mergeahead {
-            return "supdb-mergeahead";
         }
         if self.nofitshort {
             return if self.zpages_off {
@@ -5810,13 +5577,6 @@ impl Engine for Supdb {
                 "supdb-tofit"
             } else {
                 "supdb-ingesttofit"
-            };
-        }
-        if self.manifestrename {
-            return if self.partition {
-                "supdb-manifestrename"
-            } else {
-                "supdb-ingestmanifestrename"
             };
         }
         if self.manifestpending {
@@ -8257,13 +8017,9 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-cipherautolandmodel"
         | "supdb-cipherautomergeapart"
         | "supdb-cipherautomergestream"
-        | "supdb-cipherautodropskeep"
         | "supdb-cipherautoaheadflat"
         | "supdb-cipherzpages"
         | "supdb-cipherzstride"
-        | "supdb-cipherzstrideapart"
-        | "supdb-cipherzstridehalf"
-        | "supdb-cipherhalf"
         | "supdb-nocacheordread"
         | "supdb-nocachezpages"
         | "supdb-nocachezpagesnodrop"
@@ -8305,12 +8061,10 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-cache256"
         | "supdb-l0"
         | "supdb-asympin"
-        | "supdb-manifestfree"
         | "supdb-oidxsync"
         | "supdb-mmapthr"
         | "supdb-nofitshort"
         | "supdb-bgidle"
-        | "supdb-mergeahead"
         | "supdb-nozpagesnofitshort"
         | "supdb-settleformnear"
         | "supdb-settlegallop"
@@ -8331,7 +8085,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-cache256tofitnotrim"
         | "supdb-cache256tofitnoshed"
         | "supdb-cache256tofitnosweep"
-        | "supdb-manifestrename"
         | "supdb-manifestpending"
         | "supdb-piece256"
         | "supdb-passyield"
@@ -8420,7 +8173,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-shapeidle"
         | "supdb-ingestpmd"
         | "supdb-ingestnoyield"
-        | "supdb-ingestmanifestfree"
         | "supdb-ingestoidxsync"
         | "supdb-ingestsettleconvertquiet"
         | "supdb-ingestmmapthr"
@@ -8430,7 +8182,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestsyncbeside"
         | "supdb-ingestruncreate"
         | "supdb-ingesttofit"
-        | "supdb-ingestmanifestrename"
         | "supdb-ingestmanifestpending"
         | "supdb-ingestpiece256"
         | "supdb-ingestnoalert"
@@ -8568,13 +8319,9 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-cipherautolandmodel" => supdb_arm(Supdb::create_cipherauto_landmodel, dir)?,
         "supdb-cipherautomergeapart" => supdb_arm(Supdb::create_cipherauto_mergeapart, dir)?,
         "supdb-cipherautomergestream" => supdb_arm(Supdb::create_cipherauto_mergestream, dir)?,
-        "supdb-cipherautodropskeep" => supdb_arm(Supdb::create_cipherauto_dropskeep, dir)?,
         "supdb-cipherautoaheadflat" => supdb_arm(Supdb::create_cipherauto_aheadflat, dir)?,
         "supdb-cipherzpages" => supdb_arm(Supdb::create_cipher_zpages, dir)?,
         "supdb-cipherzstride" => supdb_arm(Supdb::create_cipher_zstride, dir)?,
-        "supdb-cipherzstrideapart" => supdb_arm(Supdb::create_cipher_zstride_apart, dir)?,
-        "supdb-cipherzstridehalf" => supdb_arm(Supdb::create_cipher_zstride_half, dir)?,
-        "supdb-cipherhalf" => supdb_arm(Supdb::create_cipher_half, dir)?,
         "supdb-ingestcipher" => supdb_arm(Supdb::create_ingest_cipher, dir)?,
         "supdb-ingestcipherauto" => supdb_arm(Supdb::create_ingest_cipherauto, dir)?,
         "supdb-ingestciphernoauto" => supdb_arm(Supdb::create_ingest_ciphernoauto, dir)?,
@@ -8898,9 +8645,7 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-ingestleave" => supdb_arm(Supdb::create_ingest_leave, dir)?,
         "supdb-l0" => supdb_arm(Supdb::create_l0, dir)?,
         "supdb-asympin" => supdb_arm(Supdb::create_asympin, dir)?,
-        "supdb-manifestfree" => supdb_arm(Supdb::create_manifestfree, dir)?,
         "supdb-oidxsync" => supdb_arm(Supdb::create_oidxsync, dir)?,
-        "supdb-ingestmanifestfree" => supdb_arm(Supdb::create_ingest_manifestfree, dir)?,
         "supdb-ingestoidxsync" => supdb_arm(Supdb::create_ingest_oidxsync, dir)?,
         "supdb-inlinemaint" => supdb_arm(Supdb::create_inlinemaint, dir)?,
         "supdb-ingestinline" => supdb_arm(Supdb::create_ingest_inline, dir)?,
@@ -9173,7 +8918,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         )?,
         "supdb-nofitshort" => supdb_arm(Supdb::create_nofitshort, dir)?,
         "supdb-bgidle" => supdb_arm(Supdb::create_bgidle, dir)?,
-        "supdb-mergeahead" => supdb_arm(Supdb::create_mergeahead, dir)?,
         "supdb-nozpagesnofitshort" => supdb_arm(Supdb::create_nozpages_nofitshort, dir)?,
         "supdb-settleformnear" => supdb_arm(
             |d| {
@@ -9418,9 +9162,7 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-cache256tofitnotrim" => supdb_arm(Supdb::create_cache256_tofit_notrim, dir)?,
         "supdb-cache256tofitnoshed" => supdb_arm(Supdb::create_cache256_tofit_noshed, dir)?,
         "supdb-cache256tofitnosweep" => supdb_arm(Supdb::create_cache256_tofit_nosweep, dir)?,
-        "supdb-manifestrename" => supdb_arm(Supdb::create_manifestrename, dir)?,
         "supdb-manifestpending" => supdb_arm(Supdb::create_manifestpending, dir)?,
-        "supdb-ingestmanifestrename" => supdb_arm(Supdb::create_ingest_manifestrename, dir)?,
         "supdb-ingestmanifestpending" => supdb_arm(Supdb::create_ingest_manifestpending, dir)?,
         "supdb-piece256" => supdb_arm(Supdb::create_piece256, dir)?,
         "supdb-ingestpiece256" => supdb_arm(Supdb::create_ingest_piece256, dir)?,
@@ -10444,46 +10186,6 @@ mod tests {
         // where the options do not (`Db::cipher_counts` answers for it).
         let under = |a: &Supdb| a.db.as_ref().unwrap().cipher_counts().is_some();
         assert!(!under(&plain), "supdb is in the clear");
-        // The arm that keeps its chunks apart is the stride arm in every
-        // option: what it changes is the cipher's, which the options hand
-        // to the store.
-        let apart = arm(
-            "supdb-cipherzstrideapart",
-            Supdb::create_cipher_zstride_apart,
-        );
-        assert!(under(&apart), "supdb-cipherzstrideapart: under a cipher");
-        let za = o(&apart);
-        assert_eq!(za.zpages, zs.zpages, "supdb-cipherzstrideapart");
-        assert_eq!(
-            za.zpages_stride, zs.zpages_stride,
-            "supdb-cipherzstrideapart"
-        );
-        assert_eq!(
-            guarantee("supdb-cipherzstrideapart"),
-            guarantee("supdb-cipher")
-        );
-        drop(apart);
-        // The two with the cache as it was: each its sibling in every
-        // option, the cache's size being the cipher's.
-        for (name, f, sib) in [
-            (
-                "supdb-cipherhalf",
-                Supdb::create_cipher_half as fn(&Path) -> Res<Supdb>,
-                &c,
-            ),
-            (
-                "supdb-cipherzstridehalf",
-                Supdb::create_cipher_zstride_half,
-                &zs,
-            ),
-        ] {
-            let half = arm(name, f);
-            assert!(under(&half), "{name}: under a cipher");
-            let h = o(&half);
-            assert_eq!(h.zpages, sib.zpages, "{name}");
-            assert_eq!(h.zpages_stride, sib.zpages_stride, "{name}");
-            assert_eq!(guarantee(name), guarantee("supdb-cipher"), "{name}");
-        }
         for (name, a) in [
             ("supdb-cipher", &cipher),
             ("supdb-cipherlog", &log),
@@ -10594,23 +10296,6 @@ mod tests {
             guarantee("supdb-cipher")
         );
         drop(stream);
-        let keep = arm(
-            "supdb-cipherautodropskeep",
-            Supdb::create_cipherauto_dropskeep,
-        );
-        assert!(under(&keep), "supdb-cipherautodropskeep: under a cipher");
-        let k = o(&keep);
-        assert!(k.zpages_under_cipher, "supdb-cipherautodropskeep");
-        assert!(
-            !auto.cipher_drops_keep && keep.cipher_drops_keep,
-            "supdb-cipherautodropskeep leaves a drop's plaintext in the cache"
-        );
-        assert_eq!(k.zpages_drop_raw, z.zpages_drop_raw);
-        assert_eq!(
-            guarantee("supdb-cipherautodropskeep"),
-            guarantee("supdb-cipher")
-        );
-        drop(keep);
         let flat = arm(
             "supdb-cipherautoaheadflat",
             Supdb::create_cipherauto_aheadflat,
@@ -10667,32 +10352,9 @@ mod tests {
             false,
             true,
             0,
-            CipherShape {
-                merge_stream: true,
-                ..CipherShape::default()
-            }
+            CipherShape { merge_stream: true }
         )));
         assert!(!beside(encryption_of(
-            false,
-            true,
-            0,
-            CipherShape::default()
-        )));
-        // And a drop's plaintext kept is the cipher's knob too.
-        let keeps = |e: Encryption| match e {
-            Encryption::Cipher(c) => c.drops_keep_plaintext_set(),
-            _ => false,
-        };
-        assert!(keeps(encryption_of(
-            false,
-            true,
-            0,
-            CipherShape {
-                drops_keep: true,
-                ..CipherShape::default()
-            }
-        )));
-        assert!(!keeps(encryption_of(
             false,
             true,
             0,
@@ -11442,7 +11104,7 @@ mod tests {
         };
         let base = Supdb::create(&dir("base")).unwrap();
         let b = base.db.as_ref().unwrap().options();
-        for arm in ["supdb-nofitshort", "supdb-bgidle", "supdb-mergeahead"] {
+        for arm in ["supdb-nofitshort", "supdb-bgidle"] {
             assert_eq!(
                 open(arm, &dir(&format!("{arm}-open")), 1).unwrap().name(),
                 arm
@@ -11452,17 +11114,6 @@ mod tests {
         }
         let short = Supdb::create_nofitshort(&dir("short")).unwrap();
         {
-            {
-                let z = Supdb::create_mergeahead(&dir("mergeahead")).unwrap();
-                assert_eq!(z.features(), base.features());
-                let o = z.db.as_ref().unwrap().options();
-                assert_eq!(b.merge_read_ahead, 0);
-                assert_eq!(o.merge_read_ahead, supdb::MERGE_AHEAD_WINDOW);
-                assert_eq!(
-                    (o.background_io, o.zpages, o.merge_bytes_cap, o.upkeep),
-                    (b.background_io, b.zpages, b.merge_bytes_cap, b.upkeep)
-                );
-            }
             {
                 let z = Supdb::create_bgidle(&dir("bgidle")).unwrap();
                 assert_eq!(z.features(), base.features());
@@ -11737,7 +11388,7 @@ mod tests {
                     assert_eq!(z.features(), base.features());
                     let o = z.db.as_ref().unwrap().options();
                     assert_eq!(o.drain_answers_readable, on);
-                    let drain = |o: &supdb::Options| (o.manifest_slots, o.drain_names_partition);
+                    let drain = |o: &supdb::Options| o.drain_names_partition;
                     assert_eq!(drain(o), drain(b));
                     let arm = z.name();
                     assert_eq!(

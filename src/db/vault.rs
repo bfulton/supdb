@@ -209,8 +209,6 @@ pub struct StoreCipher {
     data: Arc<Maker>,
     key_id: u64,
     cache: Option<u64>,
-    apart: bool,
-    half: bool,
     beside: bool,
     drops_keep: bool,
     room: Option<Arc<RoomFn>>,
@@ -235,8 +233,6 @@ impl StoreCipher {
             data: Arc::new(move |k| Box::new(data(k)) as Box<DynAead>),
             key_id: 0,
             cache: None,
-            apart: false,
-            half: false,
             beside: false,
             drops_keep: false,
             room: None,
@@ -281,16 +277,6 @@ impl StoreCipher {
         self.cache
     }
 
-    /// The cache as it was before it followed the room: half of what the
-    /// process may use as its store opens, read once, the other half left
-    /// to the kernel's cache of the store's files. The shape the room is
-    /// priced against; nothing where `cache_bytes` is set.
-    #[doc(hidden)]
-    pub fn cache_half_at_open(mut self, half: bool) -> StoreCipher {
-        self.half = half;
-        self
-    }
-
     /// A room in the platform's place, for a test: what the store's
     /// plaintext may hold, given what it holds, asked as the platform is
     /// asked. Nothing where `cache_bytes` is set.
@@ -300,19 +286,6 @@ impl StoreCipher {
         room: impl Fn(u64) -> Option<u64> + Send + Sync + 'static,
     ) -> StoreCipher {
         self.room = Some(Arc::new(room));
-        self
-    }
-
-    /// Whether a read that wants several chunks of a file at once leaves
-    /// each chunk's ciphertext to be read from the device as that chunk is
-    /// decrypted. As shipped, off: where two or more of the chunks are not
-    /// in the cache, the store asks the kernel for the ciphertext of all
-    /// of them before it decrypts the first, so chunks that lie side by
-    /// side on the device come in one read (`CipherCounts`' cache counts
-    /// them, `together`). On is the shape that is priced against.
-    #[doc(hidden)]
-    pub fn chunks_apart(mut self, apart: bool) -> StoreCipher {
-        self.apart = apart;
         self
     }
 
@@ -337,17 +310,11 @@ impl StoreCipher {
     /// kernel's cache of the envelope alone. As shipped, off: the units
     /// wholly inside the range are given back at the evictor's next turn,
     /// whatever the budget, as a plain store's drop gives back its pages.
-    /// On is the shape that is priced against.
+    /// On is a test's control (`tests/zpages.rs`).
     #[doc(hidden)]
     pub fn drops_keep_plaintext(mut self, keep: bool) -> StoreCipher {
         self.drops_keep = keep;
         self
-    }
-
-    /// Whether `drops_keep_plaintext` is set: a test's look at an arm.
-    #[doc(hidden)]
-    pub fn drops_keep_plaintext_set(&self) -> bool {
-        self.drops_keep
     }
 
     /// Whether `merges_beside_cache` is set: a test's look at an arm.
@@ -1019,20 +986,8 @@ fn trace_room(slack: i64) {
 }
 
 /// The least a cache that follows the platform's room is given: sixty-four
-/// mebibytes, as a cache of half the room at the open had at least.
+/// mebibytes.
 const ROOM_FLOOR: u64 = 64 << 20;
-
-/// The cache of a store whose cipher asks for the shape before the room
-/// (`StoreCipher::cache_half_at_open`): half of what `zfile::read_budget`
-/// says the process may use, the other half being the kernel's cache of
-/// the envelopes a miss is read from.
-fn default_cache() -> u64 {
-    #[cfg(target_os = "linux")]
-    if let Some(b) = super::zfile::read_budget() {
-        return (b.budget / 2).max(64 << 20);
-    }
-    1 << 30
-}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -1311,17 +1266,15 @@ impl Vault {
             nonces: Mutex::new(Nonces::new()?),
             persisting: Mutex::new(()),
             mapped: Mutex::new(Vec::new()),
-            follows: cipher.cache.is_none() && !cipher.half && cipher.room.is_none(),
+            follows: cipher.cache.is_none() && cipher.room.is_none(),
             pager: {
-                let pager = match (cipher.cache, cipher.half) {
-                    (Some(bytes), _) => Pager::new(bytes),
-                    (None, true) => Pager::new(default_cache()),
-                    (None, false) => Pager::following(Box::new(PlatformRoom(
+                let pager = match cipher.cache {
+                    Some(bytes) => Pager::new(bytes),
+                    None => Pager::following(Box::new(PlatformRoom(
                         cipher.room.clone(),
                         coming.clone(),
                     ))),
                 };
-                pager.keep_apart(cipher.apart);
                 pager.merge_beside(cipher.beside);
                 pager.drops_keep(cipher.drops_keep);
                 pager
@@ -4015,91 +3968,18 @@ pub(crate) fn names(dir: impl AsRef<Path>) -> Result<Vec<String>> {
     }
 }
 
-/// The directory's entries made durable: an fsync of the directory.
+/// The directory's entries made durable: an fsync of the directory,
+/// recorded once it has returned, where `trace_io` is on.
 pub(crate) fn sync_dir(dir: impl AsRef<Path>) -> Result<()> {
-    sync_dir_as(dir, DirSync::Other)
-}
-
-/// Which directory fsync a call to `sync_dir_as` is, for a test's hook on
-/// it (`hook_dir_sync`) and nothing else.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum DirSync {
-    /// Any but the next.
-    Other,
-    /// A rename-shape manifest publish's, after its rename
-    /// (`manifest_write`).
-    Publish,
-}
-
-/// `sync_dir`, saying which fsync it is. The test seams ride the one word
-/// the call loads anyway: none set, it is the fsync and nothing else.
-#[inline]
-pub(crate) fn sync_dir_as(dir: impl AsRef<Path>, kind: DirSync) -> Result<()> {
     let dir = dir.as_ref();
-    let seams = IO_SEAMS.load(Ordering::Relaxed);
-    if seams != 0 {
-        return sync_dir_seamed(dir, kind, seams);
-    }
     match under(dir) {
         Some(v) => OsFile::open(&v.real)?.sync_all()?,
         None => OsFile::open(dir)?.sync_all()?,
     }
-    Ok(())
-}
-
-/// `sync_dir_as` with a test's seam set: the hook on `dir`, where one is,
-/// before the fsync, which it may fail in its place; the fsync recorded
-/// once it has returned, where `trace_io` is on.
-#[cold]
-#[inline(never)]
-fn sync_dir_seamed(dir: &Path, kind: DirSync, seams: u8) -> Result<()> {
-    if seams & SEAM_HOOK != 0 {
-        let hook = {
-            let mut hooks = DIR_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
-            hooks.retain(|(_, h)| h(None).is_some());
-            if hooks.is_empty() {
-                IO_SEAMS.fetch_and(!SEAM_HOOK, Ordering::Relaxed);
-            }
-            hooks.iter().find(|(d, _)| d == dir).map(|(_, h)| h.clone())
-        };
-        if let Some(h) = hook {
-            if let Some(r) = h(Some(kind)) {
-                r?;
-            }
-        }
-    }
-    match under(dir) {
-        Some(v) => OsFile::open(&v.real)?.sync_all()?,
-        None => OsFile::open(dir)?.sync_all()?,
-    }
-    if seams & SEAM_TRACE != 0 {
+    if IO_SEAMS.load(Ordering::Relaxed) & SEAM_TRACE != 0 {
         io_trace("sync_dir", dir);
     }
     Ok(())
-}
-
-/// A test's hook on a directory's fsyncs: asked with `Some(kind)` before
-/// each fsync of the directory it is set on, whose error the call answers
-/// in the fsync's place, and with `None` to say whether it is still
-/// wanted; `None` back from either is a hook whose store has gone.
-pub(crate) type DirHook = Arc<dyn Fn(Option<DirSync>) -> Option<Result<()>> + Send + Sync>;
-
-/// The hooks set, by the directory each is on, as the engine names it.
-static DIR_HOOKS: Mutex<Vec<(PathBuf, DirHook)>> = Mutex::new(Vec::new());
-
-/// A test's: `hook` set on the fsyncs of `dir`, in place of any set there
-/// before; `None` takes it off.
-pub(crate) fn hook_dir_sync(dir: &Path, hook: Option<DirHook>) {
-    let mut hooks = DIR_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
-    hooks.retain(|(d, h)| d != dir && h(None).is_some());
-    if let Some(h) = hook {
-        hooks.push((dir.to_path_buf(), h));
-    }
-    if hooks.is_empty() {
-        IO_SEAMS.fetch_and(!SEAM_HOOK, Ordering::Relaxed);
-    } else {
-        IO_SEAMS.fetch_or(SEAM_HOOK, Ordering::Relaxed);
-    }
 }
 
 /// A file's bytes made durable: an fsync of the file, opened for it. The
@@ -4116,12 +3996,9 @@ pub(crate) fn sync_file(path: impl AsRef<Path>) -> Result<()> {
 
 /// A test's seams, process-wide: whether directory fsyncs, the open's file
 /// fsyncs (`sync_file`, `sync_slot`) and slot opens are recorded
-/// (`SEAM_TRACE`, `trace_io`), and whether a hook is set on some
-/// directory's fsyncs (`SEAM_HOOK`, `hook_dir_sync`); read beside the
-/// syscall each makes, one load whatever is set.
+/// (`SEAM_TRACE`, `trace_io`); read beside the syscall each makes.
 static IO_SEAMS: AtomicU8 = AtomicU8::new(0);
 const SEAM_TRACE: u8 = 1;
-const SEAM_HOOK: u8 = 2;
 
 /// A test's: the directories `trace_io` records for, each with what was
 /// recorded for it in order -- the calls, and beside them the descriptors

@@ -350,7 +350,7 @@ pub struct PagerCounts {
     pub breaths: u64,
     /// Asks of several chunks, two or more of them not here, whose
     /// ciphertext was asked of the kernel in one piece before the first
-    /// was decrypted (`StoreCipher::chunks_apart` off).
+    /// was decrypted.
     pub together: u64,
     /// Readings of the room by a cache whose budget follows it, and the
     /// times the budget was lowered between two readings for memory the
@@ -475,7 +475,8 @@ pub(crate) struct Pager {
     /// there is somewhere to read it again from.
     unbacked: AtomicU64,
     peak: AtomicU64,
-    /// `StoreCipher::chunks_apart`.
+    /// Whether an ask of several chunks leaves each chunk's ciphertext to
+    /// its own fault: a test's control (`keep_apart`).
     apart: AtomicBool,
     /// `StoreCipher::merges_beside_cache`.
     beside: AtomicBool,
@@ -772,8 +773,9 @@ impl Pager {
         self.peak.store(self.held(), Ordering::Relaxed);
     }
 
-    /// Whether an ask of several chunks leaves each chunk's ciphertext to
-    /// its own fault (`StoreCipher::chunks_apart`).
+    /// A test's: whether an ask of several chunks leaves each chunk's
+    /// ciphertext to its own fault, the shape before the ask together.
+    #[cfg(test)]
     pub(crate) fn keep_apart(&self, apart: bool) {
         self.apart.store(apart, Ordering::Relaxed);
     }
@@ -1676,8 +1678,8 @@ impl Paged {
     /// and one record in thirty, waited twice for two pages that lie side
     /// by side on the device. Asked for first, they come in one read.
     /// Nothing for an ask with one chunk gone, whose fault is the whole of
-    /// its read, and nothing where the store keeps its chunks apart
-    /// (`StoreCipher::chunks_apart`). A hint, read with no claim on the
+    /// its read, and nothing where a test keeps the chunks apart
+    /// (`Pager::keep_apart`). A hint, read with no claim on the
     /// chunks: one that another thread fills meanwhile was asked for
     /// nothing.
     #[cold]

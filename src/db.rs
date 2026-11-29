@@ -435,8 +435,8 @@ pub struct WalHeld {
     pub spills: u64,
 }
 
-/// The window the merge asks ahead of its second pass where
-/// `Options::merge_read_ahead` is set by the arm: four mebibytes, the
+/// The window a merge under a cipher asks ahead of its second pass
+/// (`Options::merge_read_ahead_cipher`): four mebibytes, the
 /// device's largest request here and the window the controller's build asks
 /// ahead of its walk (`ZBUILD_AHEAD`).
 pub const MERGE_AHEAD_WINDOW: usize = 4 << 20;
@@ -1396,27 +1396,18 @@ pub struct Options {
     /// worse. Zero; the arm is `supdb-mmapthr`.
     #[doc(hidden)]
     pub malloc_mmap_threshold: usize,
-    /// A merge asks the kernel for each input's key section this many
-    /// bytes ahead of the walk that reads it, a window at a time (the next
-    /// window asked as the walk comes within half a window of the asks'
-    /// frontier, `blob::ahead_span`), each window only where its first page
-    /// is not resident, so in core a merge costs a residency probe a window
-    /// and no advice. The walk is the open's verification of the section's
-    /// checksum row (`BlobOptions::read_ahead`), which over a mapping is
-    /// the merge's one sequential read of its inputs -- the record region
-    /// lies inside the section -- and the second pass over the records
-    /// asks the same way behind it (`MergeAhead`, `Blob::willneed_at`)
-    /// where a bound has taken the pages back by then. Under a bound each
-    /// input was read one kernel readahead window a wait, each wait a
-    /// device round trip behind the readers' faults: the shape the
-    /// controller's build had before it asked ahead. Zero asks
-    /// nothing; `supdb-mergeahead` is the arm with a window of
-    /// `MERGE_AHEAD_WINDOW`; the asks are counted (`Db::merge_ahead`).
-    /// A plain store's: a store under a cipher's merges ask by
-    /// `merge_read_ahead_cipher`.
-    pub merge_read_ahead: usize,
-    /// `merge_read_ahead` for a store under a cipher: on, at
-    /// `MERGE_AHEAD_WINDOW`. A merge there reads its inputs through the
+    /// A merge under a cipher asks the kernel for each input's key section
+    /// this many bytes ahead of the walk that reads it, a window at a time
+    /// (the next window asked as the walk comes within half a window of
+    /// the asks' frontier, `blob::ahead_span`), each window only where its
+    /// first page is not resident, so in core a merge costs a residency
+    /// probe a window and no advice. The walk is the open's verification of
+    /// the section's checksum row (`BlobOptions::read_ahead`), and the
+    /// second pass over the records asks the same way behind it
+    /// (`MergeAhead`, `Blob::willneed_at`); the asks are counted
+    /// (`Db::merge_ahead`). On, at `MERGE_AHEAD_WINDOW`. A plain store's
+    /// merge asks nothing: it maps its inputs afresh at the kernel's
+    /// readahead. A merge under a cipher reads its inputs through the
     /// store's cache, which fills a chunk from the envelope's mapping, and
     /// the mapping is advised for reads far apart, so with nothing asked
     /// each page of ciphertext a merge read that the kernel did not hold
@@ -1429,7 +1420,7 @@ pub struct Options {
     /// 39 pieces. Zero asks nothing; `supdb-cipherautomergeapart` is the
     /// shape before.
     pub merge_read_ahead_cipher: usize,
-    /// A merge's asks ahead (`merge_read_ahead`, `merge_read_ahead_cipher`)
+    /// A merge's asks ahead (`merge_read_ahead_cipher`)
     /// by each input's share of the walk and over its directory as well as
     /// its records (`MergeAhead`). The walk takes the inputs in key order,
     /// so each moves at its share of the merge's pace, and one window for
@@ -1546,20 +1537,11 @@ pub struct Options {
     /// anything; the error names the inode of the file the sync was for.
     #[doc(hidden)]
     pub fail_open_other_slot_sync: bool,
-    /// A test's: the open's fsync of the directory before it removes
-    /// anything fails as a device error would -- under the rename shape
-    /// (`manifest_slots` off) the one it always makes, before it has changed
-    /// anything, and under the slots the one it makes after it made a
-    /// missing slot file (`manifest_make_slots`), with that file made and
-    /// the directory fsynced once before it.
+    /// A test's: the open's fsync of the directory after it made a
+    /// missing slot file (`manifest_make_slots`) fails as a device error
+    /// would, with that file made and the directory fsynced once before it.
     #[doc(hidden)]
     pub fail_open_dir_sync: bool,
-    /// A test's: under the rename shape, the open's removal of the slot
-    /// file a life under the slots left (`manifest.alt`) fails as a device
-    /// error would, after the open's directory fsync and, where that file
-    /// held the manifest read, after its write as `manifest`.
-    #[doc(hidden)]
-    pub fail_open_alt_removal: bool,
     /// A test's: the first manifest slot the open writes is torn, the
     /// first half of its image written and the write failed, and the open
     /// answers that failure (`Db::tear_next_slot_write` is the segment
@@ -3025,10 +3007,9 @@ pub struct Options {
     /// and its form file's, each an extent under the name it had in the
     /// directory, and the manifest that lists their places is sealed as a
     /// slot is (`vault::Vault::one`); `supdb-cipheronefile` and
-    /// `supdb-cipherautoonefile` are those arms. Refused beside the manifest's shapes that
-    /// tell no slot durable (`manifest_slots` off) or name a segment before
-    /// its sync (`manifest_pending`), each of which the room's reuse rests
-    /// on. Off; `supdb-onefile` is the arm.
+    /// `supdb-cipherautoonefile` are those arms. Refused beside the manifest's shape that
+    /// names a segment before its sync (`manifest_pending`), which the
+    /// room's reuse rests on. Off; `supdb-onefile` is the arm.
     #[doc(hidden)]
     pub one_file: bool,
     /// Whether a fill on the upkeep thread leaves the rest of its
@@ -3072,47 +3053,6 @@ pub struct Options {
     /// publishes: a seam for the tests that hold a drain's piece.
     #[doc(hidden)]
     pub drain_names_partition: bool,
-    /// Whether a manifest publish keeps the manifest it replaces linked
-    /// under a spare name until the segment work's idle tick, or at open,
-    /// unlinks it. Renaming the new manifest over the old frees the old
-    /// one's inode, and on a filesystem that discards freed blocks that is
-    /// a device round trip on the publish's path: 1.2-1.4 ms here, where
-    /// the write and fsync of the new manifest are 0.3 and the link, the
-    /// rename that frees nothing and the directory fsync tens of
-    /// microseconds together. Every landing publishes, and a drain's
-    /// waiter waits for it. The `manifest` name is present and complete
-    /// throughout either way. Off, the rename that frees, kept for pricing
-    /// as `supdb-manifestfree` and `supdb-ingestmanifestfree`.
-    pub manifest_spare: bool,
-    /// Whether the manifest is two slot files written in place, each
-    /// publish a sequence past the last and never into the slot holding
-    /// the newest manifest known durable -- the last whose fdatasync
-    /// returned -- the open taking the newest slot whose checksum holds
-    /// and fdatasyncing it before anything writes over the other. A
-    /// publish is then one fsync: no temp file, no rename and no
-    /// directory fsync, since both slots exist from the store's birth or
-    /// its first open under this; the directory fsync a seal's new names
-    /// need moves to the seal's readable landing, beside its thread's
-    /// fsync of their data (`Maint::land_readable`). A publish torn by a
-    /// crash is the slot the open ignores, and the other slot is a store
-    /// the device holds whole, which is what the rename gave. Off, the rename
-    /// shape -- the manifest written to a temp name, fsynced, renamed over
-    /// the old one and the directory fsynced, two device round trips more
-    /// a landing -- kept for pricing as `supdb-manifestrename` and
-    /// `supdb-ingestmanifestrename`. Under it a seal's names are made
-    /// durable by the directory fsync of the publish that names them, which
-    /// rests on the filesystem putting a rename on the device no sooner than
-    /// the renames made before it; a seal whose publish fails stops the seal
-    /// queue as a seal that fails at any other step does; and an open fsyncs
-    /// the directory, after any pending segment it takes from a store that
-    /// ran under `manifest_pending`, before it removes anything, then
-    /// removes the second slot file a life under the slots left, the
-    /// manifest it read written as `manifest` first where that file held
-    /// it. A store written under either shape opens under either: a
-    /// version-1 manifest reads as sequence zero, and the open under the
-    /// slots makes the slot file it lacks and fsyncs the directory before
-    /// it removes anything.
-    pub manifest_slots: bool,
     /// EXPERIMENT, priced and kept as an arm: a seal's manifest riding its
     /// fsync. At the seal's readable landing the segment work writes the
     /// slot naming the seal's segments as PENDING, first thing, and hands
@@ -3137,7 +3077,6 @@ pub struct Options {
     /// thousand keys within a few percent either way. Off, the default: the
     /// slot written after the seal's fsync returns, one round trip behind
     /// it. On, `supdb-manifestpending` and `supdb-ingestmanifestpending`.
-    /// Needs the slots; under the rename shape it does nothing.
     pub manifest_pending: bool,
     /// A flush whose writes were all durable before it -- every commit
     /// synced, by `SyncPolicy::Always`, so that nothing is owed a sync
@@ -4398,7 +4337,6 @@ impl Default for Options {
             partition_on_flush: true,
             cursor_merge: true,
             malloc_mmap_threshold: 0,
-            merge_read_ahead: 0,
             merge_read_ahead_cipher: MERGE_AHEAD_WINDOW,
             merge_ahead_shares: true,
             background_io: BackgroundIo::Normal,
@@ -4418,7 +4356,6 @@ impl Default for Options {
             fail_open_slot_sync: false,
             fail_open_other_slot_sync: false,
             fail_open_dir_sync: false,
-            fail_open_alt_removal: false,
             tear_open_slot_write: false,
             fail_open_pending_sync: false,
             zpages_eager: true,
@@ -4515,8 +4452,6 @@ impl Default for Options {
             forms_convert_yield: true,
             rebase_recuts_sparse: true,
             drain_names_partition: true,
-            manifest_spare: true,
-            manifest_slots: true,
             manifest_pending: false,
             drain_answers_readable: true,
             drain_syncs_beside: true,
@@ -17344,10 +17279,10 @@ fn check_options(opts: &Options) -> Result<()> {
              it needs SyncPolicy::Explicit, Upkeep::Inline, and scan_block_cache off",
         ));
     }
-    if opts.one_file && (!opts.manifest_slots || opts.manifest_pending) {
+    if opts.one_file && opts.manifest_pending {
         return Err(err(
-            "one_file needs a manifest whose slots are told durable and that names a \
-             segment only after its sync: manifest_slots on and manifest_pending off",
+            "one_file needs a manifest that names a segment only after its sync: \
+             manifest_pending off",
         ));
     }
     if opts.shared_writers
@@ -17378,13 +17313,11 @@ fn check_options(opts: &Options) -> Result<()> {
 /// durable, the last whose fdatasync returned (`SlotChoice`); an open takes
 /// the newest valid slot and fdatasyncs both slots before it removes a file
 /// or writes over either, so a reopen sees exactly one of the two sets and
-/// a publish torn by a crash is the slot it ignores
-/// (`Options::manifest_slots`). The
-/// shape before it wrote a temp name, renamed it over the old manifest and
-/// fsynced the directory, three device round trips a landing where this is
-/// one; it is kept as the arm that prices it, and an open under it fsyncs
-/// the directory before it removes anything. Segment files not named by
-/// the manifest are orphans from an interrupted job and are deleted at
+/// a publish torn by a crash is the slot it ignores. The shape before it
+/// wrote a temp name, renamed it over the old manifest and fsynced the
+/// directory, and left one slot file, `manifest`; an open of a store it
+/// left makes the other (`manifest_make_slots`). Segment files not named
+/// by the manifest are orphans from an interrupted job and are deleted at
 /// open.
 ///
 /// `SUPDBMAN\x02 | u64 publish_seq | u32 body_len | u32 crc | body`, body
@@ -17530,14 +17463,13 @@ impl SlotChoice {
         self.durable = slot;
     }
 
-    /// The open's publish of `seq`, by the shape the options name, into
-    /// the next slot, which is the durable one once the write has
-    /// returned, its fsync with it. The slot written.
+    /// The open's publish of `seq` into the next slot, which is the
+    /// durable one once the write has returned, its fsync with it. The
+    /// slot written.
     #[allow(clippy::too_many_arguments)]
     fn write_shape(
         &mut self,
         dir: &Path,
-        opts: &Options,
         seq: u64,
         covered_seq: u64,
         needs_log: u64,
@@ -17545,19 +17477,17 @@ impl SlotChoice {
         tear: bool,
     ) -> Result<usize> {
         let slot = self.next();
-        manifest_write_shape(dir, opts, slot, seq, covered_seq, needs_log, names, tear)?;
-        if opts.manifest_slots {
-            self.landed(slot);
-            // On the device: what no manifest from this one on lists is
-            // room a store in one file may write over. A plain store's
-            // table, which an open that names a recovered run's piece
-            // tells here; under a cipher a run is no file an open
-            // recovers, so its open publishes over a table nothing waits
-            // in, and the segment work tells the vault's
-            // (`Maint::slot_told`).
-            if let Some(one) = vault::one_under(dir) {
-                one.durable(seq);
-            }
+        manifest_write_slot(dir, slot, seq, covered_seq, needs_log, names, &[], tear)?;
+        self.landed(slot);
+        // On the device: what no manifest from this one on lists is
+        // room a store in one file may write over. A plain store's
+        // table, which an open that names a recovered run's piece
+        // tells here; under a cipher a run is no file an open
+        // recovers, so its open publishes over a table nothing waits
+        // in, and the segment work tells the vault's
+        // (`Maint::slot_told`).
+        if let Some(one) = vault::one_under(dir) {
+            one.durable(seq);
         }
         Ok(slot)
     }
@@ -17592,21 +17522,13 @@ pub struct SegmentWorkPaused {
 #[doc(hidden)]
 pub type SlotWatch = std::sync::Arc<dyn Fn(&SlotWrite) + Send + Sync>;
 
-/// The spare names a manifest publish leaves for the sweep
-/// (`Options::manifest_spare`), each unique, so two publishes close
-/// together never free an inode on the path to make room for one.
-static MANIFEST_SPARE_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// Whether `name` is a spare an earlier publish left (`manifest_write`).
-fn is_manifest_spare(name: &str) -> bool {
-    name.starts_with("manifest.prev-")
-}
-
-/// Every spare in `dir` removed: at open, and when the segment work is
-/// idle.
+/// Every spare in `dir` removed, at open: the shape before the slots
+/// linked the manifest a publish replaced under a spare name,
+/// `manifest.prev-` and a number, for its segment work to unlink when
+/// idle, and a store it left closed or crashed before that may hold one.
 fn sweep_manifest_spares(dir: &Path) -> Result<()> {
     for name in vault::names(dir)? {
-        if is_manifest_spare(&name) {
+        if name.starts_with("manifest.prev-") {
             let _ = vault::remove_file(dir.join(name));
         }
     }
@@ -17812,17 +17734,16 @@ fn manifest_write_slot_unsynced(
     Ok(f)
 }
 
-/// The slot files a store under `Options::manifest_slots` needs, made where
-/// missing -- a store that last ran under the rename shape has one, an
-/// open under that shape having removed the other -- and the directory
-/// fsynced once for them, so no publish after creates an entry. Where
-/// `settle` says so (an open's call), the directory is fsynced before the
-/// first file is made as well: every rename a life under the rename shape
-/// made is durable before a slot file is there to say the crossing is
-/// done, since an open that finds both files makes nothing and fsyncs no
-/// directory before it removes what the manifest renamed into place
-/// stopped naming, and an open killed between the make and the fsync
-/// after it leaves both. `fail` is a test's (`Options::fail_open_dir_sync`):
+/// The slot files a store needs, made where missing -- a store that last
+/// ran under the shape before the slots, which renamed one manifest into
+/// place, has one -- and the directory fsynced once for them, so no
+/// publish after creates an entry. Where `settle` says so (an open's
+/// call), the directory is fsynced before the first file is made as well:
+/// every rename a life under that shape made is durable before a slot
+/// file is there to say the crossing is done, since an open that finds
+/// both files makes nothing and fsyncs no directory before it removes
+/// what the manifest renamed into place stopped naming, and an open
+/// killed between the make and the fsync after it leaves both. `fail` is a test's (`Options::fail_open_dir_sync`):
 /// the fsync after the make fails, where one is made.
 fn manifest_make_slots(dir: &Path, fail: bool, settle: bool) -> Result<()> {
     let mut made = false;
@@ -17848,74 +17769,6 @@ fn manifest_make_slots(dir: &Path, fail: bool, settle: bool) -> Result<()> {
         vault::sync_dir(dir)?;
     }
     Ok(())
-}
-
-/// The manifest written by whichever shape the options name: the slot
-/// `slot`, or the temp name renamed into place with the directory fsynced,
-/// the spare it leaves (`manifest_write`) unlinked here, where no landing
-/// waits. `tear` is a test's, for a slot (`Options::tear_open_slot_write`).
-#[allow(clippy::too_many_arguments)]
-fn manifest_write_shape(
-    dir: &Path,
-    opts: &Options,
-    slot: usize,
-    seq: u64,
-    covered_seq: u64,
-    needs_log: u64,
-    names: &[String],
-    tear: bool,
-) -> Result<()> {
-    if opts.manifest_slots {
-        return manifest_write_slot(dir, slot, seq, covered_seq, needs_log, names, &[], tear);
-    }
-    if let Some(spare) = manifest_write(dir, seq, covered_seq, needs_log, names, false)? {
-        let _ = vault::remove_file(spare);
-    }
-    Ok(())
-}
-
-/// The shape before the slots: the manifest written to a temp name,
-/// fsynced and renamed over `manifest`, and the directory fsynced. With
-/// `spare`, the manifest it replaces is first linked under a spare name so
-/// that the rename frees no inode, and that name is returned for the
-/// caller to unlink off every waiter's path; see `Options::manifest_spare`.
-/// The directory's fsync is a publish's to a test's hook on it
-/// (`vault::DirSync::Publish`: `Db::fail_next_seal_dir_sync`,
-/// `Db::watch_slot_writes`), which runs between the rename and the fsync.
-fn manifest_write(
-    dir: &Path,
-    seq: u64,
-    covered_seq: u64,
-    needs_log: u64,
-    names: &[String],
-    spare: bool,
-) -> Result<Option<PathBuf>> {
-    let out = manifest_image(dir, seq, covered_seq, needs_log, names, &[])?;
-    let tmp = dir.join("manifest.tmp");
-    {
-        let mut f = vault::create(&tmp)?;
-        f.write_all(&out)?;
-        f.sync_all()?;
-    }
-    let cur = dir.join(MANIFEST_SLOTS[0]);
-    let kept = if spare {
-        let name = format!(
-            "manifest.prev-{}",
-            MANIFEST_SPARE_SEQ.fetch_add(1, AtomicOrdering::Relaxed)
-        );
-        let spare_path = dir.join(name);
-        match vault::hard_link(&cur, &spare_path) {
-            Ok(()) => Some(spare_path),
-            // A store's birth: no manifest yet to keep.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        }
-    } else {
-        None
-    };
-    vault::rename(&tmp, &cur)?;
-    vault::sync_dir_as(dir, vault::DirSync::Publish)?;
-    Ok(kept)
 }
 
 /// What a manifest names: its publish sequence, the WAL sequence it
@@ -18429,7 +18282,7 @@ struct MergePlan {
     /// Where the inputs' sources are counted (`Shared::merge_head_inputs`).
     counts: Option<std::sync::Arc<Shared>>,
     /// The window the second pass asks ahead of its walk of each input
-    /// (`Options::merge_read_ahead`); zero asks nothing.
+    /// (`Options::merge_read_ahead_cipher`); zero asks nothing.
     read_ahead: usize,
     /// The window split by the inputs' shares and the directories asked
     /// (`Options::merge_ahead_shares`).
@@ -18438,7 +18291,7 @@ struct MergePlan {
     zfinish: Option<std::sync::Arc<ZFinish>>,
 }
 
-/// The merge's second pass asked ahead of itself (`Options::merge_read_ahead`):
+/// The merge's second pass asked ahead of itself (`Options::merge_read_ahead_cipher`):
 /// for each input the file offset its asks have reached, moved a window at a
 /// time as the walk's record offset comes within half a window of it
 /// (`blob::ahead_span`), the window asked only where its first page is not
@@ -22224,7 +22077,7 @@ struct Shared {
     merge_head_inputs: AtomicU64,
     merge_record_inputs: AtomicU64,
     /// The windows a merge's second pass asked the kernel for ahead of
-    /// its walk, and their bytes (`Options::merge_read_ahead`;
+    /// its walk, and their bytes (`Options::merge_read_ahead_cipher`;
     /// `Db::merge_ahead`).
     merge_ahead_asks: AtomicU64,
     merge_ahead_bytes: AtomicU64,
@@ -27763,7 +27616,7 @@ impl Reader {
 
     /// The windows the merges' second passes asked the kernel for ahead of
     /// their walks over the store's life, and their bytes
-    /// (`Options::merge_read_ahead`).
+    /// (`Options::merge_read_ahead_cipher`).
     pub fn merge_ahead(&self) -> (u64, u64) {
         (
             self.shared.merge_ahead_asks.load(AtomicOrdering::Relaxed),
@@ -38391,12 +38244,8 @@ impl Db {
         // syncs after (`Db::seal`), so a crash between leaves a `seg-`
         // file that may be torn, and the manifest is what says it is not
         // the store's. The scan stays for stores written before manifests.
-        if opts.manifest_slots {
-            manifest_write_slot(dir, 0, 0, 0, 0, &[], &[], false)?;
-            manifest_make_slots(dir, false, false)?;
-        } else {
-            manifest_write(dir, 0, 0, 0, &[], false)?;
-        }
+        manifest_write_slot(dir, 0, 0, 0, 0, &[], &[], false)?;
+        manifest_make_slots(dir, false, false)?;
         let segs: Vec<std::sync::Arc<Seg>> = Vec::new();
         let block_pool = opts.block_pool();
         let mean_key_bytes = 0;
@@ -38809,13 +38658,9 @@ impl Db {
     /// `Options::manifest_pending` a pending segment the open reads back
     /// whole is fsynced, with its ordered index under `Options::ord_durable`
     /// and the directory, before the open writes the slot naming it durable.
-    /// Under the rename shape (`Options::manifest_slots` off) the manifest
-    /// is a name a publish renamed into place, and the open fsyncs the
-    /// directory, after any pending segment it takes, before it removes
-    /// anything; a second slot file a life under the slots left is removed
-    /// then, so that an open under the slots after it makes the file again,
-    /// fsyncing the directory before it makes it and after, before it
-    /// removes anything.
+    /// A store with one slot file, which the shape before the slots left,
+    /// gets the other, the directory fsynced before it is made and after,
+    /// before the open removes anything.
     pub fn open(dir: &Path, mut opts: Options) -> Result<Db> {
         check_options(&opts)?;
         // Before anything is read, the store held to the way it is asked
@@ -38924,9 +38769,6 @@ impl Db {
         // (`Options::tear_open_slot_write`), whichever write is first.
         let mut tear = opts.tear_open_slot_write;
         let take = std::mem::take::<bool>;
-        // Whether `manifest.alt` is there: under the rename shape, a slot
-        // file a life under the slots left (`manifest_make_slots`).
-        let mut alt_found = false;
         if let Some(m) = &manifest {
             // The slot taken, and the other whatever it read as -- torn,
             // older, or newer and passed over for pending segments that did
@@ -38947,7 +38789,6 @@ impl Db {
                 let Some(f) = slot_files[s].take() else {
                     continue;
                 };
-                alt_found |= s == 1;
                 // A test's failure stands in for the fdatasync's own, inside
                 // the call that records the ones that return; the file it
                 // was for named by its inode, so a test can tell the slot
@@ -38981,10 +38822,8 @@ impl Db {
                         MANIFEST_SLOTS[m.slot]
                     ))
                 };
-                if !opts.manifest_slots || opts.manifest_pending {
-                    return Err(refused(
-                        "which opens under neither manifest_pending nor manifest_slots off".into(),
-                    ));
+                if opts.manifest_pending {
+                    return Err(refused("which opens under no manifest_pending".into()));
                 }
                 match &held {
                     None => {
@@ -39121,58 +38960,11 @@ impl Db {
         }
         // The store is what the slot taken names: from here the open
         // removes what nothing names and writes what it owes.
-        // Under the rename shape the manifest read is a name a publish
-        // renamed into place, durable only once the directory is: a kill
-        // between that rename and its directory fsync leaves it in the page
-        // cache alone, and a removal below of what it stopped naming may
-        // reach the device without it. Its directory entry made durable
-        // first, as the slots' open makes the slot it takes durable above.
-        // A pending name it took (`Options::manifest_pending`, a store that
-        // ran under the slots) was read back whole out of the page cache,
-        // and the first publish here names it durable and retires the log
-        // that holds its writes: each made durable first, as the slots'
-        // open does before the slot it writes.
-        if !opts.manifest_slots && had_manifest {
-            if !pending.is_empty() && held.is_none() {
-                Db::sync_pending(dir, &opts, &pending, &mut open_synced)?;
-            }
-            if opts.fail_open_dir_sync {
-                return Err(err("a test failed the open's directory fsync"));
-            }
-            vault::sync_dir(dir)?;
-            open_synced.push(".".into());
-            // A slot file a life under the slots left goes before this life
-            // publishes anything: an open under the slots after a kill of
-            // this life then makes it again and fsyncs the directory
-            // (`manifest_make_slots`), which covers this life's renames,
-            // before it removes what they stopped naming; found there, it
-            // would make nothing and fsync nothing. Where it holds the
-            // manifest read, that is written as `manifest` first, its
-            // directory fsynced, so the store is never without it. It goes
-            // before anything else is removed, and a removal that fails is
-            // the open's answer, with nothing else removed: an open that
-            // went on with the file there would leave a later open under the
-            // slots nothing to make and no directory to fsync.
-            if alt_found {
-                if taken == Some(MANIFEST_SLOTS[1]) {
-                    mseq += 1;
-                    slot.write_shape(dir, &opts, mseq, sealed, needs_log, &live, take(&mut tear))?;
-                }
-                let removed = if opts.fail_open_alt_removal {
-                    Err(err("a test failed the open's removal of manifest.alt"))
-                } else {
-                    vault::remove_file(dir.join(MANIFEST_SLOTS[1]))
-                };
-                removed?;
-            }
-        }
-        // A slot file made where a life under the rename shape left one,
-        // the directory fsynced before it is made and after, before
-        // anything is removed: the first fsync is what makes that life's
-        // renames durable before the file is there to say they are.
-        if opts.manifest_slots {
-            manifest_make_slots(dir, opts.fail_open_dir_sync, true)?;
-        }
+        // A slot file made where a life under the shape before the slots
+        // left one, the directory fsynced before it is made and after,
+        // before anything is removed: the first fsync is what makes that
+        // life's renames durable before the file is there to say they are.
+        manifest_make_slots(dir, opts.fail_open_dir_sync, true)?;
         // Under a cipher the segments the directory holds are known by the
         // slots that name them, and an envelope neither slot names is
         // nobody's and goes here, with a temp name of the marker's that a
@@ -39206,12 +38998,9 @@ impl Db {
         // same writes.
         if !had_manifest {
             mseq += 1;
-            let to =
-                slot.write_shape(dir, &opts, mseq, sealed, needs_log, &live, take(&mut tear))?;
-            if opts.manifest_slots {
-                synced[to] = mseq;
-            }
-        } else if opts.manifest_slots && (had_pending || upgrade) {
+            let to = slot.write_shape(dir, mseq, sealed, needs_log, &live, take(&mut tear))?;
+            synced[to] = mseq;
+        } else if had_pending || upgrade {
             // Every name durable now, in a slot of this version; and the
             // other slot too where it was of a version before, so neither
             // reads as the store to a reader of that version -- written
@@ -39230,8 +39019,7 @@ impl Db {
                 open_synced.push(".".into());
             }
             mseq += 1;
-            let to =
-                slot.write_shape(dir, &opts, mseq, sealed, needs_log, &live, take(&mut tear))?;
+            let to = slot.write_shape(dir, mseq, sealed, needs_log, &live, take(&mut tear))?;
             open_synced.push(MANIFEST_SLOTS[to].into());
             synced[to] = mseq;
             if upgrade {
@@ -39247,11 +39035,6 @@ impl Db {
                     take(&mut tear),
                 )?;
             }
-        } else if upgrade {
-            // The one manifest of a store that keeps no slots, in this
-            // version.
-            mseq += 1;
-            manifest_write_shape(dir, &opts, 0, mseq, sealed, needs_log, &live, false)?;
         }
         // The runs of ordered ingest a crash left under their temp names.
         // A run's records up to its last commit marker are the batches
@@ -39627,8 +39410,8 @@ impl Db {
         // still there after a merge unlinks its inputs. A promotion renames
         // a segment but keeps the id and end-sequence its index is named by,
         // so the live set below still claims it.
-        // Spares a publish left for the idle sweep that never ran, a
-        // store closed or crashed before it (`Options::manifest_spare`).
+        // Spares a publish under the shape before the slots left for an
+        // idle sweep that never ran.
         sweep_manifest_spares(dir)?;
         let live_ord: std::collections::HashSet<String> =
             live.iter().filter_map(|n| Db::ord_name_for(n)).collect();
@@ -40707,16 +40490,13 @@ impl Db {
         // known durable (`SlotChoice`).
         let to = slots.slot.write_shape(
             dir,
-            opts,
             *mseq,
             sealed,
             slots.needs_log,
             live,
             std::mem::take(&mut slots.tear),
         )?;
-        if opts.manifest_slots {
-            slots.synced[to] = *mseq;
-        }
+        slots.synced[to] = *mseq;
         Ok(())
     }
 
@@ -42044,8 +41824,7 @@ impl Db {
                     ordf.sync_all()?;
                 }
                 // The directory's entry is made durable by the segment work,
-                // at the readable landing or by the publish that names the
-                // segment (`Options::manifest_slots`), before the WAL retires;
+                // at the readable landing, before the WAL retires;
                 // a sync here as well was one more device round trip a drain
                 // waited for.
                 Ok(names)
@@ -42924,8 +42703,7 @@ impl Db {
             }
             SealCounts::add(&counts.seal_thread_ns, t_job.elapsed().as_nanos() as u64);
             // The directory's entries are made durable by the segment work,
-            // at the readable landing or by the publish that names the
-            // segments (`Options::manifest_slots`), before the WAL retires.
+            // at the readable landing, before the WAL retires.
             Ok(names)
         };
         self.hand_seal(job, table, retiring, None, false);
@@ -45400,63 +45178,11 @@ impl Db {
 
     /// A test's: the next seal's directory fsync at its readable landing
     /// fails, after its segments are published and its sequence counted.
-    /// Under the rename shape (`Options::manifest_slots` off), where a
-    /// seal's directory entries are made durable by the publish that names
-    /// them, the next publish's directory fsync fails instead, after its
-    /// rename.
     #[doc(hidden)]
     pub fn fail_next_seal_dir_sync(&self) {
         self.shared
             .fail_seal_dir_sync
             .store(true, AtomicOrdering::Release);
-        self.hook_publish_dir_sync();
-    }
-
-    /// A test's: the seams of a rename-shape publish's directory fsync --
-    /// `fail_next_seal_dir_sync`'s failure and `watch_slot_writes`' watch --
-    /// set on the directory's fsyncs (`vault::hook_dir_sync`), so that the
-    /// publish itself asks nothing: the hook runs where `vault::sync_dir_as`
-    /// loads the word it loads anyway, after the publish's rename and before
-    /// its fsync, and goes with the store. Under the slots no publish makes
-    /// such an fsync, and the hook is asked of none.
-    fn hook_publish_dir_sync(&self) {
-        let shared = std::sync::Arc::downgrade(&self.shared);
-        let hook: vault::DirHook = std::sync::Arc::new(move |kind| {
-            // Asked whether it is wanted under the hooks' lock: answered
-            // without taking the store, whose last drop may not run there.
-            if shared.strong_count() == 0 {
-                return None;
-            }
-            if kind != Some(vault::DirSync::Publish) {
-                return Some(Ok(()));
-            }
-            let sh = shared.upgrade()?;
-            if sh.slot_watching.load(AtomicOrdering::Acquire) & SLOT_TOLD_TEST != 0 {
-                let w = sh
-                    .slot_watch
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                if let Some(w) = w {
-                    // The publish's sequence: the segment work moves it
-                    // into the shared word once the write has returned.
-                    let synced = [0, 1].map(|i| sh.slot_synced[i].load(AtomicOrdering::Acquire));
-                    w(&SlotWrite {
-                        seq: sh.manifest_seq.load(AtomicOrdering::Acquire) + 1,
-                        slot: 0,
-                        deferred: false,
-                        synced,
-                    });
-                }
-            }
-            if sh.fail_seal_dir_sync.swap(false, AtomicOrdering::AcqRel) {
-                return Some(Err(err(
-                    "a test failed this manifest publish's directory fsync",
-                )));
-            }
-            Some(Ok(()))
-        });
-        vault::hook_dir_sync(&self.dir, Some(hook));
     }
 
     /// A test's: a seal thread's next step that makes its segments durable
@@ -45622,10 +45348,7 @@ impl Db {
     /// A test's: `f` called before every manifest slot write the segment
     /// work makes, with the slot it goes to and the sequences each slot
     /// file's last fdatasync covered, so a test can build what a power cut
-    /// during the write leaves. Under the rename shape
-    /// (`Options::manifest_slots` off) it is called at every publish
-    /// between its rename and the directory's fsync, with slot 0, the file
-    /// renamed over. `None` stops it.
+    /// during the write leaves. `None` stops it.
     #[doc(hidden)]
     pub fn watch_slot_writes(&self, f: Option<SlotWatch>) {
         let on = f.is_some();
@@ -45642,9 +45365,6 @@ impl Db {
             self.shared
                 .slot_watching
                 .fetch_and(!SLOT_TOLD_TEST, AtomicOrdering::AcqRel);
-        }
-        if on {
-            self.hook_publish_dir_sync();
         }
     }
 
@@ -49240,8 +48960,8 @@ impl Db {
         self.r.forms_by_partition()
     }
 
-    /// The sequence of the last manifest this store published
-    /// (`Options::manifest_slots`): what the open read, plus one for every
+    /// The sequence of the last manifest this store published: what the
+    /// open read, plus one for every
     /// publish since. A landing in flight counts once it has published;
     /// `settle` first for the count of everything handed over.
     #[doc(hidden)]
@@ -52340,8 +52060,8 @@ struct Maint {
     /// Direct segments' temp names, unlinked once the manifest names the
     /// segment; until then the temp name is what recovery reads.
     retiring_tmps: Vec<PathBuf>,
-    /// Manifests replaced and kept linked under spare names, for the idle
-    /// tick to unlink (`Options::manifest_spare`).
+    /// Files retired for the idle tick to unlink, off the path of whoever
+    /// waits for the landing that retired them.
     spares: Vec<PathBuf>,
     /// A merge a flush that does not partition started in the background:
     /// collected at the first commit after it finishes, where a merge the
@@ -53715,20 +53435,9 @@ impl Maint {
         // failed: from here the seal is not in flight, and the next seal
         // in the queue may land.
         if let Err(e) = out {
-            if !self.opts.manifest_slots {
-                // Under the rename shape the publish's directory fsync is
-                // the one that makes the seal's names durable, and a
-                // publish that failed may have renamed its manifest into
-                // place: a later publish's fsync that returned would name
-                // the segments durable over entries the failed one may have
-                // lost, and retire the log that holds their writes. The
-                // queue stops, before the seal is counted out, as for any
-                // step of a seal that fails. Under the slots the seal's
-                // names were made durable at its readable landing, and a
-                // slot whose write or sync failed is written again, whole,
-                // by the next publish.
-                self.stop_seals(&e);
-            }
+            // The seal's names were made durable at its readable landing,
+            // and a slot whose write or sync failed is written again,
+            // whole, by the next publish: nothing stops.
             self.shared.in_seal.fetch_sub(1, AtomicOrdering::AcqRel);
             return Err(e);
         }
@@ -53854,14 +53563,13 @@ impl Maint {
                 &self.shared.seal_counts.publish_ns,
                 tp.elapsed().as_nanos() as u64,
             );
-        } else if self.opts.manifest_slots {
+        } else {
             // The segments' directory entries -- the seal's renames, the
             // direct run's link -- made durable here, after the readers
             // have them and while the seal's thread fsyncs the segments'
             // data: the two wait on one journal commit where the
             // filesystem orders them so, and the publish at phase D then
-            // writes its slot alone. Under the rename shape the publish's
-            // own directory fsync does this. An fsync that fails here
+            // writes its slot alone. An fsync that fails here
             // leaves the segments published and unnamed, which is the
             // state a crash before the publish leaves: the WAL holds the
             // writes, and the seal is wedged by the caller. Left to the
@@ -53885,10 +53593,9 @@ impl Maint {
         Ok(false)
     }
 
-    /// Whether a seal's manifest rides its fsync (`Options::manifest_pending`
-    /// under the slots).
+    /// Whether a seal's manifest rides its fsync (`Options::manifest_pending`).
     fn pending_on(&self) -> bool {
-        self.opts.manifest_pending && self.opts.manifest_slots
+        self.opts.manifest_pending
     }
 
     /// The pieces' bounds against the partitions they meet
@@ -53931,14 +53638,14 @@ impl Maint {
         Ok(())
     }
 
-    /// The window a merge asks ahead of its walk of each input: the plain
-    /// store's (`Options::merge_read_ahead`) or a store under a cipher's
-    /// (`Options::merge_read_ahead_cipher`).
+    /// The window a merge asks ahead of its walk of each input: a store
+    /// under a cipher's (`Options::merge_read_ahead_cipher`), and none for
+    /// a plain store's.
     fn merge_window(&self) -> usize {
         if self.shared.pager.is_some() {
             self.opts.merge_read_ahead_cipher
         } else {
-            self.opts.merge_read_ahead
+            0
         }
     }
 
@@ -53979,7 +53686,7 @@ impl Maint {
             // The slot named this seal's segments at its readable landing
             // (`land_readable`); they are durable now, and the next publish
             // or the close flags them so.
-        } else if defer_sync && self.opts.manifest_slots {
+        } else if defer_sync {
             // A drain's: the slot written now, its fdatasync once the
             // writer has its answer (`sync_owed_slot`), the retirement
             // behind that.
@@ -54880,9 +54587,8 @@ impl Maint {
     /// is the only landing that ends it.
     /// `publish` for a drain's landing with `Options::flush_waits_manifest`
     /// off: the slot written and the sequence named, the fdatasync owed
-    /// (`sync_owed_slot`). Slots only.
+    /// (`sync_owed_slot`).
     fn publish_unsynced(&mut self) -> Result<()> {
-        debug_assert!(self.opts.manifest_slots);
         debug_assert!(
             !self.seal_between_phases(),
             "a manifest written while a seal's segments are published and not durable"
@@ -55110,7 +54816,7 @@ impl Maint {
             }
         }
         // A checkpoint holds no log, so its slot needs none.
-        manifest_write_shape(tmp, &self.opts, 0, 1, self.covered_seq, 0, &names, false)?;
+        manifest_write_slot(tmp, 0, 1, self.covered_seq, 0, &names, &[], false)?;
         vault::sync_dir(tmp)
     }
 
@@ -55140,56 +54846,29 @@ impl Maint {
         );
         SealCounts::add(&self.shared.seal_counts.publishes, 1);
         self.manifest_seq += 1;
-        if self.opts.manifest_slots {
-            // The slot alone: the seal's directory entries were made
-            // durable at its readable landing (`land_readable`), and a
-            // merge's or a promotion's by the job itself before this.
-            // Into the slot the last durable publish did not write, which
-            // is the one a slot owed its sync is in.
-            let to = self.slot.next();
-            self.watch_slot(to, self.manifest_seq, false);
-            let live = self.live_names();
-            // A slot owed its sync is superseded by this one, and what
-            // waited behind it retires once this one is durable.
-            let (f, owed) = self.write_slot(to, self.covered_seq, &live, &[])?;
-            self.sync_slot(&f)?;
-            self.slot.landed(to);
-            self.slot_synced(to, self.manifest_seq);
-            self.shared
-                .manifest_seq
-                .store(self.manifest_seq, AtomicOrdering::Release);
-            self.note_covered(self.covered_seq);
-            if !self.pending.is_empty() || owed {
-                // Every name durable now, on the device: what waited for
-                // it retires.
-                self.pending.clear();
-                self.retire_covered();
-            }
-            return Ok(());
-        }
-        let needs_log = self.slot_needs_log(&[]);
-        let spare = manifest_write(
-            &self.dir,
-            self.manifest_seq,
-            self.covered_seq,
-            needs_log,
-            &self.live_names(),
-            self.opts.manifest_spare,
-        )?;
+        // The slot alone: the seal's directory entries were made
+        // durable at its readable landing (`land_readable`), and a
+        // merge's or a promotion's by the job itself before this.
+        // Into the slot the last durable publish did not write, which
+        // is the one a slot owed its sync is in.
+        let to = self.slot.next();
+        self.watch_slot(to, self.manifest_seq, false);
+        let live = self.live_names();
+        // A slot owed its sync is superseded by this one, and what
+        // waited behind it retires once this one is durable.
+        let (f, owed) = self.write_slot(to, self.covered_seq, &live, &[])?;
+        self.sync_slot(&f)?;
+        self.slot.landed(to);
+        self.slot_synced(to, self.manifest_seq);
         self.shared
             .manifest_seq
             .store(self.manifest_seq, AtomicOrdering::Release);
         self.note_covered(self.covered_seq);
-        if let Some(p) = spare {
-            if self.wake.is_some() {
-                // On a thread of its own: unlinked at the idle tick, off the
-                // path of whoever waits for this landing.
-                self.spares.push(p);
-            } else {
-                // Inline, on the writer's thread: now, as the rename that
-                // freed did.
-                let _ = vault::remove_file(p);
-            }
+        if !self.pending.is_empty() || owed {
+            // Every name durable now, on the device: what waited for
+            // it retires.
+            self.pending.clear();
+            self.retire_covered();
         }
         Ok(())
     }

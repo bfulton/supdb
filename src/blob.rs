@@ -722,7 +722,7 @@ fn open_head<B: Bytes>(src: &B) -> Result<Super> {
 /// else the window from the frontier, or from the walk where the walk has
 /// passed it, cut at the end. Shared by the open's verification walk
 /// (`BlobOptions::read_ahead`) and the merge's second pass
-/// (`Options::merge_read_ahead`).
+/// (`Options::merge_read_ahead_cipher`).
 /// A window of a section asked for ahead of a walk over it, where the
 /// window's first page is not resident: the bytes the source says it asked
 /// for. Out of line: written into the open's walk of the key section's
@@ -793,7 +793,7 @@ pub struct BlobOptions {
     /// only where its first page is not resident: over a mapping that walk
     /// is the one sequential read of the section, and a merge's inputs
     /// out of core read it one kernel readahead window a wait behind the
-    /// readers' faults (`Options::merge_read_ahead`). Zero asks nothing;
+    /// readers' faults (`Options::merge_read_ahead_cipher`). Zero asks nothing;
     /// the asks made are `Blob::open_ahead`. Only a section held whole is
     /// walked this way: a section held by the piece is verified through its
     /// source's asks, one piece at a time, and this window is not used.

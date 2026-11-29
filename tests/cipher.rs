@@ -2730,13 +2730,11 @@ fn a_merge_reading_its_inputs_beside_the_cache_fills_nothing_of_them() {
 /// read through the store's cache has none of, so every window was empty
 /// and nothing was asked. The inputs are made cold by a cache a twentieth
 /// of them, which gives their chunks back, and by the drop of their
-/// ciphertext from the kernel's cache. The window is the cipher's own
-/// option: the plain store's (`merge_read_ahead`) set beside a cipher's of
-/// zero asks nothing.
+/// ciphertext from the kernel's cache. Zero asks nothing.
 #[test]
 fn a_merge_under_a_cipher_asks_ahead_for_its_cold_inputs() {
     let _quiet = one_at_a_time();
-    let build = |name: &str, window: Option<usize>, plain: usize| -> (u64, u64, u64) {
+    let build = |name: &str, window: Option<usize>| -> (u64, u64, u64) {
         let d = scratch(name);
         let mut db = Db::create(
             &d,
@@ -2745,7 +2743,6 @@ fn a_merge_under_a_cipher_asks_ahead_for_its_cold_inputs() {
                 seal_bytes: 4 << 20,
                 partition_bytes: None,
                 l0_trigger: 1,
-                merge_read_ahead: plain,
                 merge_read_ahead_cipher: window
                     .unwrap_or(Options::default().merge_read_ahead_cipher),
                 ..base()
@@ -2782,7 +2779,7 @@ fn a_merge_under_a_cipher_asks_ahead_for_its_cold_inputs() {
         ("mergeahead-cold", Some(1 << 20)),
         ("mergeahead-default", None),
     ] {
-        let (dropped, asks, bytes) = build(name, window, 0);
+        let (dropped, asks, bytes) = build(name, window);
         assert!(
             dropped > 6 << 20,
             "{name}: dropped {dropped} bytes of records"
@@ -2792,12 +2789,8 @@ fn a_merge_under_a_cipher_asks_ahead_for_its_cold_inputs() {
             "{name}: cold inputs: {asks} asks of {bytes} bytes"
         );
     }
-    let (_, asks, bytes) = build("mergeahead-off", Some(0), 4 << 20);
-    assert_eq!(
-        (asks, bytes),
-        (0, 0),
-        "the cipher's option off asked, the plain store's set beside it"
-    );
+    let (_, asks, bytes) = build("mergeahead-off", Some(0));
+    assert_eq!((asks, bytes), (0, 0), "the option off asked");
 }
 
 /// The envelopes of a store's segments advised as a plain store's mappings
