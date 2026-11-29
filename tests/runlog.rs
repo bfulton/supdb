@@ -2426,15 +2426,21 @@ fn oracle_child(spec: &str) -> ! {
     let opts = oracle_policy(sync);
     let sync = opts.sync;
     let mut db = Db::create(Path::new(d), opts).unwrap();
+    // The log's fdatasyncs as they were issued and returned, recorded at
+    // the call (`Db::traced_log_syncs`), not from the engine's word for
+    // them.
     if park.is_some() {
-        db.trace_wal_syncs(true);
+        let _ = Db::trace_dir_io(Path::new(d), true);
     }
-    // Whether the log's trace gained an fdatasync of a live file since
-    // `seen`: the last step of every sync that covers every commit before
-    // it (`Db::sync_wal`).
+    // Whether the record gained an fdatasync of a live file since `seen`:
+    // the last step of every sync that covers every commit before it
+    // (`Db::sync_wal`).
     let mut seen = 0usize;
-    let mut synced_live = |db: &Db, lives: &[PathBuf]| -> bool {
-        let t = db.wal_syncs_traced();
+    let mut synced_live = |_: &Db, lives: &[PathBuf]| -> bool {
+        let t: Vec<(PathBuf, Option<u64>)> = Db::traced_log_syncs(Path::new(d))
+            .into_iter()
+            .map(|(p, l)| (p, Some(l)))
+            .collect();
         let new = t[seen.min(t.len())..]
             .iter()
             .any(|(p, l)| l.is_some() && lives.contains(p));
@@ -2549,10 +2555,10 @@ fn oracle_child(spec: &str) -> ! {
         }
         if park == Some(i) {
             // Every log file's length its last fdatasync covered, from the
-            // engine's trace, and then a wait for the kill.
+            // record of the calls, and then a wait for the kill.
             let mut most = std::collections::BTreeMap::<String, u64>::new();
-            for (p, l) in db.wal_syncs_traced() {
-                if let (Some(n), Some(l)) = (p.file_name(), l) {
+            for (p, l) in Db::traced_log_syncs(Path::new(d)) {
+                if let (Some(n), l) = (p.file_name(), l) {
                     let e = most.entry(n.to_string_lossy().into_owned()).or_default();
                     *e = (*e).max(l);
                 }
@@ -2732,8 +2738,8 @@ fn a_torn_store_is_a_prefix_of_what_was_committed() {
         // more of those torn as a machine's crash may tear them, each log
         // file no shorter than the last promise synced it to. Then eight
         // under `EveryN(8)`, torn the same way, whose store is short of
-        // its last commit by eight at most; and four of those torn under
-        // the floor, the self-check, which must see a loss.
+        // its last commit by seven at most; and four of those torn under
+        // the floor, the self-check, one of which at least must see a loss.
         let explicit = (24..42).contains(&round);
         let every8 = round >= 42;
         let below = round >= 50;
@@ -2847,12 +2853,13 @@ fn a_torn_store_is_a_prefix_of_what_was_committed() {
             d.display()
         );
         if every8 {
-            // The policy's bound: a sync by the eighth commit after the
-            // last one, which the writer said with its floor.
+            // The policy's bound: the eighth commit after a sync is a sync
+            // itself, so at most seven stand past the last one, which the
+            // writer, stopped after a commit's every line, said exactly.
             let at = floor_at.unwrap_or_else(|| panic!("{what}: no commit was synced"));
             assert!(
-                last - at <= 8,
-                "{what}: {} commits after the last sync, past the policy's eight",
+                last - at <= 7,
+                "{what}: {} commits after the last sync, past the policy's seven",
                 last - at
             );
         }
@@ -2947,10 +2954,12 @@ fn a_torn_store_is_a_prefix_of_what_was_committed() {
          with a promise, {short} short of their last commit"
     );
     // The rounds torn above their floors lost commits, and none past the
-    // bound; and a tear under the floor is one the oracle sees, which is
-    // what makes a clean round above it mean anything.
+    // bound; and a tear under the floor is one the oracle sees in one of
+    // the four rounds at least -- whether a round's tear takes a synced
+    // commit turns on where its seals fell -- which is what makes a clean
+    // round above it mean anything.
     assert!(
-        lost_most > 0 && lost_most <= 8,
+        lost_most > 0 && lost_most <= 7,
         "the every8 rounds: the most commits a store lost was {lost_most}"
     );
     assert!(

@@ -5894,7 +5894,7 @@ impl Wal {
         // What the log holds is written first: a sync acknowledges every
         // commit before it, wherever the commit left its frames.
         self.spill()?;
-        self.file.plain().sync_data()?;
+        self.file.plain().sync_data_at(&self.path)?;
         self.synced = self.written;
         Ok(())
     }
@@ -37848,7 +37848,7 @@ impl Db {
                             "injected: a loose log file's fdatasync failed",
                         ))
                     } else {
-                        f.sync_data()
+                        f.sync_data_at(&p)
                     };
                     if let Err(e) = r {
                         return Err(self.keep_lost(e));
@@ -45424,6 +45424,22 @@ impl Db {
     #[doc(hidden)]
     pub fn trace_slot_descriptors(dir: &Path) -> Vec<(&'static str, PathBuf, i32, u64)> {
         vault::traced_descriptors(dir)
+    }
+
+    /// A test's: beside the record `trace_dir_io` keeps for `dir`, every
+    /// fdatasync of the store's log files -- the live file's and a loose
+    /// one's -- that returned, recorded where it was issued, after the call
+    /// and not from the engine's bookkeeping, with the bytes the file held
+    /// as it was issued, in order.
+    #[doc(hidden)]
+    pub fn traced_log_syncs(dir: &Path) -> Vec<(PathBuf, u64)> {
+        // Beside the descriptors, under the call's own name, the length
+        // where an offset would be (`vault::note_synced`).
+        Db::trace_slot_descriptors(dir)
+            .into_iter()
+            .filter(|r| r.0 == "fdatasync")
+            .map(|r| (r.1, r.3))
+            .collect()
     }
 
     /// A test's: the files the open that made this store fsynced, the

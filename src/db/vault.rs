@@ -2811,6 +2811,22 @@ impl Plain<'_> {
         self.0.sync_data()
     }
 
+    /// `sync_data` of the file at `path`, recorded where the trace is on
+    /// (`trace_io`, `note_synced`) once the fdatasync has returned, with
+    /// the bytes the file held as it was issued, which is what it covers:
+    /// a test's record of the calls, not of the engine's word for them.
+    #[inline]
+    pub(crate) fn sync_data_at(&self, path: &Path) -> Result<()> {
+        let len = tracing()
+            .then(|| self.0.metadata().map(|m| m.len()).ok())
+            .flatten();
+        self.0.sync_data()?;
+        if let Some(len) = len {
+            note_synced(path, len);
+        }
+        Ok(())
+    }
+
     /// `File::start_writeback`.
     #[inline]
     pub(crate) fn start_writeback(&self, at: u64, len: u64) {
@@ -2927,6 +2943,18 @@ impl File {
             Kept::Os(f) => f.sync_data(),
             Kept::Ext(x) => x.sync(),
         }
+    }
+
+    /// `sync_data` of the file at `path`, recorded as `Plain::sync_data_at`
+    /// records it.
+    #[inline]
+    pub(crate) fn sync_data_at(&self, path: &Path) -> Result<()> {
+        let len = tracing().then(|| self.len().ok()).flatten();
+        self.sync_data()?;
+        if let Some(len) = len {
+            note_synced(path, len);
+        }
+        Ok(())
     }
 
     /// `File::sync_all`.
@@ -4087,6 +4115,30 @@ pub(crate) fn traced_descriptors(dir: &Path) -> Vec<(&'static str, PathBuf, i32,
         .find(|r| r.0 == dir)
         .map(|r| r.2.clone())
         .unwrap_or_default()
+}
+
+/// Whether the trace is on for any directory (`trace_io`): one load.
+#[inline]
+fn tracing() -> bool {
+    IO_SEAMS.load(Ordering::Relaxed) & SEAM_TRACE != 0
+}
+
+/// A test's: an fdatasync of the file at `path` that returned, covering
+/// `len` bytes, recorded beside the trace as `note_file` records a
+/// descriptor -- `fdatasync`, the path, no descriptor, and the length in
+/// the offset's place -- and in the trace itself.
+#[cold]
+fn note_synced(path: &Path, len: u64) {
+    let path = real(path);
+    io_trace("fdatasync", &path);
+    for r in IO_TRACE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter_mut()
+        .filter(|r| path.starts_with(&r.0))
+    {
+        r.2.push(("fdatasync", path.clone(), -1, len));
+    }
 }
 
 fn io_trace(what: &'static str, path: &Path) {
