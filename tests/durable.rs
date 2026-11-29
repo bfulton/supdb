@@ -15869,6 +15869,26 @@ fn forged_anchors_in_a_torn_value_do_not_refuse_the_store() {
 // covered, and of the rest a prefix in commit order.
 // ---------------------------------------------------------------------
 
+/// Every file of a running store by name with its bytes, as `files_of`, but
+/// a file removed between the listing and its read is one the store no
+/// longer had at the read: a retired log's removal is not held by a pause
+/// of the segment work.
+fn files_now(d: &Path) -> BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(d)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            match std::fs::read(e.path()) {
+                Ok(b) => Some((name, b)),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => panic!("{name}: {err}"),
+            }
+        })
+        .collect()
+}
+
 /// The page a power cut keeps or loses whole: the filesystem's block,
 /// within which the device may still tear at a sector.
 const CUT_PAGE: usize = 4096;
@@ -15902,6 +15922,11 @@ struct LogCut<'a> {
     snaps: Vec<Option<&'a [u8]>>,
     durable: usize,
     chained_after: bool,
+    /// The kind byte as it stood before the step's syncs, where the cut
+    /// is before them and the step's `sync_wal` rewrote it chained (after
+    /// syncing the files before it): the rewrite is not on the device
+    /// while those syncs are not.
+    kind_before: Option<Vec<u8>>,
 }
 
 impl LogCut<'_> {
@@ -15975,6 +16000,15 @@ impl LogCut<'_> {
         if file.is_empty() && self.durable == 0 && self.snaps.first() == Some(&None) {
             return None;
         }
+        // What `chain` rewrites: the kind byte, and under a cipher the key
+        // wrapped as of it, which follows it to the sealed header's end.
+        if let Some(k) = &self.kind_before {
+            if file.len() >= 7 + k.len()
+                && (file.starts_with(b"SUPDBWL") || file.starts_with(b"SUPDBWE"))
+            {
+                file[7..7 + k.len()].copy_from_slice(k);
+            }
+        }
         Some(file)
     }
 }
@@ -16003,9 +16037,10 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
         recycle_wal: true,
         ..base
     };
-    let steps: u32 = 48;
-    let resume_at = 24;
-    let size = |i: u32| [3u32, 1, 40, 7, 120, 2, 15][(i % 7) as usize];
+    let steps: u32 = 64;
+    let resume_at = 32;
+    // Commits of one key to 360: the largest spans three pages.
+    let size = |i: u32| [9u32, 3, 120, 21, 360, 6, 45][(i % 7) as usize];
     let batches: Vec<(char, u32)> = (0..steps)
         .map(|i| (char::from_u32(0x100 + i).unwrap(), size(i)))
         .collect();
@@ -16024,14 +16059,25 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
         if i32_ == resume_at {
             pages_laid += db.wal_held().pages;
             life_before.extend(db.wal_syncs_traced());
-            db.crash();
+            // A kill: the files as the page cache holds them, the store
+            // dropped (a store under a cipher is one open a process), and
+            // the copy opened in its place.
+            let killed_at = d.with_extension("killed");
+            let _ = std::fs::remove_dir_all(&killed_at);
+            copy_live(&db, &d, &killed_at);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+            copy_files(&killed_at, &d);
+            let _ = std::fs::remove_dir_all(&killed_at);
             db = Db::open(&d, opts.clone()).unwrap();
             db.trace_wal_syncs(true);
         }
         put_batch(&mut db, b, n);
+        // `EveryN` counts the commits since the store opened.
+        let since_open = if i32_ >= resume_at { i32_ - resume_at } else { i32_ };
         match policy {
             CutPolicy::Always => ack = i + 1,
-            CutPolicy::EveryN(k) if (i32_ + 1) % k == 0 => ack = i + 1,
+            CutPolicy::EveryN(k) if (since_open + 1) % k == 0 => ack = i + 1,
             CutPolicy::Explicit(k) if (i32_ + 1) % k == 0 => {
                 db.sync().unwrap();
                 ack = i + 1;
@@ -16039,7 +16085,7 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
             _ => {}
         }
         let paused = db.pause_segment_work();
-        snaps.push(files_of(&d));
+        snaps.push(files_now(&d));
         drop(paused);
         let mut t = life_before.clone();
         t.extend(db.wal_syncs_traced());
@@ -16048,14 +16094,21 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
     }
     pages_laid += db.wal_held().pages;
     drop(db);
-    assert!(pages_laid > 0, "{tag}: premise: the log laid page headers");
+    assert!(
+        pages_laid > 0 || std::env::var_os("SUPDB_WAL_UNPAGED").is_some(),
+        "{tag}: premise: the log laid page headers"
+    );
     let mut draw = Draw(seed | 1);
-    let (mut states, mut enumerated, mut drawn) = (0u64, 0u64, 0u64);
-    // A cut inside step `c`: its writes in the page cache (snapshot c),
-    // the syncs that returned before it (trace c - 1).
-    for c in 1..snaps.len() {
+    let (mut states, mut enumerated, mut drawn, mut tore) = (0u64, 0u64, 0u64, 0u64);
+    // Two cuts in each step `c`, its writes in the page cache (snapshot c).
+    // Before its first sync: the syncs that returned before the step
+    // (trace c - 1), and none of the files the step began, since a step
+    // begins a file only after its commit's sync (a rotation's, a seal's)
+    // and the file's header names what that sync covered. After its last
+    // sync: the step's syncs too (trace c), every file the snapshot holds.
+    for (c, after) in (1..snaps.len()).flat_map(|c| [(c, false), (c, true)]) {
         let now = &snaps[c];
-        let synced_by = &traces[c - 1];
+        let synced_by = if after { &traces[c] } else { &traces[c - 1] };
         let names: Vec<String> = now
             .keys()
             .chain(snaps[c - 1].keys())
@@ -16093,17 +16146,38 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
             let s0 = if durable == 0 {
                 0
             } else {
-                (0..c).find(|&s| of_name(&traces[s])).unwrap_or(0)
+                (0..=c).find(|&s| of_name(&traces[s])).unwrap_or(0)
             };
-            let snaps_of: Vec<Option<&[u8]>> = (s0..=c)
-                .map(|s| snaps[s].get(name).map(|b| b.as_slice()))
-                .collect();
+            let begun_here = !after && !snaps[c - 1].contains_key(name);
+            let snaps_of: Vec<Option<&[u8]>> = if begun_here {
+                vec![None]
+            } else {
+                (s0..=c)
+                    .map(|s| snaps[s].get(name).map(|b| b.as_slice()))
+                    .collect()
+            };
+            // Before the step's syncs, a kind its `sync_wal` rewrote is as
+            // it stood: the step's own trace names the rewrite (`None`).
+            let rewritten_here = !after
+                && traces[c][traces[c - 1].len()..].iter().any(|(p, ev)| {
+                    ev.is_none()
+                        && p.file_name().map(|f| f.to_string_lossy() == name.as_str()) == Some(true)
+                });
+            let kind_before = rewritten_here
+                .then(|| {
+                    snaps[c - 1].get(name).and_then(|b| {
+                        let end = if b.starts_with(b"SUPDBWE") { 76 } else { 8 };
+                        b.get(7..end).map(<[u8]>::to_vec)
+                    })
+                })
+                .flatten();
             cuts.push((
                 name.clone(),
                 LogCut {
                     snaps: snaps_of,
                     durable: durable as usize,
                     chained_after,
+                    kind_before,
                 },
             ));
         }
@@ -16117,30 +16191,53 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
         // a torn page in each drawn state.
         let enumerate = space <= 64.0;
         let n_states = if enumerate { space as usize } else { 48 };
-        for k in 0..n_states {
+        // And every cut's torn pages: in each file, the last page with two
+        // versions or more, its newest version torn at each sector against
+        // zeroes and against its oldest, every other page its newest.
+        let mut torn: Vec<(usize, usize, usize, usize)> = Vec::new();
+        for (j, f) in pages.iter().enumerate() {
+            if let Some(p) = (0..f.len()).rev().find(|&p| f[p].len() > 2) {
+                for k in 1..CUT_PAGE / CUT_SECTOR {
+                    for other in [0, 1] {
+                        torn.push((j, p, k, other));
+                    }
+                }
+            }
+        }
+        for k in 0..n_states + torn.len() {
             let mut picks: Vec<Vec<usize>> = Vec::new();
             let mut tears: Vec<Option<(usize, usize, usize)>> = Vec::new();
             let mut rest = k;
-            for f in &pages {
+            for (j, f) in pages.iter().enumerate() {
                 let mut pick = Vec::new();
                 for versions in f {
-                    if enumerate {
+                    if k >= n_states {
+                        pick.push(versions.len() - 1);
+                    } else if enumerate {
                         pick.push(rest % versions.len());
                         rest /= versions.len();
                     } else {
                         pick.push(draw.below(versions.len()));
                     }
                 }
-                let tear = (!enumerate && !f.is_empty()).then(|| {
-                    let p = draw.below(f.len());
-                    (p, 1 + draw.below(CUT_PAGE / CUT_SECTOR - 1), draw.below(f[p].len()))
-                });
+                let tear = if k >= n_states {
+                    let (tj, tp, tk, other) = torn[k - n_states];
+                    (tj == j).then_some((tp, tk, other))
+                } else {
+                    (!enumerate && !f.is_empty()).then(|| {
+                        let p = draw.below(f.len());
+                        (p, 1 + draw.below(CUT_PAGE / CUT_SECTOR - 1), draw.below(f[p].len()))
+                    })
+                };
                 picks.push(pick);
                 tears.push(tear);
             }
             let _ = std::fs::remove_dir_all(&crash);
             std::fs::create_dir_all(&crash).unwrap();
-            for (name, bytes) in now.iter().filter(|(n, _)| !n.starts_with("wal-")) {
+            // The store's other files as they stood at the cut: before the
+            // step's syncs, as the step before left them.
+            let others = if after { now } else { &snaps[c - 1] };
+            for (name, bytes) in others.iter().filter(|(n, _)| !n.starts_with("wal-")) {
                 std::fs::write(crash.join(name), bytes).unwrap();
             }
             for (j, (name, cut)) in cuts.iter().enumerate() {
@@ -16149,17 +16246,45 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
                 }
             }
             let what = format!(
-                "{tag}: cut in step {c}, state {k} ({}), seed {seed:#x}",
-                if enumerate { "enumerated" } else { "drawn" }
+                "{tag}: cut {} step {c}'s syncs, state {k} ({}), seed {seed:#x}",
+                if after { "after" } else { "before" },
+                if k >= n_states {
+                    "torn"
+                } else if enumerate {
+                    "enumerated"
+                } else {
+                    "drawn"
+                }
             );
-            let db = Db::open(&crash, opts.clone())
-                .unwrap_or_else(|e| panic!("{what}: an honest power cut refused: {e}"));
-            every_key_of(&db, &batches[..acked[c - 1]], &what);
+            let db = match Db::open(&crash, opts.clone()) {
+                Ok(db) => db,
+                Err(e) => {
+                    let kept = crash.with_extension("failed");
+                    let _ = std::fs::remove_dir_all(&kept);
+                    copy_files(&crash, &kept);
+                    for (j, (name, cut)) in cuts.iter().enumerate() {
+                        eprintln!(
+                            "  {name}: durable {} chained_after {} snaps {:?} pick {:?} tear {:?}",
+                            cut.durable,
+                            cut.chained_after,
+                            cut.snaps.iter().map(|b| b.map(|b| b.len())).collect::<Vec<_>>(),
+                            picks[j],
+                            tears[j]
+                        );
+                    }
+                    eprintln!("  traced to the cut: {synced_by:?}");
+                    panic!("{what}: an honest power cut refused: {e}; the state kept in {kept:?}");
+                }
+            };
+            let ack = if after { acked[c] } else { acked[c - 1] };
+            every_key_of(&db, &batches[..ack], &what);
             let shown = a_prefix_of(&db, &batches[..=c], &what);
-            assert!(shown >= acked[c - 1], "{what}: {shown} batches of {} acknowledged", acked[c - 1]);
+            assert!(shown >= ack, "{what}: {shown} batches of {ack} acknowledged");
             drop(db);
             states += 1;
-            if enumerate {
+            if k >= n_states {
+                tore += 1;
+            } else if enumerate {
                 enumerated += 1;
             } else {
                 drawn += 1;
@@ -16168,8 +16293,8 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
     }
     eprintln!(
         "cutmatrix {tag}: {states} states over {} cuts, {enumerated} enumerated, {drawn} drawn \
-         (seed {seed:#x}), {pages_laid} page headers laid",
-        snaps.len() - 1
+         (seed {seed:#x}), {tore} torn at a sector, {pages_laid} page headers laid",
+        2 * (snaps.len() - 1)
     );
     let _ = std::fs::remove_dir_all(&d);
     let _ = std::fs::remove_dir_all(&crash);
