@@ -1347,8 +1347,46 @@ fn a_failed_sync_of_the_tables_description_lists_nothing_it_was_for() {
     for k in model.keys().step_by(7) {
         assert!(value(&db, k).is_some());
     }
-    let listed = db.one_counts().unwrap().listed;
-    wait_for("the table's sync, failed", || !db.one_sync_fault_pending());
+    // What the store's forms did, for a failure to say: a build that
+    // failed, was declined or synced its own file leaves nothing riding.
+    let forms = |db: &Db| {
+        let z = db.zpage_counts();
+        format!(
+            "forms: builds {} failed {} orphaned {} synced {} attached {}, declined small {} \
+             block-backed {} oversize {} incompressible {} unplaceable {}",
+            z.builds,
+            z.build_failed,
+            z.build_orphaned,
+            z.build_synced,
+            z.attached,
+            z.declined_small,
+            z.declined_block_backed,
+            z.declined_oversize,
+            z.declined_incompressible,
+            z.declined_unplaceable
+        )
+    };
+    // Premise, at the fixture: the form files are built, and the table
+    // holds files no manifest lists. They stay unlisted while the fault
+    // stands, whenever the failed sync comes.
+    let before = db.one_counts().unwrap();
+    assert!(
+        db.zpage_counts().builds > 0 && before.files > before.listed,
+        "premise: form files built and not yet listed: {before:?}, {}",
+        forms(&db)
+    );
+    let listed = before.listed;
+    let t = std::time::Instant::now();
+    while db.one_sync_fault_pending() {
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(60),
+            "waited a minute for the table's sync, failed: {:?}, in flight {:?}, {}",
+            db.one_counts(),
+            db.in_flight(),
+            forms(&db)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
     // The segment work takes a pause at the head of its loop alone, so a
     // pause it answers is past the look that took the failure, whatever
     // that look would have published.
