@@ -1418,8 +1418,9 @@ fn a_recycled_log_under_a_cipher_holds_what_was_committed_and_no_more() {
     // A crash at a rotation, as it leaves the directory: the spare under
     // the next log's name, and its new header not on the device, so the
     // header there is its last life's, a key wrapped for another file.
-    // A store that recycles reads that as a log with nothing in it; one
-    // that does not has no such file to meet and refuses it.
+    // That reads as a log with nothing in it, whatever the open's own
+    // policy: a store opened with recycling off after one that recycled
+    // meets the state the recycling left.
     let live: u64 = names(&dir)
         .iter()
         .filter_map(|n| n.strip_prefix("wal-")?.parse().ok())
@@ -1432,21 +1433,40 @@ fn a_recycled_log_under_a_cipher_holds_what_was_committed_and_no_more() {
     let next = dir.join(format!("wal-{:08}", live + 1));
     std::fs::rename(dir.join(&spare_name), &next).unwrap();
     let kept = std::fs::read(&next).unwrap();
-    let refused = Db::open(
-        &dir,
-        Options {
-            recycle_wal: false,
-            ..opts()
-        },
-    )
-    .err()
-    .expect("a log under another file's key, in a store that recycles none");
+    // The premise: what stands under the next log's name is a sealed log's
+    // header of a kind, a key wrapped for another file.
     assert!(
-        refused.to_string().contains("not this store's log"),
-        "{refused}"
+        kept.starts_with(b"SUPDBWE") && matches!(kept.get(7), Some(4..=6)),
+        "{:?}",
+        &kept[..8.min(kept.len())]
     );
+    let crashed = snapshot(&dir);
+    let unrecycled = || Options {
+        recycle_wal: false,
+        ..opts()
+    };
+    {
+        let mut db = Db::open(&dir, unrecycled())
+            .unwrap_or_else(|e| panic!("a crash at a rotation, opened recycling nothing: {e}"));
+        holds_model(
+            &db,
+            &model,
+            "after the crash at a rotation, opened recycling nothing",
+        );
+        db.append(b"new-u", b"U");
+        db.commit().unwrap();
+        drop(db);
+        let db = Db::open(&dir, unrecycled()).unwrap();
+        let mut with_u = model.clone();
+        with_u
+            .entry(b"new-u".to_vec())
+            .or_default()
+            .push(b"U".to_vec());
+        holds_model(&db, &with_u, "and after a commit there, recycling nothing");
+    }
+    restore(&dir, &crashed);
     // And a file there that is no sealed log's at all is nobody's last
-    // life: refused by a store that recycles too.
+    // life: refused.
     let mut strange = kept.clone();
     strange[0] ^= 0x55;
     std::fs::write(&next, &strange).unwrap();
@@ -3070,6 +3090,368 @@ fn a_refused_second_open_leaves_the_markers_temp_name_and_the_open_after_clears_
     assert_eq!(db.count(b"k").unwrap(), 1);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A segment and the two files kept beside it are under one key, and each
+/// envelope is bound to its kind and its token: put under another's name,
+/// a file fails its first tag, where it would otherwise have been handed to
+/// a reader of the other kind to make what it could of. The ordered index,
+/// or another segment, in a segment's place: refused. A segment in its
+/// index's: the index, a file derived from its segment, fails at its open
+/// and is made again from the segment, and the store reads as itself.
+#[test]
+fn a_file_in_another_kinds_place_fails_its_check() {
+    let _one = one_at_a_time();
+    let dir = scratch("kinds");
+    let opts = || common::files(under(5));
+    {
+        let mut db = Db::create(&dir, opts()).unwrap();
+        fill(&mut db, 6000);
+    }
+    let pristine = snapshot(&dir);
+    let fence: String = KEY_MARK.bytes().map(|b| format!("{b:02x}")).collect();
+    let ord = names(&dir)
+        .into_iter()
+        .find(|n| n.starts_with("x-") && n.ends_with(".o"))
+        .expect("an ordered index beside a segment");
+    let seg = ord.trim_end_matches(".o").to_string();
+    let other = names(&dir)
+        .into_iter()
+        .find(|n| n.starts_with("x-") && !n.contains('.') && *n != seg)
+        .expect("another segment");
+    restore(&dir, &pristine);
+    std::fs::copy(dir.join(&seg), dir.join(&ord)).unwrap();
+    holds(&Db::open(&dir, opts()).unwrap(), 6000);
+    for (from, to) in [(&ord, &seg), (&other, &seg)] {
+        restore(&dir, &pristine);
+        std::fs::copy(dir.join(from), dir.join(to)).unwrap();
+        let e = match Db::open(&dir, opts()) {
+            Err(e) => e.to_string(),
+            Ok(db) => {
+                let r = read_digest(&db).map(|_| ());
+                let c = db.cipher_counts().unwrap();
+                match r {
+                    Err(e) => format!("{e} ({c:?})"),
+                    Ok(()) => format!("read whole ({c:?})"),
+                }
+            }
+        };
+        assert!(
+            e.contains("failed its check"),
+            "{from} under {to}'s name: {e}"
+        );
+        // And the message names the file as the directory does, not by the
+        // engine's name for it, which carries its fences.
+        assert!(!e.contains(&fence), "a fence in the refusal: {e}");
+    }
+    restore(&dir, &pristine);
+    holds(&Db::open(&dir, opts()).unwrap(), 6000);
+}
+
+/// The newest log file's header changed, a byte at a time: its name, its
+/// kind, the id it says it was written for, and its wrapped key, which is
+/// bound to that id and that kind. Each is refused by name, the directory
+/// as found: read as the kind it says, a gap at the file's start would
+/// mean what it does not, and read as nobody's, the file's acknowledged
+/// commits would be dropped. A header the store wrote for another file
+/// reads as a log with nothing in it, the state a crash at a rotation
+/// leaves (`a_recycled_log_under_a_cipher_holds_what_was_committed_and_no_more`).
+#[test]
+fn a_changed_byte_in_a_logs_header_is_refused() {
+    let _one = one_at_a_time();
+    let dir = scratch("loghead");
+    let history = with_a_history(&dir, 7);
+    let pristine = snapshot(&dir);
+    let (log, bytes) = pristine
+        .iter()
+        .rfind(|(n, _)| n.starts_with("wal-"))
+        .expect("a log");
+    let id: u64 = log[4..].parse().unwrap();
+    // The premise: a sealed log of the chained kind, written for this
+    // file, holding records behind its header.
+    const HEAD: usize = 76;
+    assert!(
+        bytes.starts_with(b"SUPDBWE")
+            && bytes[7] == 4
+            && bytes[8..16] == id.to_le_bytes()
+            && bytes.len() > HEAD,
+        "{log}: {:?}",
+        &bytes[..16.min(bytes.len())]
+    );
+    let refused = |bad: &[u8], words: &str, what: &str| {
+        restore(&dir, &pristine);
+        std::fs::write(dir.join(log), bad).unwrap();
+        let before = snapshot(&dir);
+        let e = match Db::open(&dir, tiny(7)) {
+            Ok(db) => panic!("{what}: opened, as {}", digest_of(&db)),
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains(words), "{what}: refused as {e}");
+        assert!(
+            snapshot(&dir) == before,
+            "{what}: the directory was changed"
+        );
+    };
+    let changed = "does not open under the store's key as what it says";
+    for at in 0..7 {
+        let mut bad = bytes.clone();
+        bad[at] ^= 0x01;
+        refused(
+            &bad,
+            "not this store's log",
+            &format!("byte {at} of the name"),
+        );
+    }
+    for kind in [5u8, 6] {
+        let mut bad = bytes.clone();
+        bad[7] = kind;
+        refused(&bad, changed, &format!("kind {kind}"));
+    }
+    for kind in [0u8, 3, 7, 0x44, 0xff] {
+        let mut bad = bytes.clone();
+        bad[7] = kind;
+        refused(&bad, "not this store's log", &format!("byte 7 as {kind}"));
+    }
+    for at in 8..HEAD {
+        for bit in [0x01u8, 0x80] {
+            let mut bad = bytes.clone();
+            bad[at] ^= bit;
+            refused(&bad, changed, &format!("byte {at} bit {bit:#x}"));
+        }
+    }
+    restore(&dir, &pristine);
+    assert_eq!(
+        digest_of(&Db::open(&dir, tiny(7)).unwrap()),
+        *history.last().unwrap()
+    );
+}
+
+/// A store whose marker names a layout of another version, before this
+/// one's or to come, is refused by the open by its version, the directory
+/// byte for byte as found; and so is one whose reserved word is not zeroes.
+#[test]
+fn a_marker_of_another_layout_is_refused_by_the_open() {
+    let _one = one_at_a_time();
+    let dir = scratch("marker-version");
+    {
+        let mut db = Db::create(&dir, under(8)).unwrap();
+        fill(&mut db, 2000);
+    }
+    let marker = dir.join("supdb.cipher");
+    let good = std::fs::read(&marker).unwrap();
+    assert_eq!(
+        u32::from_le_bytes(good[8..12].try_into().unwrap()),
+        2,
+        "the premise"
+    );
+    let mut cases: Vec<(Vec<u8>, String)> = [1u32, 3]
+        .into_iter()
+        .map(|version| {
+            let mut bad = good.clone();
+            bad[8..12].copy_from_slice(&version.to_le_bytes());
+            (bad, format!("of version {version}"))
+        })
+        .collect();
+    let mut reserved = good.clone();
+    reserved[12] = 1;
+    cases.push((reserved, "reserved word".to_string()));
+    for (bad, words) in cases {
+        std::fs::write(&marker, &bad).unwrap();
+        let before = snapshot(&dir);
+        let e = Db::open(&dir, under(8)).err().expect("opened").to_string();
+        assert!(e.contains(&words), "refused as {e}");
+        assert!(
+            snapshot(&dir) == before,
+            "{words}: the directory was changed"
+        );
+    }
+    std::fs::write(&marker, &good).unwrap();
+    holds(&Db::open(&dir, under(8)).unwrap(), 2000);
+}
+
+/// A log file begun while the file before it held commits no sync had
+/// covered is sealed as loose, its key wrapped as of that kind, and the
+/// first sync by policy chains it: the header written again whole from the
+/// kind on, one write inside its first sector, the key wrapped as of the
+/// chained kind. A power loss before that sync leaves either header over
+/// the file's records, and each opens as itself, every commit there. Its
+/// kind byte changed by hand from loose to chained, the key still wrapped
+/// as of loose, is refused: it would turn a gap at the file's start from
+/// where the log ends into a record lost, and the reverse the other way.
+#[test]
+fn a_loose_log_chained_in_place_opens_either_side_of_the_write() {
+    let _one = one_at_a_time();
+    let dir = scratch("loose-chained");
+    let opts = || Options {
+        sync: supdb::SyncPolicy::EveryN(1_000_000),
+        seal_bytes: 16 << 10,
+        l0_trigger: 1000,
+        ..under(10)
+    };
+    let mut model = BTreeMap::new();
+    let mut db = Db::create(&dir, opts()).unwrap();
+    for c in 0..120u32 {
+        for j in 0..6 {
+            let i = (c * 31 + j * 7) % 400;
+            db.put(&k(i), &v(i, c));
+            model.insert(k(i), v(i, c));
+        }
+        db.commit().unwrap();
+    }
+    let want = digest_of_model(&model);
+    // The files the policy left loose, before the sync that chains them:
+    // read with the segment work paused, which retires files beside.
+    let paused = db.pause_segment_work();
+    let listed = snapshot(&dir);
+    drop(paused);
+    let loose: Vec<(String, Vec<u8>)> = listed
+        .into_iter()
+        .filter(|(n, b)| n.starts_with("wal-") && b.starts_with(b"SUPDBWE") && b.get(7) == Some(&5))
+        .collect();
+    assert!(!loose.is_empty(), "the premise, a loose sealed log");
+    db.sync().unwrap();
+    drop(db);
+    let synced = snapshot(&dir);
+    assert_eq!(
+        digest_of(&Db::open(&dir, opts()).unwrap()),
+        want,
+        "the control"
+    );
+    // The sync chains the live file; a loose file before it that waits to
+    // retire is left as it is, and a file that retired is gone.
+    let newest = loose.iter().map(|(n, _)| n.clone()).max().unwrap();
+    let kept: Vec<_> = loose
+        .iter()
+        .filter_map(|(n, b)| Some((n, b, &synced.iter().find(|(m, _)| m == n)?.1)))
+        .filter(|(_, _, after)| after[7] == 4)
+        .collect();
+    assert!(
+        kept.iter().any(|(n, _, _)| **n == newest),
+        "the premise, the newest loose file {newest} chained by the sync: {:?}",
+        synced
+            .iter()
+            .filter(|(n, _)| n.starts_with("wal-"))
+            .map(|(n, b)| (n, b.get(7)))
+            .collect::<Vec<_>>()
+    );
+    for (name, before, after) in kept {
+        assert_eq!(after[8..16], before[8..16], "{name}: the id");
+        assert_ne!(
+            after[16..76],
+            before[16..76],
+            "{name}: the key wrapped again"
+        );
+        // The device before the header's write reaches it, and after.
+        for (head, what) in [
+            (&before[..76], "the loose header"),
+            (&after[..76], "the chained"),
+        ] {
+            restore(&dir, &synced);
+            let mut file = after.clone();
+            file[..76].copy_from_slice(head);
+            std::fs::write(dir.join(name), &file).unwrap();
+            let db = Db::open(&dir, opts()).unwrap_or_else(|e| panic!("{name}, {what}: {e}"));
+            assert_eq!(digest_of(&db), want, "{name}, {what}");
+        }
+        // The kind byte alone changed, as a byte written in place would.
+        restore(&dir, &synced);
+        let mut file = after.clone();
+        file[..76].copy_from_slice(&before[..76]);
+        file[7] = 4;
+        std::fs::write(dir.join(name), &file).unwrap();
+        let e = Db::open(&dir, opts())
+            .err()
+            .expect("a kind byte alone changed")
+            .to_string();
+        assert!(e.contains("does not open under the store's key"), "{e}");
+    }
+}
+
+/// A log file the store retired, put back from a copy taken before the
+/// store ran on from a cut of it, holds records past what the slot covers,
+/// written in another history: its tail and the live log's would be
+/// spliced into a state the store never held, the live log's records at
+/// the sequences the old tail took skipped. No log the store writes holds
+/// a sequence twice past the slot, so the open refuses one that does, the
+/// directory as found. And a file the slot retired that a crash left in
+/// place, all of it covered, opens.
+#[test]
+fn a_retired_log_put_back_from_another_history_is_refused() {
+    let _one = one_at_a_time();
+    let dir = scratch("splice");
+    let opts = || Options {
+        recycle_wal: false,
+        seal_rotates_wal: true,
+        ..under(12)
+    };
+    let batch = |db: &mut Db, tag: u32, n: u32| {
+        for i in 0..n {
+            db.put(&k(i), &v(i, tag));
+        }
+        db.commit().unwrap();
+    };
+    let wals = |dir: &Path| -> Vec<String> {
+        let mut w: Vec<String> = names(dir)
+            .into_iter()
+            .filter(|n| n.starts_with("wal-"))
+            .collect();
+        w.sort();
+        w
+    };
+    let mut db = Db::create(&dir, opts()).unwrap();
+    batch(&mut db, 1, 10);
+    let first = wals(&dir).last().cloned().expect("a log");
+    let cut = std::fs::read(dir.join(&first)).unwrap();
+    batch(&mut db, 2, 50);
+    let whole = std::fs::read(dir.join(&first)).unwrap();
+    assert!(whole.len() > cut.len(), "the premise: B is in the file");
+    drop(db);
+    // The file cut at A's end: the store opens as A, runs on, retires it.
+    std::fs::write(dir.join(&first), &cut).unwrap();
+    let mut db = Db::open(&dir, opts()).unwrap();
+    batch(&mut db, 3, 5);
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert!(
+        !wals(&dir).contains(&first),
+        "the premise: {first} retired, {:?}",
+        wals(&dir)
+    );
+    batch(&mut db, 4, 5);
+    drop(db);
+    let ran_on = snapshot(&dir);
+    // An honest crash's leftover: the retired file, cut as the store read
+    // it, all of it covered by the slot. It opens as the store.
+    std::fs::write(dir.join(&first), &cut).unwrap();
+    {
+        let db = Db::open(&dir, opts()).unwrap();
+        let mut got = Vec::new();
+        db.read_all(&k(0), vf(&mut |x| got.push(x.to_vec())))
+            .unwrap();
+        assert_eq!(got.last(), Some(&v(0, 4)), "a covered file left in place");
+    }
+    // The copy from before the cut put back.
+    restore(&dir, &ran_on);
+    std::fs::write(dir.join(&first), &whole).unwrap();
+    let before = snapshot(&dir);
+    let e = match Db::open(&dir, opts()) {
+        Ok(db) => {
+            let at = |i: u32| {
+                let mut got = Vec::new();
+                db.read_all(&k(i), vf(&mut |x| got.push(x.to_vec())))
+                    .unwrap();
+                got.last().cloned()
+            };
+            panic!(
+                "opened as a splice: key 0 {:?}, key 20 {:?}",
+                at(0).map(|x| String::from_utf8_lossy(&x).into_owned()),
+                at(20).map(|x| String::from_utf8_lossy(&x).into_owned())
+            )
+        }
+        Err(e) => e.to_string(),
+    };
+    assert!(e.contains("the log holds two histories"), "refused as {e}");
+    assert!(snapshot(&dir) == before, "the directory was changed");
 }
 
 /// A checkpoint of a store under a cipher is refused, by its words and

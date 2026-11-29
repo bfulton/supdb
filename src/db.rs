@@ -4819,10 +4819,13 @@ const WAL_AHEAD_COMMIT: u64 = 32 << 10;
 /// it does a loose file's.
 const WAL_HEAD: &[u8; 7] = b"SUPDBWL";
 /// The name of a log under a cipher, with the kind byte after it as after
-/// the plain name and the file's wrapped key after that: a log of either
-/// sort is refused by name where the other is expected.
+/// the plain name, then in the clear the id of the file the header was
+/// written for, and the file's key wrapped as of that id and that kind: a
+/// log of either sort is refused by name where the other is expected.
 const WAL_HEAD_SEALED: &[u8; 7] = b"SUPDBWE";
-const WAL_SEALED_LEN: usize = WAL_MAGIC.len() + vault::WRAPPED;
+/// Where a sealed header's id lies, and its wrapped key after it.
+const WAL_SEALED_ID: usize = WAL_MAGIC.len();
+const WAL_SEALED_LEN: usize = WAL_SEALED_ID + 8 + vault::WRAPPED;
 const WAL_CHAINED: u8 = 4;
 const WAL_LOOSE: u8 = 5;
 const WAL_LOOSE_RUN: u8 = 6;
@@ -4945,6 +4948,23 @@ fn wal_seed(id: u64) -> u32 {
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     (z ^ (z >> 31)) as u32
 }
+/// What a sealed log's header holds (`Wal::sealed`), `C` the file's
+/// cipher.
+enum Sealed<C> {
+    /// A header a power loss tore before its first barrier: a log with
+    /// nothing in it.
+    Torn,
+    /// The file's cipher and its kind.
+    Open(C, u8),
+    /// The header of another file of the store's, which an open reads as
+    /// a log with nothing in it.
+    Another,
+}
+
+fn not_this_log() -> std::io::Error {
+    err("not this store's log: the header is not a sealed log's, or was changed")
+}
+
 /// Frame kinds. A batch is the frames between commit frames, and replay
 /// applies a batch only once its commit frame has been read intact.
 const WAL_PUT: u8 = 0;
@@ -5138,40 +5158,55 @@ impl Wal {
     }
 
     /// The header a file begun now takes, and under a cipher the file's
-    /// own: the plain header, or the sealed name, the kind, and a key drawn
-    /// for this file and wrapped under the store's.
+    /// own: the plain header, or the sealed name, the kind, the file's id,
+    /// and a key drawn for this file and wrapped under the store's.
     fn begin(path: &Path, id: u64, kind: u8) -> Result<(Option<vault::LogCipher>, Vec<u8>)> {
         let Some(v) = path.parent().and_then(vault::under) else {
             return Ok((None, wal_header(kind).to_vec()));
         };
-        let (enc, wrapped) = v.log_begin(id)?;
+        let (enc, wrapped) = v.log_begin(id, kind, WAL_CHAINED)?;
         let mut head = Vec::with_capacity(WAL_SEALED_LEN);
         head.extend_from_slice(WAL_HEAD_SEALED);
         head.push(kind);
+        head.extend_from_slice(&id.to_le_bytes());
         head.extend_from_slice(&wrapped);
         Ok((Some(enc), head))
     }
 
-    /// The cipher of the sealed log whose whole bytes, or whose header,
-    /// `buf` is, and its kind: for a store under a cipher, which reads no
-    /// other sort. Nothing for a header a power loss tore before its first
-    /// barrier, which is a log with nothing in it; an error for bytes that
-    /// are not this store's log.
-    fn resume(v: &vault::Vault, id: u64, buf: &[u8]) -> Result<Option<(vault::LogCipher, u8)>> {
-        let foreign =
-            || err("not this store's log: the header is not a sealed log's, or was changed");
+    /// What the sealed log of id `id` whose whole bytes, or whose header,
+    /// `buf` is holds, for a store under a cipher, which reads no other
+    /// sort: a header a power loss tore before its first barrier, the
+    /// file's key and its kind, or a header written for another file (the
+    /// last life's header a crash at a rotation leaves under the next
+    /// life's name, `recycle`). An error for anything else: bytes that are
+    /// not a sealed log's, and a header that does not open as what it says.
+    ///
+    /// The header says the id it was written for, and its key is wrapped
+    /// as of that id and the header's kind, so a byte changed anywhere in
+    /// it is a header that does not open, and is refused: read as the kind
+    /// it says, a gap at the file's start would mean what it does not, and
+    /// read as nobody's, the file's acknowledged commits would be dropped.
+    /// A header of another id is another file's only where it opens as
+    /// that file's: the store wrote it, for a file it retired.
+    fn sealed(v: &vault::Vault, id: u64, buf: &[u8]) -> Result<Sealed<vault::LogCipher>> {
         if buf.len() < WAL_SEALED_LEN {
             let n = buf.len().min(WAL_HEAD_SEALED.len());
             if buf[..n] == WAL_HEAD_SEALED[..n] {
-                return Ok(None);
+                return Ok(Sealed::Torn);
             }
-            return Err(foreign());
+            return Err(not_this_log());
         }
-        let kind = wal_kind_named(WAL_HEAD_SEALED, buf).ok_or_else(foreign)?;
-        let enc = v
-            .log_resume(id, &buf[WAL_MAGIC.len()..WAL_SEALED_LEN])
-            .ok_or_else(foreign)?;
-        Ok(Some((enc, kind)))
+        let kind = wal_kind_named(WAL_HEAD_SEALED, buf).ok_or_else(not_this_log)?;
+        let of = u64::from_le_bytes(buf[WAL_SEALED_ID..WAL_SEALED_ID + 8].try_into().unwrap());
+        let wrapped = &buf[WAL_SEALED_ID + 8..WAL_SEALED_LEN];
+        match v.log_resume(of, kind, WAL_CHAINED, wrapped)? {
+            Some(enc) if of == id => Ok(Sealed::Open(enc, kind)),
+            Some(_) => Ok(Sealed::Another),
+            None => Err(err(
+                "a sealed log whose header does not open under the store's key as what it \
+                 says: the header was changed; nothing was removed",
+            )),
+        }
     }
 
     /// Write zeros out to `bytes` so the blocks behind the coming appends
@@ -5226,9 +5261,8 @@ impl Wal {
     /// either fails its tag, which is where a sealed log ends. The name
     /// is the journal's and the header's bytes are the page cache's, so a
     /// crash can leave the log's name on the last life's header, whole: a
-    /// key wrapped for another file, which a store that recycles reads as
-    /// a log with nothing in it (`replay`), as a plain log's old header
-    /// reads.
+    /// key wrapped for another file, which an open reads as a log with
+    /// nothing in it (`replay`), as a plain log's old header reads.
     fn recycle(spare: &Path, path: &Path, id: u64, kind: u8) -> Result<Wal> {
         if let (Some(enc), head) = Wal::begin(path, id, kind)? {
             let mut file = vault::open_write(spare)?;
@@ -5383,8 +5417,11 @@ impl Wal {
             let mut h = [0u8; WAL_SEALED_LEN];
             file.seek(SeekFrom::Start(0))?;
             file.read_exact(&mut h)?;
-            let (e, kind) = Wal::resume(&v, id, &h)?
-                .ok_or_else(|| err("a sealed log's header is cut short"))?;
+            let (e, kind) = match Wal::sealed(&v, id, &h)? {
+                Sealed::Open(e, kind) => (e, kind),
+                Sealed::Torn => return Err(err("a sealed log's header is cut short")),
+                Sealed::Another => return Err(not_this_log()),
+            };
             loose = kind != WAL_CHAINED;
             after_run = kind == WAL_LOOSE_RUN;
             head = WAL_SEALED_LEN as u64;
@@ -5906,13 +5943,28 @@ impl Wal {
     /// it (`Db::sync_wal`).
     ///
     /// `trace` is a test's (`Db::trace_wal_syncs`), told of the rewrite.
+    ///
+    /// Under a cipher the key is wrapped as of the kind, and the header is
+    /// written whole from the kind on, in one write inside its first
+    /// sector: a power loss before the sync leaves the loose header or the
+    /// chained one, each opening as itself (`Wal::sealed`).
     fn chain(&mut self, trace: &mut Option<Vec<(PathBuf, Option<u64>)>>) -> Result<()> {
         if !self.loose {
             return Ok(());
         }
+        let mut head = [0u8; WAL_SEALED_LEN - WAL_HEAD.len()];
+        head[0] = WAL_CHAINED;
+        let n = match &self.enc {
+            None => 1,
+            Some(enc) => {
+                head[1..9].copy_from_slice(&enc.id().to_le_bytes());
+                head[9..].copy_from_slice(enc.chained());
+                head.len()
+            }
+        };
         let mut f = vault::open_write(&self.path)?;
         f.seek(SeekFrom::Start(WAL_HEAD.len() as u64))?;
-        f.write_all(&[WAL_CHAINED])?;
+        f.write_all(&head[..n])?;
         self.loose = false;
         self.after_run = false;
         if let Some(t) = trace {
@@ -5936,8 +5988,14 @@ impl Wal {
     /// own, as `chain` rewrites it; it reaches the device no later than
     /// the first frame's sync, and a header that never does is a file with
     /// no frame the device holds either.
+    ///
+    /// Never under a cipher: there every ordered run is logged, and a run
+    /// whose commits are the log's frames is never loose
+    /// (`Db::close_run`). A sealed header's key is wrapped as of its kind,
+    /// and this one byte would make it another's.
     fn mark_loose_run(&mut self) -> Result<()> {
         debug_assert!(self.holds_no_frame(), "a header marked ahead of its frames");
+        debug_assert!(self.enc.is_none(), "a sealed log marked for a run");
         if self.after_run {
             return Ok(());
         }
@@ -5983,21 +6041,31 @@ impl Wal {
     /// sequence answered with an end is the one the fill reached: what a
     /// short run did hold is before the end.
     ///
-    /// `recycles` is a store whose log files are written again in place
-    /// (`Options::recycle_wal`): under a cipher, a file there whose header
-    /// is a sealed log's with a key that is not this file's is the last
-    /// life's header under the next life's name, the state a crash at a
-    /// rotation leaves (`recycle`), and a log with nothing in it. A store
-    /// that recycles nothing refuses such a header, which only a changed
-    /// byte makes there.
+    /// `floor` is where the log the open replays begins, the sequence the
+    /// slot taken covers up to: a record this file holds at or above it and
+    /// below `from` is one the files before it already held, and no log
+    /// the store wrote holds a sequence twice past the slot. Under a cipher
+    /// the open names its floor, since there the case is a file put back
+    /// from another history of the store, whose records open under the
+    /// store's keys (`Wal::overlap`); in the clear it is `from`, and checks
+    /// nothing.
+    ///
+    /// Under a cipher, a file whose header is a sealed log's with a key
+    /// that is not this file's is the last life's header under the next
+    /// life's name, the state a crash at a rotation leaves where the log's
+    /// files are written again in place (`recycle`), and a log with
+    /// nothing in it. It is read so whatever `Options::recycle_wal` says
+    /// at this open, since the policy that wrote the directory was the
+    /// last open's: a store that recycled and is opened recycling nothing
+    /// meets the state its recycling left.
     // The door (tests/data/door.txt): the log mapped through a handle vault::open gave.
     #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     fn replay(
         path: &Path,
         id: u64,
         from: u64,
+        floor: u64,
         first: bool,
-        recycles: bool,
         apply: impl FnMut(u8, u64, &[u8], &[u8]),
         fill: impl FnMut(u64, u64) -> Result<u64>,
     ) -> Result<(u64, u64, bool)> {
@@ -6029,23 +6097,21 @@ impl Wal {
             return Ok((from, 0, false));
         }
         let Some(v) = path.parent().and_then(vault::under) else {
-            return Wal::replay_frames(buf, id, from, first, apply, fill);
+            return Wal::replay_frames(buf, id, from, floor, first, apply, fill);
         };
         // Under a cipher: the records unsealed, one after another to the
         // first that fails its check, into the frames a plain log holds
         // behind a plain header of the file's kind; those walked as a plain
         // log's are; and the length answered in the file's own bytes, the
         // end of the last record the walk kept all of.
-        let resumed = match Wal::resume(&v, id, buf) {
-            Err(_) if recycles && wal_kind_named(WAL_HEAD_SEALED, buf).is_some() => None,
-            resumed => resumed?,
-        };
-        let Some((enc, kind)) = resumed else {
-            return Ok((from, 0, false));
+        let (enc, kind) = match Wal::sealed(&v, id, buf)? {
+            Sealed::Open(enc, kind) => (enc, kind),
+            Sealed::Torn | Sealed::Another => return Ok((from, 0, false)),
         };
         let mut frames = wal_header(kind).to_vec();
         let ends = enc.open_records(buf, WAL_SEALED_LEN, &mut frames);
-        let (next, valid, ended) = Wal::replay_frames(&frames, id, from, first, apply, fill)?;
+        let (next, valid, ended) =
+            Wal::replay_frames(&frames, id, from, floor, first, apply, fill)?;
         let valid = ends
             .iter()
             .rev()
@@ -6054,11 +6120,24 @@ impl Wal {
         Ok((next, valid, ended))
     }
 
+    /// What a replay meets in a record it skips as below `from` and at or
+    /// above `floor`: a sequence the files before this one already took,
+    /// past what the slot covers, held again.
+    #[cold]
+    fn overlap(s: u64, from: u64) -> std::io::Error {
+        err(&format!(
+            "refused: a log file holds a record of sequence {s}, which the files before it in \
+             the log already hold, past what the manifest slot covers, up to {from}: the log \
+             holds two histories of the store; nothing was removed"
+        ))
+    }
+
     /// `replay` over a plain log's bytes, `buf`.
     fn replay_frames(
         buf: &[u8],
         id: u64,
         from: u64,
+        floor: u64,
         first: bool,
         mut apply: impl FnMut(u8, u64, &[u8], &[u8]),
         mut fill: impl FnMut(u64, u64) -> Result<u64>,
@@ -6141,6 +6220,8 @@ impl Wal {
                                 return Err(err("wal sequence gap: a durable record is missing"));
                             }
                             next_seq = s + 1;
+                        } else if s >= floor {
+                            return Err(Wal::overlap(s, from));
                         }
                     }
                     if seq >= from {
@@ -11935,6 +12016,27 @@ impl Seg {
         Seg::open_full(dir, name, random, advise_ord, verify, false, facts)
     }
 
+    /// What an open of segment `name` that failed with `e` answers. Under
+    /// a cipher a chunk that failed its tag reads as bytes that are not
+    /// there, and the reader's complaint about what it then found is not
+    /// the cause: the cache's failure is answered first (`vault::check`),
+    /// and the segment is named by its label (`vault::shown`), since its
+    /// own name carries its fences.
+    #[cold]
+    #[inline(never)]
+    fn refused(dir: &Path, name: &str, e: std::io::Error) -> std::io::Error {
+        if let Err(failed) = vault::check(dir) {
+            return failed;
+        }
+        // Of its kind: a segment refused as a newer writer's
+        // (`ErrorKind::Unsupported`, its superblock's flags) is not one
+        // refused as damaged.
+        std::io::Error::new(
+            e.kind(),
+            format!("segment {}: {e}", vault::shown(dir, name)),
+        )
+    }
+
     fn open_full(
         dir: &Path,
         name: &str,
@@ -11949,7 +12051,8 @@ impl Seg {
             // store, not a missing file, and saying so is the difference
             // between a diagnosis and an ENOENT.
             err(&format!(
-                "the manifest names segment {name}, which is not in the store: {e}"
+                "the manifest names segment {}, which is not in the store: {e}",
+                vault::shown(dir, name)
             ))
         })?;
         let file_len = crate::bytes::Bytes::len(&src);
@@ -11961,10 +12064,7 @@ impl Seg {
                 ..Default::default()
             },
         )
-        // Of its kind: a segment refused as a newer writer's
-        // (`ErrorKind::Unsupported`, its superblock's flags) is not one
-        // refused as damaged.
-        .map_err(|e| std::io::Error::new(e.kind(), format!("segment {name}: {e}")))?;
+        .map_err(|e| Seg::refused(dir, name, e))?;
         if random {
             blob.advise_random();
         } else {
@@ -11985,8 +12085,8 @@ impl Seg {
             .payload_bytes()
             .unwrap_or(file_len / DATA_PER_FILE.1 * DATA_PER_FILE.0);
         let oname = Db::ord_name_for(name).ok_or_else(|| err("segment name is malformed"))?;
-        let (mut ord, ord_rebuilt) = Seg::open_ord(dir, name, &oname, &blob)
-            .map_err(|e| std::io::Error::new(e.kind(), format!("segment {name}: {e}")))?;
+        let (mut ord, ord_rebuilt) =
+            Seg::open_ord(dir, name, &oname, &blob).map_err(|e| Seg::refused(dir, name, e))?;
         // The common prefix, once, off the first key, so a seek's prefix
         // check reads no record.
         let mut key0_len = 0u32;
@@ -19919,7 +20019,7 @@ fn merge_open_inputs<R: MergeRest>(
                 ..Default::default()
             },
         )
-        .map_err(|e| err(&format!("{what} input {name}: {e}")))?;
+        .map_err(|e| err(&format!("{what} input {}: {e}", vault::shown(dir, name))))?;
         if let Some(c) = counts {
             let (asks, bytes) = b.open_ahead();
             c.merge_ahead_asks.fetch_add(asks, AtomicOrdering::Relaxed);
@@ -39697,8 +39797,8 @@ impl Db {
                         &Db::wal_path(dir, id),
                         id,
                         at,
+                        at,
                         i == 0,
-                        opts.recycle_wal,
                         |_, _, _, _| {},
                         &mut fill,
                     )?;
@@ -39809,8 +39909,8 @@ impl Db {
                 &Db::wal_path(dir, id),
                 id,
                 from,
+                if held.is_some() { sealed } else { from },
                 i == 0,
-                opts.recycle_wal,
                 |kind, seq, k, v| {
                     // A delete older than a run taken at this open, of a key
                     // at or above the run's first: written by a writer from
@@ -40650,8 +40750,9 @@ impl Db {
                 .find(|n| n.starts_with("par-") || n.starts_with("pcs-"))
             {
                 return Err(err(&format!(
-                    "refused: no manifest slot can be read, beside {n}, which only a \
-                     store with a manifest writes; nothing was removed"
+                    "refused: no manifest slot can be read, beside {}, which only a \
+                     store with a manifest writes; nothing was removed",
+                    vault::shown(dir, n)
                 )));
             }
             // A data file with anything in it is a store's whose manifest
@@ -40697,8 +40798,9 @@ impl Db {
         };
         if let Some(n) = live.iter().find(gone) {
             return Err(err(&format!(
-                "refused: the manifest slot {slot} names {n}, which is missing from the \
-                 directory; nothing was removed"
+                "refused: the manifest slot {slot} names {}, which is missing from the \
+                 directory; nothing was removed",
+                vault::shown(dir, n)
             )));
         }
         Ok(())
@@ -64926,8 +65028,8 @@ mod wal_frames {
             path,
             7,
             from,
+            from,
             true,
-            false,
             |kind, _, k, v| {
                 got.push(match kind {
                     WAL_PUT => format!("{}={}", s(k), s(v)),

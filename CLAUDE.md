@@ -251,8 +251,9 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
   `blocks` and `onefile` (`scripts/door/`), and no form module names the
   encryption or the reverse (`tests/data/couplings.txt`).
 - **The envelope is on record.** `tests/crypt.rs` and `web/crypt.test.mjs`
-  hold the writer and the browser's reader to `tests/data/crypt-v1.bin`; a
-  layout change is a new version and a new file beside it.
+  hold the writer and the browser's reader to `tests/data/crypt-v2.bin`, and
+  the readers to `crypt-v1.bin`; a layout change is a new version and a new
+  file beside it.
 - **Under a cipher, pins hold the cache.** The evictor frees a unit only
   past every pin and `pager::Hold` taken before its mark, so each wait
   under one says it holds nothing (`Reader::unlent`, `Hold::idle`).

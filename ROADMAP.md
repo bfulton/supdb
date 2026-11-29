@@ -147,6 +147,33 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   keys under 1.25 GiB (`26315ea`). Done when ten sittings of the lag sweep
   and the mixes, over numbered keys and ids, kill nothing at three and ten
   million keys under 1 GiB and 1.25 GiB.
+- [ ] **A rotation of a cipher store's own key.** `cipher_rewrap` moves a
+  store to another of the caller's keys and leaves the store's key as it
+  was, so whoever holds the old caller key and an earlier copy of the
+  marker reads the store from then on. Wanted: a new store key drawn, every
+  file's key wrapped again under it in a new slot, the log rotated onto it,
+  and the old marker's key gone; files written before stay readable to the
+  old store key until they are written again, which a full rewrite does.
+  Done when a store rotated opens under the new keys alone, the old marker
+  with the old caller key unwraps nothing a slot names, and each step's
+  crash window is tested.
+- [ ] **A log under a cipher bound to its history.** A log file put back
+  from a history the store left after a cut (the copy taken before the
+  cut, the store run on from it) replays where no later file holds the
+  sequences it holds, the newest file for one: its records are under its
+  own key, and the open splices the two histories into a state it never
+  held. Where a later file overlaps it, the open refuses already. Wanted: each log file bound to what comes before it (its
+  first sequence and a value from the file before it in its key's wrap, or
+  an epoch an open draws and the sealed slot carries). Done when the case
+  is refused in a store test, every crash window of a rotation still opens,
+  and the README's sentence on it goes.
+- [ ] **Nonces under a cipher across copies of a process the process
+  cannot see.** A fork draws a fresh prefix; a virtual machine's snapshot
+  resumed twice, or a process restored from a checkpoint, goes on from
+  one count in both copies. Done when a store's nonces are drawn so that
+  two such copies cannot share one (a per-open subkey wrapped under the
+  store's key, or a generation the platform gives, such as vmgenid), and
+  a test resumes one state twice.
 - [ ] **A form builder under a cipher out of the foreground's cores.**
   Under a cipher the form builder runs in the normal scheduling class: it
   holds the cache from its first read to its last, and a thread of the

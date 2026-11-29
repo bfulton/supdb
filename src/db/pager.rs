@@ -117,7 +117,7 @@ const FREEING: u8 = 2;
 
 /// The stored chunk a store's envelopes are written in, and the plaintext
 /// in one: `crypt`'s default, which is what `Vault::write_envelope` writes.
-const CHUNK_SHIFT: u32 = crypt::DEFAULT_CHUNK_SHIFT;
+pub(crate) const CHUNK_SHIFT: u32 = crypt::DEFAULT_CHUNK_SHIFT;
 pub(crate) const CHUNK: usize = (1 << CHUNK_SHIFT) - TAG;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1237,7 +1237,9 @@ impl Counts {
 pub(crate) struct Back {
     map: memmap2::Mmap,
     hdr: Header,
-    aad: [u8; Header::LEN],
+    /// What every chunk's tag covers beside it: the header and the file's
+    /// context (`crypt::Header::aad`).
+    aad: Box<[u8]>,
     aead: Box<DynAead>,
     /// Where the envelope was opened, for a drop of the kernel's cache of
     /// it (`Paged::forget`), which a mapping's own advice does not reach;
@@ -1248,48 +1250,71 @@ pub(crate) struct Back {
     at: u64,
     /// What holds the envelope's place in a store's data file for as long
     /// as this reads it: dropped with it, and the room is the store's.
+    /// What the envelope is called in a failure's message, where the
+    /// store named it (`named`).
+    named: Option<String>,
     _room: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 impl Back {
-    /// The envelope at `path`, under `aead`: its header checked as an open
-    /// of an envelope checks it, and nothing decrypted.
-    pub(crate) fn open(path: &std::path::Path, aead: Box<DynAead>) -> Result<Back> {
+    /// The envelope at `path`, under `aead`, bound to `context`
+    /// (`crypt::encrypt_for`): its header checked as an open of an envelope
+    /// checks it, and nothing decrypted.
+    pub(crate) fn open(path: &std::path::Path, aead: Box<DynAead>, context: &[u8]) -> Result<Back> {
         let file = File::open(path)?;
         // SAFETY: the contract `MmapBytes::open` takes: an envelope is
         // written once, before the store names it, and not again.
         let map = unsafe { memmap2::Mmap::map(&file)? };
-        Back::over(map, path, 0, None, aead)
+        Back::over(map, path, 0, None, aead, context)
     }
 
-    /// The envelope `map` is a mapping of, under `aead`: the file at
-    /// `path` from its byte `at` on, held where it lies by `room` for as
-    /// long as this stands.
+    /// The envelope `map` is a mapping of, under `aead` and bound to
+    /// `context`: the file at `path` from its byte `at` on, held where it
+    /// lies by `room` for as long as this stands.
     pub(crate) fn over(
         map: memmap2::Mmap,
         path: &std::path::Path,
         at: u64,
         room: Option<Box<dyn std::any::Any + Send + Sync>>,
         aead: Box<DynAead>,
+        context: &[u8],
     ) -> Result<Back> {
+        // The header is held to the mapping's length, and then the first
+        // chunk to its tag, which covers the header: the plaintext length
+        // that sizes the file's view (`Paged::make`, a few bytes a chunk
+        // and address space) is the writer's before anything is sized by
+        // it. Without the tag, a sparse file of terabytes under a header
+        // that agrees with it had the view allocate gigabytes, an abort and
+        // not a refusal. The price is a chunk decrypted a file, at its open.
         let hdr = crypt::checked_header(&crate::bytes::SliceBytes(&map))?;
-        if hdr.chunk_shift() != CHUNK_SHIFT {
+        if hdr.chunk_shift() != CHUNK_SHIFT || hdr.version() != crypt::VERSION {
             return Err(Error::new(
                 ErrorKind::InvalidData,
-                "an envelope of another chunk size than a store's files are written in",
+                "an envelope of another shape than a store's files are written in",
             ));
         }
         // A read is of one chunk and then, as likely as not, of one far
         // from it: the kernel's read-ahead would be pages nobody asked for.
         let _ = map.advise(memmap2::Advice::Random);
         Ok(Back {
-            aad: hdr.encode(),
+            aad: hdr.aad(context)?.into_boxed_slice(),
             map,
             hdr,
             aead,
             path: path.to_path_buf(),
             at,
+            named: None,
             _room: room,
+        })
+        .and_then(|b| {
+            let n = b.hdr.plain_len().min(b.hdr.chunk_len() as u64) as usize;
+            let mut first = crypt::Wiped(vec![0u8; n]);
+            let label = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            b.open_chunk(0, b.stored(0, n, &label)?, &mut first.0, &label)?;
+            Ok(b)
         })
     }
 
@@ -1297,10 +1322,19 @@ impl Back {
         self.hdr.plain_len()
     }
 
+    /// The envelope named in what its failures say, in place of the label
+    /// of the view it backs: a view made before its file had an envelope
+    /// has a label that names none.
+    pub(crate) fn named(mut self, name: String) -> Back {
+        self.named = Some(name);
+        self
+    }
+
     /// Chunk `c`'s plaintext into `dst`, its length: `stored` is the
     /// chunk's ciphertext and tag as the envelope holds them. A chunk that
     /// fails its check leaves `dst` zeroed.
     fn open_chunk(&self, c: usize, stored: &[u8], dst: &mut [u8], label: &str) -> Result<()> {
+        let label = self.named.as_deref().unwrap_or(label);
         let n = dst.len();
         dst.copy_from_slice(&stored[..n]);
         let tag: [u8; TAG] = stored[n..].try_into().expect("a tag's length");
@@ -1325,6 +1359,7 @@ impl Back {
     /// Chunk `c`'s ciphertext and tag, `n` bytes of plaintext long, as the
     /// envelope holds them.
     fn stored(&self, c: usize, n: usize, label: &str) -> Result<&[u8]> {
+        let label = self.named.as_deref().unwrap_or(label);
         let at = self.hdr.stored_off(c as u64) as usize;
         self.map.get(at..at + n + TAG).ok_or_else(|| {
             Error::new(
@@ -2941,9 +2976,12 @@ fn map_shared(mem: &File, len: usize) -> Result<*mut u8> {
     // SAFETY: advice over the mapping just made. A huge page under a file
     // of which one chunk is present would be two megabytes held for four
     // kilobytes wanted, and the count of what the cache holds would be of
-    // nothing.
+    // nothing. And the file is plaintext, which a core file is not to
+    // hold: asked, and not checked, since a kernel without the advice
+    // reads as no worse than one that was not asked.
     unsafe {
         libc::madvise(p, len, libc::MADV_NOHUGEPAGE);
+        libc::madvise(p, len, libc::MADV_DONTDUMP);
     }
     Ok(p.cast())
 }
@@ -3078,7 +3116,7 @@ mod tests {
     }
 
     fn sparse(pager: &Arc<Pager>, path: &std::path::Path, key: u64) -> Arc<Paged> {
-        let back = Back::open(path, Box::new(Toy(key))).unwrap();
+        let back = Back::open(path, Box::new(Toy(key)), &[]).unwrap();
         Paged::sparse(pager, back, "test").unwrap()
     }
 
@@ -3091,7 +3129,7 @@ mod tests {
 
     /// A stream of `path`'s envelope under `hold`, as a merge reads one.
     fn stream_of(hold: &Hold, path: &std::path::Path, key: u64) -> crate::bytes::MmapBytes {
-        let back = Back::open(path, Box::new(Toy(key))).unwrap();
+        let back = Back::open(path, Box::new(Toy(key)), &[]).unwrap();
         crate::bytes::MmapBytes::paged(hold.stream(back, None, "test").unwrap())
     }
 
@@ -3308,7 +3346,7 @@ mod tests {
             read(&view, (c * CHUNK) as u64, 10).unwrap();
         }
         let fills = pager.counts().fills;
-        let back = Back::open(&path, Box::new(Toy(6))).unwrap();
+        let back = Back::open(&path, Box::new(Toy(6)), &[]).unwrap();
         let m = crate::bytes::MmapBytes::paged(hold.stream(back, Some(view.clone()), "t").unwrap());
         let mut off = 0usize;
         while off < bytes.len() {
@@ -4138,7 +4176,7 @@ mod tests {
                 p.advise(r);
             }
             envelope(&path, &bytes, 31);
-            p.back(Back::open(&path, Box::new(Toy(31))).unwrap())
+            p.back(Back::open(&path, Box::new(Toy(31)), &[]).unwrap())
                 .unwrap();
             assert_eq!(
                 mapped_random(&path),
@@ -4196,7 +4234,7 @@ mod tests {
         // With its envelope the file is given back, and the overshoot is
         // forgotten: the budget is the room again.
         envelope(&dir.join("e"), &bytes, 23);
-        p.back(Back::open(&dir.join("e"), Box::new(Toy(23))).unwrap())
+        p.back(Back::open(&dir.join("e"), Box::new(Toy(23)), &[]).unwrap())
             .unwrap();
         until("the cache under its budget", || {
             pager.held() <= pager.budget()
@@ -4443,7 +4481,7 @@ mod tests {
             assert_eq!(read(&p, 0, bytes.len()).unwrap(), bytes);
         }
         envelope(&dir.join("e"), &bytes, 23);
-        p.back(Back::open(&dir.join("e"), Box::new(Toy(23))).unwrap())
+        p.back(Back::open(&dir.join("e"), Box::new(Toy(23)), &[]).unwrap())
             .unwrap();
         let t = std::time::Instant::now();
         while pager.held() > pager.budget() && t.elapsed() < Duration::from_secs(10) {
@@ -4461,7 +4499,7 @@ mod tests {
         let short = plain(100, 9);
         envelope(&dir.join("s"), &short, 23);
         assert!(
-            p.back(Back::open(&dir.join("s"), Box::new(Toy(23))).unwrap())
+            p.back(Back::open(&dir.join("s"), Box::new(Toy(23)), &[]).unwrap())
                 .is_err(),
             "an envelope of another length was taken"
         );
