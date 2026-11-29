@@ -251,10 +251,15 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   by a vetted crate's hash (as the envelope's commitment is, above) from
   the store's key and a wide random value kept beside what it seals,
   so that a nonce has only to be unique within one open, which its count
-  makes it; and a generation the platform gives, such as vmgenid, where
-  there is one. Open, for an outside review: the derivation and what is
-  kept beside it. Done when neither two opens nor two such copies can
-  share a nonce, and a test resumes one state twice.
+  makes it. That answers the opens and not the copies, which hold one
+  open's key and one count between them: for those, a generation the
+  platform gives where there is one, such as vmgenid, or a cipher that a
+  nonce used twice does not break (AES-GCM-SIV, which `aws-lc-rs` has: a
+  repeat then says only that two records were the same), as the store's
+  own under the feature that supplies one. Open, for an outside review:
+  the derivation and what is kept beside it, and which of the two the
+  copies get. Done when neither two opens nor two such copies can share a
+  nonce to any harm, and a test resumes one state twice.
 - [ ] **A form builder under a cipher out of the foreground's cores.**
   Under a cipher the form builder runs in the normal scheduling class: it
   holds the cache from its first read to its last, and a thread of the
