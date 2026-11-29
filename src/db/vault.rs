@@ -2654,31 +2654,100 @@ impl LogCipher {
     ) -> Vec<(usize, u64)> {
         let mut ends = Vec::new();
         let mut p = from;
-        while file.len() - p >= RECORD_HEAD + TAG {
-            let len = u32::from_le_bytes(file[p..p + 4].try_into().unwrap());
-            let body = p + RECORD_HEAD;
-            let Some(end) = body
-                .checked_add(len as usize)
-                .and_then(|e| e.checked_add(TAG))
-                .filter(|&e| e <= file.len())
-            else {
-                break;
-            };
-            let nonce: [u8; NONCE] = file[p + 4..body].try_into().unwrap();
-            let tag: [u8; TAG] = file[end - TAG..end].try_into().unwrap();
-            let at = plain.len();
-            plain.extend_from_slice(&file[body..end - TAG]);
-            if !self
-                .aead
-                .decrypt(&nonce, &self.aad(p as u64, len), &mut plain[at..], &tag)
-            {
-                plain.truncate(at);
-                break;
-            }
+        while let Some(end) = self.open_record(file, p, plain) {
             ends.push((plain.len(), end as u64));
             p = end;
         }
         ends
+    }
+
+    /// The record at `p` of a log file's bytes, decrypted and appended to
+    /// `plain`, and where it ends in the file; none, and `plain` as it was,
+    /// where it is not whole or fails its check.
+    fn open_record(&self, file: &[u8], p: usize, plain: &mut Vec<u8>) -> Option<usize> {
+        if file.len() - p < RECORD_HEAD + TAG {
+            return None;
+        }
+        let len = u32::from_le_bytes(file[p..p + 4].try_into().unwrap());
+        let body = p + RECORD_HEAD;
+        let end = body
+            .checked_add(len as usize)
+            .and_then(|e| e.checked_add(TAG))
+            .filter(|&e| e <= file.len())?;
+        let nonce: [u8; NONCE] = file[p + 4..body].try_into().unwrap();
+        let tag: [u8; TAG] = file[end - TAG..end].try_into().unwrap();
+        let at = plain.len();
+        plain.extend_from_slice(&file[body..end - TAG]);
+        if !self
+            .aead
+            .decrypt(&nonce, &self.aad(p as u64, len), &mut plain[at..], &tag)
+        {
+            plain.truncate(at);
+            return None;
+        }
+        Some(end)
+    }
+
+    /// Past the record at `p` that `open_records` ended at, the next record
+    /// of this file's, decrypted into `plain`: where it begins, or none.
+    /// It is first the one the failed record's length says follows it.
+    /// Where that one does not open, and the failed record bears the nonce
+    /// that follows the one of the record before it, `last`'s -- a record
+    /// this open of the file wrote, whose length may be what failed -- it
+    /// is the record further on that bears the nonce after that, looked
+    /// for to a page of zeros, where a pre-written extent begins, or the
+    /// file's end. A record that opens is this file's, at its place, under
+    /// its key, so one behind a record that failed says the log goes on
+    /// past it (`Wal::replay`).
+    pub(crate) fn open_record_after(
+        &self,
+        file: &[u8],
+        p: usize,
+        last: Option<usize>,
+        plain: &mut Vec<u8>,
+    ) -> Option<usize> {
+        if file.len() - p < RECORD_HEAD + TAG {
+            return None;
+        }
+        let len = u32::from_le_bytes(file[p..p + 4].try_into().unwrap());
+        let next = (p + RECORD_HEAD)
+            .checked_add(len as usize)
+            .and_then(|e| e.checked_add(TAG))
+            .filter(|&e| e <= file.len());
+        if let Some(next) = next {
+            if self.open_record(file, next, plain).is_some() {
+                return Some(next);
+            }
+        }
+        let last = last?;
+        let after = |n: &[u8]| -> Option<[u8; NONCE]> {
+            let count = u32::from_le_bytes(n[8..].try_into().unwrap()).checked_add(1)?;
+            let mut a = [0u8; NONCE];
+            a[..8].copy_from_slice(&n[..8]);
+            a[8..].copy_from_slice(&count.to_le_bytes());
+            Some(a)
+        };
+        let failed = after(&file[last + 4..last + RECORD_HEAD])?;
+        if file[p + 4..p + RECORD_HEAD] != failed {
+            return None;
+        }
+        let want = after(&failed)?;
+        const PAGE: usize = 4096;
+        let mut q = p + 1;
+        while q + RECORD_HEAD + TAG <= file.len() {
+            if q.is_multiple_of(PAGE)
+                && file
+                    .get(q..q + PAGE)
+                    .is_some_and(|pg| pg.iter().all(|&b| b == 0))
+            {
+                return None;
+            }
+            if file[q + 4..q + RECORD_HEAD] == want && self.open_record(file, q, plain).is_some() {
+                return Some(q);
+            }
+            q += 1;
+        }
+        None
     }
 }
 

@@ -4486,6 +4486,185 @@ fn a_lost_first_sector_over_frames_that_verify_is_set_aside_and_not_cut() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The live log of a store under `Always` with forty batches of one put
+/// each, killed: its files in `d`, the log's name, and where its first
+/// frame and its batches lie -- every batch the same size, asserted.
+fn forty_batches(d: &Path, opts: &Options, value: usize) -> (String, usize, usize) {
+    let mut db = Db::create(&made(d), opts.clone()).unwrap();
+    for i in 0..40u32 {
+        put_commit(&mut db, &format!("k{i:04}"), &"v".repeat(value)).unwrap();
+    }
+    let wal = live_wal_name(&db);
+    killed(db, d);
+    let len = std::fs::read(d.join(&wal)).unwrap().len();
+    // A put's two frames, the delete of what the key held and the value
+    // (length, CRC word, sequence, kind, the key's length, the key, the
+    // value), and the commit frame; under a cipher each batch is one
+    // record (length, nonce, the frames, tag) behind the sealed header
+    // (`SUPDBWE`, its kind and the file's wrapped key).
+    let frames = (8 + 8 + 1 + 1 + 5) + (8 + 8 + 1 + 1 + 5 + value) + 21;
+    let sealed = matches!(opts.encryption, supdb::Encryption::Cipher(_));
+    let (head, batch) = if sealed {
+        (8 + 12 + 32 + 16, 4 + 12 + frames + 16)
+    } else {
+        (WAL_HEAD as usize, frames)
+    };
+    assert_eq!(
+        len,
+        head + 40 * batch,
+        "premise: forty batches of one size in the live log"
+    );
+    (wal, head, batch)
+}
+
+/// What a store opened at the end of `forty_batches` holds: the keys of
+/// the first `n` batches, and none after.
+fn holds_the_first(db: &Db, n: u32, what: &str) {
+    for i in 0..40u32 {
+        let k = format!("k{i:04}");
+        let got = read_vec(db, k.as_bytes());
+        assert_eq!(got.len(), usize::from(i < n), "{what}: {k}");
+    }
+}
+
+/// A changed byte in the middle of the live log, where every batch was
+/// synced before the next was written: the batches behind it are whole
+/// under the file's seed, which no tear leaves -- a power cut takes the
+/// sectors no sync covered, and a batch written after the one changed is
+/// whole only past a sync that covered it. The open refuses, in words,
+/// and leaves the files as it found them, at every bit of every byte of a
+/// batch, its lengths and its commit frame among them; where the bytes
+/// were read as a torn tail, every acknowledged commit behind them was
+/// dropped with nothing said. The same change in the last batch has
+/// nothing whole behind it, which is what a tear leaves, and the store
+/// opens without that batch.
+fn a_changed_byte_inside_the_log(tag: &str, base: Options) {
+    let d = dir(&format!("dur-mid-damage-{tag}"));
+    let opts = Options {
+        direct_ingest: false,
+        ..base
+    };
+    let (wal, head, batch) = forty_batches(&d, &opts, 100);
+    let log = d.join(&wal);
+    let was = std::fs::read(&log).unwrap();
+    let mut refused = 0;
+    for at in head + 10 * batch..head + 11 * batch {
+        for bit in 0..8 {
+            let mut bytes = was.clone();
+            bytes[at] ^= 1 << bit;
+            std::fs::write(&log, &bytes).unwrap();
+            let found = files_of(&d);
+            match Db::open(&d, opts.clone()) {
+                Ok(_) => panic!("{tag}: bit {bit} of byte {at} of the log changed opened"),
+                Err(e) => {
+                    let words = e.to_string();
+                    assert!(
+                        words.contains(&format!("{wal} is damaged"))
+                            && words.contains("a whole batch to sequence")
+                            && words.contains("leaves the file as it found it"),
+                        "{tag}: refused as damage, at byte {at} bit {bit}: {e}"
+                    );
+                }
+            }
+            assert_eq!(
+                files_of(&d),
+                found,
+                "{tag}: a refused open leaves the files"
+            );
+            refused += 1;
+        }
+    }
+    assert_eq!(refused, 8 * batch);
+    let mut bytes = was.clone();
+    let last = head + 39 * batch + batch / 2;
+    bytes[last] ^= 1;
+    std::fs::write(&log, &bytes).unwrap();
+    let db = Db::open(&d, opts.clone()).expect("a change in the last batch reads as a tear");
+    holds_the_first(&db, 39, &format!("{tag}: a torn last batch"));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_changed_byte_inside_the_log_is_refused_as_damage_and_not_read_as_a_tear() {
+    a_changed_byte_inside_the_log("plain", Options::default());
+}
+
+#[test]
+fn a_changed_byte_inside_the_log_is_refused_as_damage_and_not_read_as_a_tear_in_one_file() {
+    let o = Options {
+        one_file: true,
+        ..Options::default()
+    };
+    a_changed_byte_inside_the_log("onefile", o);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_changed_byte_inside_the_log_is_refused_as_damage_and_not_read_as_a_tear_under_a_cipher() {
+    a_changed_byte_inside_the_log("cipher", under_cipher());
+}
+
+/// A sector of a batch's bytes that no longer reads, a whole batch behind
+/// it: the shape a power cut leaves where the sector was never synced and
+/// a later page was written back, which the file cannot tell from damage
+/// -- zeros, where the extent was fresh or pre-written, or bytes of the
+/// recycled file's last life. The open reads the log to the batch before,
+/// as a torn tail, and keeps the file's bytes under `wal-<id>.aside`
+/// before it cuts them, so the batches behind the sector are not cut out
+/// of existence; a sector lost in the last batch keeps nothing.
+#[test]
+fn a_lost_sector_inside_the_log_with_a_batch_behind_it_reads_as_a_tear_and_is_set_aside() {
+    let d = dir("dur-mid-sector");
+    let opts = Options {
+        direct_ingest: false,
+        ..Options::default()
+    };
+    for (what, fill) in [("zeros", 0u8), ("an earlier life", 0x5a)] {
+        let (wal, head, batch) = forty_batches(&d, &opts, 2000);
+        assert!(batch > 2 * 512, "premise: a whole sector inside a batch");
+        let log = d.join(&wal);
+        let mut bytes = std::fs::read(&log).unwrap();
+        let sector = (head + 10 * batch + 511) & !511;
+        assert!(
+            sector + 512 <= head + 11 * batch,
+            "premise: the sector is the batch's"
+        );
+        bytes[sector..sector + 512].fill(fill);
+        std::fs::write(&log, &bytes).unwrap();
+        let db = Db::open(&d, opts.clone()).expect("a lost sector opens");
+        holds_the_first(&db, 10, &format!("a sector of {what}"));
+        assert_eq!(
+            db.seal_waits().wal_set_aside,
+            1,
+            "{what}: the file was set aside"
+        );
+        drop(db);
+        assert_eq!(
+            std::fs::read(d.join(format!("{wal}.aside"))).unwrap(),
+            bytes,
+            "{what}: the bytes the open found, kept whole"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    // In the last batch: nothing behind it, nothing kept.
+    let (wal, head, batch) = forty_batches(&d, &opts, 2000);
+    let log = d.join(&wal);
+    let mut bytes = std::fs::read(&log).unwrap();
+    let sector = (head + 39 * batch + 511) & !511;
+    bytes[sector..sector + 512].fill(0);
+    std::fs::write(&log, &bytes).unwrap();
+    let db = Db::open(&d, opts.clone()).expect("a torn last batch opens");
+    holds_the_first(&db, 39, "a sector lost in the last batch");
+    assert_eq!(
+        db.seal_waits().wal_set_aside,
+        0,
+        "nothing behind it to keep"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A zero header over a first sector that still holds frames is not a
 /// page a power cut lost -- the page would have gone whole -- but bytes
 /// changed on the device, under acknowledged commits: refused, in words,

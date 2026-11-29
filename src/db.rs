@@ -4907,14 +4907,16 @@ fn wal_commit_behind(buf: &[u8], id: u64) -> bool {
 }
 
 /// The log files of `ids` in `dir` that `wal_commit_behind` finds a commit
-/// behind a lost first sector in, each copied to `wal-<id>.aside` and
+/// behind a lost first sector in, and those of `behind`, whose replay found
+/// a whole batch behind the end of its walk over bytes a lost sector may
+/// explain (`Wal::replay`), each copied to `wal-<id>.aside` and
 /// synced before the replay cuts it, so that a sector the device damaged
 /// over acknowledged frames leaves them for someone to read. The open goes
 /// on as it would without the copy: a power cut leaves the same bytes, and
 /// a store it left must open. A copy, not a link, since the cut truncates
 /// the inode. The count copied. A store under a cipher keeps no such copy:
 /// a name the vault does not class is held in memory and lost at the close.
-fn wal_set_aside(dir: &Path, ids: &[u64]) -> Result<u64> {
+fn wal_set_aside(dir: &Path, ids: &[u64], behind: &[u64]) -> Result<u64> {
     if vault::under(dir).is_some() {
         return Ok(0);
     }
@@ -4928,7 +4930,9 @@ fn wal_set_aside(dir: &Path, ids: &[u64]) -> Result<u64> {
         {
             continue;
         }
-        if bytes.is_empty() || !wal_head_lost(&bytes) || !wal_commit_behind(&bytes, id) {
+        if bytes.is_empty()
+            || !(behind.contains(&id) || wal_head_lost(&bytes) && wal_commit_behind(&bytes, id))
+        {
             continue;
         }
         let aside = dir.join(format!("wal-{id:08}.aside"));
@@ -5942,6 +5946,13 @@ impl Wal {
     /// covered every record in it -- a gap is a record lost, and the
     /// open refuses as it always did.
     ///
+    /// The fourth answer is whether a whole batch of this file's stands
+    /// behind where its walk ended, past the sequence it reached, over
+    /// bytes a lost sector may explain: the file cannot say whether it
+    /// was torn or damaged there, and the open keeps its bytes before it
+    /// cuts them (`wal_set_aside`). Where no lost sector explains them,
+    /// the replay refuses (`replay_frames`).
+    ///
     /// A run of ordered ingest takes sequence numbers and writes no frame
     /// (`Db::commit_direct`), so the batch after one begins past a gap.
     /// `fill(next, upto)` is asked at such a gap for what the open knows
@@ -5971,15 +5982,17 @@ impl Wal {
         recycles: bool,
         apply: impl FnMut(u8, u64, &[u8], &[u8]),
         fill: impl FnMut(u64, u64) -> Result<u64>,
-    ) -> Result<(u64, u64, bool)> {
+    ) -> Result<(u64, u64, bool, bool)> {
         vault::note("replay", path);
         let file = match vault::open(path) {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((from, 0, false)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((from, 0, false, false))
+            }
             Err(e) => return Err(e),
         };
         if file.len()? == 0 {
-            return Ok((from, 0, false));
+            return Ok((from, 0, false, false));
         }
         // Read through a mapping and not into a buffer. The frames are
         // parsed where they lie and a record's key and value are copied
@@ -5997,7 +6010,7 @@ impl Wal {
         let _ = mapped.advise(memmap2::Advice::Sequential);
         let buf: &[u8] = &mapped;
         if wal_head_lost(buf) {
-            return Ok((from, 0, false));
+            return Ok((from, 0, false, false));
         }
         let Some(v) = path.parent().and_then(vault::under) else {
             return Wal::replay_frames(buf, id, from, first, apply, fill);
@@ -6012,20 +6025,70 @@ impl Wal {
             resumed => resumed?,
         };
         let Some((enc, kind)) = resumed else {
-            return Ok((from, 0, false));
+            return Ok((from, 0, false, false));
         };
         let mut frames = wal_header(kind).to_vec();
         let ends = enc.open_records(buf, WAL_SEALED_LEN, &mut frames);
-        let (next, valid, ended) = Wal::replay_frames(&frames, id, from, first, apply, fill)?;
+        let (next, valid, ended, _) = Wal::replay_frames(&frames, id, from, first, apply, fill)?;
+        // The records end at the first that fails its tag. Damage, and
+        // not a tear, where the record behind it by its length opens --
+        // a record of this file's, at its place, under its key -- and
+        // holds a whole batch past the sequence reached, unless a sector
+        // a power cut can lose reaches into the record that failed, as
+        // `replay_frames` reads a plain log.
+        let stop = ends
+            .last()
+            .map_or(WAL_SEALED_LEN, |&(_, file_end)| file_end as usize);
+        let mut behind = false;
+        if !ended {
+            let mut after = Vec::new();
+            let last = match ends.len() {
+                0 => None,
+                1 => Some(WAL_SEALED_LEN),
+                n => Some(ends[n - 2].1 as usize),
+            };
+            if let Some(at) = enc.open_record_after(buf, stop, last, &mut after) {
+                if let Some(later) = wal_batch_at(&after, 0, wal_seed(id), next) {
+                    if !wal_lost_sector_reaches(buf, stop, at) {
+                        return Err(wal_damaged(id, stop, at, later));
+                    }
+                    behind = true;
+                }
+            }
+        }
         let valid = ends
             .iter()
             .rev()
             .find(|&&(plain_end, _)| plain_end as u64 <= valid)
             .map_or(WAL_SEALED_LEN as u64, |&(_, file_end)| file_end);
-        Ok((next, valid, ended))
+        Ok((next, valid, ended, behind))
     }
 
     /// `replay` over a plain log's bytes, `buf`.
+    ///
+    /// The walk ends at the first frame that does not read: one whose
+    /// length runs past the file or is too short for a frame, or a commit
+    /// frame whose own CRC or whose batch's fails. That is a torn tail
+    /// where nothing of this file's stands behind it, and it is damage
+    /// where a whole batch does, under the file's seed and past the
+    /// sequence the walk reached (`wal_whole_batch_behind`): a power cut
+    /// takes the sectors no sync covered and leaves what the device held
+    /// there before, zeros or an earlier life's bytes, and a batch written
+    /// after those it took is whole only where a sector a power cut can
+    /// lose lies in the bytes that do not read (`wal_lost_sector_reaches`).
+    /// Where none does, the open refuses, and the file is left as found;
+    /// where one does, the file cannot say which it is, and the walk ends
+    /// there as at a torn tail, the fourth answer saying a whole batch
+    /// stands behind the end, so that the open keeps the file's bytes
+    /// before it cuts them (`wal_set_aside`).
+    ///
+    /// A frame of a kind this release does not read, or a record frame
+    /// whose fields it cannot parse, is walked past by its length and
+    /// judged by its batch: in a batch whose commit frame and CRC verify
+    /// it is a frame a newer release wrote, and the open refuses it as
+    /// one, since reading the batch without it would drop what it holds;
+    /// in a batch that does not verify it is damage or a tear like any
+    /// other byte there.
     fn replay_frames(
         buf: &[u8],
         id: u64,
@@ -6033,7 +6096,7 @@ impl Wal {
         first: bool,
         mut apply: impl FnMut(u8, u64, &[u8], &[u8]),
         mut fill: impl FnMut(u64, u64) -> Result<u64>,
-    ) -> Result<(u64, u64, bool)> {
+    ) -> Result<(u64, u64, bool, bool)> {
         let seed = wal_seed(id);
         // A file shorter than the header but a prefix of it is a header a
         // power loss tore before its first barrier -- a WAL with nothing in
@@ -6041,7 +6104,7 @@ impl Wal {
         // rewritten.
         if buf.len() < WAL_MAGIC.len() {
             if WAL_HEAD.starts_with(&buf[..buf.len().min(WAL_HEAD.len())]) {
-                return Ok((from, 0, false));
+                return Ok((from, 0, false, false));
             }
             return Err(err(
                 "not a supdb WAL: the header is missing or from an older format",
@@ -6062,6 +6125,11 @@ impl Wal {
         // the commit frame says the whole batch is intact.
         let mut batch: Vec<(u8, u64, usize, usize, usize)> = Vec::new();
         let mut batch_start = p;
+        // A frame of the batch this release does not read, by its kind.
+        let mut odd: Option<u8> = None;
+        // The sequence of the last commit frame that verified, whether or
+        // not its records were applied.
+        let mut last_commit: Option<u64> = None;
         while buf.len() - p >= FRAME_HEADER {
             let len = u32::from_le_bytes(buf[p..p + 4].try_into().unwrap()) as usize;
             let crc = u32::from_le_bytes(buf[p + 4..p + 8].try_into().unwrap());
@@ -6076,16 +6144,26 @@ impl Wal {
             let seq = u64::from_le_bytes(body[..8].try_into().unwrap());
             let kind = body[8];
             match kind {
-                WAL_COMMIT => {
+                WAL_COMMIT if body.len() == WAL_COMMIT_BODY => {
                     // The commit frame's own CRC, then the batch's. Either
                     // failing means the batch never made it whole, and the
                     // walk ends here -- what a torn tail always meant.
-                    if crc32(body) ^ seed != crc || body.len() != 13 {
+                    if crc32(body) ^ seed != crc {
                         break;
                     }
                     let want = u32::from_le_bytes(body[9..13].try_into().unwrap());
                     if crc32(&buf[batch_start..p]) ^ seed != want {
                         break;
+                    }
+                    if let Some(k) = odd {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Unsupported,
+                            format!(
+                                "wal-{id:08} holds a frame of kind {k} that this release \
+                                 does not read, in a batch that verifies at sequence {seq}: \
+                                 a newer release's log"
+                            ),
+                        ));
                     }
                     // Intact. Now the sequence has to be continuous, which is
                     // a statement about durability rather than damage: a gap
@@ -6103,7 +6181,7 @@ impl Wal {
                         // A run's numbers, if anything holds them.
                         next_seq = fill(next_seq, f)?;
                         if f != next_seq && loose && committed_seq == from {
-                            return Ok((next_seq, WAL_MAGIC.len() as u64, true));
+                            return Ok((next_seq, WAL_MAGIC.len() as u64, true, false));
                         }
                     }
                     for &(_, s, _, _, _) in &batch {
@@ -6129,35 +6207,181 @@ impl Wal {
                     committed_seq = next_seq;
                     valid_len = end as u64;
                     batch_start = end;
+                    last_commit = Some(seq);
                 }
                 WAL_PUT | WAL_DEL => {
                     // A record frame is checked by its batch, so anything
-                    // malformed here is a batch that will not verify: end the
-                    // walk rather than report damage the commit frame would
-                    // have caught. Its `crc` word is zero by construction.
-                    if crc != 0 {
-                        break;
-                    }
+                    // malformed here is judged by the batch's commit frame:
+                    // a batch that verifies over it holds a frame this
+                    // release cannot read. Its `crc` word is zero by
+                    // construction.
                     let mut q = 9usize;
-                    let Some(klen) = get_uvarint(body, &mut q) else {
-                        break;
-                    };
-                    let Some(kend) = q.checked_add(klen as usize).filter(|&e| e <= body.len())
-                    else {
-                        break;
-                    };
-                    if kind == WAL_DEL && kend != body.len() {
-                        break;
+                    let kend = get_uvarint(body, &mut q)
+                        .and_then(|klen| q.checked_add(klen as usize))
+                        .filter(|&e| e <= body.len());
+                    match kend {
+                        Some(kend) if crc == 0 && (kind == WAL_PUT || kend == body.len()) => {
+                            batch.push((kind, seq, body_at + q, body_at + kend, end));
+                        }
+                        _ => odd = odd.or(Some(kind)),
                     }
-                    batch.push((kind, seq, body_at + q, body_at + kend, end));
                 }
-                _ => break,
+                _ => odd = odd.or(Some(kind)),
             }
             p = end;
         }
-        // Whatever `batch` still holds never committed: lost whole.
-        Ok((committed_seq, valid_len, false))
+        // Whatever `batch` still holds never committed: lost whole --
+        // unless what stands behind where the walk ended says it was
+        // damaged and not torn. Asked wherever bytes stand past the last
+        // batch that verified, the walk having ended at a frame that
+        // failed or at the file's end: a length that failed can walk the
+        // frames after it out of line to the end.
+        let mut behind = false;
+        if batch_start < buf.len() {
+            let floor = last_commit.map_or(from, |s| s + 1);
+            if let Some((at, later)) =
+                wal_whole_batch_behind(buf, seed, batch_start, floor, committed_seq)
+            {
+                if !wal_lost_sector_reaches(buf, batch_start, at) {
+                    return Err(wal_damaged(id, batch_start, at, later));
+                }
+                behind = true;
+            }
+        }
+        Ok((committed_seq, valid_len, false, behind))
     }
+}
+
+/// The length of a commit frame's body: sequence, kind and the batch's CRC.
+const WAL_COMMIT_BODY: usize = 8 + 1 + 4;
+
+/// The sequence of the commit frame at `q` in `buf` where it is one whose
+/// own CRC verifies under `seed`.
+fn wal_commit_at(buf: &[u8], q: usize, seed: u32) -> Option<u64> {
+    let body = buf.get(q + FRAME_HEADER..q + FRAME_HEADER + WAL_COMMIT_BODY)?;
+    let len = u32::from_le_bytes(buf[q..q + 4].try_into().unwrap()) as usize;
+    let crc = u32::from_le_bytes(buf[q + 4..q + 8].try_into().unwrap());
+    (len == WAL_COMMIT_BODY && body[8] == WAL_COMMIT && crc32(body) ^ seed == crc)
+        .then(|| u64::from_le_bytes(body[..8].try_into().unwrap()))
+}
+
+/// The commit sequence of the batch that begins at `at` in `buf`, where
+/// the batch is whole -- its frames' lengths walk to a commit frame whose
+/// own CRC and whose batch's verify under `seed` -- and its commit is at
+/// `min` or past it; none otherwise. A walk of one batch's frames.
+fn wal_batch_at(buf: &[u8], at: usize, seed: u32, min: u64) -> Option<u64> {
+    let mut q = at;
+    while buf.len() - q >= FRAME_HEADER {
+        let len = u32::from_le_bytes(buf[q..q + 4].try_into().unwrap()) as usize;
+        let end = q.checked_add(FRAME_HEADER)?.checked_add(len)?;
+        if end > buf.len() || len < 9 {
+            return None;
+        }
+        if len == WAL_COMMIT_BODY && buf[q + FRAME_HEADER + 8] == WAL_COMMIT {
+            let seq = wal_commit_at(buf, q, seed)?;
+            let want = u32::from_le_bytes(buf[q + FRAME_HEADER + 9..end].try_into().unwrap());
+            return (seq >= min && crc32(&buf[at..q]) ^ seed == want).then_some(seq);
+        }
+        q = end;
+    }
+    None
+}
+
+/// Where a walk of a log's frames ended in the batch that begins at `p`,
+/// the first whole batch of this file's behind it whose commit is at
+/// `need` or past it: the commit frame the batch follows, which verifies
+/// by its own CRC, and the batch's commit sequence. Every offset past `p`
+/// is a commit frame's to try, nearest first, since a length that failed
+/// may have walked the frames after it out of line, even onto a commit
+/// frame of a batch further on, before the walk ended.
+///
+/// What follows a torn tail is not read further than it must be: the
+/// look ends at a page of zeros, where a pre-written or fresh extent
+/// begins, and at the second commit frame's shape whose sequence is below
+/// `floor`, the next this file's walk could meet, which is a recycled
+/// file's last life (`Wal::recycle`) -- every frame of which is below any
+/// this life wrote, its file having retired behind a manifest that
+/// covered it. The second and not the first: the byte changed may be the
+/// sequence of the commit frame the walk ended before.
+fn wal_whole_batch_behind(
+    buf: &[u8],
+    seed: u32,
+    p: usize,
+    floor: u64,
+    need: u64,
+) -> Option<(usize, u64)> {
+    const COMMIT: usize = FRAME_HEADER + WAL_COMMIT_BODY;
+    const PAGE: usize = zselect::PAGE as usize;
+    let mut below = 0;
+    let mut q = p + 1;
+    while q + COMMIT <= buf.len() {
+        if q.is_multiple_of(PAGE)
+            && buf
+                .get(q..q + PAGE)
+                .is_some_and(|pg| pg.iter().all(|&b| b == 0))
+        {
+            return None;
+        }
+        if buf[q..q + 4] == (WAL_COMMIT_BODY as u32).to_le_bytes()
+            && buf[q + FRAME_HEADER + 8] == WAL_COMMIT
+        {
+            let seq = u64::from_le_bytes(
+                buf[q + FRAME_HEADER..q + FRAME_HEADER + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+            if seq < floor {
+                below += 1;
+                if below == 2 {
+                    return None;
+                }
+            } else if wal_commit_at(buf, q, seed).is_some() {
+                if let Some(later) = wal_batch_at(buf, q + COMMIT, seed, need.max(seq + 1)) {
+                    return Some((q, later));
+                }
+            }
+        }
+        q += 1;
+    }
+    None
+}
+
+/// Whether a sector a power cut can lose reaches into `buf[u0..u1]`, the
+/// bytes between the last that verified and the first that did again: a
+/// sector wholly inside them, whatever it holds, since a lost sector holds
+/// what the device held before, a recycled file's last life among it; or
+/// a sector that reaches into them holding zeros from `u0` on, what a
+/// fresh or pre-written extent holds, and what the zeros a write padded
+/// its page with leave under the next write's bytes (`Wal::put_out`). A
+/// sector that reaches past `u1` holds bytes that verified, which a lost
+/// sector would not.
+fn wal_lost_sector_reaches(buf: &[u8], u0: usize, u1: usize) -> bool {
+    let mut s = u0 & !(WAL_LOST_SECTOR - 1);
+    while s < u1 {
+        let e = s + WAL_LOST_SECTOR;
+        if s >= u0 && e <= u1 {
+            return true;
+        }
+        if buf[s.max(u0)..e.min(buf.len())].iter().all(|&b| b == 0) {
+            return true;
+        }
+        s = e;
+    }
+    false
+}
+
+/// The open's refusal of a log whose bytes `u0..u1` do not read with a
+/// whole batch behind them that no lost sector explains (`replay_frames`).
+fn wal_damaged(id: u64, u0: usize, u1: usize, later: u64) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!(
+            "wal-{id:08} is damaged: its bytes {u0}..{u1} do not read, and a whole batch \
+             to sequence {later} stands behind them, which no sector a power cut can lose \
+             explains; opened, the store would drop the commits behind the damage, so the \
+             open refuses and leaves the file as it found it"
+        ),
+    )
 }
 
 /// A conservative key fence, encoded into a segment's file name.
@@ -39277,7 +39501,7 @@ impl Db {
                     )
                 };
                 for (i, &id) in chain.iter().enumerate() {
-                    let (next, _, e) = Wal::replay(
+                    let (next, _, e, _) = Wal::replay(
                         &Db::wal_path(dir, id),
                         id,
                         at,
@@ -39370,6 +39594,10 @@ impl Db {
         // out of the page cache, after a process kill, as readily as off
         // the device, so none of them is known durable.
         let mut applied: Vec<bool> = Vec::with_capacity(wal_ids.len());
+        // Which files a whole batch of their own stands behind the end of
+        // their walk in, over bytes a lost sector may explain
+        // (`Wal::replay`): kept before the cut, as a lost first sector's.
+        let mut wal_behind: Vec<u64> = Vec::new();
         // The numbers the pieces of runs taken at an open hold, here or
         // above: no frame has them, and none is missing.
         let mut run_held = |mut next: u64, upto: u64| -> Result<u64> {
@@ -39386,7 +39614,7 @@ impl Db {
         // instructions of a replay of three hundred thousand records.
         let mut replay_max: Vec<u8> = Vec::new();
         for (i, &id) in wal_ids.iter().enumerate() {
-            let (next, valid, ended) = Wal::replay(
+            let (next, valid, ended, behind) = Wal::replay(
                 &Db::wal_path(dir, id),
                 id,
                 from,
@@ -39425,6 +39653,9 @@ impl Db {
             // A file the log ended at answers no frame of its own applied
             // (`replay_frames`), and the sequence the fill reached.
             applied.push(next != from && !ended);
+            if behind {
+                wal_behind.push(id);
+            }
             from = next;
             valid_len = valid;
             if ended {
@@ -39441,7 +39672,7 @@ impl Db {
         // After the replay, whose refusals leave every file as found, and
         // before anything below cuts a file or removes one: every log file
         // listed, the ones past where the log ended included.
-        let set_aside = wal_set_aside(dir, &wal_ids)?;
+        let set_aside = wal_set_aside(dir, &wal_ids, &wal_behind)?;
         wal_ids.truncate(live_wal + 1);
         // The older files whose frames replay applied are loose, as a
         // rotation that left them unsynced would have left them: the first
@@ -64245,6 +64476,177 @@ mod wal_frames {
             |next, _| Ok(next),
         )?;
         Ok(got)
+    }
+
+    /// A frame as a test lays it: kind, key and value.
+    type Frame<'a> = (u8, &'a [u8], &'a [u8]);
+
+    /// A log file of id 7 at `path` holding `batches`, each its frames as
+    /// `(kind, key, value)` and its commit frame, numbered from zero.
+    fn log_of(path: &Path, batches: &[&[Frame]]) -> Vec<u8> {
+        let seed = wal_seed(7);
+        let mut buf = WAL_MAGIC.to_vec();
+        let mut seq = 0;
+        for b in batches {
+            let at = buf.len();
+            for &(kind, k, v) in b.iter() {
+                wal_frame(&mut buf, at, seq, seed, kind, k, v);
+                seq += 1;
+            }
+            wal_frame(&mut buf, at, seq, seed, WAL_COMMIT, &[], &[]);
+            seq += 1;
+        }
+        std::fs::write(path, &buf).unwrap();
+        buf
+    }
+
+    /// A frame of a kind this release does not read is walked past by its
+    /// length and judged by its batch (F10 of the format review): in a
+    /// batch whose commit frame and CRC verify it is a newer release's
+    /// frame, refused as one, in words, wherever the batch stands -- read
+    /// as the log's end, the batch and every acknowledged one behind it
+    /// were dropped with nothing said. In a batch that does not verify, it
+    /// is damage where a whole batch stands behind it and a tear where
+    /// nothing does.
+    #[test]
+    fn a_frame_of_a_kind_this_release_does_not_read_is_judged_by_its_batch() {
+        let dir = std::env::temp_dir().join(format!("supdb-next-wal-kind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wal-00000007");
+        let put = |k: &'static [u8]| (WAL_PUT, k, b"v".as_slice());
+        let newer: Frame = (7, b"n", b"");
+        let (a, b, e) = ([put(b"a")], [put(b"b")], [put(b"e")]);
+        for last in [false, true] {
+            let middle = [put(b"c"), newer, put(b"d")];
+            let mut batches: Vec<&[Frame]> = vec![&a, &b, &middle];
+            if !last {
+                batches.push(&e);
+            }
+            log_of(&path, &batches);
+            match replayed(&path, 0) {
+                Ok(got) => panic!("last={last}: a newer release's frame read as {got:?}"),
+                Err(e) => {
+                    assert_eq!(
+                        e.kind(),
+                        std::io::ErrorKind::Unsupported,
+                        "last={last}: {e}"
+                    );
+                    assert!(
+                        e.to_string()
+                            .contains("holds a frame of kind 7 that this release does not read"),
+                        "last={last}: in words: {e}"
+                    );
+                }
+            }
+        }
+        // The same frame in a batch that does not verify, with a whole
+        // batch behind it: damage.
+        let middle = [put(b"c"), newer, put(b"d")];
+        let mut buf = log_of(&path, &[&a, &middle, &e]);
+        // The newer frame's key: behind the header, the first batch (a
+        // put's frame of twenty bytes and its commit frame) and the put
+        // before it in its own batch, past its length, CRC word, sequence,
+        // kind and key length.
+        let key = WAL_MAGIC.len() + (20 + FRAME_HEADER + WAL_COMMIT_BODY) + 20 + 18;
+        assert_eq!(buf[key], b'n', "premise: the newer frame's key");
+        buf[key] ^= 1;
+        std::fs::write(&path, &buf).unwrap();
+        let e = replayed(&path, 0).expect_err("damage before a whole batch opened");
+        assert!(e.to_string().contains("is damaged"), "{e}");
+        // And at the file's end, with nothing behind it: a tear.
+        let mut buf = log_of(&path, &[&a, &middle]);
+        let at = buf.len() - FRAME_HEADER - WAL_COMMIT_BODY - 1;
+        buf[at] ^= 1;
+        std::fs::write(&path, &buf).unwrap();
+        assert_eq!(
+            replayed(&path, 0).unwrap(),
+            ["a=v"],
+            "a torn batch is not applied"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The look past a frame that failed for a whole batch behind it stops
+    /// at what follows a torn tail without reading all of it: a page of
+    /// zeros, and a recycled file's last life, whose commit frames are
+    /// below the sequence the walk reached. Each is held to its stop by a
+    /// whole batch of this file's laid beyond it, which the look would
+    /// otherwise find and refuse the file over.
+    #[test]
+    fn the_look_past_a_torn_tail_stops_at_zeros_and_at_a_last_life() {
+        let seed = wal_seed(7);
+        let mut frames = Vec::new();
+        for i in 0..3u64 {
+            let at = frames.len();
+            wal_frame(&mut frames, at, 10 + 2 * i, seed, WAL_PUT, b"k", b"v");
+            wal_frame(&mut frames, at, 11 + 2 * i, seed, WAL_COMMIT, &[], &[]);
+        }
+        // A whole batch of this file's that the look finds: the first is
+        // its anchor and the second the batch.
+        let tail = |prefix: &[u8]| {
+            let mut b = prefix.to_vec();
+            b.extend_from_slice(&frames);
+            b
+        };
+        let found = wal_whole_batch_behind(&tail(&[1; 64]), seed, 0, 10, 10);
+        assert!(found.is_some(), "premise: the batch behind is found");
+        // A page of zeros first.
+        let mut z = vec![1u8; 4096];
+        z.extend_from_slice(&[0; 4096]);
+        assert_eq!(wal_whole_batch_behind(&tail(&z), seed, 0, 10, 10), None);
+        // The last life's commit frames, under another seed, below `floor`.
+        let mut old = Vec::new();
+        for i in 0..2u64 {
+            let at = old.len();
+            wal_frame(&mut old, at, i, wal_seed(3), WAL_PUT, b"o", b"w");
+            wal_frame(&mut old, at, i + 1, wal_seed(3), WAL_COMMIT, &[], &[]);
+        }
+        let mut stale = vec![1u8; 3];
+        stale.extend_from_slice(&old);
+        assert_eq!(wal_whole_batch_behind(&tail(&stale), seed, 0, 10, 10), None);
+        // One commit frame's shape below it is not a last life: the
+        // sequence of the frame the walk ended before may be the byte
+        // changed.
+        let mut one = vec![1u8; 3];
+        one.extend_from_slice(&old[..old.len() / 2]);
+        assert!(wal_whole_batch_behind(&tail(&one), seed, 0, 10, 10).is_some());
+    }
+
+    /// Which bytes a lost sector can explain: a sector wholly inside the
+    /// bytes that do not read, and one reaching into them that holds
+    /// zeros from where they begin; never one that reaches past them, into
+    /// bytes that verified.
+    #[test]
+    fn a_lost_sector_reaches_the_bytes_that_do_not_read_by_its_shape() {
+        let buf = vec![1u8; 4096];
+        assert!(
+            wal_lost_sector_reaches(&buf, 100, 1100),
+            "a whole sector inside"
+        );
+        assert!(
+            !wal_lost_sector_reaches(&buf, 100, 1000),
+            "none inside, none of zeros"
+        );
+        assert!(!wal_lost_sector_reaches(&buf, 600, 1000));
+        let mut z = buf.clone();
+        z[700..1024].fill(0);
+        assert!(
+            wal_lost_sector_reaches(&z, 700, 900),
+            "zeros from the start to its end"
+        );
+        let mut z = buf.clone();
+        z[700..1000].fill(0);
+        assert!(
+            !wal_lost_sector_reaches(&z, 700, 900),
+            "its end holds bytes not zero"
+        );
+        let mut z = buf.clone();
+        z[512..1024].fill(0);
+        assert!(
+            wal_lost_sector_reaches(&z, 600, 700),
+            "a page's pad under a write"
+        );
     }
 
     /// A log that holds its commits (`SyncPolicy::Explicit`) writes none of

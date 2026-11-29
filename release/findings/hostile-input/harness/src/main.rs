@@ -472,8 +472,6 @@ fn read_segment(bytes: &[u8], m: &Model, check: bool) -> Outcome {
             sink += n.unwrap_or(0);
             true
         });
-        let mut w = blob.run_walk();
-        let _ = &mut w;
         let _ = blob.block_extents();
         let _ = blob.intersect_fixed(b"k00001", b"k00002", 8);
         std::hint::black_box(sink);
