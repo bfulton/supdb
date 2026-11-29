@@ -15154,7 +15154,12 @@ fn a_sync_failed_by_a_test_beside_a_helper_seam_answers_the_failure() {
             SegmentWriter::create(&d.join(format!("run-{helper_failed}.sup")), &opts).unwrap();
         w.set_inline_max(256);
         w.set_marks(true);
-        for k in 0..100u32 {
+        // Below the stride: fifty records and the head are some eleven
+        // kilobytes of the sixteen. A hundred were past it, so the armed
+        // helper ran and failed, and the check below held only while the
+        // thread was slower to start than the writer was to reach it
+        // (CI's ARM runner was not).
+        for k in 0..50u32 {
             w.begin(&hkey(k)).unwrap();
             w.value(&hval(k));
             w.end_with(false).unwrap();
