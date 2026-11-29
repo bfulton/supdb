@@ -1865,6 +1865,90 @@ fn a_frozen_tables_sixteen_byte_key_is_read_beside_an_open_run() {
     }
 }
 
+/// A damaged key index fails the open: a byte flipped anywhere in a named
+/// segment's key section -- here at a spread of places through it -- and
+/// the store is refused, in words that name the segment, with every file of
+/// its directory as it was found; put back, the store opens as itself. The
+/// section is verified against its checksum row at every open of a store
+/// in the clear (`Blob::open_with`), and nothing else stands in for it: an
+/// ordered index or a form file is rebuilt, a key section is not.
+#[test]
+fn a_flipped_byte_in_a_named_segments_key_section_refuses_the_open() {
+    let d = dir("key-section-damaged");
+    // A store of files: the test cuts a segment by its name.
+    let opts = common::files(common::options());
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let mut model = BTreeMap::new();
+    for k in 0..3000u32 {
+        let key = format!("key-{k:06}").into_bytes();
+        let v = format!("v{k}").into_bytes();
+        db.put(&key, &v);
+        model.insert(key, v);
+        if k % 500 == 499 {
+            db.commit().unwrap();
+        }
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.close().unwrap();
+    let seg = common::seg_names(&d)
+        .into_iter()
+        .max_by_key(|n| std::fs::metadata(d.join(n)).unwrap().len())
+        .expect("a named segment");
+    let path = d.join(&seg);
+    let clean = std::fs::read(&path).unwrap();
+    let (off, len) = {
+        let b = supdb::Blob::open(supdb::bytes::VecBytes(clean.clone())).unwrap();
+        assert!(b.index_checksummed(), "the premise: a checksum row");
+        (b.index_offset() as usize, b.index_bytes())
+    };
+    let files = || {
+        let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .map(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                let b = std::fs::read(e.path()).unwrap_or_default();
+                (n, b)
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    let mut tried = 0;
+    for at in (off..off + len).step_by((len / 13).max(1)) {
+        let mut bytes = clean.clone();
+        bytes[at] ^= 0x10;
+        std::fs::write(&path, &bytes).unwrap();
+        let before = files();
+        let e = Db::open(&d, opts.clone())
+            .err()
+            .unwrap_or_else(|| panic!("a flip at {} of the key section opened", at - off));
+        assert!(
+            e.to_string().contains(&seg),
+            "the refusal names the damaged segment {seg}: {e}"
+        );
+        assert!(files() == before, "a refused open changed the directory");
+        tried += 1;
+    }
+    assert!(tried >= 10, "the flips tried: {tried}");
+    std::fs::write(&path, &clean).unwrap();
+    let db = Db::open(&d, opts).unwrap();
+    let mut got = BTreeMap::new();
+    db.scan(
+        b"",
+        usize::MAX,
+        kv(&mut |k, v| {
+            got.insert(k.to_vec(), v.to_vec());
+        }),
+    )
+    .unwrap();
+    assert_eq!(got, model, "put back, the store opens as itself");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Every live segment has an ordered index, and one the open finds
 /// missing, damaged or describing another segment is rebuilt from the
 /// segment's keys, byte for byte, and counted.

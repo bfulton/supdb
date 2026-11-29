@@ -5847,6 +5847,14 @@ impl Wal {
     #[cold]
     #[inline(never)]
     fn write_sealed(&mut self, from: usize) -> Result<()> {
+        // A store whose read met a changed byte writes nothing more to its
+        // log: the write is put back and answers the failure, as every
+        // operation after it does (`Pager::check`), so nothing a caller
+        // gives it is acknowledged over it. Here, where only a store under
+        // a cipher writes.
+        if let Err(e) = self.path.parent().map_or(Ok(()), vault::check) {
+            return Err(self.put_back(e));
+        }
         let Some(enc) = &mut self.enc else {
             return Err(err("a sealed write of a log in the clear"));
         };
@@ -42896,6 +42904,12 @@ impl Db {
         self.join_upkeep();
         self.maint_request(MaintAsk::Settle)?;
         self.join_ahead();
+        // A store under a cipher whose read met a changed byte answers
+        // every operation after it, a settle's among them, whatever this
+        // one read (`Pager::check`).
+        if let Some(p) = &self.shared.pager {
+            p.check()?;
+        }
         Ok(())
     }
 

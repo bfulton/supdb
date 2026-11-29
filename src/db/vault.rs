@@ -1779,6 +1779,9 @@ impl Vault {
     /// the store is kept in one (`File::ride`), which is nothing for a file
     /// of the directory's.
     fn write_envelope_at(&self, mem: &OsFile, name: &str, key: &Key, sync: bool) -> Result<u64> {
+        // Nothing is made durable in a store whose read met a changed
+        // byte: the seal that would write this answers the failure.
+        self.pager.check()?;
         let aead = (self.data)(&key.0);
         let len = mem.metadata()?.len();
         // Under a key of the file's own, which has no name of the caller's.
