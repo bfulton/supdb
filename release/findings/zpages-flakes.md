@@ -212,3 +212,34 @@ empties the range. Whether `written_back` failed on the hosted run cannot
 be read now, since its result is discarded; keeping it (a count, as the
 other cold paths count their outcomes) is the instrument the next hosted
 failure would need. Not done here: it is not a fix of a proven cause.
+
+## 6. `a_settle_waits_for_the_form_files_the_store_asked_for` (from db-flakes)
+
+"settle joins asks, Evicted: the files were not put out: 430080 of
+1478656", once in `sh scripts/check.sh test` on a quiet machine at
+`427949e2` (1701c3f's engine).
+
+**Not reproduced, cause not proven.** At `927cdba9`'s engine: 0 of 240
+(four at once) and 0 of 300 (six at once beside four busy loops).
+
+The eviction the test asserts is one ask of the kernel read once: after
+the crossing's `WILLNEED` of each file (`zfile::ask_file`), the test waits
+until half the bytes read resident by `mincore`, drops each file it lists
+(`evict`: a sync, then `POSIX_FADV_DONTNEED`) and asserts under a quarter
+resident. 105 of 361 pages stayed. Two mechanisms leave pages after such
+a drop, and the sum does not tell them apart:
+
+- pages whose reads are still in flight. `mincore` counts a page the ask
+  has put in the cache before its read completes, so the half-resident
+  wait can end at once, and the drop skips a locked page.
+  `ask-inflight-probe.diff` stands in for that ask (each file dropped and
+  asked again just before the test's drop): green 8 of 8 here, plain and
+  in one file, on the loop ext4 and on the root disk, whose reads finish
+  before the drop. Not refuted, not shown.
+- whole files mapped, or not among those dropped: 105 pages is about two
+  of the seven files whole.
+
+The test's message now gives each file's pages beside the sum and the
+list it dropped (`a0b1c2d`... see the commit after this file), so the
+next failure names which. Next: that message, or a slower device
+(a `dm-delay` target) under the probe.

@@ -10519,9 +10519,30 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
             evict(&f);
         }
         let (size, out) = resident_under(&dir, "zpg-");
+        // Each file's pages beside the sum, so that a failure says whether
+        // whole files stayed (mapped, or not among those put out) or every
+        // file kept a part (reads still in flight at the drop).
+        let by_file = || -> Vec<(String, usize, u64)> {
+            common::store_paths(&dir)
+                .into_iter()
+                .filter_map(|p| {
+                    let name = p.file_name()?.to_string_lossy().into_owned();
+                    let len = common::store_len(&p);
+                    (name.starts_with("zpg-") && len > 0).then(|| {
+                        (
+                            name,
+                            common::cached_pages(&p, 0, len as usize),
+                            len.div_ceil(4096),
+                        )
+                    })
+                })
+                .collect()
+        };
         assert!(
             size > 0 && out * 4 < size,
-            "{what}: the files were not put out: {out} of {size}"
+            "{what}: the files were not put out: {out} of {size}, by file {:?}, put out {:?}",
+            by_file(),
+            form_files(&dir)
         );
         if case == Case::Held {
             inject.hold_asked(100);
