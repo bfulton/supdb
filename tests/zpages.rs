@@ -12188,6 +12188,7 @@ fn keys_of_partition(db: &Db, model: &Model, i: usize) -> Vec<Vec<u8>> {
 /// has since released, and so reads every partition served while some are
 /// not: seven attaches over six partitions, a merge's two outputs not yet
 /// attached, ended a wait before their file was given back.
+#[cfg(target_os = "linux")]
 fn all_served(c: &supdb::db::ZCounts) -> bool {
     c.form_files + c.small_partitions >= c.partitions
 }
