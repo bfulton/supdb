@@ -92,7 +92,8 @@
 //!   table refuses it. So the stores go to the shared table and back many
 //!   times a seed, under everything else the seed does, and between a
 //!   drop and the next claim the scans close the table no handle writes
-//!   (`Reader::leave_idle`), a range in which none did failing. No snapshot is
+//!   (`Reader::leave_idle`), a range whose seeds with the block cache saw
+//!   none failing. No snapshot is
 //!   taken over a shared live table, which isolates no read from a write.
 //!   No draw of the seed's own moves.
 //! - `ZFUZZ_SHAPES`: the key shapes a seed may draw from, as indexes from 0
@@ -3546,6 +3547,10 @@ fn run_range() {
     let mut share = [0u64; 6];
     let mut cond = [0u64; 7];
     let mut sharing_seeds = 0u64;
+    // Of those, the seeds with the block cache on, the one place a scan
+    // closes a shared table (`Reader::leave_idle`): a close returns the
+    // store to its cache, and with none a scan merges whatever stands.
+    let mut sharing_cached = 0u64;
     let mut stride = StrideStats::default();
     let mut paged = [0u64; 4];
     let ran = seeds.len();
@@ -3571,6 +3576,7 @@ fn run_range() {
         }
         if shares(&drawn) {
             sharing_seeds += 1;
+            sharing_cached += u64::from(drawn.cache);
         }
         match run_seed(seed, want_cache, verbose) {
             Ok(s) => {
@@ -3661,9 +3667,13 @@ fn run_range() {
             share[0], share[1], share[2], share[3], share[4], share[5]
         );
         // Asked to share, a range whose stores never went to the shared
-        // table and back tested nothing of it.
+        // table and back tested nothing of it, nor one whose seeds with
+        // the block cache never had a table closed by their scans.
         if sharing_seeds > 0
-            && (share[0] == 0 || share[1] + share[2] == 0 || share[3..].contains(&0))
+            && (share[0] == 0
+                || share[1] + share[2] == 0
+                || share[3] == 0
+                || (sharing_cached > 0 && share[4..].contains(&0)))
         {
             bad.push(format!(
                 "ZFUZZ_SHARE reached no flip in {sharing_seeds} sharing seeds: {share:?}"
