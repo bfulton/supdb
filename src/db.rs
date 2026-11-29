@@ -27519,6 +27519,12 @@ struct Snapshot {
     bounds: std::sync::Arc<SnapById>,
 }
 
+/// The bit of a block walk's count that says it stopped at the last key of
+/// a window cut short of its sources (`Overlay::cut`) and not at its limit
+/// or the store's end (`Reader::scan_blocks`): the top one, which no count
+/// of keys held in memory reaches.
+const WALK_CUT: usize = 1 << (usize::BITS - 1);
+
 /// Entries a filing may leave in `fresh` before it is folded into `side`.
 const SNAP_FRESH: usize = 256;
 
@@ -32448,11 +32454,14 @@ impl Reader {
         // three, for a number nothing read.
         if use_cache {
             let seen = self.scan_blocks(from, limit, unsealed, &mut f)?;
-            // A walk short of its limit stopped at the store's end, or at a
-            // window cut short of its sources, which says so
-            // (`FormsState::walk_cut`): asked only of a short walk.
-            if seen < limit && self.fs().walk_cut.get() != 0 {
-                return self.scan_blocks_resumed(limit, seen, unsealed, &mut f);
+            // A walk that stopped at a window cut short of its sources says
+            // so in its count's top bit (`WALK_CUT`), which no count of keys
+            // reaches: one test of the answer in hand, where a compare with
+            // the limit and a read of the forms' state kept the limit and
+            // the handle live across the walk, seven moves a scan
+            // (`scripts/cost.sh`, read by instruction).
+            if seen & WALK_CUT != 0 {
+                return self.scan_blocks_resumed(limit, seen & !WALK_CUT, unsealed, &mut f);
             }
             return Ok(seen);
         }
@@ -37595,8 +37604,8 @@ impl Reader {
             let walked = self.scan_blocks(&from, limit - seen, unsealed, f);
             let again = match &walked {
                 Ok(n) => {
-                    seen += n;
-                    seen < limit && self.fs().walk_cut.get() != 0
+                    seen += n & !WALK_CUT;
+                    n & WALK_CUT != 0
                 }
                 Err(_) => false,
             };
@@ -38216,7 +38225,7 @@ impl Reader {
                     self.count_takes(takes);
                     self.fs().window_resumes.add(0, 1);
                     self.fs().walk_cut.set(1 | (u8::from(canonical) << 1));
-                    return Ok(seen);
+                    return Ok(seen | WALK_CUT);
                 }
                 b += 1;
                 first = false;
