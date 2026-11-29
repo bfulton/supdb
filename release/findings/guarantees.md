@@ -363,9 +363,10 @@ How the gate's groups reach these:
   README says "every operation after it", but no commit or flush after the
   poison is asserted.
   **Fixed at `c38a1a7`**, a defect: a commit after the poison answered
-  `Ok` and made its batch durable, and a settle answered `Ok`. The sealed
-  log write and the envelope write (cipher-only paths) and `Db::settle`
-  now check the pager. `tests/cipher.rs::a_store_whose_read_met_a_changed_byte_answers_every_operation_after_it`,
+  `Ok` and made its batch durable, and a settle answered `Ok`. The log's
+  record seal (`LogCipher::seal_into`, at `443eacf`) and the envelope
+  write, both in `vault`, and `Db::settle` now check the pager; the
+  settle's naming of the pager is declared in `scripts/raises.txt`. `tests/cipher.rs::a_store_whose_read_met_a_changed_byte_answers_every_operation_after_it`,
   red on the tree before. A commit or a sync with nothing to write still
   answers `Ok`: it writes and acknowledges nothing; README's "every
   operation" is the docs pass's to narrow or keep. `Db::settle` gains a
