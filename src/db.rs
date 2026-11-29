@@ -1043,6 +1043,9 @@ pub struct ZCounts {
     pub sampled: u64,
     pub sample_declined: u64,
     pub sample_us: u64,
+    /// The sampler's jobs taken in by the controller's tick, whatever came
+    /// of them: `samples` less this is the job in flight.
+    pub samples_collected: u64,
     /// Readings refreshed from the last sample in place of a sample
     /// (`Options::zpages_build_at_finish`).
     pub sample_refreshed: u64,
@@ -27997,6 +28000,7 @@ impl Reader {
             sampled: get(&ev.sampled),
             sample_declined: get(&ev.sample_declined),
             sample_us: get(&ev.sample_us),
+            samples_collected: get(&ev.samples_collected),
             sample_refreshed: get(&ev.sample_refreshed),
             sample_from_files: get(&ev.sample_from_files),
             sample_t_f_ns: get(&ev.sample_t_f_ns),
@@ -57234,12 +57238,16 @@ impl Maint {
                 }
                 out
             });
-        if let Ok(handle) = spawned {
-            self.z_sampling = Some(ZSampling {
-                handle,
-                generation,
-                started: std::time::Instant::now(),
-            });
+        match spawned {
+            Ok(handle) => {
+                self.z_sampling = Some(ZSampling {
+                    handle,
+                    generation,
+                    started: std::time::Instant::now(),
+                });
+            }
+            // A job that never ran is taken in at once: nothing is in flight.
+            Err(_) => zfile::ZEvents::add(&self.shared.z.samples_collected, 1),
         }
     }
 
@@ -57262,6 +57270,7 @@ impl Maint {
         let job = self.z_sampling.take().expect("checked");
         let shared = self.shared.clone();
         let ev = &shared.z;
+        zfile::ZEvents::add(&ev.samples_collected, 1);
         zfile::ZEvents::add(
             &ev.sample_us,
             job.started.elapsed().as_micros().min(u64::MAX as u128) as u64,

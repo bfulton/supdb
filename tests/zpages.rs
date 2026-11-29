@@ -9725,6 +9725,27 @@ fn a_merges_outputs_have_their_form_files_when_it_lands() {
                     && c.finish_starts <= builders as u64,
                 "{what}: at most the builders' count at once: {c:?}"
             );
+            // The refresh's premise: no sample in flight once the builds
+            // end. A sample the landing asked for, still on its thread of
+            // the idle class when they end, is taken in after them and
+            // finds every file on disk: a reading at the partitions'
+            // generation, which no refresh replaces, and the selector
+            // installs from it. Two mechanisms reach the install; this test
+            // is of the refresh, so the sample is taken in first, ticked
+            // for since only a tick takes it in.
+            let t = std::time::Instant::now();
+            while {
+                let c = db.zpage_counts();
+                c.samples_collected < c.samples
+            } {
+                assert!(
+                    t.elapsed() < JOB_WALL,
+                    "{what}: a sample in flight past {JOB_WALL:?}: {:?}",
+                    db.zpage_counts()
+                );
+                wait_steps(&db, 1);
+            }
+            let samples = db.zpage_counts().samples;
             db.hold_zpage_build(false);
             wait_for("the builds at the outputs' finish to end", || {
                 db.zpage_counts().finish_live == 0 && db.merges_in_flight() == 0
@@ -9761,6 +9782,10 @@ fn a_merges_outputs_have_their_form_files_when_it_lands() {
             // disk, which no landing asked for: a reading is of the
             // partitions at a generation, and the builds' end changes none.
             let c = db.zpage_counts();
+            assert_eq!(
+                c.samples, samples,
+                "{what}: no sample since the builds were let go: {c:?}"
+            );
             assert!(
                 c.sample_refreshed >= 1,
                 "{what}: the reading refreshed against the files: {c:?}"
