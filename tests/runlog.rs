@@ -1247,15 +1247,18 @@ fn logged(db: &Db, b: u64) -> bool {
 }
 
 /// The bytes of the store's log files past their headers: the frames a
-/// file holds.
+/// file holds. A header is eight bytes, and twenty where its kind's 0x20
+/// says a salt and their CRC follow it (`WAL_SALTED`).
 fn log_frames(d: &Path) -> u64 {
     names(d, "wal-")
         .iter()
         .map(|n| {
-            std::fs::metadata(d.join(n))
-                .unwrap()
-                .len()
-                .saturating_sub(8)
+            let bytes = std::fs::read(d.join(n)).unwrap();
+            let head = match bytes.get(7) {
+                Some(k) if k & 0x20 != 0 => 20,
+                _ => 8,
+            };
+            (bytes.len() as u64).saturating_sub(head)
         })
         .sum()
 }

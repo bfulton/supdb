@@ -4701,12 +4701,13 @@ fn a_flipped_byte_anywhere_in_a_batch_is_damage_before_a_whole_batch_and_a_tear_
     // tear leaves, the open refuses as damage (`Wal::replay_frames`); in
     // the last batch, with nothing whole behind it, it is a torn tail and
     // loses that batch alone. A batch behind is found after the commit
-    // frame the walk stopped at, or after one that verifies, so damage to
-    // the length word or the kind of the commit frame of the batch before
-    // the last -- which make it no commit frame -- leaves nothing to say
-    // where the last begins, and it too reads as a tear. The batches are smaller than a sector, so no
-    // lost sector explains the bytes that fail. Every byte offset of a
-    // three-batch WAL is flipped in turn.
+    // frame the walk stopped at, after one that verifies, or 21 bytes past
+    // any frame the walk passed in the batch it ended in: damage to the
+    // length word or the kind of the commit frame of the batch before the
+    // last, which make it no commit frame, is found there (the second
+    // review's item 10, where those five bytes read as a tear and dropped
+    // two acknowledged batches). Every byte offset of a three-batch WAL is
+    // flipped in turn.
     let d = dir("flip");
     let mut db = Db::create(&d, common::options()).unwrap();
     let mut ends = Vec::new();
@@ -4764,9 +4765,7 @@ fn a_flipped_byte_anywhere_in_a_batch_is_damage_before_a_whole_batch_and_a_tear_
         // and whether a whole batch after a commit frame that verifies
         // stands behind it.
         let survive = ends.iter().position(|&e| off < e).unwrap();
-        let commit = ends[1] - 21;
-        let blind = (commit..commit + 4).contains(&off) || off == commit + 16;
-        let behind = survive < 2 && !(survive == 1 && blind);
+        let behind = survive < 2;
         let db = match Db::open(&dd, common::options()) {
             Ok(_) if behind => panic!("offset {off}: damage before a whole batch opened"),
             Ok(db) => db,

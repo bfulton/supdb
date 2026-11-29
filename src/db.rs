@@ -6977,6 +6977,29 @@ impl Wal {
                             return Ok(Some((e - FRAME_HEADER - WAL_COMMIT_BODY, later)));
                         }
                     }
+                    // A commit frame whose length or kind changed is no
+                    // commit frame, the walk past it reads the next batch's
+                    // frames as this one's, and nothing says where that
+                    // batch begins: each frame the walk passed in the batch
+                    // it ended in, walked again by the same lengths, is
+                    // tried as the commit frame, the batch after it 21
+                    // bytes on.
+                    let mut q = batch_start;
+                    while buf.len() - q >= FRAME_HEADER {
+                        let at = q + FRAME_HEADER + WAL_COMMIT_BODY;
+                        if at < buf.len() {
+                            if let Some((later, _)) =
+                                wal_batch_at(buf, at, seed, committed_seq, &mut budget)?
+                            {
+                                return Ok(Some((q, later)));
+                            }
+                        }
+                        let len = u32::from_le_bytes(buf[q..q + 4].try_into().unwrap()) as usize;
+                        match (q + FRAME_HEADER).checked_add(len) {
+                            Some(end) if end <= buf.len() && len >= 9 => q = end,
+                            _ => break,
+                        }
+                    }
                     wal_whole_batch_behind(buf, seed, batch_start, life, committed_seq, &mut budget)
                 })();
                 let found = match look {
@@ -39264,14 +39287,11 @@ impl Db {
                     SealCounts::add(&self.shared.seal_counts.loose_synced, 1);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                // Kept, as a failed sync is: the commit this sync is for
-                // stands written and unsynced, and a commit after an error
-                // given back would be written behind it.
-                Err(e) => return Err(self.keep_lost(e)),
+                Err(e) => return Err(self.unsynced_failed(e)),
             }
             self.loose_wals.remove(0);
         }
-        let chained = if self.fail_log_sync & FAIL_CHAIN != 0 {
+        let chained = if self.wal.loose && self.fail_log_sync & FAIL_CHAIN != 0 {
             self.fail_log_sync &= !FAIL_CHAIN;
             Err(std::io::Error::other(
                 "injected: the live log's header could not be chained",
@@ -39280,7 +39300,7 @@ impl Db {
             self.wal.chain(&mut self.wal_trace)
         };
         if let Err(e) = chained {
-            return Err(self.keep_lost(e));
+            return Err(self.unsynced_failed(e));
         }
         // What the log holds written first (`SyncPolicy::Explicit`), less
         // what a durable segment covers, which the commit every caller has
@@ -39312,6 +39332,24 @@ impl Db {
         self.wal.drop_synced();
         self.unsynced = 0;
         Ok(())
+    }
+
+    /// An error of a sync by policy before the live file's sync that is no
+    /// sync's own -- a loose file's open, the header's chaining: the
+    /// commit the sync is for stands written in the live file and
+    /// unsynced. Where the live header says each frame was synced before
+    /// the next was written (`WAL_SYNCED_EACH`), it is kept (`Db::lost`):
+    /// a commit after it would be written behind frames no sync covered,
+    /// which that header says no power cut leaves (the second review's
+    /// item 7). Elsewhere it is given back, and the next sync opens and
+    /// chains again: nothing of a device's writeback was consumed, and a
+    /// sync that answers covers everything written before it.
+    fn unsynced_failed(&mut self, e: std::io::Error) -> std::io::Error {
+        if self.wal.each {
+            self.keep_lost(e)
+        } else {
+            e
+        }
     }
 
     /// Whether anything written before the run in progress is behind no

@@ -2054,28 +2054,90 @@ fn a_failed_sync_of_a_loose_log_file_is_kept() {
 }
 
 /// The second review's item 7: two errors between a commit's write and its
-/// sync were given back and not kept -- the open of a loose log file for
-/// its sync, and the chaining of the live header -- so the store went on
-/// with the commit's batch written and unsynced, and the next commit
-/// wrote behind it. Each is kept, and answered to every sync and commit
-/// after it.
+/// sync that are no sync's own -- the open of a loose log file for its
+/// sync, and the chaining of the live header -- leave the commit's batch
+/// written and unsynced. Under `Always`, whose header says each frame was
+/// synced before the next was written, a commit after one given back was
+/// written behind it: each is kept, and answered to every sync and commit
+/// after it. Here the loose files are the older ones an open under
+/// `Always` replayed, which its first sync covers. Under `EveryN` nothing
+/// of a device's writeback was consumed, and the next sync opens again
+/// and covers all (`a_runs_due_commit_whose_log_sync_could_not_open_a_loose_file_syncs_it_at_the_next`).
 #[test]
-fn a_failed_open_of_a_loose_log_file_or_chain_of_its_header_is_kept() {
-    for (tag, fail) in [
-        ("open", Db::fail_next_loose_wal_open as fn(&mut Db)),
-        ("chain", Db::fail_next_wal_chain as fn(&mut Db)),
-    ] {
-        let (d, mut db) = rotated_loose(&format!("keep-{tag}"));
+fn a_failed_open_of_a_loose_log_file_or_chain_of_its_header_is_kept_under_always() {
+    let always = Options {
+        sync: SyncPolicy::Always,
+        ..rotated_loose_opts()
+    };
+    for (tag, fail) in [("open", Db::fail_next_loose_wal_open as fn(&mut Db))] {
+        let d = dir(&format!("dur-walsync-keep-{tag}"));
+        let mut db = Db::create(&made(&d), always.clone()).unwrap();
+        let mut i = 0u32;
+        while db.seal_waits().wal_rotations == 0 {
+            put_commit(&mut db, &format!("b{i:07}"), &"x".repeat(100)).unwrap();
+            i += 1;
+            assert!(i < 10_000, "the log never rotated");
+        }
+        put_commit(&mut db, "after", "the rotation").unwrap();
+        killed(db, &d);
+        let mut db = Db::open(&d, always.clone()).unwrap();
         fail(&mut db);
         assert!(
-            db.sync().is_err(),
-            "{tag}: the injected failure was reached"
+            put_commit(&mut db, "y", "Y").is_err(),
+            "{tag}: the injected failure was reached at the first commit's sync"
         );
         kept(db.sync(), &format!("{tag}: the sync after"));
         kept(
             put_commit(&mut db, "z", "Z"),
             &format!("{tag}: a commit after"),
         );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    // The live header loose under the bit: a run closed over its failed
+    // write with commits no sync covered, the frames after it in a file
+    // that says so (`WAL_LOOSE_RUN`), which the closing commit's sync
+    // chains.
+    {
+        let d = dir("dur-walsync-keep-chain");
+        let opts = Options {
+            sync: SyncPolicy::Always,
+            ..run_arms().remove(0).1
+        };
+        let mut db = Db::create(&d, opts).unwrap();
+        db.append(b"a0000000", b"v");
+        db.commit().unwrap();
+        db.sync().unwrap();
+        db.fail_next_run_write();
+        for i in 1..30_000u32 {
+            db.append(format!("a{i:07}").as_bytes(), &[b'x'; 100]);
+        }
+        injected(db.commit(), "the failed write's commit");
+        db.fail_next_wal_chain();
+        db.put(b"0000", b"below");
+        assert!(
+            db.commit().is_err(),
+            "chain: the injected failure was reached at the closing commit's sync"
+        );
+        kept(db.sync(), "chain: the sync after");
+        kept(put_commit(&mut db, "z", "Z"), "chain: a commit after");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    // Under `EveryN`: given back, and the next sync covers.
+    for (tag, fail) in [
+        ("open", Db::fail_next_loose_wal_open as fn(&mut Db)),
+        ("chain", Db::fail_next_wal_chain as fn(&mut Db)),
+    ] {
+        let (d, mut db) = rotated_loose(&format!("back-{tag}"));
+        fail(&mut db);
+        assert!(
+            db.sync().is_err(),
+            "{tag}: the injected failure was reached"
+        );
+        db.sync()
+            .unwrap_or_else(|e| panic!("{tag}: the next sync covers: {e}"));
+        put_commit(&mut db, "z", "Z").unwrap();
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -5624,7 +5686,16 @@ fn a_recycled_log(tag: &str, sync: SyncPolicy) {
         }
         assert!(i < 200_000, "{tag}: the live file never was a recycled one");
     }
+    // Everything sealed, and three commits after the seal that no
+    // manifest covers, for the byte changed below: a byte of a covered
+    // batch is read past (`a_plain_log_with_a_covered_batch_changed_reads_past_it`).
+    db.flush().unwrap();
+    db.settle().unwrap();
     let wal = live_wal_name(&db);
+    for t in 0..3 {
+        put_commit(&mut db, &format!("t{t}"), &"x".repeat(200)).unwrap();
+    }
+    assert_eq!(live_wal_name(&db), wal, "{tag}: premise: no rotation since");
     let (_, _, written) = db.wal_durable();
     db.sync().unwrap();
     killed(db, &d);
@@ -5645,12 +5716,22 @@ fn a_recycled_log(tag: &str, sync: SyncPolicy) {
         reads(&db, &format!("r{k:07}"), &"x".repeat(200), tag);
     }
     drop(db);
-    // Its own frames changed: a byte of the first commit after `start`.
+    // Its own frames changed: a byte of the first of the three, two whole
+    // batches behind it.
     for (n, b) in &found {
         std::fs::write(d.join(n), b).unwrap();
     }
     let mut bytes = was.clone();
-    let at = written as usize - 10 * (23 + 23 + 8 + 200 + 21) - 30;
+    // A delete frame of a two-byte key (length, CRC word, sequence, kind,
+    // the key's length, the key), the put's (the same and the value), and
+    // the commit frame.
+    let batch = (8 + 8 + 1 + 1 + 2) + (8 + 8 + 1 + 1 + 2 + 200) + 21;
+    let at = written as usize - 3 * batch + 30;
+    assert_eq!(
+        &was[written as usize - 3 * batch + 18..written as usize - 3 * batch + 20],
+        b"t0",
+        "{tag}: premise: the first of the three's delete frame"
+    );
     bytes[at] ^= 1;
     std::fs::write(&log, &bytes).unwrap();
     match (Db::open(&d, opts.clone()), sync) {

@@ -3065,12 +3065,15 @@ impl LogCipher {
     }
 
     /// The first record past the failed one at `o.stop` that bears a nonce
-    /// of this open of the file -- the prefix of the last record that
-    /// opened, and a count past its -- and opens, where the failed record
-    /// bears that prefix too: a record this open wrote, whose length may be
-    /// what failed, and the records after it as damaged as it. A record
-    /// that fails at the walk's end in an honest file is the last life's,
-    /// under a prefix of its own, and no look is made.
+    /// of the open that wrote it, a count past its, and opens: under the
+    /// failed record's own prefix and count -- a record whose length is
+    /// what failed, the first an open wrote among them (the second review's
+    /// item 11: each open draws a prefix of its own, and the first record
+    /// after a reopen was looked past by the prefix of the open before) --
+    /// and under the last record that opened's, where the failed record's
+    /// nonce is what failed. A prefix of zeroes is a tail no record was
+    /// written to, and is not looked for. A record of a last life's under
+    /// its own prefix opens under no key of this file's.
     fn by_nonce(
         &self,
         file: &[u8],
@@ -3078,30 +3081,35 @@ impl LogCipher {
         spend: &mut dyn FnMut(usize) -> Result<()>,
         plain: &mut Vec<u8>,
     ) -> Result<Option<usize>> {
-        let (p, Some(last)) = (o.stop, o.last) else {
-            return Ok(None);
-        };
+        let p = o.stop;
         if file.len() - p < RECORD_HEAD + TAG {
             return Ok(None);
         }
-        let prefix = &file[last + 4..last + 12];
         let count =
             |q: usize| u32::from_le_bytes(file[q + 12..q + RECORD_HEAD].try_into().unwrap());
-        if &file[p + 4..p + 12] != prefix {
-            return Ok(None);
+        let mut nonces = vec![(&file[p + 4..p + 12], count(p))];
+        if let Some(last) = o.last {
+            let prefix = &file[last + 4..last + 12];
+            if prefix != nonces[0].0 {
+                nonces.push((prefix, count(last)));
+            }
         }
-        let after = count(last);
-        let mut q = p + 1;
-        while q + RECORD_HEAD + TAG <= file.len() {
-            if &file[q + 4..q + 12] == prefix && count(q) > after {
-                if let Some(e) = record_end(file, q) {
-                    spend(e - q)?;
-                    if self.open_record(file, q, plain).is_some() {
-                        return Ok(Some(e));
+        for (prefix, after) in nonces {
+            if prefix.iter().all(|&b| b == 0) {
+                continue;
+            }
+            let mut q = p + 1;
+            while q + RECORD_HEAD + TAG <= file.len() {
+                if &file[q + 4..q + 12] == prefix && count(q) > after {
+                    if let Some(e) = record_end(file, q) {
+                        spend(e - q)?;
+                        if self.open_record(file, q, plain).is_some() {
+                            return Ok(Some(e));
+                        }
                     }
                 }
+                q += 1;
             }
-            q += 1;
         }
         Ok(None)
     }
@@ -5805,6 +5813,36 @@ pub(crate) mod tests {
         bad[starts[3] - 1] ^= 1;
         let (n, r) = walk(&bad, free);
         assert_eq!((n, r.unwrap()), (2, (true, vec![3, 4, 5, 6])));
+        // A second open of the file writes on under a prefix of its own,
+        // and the length of its first record changed: the record after it
+        // found by the failed record's own prefix and the count after its
+        // (the second review's item 11), where the prefix of the record
+        // before, the first open's, found nothing.
+        let mut second = v.log_resume(4, 5, 4, &wrapped).unwrap().unwrap();
+        let mut two = file.clone();
+        let mut more = Vec::new();
+        for i in 8..12u8 {
+            more.push(two.len());
+            second
+                .seal_into(two.len() as u64, &[i; 40], &mut rec)
+                .unwrap();
+            two.extend_from_slice(&rec);
+        }
+        two[more[0]] ^= 1;
+        let o = log.open_records(&two, 68, &mut Vec::new());
+        assert_eq!(
+            o.ends.len(),
+            8,
+            "premise: the walk ends at the second open's first"
+        );
+        let mut seen = Vec::new();
+        let found = log
+            .records_behind(&two, &o, free, |p| {
+                seen.push(p[0]);
+                Ok(p[0] == 10)
+            })
+            .unwrap();
+        assert_eq!((found, seen), (true, vec![9, 10]));
         // Records 2 and 3 changed: 3 passed by its length, 4 found.
         let mut bad = file.clone();
         bad[starts[3] - 1] ^= 1;
