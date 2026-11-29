@@ -11839,8 +11839,13 @@ impl PieceWriter {
             tombstone || self.0.records > 0,
             "a piece's record with no value carries the tombstone flag"
         );
-        self.2.any |= tombstone;
-        self.2.bare |= self.0.records == 0;
+        // Asked of a delete alone, as the open's walk asks it
+        // (`Seg::bloom_and_tombs`): a word written at every key of a merge
+        // was four instructions a key in its walk (`scripts/cost.sh`).
+        if tombstone {
+            self.2.any = true;
+            self.2.bare |= self.0.records == 0;
+        }
         self.0.end_with(tombstone)
     }
 
@@ -16876,6 +16881,10 @@ impl MemTable {
         chunk
     }
 
+    // Inline: the seal's walk of a table's chains called it at every
+    // record once the lay stood beside that walk, twenty-six instructions
+    // a record by `scripts/cost.sh`'s `merge`.
+    #[inline]
     fn chunk_prev(&self, off: u64) -> u64 {
         if self.stream {
             // One value a key, in its record: no chain.
