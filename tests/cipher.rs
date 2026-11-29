@@ -3698,3 +3698,75 @@ fn a_checkpoint_under_a_cipher_is_refused_and_nothing_changes() {
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The second review's item 6: under `SyncPolicy::Explicit` a spill holds
+/// several batches, and split at the most a record holds the first record
+/// was whole earlier batches and the head of a large one; a later record
+/// of it torn, the open applied the earlier batches and cut the file at
+/// the end of the record before them, so they stood in the table and not
+/// in the file, and the commits after them stood past a gap. A batch that
+/// does not fit what the record being filled has room for begins a record
+/// of its own. Five small commits, one of 20 KB, a sync, a kill, the log cut
+/// inside the large batch's records; opened, committed to, synced, killed
+/// and opened again: the five and the commit after them, each read.
+#[test]
+fn a_sealed_spill_past_one_record_keeps_the_batches_before_the_one_cut() {
+    let dir = scratch("sealed-spill-split");
+    let opts = Options {
+        direct_ingest: false,
+        sync: supdb::SyncPolicy::Explicit,
+        ..under(1)
+    };
+    let mut db = Db::create(&dir, opts.clone()).unwrap();
+    db.log_records_at_most(1000);
+    for i in 0..5u8 {
+        db.put(&[b'a', i], b"small");
+        db.commit().unwrap();
+    }
+    let big: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+    db.put(b"big", &big);
+    db.commit().unwrap();
+    db.sync().unwrap();
+    let log = {
+        let (p, _, _) = db.wal_durable();
+        p.file_name().unwrap().to_string_lossy().into_owned()
+    };
+    let was = snapshot(&dir);
+    drop(db);
+    restore(&dir, &was);
+    let file = std::fs::read(dir.join(&log)).unwrap();
+    std::fs::write(dir.join(&log), &file[..file.len() - 5000]).unwrap();
+    let read = |db: &Db, k: &[u8]| {
+        let mut out = Vec::new();
+        db.read_all(k, vf(&mut |v| out.push(v.to_vec()))).unwrap();
+        out
+    };
+    let mut db = Db::open(&dir, opts.clone()).expect("a cut inside the large batch opens");
+    for i in 0..5u8 {
+        assert_eq!(
+            read(&db, &[b'a', i]),
+            vec![b"small".to_vec()],
+            "a{i}, at the open"
+        );
+    }
+    assert!(read(&db, b"big").is_empty(), "the batch cut");
+    db.put(b"after", b"it");
+    db.commit().unwrap();
+    db.sync().unwrap();
+    let was = snapshot(&dir);
+    drop(db);
+    restore(&dir, &was);
+    let db = Db::open(&dir, opts).expect("the commit after the cut opens");
+    for i in 0..5u8 {
+        assert_eq!(
+            read(&db, &[b'a', i]),
+            vec![b"small".to_vec()],
+            "a{i}, reopened"
+        );
+    }
+    assert_eq!(
+        read(&db, b"after"),
+        vec![b"it".to_vec()],
+        "the commit after"
+    );
+}

@@ -6335,8 +6335,21 @@ impl Wal {
         let mut at = from;
         let mut written = self.written;
         let mut r = Ok(());
+        // Of a batch larger than a record, the bytes still to seal.
+        let mut big_left = 0usize;
         while r.is_ok() && at < self.pending.len() {
-            let n = (self.pending.len() - at).min(self.record_max);
+            let n = if big_left > 0 {
+                big_left.min(self.record_max)
+            } else {
+                match wal_whole_batches(&self.pending, at, self.record_max) {
+                    (fit, _) if fit > at => fit - at,
+                    (_, first) => {
+                        big_left = first - at;
+                        self.record_max
+                    }
+                }
+            };
+            big_left = big_left.saturating_sub(n);
             let enc = self.enc.as_mut().expect("a sealed log");
             // The seal's seam asked apart from the write's, so a seal
             // that fails reaches the check below as a real one would.
@@ -7099,6 +7112,33 @@ fn wal_batch_at(
         q = end;
     }
     Ok(None)
+}
+
+/// Of the frames `pending` holds from `at`, which begin a batch, where the
+/// whole batches that fit in `room` bytes from `at` end, `at` for none;
+/// and where the first batch ends. A sealed write fills a record with
+/// whole batches while they fit (`Wal::write_sealed`), so a record that
+/// fails its tag takes no batch with it that a record before it holds,
+/// and one too large for a record begins records of its own.
+fn wal_whole_batches(pending: &[u8], at: usize, room: usize) -> (usize, usize) {
+    if pending.len() - at <= room {
+        return (pending.len(), pending.len());
+    }
+    let (mut fit, mut first) = (at, None);
+    let mut q = at;
+    while pending.len() - q >= FRAME_HEADER + 9 {
+        let len = u32::from_le_bytes(pending[q..q + 4].try_into().unwrap()) as usize;
+        let end = q + FRAME_HEADER + len;
+        if len == WAL_COMMIT_BODY && pending[q + FRAME_HEADER + 8] == WAL_COMMIT {
+            first.get_or_insert(end);
+            if end - at > room {
+                break;
+            }
+            fit = end;
+        }
+        q = end;
+    }
+    (fit, first.unwrap_or(pending.len()))
 }
 
 /// Where a record's frames, `plain`, begin with a whole batch under
