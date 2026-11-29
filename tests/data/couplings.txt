@@ -203,7 +203,7 @@ src/db.rs	Wal::begin	vault::under	code	1	S6	log_begin under vault::under
 src/db.rs	Wal::chain	vault::real	code	1	S6	the log's pass-by-name surfaced in the engine (check 2.3)
 src/db.rs	Wal::open_append	sealed log/manifest	code	2	S6	sealed header read
 src/db.rs	Wal::open_append	vault::under	code	1	S6	sealed header read
-src/db.rs	Wal::replay	sealed log/manifest	code	5	S6	open_records, and the record behind the one that failed (open_record_after) from the first record's place
+src/db.rs	Wal::replay	sealed log/manifest	code	3	S6	open_records
 src/db.rs	Wal::replay	vault::under	code	1	S6	open_records
 src/db.rs	Wal::resume	cipher	code	1	S6	log_resume
 src/db.rs	Wal::resume	sealed log/manifest	code	3	S6	log_resume
@@ -281,8 +281,8 @@ src/db/pager.rs	Paged::make	kind of form file	code	1	S1	regenerable by the form 
 src/db/vault.rs	Kind::suffix	kind of form file	code	5	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
 src/db/vault.rs	LogCipher::<item>	log record	code	2	S6	
 src/db/vault.rs	LogCipher::new	log record	code	2	S6	
-src/db/vault.rs	LogCipher::open_record	log record	code	2	S6	one record, split out of open_records
-src/db/vault.rs	LogCipher::open_record_after	log record	code	6	S6	the record behind the one that failed, by its length or its nonce (HM-1)
+src/db/vault.rs	LogCipher::by_nonce	log record	code	5	S6	the record behind the one that failed, found by the nonce after its own (HM-1)
+src/db/vault.rs	LogCipher::open_record	log record	code	1	S6	one record, split out of open_records
 src/db/vault.rs	LogCipher::open_records	log record	code	1	S6	
 src/db/vault.rs	LogCipher::seal_into	log record	code	4	S6	
 src/db/vault.rs	PlatformRoom::claimed	form module path	code	1	G3	zfile::buffers_mapped: the large buffers the store has mapped, which a following cache gives way to at once; behind Memory with the budget (R12)
@@ -330,6 +330,7 @@ src/db/vault.rs	a_kept_file_lives_in_memory_and_reaches_the_directory_as_an_enve
 src/db/vault.rs	a_kept_file_lives_in_memory_and_reaches_the_directory_as_an_envelope	kind of form file	test	5	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
 src/db/vault.rs	a_kept_file_lives_in_memory_and_reaches_the_directory_as_an_envelope	seg/ord/form ident	test	4	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
 src/db/vault.rs	a_log_opens_to_its_records_and_ends_at_the_first_that_fails	log record	test	12	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
+src/db/vault.rs	the_records_behind_a_failed_one_are_walked_and_the_work_is_bounded	log record	test	9	S6	the records behind a failed one, by length, by nonce, and the budget (HM-1)
 src/db/vault.rs	a_path_the_door_is_not_in_front_of_writes_nothing	file name prefix/suffix	test	6	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
 src/db/vault.rs	a_path_the_door_is_not_in_front_of_writes_nothing	seg/ord/form ident	test	3	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
 src/db/vault.rs	a_reopened_store_reads_what_was_named_and_sweeps_what_was_not	file name prefix/suffix	test	34	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
@@ -343,6 +344,7 @@ src/db/vault.rs	a_sealed_manifest_opens_whole_or_not_at_all	manifest	test	16	S6	
 src/db/vault.rs	a_sealed_manifest_opens_whole_or_not_at_all	seg/ord/form ident	test	6	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
 src/db/vault.rs	companion	seg/ord/form ident	code	4	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
 src/db/vault.rs	const RECORD_HEAD	log record	code	1	S6	
+src/db/vault.rs	record_end	log record	code	2	S6	a record's end by its length, for open_record and the records behind (HM-1)
 src/db/vault.rs	create	passes(	code	1	S6	the log, the spare and the manifest pass to the directory by name
 src/db/vault.rs	create_rw	passes(	code	1	S6	the log, the spare and the manifest pass to the directory by name
 src/db/vault.rs	disk_parse	kind of form file	code	5	S6	envelope naming by kind, the persist and companion cascade, the sweep rule

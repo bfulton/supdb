@@ -2665,34 +2665,28 @@ impl LogCipher {
     /// A file's unwritten tail reads as zeroes, a record of no bytes whose
     /// tag is zeroes, and it is the tag that refuses it: nothing here asks
     /// what a length is.
-    pub(crate) fn open_records(
-        &self,
-        file: &[u8],
-        from: usize,
-        plain: &mut Vec<u8>,
-    ) -> Vec<(usize, u64)> {
+    pub(crate) fn open_records(&self, file: &[u8], from: usize, plain: &mut Vec<u8>) -> Opened {
         let mut ends = Vec::new();
-        let mut p = from;
+        let (mut p, mut last) = (from, None);
         while let Some(end) = self.open_record(file, p, plain) {
             ends.push((plain.len(), end as u64));
+            last = Some(p);
             p = end;
         }
-        ends
+        Opened {
+            ends,
+            stop: p,
+            last,
+        }
     }
 
     /// The record at `p` of a log file's bytes, decrypted and appended to
     /// `plain`, and where it ends in the file; none, and `plain` as it was,
     /// where it is not whole or fails its check.
     fn open_record(&self, file: &[u8], p: usize, plain: &mut Vec<u8>) -> Option<usize> {
-        if file.len() - p < RECORD_HEAD + TAG {
-            return None;
-        }
-        let len = u32::from_le_bytes(file[p..p + 4].try_into().unwrap());
+        let end = record_end(file, p)?;
         let body = p + RECORD_HEAD;
-        let end = body
-            .checked_add(len as usize)
-            .and_then(|e| e.checked_add(TAG))
-            .filter(|&e| e <= file.len())?;
+        let len = (end - TAG - body) as u32;
         let nonce: [u8; NONCE] = file[p + 4..body].try_into().unwrap();
         let tag: [u8; TAG] = file[end - TAG..end].try_into().unwrap();
         let at = plain.len();
@@ -2707,38 +2701,83 @@ impl LogCipher {
         Some(end)
     }
 
-    /// Past the record at `p` that `open_records` ended at, the next record
-    /// of this file's, decrypted into `plain`: where it begins, or none.
-    /// It is first the one the failed record's length says follows it.
-    /// Where that one does not open, and the failed record bears the nonce
-    /// that follows the one of the record before it, `last`'s -- a record
-    /// this open of the file wrote, whose length may be what failed -- it
-    /// is the record further on that bears the nonce after that, looked
-    /// for to a page of zeros, where a pre-written extent begins, or the
-    /// file's end. A record that opens is this file's, at its place, under
-    /// its key, so one behind a record that failed says the log goes on
-    /// past it (`Wal::replay`).
-    pub(crate) fn open_record_after(
+    /// Past the record `open_records` ended at, the records of this file's
+    /// behind it, each decrypted and handed to `found` until it answers
+    /// that the record holds what it looks for: whether one did. The first
+    /// is the one the failed record's length says follows it, or, where
+    /// that one does not open and the failed record bears the nonce that
+    /// follows the one of the record before it -- a record this open of
+    /// the file wrote, whose length may be what failed -- the record
+    /// further on that bears the nonce after that, looked for to the
+    /// file's end; then each the one before's length names, to the first
+    /// that does not open. A record that opens is this file's, at its
+    /// place, under its key. Every byte decrypted, a trial's included, is
+    /// `spend`'s, which refuses once the work is past what a file's own
+    /// tail could ask (`Wal::replay`).
+    pub(crate) fn records_behind(
         &self,
         file: &[u8],
-        p: usize,
-        last: Option<usize>,
-        plain: &mut Vec<u8>,
-    ) -> Option<usize> {
-        if file.len() - p < RECORD_HEAD + TAG {
-            return None;
+        o: &Opened,
+        spend: &mut dyn FnMut(usize) -> Result<()>,
+        mut found: impl FnMut(&[u8]) -> Result<bool>,
+    ) -> Result<bool> {
+        let mut plain = Vec::new();
+        let Some(mut end) = self.record_after(file, o, spend, &mut plain)? else {
+            return Ok(false);
+        };
+        loop {
+            if found(&plain)? {
+                return Ok(true);
+            }
+            plain.clear();
+            let Some(next) = record_end(file, end) else {
+                return Ok(false);
+            };
+            spend(next - end)?;
+            if self.open_record(file, end, &mut plain).is_none() {
+                return Ok(false);
+            }
+            end = next;
         }
-        let len = u32::from_le_bytes(file[p..p + 4].try_into().unwrap());
-        let next = (p + RECORD_HEAD)
-            .checked_add(len as usize)
-            .and_then(|e| e.checked_add(TAG))
-            .filter(|&e| e <= file.len());
-        if let Some(next) = next {
-            if self.open_record(file, next, plain).is_some() {
-                return Some(next);
+    }
+
+    /// `records_behind`'s first record, into `plain`, and where it ends.
+    fn record_after(
+        &self,
+        file: &[u8],
+        o: &Opened,
+        spend: &mut dyn FnMut(usize) -> Result<()>,
+        plain: &mut Vec<u8>,
+    ) -> Result<Option<usize>> {
+        let p = o.stop;
+        let Some(failed_end) = record_end(file, p) else {
+            return self.by_nonce(file, o, spend, plain);
+        };
+        if let Some(e) = record_end(file, failed_end) {
+            spend(e - failed_end)?;
+            if self.open_record(file, failed_end, plain).is_some() {
+                return Ok(Some(e));
             }
         }
-        let last = last?;
+        self.by_nonce(file, o, spend, plain)
+    }
+
+    /// The record past the failed one at `o.stop` that bears the nonce two
+    /// after the last record that opened, where the failed one bears the
+    /// one after it.
+    fn by_nonce(
+        &self,
+        file: &[u8],
+        o: &Opened,
+        spend: &mut dyn FnMut(usize) -> Result<()>,
+        plain: &mut Vec<u8>,
+    ) -> Result<Option<usize>> {
+        let (p, Some(last)) = (o.stop, o.last) else {
+            return Ok(None);
+        };
+        if file.len() - p < RECORD_HEAD + TAG {
+            return Ok(None);
+        }
         let after = |n: &[u8]| -> Option<[u8; NONCE]> {
             let count = u32::from_le_bytes(n[8..].try_into().unwrap()).checked_add(1)?;
             let mut a = [0u8; NONCE];
@@ -2746,28 +2785,51 @@ impl LogCipher {
             a[8..].copy_from_slice(&count.to_le_bytes());
             Some(a)
         };
-        let failed = after(&file[last + 4..last + RECORD_HEAD])?;
+        let Some(failed) = after(&file[last + 4..last + RECORD_HEAD]) else {
+            return Ok(None);
+        };
         if file[p + 4..p + RECORD_HEAD] != failed {
-            return None;
+            return Ok(None);
         }
-        let want = after(&failed)?;
-        const PAGE: usize = 4096;
+        let Some(want) = after(&failed) else {
+            return Ok(None);
+        };
         let mut q = p + 1;
         while q + RECORD_HEAD + TAG <= file.len() {
-            if q.is_multiple_of(PAGE)
-                && file
-                    .get(q..q + PAGE)
-                    .is_some_and(|pg| pg.iter().all(|&b| b == 0))
-            {
-                return None;
-            }
-            if file[q + 4..q + RECORD_HEAD] == want && self.open_record(file, q, plain).is_some() {
-                return Some(q);
+            if file[q + 4..q + RECORD_HEAD] == want {
+                if let Some(e) = record_end(file, q) {
+                    spend(e - q)?;
+                    if self.open_record(file, q, plain).is_some() {
+                        return Ok(Some(e));
+                    }
+                }
             }
             q += 1;
         }
-        None
+        Ok(None)
     }
+}
+
+/// What `open_records` read of a log file: each record's ends in the
+/// plaintext and in the file, the place the first that did not open
+/// stands at, and where the last that did begins.
+pub(crate) struct Opened {
+    pub(crate) ends: Vec<(usize, u64)>,
+    stop: usize,
+    last: Option<usize>,
+}
+
+/// Where the record whose head is at `p` ends by its length, if the file
+/// holds that much.
+fn record_end(file: &[u8], p: usize) -> Option<usize> {
+    if file.len().checked_sub(p)? < RECORD_HEAD + TAG {
+        return None;
+    }
+    let len = u32::from_le_bytes(file[p..p + 4].try_into().unwrap());
+    (p + RECORD_HEAD)
+        .checked_add(len as usize)
+        .and_then(|e| e.checked_add(TAG))
+        .filter(|&e| e <= file.len())
 }
 
 // ------------------------------------------------------------- the door --
@@ -5227,6 +5289,81 @@ pub(crate) mod tests {
         );
     }
 
+    /// Past the record a log's walk stopped at, the records behind it: the
+    /// one its length names, or, its length changed, the one bearing the
+    /// next nonce; then each by the one before's length, walked on past
+    /// those `found` passes over, to the first that does not open. And a
+    /// file forged so that every sixteen bytes bear the nonce looked for,
+    /// each behind a length that runs to the file's end, is refused once
+    /// the work spent passes the budget, where each trial decrypted the
+    /// file's tail (the review's item 6).
+    #[test]
+    fn the_records_behind_a_failed_one_are_walked_and_the_work_is_bounded() {
+        let real = dir("log-behind");
+        let held = Vault::create(&real, &cipher(1)).unwrap();
+        let v = held.vault();
+        let (mut log, wrapped) = v.log_begin(4).unwrap();
+        let mut file = vec![0u8; 68];
+        let mut rec = Vec::new();
+        let mut starts = Vec::new();
+        for i in 0..8u8 {
+            starts.push(file.len());
+            log.seal_into(file.len() as u64, &[i; 40], &mut rec)
+                .unwrap();
+            file.extend_from_slice(&rec);
+        }
+        let log = v.log_resume(4, &wrapped).unwrap();
+        let free = &mut |_: usize| Ok(());
+        let walk = |file: &[u8], spend: &mut dyn FnMut(usize) -> Result<()>| {
+            let o = log.open_records(file, 68, &mut Vec::new());
+            let mut seen = Vec::new();
+            let r = log.records_behind(file, &o, spend, |p| {
+                seen.push(p[0]);
+                Ok(p[0] == 6)
+            });
+            (o.ends.len(), r.map(|f| (f, seen)))
+        };
+        // Record 2's tag changed: 3 found by its length, 4 to 6 walked on.
+        let mut bad = file.clone();
+        bad[starts[3] - 1] ^= 1;
+        let (n, r) = walk(&bad, free);
+        assert_eq!((n, r.unwrap()), (2, (true, vec![3, 4, 5, 6])));
+        // Record 2's length changed: 3 found by its nonce.
+        let mut bad = file.clone();
+        bad[starts[2]] ^= 1;
+        let (n, r) = walk(&bad, free);
+        assert_eq!((n, r.unwrap()), (2, (true, vec![3, 4, 5, 6])));
+        // The forged tail: the nonce looked for every sixteen bytes.
+        let mut forged = file[..starts[3]].to_vec();
+        forged[starts[2]] ^= 1;
+        let want = {
+            let mut n = file[starts[1] + 4..starts[1] + RECORD_HEAD].to_vec();
+            let c = u32::from_le_bytes(n[8..].try_into().unwrap()) + 2;
+            n[8..].copy_from_slice(&c.to_le_bytes());
+            n
+        };
+        let body = 1usize << 20;
+        let at = forged.len();
+        forged.resize(at + body + 64, 0);
+        let mut q = at;
+        while q + RECORD_HEAD <= at + body {
+            let len = (forged.len() - q - RECORD_HEAD - TAG) as u32;
+            forged[q..q + 4].copy_from_slice(&len.to_le_bytes());
+            forged[q + 4..q + RECORD_HEAD].copy_from_slice(&want);
+            q += 16;
+        }
+        let mut left = 4 * forged.len() as u64 + (1 << 20);
+        let budget = &mut |n: usize| match left.checked_sub(n as u64) {
+            Some(l) => {
+                left = l;
+                Ok(())
+            }
+            None => Err(refused("spent")),
+        };
+        let (_, r) = walk(&forged, budget);
+        assert_eq!(r.unwrap_err().to_string(), "spent");
+    }
+
     /// A log's records open in order to what was sealed, and stop at the
     /// first that was changed, moved, cut, or is another file's.
     #[test]
@@ -5247,7 +5384,7 @@ pub(crate) mod tests {
         assert!(!holds(&file, b"second"));
         let log = v.log_resume(4, &wrapped).unwrap();
         let mut plain = b"HEAD".to_vec();
-        let got = log.open_records(&file, 68, &mut plain);
+        let got = log.open_records(&file, 68, &mut plain).ends;
         assert_eq!(plain, b"HEADfirst batchthe second, longer batch3");
         assert_eq!(got, vec![(15, ends[0]), (39, ends[1]), (40, ends[2])]);
         // Any byte of the second record changed: the first alone.
@@ -5255,7 +5392,7 @@ pub(crate) mod tests {
             let mut bad = file.clone();
             bad[at] ^= 1;
             let mut plain = Vec::new();
-            let got = log.open_records(&bad, 68, &mut plain);
+            let got = log.open_records(&bad, 68, &mut plain).ends;
             assert_eq!(
                 (plain.as_slice(), got.len()),
                 (&b"first batch"[..], 1),
@@ -5265,7 +5402,7 @@ pub(crate) mod tests {
         // Cut anywhere: the records whole before the cut.
         for cut in 68..file.len() {
             let mut plain = Vec::new();
-            let got = log.open_records(&file[..cut], 68, &mut plain);
+            let got = log.open_records(&file[..cut], 68, &mut plain).ends;
             assert_eq!(
                 got.len(),
                 ends.iter().filter(|&&e| e as usize <= cut).count()
@@ -5274,15 +5411,21 @@ pub(crate) mod tests {
         // The second record in the first's place is not the first.
         let mut moved = file[..68].to_vec();
         moved.extend_from_slice(&file[ends[0] as usize..ends[1] as usize]);
-        assert!(log.open_records(&moved, 68, &mut Vec::new()).is_empty());
+        assert!(log
+            .open_records(&moved, 68, &mut Vec::new())
+            .ends
+            .is_empty());
         // Another file's cipher, and another file's wrapped key.
         assert!(v.log_resume(5, &wrapped).is_none());
         let (other, _) = v.log_begin(4).unwrap();
-        assert!(other.open_records(&file, 68, &mut Vec::new()).is_empty());
+        assert!(other
+            .open_records(&file, 68, &mut Vec::new())
+            .ends
+            .is_empty());
         // Zeroes, as a file's unwritten tail reads, are not a record.
         let mut zeros = file.clone();
         zeros.extend_from_slice(&[0u8; 64]);
-        assert_eq!(log.open_records(&zeros, 68, &mut Vec::new()).len(), 3);
+        assert_eq!(log.open_records(&zeros, 68, &mut Vec::new()).ends.len(), 3);
     }
 
     /// Nonces under one key never repeat, across the count's end too.

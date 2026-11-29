@@ -4605,6 +4605,58 @@ fn a_changed_byte_inside_the_log(tag: &str, base: Options) {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A value of zeros is a value: a batch of ten thousand zero bytes, every
+/// bit of its frames changed in turn under `Always`, with whole batches
+/// behind it, is refused as damage at each. The look that found the
+/// batches behind ended at the first page of zeros it met, taking a value
+/// for the zeros a pre-written file runs on in (the review's item 4), and
+/// the store opened without the batches behind.
+#[test]
+fn a_changed_byte_beside_a_value_of_zeros_is_refused_as_damage() {
+    let d = dir("dur-mid-zeros");
+    let opts = Options {
+        direct_ingest: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+    let zeros = vec![0u8; 10_000];
+    for i in 0..20u32 {
+        let k = format!("k{i:04}");
+        db.put(k.as_bytes(), if i == 10 { &zeros } else { b"v" });
+        db.commit().unwrap();
+    }
+    let wal = live_wal_name(&db);
+    killed(db, &d);
+    let log = d.join(&wal);
+    let was = std::fs::read(&log).unwrap();
+    // Batch 10: behind ten batches of a put of one byte each.
+    let small = (8 + 8 + 1 + 1 + 5) + (8 + 8 + 1 + 1 + 5 + 1) + 21;
+    let from = WAL_HEAD as usize + 10 * small;
+    let to = from + small - 1 + 10_000;
+    assert!(
+        was[from + 46..from + 46 + 8192].iter().all(|&b| b == 0),
+        "premise: zeros in the batch"
+    );
+    let mut cases = 0;
+    for at in (from..from + 64).chain(to - 64..to) {
+        for bit in [0, 3, 7] {
+            let mut bytes = was.clone();
+            bytes[at] ^= 1 << bit;
+            std::fs::write(&log, &bytes).unwrap();
+            let e = Db::open(&d, opts.clone())
+                .err()
+                .unwrap_or_else(|| panic!("byte {at} bit {bit} opened"));
+            assert!(
+                e.to_string().contains("is damaged"),
+                "byte {at} bit {bit}: {e}"
+            );
+            cases += 1;
+        }
+    }
+    assert_eq!(cases, 384);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn a_changed_byte_inside_the_log_is_refused_as_damage_and_not_read_as_a_tear() {
     a_changed_byte_inside_the_log("plain", Options::default());
