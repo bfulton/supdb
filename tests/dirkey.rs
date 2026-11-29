@@ -18,7 +18,9 @@
 
 use std::path::{Path, PathBuf};
 use supdb::dirkey::{self, DirKey, DirState};
-use supdb::{Db, Encryption, Options, SyncPolicy};
+#[cfg(target_os = "linux")]
+use supdb::SyncPolicy;
+use supdb::{Db, Encryption, Options};
 
 mod common;
 use common::{kv, vf};
