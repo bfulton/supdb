@@ -417,3 +417,15 @@ been retired before the wait, which is most of them (the first install);
 any after a merge has retired attached partitions ends early in the same
 way. Not changed here, unproven per site: the next step is each site
 read for a retirement before it.
+
+## Round two's gate
+
+`sh scripts/check.sh` on `bd8d6420`, in its own worktree and `TMPDIR`:
+build, test, stride and onefile green (every `test result` with 0
+failed), then `lint` red at the format gate ("run 'sh scripts/fmt.sh' to
+fix"). `b18b6c73` is the formatter's change alone (whitespace, two
+files); on it `sh scripts/check.sh lint wasm bench lists` ended "all
+checks passed: lint wasm bench lists" (door, seal, the cost-red anchors,
+`hostile` 0 failures, the ratchet green, 346 commits signed). The fuzz
+past the gate's ranges (`ZFUZZ_FROM=24 ZFUZZ_TO=524`, `fuzz_range`) on
+`b18b6c73`: green under `ZFUZZ_CIPHER=1` and under `ZFUZZ_ONEFILE=1`.
