@@ -23,14 +23,14 @@ Paste this into a new session:
 > delete branches or close PRs: Bright does those. Read first, in order:
 > `release/HANDOFF.md` (this file), `release/STATUS.md` and
 > `release/phase1.md`, and the repo's `CLAUDE.md` and `bench/CLAUDE.md`,
-> which are authoritative. Phase 1's code is landed (`1701c3f`); the
-> spill pass, its count against C0, is being read function by function
-> (`release/HANDOFF.md`, "Carried on the merged tree"). Nine sessions took
+> which are authoritative. Phase 1 is done: its code (`1701c3f`) and the
+> spill pass, its count against C0 read function by function
+> (`release/findings/spill-pass.md`). Nine sessions took
 > the open flakes and phase 3's fixes in parallel, each on its own branch
 > off `1701c3f` ("Sessions off `1701c3f`" below): merge each with the three
-> checks and run a round after each batch. Next, in order: (1) the spill
-> pass's reds read by instruction, each fixed or declared in
-> `scripts/raises.txt`; (2) the sessions' branches merged and gated;
+> checks and run a round after each batch. Next, in order: (1) the
+> sessions' branches reviewed, merged and gated, the table below saying
+> which are in; (2) a count of the merged tree against `ef7b425`;
 > (3) every flake to a proven cause (Bright: "track down completely any
 > flakiness": a forced phase, a fix, a mutant, never a retry or a wider
 > margin), the open ones with their next steps in
@@ -69,7 +69,7 @@ Rounds run on the merged tree (`release/tools/round.sh`):
 | 7 | `386db9e` (I7's fix `aeca7b4`; track D's PR26 and PR27, merged with the three checks by `release/tools/merge3.py`) | all green but two, each fixed and run again green on `543ea3b`: `bench`'s format check (the merged arm list, `543ea3b`) and `lists`, refused on a shallow clone (`git fetch --unshallow`) | red against `aeca7b4` by four functions, every probe's total down but `scan_z` +6.1 and `scan_long_z` +14.7 an op, which are libc's allocator, `memset` and `memcmp` alone, in bound (heap placement). Read by function: on `merge` `MemTable::chunk_prev` goes from 2.8M instructions to none while its callers `Db::seal_table::{closure#4}` (+8.5 an op) and `compact_run` (+5.0) gain 2.7M between them, inlining that moved (PR26's record stream changed `MemTable`); on `work` `work_probe::main` +0.83 an op against `chunk_len`, `chunk_prev` and `value_at` down 7.6M; `MemTable::len` +700 over the run on the commits. Not yet read by instruction: carried to the spill pass, where `compact_run` and the closure are counted against C0 after PR18 | green |
 | 8 | group 18 (`aed653f`, `a74a9da` as they stood before rustfmt) | all green but `lint` and `bench`, both rustfmt's layout of group 18's edits; the two commits rewritten as rustfmt writes them, token for token the same, and the merges made again on them | red only by `Reader::settle_each` +1.36 an op on `land` (the probe +0.30): carried to the spill pass | green |
 | 9 | groups 19, 28, 29 and 30 merged (`03fd979`, `d7622d8`, `3f80f43`) | all green but `lint`: clippy's needless struct update on six one-field `ReadOptions` literals and `pager::keep_apart` dead on the macOS check, both fixed in the merge (`cfg(all(test, target_os = "linux"))`) | red by `Reader::pwalk_seek` +1.0 a scan on `scan_z` (the probe +0.20), `Db::seal_table::{closure#4}` and `compact_run` on `merge`, `BuildCtx::materialize` +1.4 an op on `land` (the probe down 12.6), `Maint::answer`, `Reader::scan_blocks` and `vault::sync_dir` by a few hundred over the run: carried to the spill pass | green |
-| spill | `1701c3f` against C0 (`b3a043dc`), the head's probes on both sides | `1701c3f`'s groups all green, run after the count in the round worktree | every probe's total down against C0 (read −74, read_z −98, scan −362, scan_z −386, scan_long_z −5,601, merge −80, land −36, seal −18, work −64 an op); fourteen functions gained past their slack, each being read by instruction (a reader and a refuter each): `ZFile::open_group_with`, `Reader::pwalk_seek`, `ZCursor::stride_seek`, `Db::append_batch` (the hostile-input raise), `Reader::build_over`, `Reader::sync_log`, `Reader::patch_block`, `BuildCtx::materialize`, `SegmentWriter::end_with`, `Db::seal_table::{closure#4}`, `merge_walk::main`, `seal_probe::seal`, `Blob::scan_at_in`, and the open path's few hundred over the run | green on `1701c3f` |
+| spill | `1701c3f` against C0 (`b3a043dc`), then `ef7b425` with the spill pass's fixes (`3694dd6`), the docs and the db flakes' sessions merged | all green on `1701c3f`, on `e29ce15` and on `ef7b425` (the round worktree, each group on its own) | red by name and read by function, every probe's total down: `release/findings/spill-pass.md` has each gained function, what was taken back (the `vzeroupper`s in `sync_log`'s loop, at `patch_block`'s return and before each record of `append_batch`; `oldest_for`'s saves; the merge probe's shuffle) and what stands (inlining that moved, layout, and the hostile-input fixes' checks) | green on `1701c3f` and on `ef7b425` |
 
 ## Branches still to merge
 
@@ -127,26 +127,19 @@ coordinating session when done. Merge each with the three checks
 | cipher-bound | `claude/supdb-pretag-cipher-bound` | the cipher cache past its budget: `the_compact_form_is_built_and_read_within_a_cache_the_store_does_not_fit` (the backed bytes bounded, `peak_backed`, a give-back at `Paged::back`) and `the_builders_rest_at_every_block_of_a_store_of_wide_values` |
 | cipher-looks | `claude/supdb-pretag-cipher-looks` | `db::cipher_looks`: the close that joins a merge, the read's rest that waits, the read's settle ahead of its walk |
 | zpages-flakes | `claude/supdb-pretag-zpages-flakes` | I2, the coding taken back (`coding_repicks`), the build ahead's residency premise, and the two onefile build-ahead tests |
-| db-flakes | `claude/supdb-pretag-db-flakes` | I4, H closed with its arm, what "I5" was, the hunts' scripts rebuilt for phase 4, the `fresh_process` mutant |
-| wal-format | `claude/supdb-pretag-wal-format` | HM-1 (mid-log WAL damage read as a tear) with F10, HM-2 (an empty extent under `inline_max` 0), F3's newer-slot refusal, F9, F13 |
+| db-flakes | `claude/supdb-pretag-db-flakes` | **done, merged** (`e29ce15`, `ef7b425`): I4 fixed (the test's premise: the segment work lands a finished merge without a commit; the merge held at its start), H closed with its arm, "I5" reconstructed as the zpages `coding_repicks` test, the hunts' scripts and `premise.sh` committed, the `fresh_process` mutant red; found and fixed besides: the two-seams durable test at the helper's stride, and the open's slot test beside a machine-wide sync |
+| wal-format | `claude/supdb-pretag-wal-format` | **done at `e42cd881`, under review, not merged**. HM-1 (mid-log WAL damage read as a tear) with F10, HM-2 (an empty extent under `inline_max` 0), F3's newer-slot refusal, F9, F13 |
 | unsafe | `claude/supdb-pretag-unsafe` | US-1 (the sequence lock's copy, TSan), US-2 (`zlz4`'s ISA), US-3 (references over memory others write), with a pairing of the shared table's cells |
 | guarantees | `claude/supdb-pretag-guarantees` | H1 (checksums per store) with F5, H2 (`SyncPolicy::Explicit`'s failure contract and seams), M4 (an `EveryN` oracle round), M5 (one-file fault injection), the test lows |
-| docs | `claude/supdb-pretag-docs` | phase 5's removed options in the docs, M1, M2, M3, M6, M7 and the doc lows, every public `Options` field's rustdoc |
-| crypto | `claude/supdb-pretag-crypto` | `crypto.md`'s mediums (the nonce's `id[..8]`, the envelope's identity, `cipher_rewrap`'s doc, the README's tampering), its code lows, and F14 |
+| docs | `claude/supdb-pretag-docs` | **done, merged** (`de6edf7`): the removed options and arms out of the docs, M1, M2, M3, M6 (under a cipher; the kernel key's twin needs the fscrypt set), M7, the doc lows, the public `Options` fields' rustdoc. Its findings beside the docs are in `release/findings/docs.md`: rustdoc ran in no group (now in `lint`, `8b537b6`); `SegmentWriter::last_value` written and never read, and `bench/src/run.rs`'s `hot_starts` counters that nothing emits, both still to take out |
+| crypto | `claude/supdb-pretag-crypto` | **done at `14cd0009`, under review, not merged** (envelope version 2; the marker's version 2 refuses cipher stores made before it; eleven couplings raised, Bright's to confirm). `crypto.md`'s mediums (the nonce's `id[..8]`, the envelope's identity, `cipher_rewrap`'s doc, the README's tampering), its code lows, and F14 |
 
 ## Carried on the merged tree
 
-- **Spills.** `Reader::settle_each` (batch 2, track A's PR5, track B's
-  PR10), `Reader::patch_block` (track B's PR10, `splice_run` inlined),
-  `Reader::scan_blocks` +1 a scan and `Reader::scan` +0.83 an op on `work`
-  (track C's PR16); `supdb_get` on the point read was fixed by track A
-  (`fac7f89`, the shared table's lean read out of line): each read by
-  instruction as register allocation after a removal, each with its probe
-  above zero. They are fixed once all the tracks that move them are
-  merged, and counted against C0 (`release/phase1.md`).
-- **`compact_run`** +2.0 an op on `merge` (track C's PR13): counted again at
-  PR18's end; one try at a shape, else declared in `scripts/raises.txt`
-  with its reading.
+- **Spills and `compact_run`.** Done: the spill pass
+  (`release/findings/spill-pass.md`). Against C0 `compact_run` reads 35 an
+  op under, and the carried spills are either taken back or net under zero
+  with what moved.
 - **The hostile-input fixes' raises**, each a check a wrong answer needed:
   `Db::append_batch` and `put_batch` about 5 an op on `load_*` and
   `commit_*` (the batch's length pass), `Db::append`, `put` and `delete` 2
