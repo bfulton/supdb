@@ -18730,12 +18730,11 @@ struct Slot {
     /// by the accessors, which sum the slots.
     scans: AtomicU64,
     blockpath: AtomicU64,
-    /// The writes this slot's handle has asked of a shared live table
-    /// since it joined `Shared::writer_slots`, refused ones and its claim
-    /// (`Db::writer`) among them: written by the handle alone, a plain
-    /// load and store on this line, and summed under the list's lock
-    /// where the store asks whether a handle has written
-    /// (`Shared::handle_writes`).
+    /// The writes the handles that held this slot have asked of a shared
+    /// live table, refused ones and a claim (`Db::writer`) among them:
+    /// written by the handle that holds it alone, a plain load and store
+    /// on this line, and summed under the writers' list's lock where the
+    /// store asks whether a handle has written (`Shared::handle_writes`).
     shared_writes: AtomicU64,
     /// Reads and scans this handle made over a store with pieces and no
     /// partition (`Options::adaptive_shape`).
@@ -31279,8 +31278,8 @@ impl Reader {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             // A slot another handle held keeps that handle's count, which
-            // left with it (`writes_departed`).
-            writes.store(0, AtomicOrdering::Relaxed);
+            // `writes_departed` took as well when it left: the sum counts
+            // it twice from here, and still moves only by a write.
             w.push(slot);
         }
         writes.store(

@@ -1873,7 +1873,12 @@ fn idle_leave(name: &str, o: Options) {
     // The handles' last write. Both stay alive and idle from here, as a
     // pool's connections that wrote and now only read: an idle handle
     // holds the table shared no more than a gone one.
+    // A third handle writes once and is dropped halfway through the rent
+    // below: a handle that leaves has written nothing by leaving.
+    let w3 = db.reader().unwrap();
+    write(&mut db, || w3.put(&again, &model[&again]));
     write(&mut db, || w.put(&again, &model[&again]));
+    let mut w3 = Some(w3);
     // From here the writer commits nothing until the table has settled.
     // Beside a shared table that may be written, no scan goes through the
     // cache: one round, all of it before the close.
@@ -1888,6 +1893,9 @@ fn idle_leave(name: &str, o: Options) {
         assert!(scans < 100, "the scans never closed the table");
         r.scan(&key(0), 50, kv(&mut |_, _| {})).unwrap();
         scans += 1;
+        if scans == 6 {
+            drop(w3.take());
+        }
         assert_eq!(
             db.reader_scans().1,
             blocks,
@@ -1948,16 +1956,16 @@ fn idle_leave(name: &str, o: Options) {
 
     // Over the fresh table, a write in the table across the scans' close:
     // it takes the table open and is held inside it while the scans after
-    // its count close the table, which cannot settle past its pin. A
-    // write of the other handle's after the close is refused and asks, and
-    // the writer's commit closes the table as a freeze does, waits the
-    // held write out and holds, the table settled and not yet published
-    // frozen: the other handle's write is refused there again. The held
-    // write, made before the close found it, asks for nothing. The table is then
-    // as one the scans settled themselves, which stands the cache down no
-    // longer (`State::sharing`), the moment's state no different from the
-    // one a scan's settle leaves before the writer's next freeze. Let go,
-    // the commit installs another shared table for the write that
+    // its count close the table, which cannot settle past its pin. Made
+    // before the close found it, it asks for nothing: the commit after it
+    // installs no table. A write of the other handle's after the close is
+    // refused and asks, and the writer's commit closes the table as a
+    // freeze does and holds, the table settled and not yet published
+    // frozen: the other handle's write is refused there again. The table
+    // is then as one the scans settled themselves, which stands the cache
+    // down no longer (`State::sharing`), the moment's state no different
+    // from the one a scan's settle leaves before the writer's next freeze.
+    // Let go, the commit installs another shared table for the write that
     // asked.
     let gate = db.reader().unwrap();
     db.hold_shared_writes(2_000_000);
@@ -1988,6 +1996,16 @@ fn idle_leave(name: &str, o: Options) {
             [2, 1],
             "a scan settled the table with a write in it"
         );
+        // The held write ends, and the commit after it asks for nothing.
+        let w = writing.join().unwrap();
+        let installs = db.share_counts()[0];
+        db.commit().unwrap();
+        assert_eq!(
+            db.share_counts()[0],
+            installs,
+            "a write the close found made asked for a table"
+        );
+        assert!(db.live_shared(), "the closed table left with nothing asked");
         let first = !w2.put(&key(13), b"after-the-close").unwrap();
         assert!(first, "a table a scan closed took a write after the close");
         db.hold_shared_closed(true);
@@ -1996,7 +2014,6 @@ fn idle_leave(name: &str, o: Options) {
             assert!(!leaving.is_finished(), "the commit froze no table");
             std::thread::yield_now();
         }
-        let w = writing.join().unwrap();
         let refused = !w2.put(&key(13), b"in-the-window").unwrap();
         let stood = gate.sharing_read();
         gate.release_shared_closed();
