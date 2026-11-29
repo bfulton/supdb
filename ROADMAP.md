@@ -280,24 +280,26 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   platform with no such generation is told. Done when neither two opens nor
   two such copies can share a nonce to any harm, a test resumes one state
   twice, and no cell under a cipher reads slower for it.
-- [ ] **A form builder under a cipher out of the foreground's cores.**
-  Under a cipher the form builder runs in the normal scheduling class: it
-  holds the cache from its first read to its last, and a thread of the
-  idle class, which runs only when nothing else wants its core, held the
-  evictor while the cache filled to several times its budget. A hold
-  scoped to the builder's files did not cure it: whatever state the
-  starved builder shares with the evictor waits on it in turn, a chunk it
-  left mid-fill first. Beside the builds, `supdb-cipher`'s scan after the
-  ten-percent burst, ycsb-D and ycsb-E lean slower for it
-  (`release/findings/cipher-bound.md`). Wanted: the build's reads and
-  fills through the cache on a thread of the normal class, handing each
-  page's records over as plain bytes to an encoder in the idle class that
-  takes no hold, no fill, no lock of the pager's and no view of the
-  cache, its output handed to the store by the normal thread. Done when
-  those three cells pair at or above `1701c3f`'s under a cipher in two
-  sittings, with the compact form's cache test in `tests/cipher.rs`
-  green beside four busy loops and the idle-class check on a hold in
-  place.
+- [ ] **A form builder under a cipher out of the foreground's cores.** Under
+  a cipher the form builder runs in the normal scheduling class: it holds the
+  cache from its first read to its last, and a thread of the idle class,
+  which runs only when nothing else wants its core, held the evictor while
+  the cache filled to several times its budget. A hold scoped to the
+  builder's files did not cure it: whatever state the starved builder shares
+  with the evictor waits on it in turn, a chunk it left mid-fill first.
+  Beside the builds, `supdb-cipher`'s scan after the ten-percent burst,
+  ycsb-D and ycsb-E lean slower for it (`release/findings/cipher-bound.md`).
+  Wanted (the owner, 2026-11-29): nothing the evictor or a read waits on is
+  held by a thread of the idle class. First, a builder that shares nothing:
+  it reads its segment beside the cache, into a buffer of its own, as a merge
+  reads its inputs, and stays in the idle class with no hold, no fill and no
+  lock of the pager's; what it decrypts that the cache also holds is the idle
+  class's time. Its output's path, which the cache counts, is to be read for
+  a wait as well. Failing that, whoever waits does the work itself, or raises
+  the builder's class for as long as it waits. Done when those three cells
+  pair at or above `1701c3f`'s under a cipher in two sittings, with the
+  compact form's cache test in `tests/cipher.rs` green beside four busy loops
+  and the idle-class check on a hold in place.
 - [ ] **The page layer.** The cipher runs through the engine as an envelope
   a file, a memory file while it is written and a sealed record in the log,
   so a run's double write, an envelope written after its segment, a form
