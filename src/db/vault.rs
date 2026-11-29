@@ -2631,6 +2631,13 @@ impl LogCipher {
         a
     }
 
+    /// The failure a read of the store met, if one has (`Pager::check`):
+    /// what a log that holds its commits answers before it holds one, as
+    /// `seal_into` does before it seals one.
+    pub(crate) fn refused(&self) -> Result<()> {
+        self.pager.check()
+    }
+
     /// `plain` as the record that lands at `at` in the file, into `out`:
     /// `len u32 | nonce | ciphertext | tag`.
     pub(crate) fn seal_into(&mut self, at: u64, plain: &[u8], out: &mut Vec<u8>) -> Result<()> {

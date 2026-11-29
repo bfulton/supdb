@@ -5581,6 +5581,15 @@ impl Wal {
         let before = self.batch_at;
         let took = self.staged();
         if took {
+            // Under a cipher, a store whose read met a changed byte holds
+            // no commit, as it seals none (`LogCipher::seal_into`): the
+            // batch stays staged and the commit answers the failure.
+            if let Some(enc) = &self.enc {
+                if let Err(e) = enc.refused() {
+                    self.unframe_commit();
+                    return Err(e);
+                }
+            }
             self.batch_at = self.pending.len();
             self.touched = self.touched.max(self.batch_at);
             self.marks.push_back((self.seq, self.batch_at));
