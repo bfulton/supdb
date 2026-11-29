@@ -12294,11 +12294,7 @@ mod tests {
         };
         let base = Supdb::create(&dir("base")).unwrap();
         let b = base.db.as_ref().unwrap().options();
-        for arm in [
-            "supdb-nofitshort",
-            "supdb-bgidle",
-            "supdb-mergeahead",
-        ] {
+        for arm in ["supdb-nofitshort", "supdb-bgidle", "supdb-mergeahead"] {
             assert_eq!(
                 open(arm, &dir(&format!("{arm}-open")), 1).unwrap().name(),
                 arm
