@@ -1,0 +1,13 @@
+--- a/tests/db.rs
++++ b/tests/db.rs
+@@ -10076,6 +10076,10 @@
+         assert_eq!(db.merges_in_flight(), 0, "no merge before the flush");
+         db.hold_merge_start(true);
+         db.flush().unwrap();
++        // Probe: the writer late to read after the flush.
++        if let Ok(ms) = std::env::var("PROBE_I4_LATE_MS") {
++            std::thread::sleep(std::time::Duration::from_millis(ms.parse().unwrap()));
++        }
+         let (parts, pieces) = db.levels();
+         assert_eq!(
+             parts, 0,

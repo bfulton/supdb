@@ -117,7 +117,7 @@ const FREEING: u8 = 2;
 
 /// The stored chunk a store's envelopes are written in, and the plaintext
 /// in one: `crypt`'s default, which is what `Vault::write_envelope` writes.
-const CHUNK_SHIFT: u32 = crypt::DEFAULT_CHUNK_SHIFT;
+pub(crate) const CHUNK_SHIFT: u32 = crypt::DEFAULT_CHUNK_SHIFT;
 pub(crate) const CHUNK: usize = (1 << CHUNK_SHIFT) - TAG;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -174,6 +174,7 @@ impl Hold {
     /// reads of the holds are: whichever of the two came second sees the
     /// first.
     fn pin(&self) {
+        idle_class_holds_nothing();
         loop {
             let e = self.pager.era.load(Ordering::SeqCst);
             self.at.store(e, Ordering::SeqCst);
@@ -256,6 +257,33 @@ impl Drop for Hold {
         debug_pinned(false);
         self.at.store(0, Ordering::SeqCst);
         lock(&self.pager.holds).retain(|a| !Arc::ptr_eq(a, &self.at));
+    }
+}
+
+/// Under debug assertions, that the thread standing a hold, at its taking
+/// and at every rest, is not in the idle scheduling class (`SCHED_IDLE`).
+/// The kernel runs a thread of that class only when nothing else wants its
+/// core, and every moment it is off its core is a wait under its hold that
+/// does not say it holds nothing: the evictor waits it out, and the cache
+/// holds whatever the threads beside it read meanwhile. A form builder of
+/// that class, beside four busy threads, held the evictor 120 to 400 ms,
+/// in which the segment work took a merge's outputs in whole, and the
+/// cache held five to nine times its budget. A thread cannot leave the
+/// class again without a privilege the store does not ask for, so a
+/// thread that will hold stays out of it (`db::idle_cpu_priority`).
+#[inline]
+fn idle_class_holds_nothing() {
+    #[cfg(all(debug_assertions, target_os = "linux"))]
+    {
+        // SAFETY: a call that takes no pointer and reads the calling
+        // thread's policy.
+        let policy = unsafe { libc::sched_getscheduler(0) };
+        assert_ne!(
+            policy,
+            libc::SCHED_IDLE,
+            "a thread of the idle scheduling class holds the cache: the evictor waits for it \
+             to run, and it runs only when nothing else wants its core"
+        );
     }
 }
 
@@ -350,7 +378,7 @@ pub struct PagerCounts {
     pub breaths: u64,
     /// Asks of several chunks, two or more of them not here, whose
     /// ciphertext was asked of the kernel in one piece before the first
-    /// was decrypted (`StoreCipher::chunks_apart` off).
+    /// was decrypted.
     pub together: u64,
     /// Readings of the room by a cache whose budget follows it, and the
     /// times the budget was lowered between two readings for memory the
@@ -425,6 +453,10 @@ const ROOM_SWAMP: u64 = 32 << 20;
 struct Follow {
     room: Box<dyn Room>,
     at: Mutex<Followed>,
+    /// A test's hold on the evictor's looks at the room, from its first,
+    /// until the test lets it go (`Pager::following_held`).
+    #[cfg(test)]
+    held: AtomicBool,
 }
 
 /// Where a following cache stands with its room.
@@ -471,7 +503,8 @@ pub(crate) struct Pager {
     /// there is somewhere to read it again from.
     unbacked: AtomicU64,
     peak: AtomicU64,
-    /// `StoreCipher::chunks_apart`.
+    /// Whether an ask of several chunks leaves each chunk's ciphertext to
+    /// its own fault: a test's control (`keep_apart`).
     apart: AtomicBool,
     /// `StoreCipher::merges_beside_cache`.
     beside: AtomicBool,
@@ -521,11 +554,34 @@ impl Pager {
     /// runs (`Room`), with its evictor started. A gibibyte until the
     /// platform first says.
     pub(crate) fn following(room: Box<dyn Room>) -> Arc<Pager> {
+        Pager::following_from(room, false)
+    }
+
+    /// `following`, with the evictor's looks at the room held from its
+    /// first until `release_looks`: a test's, for what the cache does
+    /// between its first reading and the evictor's first look.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn following_held(room: Box<dyn Room>) -> Arc<Pager> {
+        Pager::following_from(room, true)
+    }
+
+    /// A test's: the evictor's looks at the room let go
+    /// (`following_held`).
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn release_looks(&self) {
+        if let Some(f) = &self.follow {
+            f.held.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn following_from(room: Box<dyn Room>, _held: bool) -> Arc<Pager> {
         let p = Pager::make(
             1 << 30,
             Some(Follow {
                 room,
                 at: Mutex::new(Followed::default()),
+                #[cfg(test)]
+                held: AtomicBool::new(_held),
             }),
         );
         p.follow_room();
@@ -611,6 +667,11 @@ impl Pager {
         let Some(f) = &self.follow else {
             return;
         };
+        #[cfg(test)]
+        while f.held.load(Ordering::SeqCst) && std::thread::current().name() == Some("supdb-pager")
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let mut at = lock(&f.at);
         let now = std::time::Instant::now();
         let evicted = self.counts.evicted_bytes.load(Ordering::Relaxed);
@@ -636,6 +697,7 @@ impl Pager {
         } else {
             ROOM_SELDOM
         };
+        let first = at.read.is_none();
         if at.read.is_none_or(|t| now.duration_since(t) >= every) {
             if let Some(room) = f.room.read(self.held()) {
                 at.read = Some(now);
@@ -643,7 +705,17 @@ impl Pager {
                 Counts::bump(&self.counts.rooms);
                 self.counts.spared.store(spare, Ordering::Relaxed);
                 let (was, now) = (self.budget(), room.saturating_sub(spare).max(floor));
-                at.debt += was.saturating_sub(now);
+                // The first reading replaces the budget the cache was made
+                // with, which is a placeholder and not a budget anything was
+                // held to: its fall is no debt. Booked as one, it stood
+                // against every overshoot until a look found the cache under
+                // its budget, and a cache that went past its room before the
+                // evictor's first look never spared what it overshot.
+                if first {
+                    at.debt = 0;
+                } else {
+                    at.debt += was.saturating_sub(now);
+                }
                 self.set_budget(now);
                 return;
             }
@@ -729,8 +801,10 @@ impl Pager {
         self.peak.store(self.held(), Ordering::Relaxed);
     }
 
-    /// Whether an ask of several chunks leaves each chunk's ciphertext to
-    /// its own fault (`StoreCipher::chunks_apart`).
+    /// A test's: whether an ask of several chunks leaves each chunk's
+    /// ciphertext to its own fault, the shape before the ask together.
+    /// Its one caller is a Linux test's, as its neighbours' are.
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn keep_apart(&self, apart: bool) {
         self.apart.store(apart, Ordering::Relaxed);
     }
@@ -1163,7 +1237,9 @@ impl Counts {
 pub(crate) struct Back {
     map: memmap2::Mmap,
     hdr: Header,
-    aad: [u8; Header::LEN],
+    /// What every chunk's tag covers beside it: the header and the file's
+    /// context (`crypt::Header::aad`).
+    aad: Box<[u8]>,
     aead: Box<DynAead>,
     /// Where the envelope was opened, for a drop of the kernel's cache of
     /// it (`Paged::forget`), which a mapping's own advice does not reach;
@@ -1174,48 +1250,71 @@ pub(crate) struct Back {
     at: u64,
     /// What holds the envelope's place in a store's data file for as long
     /// as this reads it: dropped with it, and the room is the store's.
+    /// What the envelope is called in a failure's message, where the
+    /// store named it (`named`).
+    named: Option<String>,
     _room: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 impl Back {
-    /// The envelope at `path`, under `aead`: its header checked as an open
-    /// of an envelope checks it, and nothing decrypted.
-    pub(crate) fn open(path: &std::path::Path, aead: Box<DynAead>) -> Result<Back> {
+    /// The envelope at `path`, under `aead`, bound to `context`
+    /// (`crypt::encrypt_for`): its header checked as an open of an envelope
+    /// checks it, and nothing decrypted.
+    pub(crate) fn open(path: &std::path::Path, aead: Box<DynAead>, context: &[u8]) -> Result<Back> {
         let file = File::open(path)?;
         // SAFETY: the contract `MmapBytes::open` takes: an envelope is
         // written once, before the store names it, and not again.
         let map = unsafe { memmap2::Mmap::map(&file)? };
-        Back::over(map, path, 0, None, aead)
+        Back::over(map, path, 0, None, aead, context)
     }
 
-    /// The envelope `map` is a mapping of, under `aead`: the file at
-    /// `path` from its byte `at` on, held where it lies by `room` for as
-    /// long as this stands.
+    /// The envelope `map` is a mapping of, under `aead` and bound to
+    /// `context`: the file at `path` from its byte `at` on, held where it
+    /// lies by `room` for as long as this stands.
     pub(crate) fn over(
         map: memmap2::Mmap,
         path: &std::path::Path,
         at: u64,
         room: Option<Box<dyn std::any::Any + Send + Sync>>,
         aead: Box<DynAead>,
+        context: &[u8],
     ) -> Result<Back> {
+        // The header is held to the mapping's length, and then the first
+        // chunk to its tag, which covers the header: the plaintext length
+        // that sizes the file's view (`Paged::make`, a few bytes a chunk
+        // and address space) is the writer's before anything is sized by
+        // it. Without the tag, a sparse file of terabytes under a header
+        // that agrees with it had the view allocate gigabytes, an abort and
+        // not a refusal. The price is a chunk decrypted a file, at its open.
         let hdr = crypt::checked_header(&crate::bytes::SliceBytes(&map))?;
-        if hdr.chunk_shift() != CHUNK_SHIFT {
+        if hdr.chunk_shift() != CHUNK_SHIFT || hdr.version() != crypt::VERSION {
             return Err(Error::new(
                 ErrorKind::InvalidData,
-                "an envelope of another chunk size than a store's files are written in",
+                "an envelope of another shape than a store's files are written in",
             ));
         }
         // A read is of one chunk and then, as likely as not, of one far
         // from it: the kernel's read-ahead would be pages nobody asked for.
         let _ = map.advise(memmap2::Advice::Random);
         Ok(Back {
-            aad: hdr.encode(),
+            aad: hdr.aad(context)?.into_boxed_slice(),
             map,
             hdr,
             aead,
             path: path.to_path_buf(),
             at,
+            named: None,
             _room: room,
+        })
+        .and_then(|b| {
+            let n = b.hdr.plain_len().min(b.hdr.chunk_len() as u64) as usize;
+            let mut first = crypt::Wiped(vec![0u8; n]);
+            let label = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            b.open_chunk(0, b.stored(0, n, &label)?, &mut first.0, &label)?;
+            Ok(b)
         })
     }
 
@@ -1223,10 +1322,19 @@ impl Back {
         self.hdr.plain_len()
     }
 
+    /// The envelope named in what its failures say, in place of the label
+    /// of the view it backs: a view made before its file had an envelope
+    /// has a label that names none.
+    pub(crate) fn named(mut self, name: String) -> Back {
+        self.named = Some(name);
+        self
+    }
+
     /// Chunk `c`'s plaintext into `dst`, its length: `stored` is the
     /// chunk's ciphertext and tag as the envelope holds them. A chunk that
     /// fails its check leaves `dst` zeroed.
     fn open_chunk(&self, c: usize, stored: &[u8], dst: &mut [u8], label: &str) -> Result<()> {
+        let label = self.named.as_deref().unwrap_or(label);
         let n = dst.len();
         dst.copy_from_slice(&stored[..n]);
         let tag: [u8; TAG] = stored[n..].try_into().expect("a tag's length");
@@ -1251,6 +1359,7 @@ impl Back {
     /// Chunk `c`'s ciphertext and tag, `n` bytes of plaintext long, as the
     /// envelope holds them.
     fn stored(&self, c: usize, n: usize, label: &str) -> Result<&[u8]> {
+        let label = self.named.as_deref().unwrap_or(label);
         let at = self.hdr.stored_off(c as u64) as usize;
         self.map.get(at..at + n + TAG).ok_or_else(|| {
             Error::new(
@@ -1633,8 +1742,8 @@ impl Paged {
     /// and one record in thirty, waited twice for two pages that lie side
     /// by side on the device. Asked for first, they come in one read.
     /// Nothing for an ask with one chunk gone, whose fault is the whole of
-    /// its read, and nothing where the store keeps its chunks apart
-    /// (`StoreCipher::chunks_apart`). A hint, read with no claim on the
+    /// its read, and nothing where a test keeps the chunks apart
+    /// (`Pager::keep_apart`). A hint, read with no claim on the
     /// chunks: one that another thread fills meanwhile was asked for
     /// nothing.
     #[cold]
@@ -2867,9 +2976,12 @@ fn map_shared(mem: &File, len: usize) -> Result<*mut u8> {
     // SAFETY: advice over the mapping just made. A huge page under a file
     // of which one chunk is present would be two megabytes held for four
     // kilobytes wanted, and the count of what the cache holds would be of
-    // nothing.
+    // nothing. And the file is plaintext, which a core file is not to
+    // hold: asked, and not checked, since a kernel without the advice
+    // reads as no worse than one that was not asked.
     unsafe {
         libc::madvise(p, len, libc::MADV_NOHUGEPAGE);
+        libc::madvise(p, len, libc::MADV_DONTDUMP);
     }
     Ok(p.cast())
 }
@@ -3004,7 +3116,7 @@ mod tests {
     }
 
     fn sparse(pager: &Arc<Pager>, path: &std::path::Path, key: u64) -> Arc<Paged> {
-        let back = Back::open(path, Box::new(Toy(key))).unwrap();
+        let back = Back::open(path, Box::new(Toy(key)), &[]).unwrap();
         Paged::sparse(pager, back, "test").unwrap()
     }
 
@@ -3017,7 +3129,7 @@ mod tests {
 
     /// A stream of `path`'s envelope under `hold`, as a merge reads one.
     fn stream_of(hold: &Hold, path: &std::path::Path, key: u64) -> crate::bytes::MmapBytes {
-        let back = Back::open(path, Box::new(Toy(key))).unwrap();
+        let back = Back::open(path, Box::new(Toy(key)), &[]).unwrap();
         crate::bytes::MmapBytes::paged(hold.stream(back, None, "test").unwrap())
     }
 
@@ -3234,7 +3346,7 @@ mod tests {
             read(&view, (c * CHUNK) as u64, 10).unwrap();
         }
         let fills = pager.counts().fills;
-        let back = Back::open(&path, Box::new(Toy(6))).unwrap();
+        let back = Back::open(&path, Box::new(Toy(6)), &[]).unwrap();
         let m = crate::bytes::MmapBytes::paged(hold.stream(back, Some(view.clone()), "t").unwrap());
         let mut off = 0usize;
         while off < bytes.len() {
@@ -3681,6 +3793,73 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The calling thread put in the scheduling class `policy`: the
+    /// test's, as `db::idle_cpu_priority` does for a form builder. Its one
+    /// caller is a test of a check made under debug assertions.
+    #[cfg(debug_assertions)]
+    fn set_policy(policy: libc::c_int) {
+        // SAFETY: a parameter block owned here, for the calling thread.
+        let r = unsafe {
+            let param: libc::sched_param = std::mem::zeroed();
+            libc::sched_setscheduler(0, policy, &param)
+        };
+        assert_eq!(r, 0, "sched_setscheduler: {}", Error::last_os_error());
+        // SAFETY: as above, a read of the calling thread's policy.
+        assert_eq!(unsafe { libc::sched_getscheduler(0) }, policy);
+    }
+
+    /// A thread of the idle scheduling class stands no hold: one that takes
+    /// a hold in the class, and one that enters the class under its hold
+    /// and rests, are each stopped there, and a thread of the normal class
+    /// holds and rests as before. Under debug assertions, which the tests
+    /// run with: the check a form builder of that class met at its first
+    /// read under a cipher (`idle_class_holds_nothing`).
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_thread_of_the_idle_class_holds_nothing_of_the_cache() {
+        let pager = Pager::new(1 << 20);
+        let said = |r: std::thread::Result<()>| -> String {
+            let e = r.expect_err("a thread of the idle class stood a hold");
+            e.downcast_ref::<String>()
+                .cloned()
+                .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default()
+        };
+        let p = pager.clone();
+        let taken = std::thread::spawn(move || {
+            set_policy(libc::SCHED_IDLE);
+            let _h = p.hold();
+        })
+        .join();
+        let taken = said(taken);
+        assert!(
+            taken.contains("idle scheduling class holds the cache"),
+            "{taken}"
+        );
+        let p = pager.clone();
+        let rested = std::thread::spawn(move || {
+            let h = p.hold();
+            set_policy(libc::SCHED_IDLE);
+            h.rest();
+        })
+        .join();
+        let rested = said(rested);
+        assert!(
+            rested.contains("idle scheduling class holds the cache"),
+            "{rested}"
+        );
+        assert!(lock(&pager.holds).is_empty(), "a hold left standing");
+        let p = pager.clone();
+        std::thread::spawn(move || {
+            set_policy(libc::SCHED_OTHER);
+            let h = p.hold();
+            h.rest();
+        })
+        .join()
+        .unwrap();
+        pager.stop();
+    }
+
     /// A thread holding its lane keeps what it was lent: the evictor marks
     /// and waits, and gives nothing back until the hold is gone or rested.
     #[test]
@@ -3997,7 +4176,7 @@ mod tests {
                 p.advise(r);
             }
             envelope(&path, &bytes, 31);
-            p.back(Back::open(&path, Box::new(Toy(31))).unwrap())
+            p.back(Back::open(&path, Box::new(Toy(31)), &[]).unwrap())
                 .unwrap();
             assert_eq!(
                 mapped_random(&path),
@@ -4024,7 +4203,10 @@ mod tests {
         let unit = (unit_chunks() * CHUNK) as u64;
         let bytes = plain(12 * unit as usize, 4);
         let room = Arc::new(AtomicU64::new(8 * unit));
-        let pager = Pager::following(Box::new(TestRoom {
+        // The evictor's looks held until the file is adopted: the cache is
+        // past its room at its first look, as a store that fills before the
+        // evictor's thread is on a core is.
+        let pager = Pager::following_held(Box::new(TestRoom {
             room: room.clone(),
             quiet: Arc::new(AtomicBool::new(false)),
             claimed: Arc::new(AtomicU64::new(0)),
@@ -4035,6 +4217,7 @@ mod tests {
         let p = Paged::adopt(&pager, &mem, bytes.len() as u64, "unbacked").unwrap();
         drop(mem);
         assert_eq!(pager.held(), 12 * unit);
+        pager.release_looks();
         // Four units past the room, none of it the cache's to give back.
         until("the overshoot kept back", || pager.budget() == 4 * unit);
         for _ in 0..10 {
@@ -4051,7 +4234,7 @@ mod tests {
         // With its envelope the file is given back, and the overshoot is
         // forgotten: the budget is the room again.
         envelope(&dir.join("e"), &bytes, 23);
-        p.back(Back::open(&dir.join("e"), Box::new(Toy(23))).unwrap())
+        p.back(Back::open(&dir.join("e"), Box::new(Toy(23)), &[]).unwrap())
             .unwrap();
         until("the cache under its budget", || {
             pager.held() <= pager.budget()
@@ -4298,7 +4481,7 @@ mod tests {
             assert_eq!(read(&p, 0, bytes.len()).unwrap(), bytes);
         }
         envelope(&dir.join("e"), &bytes, 23);
-        p.back(Back::open(&dir.join("e"), Box::new(Toy(23))).unwrap())
+        p.back(Back::open(&dir.join("e"), Box::new(Toy(23)), &[]).unwrap())
             .unwrap();
         let t = std::time::Instant::now();
         while pager.held() > pager.budget() && t.elapsed() < Duration::from_secs(10) {
@@ -4316,7 +4499,7 @@ mod tests {
         let short = plain(100, 9);
         envelope(&dir.join("s"), &short, 23);
         assert!(
-            p.back(Back::open(&dir.join("s"), Box::new(Toy(23))).unwrap())
+            p.back(Back::open(&dir.join("s"), Box::new(Toy(23)), &[]).unwrap())
                 .is_err(),
             "an envelope of another length was taken"
         );

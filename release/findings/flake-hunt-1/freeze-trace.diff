@@ -1,0 +1,43 @@
+diff --git a/src/db.rs b/src/db.rs
+index 4ec64da8..7992a9c0 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -48636,6 +48636,21 @@ impl Db {
+     /// (`take_fresh_mem`) may have been replaced by the landing since.
+     /// The forms go with it as `freeze` says.
+     fn freeze_table(&mut self, table: &std::sync::Arc<MemTable>) -> bool {
++        // PROBE (flake-hunt-1): every freeze, with the list it joins.
++        if std::env::var_os("PROBE_FREEZE").is_some() {
++            let n = self.state().frozen.len();
++            eprintln!(
++                "FREEZE {:?} frozen_before {n} mem_bytes {} handed {} held {} bound {}",
++                std::time::Instant::now(),
++                self.mem_bytes,
++                self.mem_handed.is_some(),
++                Db::frozen_held(self.state()),
++                self.shared.frozen_bytes
++            );
++            if n >= 2 {
++                eprintln!("{}", std::backtrace::Backtrace::force_capture());
++            }
++        }
+         if !self.opts.freeze_settles {
+             return self.freeze_swap(table);
+         }
+@@ -50221,6 +50236,16 @@ impl Db {
+             if self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
+                 return Err(self.shared.wedged_err());
+             }
++            // PROBE (flake-hunt-1): the wait for room, once.
++            if !waited && std::env::var_os("PROBE_FREEZE").is_some() {
++                eprintln!(
++                    "ROOM {:?} wait: ahead {ahead} held {} bound {}",
++                    std::time::Instant::now(),
++                    Db::frozen_held(self.state()),
++                    self.shared.frozen_bytes
++                );
++                eprintln!("{}", std::backtrace::Backtrace::force_capture());
++            }
+             waited = true;
+             self.r.unlent(|| std::thread::park_timeout(MAINT_LAND_POLL));
+         }

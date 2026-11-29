@@ -1,0 +1,470 @@
+diff --git a/src/bytes.rs b/src/bytes.rs
+index 63d48d5d..fb6b3caf 100644
+--- a/src/bytes.rs
++++ b/src/bytes.rs
+@@ -546,6 +546,16 @@ impl MmapBytes {
+         }
+     }
+ 
++    /// The cache's view behind a paged mapping, by a `Weak` that keeps its
++    /// allocation: what a scoped hold names its views by
++    /// (`pager::Pager::hold_over`). Nothing for a mapped file.
++    pub(crate) fn paging_weak(&self) -> Option<std::sync::Weak<dyn Paging>> {
++        match &self.own {
++            Own::Paged(p) => Some(std::sync::Arc::downgrade(p)),
++            _ => None,
++        }
++    }
++
+     /// The mapping as it lies: all of a mapped file, and nothing of a
+     /// paged mapping, whose bytes are asked for through `slice_at`. Sealed:
+     /// the token is a reader's that may read a mapping so
+diff --git a/src/db.rs b/src/db.rs
+index 4f94aaa5..d6e99f4b 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -59590,17 +59590,7 @@ impl Maint {
+                     .z
+                     .build_io_class
+                     .store(io_priority_class(), AtomicOrdering::Relaxed);
+-                // Not for a segment read through the cache of a store
+-                // under a cipher, which the build holds from its first read
+-                // to its last (`pager::Hold`): the idle class runs only when
+-                // nothing else wants the core, and the cache gives nothing
+-                // back while a hold stands, so a builder off its core
+-                // beside four busy threads held the evictor 120 to 400 ms
+-                // while the segment work took a merge's outputs in whole,
+-                // and the cache held five to nine times its budget.
+-                if matches!(file, zfile::SegSrc::File(_)) {
+-                    idle_cpu_priority();
+-                }
++                idle_cpu_priority();
+                 let r = if zbuild_hold_wait(&hold, ZHOLD_START, Some(&io_ev.life)) {
+                     Ok(zfile::Outcome::Cancelled)
+                 } else if fail {
+diff --git a/src/db/pager.rs b/src/db/pager.rs
+index 076fbcfa..0d063c66 100644
+--- a/src/db/pager.rs
++++ b/src/db/pager.rs
+@@ -156,6 +156,10 @@ thread_local! {
+ pub(crate) struct Hold {
+     pager: Arc<Pager>,
+     at: Arc<AtomicU64>,
++    /// The files the holder can be lent from, where it has said so
++    /// (`Pager::hold_over`): a hold the evictor need not wait out for a
++    /// unit of any other file.
++    scope: Option<Arc<Scope>>,
+     /// Whether the hold has stood for nothing since it was last asked
+     /// (`idle`, `took_idle`).
+     idled: Cell<bool>,
+@@ -167,14 +171,61 @@ pub(crate) struct Hold {
+     _thread: std::marker::PhantomData<*const ()>,
+ }
+ 
++/// The views a scoped hold's thread reads through, each kept by a `Weak`,
++/// so that the allocation it is known by is not another view's while the
++/// scope stands (`Hold::scope`).
++type Scope = Mutex<Vec<std::sync::Weak<dyn Paging>>>;
++
++/// A hold as the evictor reads it: its era, and its scope where it has one.
++type HoldAt = (Arc<AtomicU64>, Option<Arc<Scope>>);
++
++/// Whether `scope` names the view at `at`.
++fn in_scope(scope: &Scope, at: *const ()) -> bool {
++    lock(scope).iter().any(|w| w.as_ptr().cast::<()>() == at)
++}
++
++#[cfg(debug_assertions)]
++thread_local! {
++    /// The scope of the scoped hold this thread stands, under debug
++    /// assertions: what `Paged::ensure` holds this thread's reads to.
++    static SCOPED: std::cell::RefCell<Option<Arc<Scope>>> = const { std::cell::RefCell::new(None) };
++}
++
++/// Under debug assertions, that a thread standing a scoped hold reads
++/// only the views its scope names: the evictor gives back what else it
++/// was lent without waiting for it.
++#[inline]
++fn debug_in_scope(_view: *const (), _label: &str) {
++    #[cfg(debug_assertions)]
++    SCOPED.with(|s| {
++        if let Some(scope) = s.borrow().as_ref() {
++            assert!(
++                in_scope(scope, _view),
++                "{_label}: read under a hold whose scope does not name it"
++            );
++        }
++    });
++}
++
+ impl Hold {
++    /// The view of `m` added to the hold's scope, before the holder reads
++    /// it: nothing for a hold with no scope, or a mapping that is not a
++    /// view of the cache.
++    pub(crate) fn scope(&self, m: &crate::bytes::MmapBytes) {
++        if let (Some(scope), Some(w)) = (&self.scope, m.paging_weak()) {
++            lock(scope).push(w);
++        }
++    }
++
+     /// The hold at the era as it stands: a store, and the era read again,
+     /// so an era the evictor moved between the two is not the one left
+     /// standing. Sequentially consistent, as the evictor's move and its
+     /// reads of the holds are: whichever of the two came second sees the
+     /// first.
+     fn pin(&self) {
+-        idle_class_holds_nothing();
++        if self.scope.is_none() {
++            idle_class_holds_nothing();
++        }
+         loop {
+             let e = self.pager.era.load(Ordering::SeqCst);
+             self.at.store(e, Ordering::SeqCst);
+@@ -256,12 +307,17 @@ impl Drop for Hold {
+     fn drop(&mut self) {
+         debug_pinned(false);
+         self.at.store(0, Ordering::SeqCst);
+-        lock(&self.pager.holds).retain(|a| !Arc::ptr_eq(a, &self.at));
++        lock(&self.pager.holds).retain(|a| !Arc::ptr_eq(&a.0, &self.at));
++        #[cfg(debug_assertions)]
++        if self.scope.is_some() {
++            SCOPED.with(|s| *s.borrow_mut() = None);
++        }
+     }
+ }
+ 
+-/// Under debug assertions, that the thread standing a hold, at its taking
+-/// and at every rest, is not in the idle scheduling class (`SCHED_IDLE`).
++/// Under debug assertions, that the thread standing a hold with no scope,
++/// at its taking and at every rest, is not in the idle scheduling class
++/// (`SCHED_IDLE`); a scoped hold is not waited for (`Pager::hold_over`).
+ /// The kernel runs a thread of that class only when nothing else wants its
+ /// core, and every moment it is off its core is a wait under its hold that
+ /// does not say it holds nothing: the evictor waits it out, and the cache
+@@ -338,6 +394,7 @@ struct Counts {
+     streamed: AtomicU64,
+     dropped_units: AtomicU64,
+     dropped_bytes: AtomicU64,
++    excused: AtomicU64,
+ }
+ 
+ /// The longest a reader waits for a crowded cache (`Pager::breathe`).
+@@ -395,6 +452,9 @@ pub struct PagerCounts {
+     /// file's pages gave back (`Paged::forget`), and their plaintext.
+     pub dropped_units: u64,
+     pub dropped_bytes: u64,
++    /// Passes that went on without waiting for a scoped hold behind them,
++    /// a form builder's in the idle scheduling class (`hold_over`).
++    pub excused: u64,
+     /// The evictor's thread id (`gettid`), 0 before its first look and off
+     /// Linux: what a test reads `/proc/self/task` by to hold that a store's
+     /// end, or its crash, ended the thread (`Db::crash`).
+@@ -523,7 +583,7 @@ pub(crate) struct Pager {
+     /// The latest era whose pass gave a unit back: a test's way to tell a
+     /// pass begun before a reader pinned from one begun after it.
+     freed_era: AtomicU64,
+-    holds: Mutex<Vec<Arc<AtomicU64>>>,
++    holds: Mutex<Vec<HoldAt>>,
+     /// Where the evictor's pass stands: a file's place in `files` and a
+     /// unit of it.
+     hand: Mutex<(usize, usize)>,
+@@ -748,11 +808,34 @@ impl Pager {
+ 
+     /// Hold this thread's reads of the store's files (`Hold`).
+     pub(crate) fn hold(self: &Arc<Pager>) -> Hold {
++        self.hold_with(None)
++    }
++
++    /// `hold`, for a thread that reads only the views of `maps` and the
++    /// ones it adds before it reads them (`Hold::scope`): a form builder in
++    /// the idle scheduling class, which the kernel runs only when nothing
++    /// else wants its core. A pass that has waited for such a hold as long
++    /// as its longest nap goes on without it: it keeps the marked units of
++    /// the hold's views and gives back the rest. Waited out as any other,
++    /// a builder of that class off its core beside four busy threads held
++    /// the evictor 120 to 400 ms while the segment work took a merge's
++    /// outputs in whole, and the cache held five to nine times its budget.
++    pub(crate) fn hold_over(self: &Arc<Pager>, maps: &[&crate::bytes::MmapBytes]) -> Hold {
++        let scope: Arc<Scope> = Arc::new(Mutex::new(
++            maps.iter().filter_map(|m| m.paging_weak()).collect(),
++        ));
++        #[cfg(debug_assertions)]
++        SCOPED.with(|s| *s.borrow_mut() = Some(scope.clone()));
++        self.hold_with(Some(scope))
++    }
++
++    fn hold_with(self: &Arc<Pager>, scope: Option<Arc<Scope>>) -> Hold {
+         let at = Arc::new(AtomicU64::new(0));
+-        lock(&self.holds).push(at.clone());
++        lock(&self.holds).push((at.clone(), scope.clone()));
+         let h = Hold {
+             pager: self.clone(),
+             at,
++            scope,
+             idled: Cell::new(false),
+             rests: Arc::new(AtomicU64::new(0)),
+             _thread: std::marker::PhantomData,
+@@ -765,11 +848,24 @@ impl Pager {
+     /// Whether every hold is at `era` or past it.
+     fn holds_past(&self, era: u64) -> bool {
+         lock(&self.holds).iter().all(|a| {
+-            let at = a.load(Ordering::SeqCst);
++            let at = a.0.load(Ordering::SeqCst);
+             at == 0 || at >= era
+         })
+     }
+ 
++    /// The scopes of the holds behind `era`, where every hold behind it has
++    /// one (`hold_over`); `None` where a hold with no scope is behind it.
++    fn scopes_behind(&self, era: u64) -> Option<Vec<Arc<Scope>>> {
++        let mut out = Vec::new();
++        for (at, scope) in lock(&self.holds).iter() {
++            let at = at.load(Ordering::SeqCst);
++            if at != 0 && at < era {
++                out.push(scope.clone()?);
++            }
++        }
++        Some(out)
++    }
++
+     /// The store's reader table, once the store has one.
+     pub(crate) fn set_grace(&self, g: Option<Arc<dyn Grace>>) {
+         *self.grace.write().unwrap_or_else(|e| e.into_inner()) = g;
+@@ -852,6 +948,7 @@ impl Pager {
+             streamed: r(&c.streamed),
+             dropped_units: r(&c.dropped_units),
+             dropped_bytes: r(&c.dropped_bytes),
++            excused: r(&c.excused),
+             evictor_tid: self.tid.load(Ordering::Acquire),
+         }
+     }
+@@ -1134,7 +1231,10 @@ impl Pager {
+         let grace = self.grace.read().unwrap_or_else(|e| e.into_inner()).clone();
+         let tag = grace.as_ref().map(|g| g.bump());
+         let mut nap = Duration::from_micros(20);
++        let longest = Duration::from_millis(2);
+         let began = std::time::Instant::now();
++        // The scoped holds gone on without (`hold_over`).
++        let mut excused: Vec<Arc<Scope>> = Vec::new();
+         loop {
+             let slots = match (&grace, tag) {
+                 (Some(g), Some(tag)) => g.oldest() >= tag,
+@@ -1143,6 +1243,13 @@ impl Pager {
+             if slots && self.holds_past(era) {
+                 break;
+             }
++            if slots && nap == longest {
++                if let Some(scopes) = self.scopes_behind(era) {
++                    Counts::bump(&self.counts.excused);
++                    excused = scopes;
++                    break;
++                }
++            }
+             if self.stop.load(Ordering::SeqCst) {
+                 // The store is closing under readers still pinned: nothing
+                 // is given back, and the marks are lifted.
+@@ -1153,7 +1260,7 @@ impl Pager {
+                 return;
+             }
+             std::thread::sleep(nap);
+-            nap = (nap * 2).min(Duration::from_millis(2));
++            nap = (nap * 2).min(longest);
+         }
+         let waited = began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+         self.counts.waited_us.fetch_add(waited, Ordering::Relaxed);
+@@ -1161,6 +1268,14 @@ impl Pager {
+             .longest_wait_us
+             .fetch_max(waited, Ordering::Relaxed);
+         for (f, u) in marked {
++            // A unit of a view an excused hold reads stays: that holder may
++            // have been lent it before the mark.
++            let at = Arc::as_ptr(f).cast::<()>();
++            if excused.iter().any(|s| in_scope(s, at)) {
++                f.unmark(*u);
++                f.dropping[*u].store(false, Ordering::Relaxed);
++                continue;
++            }
+             let freed = f.free(*u);
+             if freed > 0 {
+                 self.freed_era.fetch_max(era, Ordering::Relaxed);
+@@ -1934,9 +2049,13 @@ impl Paged {
+                         bytes += self.chunk_len(lo + i) as u64;
+                         break;
+                     }
+-                    // A fill that began before the mark: it finishes, and
+-                    // its reader pinned before the mark too.
+-                    BUSY => std::thread::yield_now(),
++                    // A fill that began before the mark: the unit is passed
++                    // over, live again, its chunks marked so far dying, as
++                    // a mark lifted leaves them (`unmark`).
++                    BUSY => {
++                        self.unmark(u);
++                        return 0;
++                    }
+                     was => {
+                         if s.compare_exchange(was, DYING, Ordering::SeqCst, Ordering::SeqCst)
+                             .is_ok()
+@@ -2148,6 +2267,7 @@ impl Paging for Paged {
+             "{}: read with nothing pinned: the evictor would not wait for this thread",
+             self.label
+         );
++        debug_in_scope((self as *const Paged).cast(), &self.label);
+         // A chunk's length is a constant, so the divide is a multiply the
+         // compiler writes. The loads are sequentially consistent, against
+         // the pin before them and the evictor's mark: a chunk seen `HOT`
+@@ -2186,6 +2306,7 @@ impl Paging for Paged {
+         if off >= self.len {
+             return 0;
+         }
++        debug_in_scope((self as *const Paged).cast(), &self.label);
+         let c = (off / CHUNK as u64) as usize;
+         let ready = match self.state.get(c) {
+             Some(s) => s.load(Ordering::SeqCst) == HOT || self.slow(c),
+@@ -3820,6 +3941,102 @@ mod tests {
+         pager.stop();
+     }
+ 
++    /// A hold scoped to the views its thread reads (`Pager::hold_over`):
++    /// a thread of the idle class may stand one, and a pass that has waited
++    /// its longest nap for one that does not rest goes on without it,
++    /// giving back the other file's units and keeping the scope's, whose
++    /// bytes the holder was lent and still reads as they were. A hold with
++    /// no scope in the same place is waited out, and nothing is given
++    /// back. A read outside the scope is stopped, under debug assertions.
++    #[test]
++    fn a_pass_goes_on_without_a_scoped_hold_and_keeps_its_scope() {
++        let dir = scratch("scoped");
++        let bytes = plain(4 * 1024 * 1024, 5);
++        envelope(&dir.join("a"), &bytes, 13);
++        envelope(&dir.join("b"), &bytes, 14);
++        let unit = (unit_chunks() * CHUNK) as u64;
++        for scoped in [true, false] {
++            let pager = Pager::new(unit);
++            let a = sparse(&pager, &dir.join("a"), 13);
++            let b = sparse(&pager, &dir.join("b"), 14);
++            let (read_tx, read_rx) = std::sync::mpsc::channel::<()>();
++            let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
++            let (p, view) = (pager.clone(), a.clone());
++            let holder = std::thread::spawn(move || {
++                let m = crate::bytes::MmapBytes::paged(view.clone());
++                let h = if scoped {
++                    set_policy(libc::SCHED_IDLE);
++                    p.hold_over(&[&m])
++                } else {
++                    p.hold()
++                };
++                let got = read(&view, 0, 4 * 1024 * 1024).unwrap();
++                read_tx.send(()).unwrap();
++                // Stands, as a thread off its core does, until let go.
++                go_rx.recv().unwrap();
++                // SAFETY: lent above and held since.
++                let lent = unsafe { std::slice::from_raw_parts(view.base, got.len()) };
++                let same = lent == &got[..];
++                h.rest();
++                drop(h);
++                same
++            });
++            // The holder stood before anything was read, so every mark is
++            // after its pin. The other file read under a hold of this
++            // thread's, given up once both stand.
++            read_rx.recv().unwrap();
++            let mine = pager.hold();
++            assert_eq!(read(&b, 0, bytes.len()).unwrap(), bytes);
++            let (a_had, b_had) = (a.present_chunks(), b.present_chunks());
++            assert!(a_had > 0 && b_had > 0, "{a_had} {b_had}");
++            drop(mine);
++            if scoped {
++                let t = std::time::Instant::now();
++                while b.present_chunks() > 0 && t.elapsed() < Duration::from_secs(10) {
++                    std::thread::sleep(Duration::from_millis(1));
++                }
++                let c = pager.counts();
++                assert_eq!(b.present_chunks(), 0, "the other file was kept: {c:?}");
++                assert!(c.excused > 0, "no pass went on without the hold: {c:?}");
++                assert_eq!(a.present_chunks(), a_had, "a unit of the scope went: {c:?}");
++            } else {
++                std::thread::sleep(Duration::from_millis(100));
++                let c = pager.counts();
++                assert_eq!(c.evicted_units, 0, "a unit went past a hold with no scope: {c:?}");
++                assert_eq!(c.excused, 0);
++                assert_eq!(b.present_chunks(), b_had);
++            }
++            go_tx.send(()).unwrap();
++            assert!(holder.join().unwrap(), "the bytes lent changed under the hold");
++            let t = std::time::Instant::now();
++            while pager.held() > pager.budget() && t.elapsed() < Duration::from_secs(10) {
++                std::thread::sleep(Duration::from_millis(5));
++            }
++            assert!(pager.held() <= pager.budget(), "{:?}", pager.counts());
++            drop((a, b));
++            pager.stop();
++        }
++        // A read outside the scope.
++        let pager = Pager::new(u64::MAX);
++        let a = sparse(&pager, &dir.join("a"), 13);
++        let b = sparse(&pager, &dir.join("b"), 14);
++        let p = pager.clone();
++        let stray = std::thread::spawn(move || {
++            let m = crate::bytes::MmapBytes::paged(a.clone());
++            let _h = p.hold_over(&[&m]);
++            assert!(read(&a, 0, 10).is_some());
++            let _ = read(&b, 0, 10);
++        })
++        .join();
++        if cfg!(debug_assertions) {
++            let e = stray.expect_err("a read outside the hold's scope went on");
++            let said = e.downcast_ref::<String>().cloned().unwrap_or_default();
++            assert!(said.contains("whose scope does not name it"), "{said}");
++        }
++        pager.stop();
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
+     /// A thread holding its lane keeps what it was lent: the evictor marks
+     /// and waits, and gives nothing back until the hold is gone or rested.
+     #[test]
+diff --git a/src/db/vault.rs b/src/db/vault.rs
+index a0d49b27..621887a1 100644
+--- a/src/db/vault.rs
++++ b/src/db/vault.rs
+@@ -4303,6 +4303,12 @@ pub(crate) fn hold(dir: impl AsRef<Path>) -> Option<pager::Hold> {
+     under(dir.as_ref()).map(|v| v.pager.hold())
+ }
+ 
++/// `hold` for a thread that reads only the views of `maps` and those it
++/// adds before it reads them (`pager::Pager::hold_over`).
++pub(crate) fn hold_over(dir: impl AsRef<Path>, maps: &[&MmapBytes]) -> Option<pager::Hold> {
++    under(dir.as_ref()).map(|v| v.pager.hold_over(maps))
++}
++
+ #[cfg(all(test, target_os = "linux"))]
+ pub(crate) mod tests {
+     use super::*;
+diff --git a/src/db/zfile.rs b/src/db/zfile.rs
+index 27f1118d..be7b4c3e 100644
+--- a/src/db/zfile.rs
++++ b/src/db/zfile.rs
+@@ -7679,7 +7679,11 @@ fn build_file_seen(
+             let Some(dir) = out.parent() else {
+                 return Err(super::err("z build: a form file with no directory"));
+             };
+-            let hold = super::vault::hold(dir)
++            // Scoped to the segment and, as the walk maps it, the form
++            // file it writes: the builder's thread is in the idle class,
++            // and the evictor goes on without a hold of that class that
++            // has said what it reads (`pager::Pager::hold_over`).
++            let hold = super::vault::hold_over(dir, &[&map])
+                 .ok_or_else(|| super::err("z build: a kept file of no store under a cipher"))?;
+             let blob = Blob::open_with(map, opts)?;
+             let facts = blob.z_source_facts().ok_or_else(|| {
+@@ -8196,7 +8200,9 @@ impl StrideWalked for Held<'_> {
+         self.hold.rest();
+     }
+     fn map_out(&self, tmp: &Path) -> Result<MmapBytes> {
+-        super::vault::map(tmp)
++        let m = super::vault::map(tmp)?;
++        self.hold.scope(&m);
++        Ok(m)
+     }
+ }
+ 

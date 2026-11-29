@@ -1,0 +1,58 @@
+diff --git a/src/db.rs b/src/db.rs
+index 3660f482..99c9b156 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -45085,6 +45085,17 @@ impl Db {
+     /// test that asserts how many the writer froze into room.
+     #[doc(hidden)]
+     pub fn frozen_tables(&self) -> usize {
++        // Probe: every reading of a job's state late, so the segment work
++        // lands what nothing holds before it is read.
++        {
++            static LATE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++            let ms = *LATE.get_or_init(|| {
++                std::env::var("PROBE_LATE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
++            });
++            if ms > 0 {
++                std::thread::sleep(std::time::Duration::from_millis(ms));
++            }
++        }
+         let _op = self.op();
+         self.state().frozen.len()
+     }
+@@ -45906,6 +45917,17 @@ impl Db {
+     /// landed (`Options::merge_parallel`).
+     #[doc(hidden)]
+     pub fn merges_in_flight(&self) -> usize {
++        // Probe: every reading of a job's state late, so the segment work
++        // lands what nothing holds before it is read.
++        {
++            static LATE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++            let ms = *LATE.get_or_init(|| {
++                std::env::var("PROBE_LATE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
++            });
++            if ms > 0 {
++                std::thread::sleep(std::time::Duration::from_millis(ms));
++            }
++        }
+         self.shared.in_merge.load(AtomicOrdering::Acquire)
+     }
+ 
+@@ -45951,6 +45973,17 @@ impl Db {
+     /// published to readers already (`Shared::in_seal`) -- and a merge in
+     /// flight. A crash experiment records the state it died in with these.
+     pub fn in_flight(&self) -> (bool, bool) {
++        // Probe: every reading of a job's state late, so the segment work
++        // lands what nothing holds before it is read.
++        {
++            static LATE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++            let ms = *LATE.get_or_init(|| {
++                std::env::var("PROBE_LATE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
++            });
++            if ms > 0 {
++                std::thread::sleep(std::time::Duration::from_millis(ms));
++            }
++        }
+         (
+             self.shared.in_seal.load(AtomicOrdering::Acquire) > 0,
+             self.shared.in_merge.load(AtomicOrdering::Acquire) > 0,

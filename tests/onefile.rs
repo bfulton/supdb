@@ -390,22 +390,14 @@ fn the_option_is_refused_beside_the_manifest_shapes_it_cannot_keep_in(
     small: fn(bool) -> Options,
     tag: &str,
 ) {
-    for (name, o) in [
-        (
+    {
+        let (name, o) = (
             "pending",
             Options {
                 manifest_pending: true,
                 ..small(true)
             },
-        ),
-        (
-            "rename",
-            Options {
-                manifest_slots: false,
-                ..small(true)
-            },
-        ),
-    ] {
+        );
         let d = tdir(tag, &format!("refuse-{name}"));
         let e = Db::create(&d, o).err().expect("refused");
         assert!(e.to_string().contains("one_file"), "{name}: {e}");
@@ -696,24 +688,15 @@ fn a_store_in_one_file_is_refused_under_the_manifest_shapes_it_cannot_keep_in(
     db.flush().unwrap();
     db.close().unwrap();
     let before = listing(&d);
-    for (name, o) in [
-        (
+    {
+        let (name, o) = (
             "pending",
             Options {
                 one_file: false,
                 manifest_pending: true,
                 ..small(true)
             },
-        ),
-        (
-            "rename",
-            Options {
-                one_file: false,
-                manifest_slots: false,
-                ..small(true)
-            },
-        ),
-    ] {
+        );
         let e = Db::open(&d, o).err().expect("refused");
         let e = e.to_string();
         assert!(
@@ -722,14 +705,13 @@ fn a_store_in_one_file_is_refused_under_the_manifest_shapes_it_cannot_keep_in(
         );
         assert_eq!(listing(&d), before, "{name}");
     }
-    // And with neither asked, as the store is kept.
+    // And without it, as the store is kept.
     assert_eq!(
         dump(
             &Db::open(
                 &d,
                 Options {
                     manifest_pending: false,
-                    manifest_slots: true,
                     ..small(true)
                 }
             )
@@ -1219,4 +1201,449 @@ fn a_place_holding_another_files_first_page_is_refused_by_its_row_in(
         before,
         "a refused open leaves the directory as it was"
     );
+}
+
+// The data file's failures: a sync of it that fails, through a segment's
+// own handle and through the table's, and growth the device refuses
+// (`Db::fail_next_one_sync`, `Db::refuse_one_growth`).
+
+/// A seal whose segment's sync -- the sync of the data file through the
+/// segment's own handle, which is the segment's durability in one file --
+/// fails between its readable landing and its manifest: no manifest names
+/// the seal, the queue stops and every flush and settle answers the
+/// failure until the store is reopened, reads go on, and the store a kill
+/// then leaves reopens with every commit, from its log; so does one whose
+/// failed seal's room a power cut took back, its bytes zeroes.
+#[test]
+fn a_seal_whose_data_file_sync_fails_is_named_by_no_manifest() {
+    a_seal_whose_data_file_sync_fails_is_named_by_no_manifest_in(small, "");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_seal_whose_data_file_sync_fails_is_named_by_no_manifest_under_a_cipher() {
+    a_seal_whose_data_file_sync_fails_is_named_by_no_manifest_in(sealed_small, "sealed-");
+}
+
+fn a_seal_whose_data_file_sync_fails_is_named_by_no_manifest_in(
+    small: fn(bool) -> Options,
+    tag: &str,
+) {
+    let root = tdir(tag, "own-sync");
+    let (d, cut) = (root.join("store"), root.join("cut"));
+    std::fs::create_dir_all(&d).unwrap();
+    let mut model = BTreeMap::new();
+    let mut db = Db::create(&d, small(true)).unwrap();
+    load(&mut db, &mut model, 2000, "a");
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.zpages_settle().unwrap();
+    let named = common::store_names(&d);
+    // The seal's segments in the data file and published, their sync not
+    // begun; then the sync, failed. No merge starts meanwhile, whose
+    // output's sync would take the failure first.
+    db.hold_merge_start(true);
+    db.hold_seal_durable(true);
+    let segs = db.segments();
+    load(&mut db, &mut model, 2000, "b");
+    // The seal's table frozen and its segment on its way: in the data file
+    // and published in the clear, a memory file until its envelope is
+    // written at its durable step under a cipher.
+    wait_for("the seal's freeze", || db.segments() > segs);
+    db.fail_next_one_sync(true);
+    db.hold_seal_durable(false);
+    // The seals queued behind the failed one never land, so the seal
+    // queue stopping is what ends the window, not their landings.
+    wait_for("the queue's stop", || db.seals_wedged());
+    assert!(
+        !db.one_sync_fault_pending(),
+        "the segment's sync took the failure; the case was reached"
+    );
+    // The failed seal's segments, by their own names or under a cipher by
+    // their envelopes', which have no suffix: where they lie in the data
+    // file.
+    let places: Vec<(String, u64, u64)> = common::store_names(&d)
+        .into_iter()
+        .filter(|n| n.ends_with(".sup") || (n.starts_with("x-") && !n.contains('.')))
+        .filter(|n| !named.contains(n))
+        .filter_map(|n| Db::one_place(&d, &n).map(|(at, len)| (n, at, len)))
+        .collect();
+    assert_eq!(dump(&db), model, "reads go on");
+    for (what, r) in [
+        ("a flush", db.flush()),
+        ("a settle", db.settle()),
+        ("a flush again", db.flush()),
+    ] {
+        let e = r
+            .err()
+            .unwrap_or_else(|| panic!("{tag}{what} after the failed sync: Ok"));
+        assert!(
+            e.to_string().contains("the data file's fdatasync failed"),
+            "{tag}{what}: not the failed sync's answer: {e}"
+        );
+    }
+    assert!(db.seals_wedged(), "{tag}: the queue stopped");
+    assert_eq!(dump(&db), model, "reads go on");
+    let d = kill(db, &d);
+    copy_files(&d, &cut);
+    let db = Db::open(&d, small(true)).unwrap();
+    assert_eq!(dump(&db), model, "{tag}: reopened after the kill");
+    // What a manifest names, as the open took it: a seal of the load before
+    // the failed one may have landed, and its room is the device's.
+    let kept = common::store_names(&d);
+    drop(db);
+    let unnamed: Vec<&(String, u64, u64)> = places
+        .iter()
+        .filter(|(n, _, _)| !kept.contains(n))
+        .collect();
+    assert!(
+        !unnamed.is_empty(),
+        "{tag}: the failed seal's room: {places:?}"
+    );
+    // The power cut: the failed seal's room never reached the device.
+    {
+        use std::os::unix::fs::FileExt;
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(cut.join("store.one"))
+            .unwrap();
+        for &&(_, at, len) in &unnamed {
+            f.write_all_at(&vec![0u8; len as usize], at).unwrap();
+        }
+    }
+    let db = Db::open(&cut, small(true)).unwrap();
+    assert_eq!(dump(&db), model, "{tag}: reopened after the power cut");
+}
+
+/// A sync of the data file through the table's description that fails --
+/// the sync the segment work makes, a while after a file rode with no
+/// other sync to cover it, for the files that ride: ordered indexes and
+/// form files -- lists none of them, and a store killed then reopens as
+/// itself, those files made again where it wants them; the store goes on
+/// sealing after it. The store in the clear alone: under a cipher the
+/// files that ride are envelopes its vault keeps. Linux's: a form build
+/// waits for its file's writeback before it reads it back, and off Linux,
+/// where nothing waits for a range, that wait is the file's own sync
+/// (`vault::File::written_back`), which covers the form file and every
+/// file that rode before it, so no file is left for the table's sync and
+/// the failure asked for is never taken.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_sync_of_the_tables_description_lists_nothing_it_was_for() {
+    let root = tdir("", "table-sync");
+    let (d, killed) = (root.join("store"), root.join("killed"));
+    std::fs::create_dir_all(&d).unwrap();
+    // The compact form forced: form files, built after a landing, are the
+    // files that ride with no seal after them.
+    let small = |b| Options {
+        zpages: supdb::ZPages::Always,
+        zpages_min_bytes: 0,
+        ..small(b)
+    };
+    let mut model = BTreeMap::new();
+    let mut db = Db::create(&d, small(true)).unwrap();
+    db.fail_next_one_sync(false);
+    load(&mut db, &mut model, 2000, "a");
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.zpages_settle().unwrap();
+    // Reads, for which the files that ride are built; then the store left
+    // idle, which the segment work's sync of the table is for.
+    assert_eq!(dump(&db), model);
+    for k in model.keys().step_by(7) {
+        assert!(value(&db, k).is_some());
+    }
+    // What the store's forms did, for a failure to say: a build that
+    // failed, was declined or synced its own file leaves nothing riding.
+    let forms = |db: &Db| {
+        let z = db.zpage_counts();
+        format!(
+            "forms: builds {} failed {} orphaned {} synced {} attached {}, declined small {} \
+             block-backed {} oversize {} incompressible {} unplaceable {}",
+            z.builds,
+            z.build_failed,
+            z.build_orphaned,
+            z.build_synced,
+            z.attached,
+            z.declined_small,
+            z.declined_block_backed,
+            z.declined_oversize,
+            z.declined_incompressible,
+            z.declined_unplaceable
+        )
+    };
+    // Premise, at the fixture: the form files are built, and the table
+    // holds files no manifest lists. They stay unlisted while the fault
+    // stands, whenever the failed sync comes.
+    let before = db.one_counts().unwrap();
+    assert!(
+        db.zpage_counts().builds > 0 && before.files > before.listed,
+        "premise: form files built and not yet listed: {before:?}, {}",
+        forms(&db)
+    );
+    let listed = before.listed;
+    let t = std::time::Instant::now();
+    while db.one_sync_fault_pending() {
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(60),
+            "waited a minute for the table's sync, failed: {:?}, in flight {:?}, {}",
+            db.one_counts(),
+            db.in_flight(),
+            forms(&db)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    // The segment work takes a pause at the head of its loop alone, so a
+    // pause it answers is past the look that took the failure, whatever
+    // that look would have published.
+    drop(db.pause_segment_work());
+    let c = db.one_counts().unwrap();
+    assert_eq!(
+        c.listed, listed,
+        "a failed sync listed what it was for: {c:?}"
+    );
+    assert!(
+        c.files > c.listed,
+        "premise: files the failed sync was for: {c:?}"
+    );
+    let paused = db.pause_segment_work();
+    copy_files(&d, &killed);
+    drop(paused);
+    {
+        let k = Db::open(&killed, small(true)).unwrap();
+        assert_eq!(dump(&k), model, "reopened after a kill");
+    }
+    // The store goes on: a seal after, its own sync and its landing.
+    load(&mut db, &mut model, 2000, "b");
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert_eq!(dump(&db), model);
+    let d = kill(db, &d);
+    let db = Db::open(&d, small(true)).unwrap();
+    assert_eq!(dump(&db), model, "reopened after the seal");
+}
+
+/// `load`, stopping at the first commit that fails, with its error: the
+/// batches before it committed, and the one it answered staged or in the
+/// log as the failure's kind has it, for a `sync` to commit.
+fn try_load(
+    db: &mut Db,
+    model: &mut BTreeMap<Vec<u8>, Vec<u8>>,
+    n: u32,
+    tag: &str,
+) -> std::io::Result<()> {
+    for j in 0..n {
+        let i = (j.wrapping_mul(7919)) % n;
+        let v = format!("{tag}-{i}").into_bytes();
+        db.put(&key(i), &v);
+        model.insert(key(i), v);
+        if j % 200 == 199 {
+            db.commit()?;
+        }
+    }
+    db.commit()
+}
+
+/// A device with no room for the data file to grow, met by a seal: the
+/// store's merges held and its compact form off, so the seal is the
+/// writer the refusal reaches. The queue stops, and every flush and
+/// settle answers the refusal until the store is reopened, as a seal's
+/// failed sync is; a `sync` answers nothing of it, reads go on, and the
+/// store a kill leaves reopens with every commit and seals again.
+#[test]
+fn a_seal_the_data_file_has_no_room_for_stops_the_queue() {
+    a_data_file_with_no_room_to_grow_is_answered_in(small, "", Refused::Seal);
+}
+
+/// Under a cipher a flush writes beside its seal (an ordered index's
+/// envelope among them), and what is refused first at a flush is not the
+/// seal: every seal lands and the queue goes on, every flush answers the
+/// refusal while there is no room, and once there is the store flushes,
+/// reads as itself and reopens so.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_flush_under_a_cipher_with_no_room_answers_it_until_there_is() {
+    a_data_file_with_no_room_to_grow_is_answered_in(sealed_small, "sealed-", Refused::Flush);
+}
+
+/// The same device met by a merge: the pieces it merges made while merges
+/// were held, the room refused, then the merge let go. The refusal is
+/// answered once, the seal queue goes on, and once there is room again
+/// the store merges, reads as itself and reopens so.
+#[test]
+fn a_merge_the_data_file_has_no_room_for_is_answered_once() {
+    a_data_file_with_no_room_to_grow_is_answered_in(small, "", Refused::Merge);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_merge_the_data_file_has_no_room_for_is_answered_once_under_a_cipher() {
+    a_data_file_with_no_room_to_grow_is_answered_in(sealed_small, "sealed-", Refused::Merge);
+}
+
+/// Which of the store's writers a test of a full device leads the refusal
+/// to.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Refused {
+    /// A seal, in the clear: it stops the queue.
+    Seal,
+    /// A merge: answered once.
+    Merge,
+    /// Whatever a flush under a cipher writes first: answered by every
+    /// flush while there is no room.
+    Flush,
+}
+
+fn a_data_file_with_no_room_to_grow_is_answered_in(
+    small: fn(bool) -> Options,
+    tag: &str,
+    who: Refused,
+) {
+    let root = tdir(tag, &format!("no-room-{who:?}"));
+    let d = root.join("store");
+    std::fs::create_dir_all(&d).unwrap();
+    // No form file is built: the writer refused is the seal or the merge
+    // the test leads it to. Where it is the seal, no merge comes due, since
+    // a flush joins the merges in flight; where it is the merge, merges are
+    // held while its pieces are made.
+    let opts = || Options {
+        zpages: supdb::ZPages::Off,
+        l0_trigger: if who != Refused::Merge {
+            usize::MAX
+        } else {
+            small(true).l0_trigger
+        },
+        ..small(true)
+    };
+    let mut model = BTreeMap::new();
+    let mut db = Db::create(&d, opts()).unwrap();
+    load(&mut db, &mut model, 2000, "a");
+    db.flush().unwrap();
+    db.settle().unwrap();
+    if who == Refused::Merge {
+        db.hold_merge_start(true);
+        // Pieces enough for a merge whose output the room free in the data
+        // file cannot hold: none retired while merges are held, and more
+        // than the room the file reserved ahead of itself.
+        // A seal each, waited for by its landing: a flush joins the merges
+        // in flight, and one held never ends.
+        for r in 0..4 {
+            let pieces = db.levels().1;
+            load(&mut db, &mut model, 2000, &format!("p{r}"));
+            db.seal().unwrap();
+            wait_for("the pieces' landings", || {
+                db.levels().1 > pieces && !db.in_flight().0
+            });
+        }
+    }
+    let grown = db.one_counts().unwrap().growths;
+    let pieces = db.levels().1;
+    // The merge led to by refusing it any room, free in the data file
+    // or not: it is the first writer to ask once it is let go.
+    if who == Refused::Merge {
+        db.refuse_one_room(true);
+    } else {
+        db.refuse_one_growth(true);
+    }
+    let e = match who {
+        Refused::Seal | Refused::Flush => {
+            // Writes until a seal finds no room: the room free in the data
+            // file is taken first.
+            let mut failed = None;
+            for r in 0..40 {
+                let tag = format!("b{r}");
+                if let Err(e) = try_load(&mut db, &mut model, 2000, &tag).and_then(|()| db.flush())
+                {
+                    failed = Some(e);
+                    break;
+                }
+            }
+            failed.unwrap_or_else(|| panic!("{tag}: no seal ever asked for room"))
+        }
+        Refused::Merge => {
+            db.hold_merge_start(false);
+            db.settle()
+                .err()
+                .unwrap_or_else(|| panic!("{tag}: the merge found room: {:?}", db.one_counts()))
+        }
+    };
+    assert!(
+        e.to_string().contains("No space left on device"),
+        "{tag}: the refusal's answer: {e}"
+    );
+    assert_eq!(
+        db.one_counts().unwrap().growths,
+        grown,
+        "{tag}: the file grew"
+    );
+    assert_eq!(
+        db.seals_wedged(),
+        who == Refused::Seal,
+        "{tag}: {who:?}: the seal queue stopped, or did not: {e}"
+    );
+    db.sync()
+        .unwrap_or_else(|e| panic!("{tag}: a sync answers nothing of the failure: {e}"));
+    assert_eq!(dump(&db), model, "{tag}: reads go on");
+    if who == Refused::Flush {
+        for _ in 0..2 {
+            let again = db
+                .flush()
+                .err()
+                .unwrap_or_else(|| panic!("{tag}: a flush with no room answered Ok"));
+            assert!(
+                again.to_string().contains("No space left on device"),
+                "{tag}: a flush with no room: {again}"
+            );
+        }
+        assert!(!db.in_flight().0, "{tag}: every seal landed");
+    }
+    db.refuse_one_growth(false);
+    db.refuse_one_room(false);
+    db.hold_merge_start(false);
+    match who {
+        Refused::Seal => {
+            for (what, r) in [("a flush", db.flush()), ("a settle", db.settle())] {
+                let again = r
+                    .err()
+                    .unwrap_or_else(|| panic!("{tag}: {what} after a seal found no room: Ok"));
+                assert!(
+                    again.to_string().contains("No space left on device")
+                        && again.to_string().contains("until the store is reopened"),
+                    "{tag}: {what}: {again}"
+                );
+            }
+        }
+        Refused::Merge | Refused::Flush => {
+            // Each refusal is answered once, and more than one of the
+            // store's merges may have been refused: those answers come
+            // first, each the device's, and then the store goes on.
+            let mut answered = 0;
+            while let Err(e) = db.flush().and_then(|()| db.settle()) {
+                assert!(
+                    e.to_string().contains("No space left on device"),
+                    "{tag}: once there is room again: {e}"
+                );
+                answered += 1;
+                assert!(
+                    answered < 8,
+                    "{tag}: the refusals are answered again and again: {e}"
+                );
+            }
+            if who == Refused::Merge {
+                assert!(
+                    db.levels().1 < pieces,
+                    "{tag}: the merge refused never merged: {:?} of {pieces}",
+                    db.levels()
+                );
+            }
+        }
+    }
+    assert_eq!(dump(&db), model, "{tag}: reads go on");
+    let d = kill(db, &d);
+    let mut db = Db::open(&d, opts()).unwrap();
+    assert_eq!(dump(&db), model, "{tag}: reopened");
+    load(&mut db, &mut model, 500, "c");
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert_eq!(dump(&db), model, "{tag}: and writes and seals again");
 }

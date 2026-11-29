@@ -1,23 +1,132 @@
-//! The store under a cipher larger than its cache, in a binary with no
-//! other test in it (`tests/cipher.rs` for the rest).
+//! A store under a cipher larger than its cache, read as itself within
+//! it, in a binary of its own: the test holds the process's descriptors
+//! to the store's (`/proc/self/fd`), a count of the whole process, and in
+//! `tests/cipher.rs` beside other tests' stores it counted theirs -- an
+//! envelope of another test's store, and memory files no path tells apart
+//! (`CLAUDE.md`: a test that counts a process-wide effect gets a binary of
+//! its own).
 //!
-//! It holds the store to keeping a descriptor for none of its files, and
-//! the count is of the process's descriptors (`/proc/self/fd`), where
-//! every store under a cipher's memory files are named alike: in the
-//! binary beside its siblings, a sibling's store open at the count was the
-//! fifth of five memory files where four are allowed. A binary of its own
-//! excludes every test whether or not it remembers to.
-//!
-//! Linux only, as the store under a cipher is.
+//! Linux only, as the store under a cipher is: elsewhere the binary holds
+//! no test.
 
 #![cfg(target_os = "linux")]
 
-use supdb::{Db, Encryption, Options};
+use std::path::{Path, PathBuf};
+use supdb::{Db, Encryption, Options, StoreCipher};
 
 mod common;
-use common::{kv, vf};
-mod cipher_kit;
-use cipher_kit::{cipher, fill, holds, k, names, scratch, small, stored_bytes, v};
+use common::{kv, vf, Gcm};
+
+const MARK: &str = "IN-THE-CLEAR";
+
+/// What every key begins with, as in `tests/cipher.rs`.
+const KEY_MARK: &str = "k-CLR-";
+
+fn cipher(n: u8) -> StoreCipher {
+    StoreCipher::new(Gcm::new(&[n; 32]), Gcm::new).key_id(u64::from(n))
+}
+
+/// The engine's options as the tests' switches have them: the store's
+/// envelopes files of its data file under `SUPDB_TEST_ONEFILE=1`
+/// (`Options::one_file`), and files of the directory otherwise.
+fn base() -> Options {
+    Options {
+        one_file: common::one_file_switch(),
+        ..Options::default()
+    }
+}
+
+/// Seals and partitions of a quarter megabyte, so that a test's few
+/// megabytes leave a log, pieces, several merged partitions -- whose names
+/// carry their fences -- and their indexes behind.
+fn small() -> Options {
+    Options {
+        seal_bytes: 256 << 10,
+        partition_bytes: Some(256 << 10),
+        l0_trigger: 2,
+        ..base()
+    }
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("supdb-next-cipher-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+fn k(i: u32) -> Vec<u8> {
+    format!("{KEY_MARK}{i:08}").into_bytes()
+}
+
+fn v(i: u32, round: u32) -> Vec<u8> {
+    format!(
+        "value {i} of round {round}, {MARK}, {}",
+        "x".repeat((i % 50) as usize)
+    )
+    .into_bytes()
+}
+
+/// A few megabytes through every way the store writes: keys in order, the
+/// same keys again out of order, and enough of both for seals and the
+/// merges behind them.
+fn fill(db: &mut Db, n: u32) {
+    for i in 0..n {
+        db.append(&k(i), &v(i, 0));
+        if i % 500 == 499 {
+            db.commit().unwrap();
+        }
+    }
+    db.commit().unwrap();
+    for i in (0..n).rev().step_by(3) {
+        db.put(&k(i), &v(i, 1));
+        if i % 500 < 3 {
+            db.commit().unwrap();
+        }
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+}
+
+/// What `fill` left, read back: every key's value, and a scan of them all.
+fn holds(db: &Db, n: u32) {
+    for i in (0..n).step_by(7) {
+        let mut got: Vec<Vec<u8>> = Vec::new();
+        db.read_all(&k(i), vf(&mut |x| got.push(x.to_vec())))
+            .unwrap();
+        let round = u32::from((n - 1 - i).is_multiple_of(3));
+        assert_eq!(got, [v(i, round)], "key {i}");
+    }
+    let mut seen = 0u32;
+    db.scan(b"", usize::MAX, kv(&mut |_k, _v| seen += 1))
+        .unwrap();
+    assert_eq!(seen, n);
+}
+
+/// The plaintext a directory's files hold under their envelopes: what a
+/// store there would have to hold to hold itself whole.
+fn stored_bytes(dir: &Path) -> u64 {
+    names(dir)
+        .iter()
+        .filter(|n| n.starts_with("x-"))
+        .map(|n| len_of(dir, n))
+        .sum()
+}
+
+/// The names of the store's files wherever it keeps them: the directory's
+/// own and, for a store kept in one file that is open there, the
+/// envelopes its data file holds (`common::store_names`). A closed store
+/// kept in one file has the directory's alone, its envelopes' names being
+/// in its sealed manifest, so a test that reads them reads them while the
+/// store is open.
+fn names(dir: &Path) -> Vec<String> {
+    common::store_names(dir)
+}
+
+/// The length of the store's file `name`, wherever it lies.
+fn len_of(dir: &Path, name: &str) -> u64 {
+    common::store_len(dir.join(name))
+}
 
 /// A store several times the size of the plaintext it may hold reads as
 /// itself: every key, a scan of the whole of it in one call, reads from
