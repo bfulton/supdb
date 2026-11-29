@@ -1,39 +1,40 @@
 diff --git a/src/db.rs b/src/db.rs
-index 4d43155c..fbc18d0a 100644
+index 4d43155c..28e2ca47 100644
 --- a/src/db.rs
 +++ b/src/db.rs
-@@ -6935,6 +6935,30 @@ impl ZFinish {
+@@ -6935,6 +6935,31 @@ impl ZFinish {
      }
  }
  
-+/// PROBE: whether a job on the partition `seg` of the store at `dir` is
-+/// held off, `PROBE_LATE_ATTACH_MS` milliseconds of the wall from the first
-+/// time the segment work looked at it: every partition's first attach or
-+/// build comes that late, a merge's outputs' with them, as a turn that
-+/// comes late under load.
++/// PROBE: whether the attach of the form file on disk of the partition
++/// `seg` of the store at `dir` is held off this look: each partition's
++/// first `PROBE_LATE_ATTACH_LOOKS` looks at its file on disk are, as the
++/// segment work's turn comes late under load. Counted in looks, so that a
++/// wait bounded in ticks pays a few of them.
 +fn probe_late_attach(dir: &Path, seg: &str) -> bool {
-+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-+    let Some(ms) = *MS.get_or_init(|| {
-+        std::env::var("PROBE_LATE_ATTACH_MS")
++    static K: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
++    let Some(k) = *K.get_or_init(|| {
++        std::env::var("PROBE_LATE_ATTACH_LOOKS")
 +            .ok()
 +            .and_then(|v| v.parse().ok())
 +    }) else {
 +        return false;
 +    };
-+    static SEEN: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, std::time::Instant>>> =
++    static SEEN: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, u32>>> =
 +        std::sync::Mutex::new(None);
 +    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-+    let first = *seen
++    let n = seen
 +        .get_or_insert_with(std::collections::HashMap::new)
 +        .entry(dir.join(seg))
-+        .or_insert_with(std::time::Instant::now);
-+    first.elapsed() < std::time::Duration::from_millis(ms)
++        .or_insert(0);
++    *n += 1;
++    *n <= k
 +}
 +
  /// Whether the store reads as out of core for the mechanisms that are for
  /// one: the compact form installed (`zselect::GATE_Z`), the controller's
  /// verdict, under `Options::out_of_core_installed`; the gate anywhere past
-@@ -58675,6 +58699,9 @@ impl Maint {
+@@ -58675,6 +58700,9 @@ impl Maint {
                      };
                      let refused =
                          seg.z_declined.load(AtomicOrdering::Relaxed) == zfile::DECLINED_REFUSED;
@@ -43,13 +44,16 @@ index 4d43155c..fbc18d0a 100644
                      self.z_attach_on_disk(&seg, id, end, false, refused);
                  }
              }
-@@ -60161,6 +60188,9 @@ impl Maint {
-         let (Some(id), Some(end)) = (Db::name_id(&seg.name), Db::name_end_seq(&seg.name)) else {
-             return;
-         };
-+        if probe_late_attach(&self.dir, &seg.name) {
+@@ -60188,6 +60216,12 @@ impl Maint {
+         // the partition is served by the file under the name, which is the
+         // one being replaced.
+         let convert = kind == ZKind::Convert;
++        if !convert
++            && Db::z_on_disk(&self.dir, &seg.name)
++            && probe_late_attach(&self.dir, &seg.name)
++        {
 +            return;
 +        }
-         if kind == ZKind::Warm {
-             self.z_warm(seg, id, end);
+         if !convert && self.z_attach_on_disk(&seg, id, end, dormant, refused) {
              return;
+         }
