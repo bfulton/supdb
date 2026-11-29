@@ -14,7 +14,7 @@
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { openCached, openMemory, openSparse } from "./supdb.mjs";
+import { hostImports, openCached, openMemory, openSparse } from "./supdb.mjs";
 
 const [wasmPath, dir] = process.argv.slice(2);
 if (!wasmPath || !dir) {
@@ -142,6 +142,30 @@ for (const [file, , , name] of cases.filter((c) => c[3].startsWith("pristine")))
   }
 }
 if (large === 0) fails.push("LARGE: no pristine case was opened past the limit");
+
+// The host's read takes the module's u32 offset, pointer and length,
+// which arrive in JavaScript signed: an offset of 2^31 or more arrived
+// negative, and an object of 2 to 4 GiB opened and then refused every read
+// past 2 GiB. Each is normalized at the boundary.
+{
+  const seen = [];
+  const memory = { buffer: new ArrayBuffer(16) };
+  const host = hostImports(
+    3 * 2 ** 30,
+    (off, dst) => {
+      if (off < 0) throw new Error(`a negative offset ${off}`);
+      seen.push(off);
+      dst.fill(7);
+    },
+    () => memory,
+    (e) => fails.push(`HOSTREAD ${e.message}`),
+  );
+  for (const off of [2 ** 31, 2 ** 32 - 16]) {
+    const r = host.supdb_host_read(off | 0, 4, 8);
+    if (r !== 0 || seen.at(-1) !== off) fails.push(`HOSTREAD at ${off}: ${r}, saw ${seen.at(-1)}`);
+  }
+  if (new Uint8Array(memory.buffer)[4] !== 7) fails.push("HOSTREAD wrote nothing");
+}
 
 for (const f of fails.slice(0, 40)) console.log(f);
 console.log(

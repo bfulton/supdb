@@ -4928,6 +4928,89 @@ fn the_copy_of_a_log_read_short_has_a_life_of_its_own() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A recycled log end to end (`Options::recycle_wal`, the default): a
+/// store whose log has rotated onto files of earlier lives, killed with
+/// its live file's frames ahead of the last life's bytes still behind
+/// them. Reopened, the look past the walk's end meets the last life and
+/// stops there, and the store opens whole with nothing read short; with a
+/// byte of its own frames changed it refuses under `Always` and, under
+/// `EveryN`, reads to the batch before and keeps the file.
+fn a_recycled_log(tag: &str, sync: SyncPolicy) {
+    let d = dir(&format!("dur-recycled-{tag}"));
+    let opts = Options {
+        direct_ingest: false,
+        sync,
+        seal_bytes: 64 << 10,
+        seal_max_pct: 0,
+        ..Options::default()
+    };
+    let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+    let mut i = 0u32;
+    while db.seal_waits().wal_rotations < 6 {
+        put_commit(&mut db, &format!("r{i:07}"), &"x".repeat(200)).unwrap();
+        i += 1;
+        assert!(i < 100_000, "{tag}: the log never rotated");
+    }
+    let start = i;
+    for _ in 0..20 {
+        put_commit(&mut db, &format!("r{i:07}"), &"x".repeat(200)).unwrap();
+        i += 1;
+    }
+    let wal = live_wal_name(&db);
+    let (_, _, written) = db.wal_durable();
+    db.sync().unwrap();
+    killed(db, &d);
+    let log = d.join(&wal);
+    let was = std::fs::read(&log).unwrap();
+    assert!(
+        was.len() as u64 > written + 4096 && was[written as usize..].iter().any(|&b| b != 0),
+        "{tag}: premise: the live file a recycled one, its last life's bytes behind its frames"
+    );
+    let found = files_of(&d);
+    let db = Db::open(&d, opts.clone()).expect("a recycled log opens");
+    assert!(
+        db.log_read_short().is_empty(),
+        "{tag}: nothing read short: {:?}",
+        db.log_read_short()
+    );
+    for k in [0, start, i - 1] {
+        reads(&db, &format!("r{k:07}"), &"x".repeat(200), tag);
+    }
+    drop(db);
+    // Its own frames changed: a byte of the first commit after `start`.
+    for (n, b) in &found {
+        std::fs::write(d.join(n), b).unwrap();
+    }
+    let mut bytes = was.clone();
+    let at = written as usize - 10 * (23 + 23 + 8 + 200 + 21) - 30;
+    bytes[at] ^= 1;
+    std::fs::write(&log, &bytes).unwrap();
+    match (Db::open(&d, opts.clone()), sync) {
+        (Err(e), SyncPolicy::Always) => {
+            assert!(
+                e.to_string().contains(&format!("{wal} is damaged")),
+                "{tag}: {e}"
+            )
+        }
+        (Ok(db), SyncPolicy::EveryN(_)) => {
+            assert_eq!(db.log_read_short().len(), 1, "{tag}: read short and said");
+            assert!(db.log_read_short()[0].kept.is_some());
+        }
+        (r, _) => panic!("{tag}: {:?}", r.map(|_| ())),
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_recycled_log_opens_whole_and_its_damage_is_refused_under_always() {
+    a_recycled_log("always", SyncPolicy::Always);
+}
+
+#[test]
+fn a_recycled_log_opens_whole_and_its_damage_reads_short_under_every_n() {
+    a_recycled_log("every", SyncPolicy::EveryN(u32::MAX));
+}
+
 /// A sector of a batch's bytes that no longer reads, a whole batch behind
 /// it. Under a policy that batches its syncs it is the shape a power cut
 /// leaves where the sector was never synced and a later page was written

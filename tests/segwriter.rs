@@ -1862,6 +1862,12 @@ fn a_key_with_no_values_and_nothing_inline_reads_in_every_reader() {
         sparse
             .dictionary_walk(b"", None, |k, exts, tail| {
                 in_blocks += exts.iter().filter(|e| !e.is_inline() && e.len == 0).count();
+                // The plan of what a read of them fetches, as the browser's
+                // sparse reader asks it first: a run of none past the table
+                // plans nothing.
+                sparse
+                    .ranges_for_exts(exts)
+                    .unwrap_or_else(|e| panic!("{block_size}/{compress}: plan {k:?}: {e}"));
                 let mut got = Vec::new();
                 let n = sparse
                     .read_exts(exts, tail, |v| got.push(v.to_vec()))
@@ -1895,6 +1901,9 @@ fn a_key_with_no_values_and_nothing_inline_reads_in_every_reader() {
                 "{block_size}/{compress}: copying against mapped, {key:?}"
             );
             assert_eq!(mapped.count(key).unwrap(), vals.len() as u64);
+            copying
+                .ranges_for(key)
+                .unwrap_or_else(|e| panic!("{block_size}/{compress}: plan {key:?}: {e}"));
             assert_eq!(copying.count(key).unwrap(), vals.len() as u64);
         }
         let mut sa = Vec::new();

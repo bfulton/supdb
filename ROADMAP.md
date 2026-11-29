@@ -230,6 +230,22 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   when it is ahead in every rep in both orders, there and at five million
   keys under 640 MiB.
 
+- [ ] **A sealed log that says how its frames were synced.** A plain
+  log's header kind carries a bit (`WAL_SYNCED_EACH`) where the file was
+  begun under `SyncPolicy::Always`, every frame synced before the next was
+  written, and there a record that does not read with a whole batch
+  behind it is refused as damage. A sealed log's kind byte is under its
+  key's binding, so it carries none, and a store under a cipher reads
+  such a log to the record before and says so (`Db::log_read_short`),
+  under every policy, keeping no copy. Give the sealed header the same
+  word: a new kind a release from before refuses as no log, an error and
+  not a misread, so neither the magic nor `STORE_FORMAT` moves for it; the
+  open settles it as it does a plain header's (`Wal::settle_each`). Done
+  when a cipher store under `Always` refuses every bit of every byte of a
+  record with one behind it, every honest crash under every policy still
+  opens, and a store under a cipher whose log is read short keeps its
+  bytes for the caller, in the clear or sealed.
+
 ## Low priority
 
 - [ ] **The first scan after a burst.** It waits for the upkeep thread's

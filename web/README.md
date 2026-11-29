@@ -65,7 +65,8 @@ Three ABI calls carry the plans (framed as `u32 n`, then `n` pairs of
   log's emptiness word. Format knowledge stays in Rust; a superblock constant
   hand-copied into another module has drifted once already. `object_len`,
   like `supdb_host_len`'s answer, is the object's length as a JavaScript
-  number, and an object of 4 GiB or more is refused;
+  number, and an object of 4,294,967,295 bytes (4 GiB less a byte) or more
+  is refused;
 - `supdb_ranges(h, keys, len)` -- the data ranges a read of these keys will
   touch, deduped and merged. Input is `u32 nkeys`, then per key `u32 klen`
   plus bytes.

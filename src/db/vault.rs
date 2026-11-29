@@ -114,7 +114,9 @@
 //! passed over for the other slot, as a torn one is, and the store opens
 //! as the state that slot names or is refused where the log no longer
 //! reaches back to it. A log record that fails is where the log ends, as
-//! a torn tail is. So what a changed byte can do is what a crash can do,
+//! a torn tail is, and where a record of the file's own stands behind it
+//! holding what the open has not read, the open says so
+//! (`Db::log_read_short`). So what a changed byte can do is what a crash can do,
 //! or make the store refuse to be read, and no more: the store answers as
 //! a state it once acknowledged, or does not answer.
 //!

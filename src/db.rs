@@ -204,18 +204,29 @@ fn batch_fits(items: &[(&[u8], &[u8])]) -> bool {
 /// cutting the log there at the next open, and a chunk the table read as
 /// a tombstone; each is refused now at the bound, by `write_fits` and by
 /// `batch_fits` alike, and the longest value with the longest key fits.
-/// The values are views of an anonymous mapping nothing touches, so no
-/// memory backs them.
+/// The values are views of a mapping of a sparse file nothing touches,
+/// so no memory backs them, and none is charged to the commit limit.
 #[cfg(all(test, target_pointer_width = "64", unix))]
 mod value_bound {
     use super::*;
 
     #[test]
     fn a_value_is_refused_where_its_log_frame_would_not_hold_it() {
-        let map = memmap2::MmapOptions::new()
-            .len(u32::MAX as usize + 1)
-            .map_anon()
+        let dir = std::env::temp_dir().join(format!("supdb-next-bound-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("value");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
             .unwrap();
+        file.set_len(u32::MAX as u64 + 1).unwrap();
+        // SAFETY: a file of this test's own, read-only and never resized
+        // while the mapping stands.
+        let map = unsafe { memmap2::Mmap::map(&file) }.unwrap();
         let key = vec![7u8; MAX_KEY_LEN];
         let at = |n: usize| &map[..n];
         for (k, n, fits) in [
@@ -248,6 +259,8 @@ mod value_bound {
         }
         assert!(write_fits(&key, at(1)).is_ok());
         assert!(write_fits(&vec![0; MAX_KEY_LEN + 1], at(1)).is_err());
+        drop(map);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn put_uvarint_len(v: u64) -> usize {
@@ -4714,6 +4727,9 @@ struct Wal {
     /// Whether the header says each frame was synced before the next was
     /// written (`WAL_SYNCED_EACH`), which a rewrite of its kind keeps.
     each: bool,
+    /// Under a cipher, the most plaintext one log record seals
+    /// (`write_sealed`): what its 32-bit length names, less a test's.
+    record_max: usize,
     /// Sequence of the next record to be written.
     seq: u64,
     /// The frames the file does not hold: the batch being staged, from
@@ -5171,6 +5187,9 @@ fn lost_answer(e: &std::io::Error) -> std::io::Error {
 const WAL_DEL: u8 = 1;
 const WAL_COMMIT: u8 = 2;
 
+/// The most plaintext one sealed log record holds: its length's word.
+const RECORD_MAX: usize = u32::MAX as usize;
+
 /// `Wal::fail_next`'s value for a test's failed seal under a cipher.
 const SEAL_FAILS: usize = usize::MAX;
 
@@ -5307,6 +5326,8 @@ impl Wal {
             loose: wal_base(kind) != WAL_CHAINED,
             after_run: wal_base(kind) == WAL_LOOSE_RUN,
             each: enc.is_none() && kind & WAL_SYNCED_EACH != 0,
+
+            record_max: RECORD_MAX,
             dropped: 0,
             head: head.len() as u64,
             enc,
@@ -5443,6 +5464,8 @@ impl Wal {
                 loose: wal_base(kind) != WAL_CHAINED,
                 after_run: wal_base(kind) == WAL_LOOSE_RUN,
                 each: false,
+
+                record_max: RECORD_MAX,
                 dropped: 0,
                 head: head.len() as u64,
                 enc: Some(enc),
@@ -5485,6 +5508,8 @@ impl Wal {
             loose: wal_base(kind) != WAL_CHAINED,
             after_run: wal_base(kind) == WAL_LOOSE_RUN,
             each: kind & WAL_SYNCED_EACH != 0,
+
+            record_max: RECORD_MAX,
             dropped: 0,
             extent,
             pads: true,
@@ -5604,6 +5629,7 @@ impl Wal {
             file,
             path: path.to_path_buf(),
             each,
+            record_max: RECORD_MAX,
             seq,
             pending: Vec::new(),
             batch_at: 0,
@@ -5648,9 +5674,11 @@ impl Wal {
     /// every byte of the batch's record frames, and its own `crc` word
     /// covers its body as before. Replay applies a batch only at a commit
     /// frame whose both CRCs verify, so a damaged byte anywhere in a batch
-    /// loses that batch and the ones after it -- exactly what a CRC per
-    /// frame bought, at one CRC setup and finish per batch instead of per
-    /// record: 92 of the 677 instructions a record cost.
+    /// fails that batch -- exactly what a CRC per frame bought, at one CRC
+    /// setup and finish per batch instead of per record: 92 of the 677
+    /// instructions a record cost. Where it fails is the log's end, or,
+    /// with a whole batch of the file's own behind it, damage the open
+    /// refuses or reads short (`Wal::replay_frames`).
     fn frame(&mut self, kind: u8, key: &[u8], value: &[u8]) {
         wal_frame(
             &mut self.pending,
@@ -5986,33 +6014,50 @@ impl Wal {
     /// staged split off (`spill`) -- so a record that fails its check
     /// takes whole commits with it and no part of one. Neither pre-written nor padded: a
     /// sealed log's end is the first record that fails its tag.
+    ///
+    /// A record names its length in 32 bits, and a write past what one
+    /// holds (`record_max`) is sealed as several, one after another: a
+    /// replay reads the records' plaintexts as one stream of frames, so a
+    /// batch across two is applied where its commit frame is read whole and
+    /// is lost whole where a record of it fails, as a batch is. Sealed as
+    /// one, such a write was refused at its seal, put back, and refused
+    /// again at every commit after it, every one of which closed it.
     #[cold]
     #[inline(never)]
     fn write_sealed(&mut self, from: usize) -> Result<()> {
-        let Some(enc) = &mut self.enc else {
+        if self.enc.is_none() {
             return Err(err("a sealed write of a log in the clear"));
-        };
-        // The seal's seam asked apart from the write's, so a seal
-        // that fails reaches the check below as a real one would.
-        let mut r = if self.fail_next == Some(SEAL_FAILS) {
-            self.fail_next = None;
-            Err(std::io::Error::other(
-                "injected: the log record's seal failed",
-            ))
-        } else {
-            enc.seal_into(self.written, &self.pending[from..], &mut self.sealed)
-        };
-        if r.is_ok() {
-            r = if self.fail_next.is_some() {
-                Err(self.fail_injected(from))
+        }
+        let mut at = from;
+        let mut written = self.written;
+        let mut r = Ok(());
+        while r.is_ok() && at < self.pending.len() {
+            let n = (self.pending.len() - at).min(self.record_max);
+            let enc = self.enc.as_mut().expect("a sealed log");
+            // The seal's seam asked apart from the write's, so a seal
+            // that fails reaches the check below as a real one would.
+            r = if self.fail_next == Some(SEAL_FAILS) {
+                self.fail_next = None;
+                Err(std::io::Error::other(
+                    "injected: the log record's seal failed",
+                ))
             } else {
-                self.file.write_all(&self.sealed)
+                enc.seal_into(written, &self.pending[at..at + n], &mut self.sealed)
             };
+            if r.is_ok() {
+                r = if self.fail_next.is_some() {
+                    Err(self.fail_injected(from))
+                } else {
+                    self.file.write_all(&self.sealed)
+                };
+            }
+            written += self.sealed.len() as u64;
+            at += n;
         }
         if let Err(e) = r {
             return Err(self.put_back(e));
         }
-        self.written += self.sealed.len() as u64;
+        self.written = written;
         self.pending.clear();
         Ok(())
     }
@@ -45533,6 +45578,14 @@ impl Db {
     /// written: there they are damage and nothing else.
     pub fn log_read_short(&self) -> &[LogReadShort] {
         &self.log_short
+    }
+
+    /// A test's: the most plaintext a sealed log record of the live log
+    /// file holds (`Wal::write_sealed`), so that a write past it is sealed
+    /// as several records as one past 4 GiB is.
+    #[doc(hidden)]
+    pub fn log_records_at_most(&mut self, bytes: usize) {
+        self.wal.record_max = bytes.clamp(1, RECORD_MAX);
     }
 
     /// The seal phase decomposed; see `SealWaits`.

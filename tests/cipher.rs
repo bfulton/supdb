@@ -386,6 +386,76 @@ fn a_sealed_manifest_of_a_newer_layout_is_refused_and_not_taken_for_torn() {
     holds(&Db::open(&dir, under(1)).unwrap(), n);
 }
 
+/// A sealed log record names its length in 32 bits, and a write past what
+/// one holds was refused at its seal, put back, and refused again at every
+/// commit after it, each of which closed it: the store took no commit
+/// until it was reopened. Such a write is sealed as several records now
+/// (`Db::log_records_at_most` stands in for 4 GiB): a batch across them
+/// reads whole after a crash, and a cut through one of them loses the
+/// batch whole and nothing before it.
+#[test]
+fn a_write_past_one_sealed_record_is_sealed_as_several() {
+    let dir = scratch("sealed-split");
+    let opts = Options {
+        direct_ingest: false,
+        ..under(1)
+    };
+    let mut db = Db::create(&dir, opts.clone()).unwrap();
+    db.put(b"a", b"before");
+    db.commit().unwrap();
+    db.log_records_at_most(1000);
+    let big: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+    db.put(b"b", &big);
+    db.put(b"c", b"beside it");
+    db.commit().expect("a write past one record");
+    db.put(b"d", b"after");
+    db.commit().expect("the commit after it");
+    let log = {
+        let (p, _, _) = db.wal_durable();
+        p.file_name().unwrap().to_string_lossy().into_owned()
+    };
+    // A kill: the files as they stand, the store closed, and the files
+    // put back.
+    let was = snapshot(&dir);
+    drop(db);
+    restore(&dir, &was);
+    let file = std::fs::read(dir.join(&log)).unwrap();
+    assert!(file.len() > 20_000, "premise: the batch in the log");
+    // The records, by their lengths behind the sealed header: the batch
+    // past what one holds is in twenty or more.
+    let (mut at, mut records) = (8 + 12 + 32 + 16, 0);
+    while at + 4 <= file.len() {
+        let len = u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+        if len == 0 || at + 4 + 12 + len + 16 > file.len() {
+            break;
+        }
+        at += 4 + 12 + len + 16;
+        records += 1;
+    }
+    assert!(records >= 22, "sealed as several records: {records}");
+    let read = |db: &Db, k: &[u8]| {
+        let mut out = Vec::new();
+        db.read_all(k, vf(&mut |v| out.push(v.to_vec()))).unwrap();
+        out
+    };
+    let db = Db::open(&dir, opts.clone()).unwrap();
+    assert_eq!(
+        read(&db, b"b"),
+        vec![big.clone()],
+        "the batch across records, whole"
+    );
+    assert_eq!(read(&db, b"c"), vec![b"beside it".to_vec()]);
+    assert_eq!(read(&db, b"d"), vec![b"after".to_vec()]);
+    drop(db);
+    // Cut inside the batch's records: the batch and what follows lost, the
+    // commit before kept.
+    restore(&dir, &was);
+    std::fs::write(dir.join(&log), &file[..file.len() / 2]).unwrap();
+    let db = Db::open(&dir, opts).unwrap();
+    assert_eq!(read(&db, b"a"), vec![b"before".to_vec()]);
+    assert!(read(&db, b"b").is_empty() && read(&db, b"c").is_empty() && read(&db, b"d").is_empty());
+}
+
 /// The evictor of a store's cache ends with the store, at its close and
 /// at a test's crash (`Db::crash`), as a dead process's does. Left running
 /// at a crash, each crashed store's evictor read the room every twenty

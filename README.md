@@ -19,6 +19,16 @@ from either source.
 - Every data block and every piece of the key index is checksummed: a damaged
   key index fails the open, and a damaged block fails the read that reaches
   it, rather than answering wrongly.
+- A log that does not read to its end is read by what its policy promised.
+  Under `SyncPolicy::Always` every commit is synced before the next is
+  written and the log file says so: bytes that do not read with a whole
+  batch of the file's own behind them are damage, and the open refuses,
+  changing nothing. Under `EveryN` and `Explicit` a power cut can keep a
+  later page and lose an earlier one, which the file cannot tell from
+  damage: the open reads the log to the batch before, keeps the file's
+  bytes beside it first (`wal-<id>.aside`, yours to remove), and says so
+  (`Db::log_read_short`). A store under a cipher reads its log that way
+  under every policy, and keeps no copy.
 - A finished segment can be published encrypted and read in place, natively
   and in the browser: an authenticated envelope around the file, under a
   cipher the caller supplies, decrypted once and read after that at the
@@ -315,7 +325,8 @@ of its own (`Options::scan_cache_bytes`).
 
 A file's bytes are checked where they are decrypted. A byte changed in the
 marker, a manifest or a file's header is refused at the `open`, a byte
-changed in the log ends the log as a torn write does, and a byte changed
+changed in the log is read as where the log ends, said where a record of
+the log's own stands behind it (`Db::log_read_short`), and a byte changed
 in a segment is refused at the read that first wants it: that read
 answers with an error, and so does every operation after it. The whole
 directory put back to an older copy of itself is not detected.
