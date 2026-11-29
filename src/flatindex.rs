@@ -1331,6 +1331,10 @@ pub(crate) fn record_into(
 /// ends where it does -- where `record_into` filled each pad with a call
 /// whatever its length, and a sixteen-byte key copied by a fixed move
 /// (`Options::direct_lean_append`, through `MemTable::push_record`).
+/// Always inline: with a second caller (`Db::seal_lay_runs`) the compiler
+/// made it a call, which cost the direct run's commit 48 instructions a
+/// record by `scripts/cost.sh` and the fixed key copy its constant.
+#[inline(always)]
 pub(crate) fn record_into_lean(
     rec: &mut [u8],
     key: &[u8],
