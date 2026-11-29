@@ -172,3 +172,52 @@ Same C0 binaries (`/home/user/c0/bench/target`, stamp `b3a043dc`, clean).
   - gate: class x86_64/intel-r-xeon-r-processor-2.30ghz/4c/16g/hypervisor/kids scale full -- 0 prior rows (window 10)
   - host: no floor in band yet (4 floor quantities); the verdict stands on the engine's alone
   -   no band yet: fewer than 3 prior rows for every quantity (1336 quantities)
+
+## 12. Bounded row, 1 GiB, ids, 2.30GHz class — stopped on the coordinator's word
+
+- Command: `cd /home/user/c0/bench && TMPDIR=/home/user/base/tmp/ooc-1024-ids2 sh scripts/ooc.sh 1073741824 --keys ids --out /home/user/base/rows`
+- Started 2026-11-29T00:18:20Z (the coordinator's earlier "start nothing
+  after the full ids row" reached this session only at 00:28Z). Stopped by
+  hand (SIGTERM) at 00:28:56Z on the coordinator's instruction, in rep 2 of
+  the 3M rung: rep 1 whole, not a kill under the bound. Stores removed.
+- Ledger kept as it is: `/home/user/base/rows/inflight/20261129T001828Z-b3a043d`
+  (copy in `measure/rows/inflight/`).
+
+# Handoff (2026-11-29T00:29Z)
+
+C0 `b3a043dc`, binaries kept at `/home/user/c0/bench/target/release/bench`
+and `target-enc/release/bench` (stamp clean). A container rebuilt from
+scratch has neither `/home/user/c0` nor `/home/user/base`: the ledgers'
+copies are under `measure/rows/inflight/`, and a resume needs the same
+binary stamp and host class.
+
+Banked, class `.../intel-r-xeon-r-processor-2.10ghz/4c/16g/hypervisor`:
+- quick, numbered: `measure/rows/quick/20261127T231015Z-b3a043d.json` (section 1)
+- encrypted roster, quick: `measure/rows-enc/quick/20261127T234108Z-b3a043d.json` (section 2)
+- ooc 1.25 GiB numbered: `measure/rows/ooc/20261128T000943Z-b3a043d.json` (section 3)
+- ooc 1 GiB numbered: `measure/rows/ooc/20261128T031319Z-b3a043d.json` (section 4)
+- ooc 1.25 GiB ids: `measure/rows/ooc/20261128T072548Z-b3a043d.json` (section 5)
+
+Banked, class `.../intel-r-xeon-r-processor-2.30ghz/4c/16g/hypervisor`:
+- quick, numbered (the bridge): `measure/rows/quick/20261128T110128Z-b3a043d.json` (section 7)
+- noise floor in core, numbered and ids, 10k–3M: `measure/pairs/floor-supdb-core-*` (section 8)
+- noise floor under 1 GiB and 1.25 GiB, numbered and ids, 3M and 10M: `measure/pairs/floor-supdb-b*` (section 9)
+- full, numbered, six arms to 3M: `measure/rows/full/20261128T150335Z-b3a043d.json` (section 10)
+- full, ids, six arms to 3M: `measure/rows/full/20261128T193807Z-b3a043d.json` (section 11)
+
+Not run:
+- ooc 1 GiB ids on the 2.30GHz class: cut, ledger
+  `20261129T001828Z-b3a043d` (rep 1 of 3M whole). The 2.10GHz ledger
+  `20261128T105721Z-b3a043d` is a record only and is not used.
+- The floor band: the reader of the pairing tables is not written.
+
+Next command, on the 2.30GHz class with the same binary:
+
+```sh
+cd /home/user/c0/bench
+T=/home/user/base/tmp/ooc-1024-ids2; mkdir -p "$T"; export TMPDIR="$(cd "$T" && pwd -P)"; df -h "$TMPDIR"
+sh scripts/ooc.sh 1073741824 --resume /home/user/base/rows/inflight/20261129T001828Z-b3a043d
+```
+
+On another class, or without the binary, start the row from scratch instead:
+`sh scripts/ooc.sh 1073741824 --keys ids --out "$BASE/rows"`.
