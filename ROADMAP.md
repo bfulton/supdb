@@ -8,14 +8,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
 
 ## High priority
 
-- [ ] **The scan pass after a lent burst.** Under the held log a burst is
-  lent to the upkeep thread, and the first scan waits for the thread's pass
-  and settles its trail: the pass after a full rewrite reads 0.15x to 0.35x
-  of the filed store's. Let the scan settle only the blocks it walks while
-  the thread files the rest. Done when that pass reads level with the
-  filed store's in both orders, with the bursts at the lent rate. Design:
-  `docs/engine.md`, "What a burst costs under the held log" and "What
-  filing a write costs".
 - [ ] **The forms stood down through point operations.** Under the held log
   the point mixes on one thread trail FASTER (A, B, F and the scrambled
   mixes, in the quick row at `33bc663`), because the scans' forms are kept
@@ -28,15 +20,17 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   the thread costs A a sixth less and E an unresolved amount. Done when E's
   price is counted at ten, a hundred and three hundred thousand keys and
   the alert is keyed on what E needs. Design: as above.
-- [ ] **The one writer's get beside FASTER's.** C on a clean store reads
-  ahead in the quick row at `33bc663`; F's gets still trail. Done when C
-  and F's gets read level or ahead in both orders of a pairing at a hundred
-  thousand keys. Design: `docs/engine.md`, "Past FASTER: what an operation
-  costs".
-- [ ] **The threaded mixes at three hundred thousand keys.** `threads-A` on
-  one thread reads 0.85x of FASTER in the quick row at `33bc663`; the cells
-  at ten thousand keys that trailed before read ahead there. Done when a
-  pairing in the row's order reads every threaded cell level or ahead.
+- [ ] **The one writer's get beside FASTER's.** C reads ahead in both
+  orders at a hundred thousand keys on the store read through before each
+  mix family (`cdf0f3c`); on a store both arms meet cold, FASTER's first
+  touches lead. F's gets trail 1.44x by kind: about seven tenths is the
+  forms kept beside the commits and the appends that seal the table under
+  the mix, the rest the one writer's three dependent loads to a value
+  against the shared table's two, and the shared table reads them level.
+  Done when F's gets read level or ahead in both orders of a pairing at a
+  hundred thousand keys, which the item above closes with it if it stands
+  the forms down onto the shared table. Design: `docs/engine.md`, "Past
+  FASTER: what an operation costs".
 - [ ] **The held log's small bursts.** The one-percent burst at ten
   thousand keys reads 0.85x of FASTER and the full rewrite at a hundred
   thousand 0.96x in the quick row at `33bc663`. Done when both read level
@@ -76,14 +70,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   returns the memos' memory and is off, since the hot-raw policy's room is
   drawn from memory the slab moves. Done when the room is drawn from
   something else and the slab is priced again at both ten-million bounds.
-- [ ] **A fall back held by a segment's last key.** In the clear an open
-  sweeps an unnamed segment newer than every segment its slot names where
-  that slot's segments or a run's temp name hold its last key. A merge
-  output past what the slot covers that folded in a run's piece, whose temp
-  name the newer slot retired, reads as a seal's and is swept: under media
-  damage, its writes are lost. Done when a segment says in its bytes that it
-  is a merge's output and an open shows no merge in the crash window past
-  its slot.
 - [ ] **What `sync` answers after a seal fails.** A seal that fails at any
   step stops the seal queue for the open's life (`Shared::seal_wedged`).
   `flush` and `settle` answer it; `sync`, whose promise is in the log,

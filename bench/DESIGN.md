@@ -116,6 +116,67 @@ which is the price the loads then pay. The scan floor's file fits in memory at `
 and is served from the page cache after its first walk, which is also what a
 store that fits in memory sees; at `full` neither fits.
 
+A pass an arm skips leaves the next pass a different machine for that
+arm. FASTER has no ordered scan and runs neither scan pass, nor E, nor
+`scan-mixed`, nor the lag sweep's scans, so its first mix follows its
+threaded reads where every other arm's follows its threaded scans, its
+scrambled family follows its D where theirs follows `scan-mixed`, and
+its lag bursts follow its own bursts where theirs follow their scans.
+Three threads scanning a store a hundred times over push out of the
+last-level cache what scans never read, a point read's slot table among
+it, and the C after them waited on memory where FASTER's C found its
+index in the cache. So before each mix family the runner reads every
+arm's store through, outside the clock (`run::rewarm`): the read pass's
+count of point reads, each of a key drawn uniformly over the loaded set,
+the bytes held to a value of the suite's size each, as the threaded
+reads' are. Every arm's mixes then begin on a store a read pass has just
+been through, the state the arm with no scans always began them in, and
+reached by the arm's own reads, so no replacement policy of the cache
+can keep it from a scanning arm; a sweep of a buffer twice the
+last-level cache, the first form of the step, read once a line at a
+time, did not displace what the reads before had reused, and the C after
+the threaded scans waited on its slot table as before.
+
+The rule that places the step: it brings every arm to the state the arm
+that skips the pass already begins the phase in, and changes nothing about
+how that arm is measured, so the skipping arm's own cells are its count.
+Priced by alternated runs with and without it at a hundred thousand keys,
+both orders, four rounds, eight pairs, the read-through asked at every
+place where a predecessor differs (`SUPDB_REWARM=none` against
+`SUPDB_REWARM=mixes,scrambled,lag`, `bench ab --arms
+supdb-heldnoframes,faster --size 100000 --reps 30`, at `cdf0f3c`), with
+the cells before the first read-through as the control. FASTER's control
+read 0.94-1.13x of itself, and every one of its mixes in both families
+0.84-1.19x, its C 0.84-1.11x and its scrambled C 0.93-1.16x around a
+median of 1.01 and 1.04: inside the control, so the step leaves its mixes
+as it measured them. Its lag bursts read 1.09-1.69x, faster in all eight
+pairs: there the step would change what FASTER's bursts are, and by the
+rule they are not read through. The scanning arm's bursts read the same
+either way. The scanning arm's cells before it read 0.91-1.10x, and its
+first C 1.18-1.36x, its scrambled C 1.22-1.48x and its B and scrambled B
+1.00-1.22x with it, the rest of both families within its control. The
+threaded mixes run on a store every arm loads fresh right before them, and
+are not read through; a pairing at three hundred thousand keys still read
+the scanning arm's threaded cells a fifth higher with the scan passes left
+out, so what the scans leave reaches those cells by something other than
+the store's lines, and the step does not claim them.
+
+C on a store read through is the state FASTER's arm always ran it in, and
+the row's C is that cell. It is not the only shape C has. On a store both
+arms meet cold the order is the other way: the probe of first touches,
+one round a process with both arms' stores in it (`POINT_OPS_CHURN_MB=400
+point_ops faster,supdb-heldnoframes 100000 1 zipf-plain 1`, at `6fe2512`,
+five processes, three threads walking 400 MB each of no store's ten times
+before the reads), read FASTER's first-touch gets at 142-163 ns and the
+held arm's at 158-204 in four of five processes, where without the churn
+they read 94-128 and 78-107. Cold, the held arm's get pays more dependent
+misses than FASTER's to reach its record; which of them was not profiled
+cold, where after the threaded scans the profile put the held arm's excess
+on the slot table's load. That cold cell is one the engine loses, and
+`ROADMAP.md` says so. The first row with the read-through is a definition
+step for the mixes, banked on its controls (`bench/CLAUDE.md`, the pass an
+arm skips).
+
 A bounded row (`ooc`, below) carries two floors more, the seek floors,
 and five counts beside every timed phase of every arm. The counts are
 per operation of the phase, read before its first operation and after
@@ -407,6 +468,17 @@ cells are the writer's rate, as FASTER's are of a store that files nothing
 and scans nothing, and the scan pass straight after a burst is the one
 that pays for the block forms the burst did not file. That pass has no
 cell in `faster` to stand beside, and reads against the arm's own rows.
+Its loss to the filed arm's pass is a price the held log pays for its
+bursts at the writer's rate, and the design is willing to lose it: the
+pass walks as many entries as the store holds from uniform starts, so it
+meets 1-1/e of whatever the one upkeep thread has not filed when it
+begins, and level would take the burst slowed to the thread's filing
+rate. Filed by its commits instead (`supdb-heldfiles`), the sweep's
+weighted time at three hundred thousand keys reads 1.34x and 1.48x of
+the lent arm's in the two orders (`bench/scripts/pair.sh
+supdb-heldnoframes supdb-heldfiles 300000 --passes load,lag --reps 4`,
+at `ac33a8c`; `docs/engine.md`, the pass after a lent burst, by what it
+walks).
 `supdb-heldfiles` files a burst's batches in their commits, as the engine
 does under every other policy; `supdb-heldpaced` lends the batches after a
 burst's first and holds each commit until the thread has filed its batch,

@@ -11301,12 +11301,26 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
             db.zpage_counts()
         );
         // The crossing's own ask answered, and then the files put out: the
-        // state an ask the kernel dropped leaves, made on purpose.
+        // state an ask the kernel dropped leaves, made on purpose. The ask
+        // waits for none of its reads: its pages stand in the cache locked
+        // until each read lands, a drop of the cache passes a locked page
+        // by, and the kernel's count takes a page only once it is read. Put
+        // out once half the files were in, the reads still in flight landed
+        // after the drop, a quarter of the files back by the check under the
+        // gate's load and nearly half within a third of a second with the
+        // device's reads throttled. So the ask is waited out whole first:
+        // with no pressure on the cache the kernel reads every page it asked
+        // for.
         let t0 = std::time::Instant::now();
-        while {
+        loop {
             let (size, resident) = resident_under(&dir, "zpg-");
-            resident * 2 < size && t0.elapsed() < std::time::Duration::from_secs(20)
-        } {
+            if resident >= size {
+                break;
+            }
+            assert!(
+                t0.elapsed() < std::time::Duration::from_secs(60),
+                "{what}: the crossing's ask unanswered: {resident} of {size}"
+            );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         for f in form_files(&dir) {

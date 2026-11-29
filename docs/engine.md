@@ -1651,6 +1651,57 @@ scan after writes. Its wins are the handles' writes, which only the
 threaded mixes make, and the bursts' commits, which file nothing into a
 cache.
 
+The one writer's own get, under the held log with no frames, is the
+other half. C reads its gets over the store as loaded and F its gets over
+the store A and F's own read-modify-writes leave, and a pairing of the
+roster's arm against FASTER at a hundred thousand keys read C at
+1.09-1.23x FASTER's and F's gets, timed by kind, at 1.45-1.55x. C's was
+the suite's, not the get's: FASTER skips the scan passes, so its mixes
+followed its threaded reads and ours the threaded scans, which push the
+partition's slot table out of the last-level cache, and with every arm's
+store read through before each family (`bench/DESIGN.md`, the pass an arm
+skips) C reads 1.05-1.10x ours in four sittings of both orders. The probe
+that reads arms by turns in one process (`bench/examples/point_ops.rs`,
+several arms, `POINT_OPS_CLASSES=1 POINT_OPS_LAND=1`) says what a get over
+a written store costs by where it is answered, warm, round by round over
+FASTER's in the same round, and the instructions under callgrind:
+
+| answered by | over FASTER's time | instructions | FASTER's |
+|---|---|---|---|
+| the live table | 1.56-1.60x | 752 | 373 |
+| a piece | 1.75-1.77x | 909 | 374 |
+| the partition, under both | 1.49-1.64x | 899 | 372 |
+
+Warm, the time follows the instructions, and a read that asked the live
+table once at its top and read the sources below it in one pass with
+none of the placed read's frames took 474, 807 and 803, and read the
+live class at 1.14-1.17x. In the suite's own shape it read level
+(`SUPDB_MIX_KINDS=1 bench ab --arms supdb-heldnoframes,supdb-heldlivefirst
+--size 100000 --reps 60`, at `55a6359`: F's gets 0.984x of the shape
+before, slower in 29 of 60), and on the in-place store level again, so it
+was taken back out. A mix's gets wait: cut to F's windows on the writer's
+thread, the profile puts the get's samples on three loads, the live
+table's index slot, the entry's head in the slab and the chunk's header,
+each the address of the next, where FASTER's get loads its bucket and its
+record. The same count in a probe of gets and puts by turns under
+callgrind with the cache simulated at the host's L2 has the two engines'
+gets missing it alike, 1.86 to FASTER's 1.76 a get, and missing the first
+level 5.1 times to its 3.4.
+
+What F's gets are made of, in the suite's shape with the read-through,
+each arm against FASTER and against each other by kind, thirty reps
+(`SUPDB_MIX_KINDS=1 bench ab --arms X,Y --size 100000 --reps 30 --passes
+load,read,read-threaded,scan,scan-threaded,mixes`, at `cdf0f3c`): the
+roster's arm 1.44x FASTER's; `supdb-heldinplace`, which files nothing
+beside its commits and writes its puts where they lie, so that the table
+seals no piece in the mix, 1.13x; and `supdb-heldsharedbig`, whose table
+is the shared one -- nothing filed beside a commit, and a value two
+dependent loads from the key, the slot and the record -- level, 0.98x
+(FASTER slower in 16 of 30), 0.94x of the in-place arm's. So about seven
+tenths of F's gap is the forms kept current beside the commits and the
+appends that seal the table under the mix, and the rest is the one
+writer's three loads to a value against the shared table's two.
+
 #### A live table that follows who writes it
 
 `Options::share_on_write` makes the two arms one store, and it is the
@@ -1755,6 +1806,23 @@ milliseconds. What the guarantee's group still loses to FASTER is where
 the one writer's table serves: the single-threaded update mixes, F at
 0.50 to 0.77 at every rung in both orders, and the lag sweep's bursts at
 0.29 to 0.93.
+
+The quick row at `33bc663` read A on one thread at three hundred thousand
+keys at 0.84x of FASTER, and its reps were two shapes in both arms, ours
+3.4-3.6M and 4.6M operations a second and FASTER's 3.0-3.1M and 4.3-4.5M,
+ours ahead in three reps of five. Paired at that commit in the row's order
+(`pair.sh supdb-heldnoframes faster 300000 --passes
+load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag,recover,mixes-threaded
+--reps 5`), the cell read 1.03x and 1.10x ours; at `ac33a8c` every
+threaded cell read ours in both orders of two sittings (the same command,
+and with `--reps 10`), the least 1.03x and 1.12x, then 1.09x and 1.08x. The
+row's shape reproduced at that rung (`bench run --scale quick --top 300000
+--bottom 300000 --reps 5`, at `ac33a8c`) read the threaded mixes between
+0.86x and 1.22x of FASTER by their medians, with the two arms' reps a
+quarter apart and fast in alternate reps, while the default arm's own
+threaded read on three threads read 9.0M to 12.4M a second across its five
+reps: in a roster the two arms run minutes apart, and the cell is the
+host's speed at each.
 
 The way back is the writer's. A seal makes the next table, so a seal that
 finds no handle that writes makes the one writer's, at no cost of its own.
@@ -2166,10 +2234,49 @@ been priced as a win at three million keys under a bound, where a miss is
 memory's and not a cache's); a conversion is twenty thousand instructions,
 most of them the partition's records read through the general scan; and
 the snapshot's refresh sorts the keys the settle has just sorted. None of
-them is the factor the trade needs. That would take the scan after a burst
-going on without the whole trail filed -- the blocks it walks settled as
-it reaches them, the thread filing the rest beside it -- which nothing
-here builds.
+them is the factor the trade needs.
+
+#### The pass after a lent burst, by what it walks
+
+The scan after a burst going on without the whole trail filed -- the
+blocks it walks settled as it reaches them, the thread filing the rest
+beside it -- cannot bring that pass level with the filed store's, by two
+counts. The pass walks as many entries as the store holds, `size/100`
+scans of a hundred from uniform starts, so it walks 1-1/e of the store's
+keys at every rung, and the same share of whatever the thread has not
+filed when it starts. And what the thread has not filed when a full
+rewrite ends is several passes' worth of its work. At three hundred
+thousand keys, by the thread's last report as the burst ends, 176 to 229
+thousand of the 300 thousand writes were lent and not filed, and 0.630 of
+them lay in the keys the pass walks; at a hundred thousand, 1 to 80
+thousand of 100 thousand, and 0.631 to 0.638 of them
+(`LAG_TRAIL=1 LAG_PCTS=0,100
+bench/target/release/examples/lag_only supdb-heldnoframes SIZE 4`, two
+sittings, the second at `c57cda5`). Started after the thread is done, the
+pass reads level with the filed arm's: at three hundred thousand keys
+6.0-9.3 ms a hundred milliseconds after the burst against 7.2-9.6 for
+`supdb-heldfiles`, and 17.5-24.5 at sixty milliseconds; at a hundred
+thousand 2.1-3.1 forty milliseconds after it against 1.9-2.9
+(`LAG_WAIT_MS=W` beside the same command, the filed arm under the same
+command without it, at `c57cda5`). So the forms the thread leaves are the
+filed store's, and the pass's excess is the trail alone; settling only
+what the pass walks still puts 0.63 of the trail on the pass -- at three
+hundred thousand keys a trail the thread takes sixty to a hundred
+milliseconds more to file, against a filed pass of eight -- and what the
+thread could file beside it is no more than the pass is long. The writer's own upkeep is
+lent and never shared, so the thread cannot file beside the scan that
+holds it in any case.
+
+What decides the cell is the thread's rate against the writer's. Over a
+full rewrite left to the thread whole (`LAG_WAIT_MS=100`) its busy time
+is 0.44 to 0.72 µs a write, and the writer's burst over every rep 0.26 to
+0.52, and in the reps where the writer ran no
+faster than the thread the pass read at the filed store's: 1,000 writes
+unfiled and the pass 4.0 ms at a hundred thousand keys, with the burst at
+0.47 µs a write and the thread at 0.46 (the same command). A pass level
+with the filed store's beside bursts at the lent rate wants the thread
+filing at the writer's rate, which is the factor the paragraph above
+finds no step of the settle holding.
 
 #### The point mixes on one thread, by what is taken away
 
@@ -6188,7 +6295,21 @@ after the answer, retiring the WAL and the temp names behind that sync
 a torn or absent newest slot, which the open ignores for the slot
 before it and recovers the run from its temp name, as it does for any
 publish torn between write and sync; a newer publish supersedes the owed
-slot; `settle` and the close sync it first. Priced against the waiting
+slot; `settle` and the close sync it first, and so does a merge's start.
+A merge's landing writes over the owed slot and retires what held the
+segments it folded -- a run's temp name, a seal's log -- behind its own
+slot alone, so a merge started over a segment only the owed slot named
+left its output past what the slot before covered, and with the
+landing's slot damaged the open took that slot and swept the output as a
+seal's: a flushed run, merged, was lost. A merge starts only once a slot
+on the device names its inputs: the owed slot synced, a slot whose sync
+failed written again whole, and the names a pending slot leaves in doubt
+published (`Maint::inputs_named_durable`). No crash then leaves a merge's
+output past its slot, and its output says it is one in its superblock
+page, where a run's says it is a run's: an open that finds one past the
+slot it takes has fallen back past the slot that named it, and holds it
+by its last key, as it holds a run's piece, refusing where nothing the
+slot names holds it (`tests/durable.rs`, the open-order section). Priced against the waiting
 shape in one process over three sittings of twenty-four pairs at ten
 thousand keys, the publish step fell from 391 µs to 22, the drain column
 by 0.13, 0.52 and 0.39 ms, and the load read 1.06x, 1.15x and 1.08x
