@@ -378,6 +378,16 @@ impl std::fmt::Debug for StoreCipher {
 /// is the cipher's to wipe.
 struct Key(Box<[u8; KEY]>);
 
+/// Eight bytes from the operating system's generator, the one every id,
+/// key and nonce prefix is drawn from: a plain log file's salt, which its
+/// frames' CRCs are seeded with (`db::WAL_SALTED`). No secret: whoever can
+/// read the directory reads it.
+pub(crate) fn salt() -> Result<u64> {
+    let mut b = [0u8; 8];
+    random(&mut b)?;
+    Ok(u64::from_le_bytes(b))
+}
+
 impl Key {
     /// A key of zeroes, to be filled where it lies.
     fn zeroed() -> Key {

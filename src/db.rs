@@ -5071,9 +5071,7 @@ fn wal_header(kind: u8) -> [u8; 8] {
 /// The salted header of `kind` (`WAL_SALTED`) with a salt drawn now, and
 /// the salt.
 fn wal_salted_header(kind: u8) -> Result<(Vec<u8>, u64)> {
-    let mut salt = [0u8; 8];
-    crate::crypt::random(&mut salt)?;
-    let salt = u64::from_le_bytes(salt);
+    let salt = vault::salt()?;
     let mut h = WAL_HEAD.to_vec();
     h.extend_from_slice(&wal_salted_tail(kind | WAL_SALTED, salt));
     Ok((h, salt))
