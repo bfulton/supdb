@@ -429,3 +429,93 @@ checks passed: lint wasm bench lists" (door, seal, the cost-red anchors,
 `hostile` 0 failures, the ratchet green, 346 commits signed). The fuzz
 past the gate's ranges (`ZFUZZ_FROM=24 ZFUZZ_TO=524`, `fuzz_range`) on
 `b18b6c73`: green under `ZFUZZ_CIPHER=1` and under `ZFUZZ_ONEFILE=1`.
+
+# Round three: the 2b shape at every wait
+
+From the coordination branch at `539851a1`, merged first. The shape: a
+wait for every partition served that reads `attached >= partitions` (or
+`attached >= n`, `n` the partitions read before), where `attached` counts
+every attach the store has made, one for each partition a merge has
+since retired and each file the hot-raw policy has since released, so it
+reads every partition served while some are not.
+
+**Fix (`079c6b22`), in the tests:** one helper, `all_served(c)`
+(`c.form_files + c.small_partitions >= c.partitions`, the files installed
+now), at every site; `tests/zpages.rs` names `c.attached >=` at a wait
+nowhere after it. One assert of the shape is no wait and stays: line
+4539's `assert_eq!(c.attached, c.partitions)` reads a store just reopened,
+whose counts begin at its open.
+
+**The forcing for the whole binary (`late-attach-probe.diff`,
+`PROBE_LATE_ATTACH_MS`):** a form file on disk not yet attached is passed
+over by the job picker (`z_next_where`) and by the two loops over the
+files on disk unattached, for that many milliseconds of the wall from the
+first look at it, so every partition waiting for an attach of a file on
+disk waits that long while every other job goes on; the first hold of each
+file is printed. Builds are never held, so a wait for builds bounded in
+ticks is not run out. (Two first versions did not force: holding every
+job by the wall ran the tick-bounded waits for builds out, nineteen reds
+of another shape; holding the first three looks at a file ended before the
+test's first look. The first that held a job in `z_start` alone starved
+the partitions after it in key order and kept `attached` short.) The
+family's proof: 2b's old wait under the probe at 300 ms, red 4 of 4 plain
+and 3 of 4 under `SUPDB_TEST_STRIDE=1`, its message.
+
+**The whole binary under `PROBE_LATE_ATTACH_MS=300`**, the tree before
+(`539851a1`'s tests, 2b's site already fixed) and the fixed tree (`079c6b22`),
+plain, `SUPDB_TEST_STRIDE=1`, `SUPDB_TEST_ONEFILE=1`:
+
+| tree | plain | stride | onefile |
+|---|---|---|---|
+| before | 20 red | 19 red | 21 red |
+| fixed | 19 red | 17 red | 20 red |
+
+Of the shape, red before and green fixed in every mode: one,
+`a_raw_tail_pick_is_taken_back_once_the_store_grows_past_the_fill_share`,
+at the assert after its second wait ("the partitions served before keep
+their raw tails, the ones after are block-coded: [false, false, false]",
+three of its partitions served). Every other red is the probe's own and
+the same test on both trees: a test that opens a store over files on
+disk, or settles, and reads the files attached at once (the refused and
+torn files, the crash windows, the promotions' kept files, the oracle
+under the stride form, the crossing's reading "within a few steps"); none
+is at any of the 29 sites. On the fixed tree a probe build of the helper
+printed, wherever `attached >= partitions` held with a partition not
+served, the site's line (`--nocapture`, since a passing test's output is
+kept back otherwise): **line 11113 and line 11247 only**, 17 and 41 looks
+plain, 31 and 49 under the stride switch, 26 and 47 in one file; no other
+site met it once, with the probe holding 323 attaches in the plain run.
+
+Sites 29, sound 27, early 2, fixed 2 (and all 29 on the one helper):
+
+| line (at `079c6b22`) | test | verdict |
+|---|---|---|
+| 7654 | `a_partition_asked_for_or_released_raw_is_not_dropped_again` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
+| 8888 | `a_lifted_hold_holds_nothing_and_the_builders_jobs_balance_at_rest` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
+| 11075 | `a_raw_tail_pick_is_taken_back_once_the_store_grows_past_the_fill_share` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
+| 11113 | `a_raw_tail_pick_is_taken_back_once_the_store_grows_past_the_fill_share` | early: writes, an append and a flush after the install: the merges retire attached partitions |
+| 11191 | `a_form_file_built_at_a_merges_finish_in_a_coding_taken_back_is_built_again` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
+| 11247 | `a_form_file_built_at_a_merges_finish_in_a_coding_taken_back_is_built_again` | early: 2b: the rewrite's merges retired three attached partitions |
+| 11307 | `a_form_file_built_ahead_in_the_coding_the_pick_refuses_is_built_again` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
+| 11427 | `an_attach_of_form_files_built_ahead_is_bought_on_the_prediction` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
+| 11527 | `a_buy_before_the_crossing_makes_the_crossing` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
+| 11644 | `the_reading_at_the_crossing_comes_from_the_files_on_disk` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
+| 12341 | `the_controller_serves_the_hottest_partition_raw_within_the_budget` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
+| 12609 | `scans_after_a_quiet_stretch_have_the_cold_form_files_asked_for` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
+| 13143 | `a_rewarm_due_beside_a_merge_in_flight_waits_for_its_landing` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
+| 13255 | `a_rewarm_is_asked_for_at_the_turn_after_the_scan_and_not_the_step` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
+| 13350 | `the_hot_raw_policy_rates_a_partitions_skew_over_the_windows_looks` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
+| 13445 | `the_hot_raw_policy_reads_a_burst_over_its_window` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
+| 13523 | `a_raw_partitions_scans_count_the_groups_a_form_walk_would_open` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
+| 13610 | `a_raw_partition_read_under_the_median_stays_raw_until_the_fill` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
+| 13707 | `the_hot_raw_policy_holds_its_skew_bar_where_the_candidate_fits_the_room` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
+| 13786 | `the_hot_raw_fill_releases_partitions_read_alike_into_the_room_and_gives_them_back` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
+| 13976 | `the_hot_raw_policy_releases_into_the_groups_unused_memory_where_the_line_would_not` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
+| 16316 | `a_stride_file_built_ahead_is_trusted_at_its_late_attach_where_its_read_back_read_the_device` | sound: guarded by `form_files == n` as well |
+| 16718 | `a_build_ahead_in_flight_across_a_promotion_is_the_one_build_of_its_form_file` | sound: guarded by `form_files == n` as well |
+| 16771 | `a_build_ahead_bought_while_in_flight_is_trusted_at_once_where_its_read_back_read_the_device` | sound: guarded by `form_files == n` as well |
+| 17742 | `convert_store_with` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
+| 17858 | `a_run_with_gaps_waits_for_a_reader_and_is_converted_at_no_rent_where_it_fits` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
+| 19550 | `the_hot_raw_policy_releases_a_block_partition_beside_stride_files_and_never_a_stride_one` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
+| 19802 | `the_words_kept_for_stride_files_are_held_to_the_live_partitions` | sound: guarded by `form_files == n` as well |
+| 19875 | `a_stride_file_built_ahead_is_not_given_back_when_the_pick_moves` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
