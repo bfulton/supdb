@@ -6258,9 +6258,16 @@ pub fn cold_reads_run(passes: &Passes, plan: &Plan) -> bool {
 /// of the cache a thread, read the cold gets no slower than two passes of a
 /// share, at ten times the walk (`examples/cold_curve.rs`).
 pub fn churn_caches() {
+    churn_caches_of(
+        cold_cache_bytes().expect("a churn on a machine that read its last-level cache"),
+    );
+}
+
+/// `churn_caches` over `total` bytes in all, split across a buffer a core.
+pub fn churn_caches_of(total: usize) {
     let m = crate::machine::Machine::detect();
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let llc = cold_cache_bytes().expect("a churn on a machine that read its last-level cache");
+    let llc = total;
     let share = (llc / cores).max(m.cache_line.max(64));
     let mut bufs = CHURN_BUFS.lock().unwrap_or_else(|e| e.into_inner());
     if bufs.len() != cores || bufs.iter().any(|b| b.len() != share) {
