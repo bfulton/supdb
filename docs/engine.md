@@ -1816,8 +1816,11 @@ A settled table turned up a count no path had asked of a shared table: a
 builder ahead (`Reader::start_ahead`), which a scan starts over a
 settled live table, sized its snapshot by the commit's entry count, and a
 shared table's mark carried none, so the builder's allocation overflowed
-and its thread panicked. A settled table's length bounds its entries as
-the one writer's count does (`MemTable::committed_at`). And the panic left
+and its thread panicked. A settled table's length is its count, and the
+builder takes it (`Reader::start_ahead`): in the mark itself, which every
+operation's entry reads, the arm moved a scan's registers by two
+instructions a scan and made the mark a call the writer's entry framed
+for, counted by function (`cost`). And the panic left
 every test green, since the builder's thread was joined and its result
 dropped; it is raised on the thread that joins it now (`join_builder`), as
 the upkeep thread's is, and a test with a builder for a store of any size

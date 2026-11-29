@@ -19802,12 +19802,7 @@ impl MemTable {
     /// by the commit after next, which names the other one first: so a
     /// read that finds `mark` unmoved across its loads read one commit.
     /// A reader never waits on the writer; it goes round again only when
-    /// two commits landed inside its three loads. Inlined whatever its
-    /// size: it is every operation's entry (`Reader::enter_by`), and a call
-    /// of it gave the writer's entry a frame on its fast path too, two
-    /// instructions an operation (`cost`, `Db::op`), once the settled
-    /// table's count made it too large for the compiler to inline.
-    #[inline(always)]
+    /// two commits landed inside its three loads.
     fn committed_at(&self) -> (usize, usize, u64) {
         // Writers on every thread, each its own commit: a shared table
         // promises its readers no isolation (`Options::shared_writers`), and
@@ -19818,15 +19813,8 @@ impl MemTable {
         // and not yet written -- as a lookup's bound it hid a writer's own
         // put from its next read for as long as another writer held an
         // entry below it open.
-        // Settled, every entry claimed is written and none is claimed again
-        // (`Db::close_shared`, `Reader::settle_idle`), so the length bounds
-        // a lookup as the one writer's count does, and what counts the
-        // entries -- a snapshot's extension, a builder's commit -- is given
-        // one: read first, so that the length after it is the whole table.
         if self.shared.is_some() {
-            let settled = self.settled.load(AtomicOrdering::Acquire);
-            let len = self.len();
-            return (len, if settled { len } else { usize::MAX }, SEE_ALL);
+            return (self.len(), usize::MAX, SEE_ALL);
         }
         loop {
             let n = self.mark.load(AtomicOrdering::Acquire);
@@ -53829,6 +53817,17 @@ impl Reader {
         // keys logged between the two outside the builder's forms and
         // outside the splice.
         let (from, live_len, wm) = self.commit_at();
+        // A shared table's commit counts no entries (`MemTable::committed_at`),
+        // and the builder takes the count as the keys it sorts: over a live
+        // table a scan's close has settled (`Reader::leave_idle`), the one
+        // shared table a builder meets, every entry claimed is written and
+        // none is claimed again, so the length is the count. Taken here and
+        // not in the mark, which every operation's entry reads: the arm
+        // there moved the registers of a scan's entry, two instructions a
+        // scan, and made the mark a call the writer's entry framed for
+        // (`cost`). For the one writer's table the count is within the
+        // length already.
+        let live_len = live_len.min(self.mem().len());
         // Writes logged past the commit that this handle has read already
         // -- a batch staged and not committed, which the writer's own
         // scans see -- are filed now; the log is read on from where it
