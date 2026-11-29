@@ -155,11 +155,23 @@ fn err(msg: &str) -> std::io::Error {
 /// its key's length in a 16-bit word. Every write refuses a longer one.
 pub const MAX_KEY_LEN: usize = u16::MAX as usize;
 
-/// The longest value a store holds, in bytes: the live table names a
-/// value's length in a 32-bit word. Every write refuses a longer one.
-pub const MAX_VALUE_LEN: usize = u32::MAX as usize;
-// `batch_fits` reads each limit as the bits past it: the two are its shifts.
-const _: () = assert!(MAX_KEY_LEN as u64 == (1 << 16) - 1 && MAX_VALUE_LEN as u64 == (1 << 32) - 1);
+/// The longest value a store holds, in bytes: the log names a record's
+/// length -- its sequence, kind, key and value -- in a 32-bit word, and so
+/// does the live table a value's, keeping `u32::MAX` for a tombstone, so a
+/// value is 4 GiB less the longest key and the log's record head. Every
+/// write refuses a longer one.
+pub const MAX_VALUE_LEN: usize = u32::MAX as usize - WAL_RECORD_HEAD - MAX_KEY_LEN;
+/// A log record's bytes beside its key and value: the sequence, the kind
+/// and the key's length as a uvarint, three bytes at most.
+const WAL_RECORD_HEAD: usize = 8 + 1 + 3;
+// The longest record a write takes fits the log's 32-bit length (`wal_record`),
+// and no value's length is the live table's tombstone (`TOMB_LEN`).
+const _: () = assert!(WAL_RECORD_HEAD + MAX_KEY_LEN + MAX_VALUE_LEN == u32::MAX as usize);
+const _: () = assert!(MAX_VALUE_LEN < TOMB_LEN as usize);
+// `batch_fits` reads each limit as the bits past it: the key's is a shift,
+// and the value's a shift once the room above it is added.
+const VALUE_ROOM: u64 = u32::MAX as u64 - MAX_VALUE_LEN as u64;
+const _: () = assert!(MAX_KEY_LEN as u64 == (1 << 16) - 1);
 
 /// Whether a write of `key` and `value` is one the store can hold: the
 /// one check every write entry point makes before anything of the write
@@ -180,9 +192,69 @@ fn write_fits(key: &[u8], value: &[u8]) -> Result<()> {
 #[inline]
 fn batch_fits(items: &[(&[u8], &[u8])]) -> bool {
     let past = items.iter().fold(0u64, |m, &(k, v)| {
-        m | (k.len() as u64 >> 16) | (v.len() as u64 >> 32)
+        m | (k.len() as u64 >> 16) | ((v.len() as u64 + VALUE_ROOM) >> 32)
     });
     past == 0
+}
+
+/// F9 of the format review: the longest record a write takes is the one
+/// whose log frame's 32-bit length holds it, and no value's length is the
+/// live table's tombstone word. A value of `u32::MAX` bytes -- the bound
+/// before, which every write took -- named a frame whose length wrapped,
+/// cutting the log there at the next open, and a chunk the table read as
+/// a tombstone; each is refused now at the bound, by `write_fits` and by
+/// `batch_fits` alike, and the longest value with the longest key fits.
+/// The values are views of an anonymous mapping nothing touches, so no
+/// memory backs them.
+#[cfg(all(test, target_pointer_width = "64", unix))]
+mod value_bound {
+    use super::*;
+
+    #[test]
+    fn a_value_is_refused_where_its_log_frame_would_not_hold_it() {
+        let map = memmap2::MmapOptions::new()
+            .len(u32::MAX as usize + 1)
+            .map_anon()
+            .unwrap();
+        let key = vec![7u8; MAX_KEY_LEN];
+        let at = |n: usize| &map[..n];
+        for (k, n, fits) in [
+            (&key[..], MAX_VALUE_LEN, true),
+            (&key[..], MAX_VALUE_LEN + 1, false),
+            (&b"k"[..], u32::MAX as usize, false),
+            (&b"k"[..], u32::MAX as usize - 1, false),
+            (&b""[..], 0, true),
+        ] {
+            let v = at(n);
+            assert_eq!(
+                write_fits(k, v).is_ok(),
+                fits,
+                "write_fits, {} and {n}",
+                k.len()
+            );
+            assert_eq!(
+                batch_fits(&[(b"a", b"b"), (k, v)]),
+                fits,
+                "batch_fits, {} and {n}",
+                k.len()
+            );
+            if fits {
+                let head = WAL_RECORD_HEAD - 3 + put_uvarint_len(k.len() as u64);
+                assert!(
+                    head + k.len() + n <= u32::MAX as usize,
+                    "the frame holds it"
+                );
+            }
+        }
+        assert!(write_fits(&key, at(1)).is_ok());
+        assert!(write_fits(&vec![0; MAX_KEY_LEN + 1], at(1)).is_err());
+    }
+
+    fn put_uvarint_len(v: u64) -> usize {
+        let mut b = Vec::new();
+        put_uvarint(&mut b, v);
+        b.len()
+    }
 }
 
 #[cold]
@@ -9584,7 +9656,11 @@ impl SegmentWriter {
     /// The writer over `out`, which holds the file's zeroed head and
     /// nothing else: before the first key.
     fn over(out: AlignedWriter, opts: &SegmentOptions) -> SegmentWriter {
-        let block_size = opts.block_size.max(1);
+        // A block's lengths, and an extent's offset in it, are 32-bit words
+        // (`flush_block`, `BlockBuilder::push`): a block takes at most what
+        // they name, a run past a block's size being a block by itself and
+        // cut at an extent's limit (`end_cut`).
+        let block_size = opts.block_size.clamp(1, u32::MAX as usize);
         SegmentWriter {
             out,
             pos: crate::format::SUPER,
@@ -10418,9 +10494,9 @@ impl SegmentWriter {
         Ok(())
     }
 
-    /// One value of the open key, in append order. A value longer than
-    /// [`MAX_VALUE_LEN`] bytes is refused at `end`; a key's values past it
-    /// all together are written as several extents (`end_cut`).
+    /// One value of the open key, in append order. A value of 4 GiB or
+    /// more is refused at `end`; a key's values past 4 GiB less a byte all
+    /// together are written as several extents (`end_cut`).
     pub fn value(&mut self, v: &[u8]) {
         debug_assert!(self.open_key.is_some(), "value without begin");
         // Raw bytes and a length: the encoding is chosen at `end`, when the
@@ -10792,6 +10868,10 @@ impl SegmentWriter {
             return Ok(());
         }
         let payload = self.builder.take();
+        debug_assert!(
+            payload.len() <= u32::MAX as usize,
+            "a block's length fits its word"
+        );
         // The same three cases `Store::write_block` has: chunked when the
         // payload is worth chunking and the result is smaller, compressed
         // whole when it is not chunkable, verbatim when compression does not
@@ -13625,6 +13705,12 @@ impl ByteArena {
                 "memtable arena: more bytes than it addresses"
             );
             let cap = self.block_len().max((n + 63) & !63);
+            // A block past the plain size is one value's alone: its
+            // offsets past the first plain block's end name slots that
+            // are not published (`block` looks an offset's block up by
+            // its shift), so the next reservation, however small, steps
+            // to a fresh block and never takes the room its rounding left.
+            let room = if cap > self.block_len() { n } else { cap };
             // Not zeroed: a byte is read only past a write that covered
             // it, and zeroing a fresh table's first blocks -- eleven
             // megabytes with the slabs -- cost its first write 3.7 ms,
@@ -13633,7 +13719,7 @@ impl ByteArena {
             self.caps[b].store(cap, AtomicOrdering::Release);
             self.blocks[b].store(p, AtomicOrdering::Release);
             t.at = b << self.shift;
-            t.block_end = t.at + cap;
+            t.block_end = t.at + room;
             t.next_block = b + cap.div_ceil(self.block_len());
             t.block_start = t.at;
         }
@@ -40904,8 +40990,13 @@ impl Db {
         }
         // One value's run is the value itself (`encode_run`'s fixed form),
         // or a one-byte length for an empty value: its size, without the
-        // encoding the record's end makes again.
-        inlines(self.opts.inline_bytes, value.len().max(1))
+        // encoding the record's end makes again. The run's table names a
+        // value's length in `REF_LEN_BITS` (`ref_pack`), so a longer one
+        // goes the general way whatever `inline_bytes` says.
+        inlines(
+            self.opts.inline_bytes.min(REF_LEN_MASK as usize),
+            value.len().max(1),
+        )
     }
 
     /// The batch has written something the run cannot take. The run's
