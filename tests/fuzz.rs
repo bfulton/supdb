@@ -90,7 +90,9 @@
 //!   overwrites where it lies, a put, an append or a delete -- each
 //!   committed as it is made, asking the writer's commit wherever the
 //!   table refuses it. So the stores go to the shared table and back many
-//!   times a seed, under everything else the seed does. No snapshot is
+//!   times a seed, under everything else the seed does, and between a
+//!   drop and the next claim the scans close the table no handle writes
+//!   (`Reader::leave_idle`), a range in which none did failing. No snapshot is
 //!   taken over a shared live table, which isolates no read from a write.
 //!   No draw of the seed's own moves.
 //! - `ZFUZZ_SHAPES`: the key shapes a seed may draw from, as indexes from 0
@@ -1413,11 +1415,14 @@ fn note_event(what: impl Into<String>, z: &Db, r: &Db) {
     });
 }
 
-/// Both stores' shared tables installed and left, into the seed's counts
-/// (`Stats::share`).
+/// Both stores' shared tables installed and left, and closed by their
+/// scans, into the seed's counts (`Stats::share`).
 fn count_share(st: &mut Stats, z: &Db, r: &Db) {
     for d in [z, r] {
         for (a, b) in st.share.iter_mut().zip(d.share_counts()) {
+            *a += b;
+        }
+        for (a, b) in st.share[4..].iter_mut().zip(d.share_idle_counts()) {
             *a += b;
         }
     }
@@ -2508,9 +2513,11 @@ struct Stats {
     in_place: u64,
     /// Under `ZFUZZ_SHARE`, both stores' shared tables installed, left at
     /// a commit and left at a seal (`Db::share_counts`), summed over their
-    /// opens as `kept` is, and the writes the seed made through handles:
-    /// what says a run reached the flips it is for.
-    share: [u64; 4],
+    /// opens as `kept` is, the writes the seed made through handles, and
+    /// the live tables scans closed with no handle writing and settled
+    /// (`Reader::share_idle_counts`): what says a run reached the flips it
+    /// is for.
+    share: [u64; 6],
     /// Under `ZFUZZ_SHARE`, the conditional writes the seed made
     /// (`cond_write`): the writer's applied and refused, a transaction's
     /// applied and refused, a handle's applied and refused, and a handle's
@@ -2862,7 +2869,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         switches: 0,
         kept: 0,
         in_place: 0,
-        share: [0; 4],
+        share: [0; 6],
         cond: [0; 7],
         recuts: 0,
         heads: [0; 2],
@@ -3536,7 +3543,7 @@ fn run_range() {
     let mut live_first = 0u64;
     let mut mem_fnv = 0u64;
     let mut in_place = [0u64; 2];
-    let mut share = [0u64; 4];
+    let mut share = [0u64; 6];
     let mut cond = [0u64; 7];
     let mut sharing_seeds = 0u64;
     let mut stride = StrideStats::default();
@@ -3650,12 +3657,12 @@ fn run_range() {
     }
     if share_mode() > 0 {
         eprintln!(
-            "seeds {from}..{to}: {sharing_seeds} sharing, shared tables installed {} left at a commit {} left at a seal {}, writes through handles {}",
-            share[0], share[1], share[2], share[3]
+            "seeds {from}..{to}: {sharing_seeds} sharing, shared tables installed {} left at a commit {} left at a seal {}, writes through handles {}, closed by scans {} settled {}",
+            share[0], share[1], share[2], share[3], share[4], share[5]
         );
         // Asked to share, a range whose stores never went to the shared
         // table and back tested nothing of it.
-        if sharing_seeds > 0 && (share[0] == 0 || share[1] + share[2] == 0 || share[3] == 0) {
+        if sharing_seeds > 0 && (share[0] == 0 || share[1] + share[2] == 0 || share[3..].contains(&0)) {
             bad.push(format!(
                 "ZFUZZ_SHARE reached no flip in {sharing_seeds} sharing seeds: {share:?}"
             ));
