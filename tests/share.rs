@@ -1810,6 +1810,12 @@ fn idle_leave(name: &str, o: Options) {
         [0, 0],
         "a scan beside a handle that writes closed the table"
     );
+    // And a scan of everything, whose count of the entries it asks for is
+    // no count at all: it saturates the handle's, and the rent after it is
+    // still the entries the scans after it ask for.
+    let mut all = 0;
+    r.scan(b"", usize::MAX, kv(&mut |_, _| all += 1)).unwrap();
+    assert_eq!(all, model.len());
     assert!(db.sharing());
     let installs = db.share_counts();
     drop(w);

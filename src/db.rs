@@ -29237,9 +29237,11 @@ pub struct Reader {
     /// Sharing on demand, with no handle writing: the shared live table
     /// this handle's scans pay rent toward closing, by its number, the
     /// count of times the handles that wrote went quiet when the rent
-    /// started, the entries asked since, and `share_scanned` as the last
-    /// scan left it (`Reader::leave_idle`).
-    idle_rent: std::cell::Cell<[u64; 4]>,
+    /// started, and the entries asked since (`Reader::leave_idle`).
+    idle_rent: std::cell::Cell<[u64; 3]>,
+    /// `share_scanned` as the scans' close took it (`Reader::leave_idle`),
+    /// for the writer's rent beside what is left there (`Db::share_look`).
+    share_passed: std::cell::Cell<u64>,
     /// The commit is filing a burst's batch on the writer's own path
     /// (`Hand::File`); see `Options::forms_settle_builds_filed`.
     filing: std::cell::Cell<bool>,
@@ -33575,14 +33577,17 @@ impl Reader {
             }
             return;
         }
-        // The entries this scan asked for: what `share_scanned` gained
-        // since the last scan, the whole of it where the writer's commit
-        // has taken it since (`Db::share_look`).
-        let [uid, quiet, rent, seen] = self.idle_rent.get();
-        let scanned = self.share_scanned.get();
-        let asked = scanned.checked_sub(seen).unwrap_or(scanned);
+        // The entries this scan asked for, taken out of `share_scanned`,
+        // where the scan put them, and passed on for the writer's rent
+        // (`share_passed`, `Db::share_look`). Read as what the cell gained
+        // since the last scan, a cell a scan of everything saturated read
+        // nothing gained for every scan after.
+        let asked = self.share_scanned.take();
+        self.share_passed
+            .set(self.share_passed.get().saturating_add(asked));
+        let [uid, quiet, rent] = self.idle_rent.get();
         if self.shared.writers_live.load(AtomicOrdering::Acquire) != 0 {
-            self.idle_rent.set([uid, quiet, 0, scanned]);
+            self.idle_rent.set([uid, quiet, 0]);
             return;
         }
         // The first scan to find none, of this table and since the handles
@@ -33590,11 +33595,11 @@ impl Reader {
         // handle that wrote, so the rent starts here, at nothing.
         let now = self.shared.writers_quiet.load(AtomicOrdering::Acquire);
         if (uid, quiet) != (st.uid, now) {
-            self.idle_rent.set([st.uid, now, 0, scanned]);
+            self.idle_rent.set([st.uid, now, 0]);
             return;
         }
         let rent = rent.saturating_add(asked);
-        self.idle_rent.set([uid, quiet, rent, scanned]);
+        self.idle_rent.set([uid, quiet, rent]);
         if rent < mem.len() as u64 {
             return;
         }
@@ -47334,7 +47339,8 @@ impl Db {
             len_bound: std::cell::Cell::new(usize::MAX),
             force_due: std::cell::Cell::new(false),
             share_scanned: std::cell::Cell::new(0),
-            idle_rent: std::cell::Cell::new([0; 4]),
+            idle_rent: std::cell::Cell::new([0; 3]),
+            share_passed: std::cell::Cell::new(0),
             filing: std::cell::Cell::new(false),
             shared_local: std::cell::RefCell::new(TableLocal::default()),
             wrote_shared: std::cell::Cell::new(false),
@@ -48815,7 +48821,8 @@ impl Db {
             len_bound: std::cell::Cell::new(usize::MAX),
             force_due: std::cell::Cell::new(false),
             share_scanned: std::cell::Cell::new(0),
-            idle_rent: std::cell::Cell::new([0; 4]),
+            idle_rent: std::cell::Cell::new([0; 3]),
+            share_passed: std::cell::Cell::new(0),
             filing: std::cell::Cell::new(false),
             shared_local: std::cell::RefCell::new(TableLocal::default()),
             wrote_shared: std::cell::Cell::new(false),
@@ -51233,7 +51240,9 @@ impl Db {
             return Ok(());
         }
         // A scan of everything asks for more entries than a count holds.
-        let work = std::mem::take(&mut self.share_own).saturating_add(self.r.share_scanned.take());
+        let work = std::mem::take(&mut self.share_own)
+            .saturating_add(self.r.share_scanned.take())
+            .saturating_add(self.r.share_passed.take());
         if self.mem().shared.is_none() {
             self.share_quiet = false;
             if self.writers_any() {
@@ -53429,7 +53438,8 @@ impl Reader {
             len_bound: std::cell::Cell::new(usize::MAX),
             force_due: std::cell::Cell::new(false),
             share_scanned: std::cell::Cell::new(0),
-            idle_rent: std::cell::Cell::new([0; 4]),
+            idle_rent: std::cell::Cell::new([0; 3]),
+            share_passed: std::cell::Cell::new(0),
             filing: std::cell::Cell::new(false),
             shared_local: std::cell::RefCell::new(TableLocal::default()),
             wrote_shared: std::cell::Cell::new(false),
@@ -53485,7 +53495,8 @@ impl Reader {
                 len_bound: std::cell::Cell::new(usize::MAX),
                 force_due: std::cell::Cell::new(false),
                 share_scanned: std::cell::Cell::new(0),
-                idle_rent: std::cell::Cell::new([0; 4]),
+                idle_rent: std::cell::Cell::new([0; 3]),
+                share_passed: std::cell::Cell::new(0),
                 filing: std::cell::Cell::new(false),
                 shared_local: std::cell::RefCell::new(TableLocal::default()),
                 wrote_shared: std::cell::Cell::new(false),
@@ -53568,7 +53579,8 @@ impl Reader {
             len_bound: std::cell::Cell::new(usize::MAX),
             force_due: std::cell::Cell::new(false),
             share_scanned: std::cell::Cell::new(0),
-            idle_rent: std::cell::Cell::new([0; 4]),
+            idle_rent: std::cell::Cell::new([0; 3]),
+            share_passed: std::cell::Cell::new(0),
             filing: std::cell::Cell::new(false),
             shared_local: std::cell::RefCell::new(TableLocal::default()),
             wrote_shared: std::cell::Cell::new(false),
@@ -57919,7 +57931,8 @@ impl Reader {
             len_bound: std::cell::Cell::new(usize::MAX),
             force_due: std::cell::Cell::new(false),
             share_scanned: std::cell::Cell::new(0),
-            idle_rent: std::cell::Cell::new([0; 4]),
+            idle_rent: std::cell::Cell::new([0; 3]),
+            share_passed: std::cell::Cell::new(0),
             filing: std::cell::Cell::new(false),
             shared_local: std::cell::RefCell::new(TableLocal::default()),
             wrote_shared: std::cell::Cell::new(false),
