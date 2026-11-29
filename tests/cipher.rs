@@ -1484,7 +1484,7 @@ fn a_recycled_log_under_a_cipher_holds_what_was_committed_and_no_more() {
     // The premise: what stands under the next log's name is a sealed log's
     // header of a kind, a key wrapped for another file.
     assert!(
-        kept.starts_with(b"SUPDBWE") && matches!(kept.get(7), Some(4..=6)),
+        kept.starts_with(b"SUPDBWE") && matches!(kept.get(7), Some(0x14..=0x16)),
         "{:?}",
         &kept[..8.min(kept.len())]
     );
@@ -3220,7 +3220,7 @@ fn a_changed_byte_in_a_logs_header_is_refused() {
     const HEAD: usize = 76;
     assert!(
         bytes.starts_with(b"SUPDBWE")
-            && bytes[7] == 4
+            && bytes[7] == 0x14
             && bytes[8..16] == id.to_le_bytes()
             && bytes.len() > HEAD,
         "{log}: {:?}",
@@ -3250,7 +3250,9 @@ fn a_changed_byte_in_a_logs_header_is_refused() {
             &format!("byte {at} of the name"),
         );
     }
-    for kind in [5u8, 6] {
+    // Every other kind a sealed log can be, paged or not: the key was
+    // wrapped as of this one.
+    for kind in [0x15u8, 0x16, 4, 5, 6] {
         let mut bad = bytes.clone();
         bad[7] = kind;
         refused(&bad, changed, &format!("kind {kind}"));
@@ -3354,7 +3356,7 @@ fn a_loose_log_chained_in_place_opens_either_side_of_the_write() {
     drop(paused);
     let loose: Vec<(String, Vec<u8>)> = listed
         .into_iter()
-        .filter(|(n, b)| n.starts_with("wal-") && b.starts_with(b"SUPDBWE") && b.get(7) == Some(&5))
+        .filter(|(n, b)| n.starts_with("wal-") && b.starts_with(b"SUPDBWE") && b.get(7) == Some(&0x15))
         .collect();
     assert!(!loose.is_empty(), "the premise, a loose sealed log");
     db.sync().unwrap();
@@ -3371,7 +3373,7 @@ fn a_loose_log_chained_in_place_opens_either_side_of_the_write() {
     let kept: Vec<_> = loose
         .iter()
         .filter_map(|(n, b)| Some((n, b, &synced.iter().find(|(m, _)| m == n)?.1)))
-        .filter(|(_, _, after)| after[7] == 4)
+        .filter(|(_, _, after)| after[7] == 0x14)
         .collect();
     assert!(
         kept.iter().any(|(n, _, _)| **n == newest),
@@ -3577,10 +3579,11 @@ fn a_write_past_one_sealed_record_is_sealed_as_several() {
     let was = snapshot(&dir);
     drop(db);
     restore(&dir, &was);
-    let file = std::fs::read(dir.join(&log)).unwrap();
+    let raw = std::fs::read(dir.join(&log)).unwrap();
+    let (file, _) = log_stream(&raw);
     assert!(file.len() > 20_000, "premise: the batch in the log");
-    // The records, by their lengths behind the sealed header: the batch
-    // past what one holds is in twenty or more.
+    // The records, by their lengths behind the sealed header, in the log's
+    // stream: the batch past what one holds is in twenty or more.
     let (mut at, mut records) = (8 + 8 + 12 + 32 + 16, 0);
     while at + 4 <= file.len() {
         let len = u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
@@ -3608,7 +3611,7 @@ fn a_write_past_one_sealed_record_is_sealed_as_several() {
     // Cut inside the batch's records: the batch and what follows lost, the
     // commit before kept.
     restore(&dir, &was);
-    std::fs::write(dir.join(&log), &file[..file.len() / 2]).unwrap();
+    std::fs::write(dir.join(&log), &raw[..raw.len() / 2]).unwrap();
     let db = Db::open(&dir, opts).unwrap();
     assert_eq!(read(&db, b"a"), vec![b"before".to_vec()]);
     assert!(read(&db, b"b").is_empty() && read(&db, b"c").is_empty() && read(&db, b"d").is_empty());
