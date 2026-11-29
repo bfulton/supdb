@@ -25,6 +25,9 @@ two `tests/settle.rs` copy tests. Those are not taken up here.
 | `tests/durable.rs` `a_sync_failed_by_a_test_beside_a_helper_seam_answers_the_failure`: "no helper runs below its stride", left 1 | `sh scripts/check.sh` at `aa9819c4`, `stride` group, a quiet machine, 2026-11-29 | **The test's premise, forced.** A hundred records marked leave the segment at 16,384 bytes, the helper's stride (`sync_ahead`) itself, and the helper syncs once `landed - synced >= ahead`, as `WriterHelper`'s doc says. Where armed (`helper_failed` true) its sync fails and counts; the count read 0 only while the helper looked after the test's count. The engine does as documented. | On `1701c3f`, `git apply release/findings/flake-hunt-1/helper-stride-old.diff`, then `PROBE_HELPER_LATE_MS=500 $B --exact a_sync_failed_by_a_test_beside_a_helper_seam_answers_the_failure` (B = `--test durable`): red 4 of 4 plain and 4 of 4 under `SUPDB_TEST_STRIDE=1`, the gate's message. On the fix, `helper-stride.diff` and the same run: green 4 of 4 each plain, stride and onefile. Mutant, the hundred records put back: red 4 of 4 under each, at the new premise (`the marked file, 16384 bytes, is below the helper's stride`) | **Fixed in the test** (`0c4716c3`): fifty records, and the marked file's length asserted below the stride at the fixture |
 | `tests/durable.rs` `an_open_makes_the_slot_it_takes_durable_under_a_cipher` (and the plain one beside it, the same fixture): "cipher: the control, a file the open does not touch, still waits for writeback", `Some(false)` | `DROP_SYNC=1 premise.sh drop` over the `durable` binary at `0c4716c3`, 1 of 3 (`flake-hunt-2.md`, "The premise runs") | **The test's premise, forced; not the engine's.** The open decides nothing from the kernel's state: it fdatasyncs each slot (`vault::sync_slot`), and the test holds that by the calls it records, which only this process's syncs make. The kernel's page flags are a second witness, and a file nobody syncs, the control, is what shows that witness can see a page not yet written back. The kernel says a page was written back, never by whom: a sync of the whole machine's beside the test writes back the slots and the control alike. After the slots' writes and before the first reading, it failed "the instrument sees the slots just written as not on the device"; after the open, the control's check. | On `74660b74`, `git apply release/findings/flake-hunt-1/os-sync-old.diff`, then `PROBE_OS_SYNC=written` or `=opened $B --exact an_open_makes_the_slot_it_takes_durable_under_a_cipher` (B = `--test durable`), a `sync(2)` from the test at that phase: red 4 of 4 at each, `opened` with the premise run's message; the plain test the same. On the fix, `os-sync.diff` (phases `first`, after the first file written, `written`, `opened`): both tests green at every phase, plain, `SUPDB_TEST_STRIDE=1` and `SUPDB_TEST_ONEFILE=1`, each forced run saying `a writeback beside the test reached the control; the calls are the test`; unforced, the kernel's word is judged and says nothing. Mutants: the skip taken out, red at `written` and `opened` (the control's check); the control written after the slots with the sync between, red at `written` (the slots read as on the device, a foreign writeback the control missed); the engine's slot fdatasync skipped with the call still recorded (`vault::sync_slot` answering `Ok` without `sync_data`), red unforced, `both slots ... are on the device once the open has returned` | **Fixed in the test** (`4026f39d`; `sh scripts/check.sh test stride onefile lint lists` there: all passed): the control is written before the slots, so any writeback after their writes reaches it; the kernel's word is judged only while the control still reads not written back, and otherwise the test says so and holds the open to its calls, as it does where the filesystem has no device. A run beside a machine-wide sync gives up the kernel's witness for that run: the price of an instrument that cannot attribute a writeback |
 | `tests/db.rs` `the_merge_path_files_the_keys_written_since_its_snapshot` (and its two siblings on `fold_model_with`: `a_live_write_over_a_frozen_key_folds_into_it_after_the_snapshot`, `the_fold_answers_the_same_model_with_hot_wide_copies`): "assertion failed: db.in_flight().0" after `db.seal()` | The coordinator's gate, `sh scripts/check.sh onefile` at `2c8a525`, once, a `cargo check` overlapping the group's start | **The test's premise, forced.** The test asserted the seal it had just asked for still in flight, then read eight phases that need its frozen table standing, with nothing holding the seal: with the segment work on a thread of its own it lands a finished seal itself, and a seal of two hundred keys finishes in milliseconds. I4's shape, on a seal. | On `c4aebecb`, `git apply release/findings/flake-hunt-1/seal-late-old.diff`, then `PROBE_SEAL_LATE_MS=1000 $B --exact` the three tests (B = `--test db`): red, all three, plain, `SUPDB_TEST_STRIDE=1` and `SUPDB_TEST_ONEFILE=1`, the gate's message; green unforced. On the fix, `seal-late.diff` and the same runs: green forced and unforced under each. Mutant, the fix's `db.hold_seal_landing(true)` taken out: red, all three under each, `the seal: the held seal's frozen table stands` | **Fixed in the test** (commit below): the seal's landing held (`Db::hold_seal_landing`) from before `seal()` to just before the `settle()` that lands it, and after each of the eight phases' checks the one frozen table and the seal in flight asserted (`frozen_tables()`, `in_flight().0`) |
+| `tests/db.rs` `a_merge_that_finishes_while_a_seal_is_between_its_phases_lands_after_it`, and `tests/durable.rs`'s three callers of `ss_store_with_a_merge_due` that held nothing (`a_seal_whose_data_fsync_failed_after_its_publish_is_named_by_no_manifest`, `a_seal_whose_envelope_failed_under_a_cipher_is_made_durable_by_no_manifest`, `a_merge_whose_helper_sync_failed_lands_nothing`): "the merge's start: the case was not reached" | The `in_flight()` audit's forced run (below), every mode; never seen unforced | **The test's premise, forced: the merge-unheld shape.** Each waits for a merge to be in flight (`wait_for(.., in_flight().1)`) and then needs it still in flight when the third piece is published, with nothing holding it: a merge of the 400,000-key partition that finished and landed before the look missed the case. | `late-reading.diff` on the tree before (the `in_flight()` audit's probe): red in all three modes for the `db` test, red plain for the three `durable` tests; with the fix, green, the whole binaries in all three modes. The mutant is the tree before: the holds taken out | **Fixed in the test** (commit below): the merge's landing held (`Db::hold_merge_landing`) from before the seal that starts it until the third piece is published inside the held window, then let go so it finishes there; `ss_store_with_a_merge_due`'s doc says every caller holds it, and all eight do |
+| `tests/db.rs` `a_read_consults_the_pieces_over_its_range`, `a_seal_drops_the_scan_snapshot_before_the_next_rehash`, `a_write_after_a_handed_seal_takes_a_fresh_table_from_whichever_side_swapped` (the writer-first arm) | The `in_flight()` audit; never seen unforced | **The test's premise, forced: the seal-unheld shape, as the fold tests'.** Each asserts a seal in flight after `seal()` or `sync()` and reads phases over its frozen table, with nothing holding the landing. | `late-reading.diff` on the tree before: all three red in all three modes; with the fix, green | **Fixed in the test** (commit below): `hold_seal_landing` from before the seal to the phase that lands it, the frozen table asserted standing at each phase |
+| `tests/db.rs` `an_open_cut_tail_handed_beside_a_seal_in_flight_is_promoted_on_its_keys`: "the held seal's piece has not landed", left `(3, 0)`, right `(2, 0)` | The `in_flight()` audit's forced run on the tree before, plain, once in six whole-binary runs (0 of 3 on the fixed tree, whose test is the same) | **Lead, not named.** After the hold was set on `(2, 0)` with nothing in flight, a third partition landed before a held seal was seen. Refuted: the two readings (`levels`, then `in_flight`) taken apart, by a 1 s delay between them (green 6 of 6); a writer slow between commits, 300 ms after each (green 3 of 3). Alone under the probe, green 3 of 3: it needs the binary's load beside it. Candidate, untested: a landing that does not pass the seal thread's hold point (a direct run's close promoted), under the test's `adaptive_shape` and ascending keys. | Not forced | Open |
 | `tests/db.rs` `reader_threads_over_forms_a_buffered_writer_files_at_its_commits`: "a scan went backwards: key 652 scanned 20 after 60" (a wrong answer) | CI run 45443958511, `test (macos-latest)`, `5a083d3b`, 2026-11-24 17:08 | **The engine, fixed.** A writer's drop left the forms it had published, and a look that rebased with every table gone kept the forms of partitions it held no table for. The handle took the published copy as the block. | `54fecff2` (PR #27): `a_writer_that_drops_its_forms_withdraws_what_it_published` and `a_look_withdraws_the_forms_of_a_partition_it_holds_no_table_for` build both states through seams and fail without their halves; `check_published` asserts it in a checked build | Fixed in history |
 | `tests/db.rs` `the_sweep_at_an_operations_end_finds_the_pin_gone`: "(0, 300) waited under it / left: (0, 75)" | CI run 45439873596, `test (macos-latest)`, `stride`, `59454e02` | The test's premise: the segment work on its own thread pinned beside the sweep under the stride switch | `54fecff2` sets `publish_in_background = false` for the fixture, with the reason in the comment | Fixed in history |
 | `tests/zpages.rs` `a_form_build_under_a_cipher_says_what_its_file_is_to_hold` | CI run 46022839187, `test (ubuntu-24.04-arm)`, `054bf219` | The test's premise: a baseline was read after the open while builds start at the open | `c16ec3dd` (forced by a 2 s sleep after the open) | Fixed in history |
@@ -73,6 +76,161 @@ right 1). That test is the flakes session's, fixed on
 `claude/supdb-pretag-flakes` (`b19aba9`) and not in this tree. Then
 `sh scripts/check.sh stride onefile lint wasm bench lists` passed whole,
 `stride` included.
+
+## The `in_flight()` audit
+
+From the fold tests' fix (`0de080ae`), and asked the same day: every `in_flight()` and `merges_in_flight()` in `tests/*.rs` and `src/db.rs`, at `0de080ae`. For each that asserts a seal or a merge is in flight, or that one is not, the question is whether a hold seam stands from before the job starts to the reading (the hold set before the job's call, by a read of each function), or what else makes the state certain.
+
+| Count | Class |
+|---|---|
+| 133 | sites |
+| 60 | held by a seam (named in the table) |
+| 3 | held by the subject: the stopped queue holds every landing (`seals_wedged` asserted first), the paused segment work |
+| 2 | held by construction: the segment work inline (`publish_in_background: false`) and no commit before the settle |
+| 46 | a wait for the event by its count (`wait_for`, a loop on the state) |
+| 4 | read after a `settle` or `flush` that joins the job |
+| 3 | either state accepted (`in_flight().0 || levels() == ..`) |
+| 3 | nothing can start one, by construction (no piece to merge; no seal threshold reached) |
+| 6 | not an assertion (a test's name, a failure message, engine code) |
+| 6 | **not held: fixed** (the fold tests, three seal sites, two waits for a merge's start) |
+
+The family proved once a shape: the seal unheld by the fold tests (forced by a delay after `seal()`, `seal-late-old.diff`, red; the mutant, the hold out, red) and the merge unheld by `a_merge_that_finishes_while_a_seal_is_between_its_phases_lands_after_it` (forced, red in all three modes; the mutant is the tree before). Over the whole binaries, `late-reading.diff` makes every reading of a job's state late: `PROBE_LATE_MS=300` sleeps at the start of `Db::in_flight`, `merges_in_flight` and `frozen_tables`, so the segment work lands whatever nothing holds before it is read. On the tree before the fixes, `--test db` was red in five tests plain (the four fixed and the lead above) and four under `SUPDB_TEST_STRIDE=1` and `SUPDB_TEST_ONEFILE=1`, and `--test durable` red in the three fixture callers. On the fixed tree: `--test db` 263 of 263 in each mode, `--test durable` 253 of 253 in each mode, and plain `fences` 12, `runlog` 26, `dirkey` 2 (5 ignored, the cipher's), `zpages` 219, all green.
+
+| Site at `0de080ae` | Function | Class | Seam |
+|---|---|---|---|
+| `db.rs:6963` | `the_seal_grows_with_the_store` | either state accepted |  |
+| `db.rs:7121` | `the_seal_grows_out_of_core_as_in_core` | either state accepted |  |
+| `db.rs:7196` | `fold_model_with` | **not held: fixed** | `hold_seal_landing` |
+| `db.rs:8294` | `a_wide_blocks_window_stops_at_the_scans_limit` | held | `hold_seal_landing` |
+| `db.rs:8554` | `a_read_consults_the_pieces_over_its_range` | **not held: fixed** | `hold_seal_landing` |
+| `db.rs:8628` | `a_seal_drops_the_scan_snapshot_before_the_next_rehash` | **not held: fixed** | `hold_seal_landing` |
+| `db.rs:8677` | `a_direct_run_opened_after_a_landing_the_writer_has_not_seen_keeps_the_piece` | held | `hold_seal_durable` |
+| `db.rs:9265` | `overlay_model_z` | held | `hold_seal_landing` |
+| `db.rs:9285` | `overlay_model_z` | held | `hold_seal_landing` |
+| `db.rs:10181` | `a_flush_that_does_not_partition_merges_the_rest_in_the_background` | nothing can start one (premise by construction) |  |
+| `db.rs:10188` | `a_flush_that_does_not_partition_merges_the_rest_in_the_background` | held | `hold_merge_start` |
+| `db.rs:10196` | `a_flush_that_does_not_partition_merges_the_rest_in_the_background` | held | `hold_merge_start` |
+| `db.rs:11434` | `a_piece_kept_across_a_merge_is_ranked_against_the_partition_it_meets` | a wait for the event, by its count |  |
+| `db.rs:11438` | `a_piece_kept_across_a_merge_is_ranked_against_the_partition_it_meets` | held | `hold_merge_landing` |
+| `db.rs:11443` | `a_piece_kept_across_a_merge_is_ranked_against_the_partition_it_meets` | a wait for the event, by its count |  |
+| `db.rs:11448` | `a_piece_kept_across_a_merge_is_ranked_against_the_partition_it_meets` | held | `hold_merge_landing` |
+| `db.rs:11552` | `a_scan_snapshot_stands_across_a_publish_that_leaves_the_memtables` | a wait for the event, by its count |  |
+| `db.rs:11556` | `a_scan_snapshot_stands_across_a_publish_that_leaves_the_memtables` | held | `hold_merge_landing` |
+| `db.rs:11557` | `a_scan_snapshot_stands_across_a_publish_that_leaves_the_memtables` | a wait for the event, by its count |  |
+| `db.rs:11576` | `a_scan_snapshot_stands_across_a_publish_that_leaves_the_memtables` | held | `hold_merge_landing` |
+| `db.rs:11621` | `a_scan_snapshot_stands_across_a_publish_that_leaves_the_memtables` | a wait for the event, by its count |  |
+| `db.rs:11627` | `a_scan_snapshot_stands_across_a_publish_that_leaves_the_memtables` | a wait for the event, by its count |  |
+| `db.rs:11674` | `a_scan_snapshot_stands_across_a_publish_that_leaves_the_memtables` | held | `hold_seal_landing` |
+| `db.rs:11678` | `a_scan_snapshot_stands_across_a_publish_that_leaves_the_memtables` | a wait for the event, by its count |  |
+| `db.rs:11682` | `a_scan_snapshot_stands_across_a_publish_that_leaves_the_memtables` | a wait for the event, by its count |  |
+| `db.rs:11948` | `extend_order_model_with` | held | `hold_seal_landing` |
+| `db.rs:11950` | `extend_order_model_with` | held | `hold_seal_landing` |
+| `db.rs:12192` | `carry_model_with` | held | `hold_seal_landing` |
+| `db.rs:12200` | `carry_model_with` | a wait for the event, by its count |  |
+| `db.rs:14126` | `a_failed_landing_stops_the_seals_behind_it_and_a_reopen_replays_them` | held | `hold_seal_landing` |
+| `db.rs:14251` | `a_merge_that_finishes_while_a_seal_is_between_its_phases_lands_after_it` | a wait for the event, by its count |  |
+| `db.rs:14253` | `a_merge_that_finishes_while_a_seal_is_between_its_phases_lands_after_it` | **not held: fixed** | `hold_merge_landing` |
+| `db.rs:14266` | `a_merge_that_finishes_while_a_seal_is_between_its_phases_lands_after_it` | held | `hold_seal_durable` |
+| `db.rs:14270` | `a_merge_that_finishes_while_a_seal_is_between_its_phases_lands_after_it` | held | `hold_seal_durable` |
+| `db.rs:14278` | `a_merge_that_finishes_while_a_seal_is_between_its_phases_lands_after_it` | held | `hold_seal_durable` |
+| `db.rs:14287` | `a_merge_that_finishes_while_a_seal_is_between_its_phases_lands_after_it` | read after a settle or flush that joins it |  |
+| `db.rs:14564` | `reader_handles_across_seals_see_every_value_once_and_in_order` | a wait for the event, by its count |  |
+| `db.rs:14569` | `reader_handles_across_seals_see_every_value_once_and_in_order` | held | `hold_seal_durable` |
+| `db.rs:14668` | `await_seal_snapshot` | held by construction: the segment work inline, no commit before the settle |  |
+| `db.rs:14693` | `a_handle_reads_the_seals_snapshot_while_the_seal_runs` | held by construction: the segment work inline, no commit before the settle |  |
+| `db.rs:14734` | `a_seal_far_from_reads_builds_no_copy` | held | `hold_seal_landing` |
+| `db.rs:14969` | `a_frozen_tables_snapshot_outlives_the_state_it_was_published_in` | held | `hold_seal_landing` |
+| `db.rs:15097` | `a_live_write_over_the_frozen_table_is_one_key_on_every_scan_path` | held | `hold_seal_landing` |
+| `db.rs:15225` | `the_writer_keeps_its_live_snapshot_across_a_landing` | read after a settle or flush that joins it |  |
+| `db.rs:15355` | `load_ordered_with_tail_opts` | either state accepted |  |
+| `db.rs:15357` | `load_ordered_with_tail_opts` | in a failure message |  |
+| `db.rs:15514` | `a_write_after_a_handed_seal_takes_a_fresh_table_from_whichever_side_swapped` | **not held: fixed** | `hold_seal_landing` |
+| `db.rs:15530` | `a_write_after_a_handed_seal_takes_a_fresh_table_from_whichever_side_swapped` | a wait for the event, by its count |  |
+| `db.rs:16090` | `a_crash_with_three_seals_in_flight_replays_them_all` | held | `hold_seal_durable,hold_seal_landing` |
+| `db.rs:16303` | `a_handed_tables_seal_snapshot_serves_the_state_that_freezes_it` | held | `hold_seal_landing` |
+| `db.rs:16375` | `a_hashed_tail_handed_beside_a_seal_in_flight_lands_as_a_piece` | held | `hold_seal_landing` |
+| `db.rs:16377` | `a_hashed_tail_handed_beside_a_seal_in_flight_lands_as_a_piece` | held | `hold_seal_landing` |
+| `db.rs:16383` | `a_hashed_tail_handed_beside_a_seal_in_flight_lands_as_a_piece` | held | `hold_seal_landing` |
+| `db.rs:16391` | `a_hashed_tail_handed_beside_a_seal_in_flight_lands_as_a_piece` | a wait for the event, by its count |  |
+| `db.rs:16461` | `a_handle_extends_the_seals_snapshot_with_the_keys_written_after_it` | held | `hold_seal_landing` |
+| `db.rs:16487` | `a_handle_extends_the_seals_snapshot_with_the_keys_written_after_it` | held | `hold_seal_landing` |
+| `db.rs:16504` | `a_handle_extends_the_seals_snapshot_with_the_keys_written_after_it` | held | `hold_seal_landing` |
+| `db.rs:16853` | `a_form_dropped_under_a_landings_carry_is_retracted_at_the_writers_look` | held | `hold_seal_landing` |
+| `db.rs:17030` | `an_open_cut_tail_handed_beside_a_seal_in_flight_is_promoted_on_its_keys` | a wait for the event, by its count |  |
+| `db.rs:17040` | `an_open_cut_tail_handed_beside_a_seal_in_flight_is_promoted_on_its_keys` | a wait for the event, by its count |  |
+| `db.rs:17062` | `an_open_cut_tail_handed_beside_a_seal_in_flight_is_promoted_on_its_keys` | held | `hold_seal_landing` |
+| `db.rs:17068` | `an_open_cut_tail_handed_beside_a_seal_in_flight_is_promoted_on_its_keys` | a wait for the event, by its count |  |
+| `db.rs:17479` | `a_closed_wal_outlives_a_seal_between_its_phases_and_a_crash_there` | held | `hold_seal_durable` |
+| `db.rs:17856` | `a_pending_manifest_is_the_store_only_once_its_segment_reads_back_whole` | held | `hold_seal_durable` |
+| `db.rs:18163` | `a_synced_runs_drain_closes_on_the_writer_and_defers_its_directory_sync` | a wait for the event, by its count |  |
+| `db.rs:18342` | `a_landing_makes_a_fresh_table_only_where_it_installs_one` | a wait for the event, by its count |  |
+| `db.rs:19994` | `the_writes_since_a_scan_are_counted_once_across_a_landing` | held | `hold_seal_landing` |
+| `db.rs:20222` | `a_merge_in_flight_at_a_crash_is_through_before_the_crash_returns` | held | `hold_merge_start` |
+| `db.rs:20226` | `a_merge_in_flight_at_a_crash_is_through_before_the_crash_returns` | a wait for the event, by its count |  |
+| `db.rs:21123` | `a_durable_flush_is_answered_at_its_seals_readable_landing` | held | `hold_seal_durable,release_seal_durable_after` |
+| `db.rs:21170` | `a_durable_flush_is_answered_at_its_seals_readable_landing` | a wait for the event, by its count |  |
+| `db.rs:21229` | `a_crash_after_a_flush_answered_at_readable_keeps_every_commit` | held | `hold_seal_durable` |
+| `db.rs:21310` | `a_flush_owed_anything_waits_for_its_seals_fsync` | held | `hold_seal_durable` |
+| `db.rs:21321` | `a_flush_owed_anything_waits_for_its_seals_fsync` | held | `hold_seal_durable,release_seal_durable_after` |
+| `db.rs:21348` | `a_flush_owed_anything_waits_for_its_seals_fsync` | a wait for the event, by its count |  |
+| `db.rs:21410` | `a_buffered_flush_syncs_its_log_beside_its_seal_and_answers_readable` | held | `hold_seal_durable,release_seal_durable_after` |
+| `db.rs:21441` | `a_buffered_flush_syncs_its_log_beside_its_seal_and_answers_readable` | held | `hold_seal_durable,release_seal_durable_after` |
+| `db.rs:21500` | `a_drain_the_beside_sync_cannot_answer_pays_nothing_beside` | a wait for the event, by its count |  |
+| `db.rs:21532` | `a_drain_the_beside_sync_cannot_answer_pays_nothing_beside` | a wait for the event, by its count |  |
+| `dirkey.rs:475` | `a_store_under_a_key_left_by_a_crash_reopens_with_every_acknowledged_commit` | held | `hold_seal_durable` |
+| `durable.rs:237` | `seal_held` | held | `seal_held (hold_seal_landing / hold_seal_durable)` |
+| `durable.rs:1931` | `a_failed_seal_drops_no_held_batch_it_would_have_covered` | a wait for the event, by its count |  |
+| `durable.rs:5491` | `a_sync_puts_an_open_runs_commits_where_a_process_kill_keeps_them` | nothing can start one (premise by construction) |  |
+| `durable.rs:5574` | `a_sync_with_a_run_open_makes_the_logs_unsynced_frames_survive_a_power_cut` | held | `hold_seal_durable` |
+| `durable.rs:5632` | `a_sync_that_hands_an_open_run_to_a_seal_has_put_its_commits_on_the_file` | held | `hold_seal_landing` |
+| `durable.rs:6027` | `a_sync_after_a_run_closed_into_a_seal_covers_its_logged_commits_under_a_cipher` | held | `hold_seal_landing` |
+| `durable.rs:6458` | `ss_merge_landed_or_held` | a wait for the event, by its count |  |
+| `durable.rs:6503` | `ss_commit_answer` | in a failure message |  |
+| `durable.rs:6549` | `ss_store_with_a_merge_due` | a wait for the event, by its count |  |
+| `durable.rs:6551` | `ss_store_with_a_merge_due` | **not held: fixed** | `hold_merge_landing (every caller)` |
+| `durable.rs:6681` | `a_seal_whose_data_fsync_failed_after_its_publish_is_named_by_no_manifest` | a wait for the event, by its count |  |
+| `durable.rs:6762` | `a_later_seal_names_no_seal_whose_fsync_failed_and_retires_none_of_its_log` | a wait for the event, by its count |  |
+| `durable.rs:6832` | `a_seal_whose_envelope_failed_under_a_cipher_is_made_durable_by_no_manifest` | a wait for the event, by its count |  |
+| `durable.rs:7159` | `ss_run_close_fails` | a wait for the event, by its count |  |
+| `durable.rs:7165` | `ss_run_close_fails` | a wait for the event, by its count |  |
+| `durable.rs:7840` | `a_presync_that_fails_before_its_seals_publish_stops_every_manifest` | held by the subject (the stopped queue, the pause) |  |
+| `durable.rs:7907` | `a_presync_that_fails_before_its_seals_publish_stops_every_manifest_inline` | held | `hold_merge_landing` |
+| `durable.rs:7954` | `a_presync_that_fails_before_its_seals_publish_stops_every_manifest_inline` | held by the subject (the stopped queue, the pause) |  |
+| `durable.rs:14085` | `a_merge_whose_helper_sync_failed_lands_nothing` | a wait for the event, by its count |  |
+| `durable.rs:15315` | `a_paused_segment_work_lands_nothing_until_it_goes_on` | held by the subject (the stopped queue, the pause) |  |
+| `durable.rs:15327` | `a_paused_segment_work_lands_nothing_until_it_goes_on` | a wait for the event, by its count |  |
+| `fences.rs:1161` | `a_third_merge_runs_only_in_a_stretch_of_writes_nobody_reads` | held | `hold_merge_landing` |
+| `fences.rs:1178` | `a_third_merge_runs_only_in_a_stretch_of_writes_nobody_reads` | read after a settle or flush that joins it |  |
+| `fences.rs:1268` | `a_second_merge_runs_beside_the_first_over_ranges_it_does_not_hold` | held | `hold_merge_landing` |
+| `fences.rs:1284` | `a_second_merge_runs_beside_the_first_over_ranges_it_does_not_hold` | read after a settle or flush that joins it |  |
+| `fences.rs:1381` | `a_piece_cut_at_fences_a_re_cut_replaced_reads_older_than_the_pieces_after_it` | a wait for the event, by its count |  |
+| `fences.rs:1394` | `a_piece_cut_at_fences_a_re_cut_replaced_reads_older_than_the_pieces_after_it` | held | `plan_joins_merge,hold_merge_start` |
+| `runlog.rs:1609` | `held_frames_wait` | held | `hold_seal_durable` |
+| `zpages.rs:2032` | `a_settle_asks_nothing_back_of_a_partition_its_build_has_in_flight` | not an assertion (a name) |  |
+| `zpages.rs:6630` | `an_eager_auto_store_waits_for_the_segment_work_in_flight` | not an assertion (a name) |  |
+| `zpages.rs:7436` | `wait_for_merge` | a wait for the event, by its count |  |
+| `zpages.rs:9715` | `a_merges_outputs_have_their_form_files_when_it_lands` | held | `hold_zpage_build` |
+| `zpages.rs:9730` | `a_merges_outputs_have_their_form_files_when_it_lands` | a wait for the event, by its count |  |
+| `zpages.rs:9886` | `a_merge_waiting_for_a_build_slot_holds_nothing_of_a_ciphers_cache` | held | `hold_zpage_build` |
+| `zpages.rs:9895` | `a_merge_waiting_for_a_build_slot_holds_nothing_of_a_ciphers_cache` | a wait for the event, by its count |  |
+| `zpages.rs:9977` | `an_output_being_built_at_its_finish_is_not_built_ahead_again` | a wait for the event, by its count |  |
+| `zpages.rs:10834` | `the_sample_waits_for_a_seal_in_flight_where_the_controller_suspects_at_the_crossing` | held | `hold_seal_landing` |
+| `zpages.rs:11068` | `a_form_file_built_at_a_merges_finish_in_a_coding_taken_back_is_built_again` | a wait for the event, by its count |  |
+| `zpages.rs:12985` | `a_rewarm_due_beside_a_merge_in_flight_waits_for_its_landing` | held | `hold_merge_landing` |
+| `zpages.rs:13014` | `a_rewarm_due_beside_a_merge_in_flight_waits_for_its_landing` | held | `hold_merge_landing` |
+| `zpages.rs:13017` | `a_rewarm_due_beside_a_merge_in_flight_waits_for_its_landing` | a wait for the event, by its count |  |
+| `zpages.rs:13088` | `a_rewarm_is_asked_for_at_the_turn_after_the_scan_and_not_the_step` | nothing can start one (premise by construction) |  |
+| `zpages.rs:15885` | `a_merges_outputs_are_built_in_the_stride_form_at_their_finish` | a wait for the event, by its count |  |
+| `zpages.rs:16019` | `a_merges_outputs_built_at_their_finish_keep_why_the_stride_form_does_not_hold_them` | a wait for the event, by its count |  |
+| `zpages.rs:16654` | `a_finish_in_flight_at_a_crash_is_through_or_held_when_the_crash_returns` | held | `hold_zpage_build` |
+| `zpages.rs:16740` | `a_finish_in_flight_across_a_promotion_is_the_one_build_of_its_form_file` | held | `hold_zpage_rename` |
+| `zpages.rs:16927` | `until` | a wait for the event, by its count |  |
+| `zpages.rs:17343` | `a_merges_outputs_are_built_in_the_block_form_where_the_room_is_short` | a wait for the event, by its count |  |
+| `zpages.rs:19088` | `a_merges_outputs_keep_the_form_of_the_partition_they_rewrite` | a wait for the event, by its count |  |
+| `db.rs:46551` | `zpages_settle_with` | engine code |  |
+| `db.rs:61505` | `a_close_that_joins_a_merge_holds_nothing_of_the_cache` | a wait for the event, by its count |  |
+| `db.rs:61625` | `a_merge_writing_an_envelope_holds_nothing_of_the_cache` | held | `hold_merge_start` |
+| `zselect.rs:5155` | `an_eager_selector_waits_out_the_segment_work_in_flight` | not an assertion (a name) |  |
 
 ## The gate on `427949e2` (branch `claude/supdb-pretag-db-flakes`)
 
