@@ -10763,6 +10763,11 @@ impl SegmentWriter {
     /// blocks, the block table, the superblock -- and fsync. `generation`
     /// is what the segment reports as its checkpoint identity; a segment
     /// is written once, so 1 is the usual answer.
+    ///
+    /// The fsync is the file's bytes, not its name: the directory entry the
+    /// file was created under is the caller's to make durable, by an fsync
+    /// of the directory once the file is finished (and of its parent,
+    /// after a rename into place), as a store's seal does for its own.
     pub fn finish(self, generation: u64) -> Result<()> {
         self.finish_unsynced(generation)?.sync_all()
     }
