@@ -443,6 +443,17 @@ cells are the writer's rate, as FASTER's are of a store that files nothing
 and scans nothing, and the scan pass straight after a burst is the one
 that pays for the block forms the burst did not file. That pass has no
 cell in `faster` to stand beside, and reads against the arm's own rows.
+Its loss to the filed arm's pass is a price the held log pays for its
+bursts at the writer's rate, and the design is willing to lose it: the
+pass walks as many entries as the store holds from uniform starts, so it
+meets 1-1/e of whatever the one upkeep thread has not filed when it
+begins, and level would take the burst slowed to the thread's filing
+rate. Filed by its commits instead (`supdb-heldfiles`), the sweep's
+weighted time at three hundred thousand keys reads 1.34x and 1.48x of
+the lent arm's in the two orders (`bench/scripts/pair.sh
+supdb-heldnoframes supdb-heldfiles 300000 --passes load,lag --reps 4`,
+at `ac33a8c`; `docs/engine.md`, the pass after a lent burst, by what it
+walks).
 `supdb-heldfiles` files a burst's batches in their commits, as the engine
 does under every other policy; `supdb-heldpaced` lends the batches after a
 burst's first and holds each commit until the thread has filed its batch,

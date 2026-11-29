@@ -1802,6 +1802,23 @@ the one writer's table serves: the single-threaded update mixes, F at
 0.50 to 0.77 at every rung in both orders, and the lag sweep's bursts at
 0.29 to 0.93.
 
+The quick row at `33bc663` read A on one thread at three hundred thousand
+keys at 0.84x of FASTER, and its reps were two shapes in both arms, ours
+3.4-3.6M and 4.6M operations a second and FASTER's 3.0-3.1M and 4.3-4.5M,
+ours ahead in three reps of five. Paired at that commit in the row's order
+(`pair.sh supdb-heldnoframes faster 300000 --passes
+load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag,recover,mixes-threaded
+--reps 5`), the cell read 1.03x and 1.10x ours; at `ac33a8c` every
+threaded cell read ours in both orders of two sittings (the same command,
+and with `--reps 10`), the least 1.03x and 1.12x, then 1.09x and 1.08x. The
+row's shape reproduced at that rung (`bench run --scale quick --top 300000
+--bottom 300000 --reps 5`, at `ac33a8c`) read the threaded mixes between
+0.86x and 1.22x of FASTER by their medians, with the two arms' reps a
+quarter apart and fast in alternate reps, while the default arm's own
+threaded read on three threads read 9.0M to 12.4M a second across its five
+reps: in a roster the two arms run minutes apart, and the cell is the
+host's speed at each.
+
 The way back is the writer's. A seal makes the next table, so a seal that
 finds no handle that writes makes the one writer's, at no cost of its own.
 A commit that finds none counts the writer's own writes into the table and
@@ -2141,10 +2158,49 @@ been priced as a win at three million keys under a bound, where a miss is
 memory's and not a cache's); a conversion is twenty thousand instructions,
 most of them the partition's records read through the general scan; and
 the snapshot's refresh sorts the keys the settle has just sorted. None of
-them is the factor the trade needs. That would take the scan after a burst
-going on without the whole trail filed -- the blocks it walks settled as
-it reaches them, the thread filing the rest beside it -- which nothing
-here builds.
+them is the factor the trade needs.
+
+#### The pass after a lent burst, by what it walks
+
+The scan after a burst going on without the whole trail filed -- the
+blocks it walks settled as it reaches them, the thread filing the rest
+beside it -- cannot bring that pass level with the filed store's, by two
+counts. The pass walks as many entries as the store holds, `size/100`
+scans of a hundred from uniform starts, so it walks 1-1/e of the store's
+keys at every rung, and the same share of whatever the thread has not
+filed when it starts. And what the thread has not filed when a full
+rewrite ends is several passes' worth of its work. At three hundred
+thousand keys, by the thread's last report as the burst ends, 176 to 229
+thousand of the 300 thousand writes were lent and not filed, and 0.630 of
+them lay in the keys the pass walks; at a hundred thousand, 1 to 80
+thousand of 100 thousand, and 0.631 to 0.638 of them
+(`LAG_TRAIL=1 LAG_PCTS=0,100
+bench/target/release/examples/lag_only supdb-heldnoframes SIZE 4`, two
+sittings, the second at `c57cda5`). Started after the thread is done, the
+pass reads level with the filed arm's: at three hundred thousand keys
+6.0-9.3 ms a hundred milliseconds after the burst against 7.2-9.6 for
+`supdb-heldfiles`, and 17.5-24.5 at sixty milliseconds; at a hundred
+thousand 2.1-3.1 forty milliseconds after it against 1.9-2.9
+(`LAG_WAIT_MS=W` beside the same command, the filed arm under the same
+command without it, at `c57cda5`). So the forms the thread leaves are the
+filed store's, and the pass's excess is the trail alone; settling only
+what the pass walks still puts 0.63 of the trail on the pass -- at three
+hundred thousand keys a trail the thread takes sixty to a hundred
+milliseconds more to file, against a filed pass of eight -- and what the
+thread could file beside it is no more than the pass is long. The writer's own upkeep is
+lent and never shared, so the thread cannot file beside the scan that
+holds it in any case.
+
+What decides the cell is the thread's rate against the writer's. Over a
+full rewrite left to the thread whole (`LAG_WAIT_MS=100`) its busy time
+is 0.44 to 0.72 µs a write, and the writer's burst over every rep 0.26 to
+0.52, and in the reps where the writer ran no
+faster than the thread the pass read at the filed store's: 1,000 writes
+unfiled and the pass 4.0 ms at a hundred thousand keys, with the burst at
+0.47 µs a write and the thread at 0.46 (the same command). A pass level
+with the filed store's beside bursts at the lent rate wants the thread
+filing at the writer's rate, which is the factor the paragraph above
+finds no step of the settle holding.
 
 #### The point mixes on one thread, by what is taken away
 
