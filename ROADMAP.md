@@ -274,6 +274,20 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   merge under a cipher costs 342 ms of CPU to the plain store's 196. Done
   when it is ahead in every rep in both orders, there and at five million
   keys under 640 MiB.
+- [ ] **The shared table's copies under mixed key and value lengths.**
+  Since the sequence lock's copies became atomic on both sides
+  (`racy_copy_out`, `racy_copy_in`), a lean read of the shared table reads
+  slower than at `1701c3f` where keys and values vary in length, and not in
+  the suite's shape, whose values all lie at one alignment and length
+  (`bench/examples/shared_shapes.rs`).
+  Two mechanisms fit and neither is separated: the cut's branches on the
+  address and the length, and the caller's wide loads of a copy stored in
+  pieces, which cannot be forwarded. Wanted: the two separated on a host
+  with counters, then the copy's shape chosen by it, a byte-wise atomic
+  copy in assembly or whole aligned words where the bytes beside a value
+  are the table's own and shown to race nothing. Done when the mixed shape
+  pairs at or above `1701c3f`'s in two sittings and `sh scripts/check.sh
+  tsan` is clean.
 
 ## Low priority
 
