@@ -434,9 +434,10 @@ pub(crate) struct One {
     no_room_ahead: AtomicBool,
     /// A test's: run inside a file's sync, after the sync has read how
     /// many writes the file has had and before it returns, which is where
-    /// a write beside the sync falls.
+    /// a write beside the sync falls. Taken out of its lock before it runs,
+    /// so a hook that waits holds no other file's sync behind it.
     #[cfg(test)]
-    mid_sync: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    mid_sync: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// `One::fail_sync`'s values: the sync of a file's own handle, or the
@@ -935,9 +936,28 @@ impl One {
                 .compare_exchange(how, 0, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
         {
+            // Left on the data file as a real failure leaves it, for every
+            // other description of it to hear at its next sync
+            // (`vault::mark_failed`).
+            crate::db::vault::mark_failed_os(&self.file);
             return Err(Error::other("injected: the data file's fdatasync failed"));
         }
         Ok(())
+    }
+
+    /// A test's: how many failures marked on the data file through another
+    /// description its files' own descriptions have heard
+    /// (`vault::data_file_heard`).
+    #[cfg(test)]
+    pub(crate) fn heard(&self) -> u64 {
+        crate::db::vault::data_file_heard(&self.file)
+    }
+
+    /// A test's: `h` run inside each sync of a file's own handle, where
+    /// `mid_sync` runs it (`ExtFile::sync`); `None` takes it off.
+    #[cfg(test)]
+    pub(crate) fn hook_mid_sync(&self, h: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *lock(&self.mid_sync) = h;
     }
 
     /// A test's: the next sync of the data file through a file's own handle
@@ -1390,6 +1410,11 @@ pub(crate) struct ExtFile {
     os: OsFile,
     /// Each write is handed to the device as it lands (`hint_writes`).
     hint: AtomicBool,
+    /// The last of a test's marks of a failed sync of the data file this
+    /// handle's description has heard of (`vault::mark_failed`), shared
+    /// with the handles cloned of it as the description is: read and
+    /// moved by the door's file alone (`vault::File::sync_data`).
+    heard: Arc<AtomicU64>,
 }
 
 impl Drop for ExtFile {
@@ -1447,6 +1472,7 @@ impl ExtFile {
             pos: Arc::new(AtomicU64::new(0)),
             os,
             hint: AtomicBool::new(false),
+            heard: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -1512,6 +1538,7 @@ impl ExtFile {
             pos: self.pos.clone(),
             os,
             hint: AtomicBool::new(self.hint.load(Ordering::Relaxed)),
+            heard: self.heard.clone(),
         })
     }
 
@@ -1526,6 +1553,12 @@ impl ExtFile {
     /// a failed sync is kept by (`vault::mark_failed`).
     pub(crate) fn data_metadata(&self) -> Result<std::fs::Metadata> {
         self.os.metadata()
+    }
+
+    /// The last mark of a failed sync of the data file this handle's
+    /// description has heard of (`heard`).
+    pub(crate) fn heard(&self) -> &AtomicU64 {
+        &self.heard
     }
 
     /// Room for the file to reach `end`: nothing where it has it, else
@@ -1853,8 +1886,11 @@ impl ExtFile {
         let w = self.u.ext.wrote.load(Ordering::Acquire);
         let b = self.u.one.sync_begun.fetch_add(1, Ordering::AcqRel) + 1;
         #[cfg(test)]
-        if let Some(h) = lock(&self.u.one.mid_sync).as_ref() {
-            h();
+        {
+            let h = lock(&self.u.one.mid_sync).clone();
+            if let Some(h) = h {
+                h();
+            }
         }
         self.u.one.failed_sync(FAIL_OWN)?;
         self.os.sync_data()?;
@@ -2262,7 +2298,7 @@ mod tests {
         f.write_all_at(&bytes(50_000, 3), 0).unwrap();
         let names = ["pcs-1.sup".to_string()];
         let beside = f.try_clone().unwrap();
-        *lock(&one.mid_sync) = Some(Box::new(move || {
+        *lock(&one.mid_sync) = Some(Arc::new(move || {
             beside.write_all_at(&[7u8; 100], 50_000).unwrap();
         }));
         f.sync().unwrap();
