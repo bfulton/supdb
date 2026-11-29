@@ -174,6 +174,7 @@ impl Hold {
     /// reads of the holds are: whichever of the two came second sees the
     /// first.
     fn pin(&self) {
+        idle_class_holds_nothing();
         loop {
             let e = self.pager.era.load(Ordering::SeqCst);
             self.at.store(e, Ordering::SeqCst);
@@ -256,6 +257,33 @@ impl Drop for Hold {
         debug_pinned(false);
         self.at.store(0, Ordering::SeqCst);
         lock(&self.pager.holds).retain(|a| !Arc::ptr_eq(a, &self.at));
+    }
+}
+
+/// Under debug assertions, that the thread standing a hold, at its taking
+/// and at every rest, is not in the idle scheduling class (`SCHED_IDLE`).
+/// The kernel runs a thread of that class only when nothing else wants its
+/// core, and every moment it is off its core is a wait under its hold that
+/// does not say it holds nothing: the evictor waits it out, and the cache
+/// holds whatever the threads beside it read meanwhile. A form builder of
+/// that class, beside four busy threads, held the evictor 120 to 400 ms,
+/// in which the segment work took a merge's outputs in whole, and the
+/// cache held five to nine times its budget. A thread cannot leave the
+/// class again without a privilege the store does not ask for, so a
+/// thread that will hold stays out of it (`db::idle_cpu_priority`).
+#[inline]
+fn idle_class_holds_nothing() {
+    #[cfg(all(debug_assertions, target_os = "linux"))]
+    {
+        // SAFETY: a call that takes no pointer and reads the calling
+        // thread's policy.
+        let policy = unsafe { libc::sched_getscheduler(0) };
+        assert_ne!(
+            policy,
+            libc::SCHED_IDLE,
+            "a thread of the idle scheduling class holds the cache: the evictor waits for it \
+             to run, and it runs only when nothing else wants its core"
+        );
     }
 }
 
@@ -3725,6 +3753,71 @@ mod tests {
         drop(p);
         assert_eq!(pager.given_gone(), vec![("test".to_string(), given)]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The idle class's thread to the scheduling class `policy`: the
+    /// test's, as `db::idle_cpu_priority` does for a form builder.
+    fn set_policy(policy: libc::c_int) {
+        // SAFETY: a parameter block owned here, for the calling thread.
+        let r = unsafe {
+            let param: libc::sched_param = std::mem::zeroed();
+            libc::sched_setscheduler(0, policy, &param)
+        };
+        assert_eq!(r, 0, "sched_setscheduler: {}", Error::last_os_error());
+        // SAFETY: as above, a read of the calling thread's policy.
+        assert_eq!(unsafe { libc::sched_getscheduler(0) }, policy);
+    }
+
+    /// A thread of the idle scheduling class stands no hold: one that takes
+    /// a hold in the class, and one that enters the class under its hold
+    /// and rests, are each stopped there, and a thread of the normal class
+    /// holds and rests as before. Under debug assertions, which the tests
+    /// run with: the check a form builder of that class met at its first
+    /// read under a cipher (`idle_class_holds_nothing`).
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_thread_of_the_idle_class_holds_nothing_of_the_cache() {
+        let pager = Pager::new(1 << 20);
+        let said = |r: std::thread::Result<()>| -> String {
+            let e = r.expect_err("a thread of the idle class stood a hold");
+            e.downcast_ref::<String>()
+                .cloned()
+                .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default()
+        };
+        let p = pager.clone();
+        let taken = std::thread::spawn(move || {
+            set_policy(libc::SCHED_IDLE);
+            let _h = p.hold();
+        })
+        .join();
+        let taken = said(taken);
+        assert!(
+            taken.contains("idle scheduling class holds the cache"),
+            "{taken}"
+        );
+        let p = pager.clone();
+        let rested = std::thread::spawn(move || {
+            let h = p.hold();
+            set_policy(libc::SCHED_IDLE);
+            h.rest();
+        })
+        .join();
+        let rested = said(rested);
+        assert!(
+            rested.contains("idle scheduling class holds the cache"),
+            "{rested}"
+        );
+        assert!(lock(&pager.holds).is_empty(), "a hold left standing");
+        let p = pager.clone();
+        std::thread::spawn(move || {
+            set_policy(libc::SCHED_OTHER);
+            let h = p.hold();
+            h.rest();
+        })
+        .join()
+        .unwrap();
+        pager.stop();
     }
 
     /// A thread holding its lane keeps what it was lent: the evictor marks
