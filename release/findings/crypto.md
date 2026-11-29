@@ -106,3 +106,60 @@ No state outside the store's history is reachable. The tags and the sequence che
 5. **Side channels.** The pager's cache timing, and access patterns leaking through background work: form-file builds, conversions, hot-raw releases, merge timing. Also what the one-file layout shows across device snapshots.
 6. **Fork and VM-snapshot safety** of the in-memory counter state in `Nonces`.
 7. **Adapter correctness.** The `ring`, OpenSSL and WebCrypto adapters: in-place behaviour on failure, constant-time tag compare, the 32-byte key constructor.
+
+## State at the crypto pass (`claude/supdb-pretag-crypto`)
+
+Each finding at the pass's head, by commit, with the test that holds the
+fix and the red it was held to (the test failing at `1701c3f`, or the fix's
+mutant failing it). Line numbers above are at C0; the sites are named here.
+
+| finding | state | case, fix and test |
+|---|---|---|
+| nonce from `id[..8]` | **fixed**, `a5e29c8` | Real: `encrypt_with_id` is public and two ids `object \|\| version` share their first eight bytes, so every chunk's nonce repeats; at `1701c3f` two such envelopes of 0x11 and 0x22 XOR to 0x33 throughout (`tests/crypt.rs` `ids_that_share_their_first_eight_bytes_share_no_keystream`, red). Envelope version 2: the nonce's eight bytes are the first eight of SHA-256 of the whole id (the crate's own SHA-256, held to FIPS vectors, `crypt::tests::sha256_is_the_standards`, and to WebCrypto through the record). Version 1 is read as written, never written. `tests/data/crypt-v2.bin` on record beside `crypt-v1.bin`; `tests/crypt.rs` holds the writer to v2 and both readers to both; `web/crypt.mjs` reads both and `web/crypt.test.mjs` runs its whole suite over each record (10,838 checks). Mutants: the v2 prefix put back to `id[..8]` turns the Rust test and the browser's test red. |
+| envelope not bound to its object | **fixed**, `a5e29c8` | Real: at `1701c3f` another object's envelope under the same key opens and reads as this one (no API could say which object was wanted). Version 2's tag covers the header and a context the caller names the object by, not stored: `crypt::encrypt_for`, `Encrypted::open_for`, `decrypt_for`, `{ context }` in `decryptingFetcher`/`decryptObject`. A v1 envelope is refused under a context. Tests: `an_envelope_moved_to_another_objects_place_is_refused`, `crypt::tests::a_context_is_held_to_every_chunk`, the v2 record under other contexts (Rust and JS). Mutant: the context left out of the AAD turns both red. Not refused: an envelope of the same context (an older version of one name), stated in the crate docs and README. |
+| `cipher_rewrap` overclaims | **doc fixed**, `70d3054a`, `a6f212df` | Argument confirmed by reading `rewrap`/`write_marker`: the store key never changes. `rewrap`'s doc and the README say it moves the store to another caller key and is not a revocation; a rotation of the store's own key is in `ROADMAP.md`. |
+| README misstates tampering | **fixed**, `a6f212df` | The README lists what each change does, each with its test: marker (`vault::tests::the_marker_refuses_what_is_not_the_store`), segment and index bytes (`a_changed_byte_is_refused_or_is_where_the_log_ends`), form file (`a_changed_byte_in_a_form_file_takes_the_form_out_of_service_and_not_the_store`), a file under another's name (`a_file_in_another_kinds_place_fails_its_check`), the newer slot (`a_fall_back_under_a_cipher_past_a_slot_whose_log_retired_is_refused`), log records and log headers (`a_changed_byte_is_refused_or_is_where_the_log_ends`); and what is not detected. The vault module docs say the same. |
+| log header's kind byte | **fixed**, `fdc74dc7` | Real: at `1701c3f` a chained header with byte 7 changed to loose resumes as loose (`db::wal_sealed::a_sealed_logs_kind_is_held_to_its_key`, red). The file key is wrapped as of its kind (`log_aad(id, kind)`); a header read chained also unwraps as of loose or a run's mark, since `chain` rewrites one byte in place and chained says the most; `mark_loose_run` under a cipher wraps the key again and writes the header whole over a file with no frame. Mutants: no rewrap, and no chained upgrade, each red. The marker moves to version 2, so a build before refuses the store (it would read the new logs as empty) and this build refuses a version 1 store by name (`vault::tests::the_marker_refuses_what_is_not_the_store`). What the kind byte could do was already within "the log cut at a record's end"; what it cannot do now is end the log at a chained file's start. |
+| `.sup`/`.o`/`.z` under one key, no kind in the AAD | **fixed**, `fdc74dc7` | Real: `x-T.o` copied over `x-T` passed its tag and reached the segment reader, which answered "no valid supdb checkpoint" (the binding's mutant, red). Each envelope's context is its kind and token (`Disk::context`). `a_file_in_another_kinds_place_fails_its_check`. An older `.z` of the same segment has the same context and still passes the tag; the form file's own identity check is what refuses it. |
+| lengths from headers before any tag | **bounded**, `70d3054a` | `Vault::len` answered a header's length with no check: a header changed to 10,001 or 2^40 was answered (the check's mutant, red in `vault::tests::a_length_read_before_any_tag_is_held_to_the_envelope`). It is held to the envelope's stored length first, as `checked_header` holds `Back::over`'s; what `Paged::make` allocates from that length is a few bytes a 4 KiB chunk of an envelope on the device, and the view is address space. The callers of `vault::len` are sizing and budget decisions; none allocates by it. Every chunk's tag covers the length, so the first read refuses a changed one. Not done: verifying chunk 0 at `Back::over`, which would decrypt a chunk a file at every open. |
+| unzeroed key copies, no `MADV_DONTDUMP` | **fixed**, `70d3054a` | `unseal` answers `crypt::Wiped`, zeroed to its capacity at drop; keys go straight into `Key` (`unseal_key`); `crypt::decrypt`'s buffer is wiped; a reader's remembered chunks on the dropping thread are zeroed (`crypt::tests::a_dropped_reader_leaves_no_plaintext_remembered`, mutant red); the log key kept for a rewrap is a `Key`. `MADV_DONTDUMP` on the pager's file views, the stream's view and `Kept` (door modules `pager`, `crypt`). Left: other threads' remembered chunks until reused, the caller's `Aead` key schedules, swap. |
+| key prefixes in error messages | **fixed**, `fdc74dc7` | At `1701c3f` the open of a segment named it `par-…--6b2d434c522d…sup`, a fence in hex, and its format error hid the cache's tag failure. Under a cipher the cache's labels, `Seg::open_full`'s refusals and `open_refusals` name a file by its kind field and envelope name (`vault::shown`, `label`), and a failed segment open answers the cache's failure first (`Seg::refused`). `a_file_in_another_kinds_place_fails_its_check` asserts no fence in the message. |
+| RNG differs | **fixed**, `a5e29c8`, `70d3054a` | `crypt::random` (getrandom on Linux, `/dev/urandom` on other unix) is the one source; the vault draws from it. `encrypt` stays `cfg(unix)`. |
+| examples: literal keys, `OUT.tmp` | **fixed**, `70d3054a` | The keys say they are demonstration keys. `examples/crypt.rs decrypt` over an envelope with chunk 300 changed left `out.tmp` holding the verified prefix at `1701c3f`; it removes it now (run by hand). |
+| nonce budget, fork and VM clones | **guarded and documented**, `70d3054a` | A child of `fork` drew the parent's next nonce (`vault::tests::a_forked_child_takes_no_nonce_its_parent_takes`, mutant red). `pthread_atfork` raises a count in each child and `Nonces::take` draws a fresh prefix when it moved. The birthday bound over a store's opens and copies the process cannot see (VM snapshots, checkpoints) are in the vault's docs and `Nonces`'s. |
+| `Aead` contract, kernel mode, metadata | **not this pass** | Left as the audit wrote them, for the outside review (decision 7). |
+
+`format.md` F14 is fixed at `a57c4949`: a crash at a rotation left by a store
+that recycled, opened with `recycle_wal` off, was refused "not this store's
+log" (`a_recycled_log_under_a_cipher_holds_what_was_committed_and_no_more`,
+red at `fdc74dc7`); `Wal::replay` no longer takes the option and reads that
+header as the empty log it is, whatever the option says.
+
+The two shapes read as an empty log (the low above) are the wal-format
+pass's; the README's sentence on a changed log header says what they do at
+this head.
+
+The wall's count of the pass's couplings is declared at `5533475e`
+(`tests/data/couplings.txt`, `scripts/raises.txt`), and `db::wal_sealed`
+is on Linux alone at `8aba0f1f`, as the vault's tests are.
+
+Clear-path functions the pass touched: `Seg::open_full` (its three error
+arms call the cold `Seg::refused`, nothing on its success path),
+`Db::open_refusals` (refusal messages only), `Wal::replay` (the
+`recycles` argument removed) and its two callers in the open, and
+`Wal::mark_loose_run` (a test of `self.enc` before its one-byte write,
+once a run's close). `Wal::begin` and `Wal::resume` changed only past
+their test for a vault.
+
+The outside review's questions stand, with two answered in part: (1) the
+nonce prefix is now drawn from the whole id, so the bound is the same for
+ids of any shape; (6) a fork is seen, a VM snapshot is not.
+
+The gate at `8aba0f1f`, each group on its own under a TMPDIR of its own,
+each by its own last line: build, test, stride, onefile, lint, wasm (the
+browser reader's test, 10,838 checks over both records), bench, lists and
+enc, all passed. The fuzz past the gate's ranges,
+`sh release/findings/hostile-input/fuzz-long.sh cipher 24 1024 50 3`
+(`ZFUZZ_CIPHER=1`): 20 blocks of 50 seeds, 20 ok, 0 failed, 57694 chunks
+decrypted summed over the blocks' lines. `scripts/cost.sh` was not run
+here; the coordinator counts.
