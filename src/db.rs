@@ -29237,8 +29237,9 @@ pub struct Reader {
     /// Sharing on demand, with no handle writing: the shared live table
     /// this handle's scans pay rent toward closing, by its number, the
     /// count of times the handles that wrote went quiet when the rent
-    /// started, and the entries asked since (`Reader::leave_idle`).
-    idle_rent: std::cell::Cell<[u64; 3]>,
+    /// started, the entries asked since, and `share_scanned` as the last
+    /// scan left it (`Reader::leave_idle`).
+    idle_rent: std::cell::Cell<[u64; 4]>,
     /// The commit is filing a burst's batch on the writer's own path
     /// (`Hand::File`); see `Options::forms_settle_builds_filed`.
     filing: std::cell::Cell<bool>,
@@ -33556,7 +33557,7 @@ impl Reader {
     /// the writer does not pin (`Options::writer_pins` off), nothing says
     /// when its own write is out, and no scan closes.
     #[inline(never)]
-    fn leave_idle(&self, limit: usize) {
+    fn leave_idle(&self) {
         if !self.opts.writer_pins {
             return;
         }
@@ -33574,9 +33575,14 @@ impl Reader {
             }
             return;
         }
-        let [uid, quiet, rent] = self.idle_rent.get();
+        // The entries this scan asked for: what `share_scanned` gained
+        // since the last scan, the whole of it where the writer's commit
+        // has taken it since (`Db::share_look`).
+        let [uid, quiet, rent, seen] = self.idle_rent.get();
+        let scanned = self.share_scanned.get();
+        let asked = scanned.checked_sub(seen).unwrap_or(scanned);
         if self.shared.writers_live.load(AtomicOrdering::Acquire) != 0 {
-            self.idle_rent.set([uid, quiet, 0]);
+            self.idle_rent.set([uid, quiet, 0, scanned]);
             return;
         }
         // The first scan to find none, of this table and since the handles
@@ -33584,11 +33590,11 @@ impl Reader {
         // handle that wrote, so the rent starts here, at nothing.
         let now = self.shared.writers_quiet.load(AtomicOrdering::Acquire);
         if (uid, quiet) != (st.uid, now) {
-            self.idle_rent.set([st.uid, now, 0]);
+            self.idle_rent.set([st.uid, now, 0, scanned]);
             return;
         }
-        let rent = rent.saturating_add(limit as u64);
-        self.idle_rent.set([uid, quiet, rent]);
+        let rent = rent.saturating_add(asked);
+        self.idle_rent.set([uid, quiet, rent, scanned]);
         if rent < mem.len() as u64 {
             return;
         }
@@ -37440,10 +37446,10 @@ impl Reader {
             // A scan the shared form serves by a merge (`sharing`), toward
             // what leaving that form has to have cost first: the writer's
             // own rent (`Db::share_look`), and a close of the table no
-            // handle writes, whoever scans (`leave_idle`).
+            // handle writes, whoever scans (`leave_idle`, from the merge's
+            // count below).
             self.share_scanned
                 .set(self.share_scanned.get().saturating_add(limit as u64));
-            self.leave_idle(limit);
         }
         let forms_off = cache_on && partitioned && self.forms_off_scan(from);
         let use_cache = cache_on && partitioned && !forms_off;
@@ -39541,6 +39547,14 @@ impl Reader {
     }
 
     fn note_merged_scan(&self) {
+        // The shared form's way out with no commit (`leave_idle`), asked of
+        // the scans it serves by a merge. Here, in a call of the merge's
+        // own, and not in the scan: any call in the scan's body moved its
+        // registers, an instruction a scan of a store in the clear through
+        // its cache (`cost`).
+        if self.opts.scan_block_cache && self.sharing() {
+            self.leave_idle();
+        }
         if self.slot.is_some() {
             let now = (self.state().gen, self.mem().committed_log());
             if self.signalled.replace(now) == now {
@@ -47320,7 +47334,7 @@ impl Db {
             len_bound: std::cell::Cell::new(usize::MAX),
             force_due: std::cell::Cell::new(false),
             share_scanned: std::cell::Cell::new(0),
-            idle_rent: std::cell::Cell::new([0; 3]),
+            idle_rent: std::cell::Cell::new([0; 4]),
             filing: std::cell::Cell::new(false),
             shared_local: std::cell::RefCell::new(TableLocal::default()),
             wrote_shared: std::cell::Cell::new(false),
@@ -48801,7 +48815,7 @@ impl Db {
             len_bound: std::cell::Cell::new(usize::MAX),
             force_due: std::cell::Cell::new(false),
             share_scanned: std::cell::Cell::new(0),
-            idle_rent: std::cell::Cell::new([0; 3]),
+            idle_rent: std::cell::Cell::new([0; 4]),
             filing: std::cell::Cell::new(false),
             shared_local: std::cell::RefCell::new(TableLocal::default()),
             wrote_shared: std::cell::Cell::new(false),
@@ -53415,7 +53429,7 @@ impl Reader {
             len_bound: std::cell::Cell::new(usize::MAX),
             force_due: std::cell::Cell::new(false),
             share_scanned: std::cell::Cell::new(0),
-            idle_rent: std::cell::Cell::new([0; 3]),
+            idle_rent: std::cell::Cell::new([0; 4]),
             filing: std::cell::Cell::new(false),
             shared_local: std::cell::RefCell::new(TableLocal::default()),
             wrote_shared: std::cell::Cell::new(false),
@@ -53471,7 +53485,7 @@ impl Reader {
                 len_bound: std::cell::Cell::new(usize::MAX),
                 force_due: std::cell::Cell::new(false),
                 share_scanned: std::cell::Cell::new(0),
-                idle_rent: std::cell::Cell::new([0; 3]),
+                idle_rent: std::cell::Cell::new([0; 4]),
                 filing: std::cell::Cell::new(false),
                 shared_local: std::cell::RefCell::new(TableLocal::default()),
                 wrote_shared: std::cell::Cell::new(false),
@@ -53554,7 +53568,7 @@ impl Reader {
             len_bound: std::cell::Cell::new(usize::MAX),
             force_due: std::cell::Cell::new(false),
             share_scanned: std::cell::Cell::new(0),
-            idle_rent: std::cell::Cell::new([0; 3]),
+            idle_rent: std::cell::Cell::new([0; 4]),
             filing: std::cell::Cell::new(false),
             shared_local: std::cell::RefCell::new(TableLocal::default()),
             wrote_shared: std::cell::Cell::new(false),
@@ -57905,7 +57919,7 @@ impl Reader {
             len_bound: std::cell::Cell::new(usize::MAX),
             force_due: std::cell::Cell::new(false),
             share_scanned: std::cell::Cell::new(0),
-            idle_rent: std::cell::Cell::new([0; 3]),
+            idle_rent: std::cell::Cell::new([0; 4]),
             filing: std::cell::Cell::new(false),
             shared_local: std::cell::RefCell::new(TableLocal::default()),
             wrote_shared: std::cell::Cell::new(false),

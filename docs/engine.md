@@ -1806,8 +1806,7 @@ second by pass, the first pass the rent's:
 | 300,000 | shared, left by its scans | 23-32 | 47-63 | 282-302 | 482-557 | 540-704 | 573-858 |
 | | the one writer's | 47-80 | 182-544 | 432-704 | 448-732 | 508-807 | 528-838 |
 
-A second sitting at `76db5fd`, the engine as it lands, the arms listed
-the other way (`share_left supdb-heldnoshare,supdb-heldnoframes SIZE 4 2
+A second sitting at `76db5fd`, the arms listed the other way (`share_left supdb-heldnoshare,supdb-heldnoframes SIZE 4 2
 6`):
 
 | keys | | pass 1 | 2 | 3 | 4 | 5 | 6 |
