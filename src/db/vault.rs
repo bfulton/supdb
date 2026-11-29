@@ -449,7 +449,13 @@ fn unseal(aead: &DynAead, aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
 /// a regular file, so nothing can be made under it.
 pub(crate) const MARKER: &str = "supdb.cipher";
 const MARKER_MAGIC: &[u8; 8] = b"supdbCS\0";
-const MARKER_VERSION: u32 = 1;
+/// The layout of the store's sealed files, which the marker names: 2 binds
+/// each envelope to its kind and token (`Disk::context`, `crypt` version
+/// 2) and each log file's key to its kind (`log_aad`). A store of version 1
+/// is refused by this build, and a build of version 1 refuses this one, by
+/// the version: read by the other's rules, its logs would read as empty
+/// and its files as damage.
+const MARKER_VERSION: u32 = 2;
 /// `magic 8 | version u32 | zero u32 | key_id u64 | store id 16`, and then
 /// the store's key wrapped under the caller's cipher with those bytes as
 /// its associated data.
@@ -473,9 +479,11 @@ fn marker_key_id(bytes: &[u8]) -> Result<u64> {
     }
     let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
     if version != MARKER_VERSION || bytes[12..16] != [0u8; 4] {
-        return Err(refused(
-            "the marker of a store under a cipher is of a version this build does not read",
-        ));
+        return Err(refused(&format!(
+            "the marker of a store under a cipher is of version {version}, and this build \
+             reads version {MARKER_VERSION} alone: the layout of a store under a cipher is \
+             experimental, and moves without a reader of the old"
+        )));
     }
     Ok(u64::from_le_bytes(bytes[16..24].try_into().unwrap()))
 }
@@ -562,6 +570,15 @@ enum Kind {
 }
 
 impl Kind {
+    /// The kind's byte in an envelope's context (`Disk::context`).
+    fn byte(self) -> u8 {
+        match self {
+            Kind::Seg => 0,
+            Kind::Ord => 1,
+            Kind::Form => 2,
+        }
+    }
+
     fn suffix(self) -> &'static str {
         match self {
             Kind::Seg => "",
@@ -588,6 +605,22 @@ impl Disk {
     fn same(&self, other: &Disk) -> bool {
         self.token == other.token && self.kind == other.kind
     }
+
+    /// What the envelope is bound to beside its own bytes
+    /// (`crypt::encrypt_for`): which file of the store it is, its kind and
+    /// its token. A segment, its ordered index and its form file are under
+    /// one key, and this is what keeps one from opening as another, or as
+    /// a file of another segment's.
+    fn context(&self) -> [u8; 17] {
+        envelope_context(&self.token, self.kind)
+    }
+}
+
+fn envelope_context(token: &Token, kind: Kind) -> [u8; 17] {
+    let mut c = [0u8; 17];
+    c[0] = kind.byte();
+    c[1..].copy_from_slice(token);
+    c
 }
 
 fn disk_name(token: &Token, kind: Kind) -> String {
@@ -1326,16 +1359,17 @@ impl Vault {
         }
     }
 
-    /// The envelope under `name` as the cache reads it, under `aead`.
-    fn env_back(&self, name: &str, aead: Box<DynAead>) -> Result<Back> {
+    /// The envelope `disk` names as the cache reads it, under `aead`.
+    fn env_back(&self, disk: &Disk, aead: Box<DynAead>) -> Result<Back> {
+        let name = disk.name();
         match self.one() {
             Some(one) => {
                 let (map, room, at) = one
-                    .map_held(name)
+                    .map_held(&name)
                     .unwrap_or_else(|| Err(Error::from(ErrorKind::NotFound)))?;
-                Back::over(map, one.data_path(), at, Some(room), aead)
+                Back::over(map, one.data_path(), at, Some(room), aead, &disk.context())
             }
-            None => Back::open(&self.real.join(name), aead),
+            None => Back::open(&self.real.join(name), aead, &disk.context()),
         }
     }
 
@@ -1505,7 +1539,7 @@ impl Vault {
         let key = self
             .unwrap(&Vault::file_aad(&disk.token), &disk.wrapped)
             .ok_or_else(|| refused("a file's key does not unwrap under the store's"))?;
-        self.env_back(&disk.name(), (self.data)(&key.0))
+        self.env_back(disk, (self.data)(&key.0))
     }
 
     /// A view of the file beside the cache, read in order under `hold`
@@ -1524,7 +1558,11 @@ impl Vault {
                 (Some(d), _, page) => (d.clone(), page.clone()),
             }
         };
-        Ok(Some(hold.stream(self.back_of(&disk)?, cached, name)?))
+        Ok(Some(hold.stream(
+            self.back_of(&disk)?,
+            cached,
+            &label(name, Some(&disk)),
+        )?))
     }
 
     /// The file as it is read: the cache's view of it, made here if it has
@@ -1543,13 +1581,14 @@ impl Vault {
         }
         let page = match (&e.mem, &e.disk) {
             (Some(mem), disk) => {
-                let p = Paged::adopt(&self.pager, mem, mem.metadata()?.len(), name)?;
+                let len = mem.metadata()?.len();
+                let p = Paged::adopt(&self.pager, mem, len, &label(name, disk.as_ref()))?;
                 if let Some(d) = disk {
                     p.back(self.back_of(d)?)?;
                 }
                 p
             }
-            (None, Some(d)) => Paged::sparse(&self.pager, self.back_of(d)?, name)?,
+            (None, Some(d)) => Paged::sparse(&self.pager, self.back_of(d)?, &label(name, Some(d)))?,
             (None, None) => return Err(Error::from(ErrorKind::NotFound)),
         };
         let backed = page.backed();
@@ -1771,14 +1810,22 @@ impl Vault {
     /// envelope took half as long again: each piece waits for the device
     /// where the cached pieces go to it together.
     fn write_envelope(&self, mem: &OsFile, disk: &Disk, key: &Key, sync: bool) -> Result<u64> {
-        self.write_envelope_at(mem, &disk.name(), key, sync)
+        self.write_envelope_at(mem, &disk.name(), disk, key, sync)
     }
 
-    /// `write_envelope` under a name of the caller's choosing. One that is
-    /// not synced here rides the next sync of the store's data file where
-    /// the store is kept in one (`File::ride`), which is nothing for a file
-    /// of the directory's.
-    fn write_envelope_at(&self, mem: &OsFile, name: &str, key: &Key, sync: bool) -> Result<u64> {
+    /// `write_envelope` under a name of the caller's choosing, the envelope
+    /// still `disk`'s, bound to its kind and token. One that is not synced
+    /// here rides the next sync of the store's data file where the store is
+    /// kept in one (`File::ride`), which is nothing for a file of the
+    /// directory's.
+    fn write_envelope_at(
+        &self,
+        mem: &OsFile,
+        name: &str,
+        disk: &Disk,
+        key: &Key,
+        sync: bool,
+    ) -> Result<u64> {
         let aead = (self.data)(&key.0);
         let len = mem.metadata()?.len();
         // Under a key of the file's own, which has no name of the caller's.
@@ -1804,13 +1851,20 @@ impl Vault {
             at: 0,
             hint: sync,
         };
+        let ctx = disk.context();
         if len == 0 {
-            crypt::encrypt(&crate::bytes::SliceBytes(&[]), &mut out, &*aead, &opts)?;
+            crypt::encrypt_for(
+                &crate::bytes::SliceBytes(&[]),
+                &mut out,
+                &*aead,
+                &opts,
+                &ctx,
+            )?;
         } else {
             // SAFETY: a mapping of a memory file the store owns, whose
             // writer has finished with it.
             let src = MmapBytes::from_map(unsafe { memmap2::Mmap::map(mem)? });
-            crypt::encrypt(&src, &mut out, &*aead, &opts)?;
+            crypt::encrypt_for(&src, &mut out, &*aead, &opts, &ctx)?;
         }
         let out = out.file;
         if sync {
@@ -1887,7 +1941,8 @@ impl Vault {
                 Some(p)
             }
             None if keep => {
-                let p = Paged::adopt(&self.pager, mem, mem.metadata()?.len(), name)?;
+                let len = mem.metadata()?.len();
+                let p = Paged::adopt(&self.pager, mem, len, &label(name, Some(disk)))?;
                 give(&p)?;
                 Counts::add(&self.counts.adopted, 1);
                 Some(p)
@@ -2162,7 +2217,7 @@ impl Vault {
         let keep = !cold && self.keeps(&mem);
         let name = zdisk.name();
         let tmp = format!("{name}{ENVELOPE_TMP}");
-        self.write_envelope_at(&mem, &tmp, &key, sync)?;
+        self.write_envelope_at(&mem, &tmp, &zdisk, &key, sync)?;
         if cold {
             if let Ok(f) = self.env_open(&tmp) {
                 // Written back, waited for by range, which asks for no
@@ -2501,19 +2556,23 @@ impl Vault {
 
     // -- the log -------------------------------------------------------
 
-    /// The cipher of a log file begun now, and the header bytes that hold
-    /// its key: a key drawn for the file and wrapped under the store's.
-    pub(crate) fn log_begin(&self, id: u64) -> Result<(LogCipher, [u8; WRAPPED])> {
+    /// The cipher of a log file begun now as of `kind`, and the header
+    /// bytes that hold its key: a key drawn for the file and wrapped under
+    /// the store's, bound to the file's id and its kind.
+    pub(crate) fn log_begin(&self, id: u64, kind: u8) -> Result<(LogCipher, [u8; WRAPPED])> {
         let key = Key::draw()?;
-        let wrapped = self.wrap(&log_aad(id), &key)?;
-        Ok((LogCipher::new((self.data)(&key.0), id)?, wrapped))
+        let wrapped = self.wrap(&log_aad(id, kind), &key)?;
+        Ok((LogCipher::new((self.data)(&key.0), id, key)?, wrapped))
     }
 
-    /// The cipher of a log file from the wrapped key in its header, or
-    /// nothing where that is not this store's key for this file.
-    pub(crate) fn log_resume(&self, id: u64, wrapped: &[u8]) -> Option<LogCipher> {
-        let key = self.unwrap(&log_aad(id), wrapped)?;
-        LogCipher::new((self.data)(&key.0), id).ok()
+    /// The cipher of a log file from the wrapped key in its header, where
+    /// it is this store's key for this file wrapped as of one of `kinds`;
+    /// nothing where it is not.
+    pub(crate) fn log_resume(&self, id: u64, kinds: &[u8], wrapped: &[u8]) -> Option<LogCipher> {
+        let key = kinds
+            .iter()
+            .find_map(|&kind| self.unwrap(&log_aad(id, kind), wrapped))?;
+        LogCipher::new((self.data)(&key.0), id, key).ok()
     }
 }
 
@@ -2582,10 +2641,13 @@ fn slot_aad(seq: u64) -> [u8; 16] {
     a
 }
 
-fn log_aad(id: u64) -> [u8; 12] {
-    let mut a = [0u8; 12];
+/// What a log file's wrapped key is bound to: the file's id, and the kind
+/// its header says, which decides what a gap at the file's start means.
+fn log_aad(id: u64, kind: u8) -> [u8; 13] {
+    let mut a = [0u8; 13];
     a[..4].copy_from_slice(b"log\0");
-    a[4..].copy_from_slice(&id.to_le_bytes());
+    a[4..12].copy_from_slice(&id.to_le_bytes());
+    a[12] = kind;
     a
 }
 
@@ -2599,15 +2661,26 @@ pub(crate) struct LogCipher {
     aead: Box<DynAead>,
     id: u64,
     nonces: Nonces,
+    /// The file's key, for its header to be written again as of another
+    /// kind (`rewrap`).
+    key: Key,
 }
 
 impl LogCipher {
-    fn new(aead: Box<DynAead>, id: u64) -> Result<LogCipher> {
+    fn new(aead: Box<DynAead>, id: u64, key: Key) -> Result<LogCipher> {
         Ok(LogCipher {
             aead,
             id,
             nonces: Nonces::new()?,
+            key,
         })
+    }
+
+    /// The file's key wrapped again under `v`'s, as of `kind`: the header
+    /// bytes after the kind byte, for a header whose kind changes to one
+    /// that says less than the kind it was wrapped as.
+    pub(crate) fn rewrap(&self, v: &Vault, kind: u8) -> Result<[u8; WRAPPED]> {
+        v.wrap(&log_aad(self.id, kind), &self.key)
     }
 
     /// What a record's tag covers beside its bytes: the file, where in it
@@ -3913,6 +3986,37 @@ pub(crate) fn on_device(path: impl AsRef<Path>) -> bool {
     }
 }
 
+/// The name a message of the store's gives the file `name` of the store at
+/// `dir`: in the clear its own, and under a cipher its label (`label`),
+/// since the engine's names carry keys.
+pub(crate) fn shown(dir: impl AsRef<Path>, name: &str) -> String {
+    match under(dir.as_ref()) {
+        Some(v) => label(name, lock(&v.files).get(name).and_then(|e| e.disk.as_ref())),
+        None => name.to_string(),
+    }
+}
+
+/// What the cache and the store's messages call the engine's file `name`,
+/// whose envelope is `disk` where it has one. The engine's names carry
+/// keys -- a partition's are its fences, sixteen bytes of two keys, which
+/// a store under a cipher keeps out of its directory -- and a message is
+/// written to whatever logs it. So the label is the name's first field and
+/// its extension, which say what kind of file it is (the cache's counts of
+/// what it gave back by kind, `pager::Paged`'s test of a form file),
+/// around the envelope's name in the directory, which says nothing the
+/// directory does not.
+fn label(name: &str, disk: Option<&Disk>) -> String {
+    let field = name.split('-').next().unwrap_or_default();
+    let ext = name
+        .rfind('.')
+        .filter(|&i| !name[i..].contains('-'))
+        .map_or("", |i| &name[i..]);
+    match disk {
+        Some(d) => format!("{field}-{}{ext}", d.name()),
+        None => format!("{field}-unwritten{ext}"),
+    }
+}
+
 /// Whether the store at `dir`, under a cipher, holds any segment's
 /// envelope; never for a store in the clear.
 pub(crate) fn holds_envelopes(dir: impl AsRef<Path>) -> Result<bool> {
@@ -5029,6 +5133,17 @@ pub(crate) mod tests {
             0,
             "the key's name is in the clear"
         );
+        // A store of the layout before this one is refused by its version,
+        // by name, and so is one of a layout to come.
+        for version in [1u32, 3] {
+            let mut old = good.clone();
+            old[8..12].copy_from_slice(&version.to_le_bytes());
+            let e = marker_key_id(&old).unwrap_err().to_string();
+            assert!(e.contains(&format!("of version {version}")), "{e}");
+            std::fs::write(real.join(MARKER), &old).unwrap();
+            let e = Vault::open(&real, &cipher(1)).err().unwrap().to_string();
+            assert!(e.contains(&format!("of version {version}")), "{e}");
+        }
     }
 
     /// The caller's key rotated: the store opens under the new one and no
@@ -5146,7 +5261,7 @@ pub(crate) mod tests {
         let real = dir("log");
         let held = Vault::create(&real, &cipher(1)).unwrap();
         let v = held.vault();
-        let (mut log, wrapped) = v.log_begin(4).unwrap();
+        let (mut log, wrapped) = v.log_begin(4, 4).unwrap();
         let batches: [&[u8]; 3] = [b"first batch", b"the second, longer batch", b"3"];
         let mut file = vec![0u8; 68];
         let mut rec = Vec::new();
@@ -5157,7 +5272,7 @@ pub(crate) mod tests {
             ends.push(file.len() as u64);
         }
         assert!(!holds(&file, b"second"));
-        let log = v.log_resume(4, &wrapped).unwrap();
+        let log = v.log_resume(4, &[4], &wrapped).unwrap();
         let mut plain = b"HEAD".to_vec();
         let got = log.open_records(&file, 68, &mut plain);
         assert_eq!(plain, b"HEADfirst batchthe second, longer batch3");
@@ -5188,8 +5303,9 @@ pub(crate) mod tests {
         moved.extend_from_slice(&file[ends[0] as usize..ends[1] as usize]);
         assert!(log.open_records(&moved, 68, &mut Vec::new()).is_empty());
         // Another file's cipher, and another file's wrapped key.
-        assert!(v.log_resume(5, &wrapped).is_none());
-        let (other, _) = v.log_begin(4).unwrap();
+        assert!(v.log_resume(5, &[4], &wrapped).is_none());
+        assert!(v.log_resume(4, &[5, 6], &wrapped).is_none(), "another kind");
+        let (other, _) = v.log_begin(4, 4).unwrap();
         assert!(other.open_records(&file, 68, &mut Vec::new()).is_empty());
         // Zeroes, as a file's unwritten tail reads, are not a record.
         let mut zeros = file.clone();

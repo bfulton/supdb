@@ -5150,7 +5150,7 @@ impl Wal {
         let Some(v) = path.parent().and_then(vault::under) else {
             return Ok((None, wal_header(kind).to_vec()));
         };
-        let (enc, wrapped) = v.log_begin(id)?;
+        let (enc, wrapped) = v.log_begin(id, kind)?;
         let mut head = Vec::with_capacity(WAL_SEALED_LEN);
         head.extend_from_slice(WAL_HEAD_SEALED);
         head.push(kind);
@@ -5163,6 +5163,13 @@ impl Wal {
     /// other sort. Nothing for a header a power loss tore before its first
     /// barrier, which is a log with nothing in it; an error for bytes that
     /// are not this store's log.
+    ///
+    /// The kind is held to the file's key, which is wrapped as of the kind
+    /// the header was written with: a header that says another is not this
+    /// store's log, but for one that says chained, which `chain` writes in
+    /// place over a loose kind, one byte, and which says more than any
+    /// other -- a gap at the file's start is a record lost -- so that
+    /// nobody gains by writing it.
     fn resume(v: &vault::Vault, id: u64, buf: &[u8]) -> Result<Option<(vault::LogCipher, u8)>> {
         let foreign =
             || err("not this store's log: the header is not a sealed log's, or was changed");
@@ -5174,8 +5181,12 @@ impl Wal {
             return Err(foreign());
         }
         let kind = wal_kind_named(WAL_HEAD_SEALED, buf).ok_or_else(foreign)?;
+        let kinds: &[u8] = match kind {
+            WAL_CHAINED => &[WAL_CHAINED, WAL_LOOSE, WAL_LOOSE_RUN],
+            _ => &[kind],
+        };
         let enc = v
-            .log_resume(id, &buf[WAL_MAGIC.len()..WAL_SEALED_LEN])
+            .log_resume(id, kinds, &buf[WAL_MAGIC.len()..WAL_SEALED_LEN])
             .ok_or_else(foreign)?;
         Ok(Some((enc, kind)))
     }
@@ -5907,14 +5918,27 @@ impl Wal {
     /// own, as `chain` rewrites it; it reaches the device no later than
     /// the first frame's sync, and a header that never does is a file with
     /// no frame the device holds either.
+    ///
+    /// Under a cipher the file's key is wrapped again as of the new kind
+    /// and written with it (`Wal::resume`): the header whole, as `begin`
+    /// wrote it, over a file that holds no frame yet.
     fn mark_loose_run(&mut self) -> Result<()> {
         debug_assert!(self.holds_no_frame(), "a header marked ahead of its frames");
         if self.after_run {
             return Ok(());
         }
+        let mut head = vec![WAL_LOOSE_RUN];
+        if let Some(enc) = &self.enc {
+            let v = self
+                .path
+                .parent()
+                .and_then(vault::under)
+                .ok_or_else(|| err("a sealed log of no store's"))?;
+            head.extend_from_slice(&enc.rewrap(&v, WAL_LOOSE_RUN)?);
+        }
         let mut f = vault::open_write(&self.path)?;
         f.seek(SeekFrom::Start(WAL_HEAD.len() as u64))?;
-        f.write_all(&[WAL_LOOSE_RUN])?;
+        f.write_all(&head)?;
         self.loose = true;
         self.after_run = true;
         Ok(())
@@ -11896,6 +11920,21 @@ impl Seg {
         Seg::open_full(dir, name, random, advise_ord, verify, false, facts)
     }
 
+    /// What an open of segment `name` that failed with `e` answers. Under
+    /// a cipher a chunk that failed its tag reads as bytes that are not
+    /// there, and the reader's complaint about what it then found is not
+    /// the cause: the cache's failure is answered first (`vault::check`),
+    /// and the segment is named by its label (`vault::shown`), since its
+    /// own name carries its fences.
+    #[cold]
+    #[inline(never)]
+    fn refused(dir: &Path, name: &str, e: std::io::Error) -> std::io::Error {
+        if let Err(failed) = vault::check(dir) {
+            return failed;
+        }
+        err(&format!("segment {}: {e}", vault::shown(dir, name)))
+    }
+
     fn open_full(
         dir: &Path,
         name: &str,
@@ -11910,7 +11949,8 @@ impl Seg {
             // store, not a missing file, and saying so is the difference
             // between a diagnosis and an ENOENT.
             err(&format!(
-                "the manifest names segment {name}, which is not in the store: {e}"
+                "the manifest names segment {}, which is not in the store: {e}",
+                vault::shown(dir, name)
             ))
         })?;
         let file_len = crate::bytes::Bytes::len(&src);
@@ -11922,7 +11962,7 @@ impl Seg {
                 ..Default::default()
             },
         )
-        .map_err(|e| err(&format!("segment {name}: {e}")))?;
+        .map_err(|e| Seg::refused(dir, name, e))?;
         if random {
             blob.advise_random();
         } else {
@@ -11943,8 +11983,8 @@ impl Seg {
             .payload_bytes()
             .unwrap_or(file_len / DATA_PER_FILE.1 * DATA_PER_FILE.0);
         let oname = Db::ord_name_for(name).ok_or_else(|| err("segment name is malformed"))?;
-        let (mut ord, ord_rebuilt) = Seg::open_ord(dir, name, &oname, &blob)
-            .map_err(|e| err(&format!("segment {name}: {e}")))?;
+        let (mut ord, ord_rebuilt) =
+            Seg::open_ord(dir, name, &oname, &blob).map_err(|e| Seg::refused(dir, name, e))?;
         // The common prefix, once, off the first key, so a seek's prefix
         // check reads no record.
         let mut key0_len = 0u32;
@@ -40224,8 +40264,9 @@ impl Db {
                 .find(|n| n.starts_with("par-") || n.starts_with("pcs-"))
             {
                 return Err(err(&format!(
-                    "refused: no manifest slot can be read, beside {n}, which only a \
-                     store with a manifest writes; nothing was removed"
+                    "refused: no manifest slot can be read, beside {}, which only a \
+                     store with a manifest writes; nothing was removed",
+                    vault::shown(dir, n)
                 )));
             }
             // A data file with anything in it is a store's whose manifest
@@ -40271,8 +40312,9 @@ impl Db {
         };
         if let Some(n) = live.iter().find(gone) {
             return Err(err(&format!(
-                "refused: the manifest slot {slot} names {n}, which is missing from the \
-                 directory; nothing was removed"
+                "refused: the manifest slot {slot} names {}, which is missing from the \
+                 directory; nothing was removed",
+                vault::shown(dir, n)
             )));
         }
         Ok(())
@@ -64441,5 +64483,81 @@ mod wal_frames {
         assert_eq!(replayed(&path, ends[1].0).unwrap().len(), 1);
         assert_eq!(w.pending.as_ptr(), at, "the buffer never reallocated");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod wal_sealed {
+    use super::*;
+
+    /// A sealed log's header as `Wal::begin` writes it, for id 7 and
+    /// `kind`, under the store `v`.
+    fn sealed_head(v: &vault::Vault, kind: u8) -> Vec<u8> {
+        let (_, wrapped) = v.log_begin(7, kind).unwrap();
+        let mut head = WAL_HEAD_SEALED.to_vec();
+        head.push(kind);
+        head.extend_from_slice(&wrapped);
+        head
+    }
+
+    /// The kind byte of a sealed log is the file's own: changed to say the
+    /// file before was left loose, which turns a gap at its start from a
+    /// record lost into where the log ends, the header is not this store's
+    /// log. Changed to chained, as `chain` changes it, it reads as chained;
+    /// and a header marked for a run (`mark_loose_run`) reads as that.
+    #[test]
+    fn a_sealed_logs_kind_is_held_to_its_key() {
+        let real = std::env::temp_dir().join(format!("supdb-next-walkind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&real);
+        std::fs::create_dir_all(&real).unwrap();
+        let held = vault::Vault::create(&real, &vault::tests::cipher(3)).unwrap();
+        let v = held.vault();
+        let head = sealed_head(v, WAL_CHAINED);
+        let (_, kind) = Wal::resume(v, 7, &head).unwrap().unwrap();
+        assert_eq!(kind, WAL_CHAINED, "the control");
+        for loose in [WAL_LOOSE, WAL_LOOSE_RUN] {
+            let mut bad = head.clone();
+            bad[WAL_HEAD_SEALED.len()] = loose;
+            assert!(
+                Wal::resume(v, 7, &bad).is_err(),
+                "a chained log read as of kind {loose}"
+            );
+        }
+        let loose = sealed_head(v, WAL_LOOSE);
+        assert_eq!(Wal::resume(v, 7, &loose).unwrap().unwrap().1, WAL_LOOSE);
+        let mut run = loose.clone();
+        run[WAL_HEAD_SEALED.len()] = WAL_LOOSE_RUN;
+        assert!(Wal::resume(v, 7, &run).is_err(), "loose read as a run's");
+        let mut chained = loose;
+        chained[WAL_HEAD_SEALED.len()] = WAL_CHAINED;
+        assert_eq!(
+            Wal::resume(v, 7, &chained).unwrap().unwrap().1,
+            WAL_CHAINED,
+            "a loose header chained in place"
+        );
+        // Another file's header, of any kind.
+        assert!(Wal::resume(v, 8, &head).is_err());
+        // A file marked for a run in place, as `mark_loose_run` writes it.
+        let path = held.dir().join("wal-00000007");
+        let mut w = Wal::create(&path, 7, WAL_CHAINED).unwrap();
+        w.mark_loose_run().unwrap();
+        drop(w);
+        let mut marked = Vec::new();
+        vault::open(&path)
+            .unwrap()
+            .read_to_end(&mut marked)
+            .unwrap();
+        assert_eq!(
+            Wal::resume(v, 7, &marked).unwrap().unwrap().1,
+            WAL_LOOSE_RUN
+        );
+        let mut back = marked;
+        back[WAL_HEAD_SEALED.len()] = WAL_LOOSE;
+        assert!(
+            Wal::resume(v, 7, &back).is_err(),
+            "a run's header read as loose"
+        );
+        drop(held);
+        let _ = std::fs::remove_dir_all(&real);
     }
 }

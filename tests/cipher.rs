@@ -2926,3 +2926,50 @@ fn a_refused_second_open_leaves_the_markers_temp_name_and_the_open_after_clears_
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A segment and the two files kept beside it are under one key, and each
+/// envelope is bound to its kind and its token: put under another's name,
+/// a file fails its first tag, where it would otherwise have been handed to
+/// a reader of the other kind to make what it could of. The ordered index
+/// in the segment's place, and the segment in its index's.
+#[test]
+fn a_file_in_another_kinds_place_fails_its_check() {
+    let _one = one_at_a_time();
+    let dir = scratch("kinds");
+    let opts = || common::files(under(5));
+    {
+        let mut db = Db::create(&dir, opts()).unwrap();
+        fill(&mut db, 6000);
+    }
+    let pristine = snapshot(&dir);
+    let fence: String = KEY_MARK.bytes().map(|b| format!("{b:02x}")).collect();
+    let ord = names(&dir)
+        .into_iter()
+        .find(|n| n.starts_with("x-") && n.ends_with(".o"))
+        .expect("an ordered index beside a segment");
+    let seg = ord.trim_end_matches(".o").to_string();
+    for (from, to) in [(&ord, &seg), (&seg, &ord)] {
+        restore(&dir, &pristine);
+        std::fs::copy(dir.join(from), dir.join(to)).unwrap();
+        let e = match Db::open(&dir, opts()) {
+            Err(e) => e.to_string(),
+            Ok(db) => {
+                let r = read_digest(&db).map(|_| ());
+                let c = db.cipher_counts().unwrap();
+                match r {
+                    Err(e) => format!("{e} ({c:?})"),
+                    Ok(()) => format!("read whole ({c:?})"),
+                }
+            }
+        };
+        assert!(
+            e.contains("failed its check"),
+            "{from} under {to}'s name: {e}"
+        );
+        // And the message names the file as the directory does, not by the
+        // engine's name for it, which carries its fences.
+        assert!(!e.contains(&fence), "a fence in the refusal: {e}");
+    }
+    restore(&dir, &pristine);
+    holds(&Db::open(&dir, opts()).unwrap(), 6000);
+}
