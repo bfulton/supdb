@@ -519,3 +519,17 @@ Sites 29, sound 27, early 2, fixed 2 (and all 29 on the one helper):
 | 19550 | `the_hot_raw_policy_releases_a_block_partition_beside_stride_files_and_never_a_stride_one` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
 | 19802 | `the_words_kept_for_stride_files_are_held_to_the_live_partitions` | sound: guarded by `form_files == n` as well |
 | 19875 | `a_stride_file_built_ahead_is_not_given_back_when_the_pick_moves` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
+
+## Round three's gate
+
+`sh scripts/check.sh test stride onefile lint lists` on `bab87a8a`:
+test, stride and onefile green (no `test result` with a failure), `lint`
+red by clippy's `redundant_closure` at the six waits that read the helper
+alone. `cb7cd148` hands them the helper itself; on it the whole zpages
+binary passed plain, `SUPDB_TEST_STRIDE=1` and `SUPDB_TEST_ONEFILE=1`
+(219 each), and `lint` was red again for macOS: the helper had been put
+between `codings`'s doc and `cfg` and the function, so `codings` lost its
+`cfg` and was dead off Linux. `3758f1b9` gives `codings` its doc and
+`cfg` back and `5499f6d9` gives the helper the Linux `cfg` its every
+caller has; on Linux both compile as at `cb7cd148`. On `5499f6d9`
+`sh scripts/check.sh lint lists`: "all checks passed: lint lists".
