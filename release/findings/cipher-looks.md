@@ -81,20 +81,28 @@ a thread the scheduler does not run while normal threads keep the cores.
 The test's allowance for an evictor off its core (`2dc6ff2`) does not
 cover this, and should not: the evictor was on its core, waiting.
 
-**Fix (`089a560`).** Under a cipher the builder keeps the readers'
-scheduling class; its I/O keeps the idle class, and a plain store's
-builder is as it was. Only this builder both takes a hold and the idle
+**Fix (`089a560`, placed in `0ffb136`).** Under a cipher the builder
+keeps the readers' scheduling class; its I/O keeps the idle class, and a
+plain store's builder is as it was. `089a560` decided it in
+`Maint::z_start` by the store's pager, which the wall between the forms
+and the cipher counts (`tests/source.rs`); `0ffb136` moves the choice
+into the build: `BuildPlan::idle_cpu`, taken by `zfile::build_file`'s arm
+that maps its segment itself, before the walk, and not by the kept arm
+(an unprivileged thread cannot leave the idle class, so the class is
+chosen before the walk and not undone after). Only this builder both takes a hold and the idle
 class: the merge-finish builds (`ZFinish::build`) never set it, and the
 warm thread (`z_warm`) is idle but reads no paged file (`warm_file`
 touches no page of a paged mapping).
 
 **Test.** `db::cipher_looks::a_form_build_under_a_cipher_keeps_the_readers_class`
-parks the builds at their start (`Db::hold_zpage_build`), after the thread
-has chosen its class, and reads each `supdb-zbuild` thread's policy from
+parks the builds before their rename (`Db::hold_zpage_rename`), past the
+walk and the class's choice, every partition built (`zpages_min_bytes`
+0), and reads each `supdb-zbuild` thread's policy from
 `/proc/self/task/*/stat`: `SCHED_IDLE` for a plain store's, which is the
-reading's premise, and not `SCHED_IDLE` under a cipher. Mutant (the
-cipher's exception taken out, `if io_ev.pager.is_none() || true`): red 3 of
-3, `a builder under a cipher in the idle class: [("32412", 5)]`.
+reading's premise, and not `SCHED_IDLE` under a cipher. Mutant at `089a560` (the cipher's exception taken out, `if
+io_ev.pager.is_none() || true`): red 3 of 3, `a builder under a cipher in
+the idle class: [("32412", 5)]`; at `0ffb136` (the kept arm taking the
+class too): red 3 of 3, `[("7002", 5)]`.
 
 **After.** The settle test beside four busy loops, 32 runs: 0 past the
 bound (7 of 32 before, six of them the bound). The longest wait any run's
@@ -186,9 +194,11 @@ An aside: at the wait `vault::under(&dir)` with the test's own `dir` is
 `None` (the engine's directory is `db.dir`), so the probe's first reading
 of the vault's entries came back empty; it reads `db.dir` since.
 
-**Fix (`3cb4bf7`).** `Vault::persist_form` finds the segment by its name
-or, where that name is gone, by the id and covered sequence its names
-share (`Vault::seg_disk`), which a promotion keeps and which the ordered
+**Fix (`3cb4bf7`, reshaped in `0ffb136`).** `Vault::persist_form` finds
+the segment by its name or, where that name is gone, by the id and
+covered sequence its names share (`Vault::standing_disk`, by
+`Db::ord_name_for`, which the vault already names for the ordered index;
+the wall's raise is declared in `scripts/raises.txt`), which a promotion keeps and which the ordered
 index's and form file's names are made of. A segment under no name of
 the store, retired, still takes no form file. The vault counts form files
 whose segment had left the name they were handed (`forms_renamed`). Cipher
