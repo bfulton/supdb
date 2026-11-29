@@ -28039,6 +28039,10 @@ struct Shared {
     /// Whether the store shares its live table on demand
     /// (`Options::shares`), resolved at the open.
     shares: bool,
+    /// What a scan the block cache did not serve asks of the store
+    /// (`merge_asks_of`), resolved at the open, so that a reader made at
+    /// every seal copies a byte rather than ask the options again (`cost`).
+    merge_asks: u8,
     /// The tables the writer has installed for the handles and the shared
     /// tables it has retired for its own (`Db::share`, `Db::unshare`), and
     /// the seals that chose the one writer's table for the next
@@ -47334,6 +47338,7 @@ impl Db {
             writer_pin: AtomicUsize::new(usize::MAX),
             share_idle: Default::default(),
             shares: opts.shares(),
+            merge_asks: merge_asks_of(&opts),
             share_counts: Default::default(),
             share_populated: AtomicU64::new(0),
             shared_write_hold_us: AtomicU64::new(0),
@@ -47448,10 +47453,11 @@ impl Db {
             .ok_or_else(|| err("reader table: the engine's slots are taken"))?;
         shared.writer_pin.store(writer_pin, AtomicOrdering::Release);
         let pin_slot = Some(writer_pin);
+        let merge_asks = shared.merge_asks;
         let r = Reader {
             shared,
             counted: false,
-            merge_asks: merge_asks_of(&opts),
+            merge_asks,
             understudy: false,
             looks: LOOKS_NONE,
             scan_ns: std::cell::Cell::new([0; 6]),
@@ -48818,6 +48824,7 @@ impl Db {
             writer_pin: AtomicUsize::new(usize::MAX),
             share_idle: Default::default(),
             shares: opts.shares(),
+            merge_asks: merge_asks_of(&opts),
             share_counts: Default::default(),
             share_populated: AtomicU64::new(0),
             shared_write_hold_us: AtomicU64::new(0),
@@ -48932,10 +48939,11 @@ impl Db {
             .ok_or_else(|| err("reader table: the engine's slots are taken"))?;
         shared.writer_pin.store(writer_pin, AtomicOrdering::Release);
         let pin_slot = Some(writer_pin);
+        let merge_asks = shared.merge_asks;
         let r = Reader {
             shared,
             counted: false,
-            merge_asks: merge_asks_of(&opts),
+            merge_asks,
             understudy: false,
             looks: LOOKS_NONE,
             scan_ns: std::cell::Cell::new([0; 6]),
@@ -53599,7 +53607,7 @@ impl Reader {
         Ok(Reader {
             shared: self.shared.clone(),
             counted: false,
-            merge_asks: merge_asks_of(&self.opts),
+            merge_asks: self.shared.merge_asks,
             understudy: false,
             looks: LOOKS_NONE,
             scan_ns: std::cell::Cell::new([0; 6]),
@@ -53657,7 +53665,7 @@ impl Reader {
             Reader {
                 shared: self.shared.clone(),
                 counted: false,
-                merge_asks: merge_asks_of(&self.opts),
+                merge_asks: self.shared.merge_asks,
                 understudy: false,
                 looks: LOOKS_NONE,
                 scan_ns: std::cell::Cell::new([0; 6]),
@@ -53736,7 +53744,7 @@ impl Reader {
         let r = Reader {
             shared: self.shared.clone(),
             counted,
-            merge_asks: merge_asks_of(&self.opts),
+            merge_asks: self.shared.merge_asks,
             understudy: false,
             looks: if rests {
                 LOOKS_READER_RESTS
@@ -58094,7 +58102,7 @@ impl Reader {
         Reader {
             shared: self.shared.clone(),
             counted: false,
-            merge_asks: merge_asks_of(&self.opts),
+            merge_asks: self.shared.merge_asks,
             understudy: true,
             looks: LOOKS_UNDERSTUDY,
             scan_ns: std::cell::Cell::new([0; 6]),
