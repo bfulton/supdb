@@ -7651,8 +7651,7 @@ fn a_partition_asked_for_or_released_raw_is_not_dropped_again() {
         db.zpage_counts()
     );
     assert!(
-        tick_until_built(&db, |c| c.attached >= c.partitions
-            && c.warms >= c.partitions),
+        tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
         "{what}: every file attached and warmed: {:?}",
         db.zpage_counts()
     );
@@ -8886,8 +8885,7 @@ fn a_lifted_hold_holds_nothing_and_the_builders_jobs_balance_at_rest() {
         db.zpage_counts()
     );
     assert!(
-        tick_until(&db, 400, |c| c.attached >= c.partitions
-            && c.warms >= c.partitions),
+        tick_until(&db, 400, |c| all_served(c) && c.warms >= c.partitions),
         "every file attached and warmed: {:?}",
         db.zpage_counts()
     );
@@ -11074,8 +11072,7 @@ fn a_raw_tail_pick_is_taken_back_once_the_store_grows_past_the_fill_share() {
         inject.set_budget(budget);
         inject.set_refault_rate(1_000_000.0);
         assert!(
-            tick_until(&db, 400, |c| c.sel_installs >= 1
-                && c.attached >= c.partitions),
+            tick_until(&db, 400, |c| c.sel_installs >= 1 && all_served(c)),
             "{what}: bought and installed: {:?}",
             db.zpage_counts()
         );
@@ -11113,8 +11110,7 @@ fn a_raw_tail_pick_is_taken_back_once_the_store_grows_past_the_fill_share() {
         db.flush().unwrap();
         db.settle().unwrap();
         assert!(
-            tick_until(&db, 400, |c| c.builds > built0
-                && c.attached >= c.partitions),
+            tick_until(&db, 400, |c| c.builds > built0 && all_served(c)),
             "{what}: the partitions after the writes attached: {:?}",
             db.zpage_counts()
         );
@@ -11192,8 +11188,7 @@ fn a_form_file_built_at_a_merges_finish_in_a_coding_taken_back_is_built_again() 
     inject.set_budget(records * 7 / 4);
     inject.set_refault_rate(1_000_000.0);
     assert!(
-        tick_until(&db, 400, |c| c.sel_installs >= 1
-            && c.attached >= c.partitions),
+        tick_until(&db, 400, |c| c.sel_installs >= 1 && all_served(c)),
         "bought and installed: {:?}",
         db.zpage_counts()
     );
@@ -11249,8 +11244,7 @@ fn a_form_file_built_at_a_merges_finish_in_a_coding_taken_back_is_built_again() 
     // the merge not yet attached, and with nothing given back yet. A settle
     // joins the finish builds and attaches nothing.
     assert!(
-        tick_until(&db, 400, |c| c.form_files + c.small_partitions
-            >= c.partitions
+        tick_until(&db, 400, |c| all_served(c)
             && codings(&db).iter().all(|&raw| !raw)),
         "every partition block-coded: {:?} {:?}",
         db.zpage_counts(),
@@ -11310,7 +11304,7 @@ fn a_form_file_built_ahead_in_the_coding_the_pick_refuses_is_built_again() {
         db.zpage_counts()
     );
     assert!(
-        tick_until(&db, 400, |c| c.attached >= n),
+        tick_until(&db, 400, all_served),
         "every partition attached: {:?}",
         db.zpage_counts()
     );
@@ -11430,7 +11424,7 @@ fn an_attach_of_form_files_built_ahead_is_bought_on_the_prediction() {
             assert!(bought, "{what}: installed with no read: {c:?}");
             assert_eq!(c.census_reads, 0, "{what}: nothing read: {c:?}");
             assert!(
-                tick_until(&db, 400, |c| c.attached >= n),
+                tick_until(&db, 400, all_served),
                 "{what}: every partition attached: {:?}",
                 db.zpage_counts()
             );
@@ -11530,7 +11524,7 @@ fn a_buy_before_the_crossing_makes_the_crossing() {
             db.zpage_counts()
         );
         assert!(
-            tick_until(&db, 400, |c| c.attached >= n),
+            tick_until(&db, 400, all_served),
             "{what}: every partition attached: {:?}",
             db.zpage_counts()
         );
@@ -11647,7 +11641,7 @@ fn the_reading_at_the_crossing_comes_from_the_files_on_disk() {
             c.sel_steps - before.sel_steps
         );
         assert!(
-            tick_until(&db, 400, |c| c.attached >= n),
+            tick_until(&db, 400, all_served),
             "{what}: every partition attached: {:?}",
             db.zpage_counts()
         );
@@ -12185,6 +12179,20 @@ fn keys_of_partition(db: &Db, model: &Model, i: usize) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// Every live partition served by a form file installed now
+/// (`ZCounts::form_files`), those under the floor apart
+/// (`ZCounts::small_partitions`): the one reading of "every partition
+/// attached" a wait takes. Never the attaches made (`ZCounts::attached`),
+/// a count of every attach the store has made, which keeps one for each
+/// partition a merge has since retired and each file the hot-raw policy
+/// has since released, and so reads every partition served while some are
+/// not: seven attaches over six partitions, a merge's two outputs not yet
+/// attached, ended a wait before their file was given back.
+#[cfg(target_os = "linux")]
+fn all_served(c: &supdb::db::ZCounts) -> bool {
+    c.form_files + c.small_partitions >= c.partitions
+}
+
 /// Each partition's coding by key order, from its form file.
 #[cfg(target_os = "linux")]
 fn codings(db: &Db) -> Vec<bool> {
@@ -12331,8 +12339,7 @@ fn the_controller_serves_the_hottest_partition_raw_within_the_budget() {
             db.zpage_counts()
         );
         assert!(
-            tick_until_built(&db, |c| c.attached >= c.partitions
-                && c.warms >= c.partitions),
+            tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
             "{what}: every file attached and warmed: {:?}",
             db.zpage_counts()
         );
@@ -12600,8 +12607,7 @@ fn scans_after_a_quiet_stretch_have_the_cold_form_files_asked_for() {
             db.zpage_counts()
         );
         assert!(
-            tick_until_built(&db, |c| c.attached >= c.partitions
-                && c.warms >= c.partitions),
+            tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
             "{what}: every file attached and warmed: {:?}",
             db.zpage_counts()
         );
@@ -13135,8 +13141,7 @@ fn a_rewarm_due_beside_a_merge_in_flight_waits_for_its_landing() {
             db.zpage_counts()
         );
         assert!(
-            tick_until_built(&db, |c| c.attached >= c.partitions
-                && c.warms >= c.partitions),
+            tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
             "{what}: every file attached and warmed: {:?}",
             db.zpage_counts()
         );
@@ -13248,8 +13253,7 @@ fn a_rewarm_is_asked_for_at_the_turn_after_the_scan_and_not_the_step() {
             db.zpage_counts()
         );
         assert!(
-            tick_until(&db, 400, |c| c.attached >= c.partitions
-                && c.warms >= c.partitions),
+            tick_until(&db, 400, |c| all_served(c) && c.warms >= c.partitions),
             "{what}: every file attached and warmed: {:?}",
             db.zpage_counts()
         );
@@ -13344,8 +13348,7 @@ fn the_hot_raw_policy_rates_a_partitions_skew_over_the_windows_looks() {
             db.zpage_counts()
         );
         assert!(
-            tick_until_built(&db, |c| c.attached >= c.partitions
-                && c.warms >= c.partitions),
+            tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
             "{what}: every file attached and warmed: {:?}",
             db.zpage_counts()
         );
@@ -13440,8 +13443,7 @@ fn the_hot_raw_policy_reads_a_burst_over_its_window() {
         db.zpage_counts()
     );
     assert!(
-        tick_until_built(&db, |c| c.attached >= c.partitions
-            && c.warms >= c.partitions),
+        tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
         "{what}: every file attached and warmed: {:?}",
         db.zpage_counts()
     );
@@ -13519,8 +13521,7 @@ fn a_raw_partitions_scans_count_the_groups_a_form_walk_would_open() {
         db.zpage_counts()
     );
     assert!(
-        tick_until_built(&db, |c| c.attached >= c.partitions
-            && c.warms >= c.partitions),
+        tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
         "every file attached and warmed: {:?}",
         db.zpage_counts()
     );
@@ -13607,8 +13608,7 @@ fn a_raw_partition_read_under_the_median_stays_raw_until_the_fill() {
         db.zpage_counts()
     );
     assert!(
-        tick_until_built(&db, |c| c.attached >= c.partitions
-            && c.warms >= c.partitions),
+        tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
         "{what}: every file attached and warmed: {:?}",
         db.zpage_counts()
     );
@@ -13705,8 +13705,7 @@ fn the_hot_raw_policy_holds_its_skew_bar_where_the_candidate_fits_the_room() {
         db.zpage_counts()
     );
     assert!(
-        tick_until_built(&db, |c| c.attached >= c.partitions
-            && c.warms >= c.partitions),
+        tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
         "{what}: every file attached and warmed: {:?}",
         db.zpage_counts()
     );
@@ -13785,8 +13784,7 @@ fn the_hot_raw_fill_releases_partitions_read_alike_into_the_room_and_gives_them_
             db.zpage_counts()
         );
         assert!(
-            tick_until_built(&db, |c| c.attached >= c.partitions
-                && c.warms >= c.partitions),
+            tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
             "{what}: every file attached and warmed: {:?}",
             db.zpage_counts()
         );
@@ -13976,8 +13974,7 @@ fn the_hot_raw_policy_releases_into_the_groups_unused_memory_where_the_line_woul
             db.zpage_counts()
         );
         assert!(
-            tick_until_built(&db, |c| c.attached >= c.partitions
-                && c.warms >= c.partitions),
+            tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
             "{what}: every file attached and warmed: {:?}",
             db.zpage_counts()
         );
@@ -16317,7 +16314,7 @@ fn a_stride_file_built_ahead_is_trusted_at_its_late_attach_where_its_read_back_r
             db.zpage_counts()
         );
         assert!(
-            tick_until(&db, 400, |c| c.attached >= n && c.form_files == n),
+            tick_until(&db, 400, |c| all_served(c) && c.form_files == n),
             "{what}: every partition attached: {:?}",
             db.zpage_counts()
         );
@@ -16719,7 +16716,7 @@ fn a_build_ahead_in_flight_across_a_promotion_is_the_one_build_of_its_form_file(
     );
     let n = c.partitions;
     assert!(
-        tick_until(&db, 400, |c| c.attached >= n && c.form_files == n),
+        tick_until(&db, 400, |c| all_served(c) && c.form_files == n),
         "{what}: every partition attached: {:?}",
         db.zpage_counts()
     );
@@ -16772,7 +16769,7 @@ fn a_build_ahead_bought_while_in_flight_is_trusted_at_once_where_its_read_back_r
     db.hold_zpage_rename(false);
     let n = held.partitions;
     assert!(
-        tick_until_built(&db, |c| c.attached >= n && c.form_files == n),
+        tick_until_built(&db, |c| all_served(c) && c.form_files == n),
         "{what}: every partition attached: {:?}",
         db.zpage_counts()
     );
@@ -17743,8 +17740,7 @@ fn convert_store_with(
         );
     }
     assert!(
-        tick_until_built(&db, |c| c.attached >= c.partitions
-            && c.warms >= c.partitions),
+        tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
         "{name}: every file attached and warmed: {:?}",
         db.zpage_counts()
     );
@@ -17860,7 +17856,7 @@ fn a_run_with_gaps_waits_for_a_reader_and_is_converted_at_no_rent_where_it_fits(
             );
         }
         assert!(
-            tick_until(&db, 400, |c| c.attached >= c.partitions),
+            tick_until(&db, 400, all_served),
             "{what}: every file attached: {:?}",
             db.zpage_counts()
         );
@@ -19552,8 +19548,7 @@ fn the_hot_raw_policy_releases_a_block_partition_beside_stride_files_and_never_a
             db.zpage_counts()
         );
         assert!(
-            tick_until_built(&db, |c| c.attached >= c.partitions
-                && c.warms >= c.partitions),
+            tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
             "{what}: every file attached and warmed: {:?}",
             db.zpage_counts()
         );
@@ -19805,8 +19800,7 @@ fn the_words_kept_for_stride_files_are_held_to_the_live_partitions() {
         db.zpage_counts()
     );
     assert!(
-        tick_until(&db, 400, |c| c.attached >= n as u64
-            && c.form_files == n as u64),
+        tick_until(&db, 400, |c| all_served(c) && c.form_files == n as u64),
         "{what}: every partition attached: {:?}",
         db.zpage_counts()
     );
@@ -19879,7 +19873,7 @@ fn a_stride_file_built_ahead_is_not_given_back_when_the_pick_moves() {
         db.zpage_counts()
     );
     assert!(
-        tick_until(&db, 400, |c| c.attached >= n),
+        tick_until(&db, 400, all_served),
         "{what}: every partition attached: {:?}",
         db.zpage_counts()
     );
