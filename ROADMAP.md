@@ -386,6 +386,14 @@ a tenth behind its comparator or behind a shape the engine already reaches.
 
 ## Low priority
 
+- [ ] **A read under a cipher that cannot answer without its check.** A
+  chunk that fails its tag is remembered by the store's cache, and a read
+  asks the cache as it ends (`Pager::check`) and answers the failure in
+  place of what it read. Each read path asks because it was written to.
+  Wanted (the owner, 2026-11-29): the asking made by the type a read
+  answers through, so that a path which does not ask does not compile.
+  Done when no read path names the check itself, and `cost` reads no
+  instruction more a read.
 - [ ] **A failed sync of a store in one file's table is looked at again.**
   After the segment work's sync of the data file through the table's
   description fails, its look does not ask again until something new
