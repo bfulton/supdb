@@ -7901,3 +7901,308 @@ fn a_writers_key_made_elsewhere_fails() {
     let e = writer_keys_check(&twice).expect_err("two keys in the open");
     assert!(e.contains("Db::open makes 2 keys, not one"), "{e}");
 }
+
+// ---------------------------------------------- a read's end under a cipher --
+//
+// In a store under a cipher a chunk that fails its tag reads as bytes that
+// are not there, which to the index is a key that is not there, and the
+// cache remembers the failure (`pager::Pager::check`). A read's answer is
+// replaced by it where the read ends (`Reader::end_slow`, which
+// `Entered::finish` reaches). Each read ends there because it was written
+// to: the type that would stop a read that does not from compiling is
+// ROADMAP.md's ("A read under a cipher that cannot answer without its
+// check"). Until it is there, the source's text is held to this:
+//
+// - the functions of `Reader` that read a key's records for a caller's
+//   answer are `RECORD_READS`, and a call of one from a function that is
+//   not one of them is followed, in that function, by a read's end;
+// - a `pub fn` of the engine that hands records to a caller's callback
+//   names a read's end, or is on `READS_THROUGH` with the read it reads
+//   through;
+// - the ends are what they are taken for: `Reader::end_slow` asks the
+//   cache's check, and `Entered::finish` goes to it.
+//
+// What it cannot see: a read written with none of the listed functions,
+// one that walks the segments itself and hands nothing to a callback, and
+// whether the answer returned is the one the end gave back.
+
+/// The functions of `Reader` that read a key's records from the store's
+/// sources for a caller's answer: the point read's, the scan's and the
+/// count's. Each is a fn of `src/db.rs` by this name, once.
+const RECORD_READS: &[&str] = &[
+    "read_all_in",
+    "read_shared_records",
+    "read_below",
+    "read_lone",
+    "read_placed",
+    "read_layers",
+    "read_sources",
+    "scan_in",
+    "count_in",
+];
+
+/// A caller of a record read whose end is the read's own, with the words
+/// of the read that say so: `Reader::read_all` returns through its guard,
+/// four instructions a read of a store in the clear fewer, and
+/// `read_all_in` sends a handle of a store under a cipher to
+/// `read_all_paged` at its start, which ends in `end_slow`.
+const READS_SENT: &[(&str, &str, &[&str])] = &[(
+    "Reader::read_all",
+    "read_all_in",
+    &["ATTN_PAGED", "return self.read_all_paged("],
+)];
+
+/// A `pub fn` that hands records to a callback and reads them through
+/// another read, by the call it makes.
+const READS_THROUGH: &[(&str, &str)] = &[("Txn::read_all", "self.db.read_all(")];
+
+/// Where `name` is called in `flat`: the word, then `(` or a turbofish,
+/// and no `fn` before it.
+fn calls_of(flat: &str, name: &str) -> bool {
+    let s: Vec<char> = flat.chars().collect();
+    words(&s).into_iter().any(|(at, w)| {
+        if w != name {
+            return false;
+        }
+        let k = skip_ws(&s, at + w.chars().count());
+        let called = s.get(k) == Some(&'(') || starts(&s, k, "::<");
+        called && word_before(&s, back_ws(&s, at)).as_deref() != Some("fn")
+    })
+}
+
+fn read_ends_check(db_rs: &str) -> Result<(), String> {
+    let lines = lex::regions(db_rs);
+    let mut bad = Vec::new();
+    // A scope's function: a nested fn's lines are its outer fn's.
+    let outer = |scope: &str| scope.split('>').next().unwrap().to_string();
+    let live: Vec<(usize, &lex::Line, String)> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| !l.test)
+        .map(|(i, l)| (i, l, outer(&l.scope)))
+        .collect();
+    let has = |scope: &str, what: &str| {
+        live.iter()
+            .any(|(_, l, s)| s == scope && l.flat.contains(what))
+    };
+    // The guards a function binds (`let g = self.enter();`), and whether a
+    // read's end stands at or after line `from` of `scope`.
+    let ends_after = |scope: &str, from: usize| {
+        let guards: Vec<String> = live
+            .iter()
+            .filter(|(_, _, s)| s == scope)
+            .filter_map(|(_, l, _)| {
+                let t = l.flat.trim();
+                let g = t.strip_prefix("let ")?.strip_suffix(" = self.enter();")?;
+                g.chars().all(is_word).then(|| g.to_string())
+            })
+            .collect();
+        live.iter().any(|(i, l, s)| {
+            s == scope
+                && *i >= from
+                && (l.flat.contains(".end_slow(")
+                    || guards
+                        .iter()
+                        .any(|g| l.flat.contains(&format!("{g}.finish("))))
+        })
+    };
+    for name in RECORD_READS {
+        let defs = live
+            .iter()
+            .filter(|(_, l, _)| {
+                let s: Vec<char> = l.flat.chars().collect();
+                words(&s).into_iter().any(|(at, w)| {
+                    w == *name && word_before(&s, back_ws(&s, at)).as_deref() == Some("fn")
+                })
+            })
+            .count();
+        if defs != 1 {
+            bad.push(format!(
+                "{name}: {defs} fns of this name in src/db.rs, not one: RECORD_READS names the tree's"
+            ));
+        }
+    }
+    for (i, l, scope) in &live {
+        for read in RECORD_READS {
+            if !calls_of(&l.flat, read) {
+                continue;
+            }
+            let f = scope.rsplit("::").next().unwrap();
+            if RECORD_READS.contains(&f) {
+                continue;
+            }
+            if let Some((_, _, words)) = READS_SENT
+                .iter()
+                .find(|(caller, callee, _)| caller == scope && callee == read)
+            {
+                for w in *words {
+                    if !has(&format!("Reader::{read}"), w) {
+                        bad.push(format!(
+                            "{scope} leaves its end to {read}, which no longer says `{w}`"
+                        ));
+                    }
+                }
+                continue;
+            }
+            if !ends_after(scope, *i) {
+                bad.push(format!(
+                    "{scope}: line {} calls {read} and no read's end follows it",
+                    i + 1
+                ));
+            }
+        }
+    }
+    // A `pub fn` whose signature hands records to a caller's callback.
+    let mut k = 0;
+    while k < live.len() {
+        let (i, l, _) = &live[k];
+        let t = l.flat.trim_start();
+        let is_pub_fn = ["pub fn ", "pub const fn ", "pub unsafe fn "]
+            .iter()
+            .any(|p| t.starts_with(p));
+        if !is_pub_fn {
+            k += 1;
+            continue;
+        }
+        // The signature, to the line that opens the body or ends the item.
+        let mut sig = String::new();
+        let mut end = k;
+        loop {
+            let f = live[end].1.flat.trim_end();
+            sig.push_str(f);
+            if f.ends_with('{') || f.ends_with(';') || end + 1 == live.len() {
+                break;
+            }
+            end += 1;
+        }
+        k = end + 1;
+        if !sig.contains("FnMut(&[u8]") {
+            continue;
+        }
+        let scope = outer(&live[end].1.scope);
+        if READS_SENT.iter().any(|(caller, ..)| *caller == scope) {
+            continue;
+        }
+        if let Some((_, through)) = READS_THROUGH.iter().find(|(s, _)| *s == scope) {
+            if !has(&scope, through) {
+                bad.push(format!(
+                    "{scope} is listed as reading through `{through}` and does not call it"
+                ));
+            }
+            continue;
+        }
+        if !ends_after(&scope, *i) {
+            bad.push(format!(
+                "{scope}: a pub fn that hands records to a callback and names no read's end"
+            ));
+        }
+    }
+    for (scope, _) in READS_THROUGH {
+        if !live.iter().any(|(_, _, s)| s == scope) {
+            bad.push(format!("{scope} is on READS_THROUGH and not in src/db.rs"));
+        }
+    }
+    if !has("Reader::end_slow", ".check()") {
+        bad.push("Reader::end_slow does not ask the cache's check".to_string());
+    }
+    if !has("Entered::finish", ".end_slow(") {
+        bad.push("Entered::finish does not go to Reader::end_slow".to_string());
+    }
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(bad.join("\n"))
+    }
+}
+
+#[test]
+fn every_read_of_the_stores_records_ends_in_the_caches_check() {
+    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    if let Err(e) = read_ends_check(&text) {
+        panic!(
+            "{e}\nIn a store under a cipher a read's answer goes through the read's end \
+             (`Reader::end_slow`), which answers the failure a file of the store met."
+        );
+    }
+}
+
+/// The check's red inputs: each read with its end taken away, the
+/// read-modify-write's among them, which answered over a chunk that failed
+/// its tag before it had one; the end that no longer asks the cache; the
+/// point read that no longer sends a store under a cipher to its own
+/// read; a new read that hands records to a callback and ends nowhere;
+/// and a listed read the tree no longer has.
+#[test]
+fn a_read_that_does_not_end_in_the_caches_check_fails() {
+    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    let swaps: &[(&str, &str, &str)] = &[
+        (
+            "                            self.end_slow(read)\n",
+            "                            read\n",
+            "Reader::rmw: line ",
+        ),
+        (
+            "        let r = self.scan_in(from, limit, f);\n        entered.finish(r)\n",
+            "        let r = self.scan_in(from, limit, f);\n        drop(entered);\n        r\n",
+            "Reader::scan: line ",
+        ),
+        (
+            "        let r = self.count_in(key);\n        entered.finish(r)\n",
+            "        let r = self.count_in(key);\n        drop(entered);\n        r\n",
+            "Reader::count: line ",
+        ),
+        (
+            "        let r = self.read_all_in::<F, true>(key, f);\n        self.end_slow(r)\n",
+            "        self.read_all_in::<F, true>(key, f)\n",
+            "Reader::read_all_paged: line ",
+        ),
+        (
+            "            Some(p) => p.check().and(r),\n            None => r,\n        }\n    }\n\n    /// The slow half of the outermost operation's end",
+            "            Some(_) => r,\n            None => r,\n        }\n    }\n\n    /// The slow half of the outermost operation's end",
+            "Reader::end_slow does not ask the cache's check",
+        ),
+        (
+            "                    return self.read_all_paged(key, f);\n",
+            "                    self.begin_slow(false);\n",
+            "Reader::read_all leaves its end to read_all_in, which no longer says `return self.read_all_paged(`",
+        ),
+        (
+            "    fn read_sources<F: FnMut(&[u8])>(",
+            "    fn read_the_sources<F: FnMut(&[u8])>(",
+            "read_sources: 0 fns of this name",
+        ),
+    ];
+    for (from, to, says) in swaps {
+        assert_eq!(
+            text.matches(from).count(),
+            1,
+            "the red input's anchor: {from}"
+        );
+        let e = read_ends_check(&text.replacen(from, to, 1)).expect_err(says);
+        assert!(e.contains(says), "{says}: {e}");
+    }
+    let at = "    pub fn scan<F: FnMut(&[u8], &[u8])>(&self, from: &[u8], limit: usize, f: F) -> Result<usize> {\n";
+    assert_eq!(text.matches(at).count(), 1, "the red input's anchor");
+    let new = "    pub fn read_first<F: FnMut(&[u8])>(&self, key: &[u8], mut f: F) -> Result<u64> {\n        \
+               let _e = self.enter();\n        let st = self.state();\n        \
+               self.read_sources(st, key, |v| f(v))\n    }\n\n";
+    let e = read_ends_check(&text.replacen(at, &format!("{new}{at}"), 1))
+        .expect_err("a read that ends nowhere");
+    assert!(
+        e.contains("Reader::read_first: line ") && e.contains("calls read_sources"),
+        "{e}"
+    );
+    assert!(
+        e.contains("Reader::read_first: a pub fn that hands records to a callback"),
+        "{e}"
+    );
+    // One that walks the store itself, by none of the listed reads.
+    let walks = "    pub fn read_newest<F: FnMut(&[u8])>(&self, key: &[u8], mut f: F) -> Result<u64> {\n        \
+                 let _e = self.enter();\n        let _ = (key, &mut f);\n        Ok(0)\n    }\n\n";
+    let e = read_ends_check(&text.replacen(at, &format!("{walks}{at}"), 1))
+        .expect_err("a read by no listed function");
+    assert!(
+        e.contains("Reader::read_newest: a pub fn that hands records to a callback"),
+        "{e}"
+    );
+}

@@ -1131,6 +1131,87 @@ fn a_poisoned_store_answers_every_operation(tag: &str, sync: supdb::SyncPolicy) 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A handle's read-modify-write of a key the shared table does not hold
+/// reads it below the table, from the store's files, and a chunk of them
+/// that fails its tag reads as bytes that are not there: the call answers
+/// the failure, as a read does, and not that it read a key holding
+/// nothing. A byte changed at each of many places in each envelope, the
+/// store opened where it opens, its live table shared, and every key read
+/// and put through a handle: each call hands over the key's value or
+/// answers the failure, and one at least of the changed bytes is met by a
+/// call.
+#[test]
+fn a_handles_read_modify_write_answers_the_failure_its_read_met() {
+    let n = 700u32;
+    let opts = || Options {
+        sync: supdb::SyncPolicy::Explicit,
+        held_frames: false,
+        share_on_write: true,
+        ..tiny(7)
+    };
+    let dir = scratch("rmw-poison");
+    {
+        let mut db = Db::create(&dir, opts()).unwrap();
+        for i in 0..n {
+            db.put(&k(i), &v(i, 0));
+            if i % 50 == 49 {
+                db.commit().unwrap();
+            }
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        db.close().unwrap();
+    }
+    let pristine = snapshot(&dir);
+    let (mut met, mut opened) = (0, 0);
+    for (name, bytes) in &pristine {
+        if !name.starts_with("x-") && name != "store.one" {
+            continue;
+        }
+        let head = if name == "store.one" { 1usize << 20 } else { 0 };
+        let stride = (bytes.len().saturating_sub(head) / 40).max(1);
+        for at in (head..bytes.len()).step_by(stride) {
+            restore(&dir, &pristine);
+            let mut bad = bytes.clone();
+            bad[at] ^= 1;
+            std::fs::write(dir.join(name), &bad).unwrap();
+            let Ok(mut db) = Db::open(&dir, opts()) else {
+                continue;
+            };
+            opened += 1;
+            let r = db.reader().unwrap();
+            // The one writer's table refuses a handle's write and asks,
+            // and the commit after it installs a shared one.
+            let asked = r.rmw(&k(0), b"asks", vf(&mut |_| ()));
+            if asked.is_err() || db.commit().is_err() || !db.live_shared() {
+                continue;
+            }
+            for i in 0..n {
+                let mut read = Vec::new();
+                match r.rmw(&k(i), b"put over it", vf(&mut |x| read.push(x.to_vec()))) {
+                    Err(e) => {
+                        assert!(e.to_string().contains("did not read"), "{name}, {at}: {e}");
+                        met += 1;
+                        break;
+                    }
+                    Ok(done) => assert!(
+                        done && read == [v(i, 0)],
+                        "{name}, byte {at}: a handle's read-modify-write of key {i} answered \
+                         Ok({done}) having read {} values",
+                        read.len()
+                    ),
+                }
+            }
+        }
+    }
+    assert!(
+        met > 0,
+        "no changed byte was met by a read-modify-write, of {opened} opens"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The log cut at any byte, as a power loss cuts it, opens: as the commits
 /// whose records are whole before the cut, each a state the store
 /// acknowledged, later for a later cut, and the whole store for the whole

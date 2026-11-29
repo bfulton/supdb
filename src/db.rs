@@ -25799,7 +25799,20 @@ impl Reader {
                         self.lean_fell.set(true);
                         self.rmw_below.set(self.rmw_below.get() + 1);
                         self.read_begin();
-                        self.read_below(st, key, true, pre, &mut f)?;
+                        let read = self.read_below(st, key, true, pre, &mut f);
+                        // The read ends here, its answer in hand, and the
+                        // put comes after it: in a store under a cipher
+                        // the answer is the failure a file of the store
+                        // met while it was read (`end_slow`), at any
+                        // depth, and nothing is put over a key whose
+                        // values did not read. Behind the handle's byte,
+                        // which a store in the clear has zero in.
+                        let read = if self.attn & ATTN_PAGED != 0 {
+                            self.end_slow(read)
+                        } else {
+                            read
+                        };
+                        read?;
                         // The put into the table the probe found the key
                         // absent from, with the hash taken for it, as a
                         // handle's put lays it down past its lean probe.
