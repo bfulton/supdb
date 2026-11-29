@@ -4375,7 +4375,10 @@ mod tests {
 
     /// Threads reading at random under a budget a tenth of the file, each
     /// holding for a read: every read is the plaintext, whatever the
-    /// evictor did between.
+    /// evictor did between. Each waits first where the cache is far past
+    /// its budget, as a caller's read does: readers that never wait take
+    /// back every unit an evictor off its core for a millisecond has
+    /// marked, and the cache gives nothing back.
     #[test]
     fn threads_read_the_plaintext_while_the_cache_turns_over() {
         let dir = scratch("threads");
@@ -4395,6 +4398,7 @@ mod tests {
                         s ^= s << 17;
                         let off = (s % (bytes.len() as u64 - 9000)) as usize;
                         let len = 1 + (s >> 40) as usize % 9000;
+                        pager.breathe_swamped();
                         let _h = pager.hold();
                         let got = read(&p, off as u64, len).expect("a read");
                         assert_eq!(got, &bytes[off..off + len], "at {off}+{len}");
