@@ -1091,15 +1091,23 @@ begin on now is the store read through by the arm's own reads, the read
 pass's count, outside the clock and before each family (`run::rewarm`),
 which is what FASTER's mixes always began on; the held arm's C read
 1.25-1.33x and FASTER's 1.02-1.11x with it, alternated in both orders, the
-cells before it 0.91-1.13x (DESIGN.md, the pass an arm skips). The lag
-bursts were priced the same way and kept out: the held arm's bursts read
-the same with the read-through and FASTER's a half to two thirds faster,
-so there the step would have been a condition of its own. The threaded
-mixes needed none, their store loaded fresh before them for every arm. The
+cells before it 0.91-1.13x (DESIGN.md, the pass an arm skips). The rule
+that places it is the skipping arm's: the step brings every arm to the
+state that arm already begins the phase in and changes nothing about how
+that arm is measured, counted by that arm's own cells with and without it.
+FASTER's mixes read 0.84-1.19x of themselves in eight pairs beside its
+control's 0.94-1.13x, and its lag bursts 1.09-1.69x, faster in all eight,
+so the families are read through and the bursts are not. The threaded
+mixes' store is loaded fresh for every arm, and a sibling's pairing still
+read our threaded cells a fifth higher without the scan passes, which the
+step does not claim. And the order the step picks is a choice of shape: on
+a store both arms meet cold FASTER's first touches lead ours, 142-163 ns
+against 158-204, and the text beside the definition says so. The
 rules: a pass an arm cannot run makes the pass after it a different
 machine for that arm, so every timed phase whose predecessor differs by arm
-is listed and priced for the step, and a step goes where a cell moves
-with it and no further; a step that makes the machine one state is the
+is listed and priced for the step; the step is placed by a rule stated
+before the cells are read, held to the skipping arm's own cells, never by
+which arm a cell favours; a step that makes the machine one state is the
 arm's own work where the state is the arm's own memory, since a buffer of
 no store's leaves what the cache's policy keeps; and a cell whose two
 pass lists disagree is read by the instruction that took the difference

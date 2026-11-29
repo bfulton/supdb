@@ -135,22 +135,47 @@ reached by the arm's own reads, so no replacement policy of the cache
 can keep it from a scanning arm; a sweep of a buffer twice the
 last-level cache, the first form of the step, read once a line at a
 time, did not displace what the reads before had reused, and the C after
-the threaded scans waited on its slot table as before. The lag bursts
-are not read through: a scanning arm's bursts read the same with or
-without it and FASTER's a half to two thirds faster after one, a
-condition the step would add and not one it takes away. The threaded
-mixes run on a store of their own, which every arm loads before them,
-so their predecessor is the same for every arm already. Priced by
-alternated runs with and without it at a hundred thousand keys, both
-orders, two rounds, the cells before the first read-through as the
-control, 0.91-1.13x of themselves (`SUPDB_REWARM=none` against
+the threaded scans waited on its slot table as before.
+
+The rule that places the step: it brings every arm to the state the arm
+that skips the pass already begins the phase in, and changes nothing about
+how that arm is measured, so the skipping arm's own cells are its count.
+Priced by alternated runs with and without it at a hundred thousand keys,
+both orders, four rounds, eight pairs, the read-through asked at every
+place where a predecessor differs (`SUPDB_REWARM=none` against
 `SUPDB_REWARM=mixes,scrambled,lag`, `bench ab --arms
-supdb-heldnoframes,faster --size 100000 --reps 30`): the scanning arm's
-first C read 1.25-1.33x and its scrambled C 1.22-1.40x, FASTER's 1.02-1.11x
-and 0.96-1.16x, the scanning arm's B, D and scrambled B 1.03-1.22x, and
-the rest of both families within the control's spread. The first row with the
-read-through is a definition step for the mixes, banked on its controls
-(`bench/CLAUDE.md`, the pass an arm skips).
+supdb-heldnoframes,faster --size 100000 --reps 30`, at `cdf0f3c`), with
+the cells before the first read-through as the control. FASTER's control
+read 0.94-1.13x of itself, and every one of its mixes in both families
+0.84-1.19x, its C 0.84-1.11x and its scrambled C 0.93-1.16x around a
+median of 1.01 and 1.04: inside the control, so the step leaves its mixes
+as it measured them. Its lag bursts read 1.09-1.69x, faster in all eight
+pairs: there the step would change what FASTER's bursts are, and by the
+rule they are not read through. The scanning arm's bursts read the same
+either way. The scanning arm's cells before it read 0.91-1.10x, and its
+first C 1.18-1.36x, its scrambled C 1.22-1.48x and its B and scrambled B
+1.00-1.22x with it, the rest of both families within its control. The
+threaded mixes run on a store every arm loads fresh right before them, and
+are not read through; a pairing at three hundred thousand keys still read
+the scanning arm's threaded cells a fifth higher with the scan passes left
+out, so what the scans leave reaches those cells by something other than
+the store's lines, and the step does not claim them.
+
+C on a store read through is the state FASTER's arm always ran it in, and
+the row's C is that cell. It is not the only shape C has. On a store both
+arms meet cold the order is the other way: the probe of first touches,
+one round a process with both arms' stores in it (`POINT_OPS_CHURN_MB=400
+point_ops faster,supdb-heldnoframes 100000 1 zipf-plain 1`, at `6fe2512`,
+five processes, three threads walking 400 MB each of no store's ten times
+before the reads), read FASTER's first-touch gets at 142-163 ns and the
+held arm's at 158-204 in four of five processes, where without the churn
+they read 94-128 and 78-107. Cold, the held arm's get pays more dependent
+misses than FASTER's to reach its record; which of them was not profiled
+cold, where after the threaded scans the profile put the held arm's excess
+on the slot table's load. That cold cell is one the engine loses, and
+`ROADMAP.md` says so. The first row with the read-through is a definition
+step for the mixes, banked on its controls (`bench/CLAUDE.md`, the pass an
+arm skips).
 
 A bounded row (`ooc`, below) carries two floors more, the seek floors,
 and five counts beside every timed phase of every arm. The counts are
