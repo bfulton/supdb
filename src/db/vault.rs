@@ -149,8 +149,8 @@
 //! file like any other being written, so its commits go to the log as
 //! well, sealed as any commit's are, and the file gets its envelope once
 //! the run closes. A file a writer has mapped for itself
-//! ([`open_mapped`]) is held in memory for as long as the mapping stands
-//! ([`Mapped`]): its envelope is written where the file is finished, and
+//! (`open_mapped`) is held in memory for as long as the mapping stands
+//! (`Mapped`): its envelope is written where the file is finished, and
 //! the cache takes the file over, to give its pages back, only once the
 //! last such mapping has gone.
 

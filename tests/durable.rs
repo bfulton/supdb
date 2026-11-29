@@ -2766,7 +2766,7 @@ fn a_run_closed_over_a_failed_write(tag: &str, opts: Options, fails: Fails) {
     if always && matches!(fails, Fails::Head) {
         // The run's next commit writes the head and the stream behind it
         // and syncs them, and the stream's blocks the file then holds are
-        // given up to it (`Options::direct_recycle`): read back through the
+        // given up to it: read back through the
         // file, at the offset the stream landed at.
         db.append(b"b0000000", b"v");
         db.commit()
@@ -8183,12 +8183,11 @@ fn a_publish_after_a_drains_owed_slot_never_overwrites_the_last_durable_slot_und
     a_publish_after_an_owed_slot("cipher", under_cipher());
 }
 
-/// The arms that write the slots another way: a drain that waits for its
-/// slot's fdatasync (`flush_waits_manifest`), and a seal's slot written
+/// The arms that write the slots another way: a seal's slot written
 /// pending at its readable landing and synced by the helper beside its
-/// fsync (`manifest_pending`), after which the slot the helper made
-/// durable is the one the next publish keeps off. And the drain that
-/// fsyncs the log first (`drain_syncs_wal`), which changes nothing here.
+/// fsync (`manifest_pending`), plain and under a cipher, after which the
+/// slot the helper made durable is the one the next publish keeps off;
+/// and the seal's publish made inline (`publish_in_background` off).
 #[test]
 fn every_arm_that_writes_a_slot_keeps_the_last_durable_one() {
     a_publish_after_a_slot(
@@ -12341,7 +12340,7 @@ fn a_runs_owed_batch_written_again_whose_log_sync_fails_leaves_the_run_unsynced(
 /// table's frames no sync covered and that table's seal held between its
 /// phases (`hold_seal_durable`), so no manifest names its segment: the
 /// flush that closes the run syncs the run's records on the writer's
-/// thread (`Options::close_presync`) and the run's seal job would sync the
+/// thread and the run's seal job would sync the
 /// whole file on its own, neither ordered behind the log. A power cut that
 /// keeps what the presync covered -- the records on the file when the run
 /// closed -- and the log as its own syncs left it loses the log's older

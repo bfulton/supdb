@@ -262,7 +262,7 @@ pub(super) struct ZScan {
     /// (`Options::zpages_bulk_ahead`).
     pub aheads: u64,
     /// The entries the walk took by stepping the fence, and the groups it
-    /// opened without asking the memo again (`Options::zpages_bulk_steps`).
+    /// opened without asking the memo again.
     pub stepped: u64,
     pub absent: u64,
     /// Whether the walk's first entry was the one the handle's last seek
@@ -524,7 +524,7 @@ fn coded_record_to<F: FnMut(&[u8], &[u8])>(
 /// covered partition made inside the walk makes a buffer of its own, as a
 /// callback's nested read does.
 /// The bytes of the next entry's page a cursor asks for at the last group
-/// of a page (`Options::zpages_group_ahead`): the header, the directory and
+/// of a page: the header, the directory and
 /// the start of the first group, sixteen lines.
 const ZGROUP_AHEAD: usize = 1024;
 
@@ -822,7 +822,7 @@ impl<'a> ZCursor<'a> {
         }
         self.page = entry.page as usize;
         self.gidx = j;
-        // A walk's first touch of a group (`Options::zpages_scan_admit`):
+        // A walk's first touch of a group:
         // decoded into this cursor's own buffer, nothing put in the memo,
         // which takes a group at its second touch while the first's tag
         // stands (`Memo::admit`), as it does for a point read's. A scan
@@ -1401,7 +1401,7 @@ impl<'a> ZCursor<'a> {
     }
 
     /// The bulk walk from the position, for the overlay walk
-    /// (`Reader::scan_partitions` under `Options::zpages_walk_cursor`):
+    /// (`Reader::scan_partitions`):
     /// every record from here handed to `f` as `ZFile::scan_at` hands
     /// them, until `limit` records have been, or the key under the cursor
     /// is not below `until`, or the partition ends; the cursor stands at
@@ -1443,7 +1443,7 @@ impl<'a> ZCursor<'a> {
     /// unsealed key with the scan's limit still ahead. A group the run
     /// ends in is decoded as far as the run and those records reach, which
     /// for every group but the scan's last is the whole of it, in one call
-    /// (`Options::zpages_walk_part`). The first shape wanted the run alone,
+    /// (`ZMemo::scans`). The first shape wanted the run alone,
     /// and a scan's groups were begun in part at every such cut and taken
     /// on at the next run: 1.2 groups a scan begun in part in the scrambled
     /// E mix at ten million keys, at three quarters of their bytes.
@@ -2602,10 +2602,10 @@ pub(super) struct PointCounts {
     /// (`Options::zpages_point_keys`).
     pub(super) key_hits: u64,
     /// Groups a walk decoded into its cursor's own buffer, each a decode
-    /// the memo would have taken (`Options::zpages_scan_admit`).
+    /// the memo would have taken.
     pub(super) owned: u64,
-    /// Of those, groups a walk decoded only as far as it read
-    /// (`Options::zpages_walk_part`), the bytes those decodes wrote, and
+    /// Of those, groups a walk decoded only as far as it read, the bytes
+    /// those decodes wrote, and
     /// the bytes the groups hold.
     pub(super) walk_parts: u64,
     pub(super) walk_part_bytes: u64,
@@ -3025,15 +3025,14 @@ pub(super) struct ZMemo {
     /// searched before the filter is (`Options::zpages_filter_ahead`).
     filter_ahead: bool,
     /// A walk's first touch of a group is decoded into the cursor's own
-    /// buffer and the memo takes it at its second
-    /// (`Options::zpages_scan_admit`).
+    /// buffer and the memo takes it at its second.
     scan_admit: bool,
     /// A walk's own decode of a group it wants less than the whole of goes
-    /// only as far as the walk reads (`Options::zpages_walk_part`).
+    /// only as far as the walk reads.
     walk_part: bool,
     /// The bulk walk's (`ZFile::scan_at`) first touch of a group is decoded
     /// into the thread's buffer and the memo takes it at its second, the
-    /// cursor's rule (`Options::zpages_bulk_admit`); and it asks for the
+    /// cursor's rule; and it asks for the
     /// next group's lines at each open (`Options::zpages_bulk_ahead`).
     bulk_admit: bool,
     bulk_ahead: bool,
@@ -3041,7 +3040,7 @@ pub(super) struct ZMemo {
     /// well as for the next page's head (`Options::zpages_bulk_ahead_within`).
     bulk_within: bool,
     /// The bulk walk steps the fence to the next entry where it ran to the
-    /// end of one, and asks the memo once a group (`Options::zpages_bulk_steps`).
+    /// end of one, and asks the memo once a group.
     bulk_steps: bool,
     /// A cursor at the end of a fence entry's records takes the entry after
     /// it where the rank is its first, and searches the fence by rank only
@@ -3052,7 +3051,7 @@ pub(super) struct ZMemo {
     stride_direct: bool,
     /// The form file and the fence entry this handle's last seek found
     /// (`ZFile::seek`), which a scan's walk starts in: under
-    /// `Options::zpages_bulk_steps` the walk takes it where it covers the
+    /// `bulk_steps` the walk takes it where it covers the
     /// rank it starts at, and searches the fence otherwise.
     seek_at: Cell<Option<(u64, usize)>>,
     /// What a stride file counted since the last take (`StrideCounts`),
@@ -3110,7 +3109,7 @@ impl ZMemo {
         self
     }
 
-    /// The memo with a walk's admission set (`Options::zpages_scan_admit`),
+    /// The memo with a walk's admission and partial decode set,
     /// as `point` sets the point reads' options.
     pub(super) fn scans(mut self, admit: bool, part: bool) -> ZMemo {
         self.scan_admit = admit;
@@ -3119,7 +3118,7 @@ impl ZMemo {
     }
 
     /// The memo with the bulk walk's two options set
-    /// (`Options::zpages_bulk_admit`, `Options::zpages_bulk_ahead`); a memo
+    /// (its admission, `Options::zpages_bulk_ahead`); a memo
     /// made without it has them off, the shape before them.
     pub(super) fn bulk(mut self, admit: bool, ahead: bool) -> ZMemo {
         self.bulk_admit = admit;
@@ -3134,8 +3133,7 @@ impl ZMemo {
         self
     }
 
-    /// The memo with the bulk walk's fence steps and single memo ask set
-    /// (`Options::zpages_bulk_steps`).
+    /// The memo with the bulk walk's fence steps and single memo ask set.
     pub(super) fn bulk_steps(mut self, steps: bool) -> ZMemo {
         self.bulk_steps = steps;
         self
@@ -3585,13 +3583,12 @@ pub(super) struct ZFile {
     /// checked, the shape before.
     trusted: bool,
     /// A raw-tail coded group read where it lies, record by record, by the
-    /// cursor (`Options::zpages_inplace_walk`; `Group::Coded`), instead of
+    /// cursor (`Group::Coded`), instead of
     /// decoded whole into the buffer.
     pub(super) inplace: bool,
     /// Whether the cursor holds a page's view across its groups and asks
-    /// the memo before any view (`Options::zpages_cursor_view`), and
-    /// whether it asks for the next group's lines at an open
-    /// (`Options::zpages_group_ahead`, `ZCursor::ask_group_ahead`).
+    /// the memo before any view, and whether it asks for the next group's
+    /// lines at an open (`ZCursor::ask_group_ahead`).
     pub(super) cursor_view: bool,
     pub(super) group_ahead: bool,
     /// Whether a decode asks for the line of the memo entry its put will
@@ -4280,7 +4277,7 @@ impl ZFile {
                 // a count every reader thread bumps at every such decode
                 // is a line they all write, and the threaded scan pass
                 // read a tenth slower for it once a walk's first touches
-                // were its own (`Options::zpages_scan_admit`).
+                // were its own.
                 memo.count_owned();
             } else {
                 // The entry this decode's put will displace, its line asked for
@@ -4867,7 +4864,7 @@ impl ZFile {
         // The key of a record read in place, assembled (`Opened::Coded`).
         let mut key: Vec<u8> = Vec::new();
         // The entry after the one the walk ran to the end of, under
-        // `Options::zpages_bulk_steps`: the next entry's first rank is the
+        // `bulk_steps`: the next entry's first rank is the
         // rank the walk stands at, so the fence is stepped and not searched.
         // The walk's first entry is the one this handle's last seek found
         // where it is this file's: a scan seeks its start and then walks
@@ -4947,7 +4944,7 @@ impl ZFile {
             // opened once and walked to its end, the limit or the entry's
             // end.
             while out.seen < limit && rank < end {
-                // The walk's first touch of a group (`Options::zpages_bulk_admit`):
+                // The walk's first touch of a group:
                 // decoded into the thread's buffer, which the walk below
                 // reads before the next open overwrites it, and put nowhere;
                 // the memo takes a group at its second touch while the
@@ -4964,7 +4961,7 @@ impl ZFile {
                         held || memo.admit(self.id, entry.page, index)
                     });
                 // Found absent just now: the open asks the memo nothing
-                // more for it (`Options::zpages_bulk_steps`).
+                // more for it.
                 let absent = memo.bulk_steps && memo.bulk_admit && self.memo && !held;
                 if absent {
                     out.absent += 1;
@@ -5735,8 +5732,8 @@ impl ZFile {
     /// The body and coding this form file holds, as its attach read it: the
     /// stride body, or the block body whose sampled groups are record-coded
     /// (`ZFile::coded`, the coding the selector's raw-tail pick names) or
-    /// not. A record coding with compressed tails, which only
-    /// `Options::zpages_record_coding` makes, reads as `RawTails` here, as
+    /// not. A record coding with compressed tails, which the store's
+    /// builds never make, reads as `RawTails` here, as
     /// `coded` has it: the attach reads the record flag and not the tails.
     pub(super) fn kind(&self) -> FileCoding {
         if self.is_stride() {
@@ -6482,7 +6479,7 @@ pub(super) struct ZEvents {
     /// The sampler's estimate of the form's bytes over the partitions it
     /// counted, at its last reading (`Sample::w_z` summed).
     pub sample_w_z: AtomicU64,
-    /// Where the selector chooses the coding (`Options::zpages_coding_auto`):
+    /// Where the selector chooses the coding (`zselect::choose_coding`):
     /// the raw-tail form's bytes at the same reading, the codings chosen
     /// (block, then raw tails) and the builds started under the raw tails.
     pub sample_w_z_raw: AtomicU64,
@@ -7293,7 +7290,7 @@ pub(super) struct BuildPlan {
     /// and the walk's page faults fetch the device's readahead and no more.
     pub ahead: usize,
     /// The decoded bytes a page's groups are cut at
-    /// (`Options::zpages_group_bytes`, `FillScratch::group_bytes`); zero is
+    /// (`zpages::ZGROUP_BYTES`, `FillScratch::group_bytes`); zero is
     /// one group a page.
     pub group_bytes: usize,
     /// The coding of the groups that compress (`FillScratch::coding`):
@@ -11872,7 +11869,7 @@ mod tests {
         assert_eq!(memo.take_point(), PointCounts::default());
     }
 
-    /// A walk's admission (`Options::zpages_scan_admit`): a cursor's first
+    /// A walk's admission (`ZMemo::scans`): a cursor's first
     /// touch of a group is decoded into its own buffer and counted the
     /// walk's own, its second is the memo's, and its third a hit; every
     /// walk reads every key in order. Off, every open is the memo's.
@@ -12037,7 +12034,7 @@ mod tests {
         assert_eq!(keys, want, "three of the first group, then the second's");
     }
 
-    /// A walk's partial decode (`Options::zpages_walk_part`): a walk that
+    /// A walk's partial decode (`ZMemo::scans`): a walk that
     /// wants fewer records of a group than it holds begins the group's
     /// decode and takes it only as far as it reads, and every read after --
     /// another run, a step, the key and the values under the position, a
@@ -14143,7 +14140,7 @@ mod tests {
             let limits = [0usize, 1, 2, 3, 5, 17, 56, 57, 58, 114, 1000, usize::MAX];
             // The walk under each of its shapes: the memo taking every
             // decode, the first touch the walk's own, and the fence stepped
-            // with the memo asked once (`Options::zpages_bulk_steps`), with
+            // with the memo asked once, with
             // the first touch the walk's own and without.
             let memos = [
                 ("memo", ZMemo::new()),

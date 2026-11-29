@@ -1,14 +1,11 @@
 //! The engine: a WAL, a memtable, and immutable segments.
 //!
-//! `docs/engine.md` is the design brief and every load-bearing decision
-//! here cites a measurement. A durable commit is one framed append and one
-//! fdatasync and nothing else, because that shape was measured at 1,191,125
-//! ops/s with all engine work removed, and the engine this replaced ran
-//! 5.85x below it on per-point work this design deletes. Sealed segments are
-//! the format `Blob` reads, so everything measured about that read path
-//! carries over, browser reader included. There is no checkpoint: sealing is
-//! off the commit path, and a store killed before its first seal opens from
-//! the WAL alone, which is the brief's P-E.
+//! `docs/engine.md` is the design brief, and every load-bearing decision
+//! here cites a measurement there. A durable commit is one framed append
+//! to the log and one fdatasync. Sealed segments are the format `Blob`
+//! reads, the browser's reader included. Sealing is off the commit path,
+//! and a store killed before its first seal opens from the log alone.
+//! `Db::checkpoint` makes a store of its own from the store as of the call.
 //!
 //! A batch commits atomically behind a commit frame and `Txn` builds one.
 //! Deletes are tombstones that the merge collects. Segments are compacted
@@ -18,13 +15,18 @@
 //! keys-sized global router tried lost to routing by range, which is why the
 //! routing is by range and not by key.
 //!
-//! Crash discipline, in order, so every window is survivable:
-//! commit = WAL append + fdatasync (the batch is durable or its tail frame
-//! fails its CRC and replay stops before it); seal = write the segment to a
-//! temp name, fsync it, rename into place, fsync the directory, then reset
-//! the WAL -- a crash between any two of those leaves either a WAL that
-//! replays the whole memtable or a complete renamed segment plus a WAL
-//! whose sealed prefix is skipped by sequence number.
+//! Crash discipline, in order, so every window is survivable. A commit is
+//! a log append and one fdatasync where the policy syncs (`SyncPolicy`):
+//! the batch is durable whole, or its frame fails its check and replay
+//! stops before it. A seal writes its segment under a temp name, renames
+//! it into place and publishes it to readers, then fsyncs it, and only
+//! then writes the manifest slot that names it; no manifest is written
+//! while a seal's segments are published and unsynced, and seals land in
+//! the order they were handed. The log is kept across seals and rotates
+//! by size; a log file is retired once a durable manifest covers every
+//! record in it. A crash between any two steps leaves a segment the
+//! manifest does not name, swept at open, beside a log that replays it,
+//! and replay skips what the manifest covers by sequence number.
 
 use std::cell::UnsafeCell;
 use std::cmp::Ordering;
@@ -337,7 +339,7 @@ fn get_uvarint(buf: &[u8], p: &mut usize) -> Option<u64> {
 /// by other ways as well: the thread behind the run's writer fdatasyncs
 /// it once the file is `SegmentOptions::sync_ahead` long, the kernel
 /// writes back its pages, and a run that closes has its records synced by
-/// the flush that closes it (`Options::close_presync`) and its whole file
+/// the flush that closes it and its whole file
 /// by its seal. A crash that keeps such bytes and loses older frames of
 /// the log keeps none of them: a run's records take sequence numbers as
 /// frames do, its file says where it began and whether everything before
@@ -775,8 +777,8 @@ pub struct ZCounts {
     /// and the values read at it -- the block cache's reads of a stride
     /// partition,
     /// the merge path's walks over it beside the pieces, and the covered
-    /// walk of a scan over the partitions alone (`scan_partitions` under
-    /// `Options::zpages_walk_cursor`, its unsealed keys' emits among them),
+    /// walk of a scan over the partitions alone (`scan_partitions`, its
+    /// unsealed keys' emits among them),
     /// which are walks and not point reads, so counted apart from
     /// `stride_reads`.
     pub stride_reads: u64,
@@ -792,8 +794,7 @@ pub struct ZCounts {
     /// neither does a key below the partition's first key, which the fence
     /// answers.
     pub decodes: u64,
-    /// Groups a scan read in place, record by record, without a decode
-    /// (`Options::zpages_inplace_walk`).
+    /// Groups a scan read in place, record by record, without a decode.
     pub inplace_groups: u64,
     /// Reads and counts of a partition that went to the raw form because
     /// it had no form file in service: none attached yet, or declined, or
@@ -834,12 +835,11 @@ pub struct ZCounts {
     pub point_admits: u64,
     pub point_key_hits: u64,
     /// The groups walks decoded into their cursors' own buffers, each a
-    /// decode the memo would have taken (`Options::zpages_scan_admit`,
-    /// `Options::zpages_walk_owns_decodes`): counted on the handles'
-    /// lines, as the memo's hits are.
+    /// decode the memo would have taken: counted on the handles' lines, as
+    /// the memo's hits are.
     pub walk_owned: u64,
-    /// Of those, the groups a walk decoded only as far as it read
-    /// (`Options::zpages_walk_part`), the bytes those decodes wrote and
+    /// Of those, the groups a walk decoded only as far as it read, the
+    /// bytes those decodes wrote and
     /// the bytes the groups hold.
     pub walk_parts: u64,
     pub walk_part_bytes: u64,
@@ -847,10 +847,9 @@ pub struct ZCounts {
     /// Walks that asked for the pages after their first at once
     /// (`Options::zpages_scan_prefetch`).
     pub prefetches: u64,
-    /// The block path's cursor walks: the page views they built
-    /// (`Options::zpages_cursor_view` holds one across a page's groups)
-    /// and the groups whose lines they asked for ahead
-    /// (`Options::zpages_group_ahead`), with the bulk walk's asks
+    /// The block path's cursor walks: the page views they built (a cursor
+    /// holds one across a page's groups) and the groups whose lines they
+    /// asked for ahead, with the bulk walk's asks
     /// (`Options::zpages_bulk_ahead`).
     pub scan_views: u64,
     pub group_aheads: u64,
@@ -917,7 +916,7 @@ pub struct ZCounts {
     /// (`Options::zpages_land_pct`).
     pub ahead_cold: u64,
     /// Form files built ahead in the coding the controller's pick then
-    /// refused (`Options::zpages_coding_auto`), given back unattached and
+    /// refused (`zselect::choose_coding`), given back unattached and
     /// built again in the picked one.
     pub ahead_recoded: u64,
     /// Partitions built ahead under the budget whose records were dropped
@@ -1055,7 +1054,7 @@ pub struct ZCounts {
     /// The sampler's estimate of the form's bytes over the partitions it
     /// counted, at its last reading; `file_bytes` is what the build wrote.
     pub sample_w_z_bytes: u64,
-    /// Where the selector chooses the coding (`Options::zpages_coding_auto`):
+    /// Where the selector chooses the coding (`zselect::choose_coding`):
     /// the raw-tail form's bytes at the same reading, the codings chosen,
     /// and the builds started under the raw tails.
     pub sample_w_z_raw_bytes: u64,
@@ -1295,6 +1294,9 @@ pub enum Encryption {
 
 #[derive(Clone)]
 pub struct Options {
+    /// When a commit is made durable (`SyncPolicy`): `Always`, the default,
+    /// syncs the log at every commit; `EveryN` every `n` commits; and
+    /// `Explicit` only at a `sync`, a `flush` or the close.
     pub sync: SyncPolicy,
     /// How the store is kept under a key, if it is: in the clear, under
     /// the kernel's encryption of its directory, or under a cipher the
@@ -1302,13 +1304,10 @@ pub struct Options {
     /// the store's for its life: `Db::open` refuses a store that is not
     /// kept the way it is asked to open it.
     pub encryption: Encryption,
-    /// Memtable bytes that trigger a seal at the next commit. Sealing is off
-    /// the commit path in cost accounting but runs on the committing thread
-    /// in milestone 1; the brief's "Segment size" question owns this number.
-    ///
-    /// It is the floor: the seal grows with the store, to the store's size
-    /// over `4 * l0_trigger`, so a merge takes in at least a quarter of
-    /// what it rewrites and level-0 stays a few pieces a range.
+    /// Memtable bytes that seal it at the next commit, 32 MiB by default.
+    /// It is the floor: the seal grows with the store, to the store's size over
+    /// `4 * l0_trigger`, so a merge takes in at least a quarter of what it
+    /// rewrites and level 0 stays a few pieces a range.
     pub seal_bytes: usize,
     /// EXPERIMENT: the share of the store's bytes the memtable may reach
     /// before a commit seals, as a cap on `seal_threshold` rather than a
@@ -1352,29 +1351,22 @@ pub struct Options {
     /// the comparison arm.
     #[doc(hidden)]
     pub direct_ingest: bool,
-    /// SegmentOptions for the segment writer. Fixed to `redo_log: false, shards: 1`
-    /// regardless of what is passed, because a sealed segment is written
-    /// once and never reopened for writing, and a 4 MiB redo arena in a
-    /// write-once file is pure waste.
+    /// How the store writes its segments (`SegmentOptions`): the block size,
+    /// the checksums and the write piece a seal's and a merge's writers use.
     pub segment: SegmentOptions,
-    /// How many overlapping L0 segments to tolerate before a partitioning
-    /// merge. The brief's open "partitioned compaction policy" question in
-    /// one number; it was chosen by sweeping it.
+    /// How many overlapping level-0 segments a range takes before a
+    /// partitioning merge, 4 by default.
     pub l0_trigger: usize,
     /// The measurement instrument: false keeps every segment in the
     /// unrouted L0 fan, which is milestone 3's behaviour exactly.
     #[doc(hidden)]
     pub compact: bool,
-    /// Whether `flush` partitions what it sealed before returning.
-    ///
-    /// This is a read-for-write trade and it is a large one. Partitioning
-    /// makes every later read touch exactly one segment instead of paying
-    /// a Bloom check on each of several overlapping ones -- worth roughly
-    /// 1.4x on the canonical read comparison -- but it is a second full
-    /// pass over everything just sealed, inside whatever window the caller
-    /// is timing. A writer that is keeping up with ingest and reads later
-    /// wants it off, and the background compaction will get there on its
-    /// own schedule.
+    /// Whether `flush` partitions what it sealed before it returns, on by
+    /// default. Partitioning leaves every later read touching one segment
+    /// instead of a Bloom check on each of several overlapping ones, at the
+    /// price of a second pass over what was just sealed inside the flush. Off,
+    /// the flush promotes what it can by link and leaves the rest to the
+    /// background merges, which start once a range holds `l0_trigger` pieces.
     pub partition_on_flush: bool,
     /// Find the keys a merge writes by a k-way walk of the inputs' rank
     /// order (the default) rather than by collecting, sorting and probing
@@ -1441,11 +1433,12 @@ pub struct Options {
     /// the records alone: `supdb-cipherautoaheadflat`.
     #[doc(hidden)]
     pub merge_ahead_shares: bool,
-    /// I/O priority of the seal and merge threads.
+    /// The I/O class of the seal and merge threads: `Normal`, the default, or
+    /// `Idle`, the kernel's idle class (Linux only).
     pub background_io: BackgroundIo,
-    /// Have the segment writer fdatasync every this many bytes as it
-    /// streams blocks, so its dirty pages leave in slices rather than in
-    /// one flush at the end. Zero syncs at the end only.
+    /// The bytes a segment's writer streams between fdatasyncs, so its dirty
+    /// pages leave in slices rather than in one flush at the end. Zero, the
+    /// default, syncs at the end only.
     pub seal_sync_every: usize,
     /// Promote pieces instead of merging them when nothing needs merging:
     /// a range's pieces whose keys all lie above its partition's last key,
@@ -1498,15 +1491,12 @@ pub struct Options {
     /// default. `supdb-nocacheordread`.
     #[doc(hidden)]
     pub point_via_ord: bool,
-    /// The partitions' second form (`ZPages`). `Auto`, the default: the
-    /// controller builds and reads the form where the store's reads block
-    /// past the page cache and leaves it where they do not, and in memory
-    /// a read pays its hooks' loads and branches and nothing else. `Off`
-    /// is the raw form alone (`supdb-nozpages`): the read path pays one
-    /// load of this field and one branch not taken. `Always` is the arm
-    /// that prices the form (`supdb-nocachezpages`): a point read and a
-    /// count of a partition is answered from its form file, a scan of one
-    /// is not.
+    /// The partitions' second form (`ZPages`). `Auto`, the default: a
+    /// controller builds and reads the form where the store's reads block past
+    /// the page cache and leaves it where they do not, and in memory a read
+    /// pays its checks and nothing else. `Off` is the raw form alone. `Always`
+    /// builds the form for every partition: a point read and a count of a
+    /// partition are answered from its form file, a scan of one is not.
     pub zpages: ZPages,
     /// The record bytes below which `ZPages::Always` declines a partition
     /// and writes no file. A test's: it lowers the floor to build form files
@@ -1714,7 +1704,7 @@ pub struct Options {
     pub zpages_filter_ahead: bool,
     /// The bulk walk asks for the head of the next entry's page at the
     /// last group of a page it walks on past (`zfile::ZFile::ask_next_group`),
-    /// the cursor's ask (`zpages_group_ahead`) on the path the cursor's was
+    /// the cursor's ask (`zfile::ZCursor::ask_group_ahead`) on the path the cursor's was
     /// never given: the core's prefetcher streams a page's bytes and stops
     /// at its end. `supdb-zbulknoahead` asks for nothing, the shape before.
     #[doc(hidden)]
@@ -1729,7 +1719,7 @@ pub struct Options {
     pub zpages_bulk_ahead_within: bool,
     /// EXPERIMENT: the block path's cursor over a form file
     /// (`zfile::ZCursor`) steps the fence to the next entry where its walk
-    /// ran off the end of one, as the bulk walk does (`zpages_bulk_steps`):
+    /// ran off the end of one, as the bulk walk does:
     /// the cursor's `next_group` at a page's last record placed itself by
     /// the rank, a binary search over the fence's first ranks at every page
     /// a walk crossed. The bulk walk serves a partition with nothing
@@ -2189,49 +2179,29 @@ pub struct Options {
     /// reads.
     #[doc(hidden)]
     pub seal_idle: bool,
-    /// Runs of values up to this many bytes are stored inline in the index
-    /// record rather than in a block, so a point read of such a key touches
-    /// the hash slot and the record and nothing else. Zero disables.
+    /// Runs of values up to this many bytes, 256 by default, are stored
+    /// inline in the index record rather than in a block, so a point read of
+    /// such a key touches the hash slot and the record and nothing else. Zero
+    /// stores every value in a block.
     pub inline_bytes: usize,
-    /// Target bytes per partition: how many partitions the first
-    /// partitioning cuts, and how many keys one holds before a merge splits
-    /// it. `None` uses `seal_bytes`, the coupling under which smaller seals
-    /// were also making more partitions and paying for them on every read;
-    /// `Some` decouples the two.
+    /// Target bytes per partition: how many partitions the first partitioning
+    /// cuts, and how many keys one holds before a merge splits it. 64 MiB by
+    /// default; `None` takes `seal_bytes`.
     pub partition_bytes: Option<usize>,
-    /// How reads advise the kernel about the segment mappings.
-    ///
-    /// See `ReadAdvice`. `Adaptive` unless changed.
+    /// How reads advise the kernel about the segment mappings (`ReadAdvice`);
+    /// `Adaptive` by default.
     pub read_advice: ReadAdvice,
-    /// Contiguous bytes a scan must expect to walk before the kernel's
-    /// readahead is worth having, under `ReadAdvice::Adaptive`.
-    ///
-    /// `Adaptive` used to put the segments on the kernel's default for every
-    /// scan, on the reasoning that a scan walks values in order and wants the
-    /// pages ahead of it. That is right for a long scan and badly wrong for a
-    /// short one: out of core, over a store at 1.33x the page cache, a scan of
-    /// a hundred entries ran 9.4x FASTER under `MADV_RANDOM` than under the
-    /// default, because each of its three hundred thousand seeks paid a
-    /// readahead it never read. The same store scanned a hundred thousand
-    /// entries at a time ran 3.6x SLOWER under `MADV_RANDOM`, where the
-    /// readahead is exactly what the scan goes on to use.
-    ///
-    /// So the question is not the phase but the span, and `scan` is handed
-    /// its limit before it touches a page -- the signal is free and exact,
-    /// the way the phase signal is. Measured at thirty million keys under a
-    /// four gibibyte cap, entries/s random against default: 11.6 KB 11.4x,
-    /// 33 KB 4.2x, 113 KB 1.56x, then 339 KB 0.85x, 1.16 MB 0.64x, 11.6 MB
-    /// 0.28x. The crossing is near 200 KB and the curve is flat across it --
-    /// within 1.6x either way between 113 KB and 339 KB -- so the number
-    /// below only has to land in that band, and the ends, where being wrong
-    /// costs an order of magnitude, are nowhere near it.
-    ///
-    /// It is NOT the device's readahead window. That was the first guess and
-    /// it is wrong by a factor of forty: this device reports 8,192 kB.
+    /// Under `ReadAdvice::Adaptive`, the bytes a scan must expect to walk
+    /// before the kernel's readahead is asked for it, 256 KiB by default. The
+    /// span is the scan's limit times the mean bytes a key takes in the live
+    /// segments; a scan below it reads under `MADV_RANDOM`, where a short
+    /// scan's seeks pay for no readahead they never read, and one at or above
+    /// it under the kernel's default, where the readahead is what the scan goes
+    /// on to use. It is not the device's readahead window.
     pub scan_readahead_bytes: usize,
     /// Recycle retired WAL files instead of removing them, and pre-write a
     /// file not yet written through ahead of the commits that gain by it
-    /// (`wal_ahead_bytes`, `wal_ahead_small_runs`), so every block such a
+    /// (`wal_ahead_bytes`), so every block such a
     /// commit's fdatasync touches is already allocated and written. On
     /// ext4 an fdatasync of an append that grows the file
     /// commits an inode change through the journal; an overwrite does not,
@@ -2248,7 +2218,8 @@ pub struct Options {
     /// `seal_bytes`, the size the log rotates at: zeros in page-sized
     /// writes, which the commit's fdatasync flushes with its frames, one
     /// journal commit for the file's growth where every append paid one
-    /// (`wal_ahead_small_runs` says which commits pre-write). Zero
+    /// (a commit of at most 32 KiB, once its run of such commits has
+    /// written the reach itself; a larger one appends). Zero
     /// pre-writes the whole file to `seal_bytes` when it is made, the live
     /// file and a spare at `Db::create` and a file at a rotation that
     /// finds no spare, the shape first priced: 64 MiB written and synced
@@ -2257,30 +2228,22 @@ pub struct Options {
     /// recycled, whose blocks their last life wrote.
     #[doc(hidden)]
     pub wal_ahead_bytes: usize,
-    /// PROTOTYPE, on by default: keep merged copies of the partition
-    /// blocks that scans read over unsealed keys, so a scan over them
-    /// walks one sorted copy instead of merging. `false` is the merge on
-    /// every scan, the shape before it, kept as the comparison arm. What
-    /// the cache costs is memory, about a tenth of the store after a pass
-    /// that reaches every block, unbounded unless `scan_cache_bytes` says
-    /// otherwise; on every workload but the scan mixes it prices the same
-    /// as the arm without it. A block is built on first
-    /// read through the merge; a write to a key it owns is settled into it
-    /// in place at the next scan, the key's run resolved as a build would;
-    /// and every block is dropped whenever the segments change.
+    /// Whether the store keeps merged copies of the partition blocks that
+    /// scans read over unsealed keys, so a scan over them walks one sorted copy
+    /// instead of merging the partition with the writes above it; on by
+    /// default. A block is built at a scan's first read of it and kept current
+    /// with the writes to the keys it owns. What the cache costs is memory,
+    /// bounded by `scan_cache_bytes`. Off, every scan merges.
     pub scan_block_cache: bool,
-    /// PROTOTYPE: the most bytes the block cache holds in built blocks,
-    /// or 0 for no bound, the default. The cache holds what the scans
-    /// touched: about a tenth of the store after a pass that reaches
-    /// every block, at three million keys and at thirty, and a budget
-    /// under that sheds blocks the next pass rebuilds -- at thirty
-    /// million keys a sixteenth of the store cost ycsb-E a quarter of its
-    /// rate and a sixty-fourth three fifths -- so the bound is the
-    /// caller's to set from the memory it has. Past it, a build sheds the
-    /// least recently touched of a few sampled blocks until under; a shed
-    /// block is rebuilt from the partition, the pieces and the memtables
-    /// when a scan next wants it, so the pieces on disk are what the
-    /// cache overflows to.
+    /// The most bytes the block cache holds in built blocks. Zero, the
+    /// default, takes a budget from the memory the store may use: an eighth of
+    /// the cgroup's bound or of the machine's memory, none where neither can
+    /// be read, which the cache keeps to once it first passes it. Past its budget a build sheds the least
+    /// recently touched of a few sampled blocks until it is under, and a shed
+    /// block is built again from the partition, the pieces and the memtables
+    /// when a scan next wants it. A budget below what the scans touch sheds
+    /// blocks the next pass builds again, so the bound is the caller's to set
+    /// from the memory it has.
     pub scan_cache_bytes: usize,
     /// Whether a store with no `scan_cache_bytes` budgets its block cache
     /// from the memory available: `scan_cache_auto_bytes`, by default an
@@ -2631,13 +2594,10 @@ pub struct Options {
     /// `supdb-ingestsettlebuildsfiled` build in the commit.
     #[doc(hidden)]
     pub forms_settle_builds_filed: bool,
-    /// Who keeps the writer's upkeep current; see `Upkeep`. A thread at
-    /// level 1, to which every commit hands its writes and for which none
-    /// waits: no write pays for the reads, and the first reads after a
-    /// burst pay for what the thread has not yet filed. `supdb-hold`
-    /// prices level 2, whose commits hold for the thread while reads are
-    /// around, and `supdb-inline` the writer keeping it; `docs/engine.md`
-    /// has the figures.
+    /// Who keeps the writer's upkeep current (`Upkeep`): by default a thread
+    /// of the store's own at level 1, to which every commit hands its writes
+    /// and for which none waits, so no write pays for the reads and the first
+    /// reads after a burst pay for what the thread has not yet filed.
     pub upkeep: Upkeep,
     /// The upkeep thread stays alert after work: for `UPKEEP_ALERT` after
     /// its last pass or hand-over it parks for at most `UPKEEP_ALERT_POLL`
@@ -2966,9 +2926,8 @@ pub struct Options {
     /// (`Db::close_shared`). It needs the held log with no frames,
     /// since nothing logs a handle's write, and nothing that reads a live
     /// table's values beside the writer or keeps a copy of them:
-    /// `Upkeep::Inline`, and `scan_block_cache`, `snapshot_keeper`,
-    /// `snapshot_runs`, `direct_ingest` and
-    /// `put_in_place` off. Off: the one writer's table, and a handle that
+    /// `Upkeep::Inline`, and `scan_block_cache`, `direct_ingest`,
+    /// `put_in_place` and `adaptive_shape` off. Off: the one writer's table, and a handle that
     /// writes is refused.
     #[doc(hidden)]
     pub shared_writers: bool,
@@ -3019,7 +2978,6 @@ pub struct Options {
     /// It acts only where a handle's write may go unlogged and nothing
     /// else keeps a copy of a live table's values (`Options::shares`):
     /// `SyncPolicy::Explicit` with `held_frames` off, and
-    /// `snapshot_keeper`, `snapshot_runs`,
     /// `put_in_place` and `adaptive_shape` off. Elsewhere, and off, a
     /// handle that writes is refused, as it was: on, the option changes
     /// nothing of a store no handle writes. Off:
@@ -3157,7 +3115,7 @@ pub struct Options {
     /// its log alone; the writer waits for the drain anyway, so the sync
     /// it pays runs beside the seal's work. Not where the drain closed a
     /// run of ordered ingest the policy left unsynced: the close presyncs
-    /// the run's records already (`close_presync`), and its temp name
+    /// the run's records already, and its temp name
     /// wants a barrier of the directory, which waits on the journal commit
     /// the seal thread's own fsync forces and ended with the strict drain
     /// it was to cut short. Nor where the drain's seal is not the store's
@@ -3991,8 +3949,7 @@ pub struct Options {
     /// path serves a stride partition from its file: the point reads, the
     /// counts and a scan's walks by rank by its arms (`ZFile::stride`), and
     /// the block cache's reads, the merge path's walks and the covered walk
-    /// of a scan over the partitions alone (`Options::zpages_walk_cursor`)
-    /// through the form file's cursor, which stands at a rank there
+    /// of a scan over the partitions alone through the form file's cursor, which stands at a rank there
     /// (`zfile::ZCursor`). Under a cipher the stride form is built from
     /// its segment's records read by the piece and read back, attached and
     /// served through the store's cache, a page of the file asked for
@@ -4727,7 +4684,7 @@ struct Wal {
     stray: bool,
     /// A pre-written or recycled file's length (`Options::recycle_wal`),
     /// zero for one that grows by its appends; and whether a write into it
-    /// is padded to its last page's end (`Options::wal_recycle_pads`).
+    /// is padded to its last page's end.
     extent: u64,
     pads: bool,
     /// How far past a write's end the file is pre-written at once, and
@@ -4792,7 +4749,7 @@ fn wal_hold(opts: &Options) -> Option<(usize, bool)> {
 }
 
 /// The largest commit that pre-writes, and that counts toward a run
-/// (`Options::wal_ahead_small_runs`). Six mebibytes of commits of one
+/// (`Wal::put_out`). Six mebibytes of commits of one
 /// size, appended against pre-written a megabyte at a step
 /// (`bench/examples/walsync.rs`), read the pre-written log ahead up to
 /// forty kilobytes a commit in two sittings, 1.1-1.8x, level at
@@ -5196,7 +5153,7 @@ impl Wal {
     /// cache once the file is synced, and every write into the file is
     /// padded to its last page's end (`Wal::write`), so that no write lands
     /// in part on a page the cache does not hold; otherwise the whole file
-    /// stays resident (`Options::wal_recycle_pads`).
+    /// stays resident.
     ///
     /// Under a cipher the zeros follow the sealed header, and read as a
     /// record of no bytes whose tag is zeroes, which the tag refuses
@@ -5321,11 +5278,9 @@ impl Wal {
     }
 
     /// Pre-write the file `ahead` past a write's end, up to `cap`
-    /// (`Options::wal_ahead_bytes`), padding writes as `pads` says: with
-    /// `runs`, at a small write that does not fit what is pre-written
-    /// once its run of small writes has written `ahead`
-    /// (`Options::wal_ahead_small_runs`); without, whenever a write comes
-    /// within half of `ahead` of what is pre-written.
+    /// (`Options::wal_ahead_bytes`), padding writes: at a small write that
+    /// does not fit what is pre-written once its run of small writes has
+    /// written `ahead` (`Wal::put_out`).
     fn set_ahead(&mut self, ahead: u64, cap: u64) {
         self.ahead = ahead;
         self.cap = cap;
@@ -6242,14 +6197,14 @@ struct Direct {
     tmp: PathBuf,
     id: u64,
     committed: usize,
-    /// With `Options::direct_stream`, where the table's record stream is
+    /// Where the table's record stream is
     /// written to from here: its end at the last commit, marker included.
     stream_from: usize,
     /// Under a cipher, how many of the table's entries the log holds
     /// (`Db::log_run`).
     logged: usize,
     /// The table's stream payload (`MemTable::stream_payload`) at the last
-    /// commit, with `Options::direct_lean_append`: what the next batch
+    /// commit: what the next batch
     /// holds is the count less this.
     payload_from: u64,
     /// Whether the file holds commits no sync has covered: every commit
@@ -6984,8 +6939,8 @@ fn z_dead_rename(shared: &Shared, dir: &Path, seg: &Seg) -> Option<PathBuf> {
 /// cursors and the tombstone pre-pass over them, since a piece has no
 /// form file; the raw side of the block cache's reads of a partition
 /// (`Reader::cache_scan`, `cache_values`, `cache_cut`, `cache_seek_exact`,
-/// `cache_key_at`), which the form file's dispatch serves under
-/// `Options::zpages_block_cache` and the door serves with it off, and the
+/// `cache_key_at`), which the form file's dispatch serves where a form
+/// file is in service and the door serves otherwise, and the
 /// piece's side of every join the cache makes (`table_bounds`,
 /// `patch_block`'s piece reads); and the segment work's own passes at a
 /// landing, a promotion or the open
@@ -7829,7 +7784,7 @@ impl AlignedWriter {
     }
 
     /// Bytes `from..to` of `src` -- the record stream a table keeps as the
-    /// file's record section (`Options::direct_stream`) -- hashed as
+    /// file's record section -- hashed as
     /// `write_hashed` hashes a slice, in the row's pieces for the row where
     /// the key section is on and once over for the whole range's CRC, which
     /// is returned; and held, not written. The stream is the table's and
@@ -7979,7 +7934,7 @@ impl AlignedWriter {
     }
 
     /// The table whose record stream this writer takes as the file's
-    /// record section (`Options::direct_stream`), before the first
+    /// record section, before the first
     /// `stream_hash`.
     fn set_stream_source(&mut self, table: std::sync::Arc<MemTable>) {
         debug_assert!(table.stream, "a stream source streams");
@@ -9154,9 +9109,7 @@ pub struct SegmentWriter {
     /// with their table rows (offsets filled in when they are written).
     pending_blocks: Vec<Vec<u8>>,
     /// Where the last record's value bytes land in the file, and their
-    /// length, for a one-value inline record in the records-first layout:
-    /// what an ordered table keeps in place of the value
-    /// (`Options::direct_table_refs`).
+    /// length, for a one-value inline record in the records-first layout.
     last_value: (u64, u32),
     /// `set_deferred_keys`: how many keys were taken in with no copy of
     /// them kept -- `key_arena`, `spans`, `rec_offs` and `hashes` stay
@@ -9432,7 +9385,7 @@ impl SegmentWriter {
     /// by whoever kept them (`finish_unsynced_from`). Before the first
     /// key. What the arrays cost a direct run was forty-four bytes of
     /// fresh memory a key beside the sixteen the key is, every page of it
-    /// first-touched on the writer's path (`Options::direct_derive_keys`).
+    /// first-touched on the writer's path.
     pub(crate) fn set_deferred_keys(&mut self) -> Result<()> {
         if !self.spans.is_empty() || self.open_key.is_some() {
             return Err(err("segment writer: keys deferred after a key was written"));
@@ -9502,7 +9455,7 @@ impl SegmentWriter {
     }
 
     /// `put_one` for a record already laid out in a stream the caller keeps
-    /// as the file's record section (`Options::direct_stream`): `rec_len`
+    /// as the file's record section: `rec_len`
     /// bytes, its tail `tail_at` in and a value `value_len` long. The
     /// bookkeeping the three calls do, and no byte copied; the bytes reach
     /// the file through `stream_out`, which is the caller's to call before
@@ -9575,8 +9528,7 @@ impl SegmentWriter {
     /// count and the last key kept and nothing else of a key, summed: for
     /// a writer whose keys are deferred (`set_deferred_keys`) alone, and a
     /// caller whose batch holds its keys in increasing order -- the table
-    /// a direct run streams from, which takes each key above its last
-    /// (`Options::direct_lean_append`).
+    /// a direct run streams from, which takes each key above its last.
     pub(crate) fn put_encoded_run(
         &mut self,
         first: &[u8],
@@ -10488,7 +10440,7 @@ impl SegmentWriter {
     /// copies of every value an ordered load made, where a one-value run
     /// is the value itself with the fixed flag. A value the record cannot
     /// carry inline, an empty one, or a blocks-first layout take the three
-    /// calls (`Options::direct_put_one`). A key or a value past the limits
+    /// calls. A key or a value past the limits
     /// `begin` and `value` name is refused as they refuse it.
     pub fn put_one(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         if self.deferred.is_some() {
@@ -10747,7 +10699,7 @@ impl SegmentWriter {
     /// deferred and the writer's own copies otherwise. `None` for a writer
     /// with value blocks, which the finish writes after the row, and for
     /// one whose keys it cannot see. For a caller that decides by the
-    /// finished length before the finish (`Options::bloom_pieces_only`).
+    /// finished length before the finish (`DirectFinished`).
     pub(crate) fn finished_len_bound(&self, src: Option<&dyn KeySource>) -> Option<u64> {
         if self.mode != Some(Layout::RecordsFirst)
             || self.open_key.is_some()
@@ -11398,7 +11350,7 @@ impl Default for SegmentOptions {
 /// from the keys as they are written, whether a key ended with a
 /// tombstone, and whether the keys are deferred -- kept by the table that
 /// streams them and handed to the finish, the ordered index composed from
-/// there too (`Options::direct_derive_keys`).
+/// there too.
 struct PieceWriter(Box<SegmentWriter>, crate::ordindex::Builder, bool, bool);
 
 impl PieceWriter {
@@ -11459,7 +11411,7 @@ impl PieceWriter {
     }
 
     /// A second handle on the segment's file, for a sync from another
-    /// thread (`Options::close_presync`).
+    /// thread.
     fn file_clone(&self) -> std::io::Result<vault::File> {
         self.0.out.get_ref().try_clone()
     }
@@ -12359,8 +12311,7 @@ struct MemTable {
     /// the log. One byte, so that a commit of a run that does nothing
     /// after makes the one test it made.
     after: u8,
-    /// The table's values are the segment's records themselves
-    /// (`Options::direct_stream`): `vals` is the run's record stream, laid
+    /// The table's values are the segment's records themselves: `vals` is the run's record stream, laid
     /// out as the file takes it from its first record on, and an entry's
     /// head names its value's bytes inside its record, tagged
     /// `REF_STREAM`, with the length beside the offset as a committed
@@ -12375,8 +12326,7 @@ struct MemTable {
     stream_committed: AtomicUsize,
     /// Writer-only: the key and value bytes of every record laid in the
     /// stream, and their sum at the last commit, where a truncation
-    /// rewinds it to: what a commit's batch holds is the difference
-    /// (`Options::direct_lean_append`).
+    /// rewinds it to: what a commit's batch holds is the difference.
     stream_payload: AtomicU64,
     stream_payload_committed: AtomicU64,
     /// The mapping of the run's segment the committed references read
@@ -12388,22 +12338,22 @@ struct MemTable {
     /// committed reference reaches past.
     run_flushed: AtomicU64,
     retired_runs: UnsafeCell<Vec<(u64, Box<RunMap>)>>,
-    /// `stream` with `Options::direct_recycle`: the stream's blocks are
+    /// Under `stream`: the stream's blocks are
     /// recycled once the file holds them, and a record in a recycled
     /// block is read through the run's mapping at `stream_base` plus its
     /// stream offset -- the file offset the stream's first byte landed
     /// at, published by the writer before any block goes.
     recycle: bool,
     stream_base: AtomicU64,
-    /// `stream` with `Options::direct_keys_in_stream`: an entry's key span
+    /// Under `stream`: an entry's key span
     /// names the key inside its record in the stream, or, with `KEYS_BIAS`
     /// set in the offset, a copy in `keys`.
     keys_in_stream: bool,
-    /// `ordered` with `Options::direct_log_range`: the write log is the
+    /// Under `ordered`: the write log is the
     /// entries' range, nothing is pushed to `log`, and `log_len` is the
     /// entry count.
     log_range: bool,
-    /// `ordered` and `stream` with `Options::direct_slim_entries`: an
+    /// Under `ordered` and `stream`: an
     /// entry is a word of `slim`, and `entries` holds only the fat ones a
     /// word points at with `SLIM_FAT`.
     slim_entries: bool,
@@ -12960,7 +12910,7 @@ impl<'a> Entry<'a> {
     }
 }
 
-/// A slim word (`Options::direct_slim_entries`): the record's stream
+/// A slim word: the record's stream
 /// offset above `SLIM_REC_SHIFT`, the key's length above `SLIM_KLEN_SHIFT`,
 /// the value's in the low sixteen bits, or `SLIM_FAT` over the number of
 /// the fat entry that holds it.
@@ -13093,13 +13043,12 @@ impl Index {
 /// hold it. Offsets are logical, block number times the block size plus
 /// the place inside, so an offset finds its block with a shift.
 const ARENA_SHIFT: u32 = 22;
-/// A recycled record stream's block (`Options::direct_recycle`): a
+/// A recycled record stream's block: a
 /// megabyte, the writer's piece, so the ring the stream runs in is a few
 /// megabytes whatever the run grows to. The arena addresses `ARENA_BLOCKS`
 /// of them, four gigabytes of one run.
 const STREAM_SHIFT: u32 = 20;
-/// A streamed table reading its keys in place (`Options::direct_keys_in_stream`)
-/// marks an entry whose key is a copy in `keys` after all -- one that
+/// A streamed table reading its keys in place marks an entry whose key is a copy in `keys` after all -- one that
 /// straddles two of the stream's blocks, or sits past two gigabytes of the
 /// run -- by this bit in its key offset, which no stream offset below it
 /// carries.
@@ -14113,8 +14062,7 @@ struct Slot {
     /// Walks that asked for the pages after their first
     /// (`Options::zpages_scan_prefetch`).
     zprefetches: AtomicU64,
-    /// The cursor walks' page views built and groups asked for ahead
-    /// (`Options::zpages_cursor_view`, `Options::zpages_group_ahead`).
+    /// The cursor walks' page views built and groups asked for ahead.
     zviews: AtomicU64,
     zaheads: AtomicU64,
     /// The cursor walks' steps to the next fence entry
@@ -14249,7 +14197,7 @@ const READER_SLOTS: usize = 256;
 /// Slots the engine keeps for itself ahead of the callers' 256: the
 /// writer's, which its operations pin, the upkeep thread's, which its
 /// passes pin, the segment work's (`Maint`), the seal threads', which
-/// each pins to publish its table's snapshot (`Options::seal_snapshot`)
+/// each pins to publish its table's snapshot
 /// -- one for each frozen table the list holds and one more, since a
 /// table a `sync` hands without a freeze (`Db::hand_tail`) starts its
 /// seal beside theirs and all may be at their start together; a seal
@@ -14803,11 +14751,6 @@ impl MemTable {
         }
     }
 
-    /// A table for keys that arrive in order: each above the last; with
-    /// `refs`, one whose committed values are references into the run's
-    /// segment (`Options::direct_table_refs`); with `stream`, one whose
-    /// values are the run's records in place (`Options::direct_stream`),
-    /// compact where it says.
     /// An ordered table whose run's commits go to the log as well
     /// (`RUN_LOGGED`).
     fn logged(mut self) -> MemTable {
@@ -14961,7 +14904,7 @@ impl MemTable {
         self.entries.get(id)
     }
 
-    /// A slim word's entry (`Options::direct_slim_entries`): the key at
+    /// A slim word's entry: the key at
     /// `RECORD_KEY_AT` in its record, the head the record's tail as the
     /// append packed it (`push_record`), one value.
     fn slim_entry(&self, w: u64) -> Entry<'_> {
@@ -15311,7 +15254,7 @@ impl MemTable {
     /// Writer: an ordered table's entry for `key` above its last, its
     /// record laid in the stream, where the memtable's hash is taken only
     /// for an entry that keeps it -- a fat one; a slim word carries none
-    /// (`Options::direct_lean_append`). The entry `write` makes of it,
+    /// (`push_record`). The entry `write` makes of it,
     /// hash and all.
     fn append_ordered(&self, key: &[u8], value: &[u8]) {
         debug_assert!(self.ordered, "an ordered table's append");
@@ -15731,7 +15674,7 @@ impl MemTable {
 
     /// `stream` only: entry `i`'s key and where its record starts, what a
     /// finish's pass asks of every key (`StreamKeys`). A slim word that is
-    /// no fat entry's (`Options::direct_slim_entries`) holds both, the
+    /// no fat entry's holds both, the
     /// record's offset and the key's length, the key being at
     /// `RECORD_KEY_AT` in its record, so they are read off the word: the
     /// entry's view decoded the value's head and its place in the record
@@ -17287,7 +17230,7 @@ impl RunMap {
 const REF_STAGED: u64 = 1 << 62;
 const REF_ARENA2: u64 = 1 << 61;
 const REF_TAGS: u64 = REF_STAGED | REF_ARENA2;
-/// A stream table's head (`Options::direct_stream`): the value's offset in
+/// A stream table's head: the value's offset in
 /// the record stream above `REF_LEN_BITS` and its length in them, as a
 /// committed reference packs a file offset, with `REF_ARENA2` where the
 /// value is the copy in the second arena.
@@ -19731,7 +19674,7 @@ struct DrainSteps {
 
 /// What a direct run's finish hands the rest of its close: whether the
 /// run holds a tombstone, whether the close named it the store's first
-/// partition before the finish (`Options::bloom_pieces_only`), the
+/// partition before the finish, the
 /// segment's file, the ordered index's bytes and the landing's facts
 /// where the finish took them.
 type DirectFinished = (
@@ -19855,10 +19798,10 @@ struct SealCounts {
     /// signal (`Options::close_readable_inline`).
     closes_inline: AtomicU64,
     /// Seals named the store's first partition before their finish,
-    /// which composed no Bloom (`Options::bloom_pieces_only`).
+    /// which composed no Bloom.
     blooms_left: AtomicU64,
     /// Empty live tables a landing made, for the table it retired where
-    /// that one was still live (`Options::land_fresh_lazy`).
+    /// that one was still live.
     landing_tables: AtomicU64,
     /// The directory fsyncs such a drain's readable landing left to the
     /// seal's durable landing, paid there ahead of the slot.
@@ -19978,7 +19921,7 @@ pub struct SealWaits {
     /// stretch (`Options::merge_parallel_quiet`).
     pub merges_quiet: u64,
     /// The seal thread's phases, summed over seals: sorting the frozen
-    /// table, building and publishing its snapshot (`Options::seal_snapshot`),
+    /// table, building and publishing its snapshot,
     /// writing the records, and the thread's whole run.
     pub seal_sort_ns: u64,
     pub seal_snap_ns: u64,
@@ -20000,10 +19943,9 @@ pub struct SealWaits {
     /// signal (`Options::close_readable_inline`).
     pub closes_inline: u64,
     /// Seals named the store's first partition before their finish,
-    /// which composed no Bloom (`Options::bloom_pieces_only`).
+    /// which composed no Bloom.
     pub blooms_left: u64,
-    /// Empty live tables a landing made, for the table it retired
-    /// (`Options::land_fresh_lazy`).
+    /// Empty live tables a landing made, for the table it retired.
     pub landing_tables: u64,
     /// The directory fsyncs their readable landings left owed, paid at
     /// the durable landing.
@@ -22067,11 +22009,11 @@ struct Shared {
     /// the segment work's next look (`Db::zpages_redrop_owe`,
     /// `Maint::z_redrop_look`).
     z_redrop_owe: std::sync::atomic::AtomicBool,
-    /// Direct runs whose mapping was grown past the file's end
-    /// (`Options::direct_table_refs`); see `Db::run_remaps`.
+    /// Direct runs whose mapping was grown past the file's end, for a
+    /// recycled record stream; see `Db::run_remaps`.
     run_remaps: AtomicU64,
-    /// Stream blocks given up for recycling over this store's life
-    /// (`Options::direct_recycle`); see `Db::stream_recycled`.
+    /// Stream blocks given up for recycling over this store's life; see
+    /// `Db::stream_recycled`.
     stream_recycled: AtomicU64,
     /// The ordered runs whose commits went to the log as well, and those
     /// commits: every one under a cipher and none of a plain store's,
@@ -22396,7 +22338,7 @@ struct Shared {
     /// own under the keeper's rule; for a test.
     snap_switched: AtomicU64,
     /// Snapshots the seal thread published over the frozen table it was
-    /// writing (`Options::seal_snapshot`); for a test.
+    /// writing; for a test.
     snap_sealed: AtomicU64,
     /// Snapshots the seal thread set on the table it was writing
     /// (`FrozenSnaps`), frozen or handed, counted after the set so a test
@@ -23868,9 +23810,8 @@ struct FormsState {
     /// copies a patch made the three buffers again.
     copy_packs: Counts<2>,
     /// Writes a settle filed with their cut unresolved, and filed cuts a
-    /// build resolved by a seek; a build
-    /// under `Options::zpages_block_cursor` resolves them where its walk
-    /// stops and counts none.
+    /// build resolved by a seek; a build over a covered partition resolves
+    /// them where its walk stops and counts none.
     lazy_cuts: Counts<2>,
     /// Patches that took a key's run from its own chain as the one source
     /// that can hold it, and patches that appended a key past a copy's
@@ -24240,8 +24181,7 @@ pub struct Db {
     /// Set by `flush` while it waits for the last seal, so that wait is
     /// booked as the drain and not as backpressure.
     draining: bool,
-    /// The records' sync the close issued on this thread failed
-    /// (`Options::close_presync`): the error the flush answers with,
+    /// The records' sync the close issued on this thread failed: the error the flush answers with,
     /// since the seal's own fsync cannot report it again -- the two
     /// descriptors are one open file description, and an fsync error
     /// is reported once per description.
@@ -28615,8 +28555,7 @@ impl Reader {
     }
 
     /// The form file a block-cache read of `seg` goes through: the cell's,
-    /// in service, while the gate serves the form and the cache reads it
-    /// (`Options::zpages_block_cache`); none, and the read is the raw form's
+    /// in service, while the gate serves the form; none, and the read is the raw form's
     /// through the door. One relaxed load of the gate's word and a look at
     /// the cell, asked at each read as every dispatch asks. Either body: a
     /// stride file's reads by key and rank are its arms' (`ZFile::stride`),
@@ -29111,6 +29050,9 @@ impl Reader {
         (0, probed)
     }
 
+    /// Every value `key` holds, each handed to `f` in the order it was
+    /// written. Returns the number of values handed: zero for a key that
+    /// holds none, absent or deleted.
     pub fn read_all<F: FnMut(&[u8])>(&self, key: &[u8], f: F) -> Result<u64> {
         let _entered = self.enter();
         self.read_all_in::<F, false>(key, f)
@@ -29998,6 +29940,14 @@ impl Reader {
         snap
     }
 
+    /// The keys from `from` on in key order, each of a key's values handed
+    /// to `f(key, value)` in the order it was written, until `limit` keys
+    /// have been counted or the store ends. Returns the keys counted.
+    ///
+    /// `limit` counts keys, not values, and it counts every key the store
+    /// still records in the range: a deleted key whose delete has not been
+    /// merged away yet counts toward `limit` and hands `f` nothing, so a
+    /// scan can hand over fewer keys than it counted.
     pub fn scan<F: FnMut(&[u8], &[u8])>(&self, from: &[u8], limit: usize, f: F) -> Result<usize> {
         let entered = self.enter();
         let r = self.scan_in(from, limit, f);
@@ -32417,7 +32367,7 @@ impl Reader {
     }
 
     /// Whether the state's published snapshot carries the frozen table's
-    /// runs (`Options::seal_snapshot`) while this handle's own over the
+    /// runs while this handle's own over the
     /// same state, `mine` with the generation it was made at, does not:
     /// then the handle's is stale whatever else says, since every scan
     /// through it reads each frozen key through the memtable's chains.
@@ -36824,8 +36774,8 @@ impl Reader {
         Ok(seen)
     }
 
-    /// `scan_partitions`' walk of one covered partition through a cursor
-    /// (`Options::zpages_walk_cursor`): the cursor stands where the seek
+    /// `scan_partitions`' walk of one covered partition through a cursor:
+    /// the cursor stands where the seek
     /// left it, walks to each unsealed key inside the window emitting the
     /// partition's keys below it (`ZCursor::walk_until`), lends the record
     /// under it to the emit when the key is the partition's too, and steps
@@ -40965,10 +40915,9 @@ impl Db {
 
     /// The durability point: WAL append + fdatasync -- or, under ordered
     /// ingest, the batch streamed to the direct segment and that synced --
-    /// with the fdatasync where the policy says (`SyncPolicy`): under
-    /// `EveryN` a run's commit that is not due leaves the batch's tail
-    /// short of a whole write piece with the writer, for the next sync
-    /// (the policy's, a `sync`'s, a flush's or the run's close) to write.
+    /// with the fdatasync where the policy says (`SyncPolicy`). A run's
+    /// commit that is not due for a sync still writes its batch to the
+    /// run's file, so a process's death takes nothing acknowledged.
     /// If the memtable has crossed the seal threshold, seal after the
     /// commit -- after, so the batch's durability never waits on a segment
     /// write.
@@ -41966,18 +41915,17 @@ impl Db {
         }
     }
 
-    /// Freeze the memtable, rotate the WAL, and hand the frozen table to a
-    /// thread that writes it as one immutable segment in today's store
+    /// Freeze the memtable and hand the frozen table to a thread that writes it as one immutable segment in today's store
     /// format, in two phases. Readable: the segment's index and then the
     /// segment renamed into place (the name carrying the covered
     /// end-sequence), unsynced, and the segment work told; it publishes
     /// the segment to readers and retires the frozen table from there.
     /// Durable: the fsyncs, then the segment work writes the manifest,
-    /// syncs the directory, and retires the rotated-out WAL. A reader
+    /// syncs the directory, and retires the log files it covers. A reader
     /// waits for no fsync, and the WAL holds the writes until the
     /// manifest names the segment; a crash before that leaves a segment
     /// the manifest does not name, swept at open, and a WAL that replays
-    /// it. Commits continue into the new WAL while it runs. A trigger
+    /// it. Commits continue into the log while it runs. A trigger
     /// with `FROZEN_CAP` tables frozen waits for room, which the oldest
     /// seal's readable landing makes (`land_seal`, the writer's
     /// backpressure); a table a `sync` handed without a freeze
@@ -43093,6 +43041,10 @@ impl Db {
     /// store at every instant: a crash before the rename leaves a
     /// directory named `<dest>.checkpoint-tmp`, which the next checkpoint
     /// to `dest` removes.
+    ///
+    /// A checkpoint is of a store in the clear: under either encryption it
+    /// is refused with `ErrorKind::Unsupported` before the store is flushed
+    /// or `dest` is looked at.
     // The door (tests/data/door.txt): the caller's destination; refused under a cipher above it.
     #[allow(clippy::disallowed_methods)]
     pub fn checkpoint(&mut self, dest: &Path) -> Result<()> {
@@ -44034,9 +43986,7 @@ impl Db {
     }
 
     /// The writer's own writes a settle filed with their cut unresolved,
-    /// and the filed cuts its builds resolved by a seek; under
-    /// `Options::zpages_block_cursor`
-    /// a build over a covered partition resolves them where its walk stops
+    /// and the filed cuts its builds resolved by a seek; a build over a covered partition resolves them where its walk stops
     /// and counts none here.
     pub fn lazy_cuts(&self) -> [u64; 2] {
         self.take_back_upkeep();
@@ -44194,7 +44144,7 @@ impl Reader {
     }
 
     /// A handle for the seal thread, which publishes the frozen table's
-    /// snapshot into the state (`Options::seal_snapshot`): a caller's
+    /// snapshot into the state: a caller's
     /// handle in shape -- it pins through its slot under `Dirty` -- on an
     /// engine slot, counted as nobody's. None when the engine's slots
     /// are taken, and the seal publishes nothing.
@@ -45368,7 +45318,7 @@ impl Db {
     }
 
     /// A test's: while `on`, a slot a buffered drain leaves owed its
-    /// fdatasync (`Options::flush_waits_manifest` off) waits before that
+    /// fdatasync waits before that
     /// fdatasync, so the instant after the drain's answer can be copied;
     /// and each slot left owed while it is on is counted until a synced
     /// publish supersedes it (`owed_slots_held`).
@@ -45594,7 +45544,7 @@ impl Db {
 
     /// A test's: while `on`, every seal thread waits before it writes
     /// anything -- after it has published the frozen table's snapshot,
-    /// where it does (`Options::seal_snapshot`; a table `sync` handed
+    /// where it does (a table `sync` handed
     /// gets none while it is live) -- so the table it writes, frozen or
     /// handed, stays what reads see for as long as the test wants a seal
     /// in flight. Lifted before a `settle`, a `flush` or the next seal,
@@ -45889,8 +45839,7 @@ impl Db {
     }
 
     /// The log's pre-writes and the writer's time on them in nanoseconds:
-    /// the zeros' writes inline, or its joins' waits beside
-    /// (`Options::wal_ahead_beside`).
+    /// the zeros' writes, made inline on the writer's thread.
     pub fn wal_ahead_counts(&self) -> (u64, u64) {
         (
             self.wal_ahead_done.0 + self.wal.ahead_writes,
@@ -46052,8 +46001,13 @@ impl Db {
         me.lock.release();
     }
 
-    /// Commit what is pending, seal the rest. Close is a convenience, not a
-    /// durability point -- the WAL already made everything durable.
+    /// Commit what is staged, then `flush` and `settle`: every commit is
+    /// durable once close returns, under every policy, since a flush is a
+    /// durability point (`SyncPolicy`), and the segment work's own syncs
+    /// and the log's retirement behind it are done. The log's files end as
+    /// their headers: what the log held is in segments. A store dropped
+    /// without its close is not closed: under `SyncPolicy::Explicit` what
+    /// its log held goes to the file as it drops, unsynced.
     pub fn close(mut self) -> Result<()> {
         self.close_inner()
     }
@@ -46648,10 +46602,6 @@ impl Db {
     }
 }
 
-/// Dropping a `Db` without `close` emulates a crash in tests, but the seal
-/// thread is not a crash casualty in-process: it would keep mutating the
-/// directory under whoever reopens it. Join it; the WAL it rotated out
-/// still covers everything either way, so crash semantics are unchanged.
 /// A transaction: puts and deletes staged in memory and applied at `commit`
 /// as one WAL batch behind one commit frame and one barrier, so a crash
 /// leaves all of them or none of them (`Wal::replay`). Reads through it see
@@ -49030,14 +48980,13 @@ impl Db {
     }
 
     /// Direct runs whose segment mapping the writer grew past the file's
-    /// end, over this store's life (`Options::direct_table_refs`).
+    /// end for a recycled record stream, over this store's life.
     pub fn run_remaps(&self) -> u64 {
         self.shared.run_remaps.load(AtomicOrdering::Relaxed)
     }
 
     /// Blocks of a direct run's record stream given up for recycling
-    /// once the file held them, over this store's life
-    /// (`Options::direct_recycle`).
+    /// once the file held them, over this store's life.
     pub fn stream_recycled(&self) -> u64 {
         self.shared.stream_recycled.load(AtomicOrdering::Relaxed)
     }
@@ -49419,7 +49368,7 @@ impl Db {
     }
 
     /// Snapshots the seal thread published over the table it was writing
-    /// (`Options::seal_snapshot`), over this store's life. For a test:
+    /// over this store's life. For a test:
     /// a read during a seal that adopts one builds none of its own.
     #[doc(hidden)]
     pub fn seal_snapshots(&self) -> u64 {
@@ -49582,7 +49531,7 @@ type FrozenRuns<'c> = [Option<(std::ops::Range<usize>, &'c [AtomicU32])>; MAX_FR
 struct BuildCtx<'s> {
     /// The handle the build reads a covered partition through: its memo of
     /// decoded groups and the gate, for the form file's dispatch
-    /// (`Reader::cache_scan` and its kin, `Options::zpages_block_cache`).
+    /// (`Reader::cache_scan` and its kin).
     rd: &'s Reader,
     /// The watermark the live memtable's chains are walked under.
     wm: u64,
@@ -51203,8 +51152,7 @@ impl<'s> BuildCtx<'s> {
 /// asks for before it is placed afresh (`PartReader::cursor_at`).
 const CURSOR_STEP: usize = 16;
 
-/// A block's reads of its partition through one cursor
-/// (`Options::zpages_block_cursor`): the records between the overlay's
+/// A block's reads of its partition through one cursor: the records between the overlay's
 /// keys (`scan`), each key's cut where the records below it end
 /// (`scan_until`) or where the cursor moved to it stands (`cut`), and the
 /// record an overlay key replaces (`values_at`), all by the form file's
@@ -51811,8 +51759,7 @@ struct SealJob {
     tmp: Option<PathBuf>,
     draining: bool,
     /// A direct run's close whose records the writer syncs on its own
-    /// thread after the hand-over (`Options::close_presync`, off the
-    /// inline arm): the job's fsync of the same description reports nothing
+    /// thread after the hand-over (off the inline upkeep): the job's fsync of the same description reports nothing
     /// of a failure the writer's sync met, so the segment work lands it
     /// readable as it comes and durable only from the writer's own ask
     /// (`join_seal`), which follows the presync, whose failure stops the
@@ -51839,7 +51786,7 @@ struct SealJob {
     dir_owed: bool,
     /// The log held frames not yet synced when the seal was handed over:
     /// a drain of such a seal is answered only behind a durable slot,
-    /// since nothing else covers them (`Options::drain_syncs_wal`).
+    /// since nothing else covers them.
     wal_unsynced: bool,
 }
 
@@ -52199,8 +52146,7 @@ struct Maint {
     /// publish's fdatasync has returned -- its own, the sync helper's for a
     /// pending slot, or the owed one a drain left (`sync_owed_slot`).
     slot: SlotChoice,
-    /// A drain's manifest slot written and not yet durable
-    /// (`Options::flush_waits_manifest` off): synced once the drain is
+    /// A drain's manifest slot written and not yet durable: synced once the drain is
     /// answered, and the WAL and temp names it covers retired behind it.
     /// While it is owed it is `slot.next()` and of `manifest_seq`, since
     /// every write of a slot or bump of the sequence takes it first
@@ -52309,7 +52255,7 @@ struct Maint {
     /// `z_heads_look` copies heads on under the raw gate.
     z_past_fill: bool,
     /// The coding the selector chose at its last reading
-    /// (`Options::zpages_coding_auto`, `zselect::choose_coding`), which the
+    /// (`zselect::choose_coding`), which the
     /// builds after it are planned in; none until a reading with both
     /// codings sized.
     z_coding_pick: Option<zselect::Coding>,
@@ -52350,7 +52296,7 @@ struct Maint {
     z_ask_pending: bool,
     /// The coding each build ahead wrote, by its form file's name, whether
     /// raw-tailed: a build ahead at landing comes before the sampler's
-    /// pick (`Options::zpages_coding_auto`) and takes the options' coding,
+    /// pick and takes the options' coding,
     /// and a file in the coding the pick refused is given back and built
     /// again in the picked one where the controller buys, never attached.
     /// The builds at a merge's output finish are entered here too
@@ -52462,7 +52408,7 @@ struct ZSampling {
 
 /// One partition's readings from a sample job: the options' coding, and the
 /// raw-tail record coding beside it where the selector chooses the coding
-/// (`Options::zpages_coding_auto`).
+/// (`zselect::choose_coding`).
 type ZSampled = (
     std::sync::Arc<Seg>,
     Result<zfile::Sample>,
@@ -54639,8 +54585,7 @@ impl Maint {
     /// covers a sequence the WAL still has to hold. `collect` holds a
     /// merge's landing back for that window, and the seal's own phase D
     /// is the only landing that ends it.
-    /// `publish` for a drain's landing with `Options::flush_waits_manifest`
-    /// off: the slot written and the sequence named, the fdatasync owed
+    /// `publish` for a drain's landing: the slot written and the sequence named, the fdatasync owed
     /// (`sync_owed_slot`).
     fn publish_unsynced(&mut self) -> Result<()> {
         debug_assert!(
@@ -58193,7 +58138,7 @@ impl Maint {
     }
 
     /// Whether the form file named `name` is on record in the coding the
-    /// selector's pick refuses (`Options::zpages_coding_auto`): a file built
+    /// selector's pick refuses: a file built
     /// ahead or at a merge's output finish before the pick, or before the
     /// pick was taken back (`Maint::z_repick`). Such a file covers nothing:
     /// the attach gives it back and builds the partition again
@@ -59515,8 +59460,8 @@ impl Maint {
         plan.sync = plan.drop_output;
         plan.ahead = ZBUILD_AHEAD;
         plan.group_bytes = zpages::ZGROUP_BYTES;
-        // The coding: the selector's pick where it chooses one
-        // (`Options::zpages_coding_auto`), taken again against the
+        // The coding: the selector's pick where it chooses one, taken
+        // again against the
         // partitions as they stand (`Maint::z_repick`), else the options'.
         self.z_repick();
         let stride_served = convert && seg.z.get().is_some_and(|z| z.is_stride());
@@ -60479,6 +60424,13 @@ impl Maint {
     }
 }
 
+/// Dropping a `Db` without `close` commits nothing more: what is staged
+/// is lost, what is committed stays where its policy put it, and under
+/// `SyncPolicy::Explicit` what the log holds goes to its file, unsynced.
+/// The store's threads, the seal's and the segment work's among them, are
+/// joined before the drop returns, so nothing of the store writes the
+/// directory under whoever opens it next. A store left as a crash leaves
+/// it is `Db::crash`'s.
 impl Drop for Db {
     fn drop(&mut self) {
         let _op = self.op();

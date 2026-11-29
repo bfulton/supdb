@@ -60,7 +60,7 @@ pub struct Effort {
     pub attempts: u32,
     pub seq_cost: u32,
     /// A match this long has its positions inserted and not searched, but
-    /// for the last [`RESUME`] it covers.
+    /// for the last `RESUME` it covers.
     pub skip_min: u32,
     /// Zero: the shortest path over the longest match at every position.
     /// Else the lazy parse: a match taken where none of the next `lazy`
@@ -68,7 +68,7 @@ pub struct Effort {
     /// inserted, searched by nothing.
     pub lazy: u32,
     /// Under the lazy parse, the positions inside a match of `skip_min` or
-    /// more taken are not inserted either, but for the last [`RESUME`]
+    /// more taken are not inserted either, but for the last `RESUME`
     /// it covers: the chains hold fewer positions, a later match into the
     /// inside of a long one is found from its end or not at all, and the
     /// insert of every byte the match covers, most of the parse's cost on
@@ -84,7 +84,7 @@ pub struct Effort {
     /// shortest-path one: at each position not inside a match taken, the
     /// longest match the first `attempts` positions of its chain hold,
     /// taken at once; the positions it covers joined to their chains only
-    /// for the last [`RESUME`], and a run of positions with no match
+    /// for the last `RESUME`, and a run of positions with no match
     /// stepped over faster the longer it runs (`ACCEL_SHIFT`), as the
     /// greedy encoders do. `lazy` and `sparse` are not read under it.
     pub greedy: bool,

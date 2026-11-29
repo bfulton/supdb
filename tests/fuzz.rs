@@ -1894,7 +1894,7 @@ struct Stats {
     /// part, groups the memo took at a second touch, reads the key table
     /// sent to their record, groups a walk decoded into its own buffer and
     /// of those the groups decoded in part (`Options::zpages_point_part`,
-    /// `zpages_point_keys`, a walk's first touch, `zpages_walk_part`),
+    /// `zpages_point_keys`, a walk's first touch, a walk's partial decode),
     /// summed as `recuts` is: what says a run under `ZFUZZ_ZPAGES` reached
     /// each; then two slots no count fills now; then the times a writer took
     /// its forms back at a commit, its reading of the scans gone stale

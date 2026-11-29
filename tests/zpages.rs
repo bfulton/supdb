@@ -2516,7 +2516,7 @@ fn the_compact_form_touches_no_raw_page() {
 /// The same reads with the block cache on: the forms the walks build over
 /// the unsealed keys, the walks between a form's keys and over the clean
 /// blocks, the cuts, the block boundaries and the owners of the written
-/// keys go through the form file (`Options::zpages_block_cache`), on the
+/// keys go through the form file, on the
 /// writer, a handle and the upkeep thread's understudy, and the raw form
 /// is touched by none of them.
 #[test]
@@ -4126,7 +4126,7 @@ fn windows_in(name: &str, shape: Windows) {
     // after the counts a page and a block make interesting. Without the
     // block cache the walks are the form files'; with it they are the block
     // path's, whose forms are built from the form file and whose walks
-    // between a form's keys go through it (`Options::zpages_block_cache`),
+    // between a form's keys go through it,
     // each run between two cuts a walk of its own, and the raw form is
     // touched by neither.
     let counts = cfg!(debug_assertions);
