@@ -6219,7 +6219,21 @@ after the answer, retiring the WAL and the temp names behind that sync
 a torn or absent newest slot, which the open ignores for the slot
 before it and recovers the run from its temp name, as it does for any
 publish torn between write and sync; a newer publish supersedes the owed
-slot; `settle` and the close sync it first. Priced against the waiting
+slot; `settle` and the close sync it first, and so does a merge's start.
+A merge's landing writes over the owed slot and retires what held the
+segments it folded -- a run's temp name, a seal's log -- behind its own
+slot alone, so a merge started over a segment only the owed slot named
+left its output past what the slot before covered, and with the
+landing's slot damaged the open took that slot and swept the output as a
+seal's: a flushed run, merged, was lost. A merge starts only once a slot
+on the device names its inputs: the owed slot synced, a slot whose sync
+failed written again whole, and the names a pending slot leaves in doubt
+published (`Maint::inputs_named_durable`). No crash then leaves a merge's
+output past its slot, and its output says it is one in its superblock
+page, where a run's says it is a run's: an open that finds one past the
+slot it takes has fallen back past the slot that named it, and holds it
+by its last key, as it holds a run's piece, refusing where nothing the
+slot names holds it (`tests/durable.rs`, the open-order section). Priced against the waiting
 shape in one process over three sittings of twenty-four pairs at ten
 thousand keys, the publish step fell from 391 µs to 22, the drain column
 by 0.13, 0.52 and 0.39 ms, and the load read 1.06x, 1.15x and 1.08x

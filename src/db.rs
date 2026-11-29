@@ -8838,18 +8838,47 @@ const RUN_NOTE_MAGIC: u64 = 0x5355_5044_5255_4e31;
 const RUN_NOTE_CHAINED: u64 = 0x5355_5044_5255_4e32;
 const RUN_NOTE_BYTES: usize = 24;
 
+/// Where a merge's output says it is one: in the run note's place, under
+/// a magic of its own, with the sequence the output covers, which its
+/// name carries too. A merge's records are its inputs', so the sequence a
+/// slot covers holds them where the slot names their inputs, and a merge
+/// starts only over inputs a slot on the device names durable
+/// (`Maint::inputs_named_durable`): no crash leaves an output past what
+/// the slot the open takes covers. An open that finds one there has
+/// fallen back past the slot that named it, and holds it by its last key
+/// as it holds the merge outputs the slot covers, where a seal's is swept
+/// as the crash window's (`Db::unnamed_refusals`). Written by the finish,
+/// which writes the page whole; a merge's output is named only once it is
+/// finished, so no file under the name lacks it.
+const MERGE_NOTE_MAGIC: u64 = 0x5355_5044_4d52_4731;
+
+/// A note of the superblock page: its kind, its number, and the CRC of
+/// the two.
+fn head_note(magic: u64, n: u64) -> [u8; RUN_NOTE_BYTES] {
+    let mut b = [0u8; RUN_NOTE_BYTES];
+    b[..8].copy_from_slice(&magic.to_le_bytes());
+    b[8..16].copy_from_slice(&n.to_le_bytes());
+    let c = crc32(&b[..16]) as u64;
+    b[16..].copy_from_slice(&c.to_le_bytes());
+    b
+}
+
+/// The kind and number of the note in the first bytes of a file; none for
+/// a file too short to hold one, without one, or whose note's CRC does not
+/// hold.
+fn head_note_of(head: &[u8]) -> Option<(u64, u64)> {
+    let n = head.get(RUN_NOTE_OFF..RUN_NOTE_OFF + RUN_NOTE_BYTES)?;
+    let w = |i: usize| u64::from_le_bytes(n[i * 8..i * 8 + 8].try_into().expect("eight"));
+    (w(2) == crc32(&n[..16]) as u64).then(|| (w(0), w(1)))
+}
+
 fn run_note(start: u64, chained: bool) -> [u8; RUN_NOTE_BYTES] {
-    let mut n = [0u8; RUN_NOTE_BYTES];
     let magic = if chained {
         RUN_NOTE_CHAINED
     } else {
         RUN_NOTE_MAGIC
     };
-    n[..8].copy_from_slice(&magic.to_le_bytes());
-    n[8..16].copy_from_slice(&start.to_le_bytes());
-    let c = crc32(&n[..16]) as u64;
-    n[16..].copy_from_slice(&c.to_le_bytes());
-    n
+    head_note(magic, start)
 }
 
 /// The start a run's note names and whether it says the run began with
@@ -8857,10 +8886,16 @@ fn run_note(start: u64, chained: bool) -> [u8; RUN_NOTE_BYTES] {
 /// for a file too short to hold a note, without one, or whose note's CRC
 /// does not hold.
 fn run_note_start(head: &[u8]) -> Option<(u64, bool)> {
-    let n = head.get(RUN_NOTE_OFF..RUN_NOTE_OFF + RUN_NOTE_BYTES)?;
-    let w = |i: usize| u64::from_le_bytes(n[i * 8..i * 8 + 8].try_into().expect("eight"));
-    let chained = w(0) == RUN_NOTE_CHAINED;
-    ((chained || w(0) == RUN_NOTE_MAGIC) && w(2) == crc32(&n[..16]) as u64).then(|| (w(1), chained))
+    let (magic, start) = head_note_of(head)?;
+    let chained = magic == RUN_NOTE_CHAINED;
+    (chained || magic == RUN_NOTE_MAGIC).then_some((start, chained))
+}
+
+/// The sequence a merge's output says it covers, out of the first bytes of
+/// its file; none for a file that is no merge's output (`MERGE_NOTE_MAGIC`).
+fn merge_note_end(head: &[u8]) -> Option<u64> {
+    let (magic, end) = head_note_of(head)?;
+    (magic == MERGE_NOTE_MAGIC).then_some(end)
 }
 
 struct Wal {
@@ -13601,6 +13636,9 @@ pub struct SegmentWriter {
     /// The sequence number a run of ordered ingest starts at, which its
     /// superblock page says from its first byte on (`run_note`).
     run_start: Option<(u64, bool)>,
+    /// The sequence a merge's output covers, which its superblock page
+    /// says once finished (`MERGE_NOTE_MAGIC`).
+    merge_end: Option<u64>,
     /// The inline runs, concatenated, with each key's span in it (empty for
     /// a key whose run went to a block). Blocks-first mode only; the
     /// records-first mode streams each tail out inside its record.
@@ -13873,6 +13911,7 @@ impl SegmentWriter {
             payload: 0,
             reserve_off: 0,
             run_start: None,
+            merge_end: None,
             tails: Vec::new(),
             tail_spans: Vec::new(),
             mode: None,
@@ -14527,15 +14566,37 @@ impl SegmentWriter {
         Ok(())
     }
 
-    /// The sequence number the run in `path` starts at, and whether it
-    /// began with everything before it synced; none for a file that says
-    /// none (`run_note_start`).
-    pub(crate) fn run_start_of(path: &Path) -> Result<Option<(u64, bool)>> {
+    /// The segment a merge's output, covering `end_seq` (`merge_note_end`):
+    /// said by the finish, so asked before it.
+    pub(crate) fn set_merge_output(&mut self, end_seq: u64) -> Result<()> {
+        if self.run_start.is_some() {
+            return Err(err("segment writer: a run's segment is no merge's output"));
+        }
+        self.merge_end = Some(end_seq);
+        Ok(())
+    }
+
+    /// The first bytes of the file at `path`, as far as its note.
+    fn head_of(path: &Path) -> Result<Vec<u8>> {
         let mut head = Vec::with_capacity(RUN_NOTE_OFF + RUN_NOTE_BYTES);
         vault::open(path)?
             .take((RUN_NOTE_OFF + RUN_NOTE_BYTES) as u64)
             .read_to_end(&mut head)?;
-        Ok(run_note_start(&head))
+        Ok(head)
+    }
+
+    /// The sequence number the run in `path` starts at, and whether it
+    /// began with everything before it synced; none for a file that says
+    /// none (`run_note_start`).
+    pub(crate) fn run_start_of(path: &Path) -> Result<Option<(u64, bool)>> {
+        Ok(run_note_start(&SegmentWriter::head_of(path)?))
+    }
+
+    /// The sequence the merge's output in `path` says it covers; none for a
+    /// file that is no merge's output (`merge_note_end`).
+    #[doc(hidden)]
+    pub fn merge_end_of(path: &Path) -> Result<Option<u64>> {
+        Ok(merge_note_end(&SegmentWriter::head_of(path)?))
     }
 
     /// The helper thread's fdatasyncs and hashed pieces so far, for the
@@ -15440,6 +15501,9 @@ impl SegmentWriter {
         if let Some((start, chained)) = self.run_start {
             page[RUN_NOTE_OFF..RUN_NOTE_OFF + RUN_NOTE_BYTES]
                 .copy_from_slice(&run_note(start, chained));
+        } else if let Some(end) = self.merge_end {
+            page[RUN_NOTE_OFF..RUN_NOTE_OFF + RUN_NOTE_BYTES]
+                .copy_from_slice(&head_note(MERGE_NOTE_MAGIC, end));
         }
         file.write_all_at(&page, 0)?;
         if steps_on {
@@ -15964,6 +16028,11 @@ impl PieceWriter {
 
     fn set_run_start(&mut self, seq: u64, chained: bool) -> Result<()> {
         self.0.set_run_start(seq, chained)
+    }
+
+    /// `SegmentWriter::set_merge_output`.
+    fn set_merge_output(&mut self, end_seq: u64) -> Result<()> {
+        self.0.set_merge_output(end_seq)
     }
 
     fn mark(&mut self) -> Result<()> {
@@ -24424,7 +24493,17 @@ impl<R: MergeRest> Emitter<'_, R> {
     #[cold]
     #[inline(never)]
     fn leave_piece(&mut self) -> Result<()> {
-        let w = self.w.take().ok_or_else(|| err("merge piece not open"))?;
+        let mut w = self.w.take().ok_or_else(|| err("merge piece not open"))?;
+        // A merge's output, which its finish says in its first page
+        // (`MERGE_NOTE_MAGIC`). Here and not where the writer is made:
+        // in `enter`, every key's step, or in the merge's body, the note's
+        // lines moved the code of the walk that runs every key, fifteen
+        // instructions a key and twenty-eight (`merge` under
+        // `scripts/cost.sh`). An output a fence with no rank leaves empty
+        // says nothing: an open passes over a segment of no keys.
+        let end = Db::name_end_seq(&self.pieces[self.pi].name)
+            .ok_or_else(|| err("a merge's output named with no covered sequence"))?;
+        w.set_merge_output(end)?;
         // The count read after the finish: a merge's records are
         // inline in its key section, which the finish writes, and the
         // helper syncs behind those writes until the finish stops it.
@@ -48952,8 +49031,10 @@ impl Db {
     /// leaves one whose log files and temp names may be gone. A segment
     /// newer than every segment the slot names and whose writes are all
     /// within what it covers -- a merge's output -- or that is a run's
-    /// segment, wherever its sequence falls, is held by its last key, and
-    /// by that alone,
+    /// segment, wherever its sequence falls, or a merge's output past what
+    /// the slot covers, which says so in its first page
+    /// (`MERGE_NOTE_MAGIC`) and which no crash leaves there, wherever its
+    /// id falls, is held by its last key, and by that alone,
     /// to what holds its records: a segment the slot names, as a merge's
     /// inputs hold its outputs, or a run's segment beside its temp name, a
     /// run's own among them; a run's whose temp name was retired holds it
@@ -49029,6 +49110,17 @@ impl Db {
             let (Some(id), Some(end)) = (Db::name_id(u), Db::name_end_seq(u)) else {
                 continue;
             };
+            // What a segment past what the slot covers says it is, in its
+            // first page: a run's piece, a merge's output, or neither -- a
+            // seal's. Read only there, where both questions are asked; one
+            // that cannot be read says nothing.
+            let head = if end > sealed {
+                SegmentWriter::head_of(&dir.join(u)).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let run = run_note_start(&head).is_some();
+            let merge = merge_note_end(&head).is_some();
             // A run's piece past what the slot covers holds records no log
             // does, and its temp name is what holds them until a manifest
             // names the piece: the close links the piece and keeps the temp
@@ -49039,7 +49131,7 @@ impl Db {
             // where it opens, or earlier for the spare it opens on
             // (`Options::run_spare`), so a merge or a seal the slot names
             // can stand above it.
-            if end > sealed && matches!(SegmentWriter::run_start_of(&dir.join(u)), Ok(Some(_))) {
+            if end > sealed && run {
                 if runs.contains(&id) {
                     continue;
                 }
@@ -49049,16 +49141,22 @@ impl Db {
                      retired"
                 )));
             }
-            if id < next_id {
+            // A merge's output past what the slot covers is held by its
+            // last key whatever the id: no crash leaves one there, since a
+            // merge starts only over inputs a slot on the device names
+            // durable (`Maint::inputs_named_durable`), so the slot taken
+            // fell back past the one that named it, and with that slot's
+            // landing the output's inputs, the run's temp names among
+            // them, may have retired. Its id may stand below the slot's
+            // highest, as a run's may.
+            let past = end > sealed && merge;
+            if id < next_id && !past {
                 continue;
             }
-            // Past what the slot covers: a seal's, swept as the crash
-            // window's, unless the segment is a run's, which says so in
-            // its first page (`run_note_start`): a run's records take
-            // sequence numbers of their own and stand past the slot as a
-            // seal's do, and with its temp name retired nothing else holds
-            // them.
-            if end > sealed && !matches!(SegmentWriter::run_start_of(&dir.join(u)), Ok(Some(_))) {
+            // Past what the slot covers otherwise: a seal's, swept as the
+            // crash window's. A run's says so in its first page
+            // (`run_note_start`) and is answered above.
+            if end > sealed && !past {
                 continue;
             }
             let Some(b) = whole(u) else {
@@ -62510,6 +62608,12 @@ struct Maint {
     /// (`write_slot`) and every move of `slot` follows such a write; a
     /// publish before that sync writes the same slot, over it.
     slot_sync_due: Option<vault::File>,
+    /// Whether the newest slot written is not known durable: written and
+    /// its fdatasync owed (`slot_sync_due`), failed, or not reached. Set at
+    /// every slot's write and cleared where `slot` lands, so that a merge
+    /// starts only over inputs a slot on the device names
+    /// (`inputs_named_durable`).
+    slot_unsynced: bool,
     /// The partition merges in flight, oldest first, at most
     /// `Options::merge_parallel` of them and over disjoint inputs and
     /// ranges. Each one's inputs stay live and readable until the manifest
@@ -62960,7 +63064,7 @@ impl Maint {
                 let _ = reply.send(out);
                 // A drain's slot made durable once the writer has its
                 // answer, off its wait.
-                if let Err(e) = self.sync_owed_slot() {
+                if let Err(e) = self.sync_owed_slot(true) {
                     self.shared.put_maint_err(e);
                 }
             }
@@ -62993,7 +63097,7 @@ impl Maint {
                 self.z_rewarm_join();
                 self.z_join_asks();
                 self.z_raw_settle();
-                self.sync_owed_slot()
+                self.sync_owed_slot(true)
             }
             MaintAsk::Checkpoint(dest) => {
                 // Every seal landed and durable, the names a pending slot
@@ -63004,7 +63108,7 @@ impl Maint {
                 if self.pending_on() && !self.pending.is_empty() {
                     self.publish()?;
                 }
-                self.sync_owed_slot()?;
+                self.sync_owed_slot(true)?;
                 self.checkpoint_into(&dest)
             }
             MaintAsk::ZSettle => {
@@ -63048,7 +63152,7 @@ impl Maint {
                 self.z_spares_after_settle = false;
                 self.z_settling = false;
                 swept?;
-                self.sync_owed_slot()
+                self.sync_owed_slot(true)
             }
         }
     }
@@ -63394,7 +63498,7 @@ impl Maint {
             let _ = self.publish();
             drop(op);
         }
-        let _ = self.sync_owed_slot();
+        let _ = self.sync_owed_slot(true);
         self.one_look(true);
         self.sync_helper = None;
     }
@@ -63501,6 +63605,7 @@ impl Maint {
             pending: Vec::new(),
             sync_helper: None,
             slot_sync_due: None,
+            slot_unsynced: false,
             retiring_wals,
             needs_log,
             retiring_tmps: Vec::new(),
@@ -63999,6 +64104,7 @@ impl Maint {
             // retires.
             self.sync_helper.as_ref().expect("started above").wait()?;
             self.slot.landed(to);
+            self.slot_unsynced = false;
             self.slot_synced(to, self.manifest_seq);
             self.pending = names.to_vec();
             self.shared
@@ -64636,6 +64742,7 @@ impl Maint {
     /// `inputs` are the range's pieces oldest first, as the live set
     /// orders them; the output takes the newest one's covered sequence.
     fn start_tier(&mut self, lo: Vec<u8>, hi: Option<Vec<u8>>, inputs: Vec<String>) -> Result<()> {
+        self.inputs_named_durable()?;
         let end_seq = inputs
             .iter()
             .filter_map(|n| Db::name_end_seq(n))
@@ -65272,18 +65379,58 @@ impl Maint {
             .fetch_max(covered, AtomicOrdering::AcqRel);
     }
 
+    /// Every segment a merge about to start may take named durable by a
+    /// slot on the device, which the open trusts: the slot a drain left
+    /// owed its fdatasync synced, and the names a pending slot left in
+    /// doubt published durable. A merge's output covers the sequence the
+    /// live set does, and its records are its inputs'; over a segment only
+    /// an unsynced slot names, the output stood past what the slot on the
+    /// device covers, and the merge's landing then wrote over the owed slot
+    /// and retired what held the segment's records -- a run's temp name, a
+    /// seal's log -- behind its own slot alone. A crash before that slot's
+    /// sync left the output past the slot the open took, so the open swept
+    /// it as a seal's whatever damage had taken the slot after
+    /// (`MERGE_NOTE_MAGIC`); with the inputs named durable first, no crash
+    /// leaves a merge's output past its slot, and the open holds one there
+    /// to its last key (`Db::unnamed_refusals`). The owed slot's sync here
+    /// is no drain's answer's and waits at no test's hold of it; a slot
+    /// whose sync failed, or was never reached, is written again, whole,
+    /// and synced, as the next publish would.
+    fn inputs_named_durable(&mut self) -> Result<()> {
+        if self.slot_sync_due.is_some() {
+            self.sync_owed_slot(false)?;
+        }
+        if self.slot_unsynced || (self.pending_on() && !self.pending.is_empty()) {
+            self.publish()?;
+        }
+        Ok(())
+    }
+
     /// The slot a drain left unsynced made durable, and the WAL and temp
-    /// names it covers retired: after the drain's answer, before a
-    /// settle returns, and at the close.
-    fn sync_owed_slot(&mut self) -> Result<()> {
+    /// names it covers retired: after the drain's answer, before a settle
+    /// returns, at the close, and before a merge starts
+    /// (`inputs_named_durable`). At a test's hold where `held`
+    /// (`Db::hold_owed_slot`), and otherwise past it: a slot synced past the hold is no longer one a power cut
+    /// may take, so it leaves the hold's count.
+    fn sync_owed_slot(&mut self, held: bool) -> Result<()> {
         let _io = self.r.unlend();
         if let Some(f) = self.slot_sync_due.take() {
-            seal_hold_wait(&self.shared, SEAL_HOLD_OWED_SLOT);
+            if held {
+                seal_hold_wait(&self.shared, SEAL_HOLD_OWED_SLOT);
+            } else if self.shared.seal_hold.load(AtomicOrdering::Relaxed) & SEAL_HOLD_OWED_SLOT != 0
+            {
+                let _ = self.shared.owed_slots_held.try_update(
+                    AtomicOrdering::AcqRel,
+                    AtomicOrdering::Acquire,
+                    |n| n.checked_sub(1),
+                );
+            }
             self.sync_slot(&f)?;
             // The owed slot is the one the last durable publish did not
             // write, of the sequence last written (`slot_sync_due`).
             let slot = self.slot.next();
             self.slot.landed(slot);
+            self.slot_unsynced = false;
             self.slot_synced(slot, self.manifest_seq);
             self.retire_covered();
         }
@@ -65310,6 +65457,7 @@ impl Maint {
             && self.slot_sync_due.is_some()
             && self.shared.tear_slot.swap(false, AtomicOrdering::AcqRel);
         let owed = self.slot_sync_due.take().is_some();
+        self.slot_unsynced = true;
         if owed && self.shared.seal_hold.load(AtomicOrdering::Relaxed) & SEAL_HOLD_OWED_SLOT != 0 {
             // A test's: the slot it counted owed is owed no longer.
             let _ = self.shared.owed_slots_held.try_update(
@@ -65514,6 +65662,7 @@ impl Maint {
             let (f, owed) = self.write_slot(to, self.covered_seq, &live, &[])?;
             self.sync_slot(&f)?;
             self.slot.landed(to);
+            self.slot_unsynced = false;
             self.slot_synced(to, self.manifest_seq);
             self.shared
                 .manifest_seq
@@ -71806,6 +71955,7 @@ impl Maint {
         {
             return Ok(());
         }
+        self.inputs_named_durable()?;
         if self.z_trace {
             // The merge's inputs by level and id, for the controller's trace:
             // a build ahead of a partition a merge then retires is a build

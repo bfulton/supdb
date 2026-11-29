@@ -75,14 +75,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   returns the memos' memory and is off, since the hot-raw policy's room is
   drawn from memory the slab moves. Done when the room is drawn from
   something else and the slab is priced again at both ten-million bounds.
-- [ ] **A fall back held by a segment's last key.** In the clear an open
-  sweeps an unnamed segment newer than every segment its slot names where
-  that slot's segments or a run's temp name hold its last key. A merge
-  output past what the slot covers that folded in a run's piece, whose temp
-  name the newer slot retired, reads as a seal's and is swept: under media
-  damage, its writes are lost. Done when a segment says in its bytes that it
-  is a merge's output and an open shows no merge in the crash window past
-  its slot.
 - [ ] **What `sync` answers after a seal fails.** A seal that fails at any
   step stops the seal queue for the open's life (`Shared::seal_wedged`).
   `flush` and `settle` answer it; `sync`, whose promise is in the log,
