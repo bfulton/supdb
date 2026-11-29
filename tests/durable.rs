@@ -1897,15 +1897,31 @@ fn run_arms() -> Vec<(&'static str, Options)> {
 
 /// The open run's temp file in `d`: the run's own log until it closes.
 fn run_tmp_name(d: &Path) -> std::ffi::OsString {
-    std::fs::read_dir(d)
+    // The next run's spare stands beside the open run's file wherever a
+    // landing's directory sync has made it since the run took the last one
+    // (`Options::run_spare`): empty, under the id the run reserved as it
+    // began, so above the run's. The first temp name in the directory's
+    // order was taken here once, and where the spare came first a test
+    // waited on the spare's inode for a link no run makes. The run's file
+    // may be empty itself, its writes refused, so it is told by its id.
+    let mut temps: Vec<std::ffi::OsString> = std::fs::read_dir(d)
         .unwrap()
         .map(|e| e.unwrap().file_name())
-        .find(|n| {
-            // An open run has taken the spare, so its file is the one.
+        .filter(|n| {
             let n = n.to_string_lossy();
             n.starts_with("direct-") && n.ends_with(".tmp")
         })
-        .expect("an open run's temp file")
+        .collect();
+    temps.sort();
+    let (run, spares) = temps.split_first().expect("an open run's temp file");
+    for s in spares {
+        assert_eq!(
+            std::fs::metadata(d.join(s)).unwrap().len(),
+            0,
+            "a temp name beside the open run's {run:?} that is not an empty spare: {s:?}"
+        );
+    }
+    run.clone()
 }
 
 /// A power cut of a store whose run is open: its files copied from `d` to
@@ -8621,6 +8637,41 @@ fn an_open_that_takes_an_unsynced_slot_never_overwrites_the_durable_one_under_a_
     an_open_over_an_owed_slot("cipher", under_cipher());
 }
 
+/// The premise of a test that reads the kernel's word on whether a page
+/// reached the device (`os_page_unwritten`, `os_page_kept_unwritten`):
+/// the store's directory `d` is on a filesystem that writes its pages back
+/// to a device. A file written and fsynced there has to read as written
+/// by the instrument the test reads. A tmpfs never writes a page back, so
+/// its pages read as unwritten after any fsync, and a test of what an open
+/// made durable fails there at its first fsynced file, as if the open had
+/// skipped it; the premise names what the directory lacks instead.
+fn os_writes_back(d: &Path) {
+    let probe = d.join("writeback-premise");
+    std::fs::write(&probe, vec![1u8; 4096]).unwrap();
+    std::fs::File::open(&probe).unwrap().sync_all().unwrap();
+    let flags = os_page_unwritten(&probe);
+    #[cfg(target_os = "linux")]
+    let kept = flags
+        .is_none()
+        .then(|| os_page_kept_unwritten(&probe))
+        .flatten();
+    #[cfg(not(target_os = "linux"))]
+    let kept: Option<bool> = None;
+    std::fs::remove_file(&probe).unwrap();
+    assert!(
+        flags != Some(true) && kept != Some(true),
+        "the premise: {} is on no filesystem that writes its pages back to a device \
+         (a tmpfs, a ramfs): a file written and fsynced there reads as not on the \
+         device ({}), so what an open made durable cannot be read here",
+        d.display(),
+        if flags.is_some() {
+            "its page dirty in the kernel's page flags"
+        } else {
+            "its page kept by a drop of clean pages"
+        }
+    );
+}
+
 /// Whether the page cache holds the first page of `path` dirty or under
 /// writeback -- not yet what the device holds -- read from the kernel
 /// (`/proc/self/pagemap` over a mapping of the file, then
@@ -8694,6 +8745,7 @@ fn an_open_syncs_its_slot(tag: &str, base: Options) {
     use std::os::unix::fs::FileExt;
     let opts = os_opts(&base);
     let d = dir(&format!("os-open-sync-{tag}"));
+    os_writes_back(&d);
     let control = d.with_extension("control");
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let mut model = BTreeMap::new();
@@ -11148,6 +11200,7 @@ fn oo_dirty(path: &Path) {
 fn a_pending_segment_adopted_by_an_open(how: OoTear, ord_durable: bool, pieces: bool) {
     let tag = format!("{how:?}-ord{ord_durable}-pieces{pieces}");
     let d = dir(&format!("oo-pend-{tag}"));
+    os_writes_back(&d);
     let opts = Options {
         manifest_pending: true,
         ord_durable,
