@@ -1,0 +1,13 @@
+--- a/tests/durable.rs
++++ b/tests/durable.rs
+@@ -13212,6 +13212,10 @@
+             w.end_with(false).unwrap();
+         }
+         w.mark().unwrap();
++        // Probe: the writer late to count after the mark.
++        if let Ok(ms) = std::env::var("PROBE_HELPER_LATE_MS") {
++            std::thread::sleep(std::time::Duration::from_millis(ms.parse().unwrap()));
++        }
+         assert_eq!(fault.failed(), 0, "no helper runs below its stride");
+         w.fail_next_sync();
+         assert!(

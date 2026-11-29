@@ -13206,12 +13206,24 @@ fn a_sync_failed_by_a_test_beside_a_helper_seam_answers_the_failure() {
             SegmentWriter::create(&d.join(format!("run-{helper_failed}.sup")), &opts).unwrap();
         w.set_inline_max(256);
         w.set_marks(true);
-        for k in 0..100u32 {
+        // Records the mark leaves below the helper's stride: the helper
+        // syncs once the file is `sync_ahead` past what is synced, and a
+        // hundred of them marked left it at 16384 bytes, the stride
+        // itself, so a helper that looked before the count below took a
+        // sync, failed it where armed, and the count read 1.
+        for k in 0..50u32 {
             w.begin(&hkey(k)).unwrap();
             w.value(&hval(k));
             w.end_with(false).unwrap();
         }
         w.mark().unwrap();
+        let on_file = std::fs::metadata(d.join(format!("run-{helper_failed}.sup")))
+            .unwrap()
+            .len();
+        assert!(
+            on_file < opts.sync_ahead,
+            "the premise: the marked file, {on_file} bytes, is below the helper's stride"
+        );
         assert_eq!(fault.failed(), 0, "no helper runs below its stride");
         w.fail_next_sync();
         assert!(
