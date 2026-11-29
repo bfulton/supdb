@@ -250,7 +250,16 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   in the file; a full-copy checkpoint; mechanical mutants over
   `src/db/onefile.rs`; and what leans explained, among it the three-thread
   read pass under 1 GiB at 0.94x and the pass after the full rewrite under a
-  cipher at 0.32-0.43x. Done when the default is set where the suite reads
+  cipher at 0.32-0.43x. With nothing of the store left beside it, the
+  directory goes: a store is made at the path of a file the caller names,
+  where today the data file is `store.one` in a directory. The file's table
+  then names an extent by its kind and its number, where today it carries
+  the name the extent had as a file, prefix and extension, which is how the
+  engine tells a segment from an index; and a refusal names the file and a
+  place in it, with no name to show, which takes the label a store under a
+  cipher shows today (`vault::shown`) out with it. Open: the file's
+  extension, `.sup` or one of its own, and with it what a segment published
+  on its own is called. Done when the default is set where the suite reads
   it better and the gate passes, or the layout is refuted. Design:
   `scratch/onefile/design.md` at `5b81772`.
 - [ ] **The ordered load under a cipher.** In the encrypted quick row at
