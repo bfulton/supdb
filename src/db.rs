@@ -45942,6 +45942,20 @@ impl Db {
         self.wal.frames_unsynced() || !self.loose_wals.is_empty() || self.wal_dir_unsynced
     }
 
+    /// A test's: `wal_unsynced` by its parts -- the live file's frames
+    /// unsynced, the files rotations left loose, the directory entry a new
+    /// file is owed -- and whether the live file holds nothing past its
+    /// header, so that an entry owed alone owes no commit.
+    #[doc(hidden)]
+    pub fn wal_owed(&self) -> (bool, usize, bool, bool) {
+        (
+            self.wal.frames_unsynced(),
+            self.loose_wals.len(),
+            self.wal_dir_unsynced,
+            self.wal.written <= self.wal.head,
+        )
+    }
+
     /// The live WAL: its path, the bytes of it behind a barrier, and the
     /// bytes written to it. Everything between the two is what a power loss
     /// may take; a crash experiment takes a random amount of it, because a process
