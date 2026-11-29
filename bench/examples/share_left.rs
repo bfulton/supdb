@@ -12,8 +12,10 @@
 //! afresh every round, the arms run by turns with the order turned a place
 //! each round. `supdb-heldnoframes` shares on demand; `supdb-heldnoshare`
 //! takes the threads' puts through the one writer, so its scans are the
-//! block cache's after the same writes. Each pass prints its rate in
-//! thousands of scans a second and the arm's share counters after it.
+//! block cache's after the same writes. Each round prints its passes'
+//! rates in thousands of scans a second and the arm's share counters
+//! after them: the tables installed and left, and the live tables scans
+//! closed and settled (`Reader::leave_idle`).
 //! `SHARE_LEFT_GAP_MS` sleeps that long after the writers drop, before
 //! the first pass (none where not given).
 use std::time::{Duration, Instant};
@@ -131,7 +133,7 @@ fn main() {
             }
             let c = e.counters();
             println!(
-                "{arm} round {round} size {size} threads {threads}: before {before:.1} writes {write_ms:.0} ms, after {} k scans/s; installs {:.0} leaves {:.0}",
+                "{arm} round {round} size {size} threads {threads}: before {before:.1} writes {write_ms:.0} ms, after {} k scans/s; installs {:.0} leaves {:.0} closed {:.0} settled {:.0}",
                 rates
                     .iter()
                     .map(|r| format!("{r:.1}"))
@@ -139,6 +141,8 @@ fn main() {
                     .join(" "),
                 get(&c, "share_installs"),
                 get(&c, "share_leaves"),
+                get(&c, "share_closed"),
+                get(&c, "share_settled"),
             );
             drop(e);
             let _ = std::fs::remove_dir_all(&dir);
