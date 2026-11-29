@@ -75,7 +75,7 @@ Shown once each at `0c4716c3`, over the `durable` binary (247 tests, about 20 s)
 | `premise.sh tmpfs f1 -- $B` | `TMPDIR` on the mount | green |
 | `premise.sh drop d0 -- sleep 1` (a run too short for a drop) | 0 drops | exit 3, "the drop premise was not applied" |
 
-**Lead, not forced:** the cipher open test's control is a file it leaves unsynced and reads as waiting for writeback; a machine-wide `sync` beside it (the cost count's drop, an operator's) writes it back inside the test's window. The test's premise is that nothing beside it syncs the device. Next: force it with a `sync` at the window (a probe after the control's write), and, as `durable`'s tmpfs fix did, have the control's reading say when it cannot hold.
+**Lead, since forced and fixed (`flake-hunt-1.md`, its row):** the cipher open test's control is a file it leaves unsynced and reads as waiting for writeback; a machine-wide `sync` beside it (the cost count's drop, an operator's) writes it back inside the test's window. The test's premise is that nothing beside it syncs the device. Next: force it with a `sync` at the window (a probe after the control's write), and, as `durable`'s tmpfs fix did, have the control's reading say when it cannot hold.
 
 The whole `test` group under each mode is phase 4's to run, on the last merged tree: `HUNT_OUT=DIR sh release/findings/flake-hunt-2/premise.sh drop TAG`, then `mem` and `DROP_SYNC=1 ... drop`.
 

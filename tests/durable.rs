@@ -8513,7 +8513,13 @@ fn os_page_cache_kept_unwritten(path: &Path) -> Option<bool> {
 /// flags where the process may read them, the page cache's drop of clean
 /// pages where it may not (`os_page_kept_unwritten`) -- with a file the
 /// open never touches, written the same way, the control that the
-/// instrument sees a page not yet written back.
+/// instrument sees a page not yet written back. The kernel's word says
+/// a page was written back, never by whom: a sync of the whole machine's
+/// beside the test (another process's, a drop's) writes the slots back
+/// too. The control is written before the slots, so that any writeback
+/// after their writes reaches it as well, and the kernel's word is judged
+/// only while the control still reads not written back; where it does
+/// not, the test says so and the calls are the test.
 fn an_open_syncs_its_slot(tag: &str, base: Options) {
     use std::os::unix::fs::FileExt;
     let opts = os_opts(&base);
@@ -8529,6 +8535,9 @@ fn an_open_syncs_its_slot(tag: &str, base: Options) {
     let seqs = [0, 1].map(|j| os_seq_of(&bytes[j]));
     let newest = if seqs[0] > seqs[1] { 0 } else { 1 };
     assert!(seqs[newest].is_some(), "{tag}: a slot: {seqs:?}");
+    // The control first: a writeback after the slots' writes is after
+    // its write too.
+    std::fs::write(&control, &bytes[newest]).unwrap();
     // Both slots written again as they are, so neither is on the device
     // until something syncs it: what a kill after their writes leaves.
     for j in 0..2 {
@@ -8538,7 +8547,6 @@ fn an_open_syncs_its_slot(tag: &str, base: Options) {
             .unwrap();
         f.write_all_at(&bytes[j], 0).unwrap();
     }
-    std::fs::write(&control, &bytes[newest]).unwrap();
     #[cfg(target_os = "linux")]
     let before = [0, 1].map(|j| os_page_unwritten(&d.join(OS_SLOTS[j])));
     let from = Db::trace_dir_io(&d, true).len();
@@ -8558,6 +8566,20 @@ fn an_open_syncs_its_slot(tag: &str, base: Options) {
     // page was written, which is Linux's alone (a drop of clean pages and
     // `mincore` after it); elsewhere the calls' record above is the test.
     #[cfg(target_os = "linux")]
+    let foreign = |control: Option<bool>| {
+        // Written before the slots and synced by nobody here, the control
+        // read as written back is a writeback this test did not cause,
+        // after the slots' writes: the kernel's word cannot tell the
+        // open's fdatasync from it.
+        let foreign = control == Some(false);
+        if foreign {
+            eprintln!(
+                "{tag}: a writeback beside the test reached the control; the calls are the test"
+            );
+        }
+        foreign
+    };
+    #[cfg(target_os = "linux")]
     if !os_pages_track_the_device() {
         eprintln!("{tag}: the kernel's word on a page says nothing of the device here");
     } else if before.iter().any(|b| b.is_none()) {
@@ -8565,37 +8587,42 @@ fn an_open_syncs_its_slot(tag: &str, base: Options) {
         // each page was written: the control, written and synced by
         // nobody, has to read as not written, or the instrument read
         // nothing.
-        let control_kept = os_page_kept_unwritten(&control);
         let after = [0, 1].map(|j| os_page_kept_unwritten(&d.join(OS_SLOTS[j])));
-        assert_eq!(
-            control_kept,
-            Some(true),
-            "{tag}: the control, a file the open does not touch, is still not written back"
-        );
-        assert_eq!(
-            after,
-            [Some(false), Some(false)],
-            "{tag}: both slots (the open took {}) are on the device once the open has returned",
-            OS_SLOTS[newest]
-        );
+        let control_kept = os_page_kept_unwritten(&control);
+        if !foreign(control_kept) {
+            assert_eq!(
+                control_kept,
+                Some(true),
+                "{tag}: the control, a file the open does not touch, is still not written back"
+            );
+            assert_eq!(
+                after,
+                [Some(false), Some(false)],
+                "{tag}: both slots (the open took {}) are on the device once the open has returned",
+                OS_SLOTS[newest]
+            );
+        }
     } else {
-        assert_eq!(
-            before,
-            [Some(true), Some(true)],
-            "{tag}: the instrument sees the slots just written as not on the device"
-        );
         let after = [0, 1].map(|j| os_page_unwritten(&d.join(OS_SLOTS[j])));
-        assert_eq!(
-            after,
-            [Some(false), Some(false)],
-            "{tag}: both slots (the open took {}) are on the device once the open has returned",
-            OS_SLOTS[newest]
-        );
-        assert_eq!(
-            os_page_unwritten(&control),
-            Some(true),
-            "{tag}: the control, a file the open does not touch, still waits for writeback"
-        );
+        let control_waits = os_page_unwritten(&control);
+        if !foreign(control_waits) {
+            assert_eq!(
+                control_waits,
+                Some(true),
+                "{tag}: the control, a file the open does not touch, still waits for writeback"
+            );
+            assert_eq!(
+                before,
+                [Some(true), Some(true)],
+                "{tag}: the instrument sees the slots just written as not on the device"
+            );
+            assert_eq!(
+                after,
+                [Some(false), Some(false)],
+                "{tag}: both slots (the open took {}) are on the device once the open has returned",
+                OS_SLOTS[newest]
+            );
+        }
     }
     for (k, v) in model.iter().step_by(97) {
         assert_eq!(read_vec(&db, k), vec![v.clone()], "{tag}");
