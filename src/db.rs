@@ -4941,6 +4941,14 @@ fn wal_header(kind: u8) -> [u8; 8] {
     h
 }
 
+/// Whether the files a store begins are laid in pages: always, but where
+/// `SUPDB_WAL_UNPAGED` is set, which a pricing of the pages in one binary
+/// sets for one of its two runs (the prototype's; not for landing).
+fn wal_pages_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SUPDB_WAL_UNPAGED").is_none())
+}
+
 /// The kind byte's bit for a file laid in pages (`WAL_PAGE`): every page
 /// begins with a header that says how far the log was durable when the
 /// page was begun (`wal_page_header`), and the frames, or under a cipher
@@ -5365,7 +5373,7 @@ impl Wal {
             file,
             path: path.to_path_buf(),
             id,
-            paged: true,
+            paged: enc.is_some() || wal_pages_on(),
             durable,
             handed: durable,
             laid: Vec::new(),
@@ -5418,6 +5426,9 @@ impl Wal {
     ) -> Result<(Option<vault::LogCipher>, Vec<u8>)> {
         let page = wal_page_header(id, 0, durable);
         let Some(v) = path.parent().and_then(vault::under) else {
+            if !wal_pages_on() {
+                return Ok((None, wal_header(kind).to_vec()));
+            }
             let mut head = wal_header(kind | WAL_PAGED).to_vec();
             head.extend_from_slice(&page);
             return Ok((None, head));
@@ -5534,7 +5545,7 @@ impl Wal {
             let paged = f.seek(SeekFrom::Start(0)).is_ok()
                 && f.read_exact(&mut h).is_ok()
                 && wal_paged(&h);
-            if !paged {
+            if !paged && wal_pages_on() {
                 f.set_len(0)?;
             }
         }
@@ -5597,7 +5608,7 @@ impl Wal {
             file,
             path: path.to_path_buf(),
             id,
-            paged: true,
+            paged: wal_pages_on(),
             durable,
             handed: durable,
             laid: Vec::new(),
@@ -5708,7 +5719,7 @@ impl Wal {
             enc = e;
             loose = kind != WAL_CHAINED;
             after_run = kind == WAL_LOOSE_RUN;
-            paged = true;
+            paged = enc.is_some() || wal_pages_on();
         } else if let Some(v) = path.parent().and_then(vault::under) {
             // The file replay accepted: its key from its header, and the
             // records from here under nonces this open draws.
