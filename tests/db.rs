@@ -7187,10 +7187,23 @@ fn fold_model_with(block_cache: bool, hot_copy: bool) {
     m.append(&mut db, &key(30), "f");
     m.append(&mut db, &key(33), "f");
     db.commit().unwrap();
+    // The seal's landing held until the settle below: every phase up to
+    // it reads with the frozen table standing, which the segment work,
+    // on a thread of its own, would otherwise land as soon as the seal
+    // finished -- in one file, within the first check.
+    let standing = |db: &Db, at: &str| {
+        assert_eq!(
+            (db.frozen_tables(), db.in_flight().0),
+            (1, true),
+            "{at}: the held seal's frozen table stands"
+        );
+    };
+    db.hold_seal_landing(true);
     db.seal().unwrap();
-    assert!(db.in_flight().0);
+    standing(&db, "the seal");
     m.check(&db, "frozen over the partitions, snapshot built");
     held(&db, 0);
+    standing(&db, "frozen over the partitions, snapshot built");
     // Live writes to frozen keys, each creating a live entry.
     m.delete(&mut db, &key(300));
     m.append(&mut db, &key(303), "l");
@@ -7200,6 +7213,7 @@ fn fold_model_with(block_cache: bool, hot_copy: bool) {
     m.append(&mut db, &key(603), "l");
     m.check(&db, "live over frozen, through the side list");
     held(&db, 0);
+    standing(&db, "live over frozen, through the side list");
     // More keys than the side list may hold before a scan rebuilds the
     // snapshot: the rebuild happens with the tables standing, and the
     // writes after are filed under blocks whose bounds were walked again.
@@ -7211,6 +7225,7 @@ fn fold_model_with(block_cache: bool, hot_copy: bool) {
     }
     m.check(&db, "a burst that rebuilds the snapshot under the tables");
     held(&db, 0);
+    standing(&db, "a burst that rebuilds the snapshot under the tables");
     // With the forms holding the pieces' fold alone, a block dense with
     // memtable keys overlays the snapshot and is not held wide.
     assert!(
@@ -7224,6 +7239,7 @@ fn fold_model_with(block_cache: bool, hot_copy: bool) {
     }
     m.check(&db, "a burst the wide blocks file");
     held(&db, 0);
+    standing(&db, "a burst the wide blocks file");
     // Still under the rebuild threshold, and past the count the memtable
     // holds before it rehashes: every filed key's slot is renumbered,
     // in the wide blocks' orders and in the snapshot's side runs, and
@@ -7233,6 +7249,7 @@ fn fold_model_with(block_cache: bool, hot_copy: bool) {
     }
     m.check(&db, "a burst that rehashes under the filed keys");
     held(&db, 0);
+    standing(&db, "a burst that rehashes under the filed keys");
     // Past the snapshot's count: the rebuild happens with wide blocks
     // standing that hold filed keys, whose order names slots the new
     // snapshot holds.
@@ -7241,6 +7258,7 @@ fn fold_model_with(block_cache: bool, hot_copy: bool) {
     }
     m.check(&db, "a burst that rebuilds the snapshot under wide blocks");
     held(&db, 0);
+    standing(&db, "a burst that rebuilds the snapshot under wide blocks");
     // Keys filed into wide blocks after that rebuild: a wide block kept
     // across it would count them against the order it made before.
     for k in 10600..10640 {
@@ -7249,6 +7267,7 @@ fn fold_model_with(block_cache: bool, hot_copy: bool) {
     m.delete(&mut db, &burst(7));
     m.check(&db, "keys filed into wide blocks after the rebuild");
     held(&db, 0);
+    standing(&db, "keys filed into wide blocks after the rebuild");
     assert!(
         !block_cache || hot_copy || db.block_cache_wide() > 0,
         "the wide blocks stand after the rebuild"
@@ -7263,6 +7282,8 @@ fn fold_model_with(block_cache: bool, hot_copy: bool) {
     m.append(&mut db, "key-00151y", "between-after-rebuild");
     m.check(&db, "writes filed after the rebuild");
     held(&db, 0);
+    standing(&db, "writes filed after the rebuild");
+    db.hold_seal_landing(false);
     db.settle().unwrap();
     m.check(&db, "pieces and live");
     held(&db, 0);
