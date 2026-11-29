@@ -23387,6 +23387,19 @@ fn a_syncing_commits_burst_batches_are_paced_behind_the_thread() {
                 );
             }
         }
+        // A syncing commit lends its batch and, at the compact form's gate
+        // or unpaced, holds for nothing; nothing takes the upkeep back
+        // before the settle below: the thread files it when it runs,
+        // which on a loaded machine is after the commit returns, so the
+        // pass is waited for by the count it leaves.
+        let t = std::time::Instant::now();
+        while db.upkeep_counts()[0] == before[0] {
+            assert!(
+                t.elapsed().as_secs() < 60,
+                "the thread never filed the lent batches"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         let after = db.upkeep_counts();
         let (passes, holds) = (after[0] - before[0], after[4] - before[4]);
         db.zgate_set(0);
