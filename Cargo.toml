@@ -44,9 +44,11 @@ ring = "0.17"
 # `supdb_emulated` is set by the CI job that runs the unit tests under
 # qemu-user (`.github/workflows/ci.yml`, cross-arm), which takes `madvise`
 # advice as a no-op: the tests that read the kernel's answer to that advice
-# are compiled out there and run on the native legs.
+# are compiled out there and run on the native legs. `supdb_tsan` is set by
+# scripts/tsan.sh, which builds the shared table's copies in atomics the
+# sanitizer sees in place of the x86-64 copy in assembly.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(supdb_emulated)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(supdb_emulated)', 'cfg(supdb_tsan)'] }
 unsafe_op_in_unsafe_fn = "deny"
 
 [profile.release]

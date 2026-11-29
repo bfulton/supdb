@@ -15481,18 +15481,17 @@ fn a_write_after_a_handed_seal_takes_a_fresh_table_from_whichever_side_swapped()
         let d = dir("handed-tail-landing-first");
         let n = 14_000u32;
         let mut db = load_ordered_with_tail(&d, n);
+        assert_eq!(db.tail_swaps(), (0, 0), "no table replaced before the sync");
         db.sync().unwrap();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let readers = tail_readers(&db, n, &stop);
-        let t = std::time::Instant::now();
-        while db.unsealed_keys() > 0 {
-            assert!(
-                t.elapsed() < std::time::Duration::from_secs(20),
-                "the tail did not land"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        // Waited for by the count the replacing leaves: the landing
+        // publishes the state its fresh table is in and counts the swap
+        // after, so the store reads no unsealed key a moment before the
+        // count says who replaced the table.
+        wait_for("the handed table's replacing", || db.tail_swaps() != (0, 0));
         assert_eq!(db.tail_swaps(), (0, 1), "the landing replaced the table");
+        assert_eq!(db.unsealed_keys(), 0, "the tail landed");
         // Writes of every kind after: updates of loaded keys under the
         // readers, then -- the readers' model ends at `n` -- keys above
         // the store's greatest, which go direct again over the empty
@@ -18487,16 +18486,13 @@ fn a_landing_makes_a_fresh_table_only_where_it_installs_one() {
         // every landing's but the sync's.
         wait_for("the mid-load seal's landing", || !db.in_flight().0);
         let before = db.seal_waits().landing_tables;
+        assert_eq!(db.tail_swaps(), (0, 0), "no table replaced before the sync");
         db.sync().unwrap();
-        let t = std::time::Instant::now();
-        while db.unsealed_keys() > 0 {
-            assert!(
-                t.elapsed() < std::time::Duration::from_secs(20),
-                "the tail did not land"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        // Waited for by the count the replacing leaves, which the landing
+        // makes after it publishes the state its fresh table is in.
+        wait_for("the handed table's replacing", || db.tail_swaps() != (0, 0));
         assert_eq!(db.tail_swaps(), (0, 1), "the landing replaced the table");
+        assert_eq!(db.unsealed_keys(), 0, "the tail landed");
         assert_eq!(
             db.seal_waits().landing_tables - before,
             1,
