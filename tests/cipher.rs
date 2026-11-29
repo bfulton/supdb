@@ -3154,8 +3154,12 @@ fn a_loose_log_chained_in_place_opens_either_side_of_the_write() {
         db.commit().unwrap();
     }
     let want = digest_of_model(&model);
-    // The files the policy left loose, before the sync that chains them.
-    let loose: Vec<(String, Vec<u8>)> = snapshot(&dir)
+    // The files the policy left loose, before the sync that chains them:
+    // read with the segment work paused, which retires files beside.
+    let paused = db.pause_segment_work();
+    let listed = snapshot(&dir);
+    drop(paused);
+    let loose: Vec<(String, Vec<u8>)> = listed
         .into_iter()
         .filter(|(n, b)| n.starts_with("wal-") && b.starts_with(b"SUPDBWE") && b.get(7) == Some(&5))
         .collect();
