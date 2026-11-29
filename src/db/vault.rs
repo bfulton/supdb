@@ -5586,31 +5586,47 @@ pub(crate) mod tests {
             let e = len(&path).unwrap_err().to_string();
             assert!(e.contains("another shape"), "{e}");
         }
-        // A header that says a sixteen-gibibyte file over a sparse one
-        // that agrees: the cache's view of it is refused at the first
-        // chunk's tag, before anything is sized by the length.
-        let huge = crypt::Header::new(1 << 34, 12, good[24..40].try_into().unwrap(), 0).unwrap();
-        let mut bad = good.clone();
-        bad[..crypt::Header::LEN].copy_from_slice(&huge.encode());
-        std::fs::write(&env, &bad).unwrap();
-        OsFile::options()
-            .write(true)
-            .open(&env)
-            .unwrap()
-            .set_len(huge.stored_len())
-            .unwrap();
-        {
+        // A header that says a file of gibibytes over a sparse one that
+        // agrees: the cache's view of it is refused at the first chunk's
+        // tag, before anything is sized by the header's length. The
+        // envelope is mapped whole first (`pager::Back::open`), at the
+        // file's length, which the header cannot make larger than the file
+        // is, and which is all the map costs a native process. Under
+        // qemu-user (8.2) a guest's shared map of a file is laid down first
+        // as a shared anonymous map, which the kernel charges: where that
+        // is more than its memory and swap (`overcommit_memory` 0, a cloud
+        // container with no swap), the map fails with ENOMEM, as it does
+        // natively where the address space is under the file's length
+        // (`prlimit --as`). A gibibyte is mapped everywhere and held to the
+        // tag; sixteen are held to a refusal at the tag or at the map, the
+        // test saying which.
+        for (huge_len, may_not_map) in [(1u64 << 30, false), (1 << 34, true)] {
+            let huge =
+                crypt::Header::new(huge_len, 12, good[24..40].try_into().unwrap(), 0).unwrap();
+            let mut bad = good.clone();
+            bad[..crypt::Header::LEN].copy_from_slice(&huge.encode());
+            std::fs::write(&env, &bad).unwrap();
+            OsFile::options()
+                .write(true)
+                .open(&env)
+                .unwrap()
+                .set_len(huge.stored_len())
+                .unwrap();
             let (_held, path) = opened();
             assert_eq!(
                 len(&path).unwrap(),
-                1 << 34,
+                huge_len,
                 "the length agrees with the file"
             );
-            let e = map(&path)
-                .err()
-                .expect("a view of a forged length")
-                .to_string();
-            assert!(e.contains("failed its check"), "{e}");
+            let e = map(&path).err().expect("a view of a forged length");
+            if may_not_map && e.kind() == ErrorKind::OutOfMemory {
+                eprintln!("{huge_len}: refused at the map, which this host cannot make: {e}");
+                continue;
+            }
+            assert!(
+                e.to_string().contains("failed its check"),
+                "{huge_len}: {e}"
+            );
         }
         std::fs::write(&env, &good).unwrap();
         let (_held, path) = opened();
