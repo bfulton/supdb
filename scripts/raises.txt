@@ -167,3 +167,4 @@ tests/data/cost-entries.txt	Db::fail_next_one_sync	0	1	guarantees: a test seam o
 tests/data/cost-entries.txt	Db::one_sync_fault_pending	0	1	guarantees: a test seam or an accessor read once an open, at no key, entry, block or step of an operation
 tests/data/cost-entries.txt	Db::refuse_one_growth	0	1	guarantees: a test seam or an accessor read once an open, at no key, entry, block or step of an operation
 tests/data/cost-entries.txt	Db::wal_owed	0	1	guarantees: a test seam or an accessor read once an open, at no key, entry, block or step of an operation
+tests/data/cost-entries.txt	Db::refuse_one_room	0	1	guarantees: a test seam, at no key, entry, block or step of an operation

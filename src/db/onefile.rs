@@ -417,10 +417,12 @@ pub(crate) struct One {
     /// through the table's (`One::sync`, `FAIL_TABLE`) fails as a
     /// writeback error fails it, before it is issued.
     fail_sync: std::sync::atomic::AtomicU8,
-    /// A test's (`Db::refuse_one_growth`): while set, the data file is
-    /// made longer by nothing, as a device with no room refuses it
-    /// (`reserve`).
-    no_room: AtomicBool,
+    /// A test's (`Db::refuse_one_growth`, `Db::refuse_one_room`): while
+    /// `NO_GROWTH`, the data file is made longer by nothing, as a device
+    /// with no room refuses it (`reserve`); while `NO_ROOM`, no file is
+    /// given room either, from what is free in the data file or behind it
+    /// (`room`, `ExtFile::grow`), so the first writer to ask is refused.
+    no_room: std::sync::atomic::AtomicU8,
     /// A test's: the room a file is given at its first write where it
     /// said nothing, in place of the write's own length, so that a file
     /// outgrows its room at its second.
@@ -441,6 +443,11 @@ pub(crate) struct One {
 /// table's.
 const FAIL_OWN: u8 = 1;
 const FAIL_TABLE: u8 = 2;
+
+/// `One::no_room`'s values: the data file grown by nothing, and no room
+/// given at all.
+const NO_GROWTH: u8 = 1;
+const NO_ROOM: u8 = 2;
 
 /// Whether a name the engine makes is a file this module keeps: a seal's
 /// or a merge's output under its temp name, an ordered index, a form
@@ -523,7 +530,7 @@ impl One {
             head_reads: AtomicU64::new(0),
             dead: AtomicBool::new(false),
             fail_sync: std::sync::atomic::AtomicU8::new(0),
-            no_room: AtomicBool::new(false),
+            no_room: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
             tight: AtomicBool::new(false),
             #[cfg(test)]
@@ -584,6 +591,7 @@ impl One {
     /// building the form files those reads were waiting for.
     fn room(&self, s: &mut Inner, len: u64, align: u64) -> Result<u64> {
         debug_assert!(len.is_multiple_of(GRAIN) && len > 0);
+        self.no_room_at_all()?;
         if let Some(at) = s.space.take(len, align) {
             return Ok(at);
         }
@@ -621,7 +629,7 @@ impl One {
     /// device with no room refuses here and not at a page's writeback; the
     /// length alone elsewhere, and where the filesystem has no such call.
     fn reserve(&self, from: u64, to: u64) -> Result<()> {
-        if self.no_room.load(Ordering::Acquire) {
+        if self.no_room.load(Ordering::Acquire) != 0 {
             return Err(Error::from_raw_os_error(libc::ENOSPC));
         }
         #[cfg(target_os = "linux")]
@@ -945,9 +953,23 @@ impl One {
     }
 
     /// A test's: the data file is made longer by nothing while `on`
-    /// (`no_room`).
-    pub(crate) fn refuse_growth(&self, on: bool) {
-        self.no_room.store(on, Ordering::Release);
+    /// (`no_room`), and with `all` no file is given room at all.
+    pub(crate) fn refuse_growth(&self, on: bool, all: bool) {
+        let v = match (on, all) {
+            (false, _) => 0,
+            (true, false) => NO_GROWTH,
+            (true, true) => NO_ROOM,
+        };
+        self.no_room.store(v, Ordering::Release);
+    }
+
+    /// The test's refusal of any room (`no_room`, `NO_ROOM`).
+    #[inline]
+    fn no_room_at_all(&self) -> Result<()> {
+        if self.no_room.load(Ordering::Relaxed) == NO_ROOM {
+            return Err(Error::from_raw_os_error(libc::ENOSPC));
+        }
+        Ok(())
     }
 
     /// `ExtFile::ride` for the file under `name`, by a caller that has
@@ -1540,6 +1562,7 @@ impl ExtFile {
             };
             return Ok(());
         }
+        one.no_room_at_all()?;
         // Half as much again, a step at the least: a file that keeps
         // growing asks a few times a doubling.
         let want = up(end.max(loc.cap + (loc.cap / 2).max(STEP)), GRAIN);

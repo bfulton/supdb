@@ -1349,8 +1349,10 @@ fn a_failed_sync_of_the_tables_description_lists_nothing_it_was_for() {
     }
     let listed = db.one_counts().unwrap().listed;
     wait_for("the table's sync, failed", || !db.one_sync_fault_pending());
-    // The look after it, a second on, lists nothing either.
-    std::thread::sleep(std::time::Duration::from_millis(1500));
+    // The segment work takes a pause at the head of its loop alone, so a
+    // pause it answers is past the look that took the failure, whatever
+    // that look would have published.
+    drop(db.pause_segment_work());
     let c = db.one_counts().unwrap();
     assert_eq!(
         c.listed, listed,
@@ -1398,50 +1400,129 @@ fn try_load(
     db.commit()
 }
 
-/// A device with no room for the data file to grow. Whichever of the
-/// store's writers asks first is refused and the failure is answered: a
-/// seal's stops the queue, and every flush and settle answers it until the
-/// store is reopened, as a seal's failed sync does; a merge's or a form
-/// build's is answered once, and the store goes on once there is room. A
-/// `sync` answers nothing of either, reads go on, and the store a kill
-/// leaves reopens with every commit and seals again.
+/// A device with no room for the data file to grow, met by a seal: the
+/// store's merges held and its compact form off, so the seal is the
+/// writer the refusal reaches. The queue stops, and every flush and
+/// settle answers the refusal until the store is reopened, as a seal's
+/// failed sync is; a `sync` answers nothing of it, reads go on, and the
+/// store a kill leaves reopens with every commit and seals again.
 #[test]
-fn a_data_file_with_no_room_to_grow_is_answered_and_a_seal_it_fails_stops_the_queue() {
-    a_data_file_with_no_room_to_grow_is_answered_in(small, "");
+fn a_seal_the_data_file_has_no_room_for_stops_the_queue() {
+    a_data_file_with_no_room_to_grow_is_answered_in(small, "", Refused::Seal);
+}
+
+/// Under a cipher a flush writes beside its seal (an ordered index's
+/// envelope among them), and what is refused first at a flush is not the
+/// seal: every seal lands and the queue goes on, every flush answers the
+/// refusal while there is no room, and once there is the store flushes,
+/// reads as itself and reopens so.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_flush_under_a_cipher_with_no_room_answers_it_until_there_is() {
+    a_data_file_with_no_room_to_grow_is_answered_in(sealed_small, "sealed-", Refused::Flush);
+}
+
+/// The same device met by a merge: the pieces it merges made while merges
+/// were held, the room refused, then the merge let go. The refusal is
+/// answered once, the seal queue goes on, and once there is room again
+/// the store merges, reads as itself and reopens so.
+#[test]
+fn a_merge_the_data_file_has_no_room_for_is_answered_once() {
+    a_data_file_with_no_room_to_grow_is_answered_in(small, "", Refused::Merge);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_data_file_with_no_room_to_grow_is_answered_and_a_seal_it_fails_stops_the_queue_under_a_cipher()
-{
-    a_data_file_with_no_room_to_grow_is_answered_in(sealed_small, "sealed-");
+fn a_merge_the_data_file_has_no_room_for_is_answered_once_under_a_cipher() {
+    a_data_file_with_no_room_to_grow_is_answered_in(sealed_small, "sealed-", Refused::Merge);
 }
 
-fn a_data_file_with_no_room_to_grow_is_answered_in(small: fn(bool) -> Options, tag: &str) {
-    let root = tdir(tag, "no-room");
+/// Which of the store's writers a test of a full device leads the refusal
+/// to.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Refused {
+    /// A seal, in the clear: it stops the queue.
+    Seal,
+    /// A merge: answered once.
+    Merge,
+    /// Whatever a flush under a cipher writes first: answered by every
+    /// flush while there is no room.
+    Flush,
+}
+
+fn a_data_file_with_no_room_to_grow_is_answered_in(
+    small: fn(bool) -> Options,
+    tag: &str,
+    who: Refused,
+) {
+    let root = tdir(tag, &format!("no-room-{who:?}"));
     let d = root.join("store");
     std::fs::create_dir_all(&d).unwrap();
+    // No form file is built: the writer refused is the seal or the merge
+    // the test leads it to. Where it is the seal, no merge comes due, since
+    // a flush joins the merges in flight; where it is the merge, merges are
+    // held while its pieces are made.
+    let opts = || Options {
+        zpages: supdb::ZPages::Off,
+        l0_trigger: if who != Refused::Merge {
+            usize::MAX
+        } else {
+            small(true).l0_trigger
+        },
+        ..small(true)
+    };
     let mut model = BTreeMap::new();
-    let mut db = Db::create(&d, small(true)).unwrap();
+    let mut db = Db::create(&d, opts()).unwrap();
     load(&mut db, &mut model, 2000, "a");
     db.flush().unwrap();
     db.settle().unwrap();
-    let grown = db.one_counts().unwrap().growths;
-    db.refuse_one_growth(true);
-    // Writes until something finds no room: the room free in the data
-    // file is taken first.
-    let mut failed = None;
-    for r in 0..40 {
-        let tag = format!("b{r}");
-        if let Err(e) = try_load(&mut db, &mut model, 2000, &tag)
-            .and_then(|()| db.flush())
-            .and_then(|()| db.settle())
-        {
-            failed = Some(e);
-            break;
+    if who == Refused::Merge {
+        db.hold_merge_start(true);
+        // Pieces enough for a merge whose output the room free in the data
+        // file cannot hold: none retired while merges are held, and more
+        // than the room the file reserved ahead of itself.
+        // A seal each, waited for by its landing: a flush joins the merges
+        // in flight, and one held never ends.
+        for r in 0..4 {
+            let pieces = db.levels().1;
+            load(&mut db, &mut model, 2000, &format!("p{r}"));
+            db.seal().unwrap();
+            wait_for("the pieces' landings", || {
+                db.levels().1 > pieces && !db.in_flight().0
+            });
         }
     }
-    let e = failed.unwrap_or_else(|| panic!("{tag}: nothing ever asked for room"));
+    let grown = db.one_counts().unwrap().growths;
+    let pieces = db.levels().1;
+    // The merge led to by refusing it any room, free in the data file
+    // or not: it is the first writer to ask once it is let go.
+    if who == Refused::Merge {
+        db.refuse_one_room(true);
+    } else {
+        db.refuse_one_growth(true);
+    }
+    let e = match who {
+        Refused::Seal | Refused::Flush => {
+            // Writes until a seal finds no room: the room free in the data
+            // file is taken first.
+            let mut failed = None;
+            for r in 0..40 {
+                let tag = format!("b{r}");
+                if let Err(e) = try_load(&mut db, &mut model, 2000, &tag).and_then(|()| db.flush())
+                {
+                    failed = Some(e);
+                    break;
+                }
+            }
+            failed.unwrap_or_else(|| panic!("{tag}: no seal ever asked for room"))
+        }
+        Refused::Merge => {
+            db.hold_merge_start(false);
+            db.settle()
+                .err()
+                .unwrap_or_else(|| panic!("{tag}: the merge found room: {:?}", db.one_counts()))
+        }
+    };
     assert!(
         e.to_string().contains("No space left on device"),
         "{tag}: the refusal's answer: {e}"
@@ -1451,46 +1532,71 @@ fn a_data_file_with_no_room_to_grow_is_answered_in(small: fn(bool) -> Options, t
         grown,
         "{tag}: the file grew"
     );
+    assert_eq!(
+        db.seals_wedged(),
+        who == Refused::Seal,
+        "{tag}: {who:?}: the seal queue stopped, or did not: {e}"
+    );
     db.sync()
         .unwrap_or_else(|e| panic!("{tag}: a sync answers nothing of the failure: {e}"));
     assert_eq!(dump(&db), model, "{tag}: reads go on");
-    db.refuse_one_growth(false);
-    eprintln!(
-        "{tag}: the refusal stopped the seal queue: {}",
-        db.seals_wedged()
-    );
-    if db.seals_wedged() {
-        for (what, r) in [("a flush", db.flush()), ("a settle", db.settle())] {
-            let again = r
+    if who == Refused::Flush {
+        for _ in 0..2 {
+            let again = db
+                .flush()
                 .err()
-                .unwrap_or_else(|| panic!("{tag}: {what} after a seal found no room: Ok"));
+                .unwrap_or_else(|| panic!("{tag}: a flush with no room answered Ok"));
             assert!(
-                again.to_string().contains("No space left on device")
-                    && again.to_string().contains("until the store is reopened"),
-                "{tag}: {what}: {again}"
+                again.to_string().contains("No space left on device"),
+                "{tag}: a flush with no room: {again}"
             );
         }
-    } else {
-        // Each refusal is answered once, and several of the store's writers
-        // may have been refused while there was no room (form builds beside
-        // a merge, under the stride switch): those answers come first, each
-        // the device's, and then the store goes on.
-        let mut answered = 0;
-        while let Err(e) = db.flush().and_then(|()| db.settle()) {
-            assert!(
-                e.to_string().contains("No space left on device"),
-                "{tag}: once there is room again: {e}"
-            );
-            answered += 1;
-            assert!(
-                answered < 8,
-                "{tag}: the refusals are answered again and again: {e}"
-            );
+        assert!(!db.in_flight().0, "{tag}: every seal landed");
+    }
+    db.refuse_one_growth(false);
+    db.refuse_one_room(false);
+    db.hold_merge_start(false);
+    match who {
+        Refused::Seal => {
+            for (what, r) in [("a flush", db.flush()), ("a settle", db.settle())] {
+                let again = r
+                    .err()
+                    .unwrap_or_else(|| panic!("{tag}: {what} after a seal found no room: Ok"));
+                assert!(
+                    again.to_string().contains("No space left on device")
+                        && again.to_string().contains("until the store is reopened"),
+                    "{tag}: {what}: {again}"
+                );
+            }
+        }
+        Refused::Merge | Refused::Flush => {
+            // Each refusal is answered once, and more than one of the
+            // store's merges may have been refused: those answers come
+            // first, each the device's, and then the store goes on.
+            let mut answered = 0;
+            while let Err(e) = db.flush().and_then(|()| db.settle()) {
+                assert!(
+                    e.to_string().contains("No space left on device"),
+                    "{tag}: once there is room again: {e}"
+                );
+                answered += 1;
+                assert!(
+                    answered < 8,
+                    "{tag}: the refusals are answered again and again: {e}"
+                );
+            }
+            if who == Refused::Merge {
+                assert!(
+                    db.levels().1 < pieces,
+                    "{tag}: the merge refused never merged: {:?} of {pieces}",
+                    db.levels()
+                );
+            }
         }
     }
     assert_eq!(dump(&db), model, "{tag}: reads go on");
     let d = kill(db, &d);
-    let mut db = Db::open(&d, small(true)).unwrap();
+    let mut db = Db::open(&d, opts()).unwrap();
     assert_eq!(dump(&db), model, "{tag}: reopened");
     load(&mut db, &mut model, 500, "c");
     db.flush().unwrap();

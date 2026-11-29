@@ -37520,7 +37520,18 @@ impl Db {
     #[doc(hidden)]
     pub fn refuse_one_growth(&self, on: bool) {
         if let Some(o) = self.one_table() {
-            o.refuse_growth(on);
+            o.refuse_growth(on, false);
+        }
+    }
+
+    /// A test's: while `on`, a store in one file gives no file room at
+    /// all, from what is free in its data file or by growing it, so the
+    /// first of its writers to ask for room is refused, as on a full
+    /// device. Nothing for a store of files.
+    #[doc(hidden)]
+    pub fn refuse_one_room(&self, on: bool) {
+        if let Some(o) = self.one_table() {
+            o.refuse_growth(on, true);
         }
     }
 

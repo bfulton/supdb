@@ -172,6 +172,7 @@ Db::fail_next_wal_sync	-	a test seam or a counter: reads or sets the store's boo
 Db::fail_next_one_sync	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::one_sync_fault_pending	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::refuse_one_growth	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::refuse_one_room	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::trace_wal_syncs	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::wal_syncs_traced	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::hold_owed_slot	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
