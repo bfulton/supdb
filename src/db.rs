@@ -5084,6 +5084,28 @@ fn wal_kind(header: &[u8]) -> Option<u8> {
     wal_kind_named(WAL_HEAD, header).map(|k| k & !WAL_PAGED)
 }
 
+/// The refusal of a log file whose header this release does not read: one
+/// that names a log, of a kind no release this one knows writes -- an
+/// older format's or a newer release's, which an error says either way,
+/// so that a store a newer release left is not told its log is old --
+/// and any other bytes, which are not a log's.
+#[cold]
+fn wal_kind_unread(id: u64, header: &[u8]) -> std::io::Error {
+    if header.len() >= WAL_MAGIC.len()
+        && (header.starts_with(WAL_HEAD) || header.starts_with(WAL_HEAD_SEALED))
+    {
+        return std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!(
+                "wal-{id:08}'s header is of kind {}, which this release does not read: a log \
+                 of an older format or a newer release's; nothing was removed",
+                header[WAL_HEAD.len()]
+            ),
+        );
+    }
+    err("not a supdb WAL: the header is missing or not a log's")
+}
+
 /// Whether a header's kind says the file is paged.
 fn wal_paged(header: &[u8]) -> bool {
     header.get(WAL_HEAD.len()).is_some_and(|k| k & WAL_PAGED != 0)
@@ -6542,6 +6564,17 @@ impl Wal {
         let seed = wal_seed(id);
         let mut budget = WalBudget::of(buf.len());
         loop {
+            // What the records walked hold cut back to their last whole
+            // batch first: where the record that failed was a piece of a
+            // write sealed as several, the pieces before it left that
+            // write's head in `frames`, and a record taken behind it would
+            // be read as its rest, the walk ending at the cut. Every
+            // sequence the cut batch holds is below the first the taken
+            // record holds, which is covered, so nothing the open applies
+            // goes with it.
+            let whole = wal_whole_end(&frames, seed);
+            frames.truncate(whole);
+            opened.ends.retain(|&(plain_end, _)| plain_end <= whole);
             match enc.open_past(
                 buf,
                 &mut opened,
@@ -6644,14 +6677,10 @@ impl Wal {
             if WAL_HEAD.starts_with(&buf[..buf.len().min(WAL_HEAD.len())]) {
                 return Ok((from, 0, false));
             }
-            return Err(err(
-                "not a supdb WAL: the header is missing or from an older format",
-            ));
+            return Err(err("not a supdb WAL: the header is missing or not a log's"));
         }
         let Some(kind) = wal_kind(&buf[..WAL_MAGIC.len()]) else {
-            return Err(err(
-                "not a supdb WAL: the header is missing or from an older format",
-            ));
+            return Err(wal_kind_unread(id, &buf[..WAL_MAGIC.len()]));
         };
         let loose = (kind == WAL_LOOSE && !first) || kind == WAL_LOOSE_RUN;
         let mut p = WAL_MAGIC.len();
@@ -6824,6 +6853,37 @@ fn wal_whole_batches(pending: &[u8], at: usize, room: usize) -> (usize, usize) {
         q = end;
     }
     (fit, first.unwrap_or(pending.len()))
+}
+
+/// Where the last whole batch of a log's frames, `plain` (behind a plain
+/// header, as `replay_frames` reads them), ends under `seed`: past the last
+/// commit frame whose own CRC and whose batch's verify, read along the
+/// frames' lengths from the header to the first that does not.
+fn wal_whole_end(plain: &[u8], seed: u32) -> usize {
+    let (mut q, mut start) = (WAL_MAGIC.len(), WAL_MAGIC.len());
+    let mut whole = q.min(plain.len());
+    while plain.len().saturating_sub(q) >= FRAME_HEADER {
+        let len = u32::from_le_bytes(plain[q..q + 4].try_into().unwrap()) as usize;
+        let Some(end) = (q + FRAME_HEADER).checked_add(len) else {
+            break;
+        };
+        if end > plain.len() || len < 9 {
+            break;
+        }
+        if len == WAL_COMMIT_BODY && plain[q + FRAME_HEADER + 8] == WAL_COMMIT {
+            if wal_commit_at(plain, q, seed).is_none() {
+                break;
+            }
+            let want = u32::from_le_bytes(plain[q + FRAME_HEADER + 9..end].try_into().unwrap());
+            if crc32(&plain[start..q]) ^ seed != want {
+                break;
+            }
+            whole = end;
+            start = end;
+        }
+        q = end;
+    }
+    whole
 }
 
 /// The sequence of the commit frame at `q` in `buf` where it is one whose
@@ -66179,6 +66239,39 @@ mod wal_frames {
             |next, _| Ok(next),
         )?;
         Ok(got)
+    }
+
+    /// A log file whose header names a log of a kind this release does not
+    /// read -- a newer release's, here, which any kind past this release's
+    /// could be -- is refused as unsupported in words that allow the newer
+    /// release, where they told a store's owner the log was from an older
+    /// format; and a file whose header is no log's is refused as not a log.
+    /// Each kind after the ones this release writes, paged or not.
+    #[test]
+    fn a_log_of_a_kind_this_release_does_not_read_is_refused_as_maybe_a_newer_releases() {
+        let dir = std::env::temp_dir().join(format!("supdb-next-wal-unread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wal-00000007");
+        let mut refused = 0;
+        for kind in (0u8..=255).filter(|k| wal_kind_named(WAL_HEAD, &wal_header(*k)).is_none()) {
+            let mut bytes = wal_header(kind).to_vec();
+            bytes.extend_from_slice(&[0u8; 64]);
+            std::fs::write(&path, &bytes).unwrap();
+            let e = replayed(&path, 0).expect_err("a log of a kind this release does not read");
+            assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "kind {kind}: {e}");
+            assert!(
+                e.to_string().contains(&format!("header is of kind {kind}"))
+                    && e.to_string().contains("an older format or a newer release's"),
+                "kind {kind}: in words: {e}"
+            );
+            refused += 1;
+        }
+        assert_eq!(refused, 256 - 6, "every kind but the three and their paged three");
+        std::fs::write(&path, b"NOTALOG!and more bytes behind it").unwrap();
+        let e = replayed(&path, 0).expect_err("bytes that are no log's");
+        assert!(e.to_string().contains("not a supdb WAL"), "in words: {e}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A frame as a test lays it: kind, key and value.

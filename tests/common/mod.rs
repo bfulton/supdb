@@ -583,3 +583,44 @@ impl Drop for Watchdog {
         }
     }
 }
+
+/// A log file's bytes read back as its stream, with the place in the file of
+/// each byte of it: a paged log (the kind byte's `0x10`) holds a 16-byte
+/// header at the start of every 4096-byte page, in page 0 past the file's
+/// own header, and its frames or sealed records are laid around them; an
+/// unpaged log is its stream as it stands. The stream begins with the
+/// file's own header, as the walk reads it, so that a test that parses a
+/// log's records parses them at the offsets an unpaged log has.
+pub fn log_stream(file: &[u8]) -> (Vec<u8>, Vec<usize>) {
+    const PAGE: usize = 4096;
+    const PAGE_HEAD: usize = 16;
+    let paged = file.len() >= 8 && file[7] & 0x10 != 0;
+    if !paged {
+        return (file.to_vec(), (0..file.len()).collect());
+    }
+    let head = if file.starts_with(b"SUPDBWE") { 76 } else { 8 };
+    let mut out = file[..head.min(file.len())].to_vec();
+    let mut at: Vec<usize> = (0..out.len()).collect();
+    let mut f = head + PAGE_HEAD;
+    while f < file.len() {
+        let e = ((f / PAGE + 1) * PAGE).min(file.len());
+        out.extend_from_slice(&file[f..e]);
+        at.extend(f..e);
+        f = e + PAGE_HEAD;
+    }
+    (out, at)
+}
+
+/// A log file whose stream (`log_stream`) is `stream`, laid back into the
+/// pages of `file` -- the file `log_stream` read, of which `stream` is a
+/// changed copy of the same length: each byte of the stream at its place,
+/// every page header kept.
+pub fn log_unstream(file: &[u8], stream: &[u8]) -> Vec<u8> {
+    let (_, at) = log_stream(file);
+    assert_eq!(at.len(), stream.len(), "a stream of the file's own length");
+    let mut out = file.to_vec();
+    for (i, &f) in at.iter().enumerate() {
+        out[f] = stream[i];
+    }
+    out
+}

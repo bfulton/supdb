@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use supdb::{Db, Encryption, Options, StoreCipher, Upkeep};
 
 mod common;
-use common::{kv, vf, Gcm};
+use common::{kv, log_stream, log_unstream, vf, Gcm};
 
 fn cipher(n: u8) -> StoreCipher {
     StoreCipher::new(Gcm::new(&[n; 32]), Gcm::new).key_id(u64::from(n))
@@ -3614,70 +3614,83 @@ fn a_write_past_one_sealed_record_is_sealed_as_several() {
     assert!(read(&db, b"b").is_empty() && read(&db, b"c").is_empty() && read(&db, b"d").is_empty());
 }
 
-/// A write sealed as several records whose first record was changed, in a
-/// log whose records a seal covers (`seal_rotates_wal` off): the records
+/// A write sealed as several records one of which was changed, in a log
+/// whose records a seal covers (`seal_rotates_wal` off): the records
 /// behind it that begin no batch are the rest of that write, their first
 /// bytes no frame's, and are passed over; the first behind them that
 /// begins a batch begins it below what the seal covers, so what failed was
 /// covered, and the open reads on past it to the commit after the seal.
-/// Where the walk took the first record behind as a batch's, or stopped
-/// at it, the commit after the seal was dropped.
+/// Changed at the write's first record, where the walk took the first
+/// record behind as a batch's, or stopped at it, the commit after the seal
+/// was dropped; changed at its third, the two records before it had left
+/// the write's head in the frames the walk reads, the record taken was
+/// laid behind that cut batch, and the walk ended at the cut, the commit
+/// after the seal dropped again (the coordinator's read of step 0).
 #[test]
 fn a_changed_record_of_a_covered_write_sealed_as_several_is_read_past() {
-    let dir = scratch("sealed-split-covered");
-    let opts = Options {
-        direct_ingest: false,
-        seal_rotates_wal: false,
-        ..under(1)
-    };
-    let mut db = Db::create(&dir, opts.clone()).unwrap();
-    db.put(b"a", b"before");
-    db.commit().unwrap();
-    db.log_records_at_most(1000);
-    let big: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
-    db.put(b"b", &big);
-    db.commit().unwrap();
-    db.put(b"c", b"covered too");
-    db.commit().unwrap();
-    db.flush().unwrap();
-    db.settle().unwrap();
-    db.put(b"d", b"after the seal");
-    db.commit().unwrap();
-    let log = {
-        let (p, _, _) = db.wal_durable();
-        p.file_name().unwrap().to_string_lossy().into_owned()
-    };
-    let was = snapshot(&dir);
-    drop(db);
-    restore(&dir, &was);
-    let mut file = std::fs::read(dir.join(&log)).unwrap();
-    let mut starts = Vec::new();
-    let mut at = 8 + 8 + 12 + 32 + 16;
-    while at + 4 <= file.len() {
-        let len = u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
-        if len == 0 || at + 4 + 12 + len + 16 > file.len() {
-            break;
+    for changed in [1usize, 3] {
+        let dir = scratch(&format!("sealed-split-covered-{changed}"));
+        let opts = Options {
+            direct_ingest: false,
+            seal_rotates_wal: false,
+            ..under(1)
+        };
+        let mut db = Db::create(&dir, opts.clone()).unwrap();
+        db.put(b"a", b"before");
+        db.commit().unwrap();
+        db.log_records_at_most(1000);
+        let big: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+        db.put(b"b", &big);
+        db.commit().unwrap();
+        db.put(b"c", b"covered too");
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        db.put(b"d", b"after the seal");
+        db.commit().unwrap();
+        let log = {
+            let (p, _, _) = db.wal_durable();
+            p.file_name().unwrap().to_string_lossy().into_owned()
+        };
+        let was = snapshot(&dir);
+        drop(db);
+        restore(&dir, &was);
+        let file = std::fs::read(dir.join(&log)).unwrap();
+        let (mut stream, _) = log_stream(&file);
+        let mut starts = Vec::new();
+        let mut at = 8 + 8 + 12 + 32 + 16;
+        while at + 4 <= stream.len() {
+            let len = u32::from_le_bytes(stream[at..at + 4].try_into().unwrap()) as usize;
+            if len == 0 || at + 4 + 12 + len + 16 > stream.len() {
+                break;
+            }
+            starts.push(at);
+            at += 4 + 12 + len + 16;
         }
-        starts.push(at);
-        at += 4 + 12 + len + 16;
+        assert!(
+            starts.len() >= 24,
+            "premise: a, b in twenty or more, c, d: {}",
+            starts.len()
+        );
+        // A byte of the ciphertext of one of b's records.
+        stream[starts[changed] + 4 + 12 + 5] ^= 1;
+        std::fs::write(dir.join(&log), log_unstream(&file, &stream)).unwrap();
+        let read = |db: &Db, k: &[u8]| {
+            let mut out = Vec::new();
+            db.read_all(k, vf(&mut |v| out.push(v.to_vec()))).unwrap();
+            out
+        };
+        let db = Db::open(&dir, opts).expect("a covered record read past");
+        assert_eq!(read(&db, b"b"), vec![big], "record {changed}: b, from the seal");
+        assert_eq!(read(&db, b"c"), vec![b"covered too".to_vec()], "record {changed}");
+        assert_eq!(
+            read(&db, b"d"),
+            vec![b"after the seal".to_vec()],
+            "record {changed}: the commit after the seal"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
-    assert!(
-        starts.len() >= 24,
-        "premise: a, b in twenty or more, c, d: {}",
-        starts.len()
-    );
-    // A byte of the ciphertext of b's first record.
-    file[starts[1] + 4 + 12 + 5] ^= 1;
-    std::fs::write(dir.join(&log), &file).unwrap();
-    let read = |db: &Db, k: &[u8]| {
-        let mut out = Vec::new();
-        db.read_all(k, vf(&mut |v| out.push(v.to_vec()))).unwrap();
-        out
-    };
-    let db = Db::open(&dir, opts).expect("a covered record read past");
-    assert_eq!(read(&db, b"b"), vec![big], "b, from the seal");
-    assert_eq!(read(&db, b"c"), vec![b"covered too".to_vec()]);
-    assert_eq!(read(&db, b"d"), vec![b"after the seal".to_vec()]);
 }
 
 /// The second review's item 6: under `SyncPolicy::Explicit` a spill holds
