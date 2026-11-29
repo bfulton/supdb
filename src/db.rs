@@ -6851,7 +6851,6 @@ impl Wal {
         // The end of the commit frame the walk ended at, where its length
         // read and a CRC failed: where the batch after it begins.
         let mut stopped_at: Option<usize> = None;
-        let mut budget = WalBudget::of(buf.len());
         loop {
             while buf.len() - p >= FRAME_HEADER {
                 let len = u32::from_le_bytes(buf[p..p + 4].try_into().unwrap()) as usize;
@@ -6909,6 +6908,20 @@ impl Wal {
                                 return Ok((next_seq, head as u64, true, false));
                             }
                         }
+                        // A record below `from` at or above `floor`, which the
+                        // files before this one already hold (`Wal::overlap`):
+                        // asked once a batch, and only where the two differ --
+                        // under a cipher, where the open names a floor below
+                        // the file's start. In the clear `floor` is `from` and
+                        // the walk of each record asks nothing of it.
+                        if floor < from {
+                            if let Some(&(_, s, _, _, _)) = batch
+                                .iter()
+                                .find(|&&(_, s, _, _, _)| s < from && s >= floor)
+                            {
+                                return Err(Wal::overlap(s, from));
+                            }
+                        }
                         for &(_, s, _, _, _) in &batch {
                             if s >= from {
                                 if s != next_seq {
@@ -6917,8 +6930,6 @@ impl Wal {
                                     ));
                                 }
                                 next_seq = s + 1;
-                            } else if s >= floor {
-                                return Err(Wal::overlap(s, from));
                             }
                         }
                         if seq >= from {
@@ -6944,15 +6955,27 @@ impl Wal {
                         // a batch that verifies over it holds a frame this
                         // release cannot read. Its `crc` word is zero by
                         // construction.
+                        // Each test its own early answer, as the walk took
+                        // them before frames it cannot parse were judged by
+                        // their batch: written as one chain of options the
+                        // parse cost seven instructions a record more.
                         let mut q = 9usize;
-                        let kend = get_uvarint(body, &mut q)
-                            .and_then(|klen| q.checked_add(klen as usize))
-                            .filter(|&e| e <= body.len());
-                        match kend {
-                            Some(kend) if crc == 0 && (kind == WAL_PUT || kend == body.len()) => {
-                                batch.push((kind, seq, body_at + q, body_at + kend, end));
-                            }
-                            _ => odd = odd.or(Some(kind)),
+                        let parsed = crc == 0
+                            && match get_uvarint(body, &mut q) {
+                                Some(klen) => match q.checked_add(klen as usize) {
+                                    Some(kend)
+                                        if kend <= body.len()
+                                            && (kind == WAL_PUT || kend == body.len()) =>
+                                    {
+                                        batch.push((kind, seq, body_at + q, body_at + kend, end));
+                                        true
+                                    }
+                                    _ => false,
+                                },
+                                None => false,
+                            };
+                        if !parsed {
+                            odd = odd.or(Some(kind));
                         }
                     }
                     _ => odd = odd.or(Some(kind)),
@@ -6967,77 +6990,19 @@ impl Wal {
             // frames after it out of line to the end.
             let mut behind = false;
             if batch_start < buf.len() {
-                // A whole batch of this file's past the sequence reached,
-                // found behind the walk's end: first the batch after the
-                // commit frame the walk ended at, which no scan has to
-                // find; then every offset. Under a salt nothing but the
-                // store's writer made it, a last life's frames included,
-                // and the scan reads to the file's end; without one, a
-                // caller's value may have, and the scan ends at a last
-                // life's commit frames by their shape (`wal_whole_batch_behind`).
-                let life = match salt {
-                    Some(_) => None,
-                    None => Some(last_commit.map_or(from, |s| s + 1)),
-                };
-                let look = (|| -> Result<Option<(usize, u64)>> {
-                    if let Some(e) = stopped_at {
-                        if let Some((later, _)) =
-                            wal_batch_at(buf, e, seed, committed_seq, &mut budget)?
-                        {
-                            return Ok(Some((e - FRAME_HEADER - WAL_COMMIT_BODY, later)));
-                        }
-                    }
-                    // A commit frame whose length or kind changed is no
-                    // commit frame, the walk past it reads the next batch's
-                    // frames as this one's, and nothing says where that
-                    // batch begins: each frame the walk passed in the batch
-                    // it ended in, walked again by the same lengths, is
-                    // tried as the commit frame, the batch after it 21
-                    // bytes on.
-                    let mut q = batch_start;
-                    while buf.len() - q >= FRAME_HEADER {
-                        let at = q + FRAME_HEADER + WAL_COMMIT_BODY;
-                        if at < buf.len() {
-                            if let Some((later, _)) =
-                                wal_batch_at(buf, at, seed, committed_seq, &mut budget)?
-                            {
-                                return Ok(Some((q, later)));
-                            }
-                        }
-                        let len = u32::from_le_bytes(buf[q..q + 4].try_into().unwrap()) as usize;
-                        match (q + FRAME_HEADER).checked_add(len) {
-                            Some(end) if end <= buf.len() && len >= 9 => q = end,
-                            _ => break,
-                        }
-                    }
-                    wal_whole_batch_behind(buf, seed, batch_start, life, committed_seq, &mut budget)
-                })();
-                let found = match look {
-                    Ok(found) => found,
-                    // The work a log's own tail asks spent: the look stops,
-                    // and the file is read short and said, never refused --
-                    // an honest store whose values were made to cost the
-                    // look opens.
-                    Err(_) if budget.spent() => {
-                        behind = true;
-                        None
-                    }
-                    Err(e) => return Err(e),
-                };
-                if let Some((at, later)) = found {
-                    // The whole batch found begins at or below `from`: what
-                    // did not read held only sequences below its first, which
-                    // this file does not apply, and nothing is lost by it. The
-                    // walk goes on from that batch, as if the bytes between
-                    // were not there (a sealed log's records, `Wal::replay`).
-                    // Only under a salt: without one the batch may be a
-                    // value's, and its frames a caller's.
-                    let b = at + FRAME_HEADER + WAL_COMMIT_BODY;
-                    if salt.is_some()
-                        && buf
-                            .get(b + FRAME_HEADER..b + FRAME_HEADER + 8)
-                            .is_some_and(|s| u64::from_le_bytes(s.try_into().unwrap()) <= from)
-                    {
+                match wal_look(
+                    buf,
+                    id,
+                    seed,
+                    from,
+                    batch_start,
+                    stopped_at,
+                    last_commit,
+                    committed_seq,
+                )? {
+                    // Nothing was lost by the bytes that did not read: the
+                    // walk goes on from the batch found behind them.
+                    WalLook::Past(b) => {
                         p = b;
                         batch_start = b;
                         batch.clear();
@@ -7045,15 +7010,125 @@ impl Wal {
                         stopped_at = None;
                         continue;
                     }
-                    if salt.is_some() && wal_synced_each(buf) {
-                        return Err(wal_damaged(id, batch_start, at, later));
-                    }
-                    behind = true;
+                    WalLook::Behind => behind = true,
+                    WalLook::Nothing => {}
                 }
             }
             return Ok((committed_seq, valid_len, false, behind));
         }
     }
+}
+
+/// What the look past where a log's walk ended found (`wal_look`).
+enum WalLook {
+    /// Nothing of the file's own behind the end: a tear.
+    Nothing,
+    /// A whole batch of the file's own, past the sequence reached, in a
+    /// file that cannot say whether it was torn or damaged there, or a look
+    /// that spent its work: read short and said.
+    Behind,
+    /// A whole batch that begins at or below `from`, in a salted file:
+    /// the bytes before it held nothing the file applies, and the walk
+    /// goes on from here.
+    Past(usize),
+}
+
+/// The look past where `Wal::replay_frames`' walk of `buf` ended, in the
+/// batch that begins at `batch_start`: out of the walk, which every
+/// replayed record takes, since it runs once an open, after the walk --
+/// inlined beside the walk it cost the walk's CRC its inlining. An error
+/// for damage the file's header says no power cut leaves.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn wal_look(
+    buf: &[u8],
+    id: u64,
+    seed: u32,
+    from: u64,
+    batch_start: usize,
+    stopped_at: Option<usize>,
+    last_commit: Option<u64>,
+    committed_seq: u64,
+) -> Result<WalLook> {
+    // Read here, not carried through the walk, which every record takes:
+    // the salt from the header, and a budget of this look's own -- a look
+    // after the walk goes on past a batch it found is a look at bytes
+    // further on, and only a salted file's own batches send it there.
+    let salt = wal_salt(buf);
+    let budget = &mut WalBudget::of(buf.len());
+    // A whole batch of this file's past the sequence reached,
+    // found behind the walk's end: first the batch after the
+    // commit frame the walk ended at, which no scan has to
+    // find; then every offset. Under a salt nothing but the
+    // store's writer made it, a last life's frames included,
+    // and the scan reads to the file's end; without one, a
+    // caller's value may have, and the scan ends at a last
+    // life's commit frames by their shape (`wal_whole_batch_behind`).
+    let life = match salt {
+        Some(_) => None,
+        None => Some(last_commit.map_or(from, |s| s + 1)),
+    };
+    let look = (|| -> Result<Option<(usize, u64)>> {
+        if let Some(e) = stopped_at {
+            if let Some((later, _)) = wal_batch_at(buf, e, seed, committed_seq, budget)? {
+                return Ok(Some((e - FRAME_HEADER - WAL_COMMIT_BODY, later)));
+            }
+        }
+        // A commit frame whose length or kind changed is no
+        // commit frame, the walk past it reads the next batch's
+        // frames as this one's, and nothing says where that
+        // batch begins: each frame the walk passed in the batch
+        // it ended in, walked again by the same lengths, is
+        // tried as the commit frame, the batch after it 21
+        // bytes on.
+        let mut q = batch_start;
+        while buf.len() - q >= FRAME_HEADER {
+            let at = q + FRAME_HEADER + WAL_COMMIT_BODY;
+            if at < buf.len() {
+                if let Some((later, _)) = wal_batch_at(buf, at, seed, committed_seq, budget)? {
+                    return Ok(Some((q, later)));
+                }
+            }
+            let len = u32::from_le_bytes(buf[q..q + 4].try_into().unwrap()) as usize;
+            match (q + FRAME_HEADER).checked_add(len) {
+                Some(end) if end <= buf.len() && len >= 9 => q = end,
+                _ => break,
+            }
+        }
+        wal_whole_batch_behind(buf, seed, batch_start, life, committed_seq, budget)
+    })();
+    let found = match look {
+        Ok(found) => found,
+        // The work a log's own tail asks spent: the look stops,
+        // and the file is read short and said, never refused --
+        // an honest store whose values were made to cost the
+        // look opens.
+        Err(_) if budget.spent() => return Ok(WalLook::Behind),
+        Err(e) => return Err(e),
+    };
+    if let Some((at, later)) = found {
+        // The whole batch found begins at or below `from`: what
+        // did not read held only sequences below its first, which
+        // this file does not apply, and nothing is lost by it. The
+        // walk goes on from that batch, as if the bytes between
+        // were not there (a sealed log's records, `Wal::replay`).
+        // Only under a salt: without one the batch may be a
+        // value's, and its frames a caller's.
+        let b = at + FRAME_HEADER + WAL_COMMIT_BODY;
+        if salt.is_some()
+            && buf
+                .get(b + FRAME_HEADER..b + FRAME_HEADER + 8)
+                .is_some_and(|s| u64::from_le_bytes(s.try_into().unwrap()) <= from)
+        {
+            return Ok(WalLook::Past(b));
+        }
+        if salt.is_some() && wal_synced_each(buf) {
+            return Err(wal_damaged(id, batch_start, at, later));
+        }
+        return Ok(WalLook::Behind);
+    }
+    Ok(WalLook::Nothing)
 }
 
 /// The length of a commit frame's body: sequence, kind and the batch's CRC.
