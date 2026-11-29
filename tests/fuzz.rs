@@ -2475,7 +2475,7 @@ struct Stats {
     /// sources first (`Options::point_lone`, `point_layers_lean`), summed
     /// as `abandons` is: what says a range reached each, since the general
     /// read answers every key they decline and the model cannot tell.
-    reads: [u64; 5],
+    reads: [u64; 3],
     /// Through either store's form files: groups a point read decoded in
     /// part, groups the memo took at a second touch, reads the key table
     /// sent to their record, groups a walk decoded into its own buffer and
@@ -2688,9 +2688,6 @@ fn count_heads(st: &mut Stats, db: &Db) {
     st.reads[0] += lone;
     st.reads[1] += layered;
     st.reads[2] += db.point_placed_reads();
-    let (first, absent) = db.point_first_reads();
-    st.reads[3] += first;
-    st.reads[4] += absent;
 }
 
 fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
@@ -2870,7 +2867,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         recuts: 0,
         heads: [0; 2],
         held: [0; 2],
-        reads: [0; 5],
+        reads: [0; 3],
         point: [0; 17],
         stride: StrideStats::default(),
         paged: [0; 4],
@@ -3533,7 +3530,7 @@ fn run_range() {
     let mut point = [0u64; 17];
     let mut heads = [0u64; 2];
     let mut held = [0u64; 2];
-    let mut reads = [0u64; 5];
+    let mut reads = [0u64; 3];
     let mut frameless = 0u64;
     let mut unasked = 0u64;
     let mut live_first = 0u64;
@@ -3610,7 +3607,7 @@ fn run_range() {
         }
     }
     eprintln!(
-        "seeds {from}..{to}: reopens {reopens}, abandons {abandons}, bindings {bindings}, merges beside {beside}, cache units given back {evicted}, chunks decrypted {fills}, reads through a form {zreads}, forms-off switches {switches}, sparse forms recut {recuts}, heads owned {} given back {}, point parts {} admits {} key hits {} walk owned {} walk parts {} hot starts {} copy starts {} stale exits {} cursor steps {} bounds by head {} landings left {} quiet merges {} key sequences kept {} rank patches {} rank starts {} copies packed {} unpacked {}, snapshots kept {kept}, log frames dropped {} spilled {}, held logs with no frames {frameless}, reads with no record asked {unasked}, live table asked first {live_first}, memtables hashed by FNV {mem_fnv}, overwriting puts {} overwrites {}, point reads two-source {} layered {} placed {} ended by the live table first {} below it lean {}, FAILURES {}",
+        "seeds {from}..{to}: reopens {reopens}, abandons {abandons}, bindings {bindings}, merges beside {beside}, cache units given back {evicted}, chunks decrypted {fills}, reads through a form {zreads}, forms-off switches {switches}, sparse forms recut {recuts}, heads owned {} given back {}, point parts {} admits {} key hits {} walk owned {} walk parts {} hot starts {} copy starts {} stale exits {} cursor steps {} bounds by head {} landings left {} quiet merges {} key sequences kept {} rank patches {} rank starts {} copies packed {} unpacked {}, snapshots kept {kept}, log frames dropped {} spilled {}, held logs with no frames {frameless}, reads with no record asked {unasked}, live table asked first {live_first}, memtables hashed by FNV {mem_fnv}, overwriting puts {} overwrites {}, point reads two-source {} layered {} placed {}, FAILURES {}",
         heads[0],
         heads[1],
         point[0],
@@ -3637,8 +3634,6 @@ fn run_range() {
         reads[0],
         reads[1],
         reads[2],
-        reads[3],
-        reads[4],
         bad.len()
     );
     eprintln!(

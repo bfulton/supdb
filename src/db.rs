@@ -1797,20 +1797,23 @@ pub struct Options {
     /// `read_hash_once`, whose word names the lines. `supdb-readnoahead`
     /// and `supdb-ingestreadnoahead` ask for the memtable's slot alone.
     pub read_lines_ahead: bool,
-    /// A point read asks the one writer's live table first, at the read's
-    /// top (`Reader::read_live_first`), where the table is one of chains
-    /// under its fold: a put leaves a tombstone under its value, so a read
-    /// of a key the table has written since its last seal ends there, with
-    /// no source below it placed, hashed or asked for, three in five of
-    /// the mixes A and F at three hundred thousand keys under the held log
-    /// and a fifth to a third of the scrambled A, B and F
-    /// (`SUPDB_MIX_COUNTERS`, `gets ... live`); a key the table holds no
-    /// entry of is read below with the table known not to hold it, and the
-    /// asks for the partition's and the pieces' lines (`read_lines_ahead`)
-    /// follow the probe instead of preceding it. Off: the partition and
-    /// its asks first, the live table probed inside each read below. On:
-    /// `supdb-livefirst`, and `supdb-heldlivefirst` under the held log
-    /// with no frames.
+    /// The read that places its sources (`Reader::read_placed`) asks the
+    /// live table before it finds the key's partition and asks for its
+    /// lines (`read_lines_ahead`), and finds them only where the live
+    /// table's chain did not end the read: a put leaves a tombstone under
+    /// its value, so a read of a key the table has written since its last
+    /// seal ends there, three in five of the mixes A and F at three
+    /// hundred thousand keys under the held log and a fifth to a third of
+    /// the scrambled A, B and F (`SUPDB_MIX_COUNTERS`, `gets ... live`).
+    /// It saves 78 instructions of a read the live table ends and costs
+    /// the others their asks' lead, the live probe: timed by kind in two
+    /// sittings of twelve pairs (`pair.sh SUPDB_MIX_KINDS=1
+    /// supdb-heldnoframes supdb-heldlivelast 300000 --reps 12`, at
+    /// `636f613`, where the order before was the arm), F's gets read 0.99x and 0.95x of the order before and
+    /// the scrambled mixes' 1.04-1.16x slower in both, where a third of
+    /// their gets or fewer end in the live table. Off: the partition and
+    /// its asks first, as before. On: `supdb-livefirst`, and
+    /// `supdb-heldlivefirst` under the held log with no frames.
     pub point_live_first: bool,
     /// A point read or a count over a store with tombstones reads each
     /// source once: the pass that finds the newest tombstone, newest source
@@ -29244,12 +29247,6 @@ pub struct Reader {
     /// ended: answered by the live table alone, whatever the store below
     /// it holds (`point_live_ended_reads`).
     live_ended: std::cell::Cell<u64>,
-    /// The reads the live table's first probe ended, and the reads below a
-    /// table it found without the key that the lean pass answered
-    /// (`Options::point_live_first`, `read_live_first`, `read_absent_lean`;
-    /// `point_first_reads`).
-    first_reads: std::cell::Cell<u64>,
-    absent_reads: std::cell::Cell<u64>,
     ord_declined: std::cell::Cell<u64>,
     /// This handle's memo of decoded groups (`zfile::ZMemo`,
     /// `Options::zpages_memo`), which goes with the handle.
@@ -34753,20 +34750,12 @@ impl Reader {
         self.placed_reads.get()
     }
 
-    /// The reads a tombstone in the live table's chain ended, so that
-    /// nothing below the live table was read: of the reads
-    /// `point_lean_reads` counts, and the ones the live table's first
-    /// probe ended (`Options::point_live_first`), which no read below it
-    /// counts. A handle's own count.
+    /// Of the reads `point_lean_reads` counts, the ones a tombstone in the
+    /// live table's chain ended, so that nothing below the live table was
+    /// read: what share of a workload's gets a path that asked the live
+    /// table first would answer there. A handle's own count.
     pub fn point_live_ended_reads(&self) -> u64 {
         self.live_ended.get()
-    }
-
-    /// The reads the live table's first probe ended, and the reads below a
-    /// live table that probe found without the key that the lean pass
-    /// answered (`Options::point_live_first`). A handle's own counts.
-    pub fn point_first_reads(&self) -> (u64, u64) {
-        (self.first_reads.get(), self.absent_reads.get())
     }
 
     /// `key`'s values in a partition read through the partition's ordered
@@ -35908,54 +35897,8 @@ impl Reader {
                 }
                 LeanRead::General => self.lean_fell.set(false),
             }
-        } else if self.opts.point_live_first {
-            match self.read_live_first(&st.mem, key, &mut f) {
-                LeanRead::Done(n) => return Ok(n),
-                LeanRead::Absent => live_absent = true,
-                LeanRead::General => {}
-            }
         }
         self.read_below(st, key, live_absent, pre, f)
-    }
-
-    /// The one writer's live table asked first, where it is a table of
-    /// chains under its fold (`Options::point_live_first`): the key's
-    /// chain read once, onto this frame, before any source below it is
-    /// placed or hashed. A chain with a tombstone in it ends the read with
-    /// its values after the tombstone; a key with no entry the read can
-    /// name is `Absent`, which the reads below take as the live table's
-    /// answer and do not ask it again (`read_lone`, `read_placed`); a
-    /// chain with no tombstone, or longer than the frame holds, and every
-    /// other table, is `General`, which the reads below ask again.
-    #[inline(always)]
-    fn read_live_first<F: FnMut(&[u8])>(&self, mem: &MemTable, key: &[u8], f: &mut F) -> LeanRead {
-        // An empty table holds nothing whatever its shape, which is the
-        // store just loaded: asked first, it costs a read the length alone.
-        if mem.is_empty() {
-            return LeanRead::Absent;
-        }
-        if mem.ordered || mem.stream || mem.refs || !mem.folds(key) || mem.rewrites_now() {
-            return LeanRead::General;
-        }
-        let Some((_, e)) = mem
-            .probe_entry(mem.hash(key), key)
-            .filter(|&(i, _)| i < self.len_bound.get())
-        else {
-            return LeanRead::Absent;
-        };
-        let mut live = [std::mem::MaybeUninit::<&[u8]>::uninit(); LIVE_SMALL];
-        match mem.live_small_hashed(e, self.wm(), &mut live) {
-            Some((n, true)) => {
-                for v in live[..n].iter().rev() {
-                    // SAFETY: the first `n` are written.
-                    f(unsafe { v.assume_init() });
-                }
-                self.live_ended.set(self.live_ended.get() + 1);
-                self.first_reads.set(self.first_reads.get() + 1);
-                LeanRead::Done(n as u64)
-            }
-            _ => LeanRead::General,
-        }
     }
 
     /// A point read's bookkeeping at its start: the advice, the note of a
@@ -36002,11 +35945,6 @@ impl Reader {
         pre: Option<(u64, usize)>,
         mut f: F,
     ) -> Result<u64> {
-        if live_absent && pre.is_none() && self.opts.point_live_first {
-            if let Some(n) = self.read_absent_lean(st, key, &mut f) {
-                return n;
-            }
-        }
         if let Some(n) = self.read_lone(st, key, live_absent, pre, &mut f) {
             return n;
         }
@@ -36032,80 +35970,6 @@ impl Reader {
         } else {
             seg.may_hold_fnv(key, fnv)
         }
-    }
-
-    /// The point read of `key` below a live table its first probe found
-    /// holding no entry of it (`read_live_first`), where no frozen table
-    /// stands: the pieces over the key's partition newest first, the first
-    /// record found ending the read with its run where it holds the key's
-    /// tombstone, and the partition's record where no piece holds one.
-    /// `None`, with nothing handed to `f`, for every other store or
-    /// record, a piece's record with no tombstone among them, which the
-    /// reads below read with the older sources under it
-    /// (`read_placed`). The placed read's own pass for the same shape
-    /// keeps frames for frozen tables and a run of pieces' records that
-    /// this one never fills, a third of its instructions.
-    #[inline(always)]
-    fn read_absent_lean<F: FnMut(&[u8])>(
-        &self,
-        st: &State,
-        key: &[u8],
-        f: &mut F,
-    ) -> Option<Result<u64>> {
-        if !self.opts.point_layers_lean || !self.opts.point_lone_on() {
-            return None;
-        }
-        let np = st.parts;
-        if np == 0 || !st.frozen.is_empty() || self.lag_adapts() {
-            return None;
-        }
-        if self.opts.zpages != ZPages::Off && self.z_on() {
-            return None;
-        }
-        let fnv = crate::flatindex::key_hash(key);
-        // The asks for the partition's slot and the pieces' filters only
-        // where pieces stand to be probed first: over a partition alone the
-        // slot's ask is the load after it.
-        let mut at = st.part_of(key, self.opts.point_fence_words);
-        let mut l0 = st.pieces_placed(at);
-        if !l0.is_empty() {
-            (at, l0) = Reader::place_at(&self.opts, st, at, fnv, true)?;
-        }
-        let ahead = self.opts.point_record_ahead;
-        for seg in l0.iter().rev() {
-            if !seg.may_hold_fnv(key, fnv) {
-                continue;
-            }
-            match seg.raw().find_fixed_hashed(key, fnv, ahead)? {
-                Some(c) if c.tomb => {
-                    let n = crate::flatindex::each_fixed(c.run, c.records, f);
-                    self.layer_reads.set(self.layer_reads.get() + 1);
-                    self.placed_reads.set(self.placed_reads.get() + 1);
-                    self.absent_reads.set(self.absent_reads.get() + 1);
-                    return Some(Ok(n));
-                }
-                Some(_) => return None,
-                None => {}
-            }
-        }
-        let mut n = 0;
-        if let Some(seg) = st.segs[..np]
-            .get(at)
-            .filter(|s| self.placed_may_hold(s, key, fnv))
-        {
-            match seg.raw().read_all_fixed_hashed(key, fnv, ahead, f) {
-                Ok(k) => n = k,
-                Err(e) => return Some(Err(err(&format!("segment read: {e}")))),
-            }
-        }
-        if l0.is_empty() {
-            self.lone_reads.set(self.lone_reads.get() + 1);
-        } else {
-            self.layer_reads.set(self.layer_reads.get() + 1);
-            self.placed_reads.set(self.placed_reads.get() + 1);
-        }
-        self.absent_reads.set(self.absent_reads.get() + 1);
-        Some(Ok(n))
     }
 
     /// The live table's read of `key` where it is a shared table of
@@ -36184,13 +36048,7 @@ impl Reader {
         // table's arena, which the state holds for the read. Every table
         // of a store is made with one shape, so the frozen tables below
         // take the live one's hash.
-        // Not taken where the live table's answer is in hand and no frozen
-        // table is asked (`live_absent`, `Options::point_live_first`).
-        let mh = if live_absent && nf == 0 {
-            0
-        } else {
-            mem.hash_with(key, fnv0)
-        };
+        let mh = mem.hash_with(key, fnv0);
         // A table that rewrites in place is read through a copy of the
         // chain under its record's lock, and its values are slices of the
         // copy, which outlives them on this frame.
@@ -47218,8 +47076,6 @@ impl Db {
             layer_reads: std::cell::Cell::new(0),
             placed_reads: std::cell::Cell::new(0),
             live_ended: std::cell::Cell::new(0),
-            first_reads: std::cell::Cell::new(0),
-            absent_reads: std::cell::Cell::new(0),
             ord_declined: std::cell::Cell::new(0),
             zmemo: opts.handle_memo(),
             zwin: std::cell::Cell::new(ZWindow::closed()),
@@ -48696,8 +48552,6 @@ impl Db {
             layer_reads: std::cell::Cell::new(0),
             placed_reads: std::cell::Cell::new(0),
             live_ended: std::cell::Cell::new(0),
-            first_reads: std::cell::Cell::new(0),
-            absent_reads: std::cell::Cell::new(0),
             ord_declined: std::cell::Cell::new(0),
             zmemo: opts.handle_memo(),
             zwin: std::cell::Cell::new(ZWindow::closed()),
@@ -53292,8 +53146,6 @@ impl Reader {
             layer_reads: std::cell::Cell::new(0),
             placed_reads: std::cell::Cell::new(0),
             live_ended: std::cell::Cell::new(0),
-            first_reads: std::cell::Cell::new(0),
-            absent_reads: std::cell::Cell::new(0),
             ord_declined: std::cell::Cell::new(0),
             zmemo: self.opts.handle_memo(),
             zwin: std::cell::Cell::new(ZWindow::closed()),
@@ -53349,8 +53201,6 @@ impl Reader {
                 layer_reads: std::cell::Cell::new(0),
                 placed_reads: std::cell::Cell::new(0),
                 live_ended: std::cell::Cell::new(0),
-                first_reads: std::cell::Cell::new(0),
-                absent_reads: std::cell::Cell::new(0),
                 ord_declined: std::cell::Cell::new(0),
                 zmemo: self.opts.handle_memo(),
                 zwin: std::cell::Cell::new(ZWindow::closed()),
@@ -53431,8 +53281,6 @@ impl Reader {
             layer_reads: std::cell::Cell::new(0),
             placed_reads: std::cell::Cell::new(0),
             live_ended: std::cell::Cell::new(0),
-            first_reads: std::cell::Cell::new(0),
-            absent_reads: std::cell::Cell::new(0),
             ord_declined: std::cell::Cell::new(0),
             zmemo: self.opts.handle_memo(),
             zwin: std::cell::Cell::new(ZWindow::closed()),
@@ -57758,8 +57606,6 @@ impl Reader {
             layer_reads: std::cell::Cell::new(0),
             placed_reads: std::cell::Cell::new(0),
             live_ended: std::cell::Cell::new(0),
-            first_reads: std::cell::Cell::new(0),
-            absent_reads: std::cell::Cell::new(0),
             ord_declined: std::cell::Cell::new(0),
             zmemo: self.opts.handle_memo(),
             zwin: std::cell::Cell::new(ZWindow::closed()),
