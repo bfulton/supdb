@@ -5019,45 +5019,108 @@ fn wal_commit_behind(buf: &[u8], id: u64) -> bool {
     })
 }
 
+/// A log file the open read to an end it could not tell from damage, a
+/// whole batch of the file's own standing behind where its walk ended:
+/// what a power cut leaves where a later page reached the device before an
+/// earlier one, under a policy that does not sync every commit before the
+/// next is written, and what damage to those bytes leaves too. The open
+/// reads such a file as a torn tail, to the batch before, and drops what
+/// stood behind it, which the policy never promised -- or, if it was
+/// damage, the policy did. The file's bytes are kept first, where the
+/// store can keep them, for whoever can tell the two apart. Answered by
+/// `Db::log_read_short`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogReadShort {
+    /// The log file's name in the store's directory (`wal-<id>`).
+    pub file: String,
+    /// The name its bytes were kept under in the store's directory before
+    /// the open cut them: `wal-<id>.aside`, or `wal-<id>-<n>.aside` where
+    /// that name holds other bytes. The store never reads or removes it;
+    /// whoever reads it removes it. `None` under a cipher, whose directory
+    /// holds only the names its vault classes, a copy among none of them.
+    pub kept: Option<String>,
+}
+
 /// The log files of `ids` in `dir` that `wal_commit_behind` finds a commit
 /// behind a lost first sector in, and those of `behind`, whose replay found
-/// a whole batch behind the end of its walk over bytes a lost sector may
-/// explain (`Wal::replay`), each copied to `wal-<id>.aside` and
-/// synced before the replay cuts it, so that a sector the device damaged
-/// over acknowledged frames leaves them for someone to read. The open goes
-/// on as it would without the copy: a power cut leaves the same bytes, and
-/// a store it left must open. A copy, not a link, since the cut truncates
-/// the inode. The count copied. A store under a cipher keeps no such copy:
-/// a name the vault does not class is held in memory and lost at the close.
-fn wal_set_aside(dir: &Path, ids: &[u64], behind: &[u64]) -> Result<u64> {
+/// a whole batch behind the end of its walk in a file that cannot say
+/// whether a power cut or damage left it (`Wal::replay`), each copied to a
+/// name of its own (`LogReadShort::kept`) and synced before the replay
+/// cuts it, so that a sector the device damaged over acknowledged frames
+/// leaves them for someone to read. The open goes on as it would without
+/// the copy: a power cut leaves the same bytes, and a store it left must
+/// open. A copy, not a link, since the cut truncates the inode; written
+/// under a temp name and renamed, so that a copy an earlier open kept is
+/// never truncated before the new one stands; and none where a name holds
+/// these bytes already, as an older file that stays in the chain does at
+/// every open until it retires. A copy the open cannot make or a file it
+/// cannot read refuses the open, nothing cut: the copy is what makes the
+/// cut safe to make. A store under a cipher keeps no copy -- a name the
+/// vault does not class is held in memory and lost at the close -- and
+/// answers each such file with none.
+fn wal_set_aside(dir: &Path, ids: &[u64], behind: &[u64]) -> Result<Vec<LogReadShort>> {
     if vault::under(dir).is_some() {
-        return Ok(0);
+        return Ok(behind
+            .iter()
+            .map(|&id| LogReadShort {
+                file: format!("wal-{id:08}"),
+                kept: None,
+            })
+            .collect());
     }
-    let mut n = 0;
+    let kept_nothing = |id: u64, e: std::io::Error| {
+        std::io::Error::new(
+            e.kind(),
+            format!(
+                "the open could not keep the bytes of wal-{id:08} before cutting the log there, \
+                 and cut nothing: {e}"
+            ),
+        )
+    };
+    let mut out = Vec::new();
     for &id in ids {
         let path = Db::wal_path(dir, id);
         let mut bytes = Vec::new();
-        if vault::open(&path)
+        vault::open(&path)
             .and_then(|mut f| f.read_to_end(&mut bytes))
-            .is_err()
-        {
-            continue;
-        }
+            .map_err(|e| kept_nothing(id, e))?;
         if bytes.is_empty()
             || !(behind.contains(&id) || wal_head_lost(&bytes) && wal_commit_behind(&bytes, id))
         {
             continue;
         }
-        let aside = dir.join(format!("wal-{id:08}.aside"));
-        let mut f = vault::create(&aside)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-        n += 1;
+        let mut n = 1u32;
+        let (name, free) = loop {
+            let name = if n == 1 {
+                format!("wal-{id:08}.aside")
+            } else {
+                format!("wal-{id:08}-{n}.aside")
+            };
+            let mut held = Vec::new();
+            match vault::open(dir.join(&name)).and_then(|mut f| f.read_to_end(&mut held)) {
+                Ok(_) if held == bytes => break (name, false),
+                Ok(_) => n += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break (name, true),
+                Err(e) => return Err(kept_nothing(id, e)),
+            }
+        };
+        if free {
+            let part = dir.join(format!("wal-{id:08}.part.aside"));
+            (|| -> Result<()> {
+                let mut f = vault::create(&part)?;
+                f.write_all(&bytes)?;
+                f.sync_all()?;
+                vault::rename(&part, dir.join(&name))?;
+                vault::sync_dir(dir)
+            })()
+            .map_err(|e| kept_nothing(id, e))?;
+        }
+        out.push(LogReadShort {
+            file: format!("wal-{id:08}"),
+            kept: Some(name),
+        });
     }
-    if n > 0 {
-        vault::sync_dir(dir)?;
-    }
-    Ok(n)
+    Ok(out)
 }
 
 fn wal_head_lost(buf: &[u8]) -> bool {
@@ -20482,9 +20545,10 @@ pub struct SealWaits {
     /// Merge outputs given the key sequence of the partition they rewrote
     /// (`Options::identity_by_keys`).
     pub keyseqs_kept: u64,
-    /// Log files the open found with a first sector of zeroes over a commit
-    /// frame that verifies behind it, kept under `wal-<id>.aside` before
-    /// the replay cut them (`wal_set_aside`).
+    /// Log files the open read to an end it could not tell from damage and
+    /// kept the bytes of before the replay cut them: a first sector of
+    /// zeroes over a commit frame that verifies behind it, or a whole
+    /// batch behind where the walk ended (`Db::log_read_short`).
     pub wal_set_aside: u64,
     /// Deletes the open dropped from its replay as older than a run it took
     /// and of a key at or above the run's first: what a writer from before
@@ -24672,6 +24736,9 @@ pub struct Db {
     /// with the length it covered, which a trace begins with
     /// (`Db::trace_wal_syncs`); `None` where the open cut nothing.
     wal_opened: Option<(PathBuf, u64)>,
+    /// The log files this open read to an end it could not tell from
+    /// damage (`Db::log_read_short`).
+    log_short: Vec<LogReadShort>,
     /// A test's failure (`RUN_FAULT_*`) for the next direct run to open,
     /// handed to its writer where it opens: `Db::fail_next_run_write`
     /// with no run open.
@@ -39079,6 +39146,7 @@ impl Db {
             fail_guard: 0,
             wal_trace: None,
             wal_opened: None,
+            log_short: Vec::new(),
             run_fault_open: 0,
             wal_dir_unsynced: false,
             upkeeper: None,
@@ -39462,6 +39530,17 @@ impl Db {
         if held.is_none() {
             Db::unnamed_refusals(dir, taken, sealed, &live, &on_disk, &listed)?;
         }
+        // The log's own verdict -- damage that refuses the open, or a frame
+        // a newer release wrote (`Wal::replay_frames`) -- comes at its
+        // replay, after the writes below. Each is one any open of this
+        // directory makes alike whatever the log holds, decided by the slot
+        // taken and the directory alone: a slot file made where a life
+        // under the shape before the slots left one, the envelopes and the
+        // segments no slot names swept, the scan's, a pending or an
+        // upgrading slot written, and the runs of ordered ingest the log's
+        // sequence reaches landed. So a store refused there leaves the log
+        // as it found it, and with its log mended opens to what it would
+        // have; the files those writes touch are as an open leaves them.
         // The last life kept a directory failure it could not guard
         // (`DIR_LOST_MARK`): its names, seen here in the kernel's cache, may
         // be ones the failed fsync dropped, which an fsync through this
@@ -39907,7 +39986,8 @@ impl Db {
         // After the replay, whose refusals leave every file as found, and
         // before anything below cuts a file or removes one: every log file
         // listed, the ones past where the log ended included.
-        let set_aside = wal_set_aside(dir, &wal_ids, &wal_behind)?;
+        let log_short = wal_set_aside(dir, &wal_ids, &wal_behind)?;
+        let set_aside = log_short.iter().filter(|r| r.kept.is_some()).count() as u64;
         wal_ids.truncate(live_wal + 1);
         // The older files whose frames replay applied are loose, as a
         // rotation that left them unsynced would have left them: the first
@@ -40414,6 +40494,7 @@ impl Db {
             fail_guard: 0,
             wal_trace: None,
             wal_opened,
+            log_short,
             run_fault_open: 0,
             wal_dir_unsynced: false,
             upkeeper: None,
@@ -45441,6 +45522,17 @@ impl Db {
             c.seal_ns.load(AtomicOrdering::Relaxed),
             c.merge_ns.load(AtomicOrdering::Relaxed),
         )
+    }
+
+    /// The log files this store's open read to an end it could not tell
+    /// from damage (`LogReadShort`), each with the name its bytes were kept
+    /// under: empty where the open read every log file to its end, or to a
+    /// torn tail with nothing of the file's own behind it. A store under
+    /// `SyncPolicy::Always` refuses to open over the same bytes in a log
+    /// file it began, whose every frame was synced before the next was
+    /// written: there they are damage and nothing else.
+    pub fn log_read_short(&self) -> &[LogReadShort] {
+        &self.log_short
     }
 
     /// The seal phase decomposed; see `SealWaits`.

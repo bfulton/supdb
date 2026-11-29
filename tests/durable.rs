@@ -4536,7 +4536,10 @@ fn holds_the_first(db: &Db, n: u32, what: &str) {
 /// and leaves the files as it found them, at every bit of every byte of a
 /// batch, its lengths and its commit frame among them; where the bytes
 /// were read as a torn tail, every acknowledged commit behind them was
-/// dropped with nothing said. The same change in the last batch has
+/// dropped with nothing said. The store holds nothing an open writes
+/// before the log's verdict (both its slots, no orphan, its format
+/// current, no run of ordered ingest), so a refused open leaves every
+/// file as it found it. The same change in the last batch has
 /// nothing whole behind it, which is what a tear leaves, and the store
 /// opens without that batch. A sealed log's header does not say how its
 /// frames were synced, so under a cipher the store opens at the batch
@@ -4790,6 +4793,141 @@ fn the_logs_header_says_how_its_frames_were_synced_and_the_open_keeps_it_true() 
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Under a cipher, with a seal behind the first twenty batches -- the log
+/// not rotated by it, so its covered records stand before the rest -- a
+/// changed byte in a covered record left only covered records behind it to
+/// try, and the open dropped the twenty acknowledged batches after them
+/// with nothing kept or said (the review's item 3). The records behind are
+/// walked on to one past what the seal covers: the open reads to the
+/// changed record, as a power cut that lost its page would leave it, and
+/// says so (`Db::log_read_short`), with no copy, which a store under a
+/// cipher cannot keep.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sealed_log_with_a_covered_prefix_changed_says_it_read_short() {
+    let d = dir("dur-sealed-covered");
+    let opts = Options {
+        direct_ingest: false,
+        seal_rotates_wal: false,
+        ..under_cipher()
+    };
+    let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+    for i in 0..40u32 {
+        put_commit(&mut db, &format!("k{i:04}"), &"v".repeat(100)).unwrap();
+        if i == 19 {
+            db.flush().unwrap();
+            db.settle().unwrap();
+        }
+    }
+    let wal = live_wal_name(&db);
+    assert_eq!(
+        wal_names(&d.with_extension("made")).len(),
+        1,
+        "premise: one log, the seal behind its frames"
+    );
+    killed(db, &d);
+    let log = d.join(&wal);
+    let mut bytes = std::fs::read(&log).unwrap();
+    // A byte of the sixth record's ciphertext: covered by the seal.
+    let at = 68 + 5 * (4 + 12 + 167 + 16) + 40;
+    bytes[at] ^= 1;
+    std::fs::write(&log, &bytes).unwrap();
+    let db = Db::open(&d, opts.clone()).expect("a sealed log reads to the batch before");
+    holds_the_first(&db, 20, "the seal's twenty, and none after the change");
+    assert_eq!(
+        db.log_read_short(),
+        &[supdb::LogReadShort {
+            file: wal.clone(),
+            kept: None
+        }],
+        "said, with no copy"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The copy the open keeps of a log it read short (`LogReadShort::kept`)
+/// is the store's to make and never to remove. Kept under a temp name and
+/// renamed; a second event over other bytes gets a name of its own and
+/// leaves the first; an open that finds its copy already standing makes
+/// none; and an open that cannot make it refuses, in words, with nothing
+/// cut, since the copy is what makes the cut safe (the review's item 7).
+#[test]
+fn the_copy_of_a_log_read_short_has_a_life_of_its_own() {
+    let d = dir("dur-aside-life");
+    let opts = Options {
+        direct_ingest: false,
+        sync: SyncPolicy::EveryN(u32::MAX),
+        ..Options::default()
+    };
+    let damaged = |d: &Path, at: usize| {
+        let (wal, head, batch) = forty_batches(d, &opts, 100);
+        let log = d.join(&wal);
+        let mut bytes = std::fs::read(&log).unwrap();
+        bytes[head + at * batch + 30] ^= 1;
+        std::fs::write(&log, &bytes).unwrap();
+        (wal, bytes)
+    };
+    // A copy that cannot be made: its temp name taken by a directory.
+    let (wal, bytes) = damaged(&d, 10);
+    std::fs::create_dir(d.join(format!("{wal}.part.aside"))).unwrap();
+    let found = files_of(&d);
+    let e = Db::open(&d, opts.clone())
+        .err()
+        .expect("an open that cannot keep the copy");
+    assert!(
+        e.to_string()
+            .contains(&format!("could not keep the bytes of {wal}"))
+            && e.to_string().contains("cut nothing"),
+        "{e}"
+    );
+    assert_eq!(files_of(&d), found, "nothing cut");
+    std::fs::remove_dir(d.join(format!("{wal}.part.aside"))).unwrap();
+    // Kept, under its name.
+    let db = Db::open(&d, opts.clone()).unwrap();
+    let first = format!("{wal}.aside");
+    assert_eq!(
+        db.log_read_short(),
+        &[supdb::LogReadShort {
+            file: wal.clone(),
+            kept: Some(first.clone())
+        }]
+    );
+    drop(db);
+    assert_eq!(std::fs::read(d.join(&first)).unwrap(), bytes);
+    assert!(
+        !d.join(format!("{wal}.part.aside")).exists(),
+        "the temp name renamed"
+    );
+    // The same bytes again, as an older file that stays in the chain would
+    // show them at every open: the copy standing, none made.
+    std::fs::write(d.join(&wal), &bytes).unwrap();
+    let db = Db::open(&d, opts.clone()).unwrap();
+    assert_eq!(db.log_read_short()[0].kept.as_deref(), Some(first.as_str()));
+    drop(db);
+    assert!(
+        !d.join(format!("{wal}-2.aside")).exists(),
+        "no second copy of the same bytes"
+    );
+    // A second event over other bytes: a name of its own, the first kept.
+    let mut other = bytes.clone();
+    other[8 + 167 * 5 + 30] ^= 1;
+    std::fs::write(d.join(&wal), &other).unwrap();
+    let db = Db::open(&d, opts.clone()).unwrap();
+    assert_eq!(db.log_read_short()[0].kept, Some(format!("{wal}-2.aside")));
+    drop(db);
+    assert_eq!(
+        std::fs::read(d.join(&first)).unwrap(),
+        bytes,
+        "the first copy as it was"
+    );
+    assert_eq!(
+        std::fs::read(d.join(format!("{wal}-2.aside"))).unwrap(),
+        other
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A sector of a batch's bytes that no longer reads, a whole batch behind
 /// it. Under a policy that batches its syncs it is the shape a power cut
 /// leaves where the sector was never synced and a later page was written
@@ -4842,6 +4980,14 @@ fn a_lost_sector_inside_the_log_with_a_batch_behind_it_reads_as_a_tear_and_is_se
         let db = Db::open(&d, opts.clone()).expect("a lost sector opens");
         holds_the_first(&db, 10, &format!("a sector of {what}"));
         assert_eq!(
+            db.log_read_short(),
+            &[supdb::LogReadShort {
+                file: wal.clone(),
+                kept: Some(format!("{wal}.aside"))
+            }],
+            "{what}: said"
+        );
+        assert_eq!(
             db.seal_waits().wal_set_aside,
             1,
             "{what}: the file was set aside"
@@ -4863,6 +5009,7 @@ fn a_lost_sector_inside_the_log_with_a_batch_behind_it_reads_as_a_tear_and_is_se
     std::fs::write(&log, &bytes).unwrap();
     let db = Db::open(&d, opts.clone()).expect("a torn last batch opens");
     holds_the_first(&db, 39, "a sector lost in the last batch");
+    assert!(db.log_read_short().is_empty(), "a tear, read whole to it");
     assert_eq!(
         db.seal_waits().wal_set_aside,
         0,
