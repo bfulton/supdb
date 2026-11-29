@@ -40372,7 +40372,8 @@ impl Db {
                 }
                 self.max_key.clear();
                 self.max_key.extend_from_slice(key);
-                self.r.mem().append_ordered(self.wkey.writing(), key, value);
+                let mem = self.r.mem();
+                mem.append_ordered(self.wkey.writing(), key, value);
                 self.mem_bytes += key.len() + value.len();
                 return;
             }
