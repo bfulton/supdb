@@ -99,6 +99,7 @@ src/db.rs	Db::open_refusals	cipher	code	3	stays	the open names the mode; split o
 src/db.rs	Db::open_refusals	envelope	code	2	stays	the open names the mode; split out of Db::open since 3b36b029
 src/db.rs	Db::open_refusals	vault::holds_envelopes	code	1	stays	the open names the mode; split out of Db::open since 3b36b029
 src/db.rs	Db::open_refusals	vault::on_device	code	1	stays	the open names the mode; split out of Db::open since 3b36b029
+src/db.rs	Db::open_refusals	vault::shown	code	2	stays	a refusal names a file of a store under a cipher by its label, since the engine's names carry fences
 src/db.rs	Db::restart_cipher_peak	cipher	code	1	stays	public counter of the cache, beside Db::cipher_counts
 src/db.rs	Db::restart_cipher_peak	pager	code	1	stays	public counter of the cache, beside Db::cipher_counts
 src/db.rs	Db::restart_cipher_peak	vault (field or module word)	code	1	stays	public counter of the cache, beside Db::cipher_counts
@@ -192,6 +193,9 @@ src/db.rs	Readers::pin	pager	code	1	stays	pager::debug_pinned hook
 src/db.rs	Readers::unpin	pager	code	1	stays	pager::debug_pinned hook
 src/db.rs	RunMap::<item>	vault::Mapped	code	1	S1	vault::Mapped becomes the door's mapped backing (design 2); add to the door list then
 src/db.rs	RunMap::open	vault::open_mapped	code	1	S1	vault::open_mapped becomes a door verb (design 2)
+src/db.rs	Seg::open_full	vault::shown	code	1	stays	a segment the manifest names and the store does not hold, named by its label under a cipher
+src/db.rs	Seg::refused	vault::check	code	1	stays	a segment's failed open answers the cache's tag failure first: a chunk that failed reads as bytes not there
+src/db.rs	Seg::refused	vault::shown	code	1	stays	and names the segment by its label under a cipher
 src/db.rs	Shared::<item>	pager	code	3	stays	Shared.pager: the cache the read path pins
 src/db.rs	Unlent::<item>	unlent/unlend	code	1	S1	pin::idle guard
 src/db.rs	Wal::<item>	cipher	code	1	S6	Wal.enc: Option<vault::LogCipher>
@@ -201,6 +205,7 @@ src/db.rs	Wal::begin	sealed log/manifest	code	2	S6	log_begin under vault::under
 src/db.rs	Wal::begin	vault::LogCipher	code	1	S6	log_begin under vault::under
 src/db.rs	Wal::begin	vault::under	code	1	S6	log_begin under vault::under
 src/db.rs	Wal::chain	vault::real	code	1	S6	the log's pass-by-name surfaced in the engine (check 2.3)
+src/db.rs	Wal::mark_loose_run	vault::under	code	1	stays	under a cipher the run's mark wraps the log's key again as of the new kind, which its wrap is bound to
 src/db.rs	Wal::open_append	sealed log/manifest	code	2	S6	sealed header read
 src/db.rs	Wal::open_append	vault::under	code	1	S6	sealed header read
 src/db.rs	Wal::replay	sealed log/manifest	code	3	S6	open_records
@@ -237,6 +242,10 @@ src/db.rs	a_reads_settle_ahead_of_its_walk_gives_the_cache_back	cipher	test	4	st
 src/db.rs	a_reads_settle_ahead_of_its_walk_gives_the_cache_back	crypt	test	2	stays	cipher_looks: one scan's settle of a backlog, the cache's peak read through its own handle
 src/db.rs	a_reads_settle_ahead_of_its_walk_gives_the_cache_back	pager	test	9	stays	cipher_looks: one scan's settle of a backlog, the cache's peak read through its own handle
 src/db.rs	a_reads_settle_ahead_of_its_walk_gives_the_cache_back	vault::tests	test	1	stays	cipher_looks: one scan's settle of a backlog, the cache's peak read through its own handle
+src/db.rs	a_sealed_logs_kind_is_held_to_its_key	cipher	test	1	stays	wal_sealed: a sealed log's header read by Wal::resume, which is the engine's, under a store the vault made with the tests' cipher: its kind byte held to its key, and the header mark_loose_run writes
+src/db.rs	a_sealed_logs_kind_is_held_to_its_key	vault/pager method	test	1	stays	wal_sealed: the store's vault, for Wal::resume
+src/db.rs	a_sealed_logs_kind_is_held_to_its_key	vault::Vault	test	1	stays	wal_sealed: a store made by the vault, under which Wal::resume reads the header
+src/db.rs	a_sealed_logs_kind_is_held_to_its_key	vault::tests	test	1	stays	wal_sealed: the tests' cipher
 src/db.rs	announced_inputs	vault::announces	code	1	S6	whether the merge's store has its writers say what they will hold -- under a cipher, or kept in one file -- asked once a merge before its inputs' lengths are; it stands where vault::under stood
 src/db.rs	check_options	run logged	code	1	stays	main #30's refusal of shared_writers says "nothing logged" in its words: the word, not the cipher's logged run
 src/db.rs	cipher_controller	cipher	code	2	S5	controller off under a cipher
@@ -264,6 +273,8 @@ src/db.rs	mod cipher_looks	cipher	test	1	stays	cipher_looks: the plain/cipher lo
 src/db.rs	mod dirkey	dirkey	code	1	stays	module declaration
 src/db.rs	mod pager	pager	code	1	stays	module declaration
 src/db.rs	mod vault	vault (field or module word)	code	1	stays	module declaration
+src/db.rs	sealed_head	sealed log/manifest	test	1	stays	wal_sealed: a sealed log's header as Wal::begin writes it, its key drawn and wrapped by the vault (Vault::log_begin), for the test above to change its kind byte
+src/db.rs	sealed_head	vault::Vault	test	1	stays	wal_sealed: the vault the header's key is wrapped by
 src/db.rs	struct NoRest	MergeRest/NoRest	code	1	R4	Free
 src/db.rs	struct PagerGrace	pager	code	1	stays	the reader table offered to the pager as its grace
 src/db.rs	struct Unlent	unlent/unlend	code	1	S1	pin::idle guard
@@ -327,7 +338,10 @@ src/db/vault.rs	a_guard_goes_before_its_file	file name prefix/suffix	test	1	S6	v
 src/db/vault.rs	a_kept_file_lives_in_memory_and_reaches_the_directory_as_an_envelope	file name prefix/suffix	test	49	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
 src/db/vault.rs	a_kept_file_lives_in_memory_and_reaches_the_directory_as_an_envelope	kind of form file	test	5	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
 src/db/vault.rs	a_kept_file_lives_in_memory_and_reaches_the_directory_as_an_envelope	seg/ord/form ident	test	4	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
-src/db/vault.rs	a_log_opens_to_its_records_and_ends_at_the_first_that_fails	log record	test	12	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
+src/db/vault.rs	a_length_read_before_any_tag_is_held_to_the_envelope	file name prefix/suffix	test	14	stays	vault unit tests by stored name: a length read before any tag, held to the envelope
+src/db/vault.rs	a_length_read_before_any_tag_is_held_to_the_envelope	kind of form file	test	1	stays	vault unit tests by stored name: the segment's envelope by its kind
+src/db/vault.rs	a_length_read_before_any_tag_is_held_to_the_envelope	seg/ord/form ident	test	7	stays	vault unit tests by stored name: a length read before any tag, held to the envelope
+src/db/vault.rs	a_log_opens_to_its_records_and_ends_at_the_first_that_fails	log record	test	13	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
 src/db/vault.rs	a_path_the_door_is_not_in_front_of_writes_nothing	file name prefix/suffix	test	6	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
 src/db/vault.rs	a_path_the_door_is_not_in_front_of_writes_nothing	seg/ord/form ident	test	3	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
 src/db/vault.rs	a_reopened_store_reads_what_was_named_and_sweeps_what_was_not	file name prefix/suffix	test	34	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)

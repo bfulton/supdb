@@ -615,23 +615,24 @@ pub(crate) fn refuse_marked(dir: &Path) -> Result<()> {
 
 /// What an envelope holds: a segment, or one of the two files derived from
 /// a segment and kept beside it under its token and its key.
+///
+/// The discriminants are the kinds' bytes in an envelope's context, and
+/// part of the layout (`MARKER_VERSION`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 enum Kind {
-    Seg,
+    Seg = 0,
     /// The segment's ordered index, `x-<token>.o`.
-    Ord,
+    Ord = 1,
     /// The segment's compact form (`zfile`), `x-<token>.z`.
-    Form,
+    Form = 2,
 }
 
 impl Kind {
-    /// The kind's byte in an envelope's context (`Disk::context`).
+    /// The kind's byte in an envelope's context (`Disk::context`): its
+    /// discriminant, which is the layout's.
     fn byte(self) -> u8 {
-        match self {
-            Kind::Seg => 0,
-            Kind::Ord => 1,
-            Kind::Form => 2,
-        }
+        self as u8
     }
 
     fn suffix(self) -> &'static str {
