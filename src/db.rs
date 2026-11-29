@@ -6415,8 +6415,10 @@ pub struct Options {
     /// run's finish takes them from its table (`Db::seal_lay_runs`); where
     /// the one-value path staged each record, wrote it a record at a time
     /// and copied its key, hashed it and kept its spans as it went. The
-    /// same bytes. Off, the record at a time: `supdb-sealputone` and
-    /// `supdb-ingestsealputone`.
+    /// same bytes, a quarter fewer instructions on the seal's thread, and
+    /// the shuffled load's drain at ten thousand keys 0.2 to 0.4 ms
+    /// shorter (`docs/engine.md`, the seal's record path). Off, the
+    /// record at a time: `supdb-sealputone` and `supdb-ingestsealputone`.
     #[doc(hidden)]
     pub seal_lays_runs: bool,
     /// At a flush's close of a direct run, the writer fdatasyncs the run's
