@@ -62024,9 +62024,7 @@ fn merge_sync_hold(counts: Option<&Shared>) {
     }
     sh.merge_hold
         .fetch_or(MERGE_HOLD_AT_SYNC, AtomicOrdering::AcqRel);
-    while sh.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_SYNC != 0 {
-        std::thread::park_timeout(MAINT_LAND_POLL);
-    }
+    cond_hold_wait(&sh.merge_hold, MERGE_HOLD_SYNC);
     sh.merge_hold
         .fetch_and(!MERGE_HOLD_AT_SYNC, AtomicOrdering::AcqRel);
 }
