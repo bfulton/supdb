@@ -37464,6 +37464,46 @@ impl Db {
         }
     }
 
+    /// A test's: the next sync of a store in one file's data file fails,
+    /// as a writeback error fails it (`Options::one_file`): with `own`, a
+    /// sync through a file's own handle -- a seal's or a merge's segment,
+    /// which is that file's durability -- and otherwise the table's, which
+    /// covers the files that ride (`vault::File::ride`). Nothing for a
+    /// store of files.
+    #[doc(hidden)]
+    pub fn fail_next_one_sync(&self, own: bool) {
+        if let Some(o) = self.one_table() {
+            o.fail_next_sync(own);
+        }
+    }
+
+    /// A test's: whether the failed sync `fail_next_one_sync` asked for is
+    /// still to be taken.
+    #[doc(hidden)]
+    pub fn one_sync_fault_pending(&self) -> bool {
+        self.one_table().is_some_and(|o| o.sync_fault_pending())
+    }
+
+    /// A store in one file's table: the store's own, or under a cipher its
+    /// vault's.
+    fn one_table(&self) -> Option<std::sync::Arc<onefile::One>> {
+        match &self.one {
+            Some(o) => Some(o.one().clone()),
+            None => vault::one_of(&self.dir),
+        }
+    }
+
+    /// A test's: while `on`, a store in one file's data file is made
+    /// longer by nothing, as a device with no room refuses it: a file that
+    /// outgrows its room, or a new one that finds none free, is refused.
+    /// Nothing for a store of files.
+    #[doc(hidden)]
+    pub fn refuse_one_growth(&self, on: bool) {
+        if let Some(o) = self.one_table() {
+            o.refuse_growth(on);
+        }
+    }
+
     /// Where the file the store open at `dir` keeps in its data file
     /// under `name` lies there, its offset and its length: a test's, which
     /// reads what the kernel holds of one file's pages or damages them.
