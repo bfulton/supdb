@@ -1930,3 +1930,49 @@ fn a_closed_table_settles_only_past_the_writers_pin() {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A conditional write meets a table a scan closed as it meets a full
+/// one: through a handle, answered `Full` with nothing read or written,
+/// whether its key is in the table or not; through the writer, made into
+/// the one writer's table the closed one is sealed for. A write into the
+/// settled table would stand under forms made over it without it.
+#[test]
+fn a_conditional_write_meets_a_closed_table_as_a_full_one() {
+    let _w = Watchdog::arm("the closed table's conditional writes waited a minute");
+    let (d, mut db, mut model) = loaded("idle-cond", options());
+    let w = db.writer().unwrap();
+    let (held, v) = (key(1), b"in-the-table".to_vec());
+    write(&mut db, || w.put(&held, &v));
+    model.insert(held.clone(), v);
+    drop(w);
+    let r = db.reader().unwrap();
+    assert!(scan_until(&r, &model, || r.share_idle_counts() == [1, 1]));
+    assert!(db.live_shared() && !db.sharing());
+    let h = db.reader().unwrap();
+    for (k, expect) in [
+        (held.clone(), model[&held].clone()),
+        (key(2), model[&key(2)].clone()),
+    ] {
+        assert_eq!(
+            h.put_if(&k, Some(&expect), b"over-the-closed").unwrap(),
+            supdb::CondWrite::Full,
+            "a handle's conditional write of {k:?} into a closed table"
+        );
+        assert_eq!(
+            h.delete_if(&k, Some(&expect)).unwrap(),
+            supdb::CondWrite::Full,
+            "a handle's conditional delete of {k:?} in a closed table"
+        );
+    }
+    hold(&db, &model, "after the refused writes");
+    drop(h);
+    let expect = model[&held].clone();
+    assert!(db.put_if(&held, Some(&expect), b"the-writers").unwrap());
+    model.insert(held.clone(), b"the-writers".to_vec());
+    db.commit().unwrap();
+    assert!(!db.live_shared(), "the writer's conditional write took the closed table for its own");
+    hold(&db, &model, "the writer's conditional write");
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
