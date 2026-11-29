@@ -4713,8 +4713,7 @@ fn the_cost_job_names_its_probes_as_the_test_reads_them() {
 // scripts/check.sh's groups or set-up on the short lists below, every group
 // the script knows is run by some job or says here why not, every other
 // file under .github/workflows is listed as checking no change (CI_OTHER)
-// and runs on no change's event, or runs on one, checks nothing and is held
-// line for line (CI_HELD), and set-up writes to the job's environment
+// and runs on no change's event, and set-up writes to the job's environment
 // only what it lists. A cargo, a python or a script of scripts/ called from
 // the YAML, or shell there that decides a base or a verdict, is a second
 // definition of the checks.
@@ -5261,7 +5260,7 @@ const CI_CHECKS: &[(&str, CiOn)] = &[
 /// proposal, run by hand, on a schedule or after a merge to main. Their
 /// triggers are read and held to that (workflow_dispatch, schedule, and a
 /// push to main alone); one that runs on a change's event is a check, and
-/// belongs on CI_CHECKS, or checks nothing and is held whole (CI_HELD).
+/// belongs on CI_CHECKS.
 const CI_OTHER: &[(&str, &str)] = &[
     (
         ".github/workflows/bank-row.yml",
@@ -5296,65 +5295,6 @@ const CI_OTHER: &[(&str, &str)] = &[
         "prints which runner claimed a job, by hand",
     ),
 ];
-
-/// The workflows that run on a change's event and check nothing of the
-/// change, each with why and with its text: every line of the file but its
-/// comments and blank lines, matched whole. A push to a branch is where a
-/// check outside scripts/check.sh would hide, so such a workflow's trigger,
-/// its token and its steps are these and change only here.
-const CI_HELD: &[(&str, &str, &str)] = &[(
-    ".github/workflows/prune.yml",
-    "on a push to the one branch it names, deletes the branches of the sessions that branch handed work to (claude/roadmap-*) and has merged: names removed, nothing decided about the change, and the file gone before that branch is proposed to main",
-    "name: prune
-on:
-  push:
-    branches: [claude/jolly-maxwell-g6h8hh]
-permissions:
-  contents: write
-jobs:
-  prune:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - run: sh scripts/prune.sh origin \"$GITHUB_SHA\" 'claude/roadmap-*'
-",
-)];
-
-/// A workflow on CI_HELD against its text: its lines but comments and
-/// blank ones, each matched whole, none more and none fewer.
-fn held_whole(name: &str, yaml: &str, held: &str) -> Vec<String> {
-    let got: Vec<(usize, &str)> = yaml
-        .lines()
-        .enumerate()
-        .map(|(i, l)| (i + 1, l.trim_end()))
-        .filter(|(_, l)| !l.trim_start().is_empty() && !l.trim_start().starts_with('#'))
-        .collect();
-    let want: Vec<&str> = held.lines().collect();
-    for (k, w) in want.iter().enumerate() {
-        match got.get(k) {
-            Some((_, g)) if g == w => {}
-            Some((ln, g)) => {
-                return vec![format!(
-                    "{name} line {ln}: a workflow held whole (CI_HELD) reads `{g}` where the test holds `{w}`"
-                )]
-            }
-            None => {
-                return vec![format!(
-                    "{name}: a workflow held whole (CI_HELD) ends before the test's `{w}`"
-                )]
-            }
-        }
-    }
-    match got.get(want.len()) {
-        Some((ln, g)) => vec![format!(
-            "{name} line {ln}: a workflow held whole (CI_HELD) goes on past the test's text: `{g}`"
-        )],
-        None => Vec::new(),
-    }
-}
 
 /// The triggers a workflow on CI_OTHER may have: none is a change's event.
 fn other_triggers(name: &str, yaml: &str) -> Vec<String> {
@@ -5483,11 +5423,9 @@ fn ci_check_files(
             }
         } else if CI_OTHER.iter().any(|(n, _)| n == name) {
             errs.extend(other_triggers(name, yaml));
-        } else if let Some((_, _, held)) = CI_HELD.iter().find(|(n, _, _)| n == name) {
-            errs.extend(held_whole(name, yaml, held));
         } else {
             errs.push(format!(
-                "{name}: a workflow the test does not list: one that checks a change is held as ci.yml is (CI_CHECKS), one that does not says why (CI_OTHER), and one that runs on a change's event and checks nothing is held whole (CI_HELD)"
+                "{name}: a workflow the test does not list: one that checks a change is held as ci.yml is (CI_CHECKS), one that does not says why (CI_OTHER)"
             ));
         }
     }
@@ -5495,7 +5433,6 @@ fn ci_check_files(
         .iter()
         .map(|(n, _)| *n)
         .chain(CI_OTHER.iter().map(|(n, _)| *n))
-        .chain(CI_HELD.iter().map(|(n, _, _)| *n))
     {
         if !files.iter().any(|(f, _)| f == n) {
             errs.push(format!("{n}: listed by the test and not in the tree"));
@@ -6028,93 +5965,6 @@ fn a_workflow_the_test_does_not_hold_fails() {
         "  workflow_dispatch:\n  push:\n    branches: [main]\n",
     );
     ci_check_files(&with(other, &ok), &sh, CI_NOT_RUN).expect("a push to main");
-    // The workflow that deletes merged branches on one branch's push, held
-    // whole: a check among its steps, a wider trigger, a wider token,
-    // another remote, commit or pattern, a job's condition, and a line
-    // gone.
-    let prune = ".github/workflows/prune.yml";
-    let pt = text(prune);
-    assert!(
-        CI_HELD.iter().all(|(_, why, _)| !why.trim().is_empty()),
-        "CI_HELD gives each workflow its reason"
-    );
-    for (from, to) in [
-        (
-            "      - run: sh scripts/prune.sh",
-            "      - run: cargo test\n      - run: sh scripts/prune.sh",
-        ),
-        (
-            "'claude/roadmap-*'\n",
-            "'claude/roadmap-*'\n      - run: cargo test\n",
-        ),
-        (
-            "branches: [claude/jolly-maxwell-g6h8hh]",
-            "branches: ['**']",
-        ),
-        (
-            "branches: [claude/jolly-maxwell-g6h8hh]",
-            "branches: ['claude/**']",
-        ),
-        (
-            "branches: [claude/jolly-maxwell-g6h8hh]",
-            "branches: [claude/jolly-maxwell-g6h8hh, main]",
-        ),
-        (
-            "    branches: [claude/jolly-maxwell-g6h8hh]\n",
-            "    branches: [claude/jolly-maxwell-g6h8hh]\n  pull_request:\n",
-        ),
-        ("contents: write", "contents: write\n  actions: write"),
-        ("contents: write", "contents: write # and more"),
-        ("origin \"$GITHUB_SHA\"", "origin HEAD~1"),
-        ("'claude/roadmap-*'\n", "'claude/*'\n"),
-        ("'claude/roadmap-*'\n", "'*'\n"),
-        (
-            "    runs-on: ubuntu-24.04\n",
-            "    if: always()\n    runs-on: ubuntu-24.04\n",
-        ),
-        ("    timeout-minutes: 10\n", ""),
-        ("          fetch-depth: 0\n", ""),
-        // A key at another depth is another key: the checkout's input
-        // made the step's own, and the token's scope made the workflow's.
-        ("          fetch-depth: 0\n", "        fetch-depth: 0\n"),
-        ("  contents: write\n", "contents: write\n"),
-        (
-            "      - run: sh scripts/prune.sh origin \"$GITHUB_SHA\" 'claude/roadmap-*'\n",
-            "",
-        ),
-        (
-            "      - uses: actions/checkout@v7\n",
-            "      - uses: actions/checkout@v7\n        continue-on-error: true\n",
-        ),
-    ] {
-        let e =
-            ci_check_files(&with(prune, &ci_edit(&pt, from, to)), &sh, CI_NOT_RUN).expect_err(to);
-        assert!(
-            e.contains(prune) && e.contains("held whole (CI_HELD)"),
-            "{to}: {e}"
-        );
-    }
-    // Its comments and its blank lines are its own.
-    let ok = ci_edit(&pt, "\non:\n", "\n# a note\n\non:\n");
-    ci_check_files(&with(prune, &ok), &sh, CI_NOT_RUN).expect("a comment");
-    // Held whole, it is on neither other list, where its push would be a
-    // check's or a trigger no workflow there may have.
-    assert!(
-        !CI_CHECKS.iter().any(|(n, _)| *n == prune) && !CI_OTHER.iter().any(|(n, _)| *n == prune),
-        "{prune} is on one list"
-    );
-    assert!(
-        other_triggers(prune, &pt)
-            .iter()
-            .any(|e| e.contains("a push to anything but main is a change's event")),
-        "{prune}'s trigger is one CI_OTHER refuses"
-    );
-    let gone: Vec<(String, String)> = files.iter().filter(|(n, _)| n != prune).cloned().collect();
-    let e = ci_check_files(&gone, &sh, CI_NOT_RUN).expect_err("prune gone");
-    assert!(
-        e.contains(&format!("{prune}: listed by the test and not in the tree")),
-        "{e}"
-    );
     // A listed workflow gone.
     let gone: Vec<(String, String)> = files.iter().filter(|(n, _)| n != other).cloned().collect();
     let e = ci_check_files(&gone, &sh, CI_NOT_RUN).expect_err("gone");
