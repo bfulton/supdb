@@ -10748,6 +10748,69 @@ fn a_merge_after_a_failed_owed_slot_sync_starts_once_a_slot_is_on_the_device() {
     let _ = std::fs::remove_dir_all(&c);
 }
 
+/// The same failure, read for what a `sync` answers after it (`Db::sync`):
+/// a manifest slot's failed fdatasync reaches nothing a sync promises --
+/// the run's records stay on its file under its temp name, and the log,
+/// behind no slot known durable -- so the commits after it answer `Ok`, a
+/// `sync` answers `Ok`, and nothing is kept as lost. The `Ok` is held to
+/// the device: the store copied as a crash leaves it after that sync, with
+/// the slot whose sync failed damaged as the device may have left it,
+/// opens to every commit acknowledged before the failure and after it,
+/// since nothing was retired behind that slot.
+#[test]
+fn a_sync_after_a_failed_owed_slot_sync_at_a_merges_start_answers_ok_over_the_log() {
+    let d = dir("sy-merge-failsync");
+    let c = dir("sy-merge-failsync-kill");
+    let opts = Options {
+        promote: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let mut model = BTreeMap::new();
+    for k in 0..2000u32 {
+        db.append(key(k).as_bytes(), b"acked");
+        model.insert(key(k).into_bytes(), vec![b"acked".to_vec()]);
+    }
+    db.commit().unwrap();
+    db.fail_next_slot_sync();
+    let failed = db.flush();
+    assert!(
+        failed.as_ref().is_err_and(|e| e
+            .to_string()
+            .contains("a test failed this manifest slot's fdatasync")),
+        "premise: the owed slot's sync failed at the merge's start: {failed:?}"
+    );
+    assert!(
+        oo_merge_ends(&d).is_empty(),
+        "premise: no merge started over the failed slot: {:?}",
+        seg_names(&d)
+    );
+    // Below the run's keys, through the log.
+    for k in 0..100u32 {
+        let kk = format!("after-{k:06}");
+        db.put(kk.as_bytes(), b"later");
+        model.insert(kk.into_bytes(), vec![b"later".to_vec()]);
+    }
+    db.commit()
+        .expect("a commit after a slot's failed sync, which reaches nothing it promises");
+    db.sync()
+        .expect("a sync after a slot's failed sync, which reaches nothing it promises");
+    // The crash: the store as it stands, the slot whose sync failed damaged.
+    copy_live(&db, &d, &c);
+    let [newest, _] = oo_by_age(&c);
+    oo_damage(&newest);
+    drop(db);
+    let db = Db::open(&c, opts).expect("the store opens over the damaged slot");
+    oo_holds(
+        &db,
+        &model,
+        "a crash after the sync, the failed slot damaged",
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&c);
+}
+
 /// The crash window of a merge over a run: the flush's drain leaves its
 /// merge to the background (`Options::partition_on_flush` off), the
 /// merge's outputs are written and renamed into place and its landing
