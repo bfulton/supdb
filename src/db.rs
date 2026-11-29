@@ -14250,7 +14250,6 @@ unsafe fn racy_copy_out_seen(
     len: usize,
     mut seen: impl FnMut(usize, usize),
 ) {
-    use std::sync::atomic::{AtomicU16, AtomicU8};
     racy_cut(src as usize, len, |i, n| {
         seen(i, n);
         // SAFETY: inside both ranges, at `n`'s alignment in `src`
@@ -14262,9 +14261,13 @@ unsafe fn racy_copy_out_seen(
                 "a racy load of {n} at an address it does not divide"
             );
             match n {
-                1 => *d = AtomicU8::from_ptr(s as *mut u8).load(AtomicOrdering::Relaxed),
+                1 => {
+                    *d = std::sync::atomic::AtomicU8::from_ptr(s as *mut u8)
+                        .load(AtomicOrdering::Relaxed)
+                }
                 2 => (d as *mut u16).write_unaligned(
-                    AtomicU16::from_ptr(s as *mut u16).load(AtomicOrdering::Relaxed),
+                    std::sync::atomic::AtomicU16::from_ptr(s as *mut u16)
+                        .load(AtomicOrdering::Relaxed),
                 ),
                 4 => (d as *mut u32).write_unaligned(
                     AtomicU32::from_ptr(s as *mut u32).load(AtomicOrdering::Relaxed),
@@ -14291,7 +14294,6 @@ unsafe fn racy_copy_in_seen(
     len: usize,
     mut seen: impl FnMut(usize, usize),
 ) {
-    use std::sync::atomic::{AtomicU16, AtomicU8};
     racy_cut(dst as usize, len, |i, n| {
         seen(i, n);
         // SAFETY: inside both ranges, at `n`'s alignment in `dst`
@@ -14303,8 +14305,8 @@ unsafe fn racy_copy_in_seen(
                 "a racy store of {n} at an address it does not divide"
             );
             match n {
-                1 => AtomicU8::from_ptr(d).store(*s, AtomicOrdering::Relaxed),
-                2 => AtomicU16::from_ptr(d as *mut u16)
+                1 => std::sync::atomic::AtomicU8::from_ptr(d).store(*s, AtomicOrdering::Relaxed),
+                2 => std::sync::atomic::AtomicU16::from_ptr(d as *mut u16)
                     .store((s as *const u16).read_unaligned(), AtomicOrdering::Relaxed),
                 4 => AtomicU32::from_ptr(d as *mut u32)
                     .store((s as *const u32).read_unaligned(), AtomicOrdering::Relaxed),

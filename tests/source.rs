@@ -2651,7 +2651,9 @@ fn foreign_blocks(lines: &[lex::Line]) -> Vec<usize> {
 fn door_cfg(name: &str, value: Option<&str>) -> Option<bool> {
     match (name, value) {
         ("debug_assertions" | "unix", None) => Some(true),
-        ("test" | "windows" | "doc" | "miri" | "supdb_emulated", None) => Some(false),
+        ("test" | "windows" | "doc" | "miri" | "supdb_emulated" | "supdb_tsan", None) => {
+            Some(false)
+        }
         (k, Some(v)) => {
             let have = match k {
                 "target_os" => "linux",
@@ -3937,6 +3939,8 @@ fn a_cfg_predicate_is_read_as_the_doors_build_reads_it() {
         ("doc", Some(false)),
         ("miri", Some(false)),
         ("supdb_emulated", Some(false)),
+        ("supdb_tsan", Some(false)),
+        ("all(target_arch = \"x86_64\", not(supdb_tsan))", Some(true)),
         ("target_family = \"unix\"", Some(true)),
         ("target_family = \"windows\"", Some(false)),
         ("target_env = \"gnu\"", Some(true)),
