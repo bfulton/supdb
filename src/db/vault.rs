@@ -2909,18 +2909,63 @@ impl LogCipher {
     /// tag is zeroes, and it is the tag that refuses it: nothing here asks
     /// what a length is.
     pub(crate) fn open_records(&self, file: &[u8], from: usize, plain: &mut Vec<u8>) -> Opened {
-        let mut ends = Vec::new();
-        let (mut p, mut last) = (from, None);
+        let mut o = Opened {
+            ends: Vec::new(),
+            stop: from,
+            last: None,
+        };
+        self.open_on_from(file, &mut o, plain);
+        o
+    }
+
+    /// `open_records`' walk gone on from `o.stop`, `o` extended to where
+    /// it ends.
+    fn open_on_from(&self, file: &[u8], o: &mut Opened, plain: &mut Vec<u8>) {
+        let mut p = o.stop;
         while let Some(end) = self.open_record(file, p, plain) {
-            ends.push((plain.len(), end as u64));
-            last = Some(p);
+            o.ends.push((plain.len(), end as u64));
+            o.last = Some(p);
             p = end;
         }
-        Opened {
-            ends,
-            stop: p,
-            last,
+        o.stop = p;
+    }
+
+    /// Past the record `o` ended at, the first record of this file's
+    /// behind it, as `records_behind` finds it, and along the chain from
+    /// there those `take` passes over (`None`), to the first it answers:
+    /// where it takes it (`Some(true)`), appended to `plain`, and
+    /// `open_records`' walk gone on from its end, `o` extended to where
+    /// that ends. Whether one was taken; `o` and `plain` as they were
+    /// where none was, or none was found. The bytes between are passed
+    /// unread.
+    pub(crate) fn open_past(
+        &self,
+        file: &[u8],
+        o: &mut Opened,
+        spend: &mut dyn FnMut(usize) -> Result<()>,
+        plain: &mut Vec<u8>,
+        mut take: impl FnMut(&[u8]) -> Option<bool>,
+    ) -> Result<bool> {
+        let at = plain.len();
+        let mut found = self.record_after(file, o, spend, plain)?;
+        while let Some(end) = found {
+            match take(&plain[at..]) {
+                Some(true) => {
+                    o.ends.push((plain.len(), end as u64));
+                    o.last = Some(end - TAG - (plain.len() - at) - RECORD_HEAD);
+                    o.stop = end;
+                    self.open_on_from(file, o, plain);
+                    return Ok(true);
+                }
+                Some(false) => break,
+                None => {
+                    plain.truncate(at);
+                    found = self.open_on(file, end, spend, plain)?;
+                }
+            }
         }
+        plain.truncate(at);
+        Ok(false)
     }
 
     /// The record at `p` of a log file's bytes, decrypted and appended to

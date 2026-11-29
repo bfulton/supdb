@@ -5261,14 +5261,17 @@ fn the_logs_header_says_how_its_frames_were_synced_and_the_open_keeps_it_true() 
 /// not rotated by it, so its covered records stand before the rest -- a
 /// changed byte in a covered record left only covered records behind it to
 /// try, and the open dropped the twenty acknowledged batches after them
-/// with nothing kept or said (the review's item 3). The records behind are
-/// walked on to one past what the seal covers: the open reads to the
-/// changed record, as a power cut that lost its page would leave it, and
-/// says so (`Db::log_read_short`), with no copy, which a store under a
-/// cipher cannot keep.
+/// with nothing kept or said (the review's item 3). What failed held only
+/// sequences below those of the record of this file's behind it, which
+/// begins below what the seal covers: nothing the open applies, so the
+/// walk goes on past it and reads all forty, and says nothing, having read
+/// nothing short. A byte changed past the seal is a record the open would
+/// apply: the open reads to the batch before it and says so
+/// (`Db::log_read_short`), with no copy, which a store under a cipher
+/// cannot keep.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_sealed_log_with_a_covered_prefix_changed_says_it_read_short() {
+fn a_sealed_log_with_a_covered_record_changed_reads_past_it() {
     let d = dir("dur-sealed-covered");
     let opts = Options {
         direct_ingest: false,
@@ -5291,13 +5294,36 @@ fn a_sealed_log_with_a_covered_prefix_changed_says_it_read_short() {
     );
     killed(db, &d);
     let log = d.join(&wal);
-    let mut bytes = std::fs::read(&log).unwrap();
+    let pristine = std::fs::read(&log).unwrap();
+    // The sealed header, then forty records of one batch each.
+    let (head, record) = (76, 4 + 12 + 167 + 16);
+    assert_eq!(pristine.len(), head + 40 * record, "premise: the records' size");
     // A byte of the sixth record's ciphertext: covered by the seal.
-    let at = 76 + 5 * (4 + 12 + 167 + 16) + 40;
-    bytes[at] ^= 1;
+    let mut bytes = pristine.clone();
+    bytes[head + 5 * record + 40] ^= 1;
+    std::fs::write(&log, &bytes).unwrap();
+    let db = Db::open(&d, opts.clone()).expect("a sealed log read past a covered record");
+    holds_the_first(&db, 40, "all forty, past the changed record");
+    assert_eq!(db.log_read_short(), &[], "nothing read short");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    // A byte of the thirtieth's: past the seal.
+    let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+    for i in 0..40u32 {
+        put_commit(&mut db, &format!("k{i:04}"), &"v".repeat(100)).unwrap();
+        if i == 19 {
+            db.flush().unwrap();
+            db.settle().unwrap();
+        }
+    }
+    let wal = live_wal_name(&db);
+    killed(db, &d);
+    let log = d.join(&wal);
+    let mut bytes = std::fs::read(&log).unwrap();
+    bytes[head + 29 * record + 40] ^= 1;
     std::fs::write(&log, &bytes).unwrap();
     let db = Db::open(&d, opts.clone()).expect("a sealed log reads to the batch before");
-    holds_the_first(&db, 20, "the seal's twenty, and none after the change");
+    holds_the_first(&db, 29, "to the changed record");
     assert_eq!(
         db.log_read_short(),
         &[supdb::LogReadShort {

@@ -6400,7 +6400,22 @@ impl Wal {
             Sealed::Torn | Sealed::Another => return Ok((from, 0, false, false)),
         };
         let mut frames = wal_header(kind).to_vec();
-        let opened = enc.open_records(buf, WAL_SEALED_LEN, &mut frames);
+        let mut budget = WalBudget::of(buf.len());
+        let mut opened = enc.open_records(buf, WAL_SEALED_LEN, &mut frames);
+        // A record that fails its tag where the first record of this
+        // file's behind it that begins a batch begins it at `from` or
+        // below: what failed held only sequences below that one's, which
+        // this file does not apply -- the slot covers them, or they are an
+        // overlap, which the walk refuses wherever it meets one it can
+        // read (`Wal::overlap`) -- so nothing is lost by it and the walk
+        // goes on from that record, as if the ones between were not
+        // there. A record that begins no batch is the rest of a write
+        // sealed as several (`Wal::write_sealed`), whose first bytes are
+        // no frame's, and is passed over: what it held is below too.
+        let seed = wal_seed(id);
+        while enc.open_past(buf, &mut opened, &mut |n| budget.spend(n), &mut frames, |plain| {
+            wal_batch_first(plain, seed).map(|s| s <= from)
+        })? {}
         let (next, valid, ended, _) =
             Wal::replay_frames(&frames, id, from, floor, first, apply, fill)?;
         // The records end at the first that fails its tag. A record of
@@ -6415,8 +6430,6 @@ impl Wal {
         // which a manifest covers.
         let mut behind = false;
         if !ended {
-            let seed = wal_seed(id);
-            let mut budget = WalBudget::of(buf.len());
             behind = enc.records_behind(buf, &opened, &mut |n| budget.spend(n), |plain| {
                 wal_record_reaches(plain, seed, next)
             })?;
@@ -6733,6 +6746,17 @@ fn wal_batch_at(
         q = end;
     }
     Ok(None)
+}
+
+/// Where a record's frames, `plain`, begin with a whole batch under
+/// `seed` (`wal_batch_at`), the sequence of its first frame: the least the
+/// record holds, a file's sequences rising. None for a record that begins
+/// no batch, whose first bytes may be no frame's.
+fn wal_batch_first(plain: &[u8], seed: u32) -> Option<u64> {
+    let mut any = WalBudget(u64::MAX);
+    wal_batch_at(plain, 0, seed, 0, &mut any).ok()??;
+    let s = plain.get(FRAME_HEADER..FRAME_HEADER + 8)?;
+    Some(u64::from_le_bytes(s.try_into().unwrap()))
 }
 
 /// Whether a record's frames, `plain`, hold a whole batch, one after
