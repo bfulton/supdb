@@ -2179,3 +2179,115 @@ fn a_conditional_write_meets_a_closed_table_as_a_full_one() {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A shared table's seal lays its piece a batch at a time where every key
+/// of it has one value (`Options::seal_lays_runs`), as the one writer's
+/// does, and writes the files the record at a time does, byte for byte:
+/// two stores, the lay on and off, each sealing a shared table the
+/// writer's flush froze and one a scan closed and settled, sealed by the
+/// writer's next write, every key of each a handle's append of a fresh
+/// key. A handle's put is a tombstone and a value in the table, since the
+/// table cannot know what is below it, so its pieces are the record at a
+/// time's alone.
+/// Files, so that the pieces are files to read (`common::files`): what
+/// is compared is the pieces' bytes.
+#[test]
+fn a_shared_tables_seal_lays_the_record_at_a_times_bytes() {
+    let _w = Watchdog::arm("the shared table's laid seal waited a minute");
+    let mut files: Vec<BTreeMap<String, Vec<u8>>> = Vec::new();
+    let mut laid = Vec::new();
+    for lays in [true, false] {
+        let d = scratch(if lays { "lays" } else { "lays-off" });
+        let o = Options {
+            seal_lays_runs: lays,
+            // Every seal builds the copy the lay reads, and no merge
+            // rewrites what the seals wrote before the files are read.
+            seal_snapshot_far: true,
+            l0_trigger: usize::MAX,
+            ..common::files(options())
+        };
+        let mut db = Db::create(&d, o).unwrap();
+        let mut model = Model::new();
+        for i in 0..2000 {
+            let (k, v) = (key(i * 4), format!("loaded-{i}").into_bytes());
+            db.append(&k, &v);
+            model.insert(k, v);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let before = db.seal_waits().seal_laid;
+        // A table the writer's flush freezes: the handle gone, the seal
+        // makes the next table the writer's.
+        let r = db.reader().unwrap();
+        for i in 0..500 {
+            let (k, v) = (key(i * 4 + 1), format!("handle-{i}").into_bytes());
+            write(&mut db, || r.append(&k, &v));
+            model.insert(k, v);
+        }
+        assert!(db.live_shared(), "lays {lays}: the handle's table");
+        drop(r);
+        db.flush().unwrap();
+        db.settle().unwrap();
+        assert!(!db.live_shared(), "lays {lays}: the flush left the table");
+        let frozen = db.seal_waits().seal_laid;
+        // A table a scan closes and settles, sealed by the writer's next
+        // write: the handle alive and idle through the scans.
+        let r = db.reader().unwrap();
+        for i in 0..500 {
+            let (k, v) = (key(i * 4 + 2), format!("idle-{i}").into_bytes());
+            write(&mut db, || r.append(&k, &v));
+            model.insert(k, v);
+        }
+        let s = db.reader().unwrap();
+        assert!(
+            scan_until(&s, &model, || s.share_idle_counts() == [1, 1]),
+            "lays {lays}: the scans never settled the table"
+        );
+        let (k, v) = (key(3), b"the-writers".to_vec());
+        db.put(&k, &v);
+        model.insert(k, v);
+        db.commit().unwrap();
+        assert!(!db.live_shared(), "lays {lays}: the write sealed the table");
+        db.flush().unwrap();
+        db.settle().unwrap();
+        laid.push((before, frozen, db.seal_waits().seal_laid));
+        hold(&db, &model, "sealed");
+        drop((r, s));
+        drop(db);
+        let mut m = BTreeMap::new();
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            let name = p.file_name().unwrap().to_str().unwrap().to_string();
+            if name.ends_with(".sup") || name.ends_with(".oidx") {
+                m.insert(name, std::fs::read(&p).unwrap());
+            }
+        }
+        files.push(m);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    let (b, f, a) = laid[0];
+    assert!(
+        f > b,
+        "the frozen shared table's piece was not laid: {laid:?}"
+    );
+    assert!(
+        a > f,
+        "the settled shared table's piece was not laid: {laid:?}"
+    );
+    assert_eq!(
+        laid[1].2, laid[1].0,
+        "a store with the lay off laid: {laid:?}"
+    );
+    assert_eq!(
+        files[0].keys().collect::<Vec<_>>(),
+        files[1].keys().collect::<Vec<_>>(),
+        "the two stores' pieces by name"
+    );
+    for (name, bytes) in &files[0] {
+        assert!(
+            *bytes == files[1][name],
+            "{name}: the laid piece's bytes differ from the record at a time's"
+        );
+    }
+}

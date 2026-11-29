@@ -44647,6 +44647,12 @@ impl Db {
         if self.share_next && !self.handle_wrote() {
             self.share_next = false;
             self.shared.share_counts[2].fetch_add(1, AtomicOrdering::Relaxed);
+            // The handles' writes taken as seen here: a seal of a table a
+            // scan closed found none since the close, and the writes
+            // before it, in the closed table, are no handle's ask of the
+            // one writer's table at the next look (`share_look`).
+            self.share_seen = self.shared.handle_writes().0;
+            self.share_wrote = false;
         }
         // A table a sync handed to a seal is already going: what is live
         // after this is a fresh table, and empty.
