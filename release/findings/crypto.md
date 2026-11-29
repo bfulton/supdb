@@ -106,3 +106,11 @@ No state outside the store's history is reachable. The tags and the sequence che
 5. **Side channels.** The pager's cache timing, and access patterns leaking through background work: form-file builds, conversions, hot-raw releases, merge timing. Also what the one-file layout shows across device snapshots.
 6. **Fork and VM-snapshot safety** of the in-memory counter state in `Nonces`.
 7. **Adapter correctness.** The `ring`, OpenSSL and WebCrypto adapters: in-place behaviour on failure, constant-time tag compare, the 32-byte key constructor.
+
+## The low "two header shapes read as an empty log", after HM-1 (branch `claude/supdb-pretag-wal-format`)
+
+Not fixed there, and not the walk HM-1 fixed (`55e3aed`, `hostile-input.md`). Both shapes are decided before any frame is walked, `wal_head_lost` and `Wal::resume` in `Wal::replay`, and in both what is gone is what a walk would verify anything behind it with:
+- A first sector of zeroes is the shape a power cut leaves of a file whose first page no sync covered, and HM-1's own rule reads a sector of zeroes as one a power cut may have lost. Plain, the open goes on reading the log as empty and keeps the file's bytes under `wal-<id>.aside` (`a_lost_first_sector_over_frames_that_verify_is_set_aside_and_not_cut`), as before. Under a cipher the sector holds the file's wrapped key, so nothing behind it can be unsealed and no batch verified.
+- A sealed header whose key does not unwrap, under `recycle_wal`, is the last life's header a crash at a rotation leaves, or a changed byte: the records behind it are under a key the file no longer gives, so nothing verifies them.
+
+Telling either from a crash needs what the store knows of the file from elsewhere -- the manifest's `needs_log`, the chain's next file -- which is this finding's proposal, and is left to it. `walhead-cipher 0 512` shows the second shape as the 60 bytes 8..67 that still open at an earlier state after HM-1.
