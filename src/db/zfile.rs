@@ -7341,15 +7341,6 @@ pub(super) struct BuildPlan {
     /// file found on disk, checked page by page as its reads first touch it
     /// and built again where a page is refused.
     pub sync: bool,
-    /// The build's thread put in the idle scheduling class before it walks
-    /// a segment it maps itself (`SegSrc::File`), the readers' cores first.
-    /// A kept segment's build (`SegSrc::Kept`) does not take it: it reads
-    /// through the store's cache under a hold (`pager::Hold`), and the
-    /// evictor gives nothing back until every hold has rested, so a
-    /// builder of the idle class preempted between two rests by readers
-    /// that keep the cores held the cache for a second and more while it
-    /// took in twelve times its budget.
-    pub idle_cpu: bool,
     /// Whether the build asks for the stride form, and what it builds
     /// where the partition does not qualify.
     pub stride: StrideAsk,
@@ -7414,7 +7405,6 @@ impl BuildPlan {
             life: None,
             drop_output: false,
             sync: false,
-            idle_cpu: false,
             stride: StrideAsk::No,
             stride_spans: None,
             stride_sparse: false,
@@ -7571,9 +7561,6 @@ fn build_file_seen(
     };
     let made = match src {
         SegSrc::File(file) => {
-            if plan.idle_cpu {
-                super::idle_cpu_priority();
-            }
             // The segment mapped through the handle the walk drops it
             // behind by: a file of its own, or its extent of the store's
             // data file (`vault::File::map`).
