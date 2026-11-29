@@ -1249,13 +1249,13 @@ fn logged(db: &Db, b: u64) -> bool {
 /// The bytes of the store's log files past their headers: the frames a
 /// file holds.
 fn log_frames(d: &Path) -> u64 {
+    // The frames are the log's stream past its header, which in a paged
+    // file is the file's bytes less its page headers (`log_stream`).
     names(d, "wal-")
         .iter()
         .map(|n| {
-            std::fs::metadata(d.join(n))
-                .unwrap()
-                .len()
-                .saturating_sub(8)
+            let (stream, _) = common::log_stream(&std::fs::read(d.join(n)).unwrap());
+            (stream.len() as u64).saturating_sub(8)
         })
         .sum()
 }
