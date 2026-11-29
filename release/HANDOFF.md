@@ -72,6 +72,8 @@ Rounds run on the merged tree (`release/tools/round.sh`):
 
 ## Branches still to merge
 
+Of the branches below, only `claude/supdb-pretag-p1-d` and `release-measure` still stand on GitHub. Bright deleted the others on 2026-11-28, once each was merged here, so their commits and hand-off files are on this branch. Their names below say where the work came from.
+
 Each session's branch, what it holds, and its hand-off file. Merge in this
 order where they touch the same code, and run a round after each batch of
 merges. A conflict in `bench/src/engines.rs` or `tests/fuzz.rs` between two
