@@ -61,7 +61,9 @@
 //!   no other.
 //! - `x-<token>`: a segment, as an envelope under a key drawn for that
 //!   file; `x-<token>.o`, its ordered index, and `x-<token>.z`, its
-//!   compact form where it has one (`zfile`), under the same key. The
+//!   compact form where it has one (`zfile`), under the same key, each
+//!   envelope bound to its kind and its token (`crypt::encrypt_for`), so
+//!   that none opens in another's place. The
 //!   names say nothing: a segment's own name carries its fences, sixteen
 //!   bytes of two keys, and lives in the manifest. No manifest names the
 //!   two beside a segment: each is a function of its segment, checked
@@ -69,7 +71,8 @@
 //! - `manifest`, `manifest.alt`: the slots, each sealed under the store's
 //!   key, naming each live segment with its token and its wrapped key.
 //! - `wal-<id>`: the log, each commit a record sealed under a key drawn for
-//!   that file and wrapped in its header.
+//!   that file and wrapped in its header, bound to the file's id and to the
+//!   kind its header says (what a gap at the file's start means).
 //! - `spare-<id>`: a log file retired and kept to be written again in
 //!   place (`Options::recycle_wal`): its last life's records, or zeroes,
 //!   under a key its next life does not have.
@@ -99,6 +102,16 @@
 //! random bytes, and under the store's key a count behind eight random
 //! bytes drawn at each open.
 //!
+//! The store's key does not change for the store's life (`rewrap` changes
+//! the caller's key, not this one), so the eight bytes it draws at each
+//! open meet the birthday bound over every open the store will have: a
+//! chance of two to the minus thirty-two that two opens share them at some
+//! ninety thousand opens, and so on up. A child of a `fork` draws its own
+//! before it seals anything. A copy of the process it cannot see -- a
+//! virtual machine's snapshot resumed twice, a process restored from a
+//! checkpoint -- goes on from the same count as the original, and the two
+//! seal under the same nonces: a store is not to be run from such a copy.
+//!
 //! # What an attacker who can write the directory can and cannot do
 //!
 //! Any byte changed in a segment, an index, a form file, a manifest or a
@@ -114,9 +127,12 @@
 //! passed over for the other slot, as a torn one is, and the store opens
 //! as the state that slot names or is refused where the log no longer
 //! reaches back to it. A log record that fails is where the log ends, as
-//! a torn tail is. So what a changed byte can do is what a crash can do,
-//! or make the store refuse to be read, and no more: the store answers as
-//! a state it once acknowledged, or does not answer.
+//! a torn tail is, and a log file whose header fails reads as one with
+//! nothing in it, as the last life's header a crash at a rotation leaves.
+//! So what a changed byte can do is what a crash can do or the log cut at
+//! a record's end, or make the store refuse to be read, and no more: the
+//! store answers as a state it once acknowledged, or does not answer. A
+//! file put under another's name fails its first tag, whatever its kind.
 //!
 //! What is not refused is the store taken back to an earlier state of
 //! itself on purpose: an old copy of the whole directory, or the log cut at
@@ -126,8 +142,11 @@
 //! key.
 //!
 //! The plaintext the cache holds is in memory, and memory can be written
-//! to swap and to a core file; a host where that matters encrypts its swap
-//! and keeps its core files where it keeps its keys.
+//! to swap. The cache's mappings are kept out of a core file
+//! (`MADV_DONTDUMP`), but the plaintext a reader copies out, the
+//! memtables and the keys' schedules in the caller's ciphers are not: a
+//! host where that matters encrypts its swap and keeps its core files
+//! where it keeps its keys.
 //!
 //! # A file beside a segment, written again
 //!
@@ -158,7 +177,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use crate::bytes::MmapBytes;
-use crate::crypt::{self, Aead, EncryptOptions, NONCE, TAG};
+use crate::crypt::{self, random, Aead, EncryptOptions, NONCE, TAG};
 use std::collections::HashMap;
 use std::fs::{File as OsFile, OpenOptions};
 use std::io::{Error, ErrorKind, Read, Result, Write};
@@ -363,47 +382,68 @@ fn refused(msg: &str) -> Error {
     Error::new(ErrorKind::InvalidData, msg)
 }
 
-/// Bytes from the operating system's generator.
-fn random(buf: &mut [u8]) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        let mut at = 0;
-        while at < buf.len() {
-            // SAFETY: the pointer and length are of the slice's unfilled
-            // part.
-            let n = unsafe { libc::getrandom(buf[at..].as_mut_ptr().cast(), buf.len() - at, 0) };
-            if n < 0 {
-                let e = Error::last_os_error();
-                if e.kind() == ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(e);
-            }
-            at += n as usize;
-        }
-        Ok(())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        OsFile::open("/dev/urandom")?.read_exact(buf)
-    }
-}
-
 /// Nonces under one key: eight random bytes and a count behind them, the
-/// eight drawn again when the count is spent.
+/// eight drawn again when the count is spent, and in a child of a `fork`.
+///
+/// The prefix is drawn where the key is first used by this open (the
+/// store's key at each open, a log file's key at each begin and resume),
+/// so two draws under one key collide by the birthday bound over the
+/// draws: one in two to the thirty-two at some ninety thousand opens of
+/// one store, whose key does not change for its life. A process copied
+/// whole copies the prefix and the count with it. A `fork` is seen, by a
+/// count each child raises (`forks`), and the child draws a prefix of its
+/// own before its first nonce. A copy the process cannot see -- a virtual
+/// machine's snapshot resumed twice, a process restored from a checkpoint
+/// -- is not: both copies go on from the same count, and a nonce each
+/// seals under is the other's. A store is not to be run from such a copy.
 struct Nonces {
     prefix: [u8; 8],
     next: u32,
+    /// The forks this process's line had seen when the prefix was drawn.
+    forks: u64,
+}
+
+/// How many times a process of this line has been the child of a `fork`,
+/// raised in each child before `fork` returns there (`pthread_atfork`).
+static FORKS: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn forked() {
+    FORKS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// `FORKS`, with the count's raise asked for in every child from now on.
+fn forks() -> u64 {
+    static ASKED: std::sync::Once = std::sync::Once::new();
+    ASKED.call_once(|| {
+        // SAFETY: a handler that only adds to an atomic, which is what a
+        // child of a fork may do before it execs. A failure to register
+        // (no memory) leaves children unseen, as before.
+        unsafe {
+            libc::pthread_atfork(None, None, Some(forked));
+        }
+    });
+    FORKS.load(Ordering::Relaxed)
 }
 
 impl Nonces {
     fn new() -> Result<Nonces> {
+        let forks = forks();
         let mut prefix = [0u8; 8];
         random(&mut prefix)?;
-        Ok(Nonces { prefix, next: 0 })
+        Ok(Nonces {
+            prefix,
+            next: 0,
+            forks,
+        })
     }
 
     fn take(&mut self) -> Result<[u8; NONCE]> {
+        let forks = FORKS.load(Ordering::Relaxed);
+        if forks != self.forks {
+            random(&mut self.prefix)?;
+            self.next = 0;
+            self.forks = forks;
+        }
         let mut n = [0u8; NONCE];
         n[..8].copy_from_slice(&self.prefix);
         n[8..].copy_from_slice(&self.next.to_le_bytes());
@@ -428,19 +468,26 @@ fn seal(aead: &DynAead, nonce: [u8; NONCE], aad: &[u8], plain: &[u8]) -> Vec<u8>
     out
 }
 
-/// What `seal` sealed, or nothing where the tag does not hold.
-fn unseal(aead: &DynAead, aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
+/// What `seal` sealed, or nothing where the tag does not hold: zeroed
+/// where it is dropped, since what is sealed is keys, and a manifest that
+/// names the store's files by their fences.
+fn unseal(aead: &DynAead, aad: &[u8], sealed: &[u8]) -> Option<crypt::Wiped> {
     let body = sealed.len().checked_sub(NONCE + TAG)?;
     let nonce: [u8; NONCE] = sealed[..NONCE].try_into().unwrap();
     let tag: [u8; TAG] = sealed[NONCE + body..].try_into().unwrap();
-    let mut plain = sealed[NONCE..NONCE + body].to_vec();
-    if aead.decrypt(&nonce, aad, &mut plain, &tag) {
-        Some(plain)
-    } else {
-        // Whatever the cipher left there is nobody's to see.
-        plain.fill(0);
-        None
-    }
+    // Whatever the cipher leaves there on a failure is nobody's to see,
+    // and goes zeroed with it.
+    let mut plain = crypt::Wiped(sealed[NONCE..NONCE + body].to_vec());
+    aead.decrypt(&nonce, aad, &mut plain.0, &tag)
+        .then_some(plain)
+}
+
+/// The key `seal` sealed, or nothing where the tag does not hold or what
+/// it held is not a key: copied straight into a `Key`, and the unsealed
+/// bytes zeroed.
+fn unseal_key(aead: &DynAead, aad: &[u8], sealed: &[u8]) -> Option<Key> {
+    let plain = unseal(aead, aad, sealed)?;
+    Some(Key(plain.0.as_slice().try_into().ok()?))
 }
 
 // ---------------------------------------------------------------- marker --
@@ -503,25 +550,33 @@ pub fn key_id(dir: &Path) -> Result<Option<u64>> {
 /// The store's own key is unwrapped under `from` and wrapped again under
 /// `to`, the marker is written again whole with `to`'s name for its key,
 /// and nothing else in the directory is touched: the files are under keys
-/// of their own, wrapped under the store's, which does not change. So the
-/// caller's key is rotated in the time it takes to write a hundred bytes,
-/// and from then on `from` opens nothing. It re-encrypts nothing: whoever
-/// held `from` and a copy of the directory holds that copy still.
+/// of their own, wrapped under the store's, which does not change. From
+/// then on the store opens under `to`, and the marker in the directory
+/// does not open under `from`.
+///
+/// It is not a revocation of `from`. The store's key stays what it was, and
+/// it wraps the key of every file, those written after the rewrap as well
+/// as before. So whoever holds `from` and any earlier copy of the marker
+/// -- a backup, a snapshot of the directory, the blocks the old marker or
+/// its temporary name freed -- unwraps the store's key, and with it reads
+/// the store as it is and as it will be. Until a rotation of the store's
+/// own key exists (`ROADMAP.md`), a store whose old key may be known is
+/// written again, key by key, into a store made under the new one.
 ///
 /// A store open under `from`, here or elsewhere, goes on as it was -- it
 /// holds its own key already -- and opens under `to` the next time.
 pub fn rewrap(dir: &Path, from: &StoreCipher, to: &StoreCipher) -> Result<()> {
     let bytes = std::fs::read(dir.join(MARKER))?;
     marker_key_id(&bytes)?;
-    let key = unseal(&*from.master, &bytes[..MARKER_HEAD], &bytes[MARKER_HEAD..])
-        .and_then(|k| Some(Key(k.as_slice().try_into().ok()?)))
-        .ok_or_else(|| {
+    let key = unseal_key(&*from.master, &bytes[..MARKER_HEAD], &bytes[MARKER_HEAD..]).ok_or_else(
+        || {
             Error::new(
                 ErrorKind::PermissionDenied,
                 "the cipher given does not open the store: the key is wrong, or the marker was \
                  changed",
             )
-        })?;
+        },
+    )?;
     let store_id: [u8; 16] = bytes[24..MARKER_HEAD].try_into().unwrap();
     write_marker(dir, to, &store_id, &key)
 }
@@ -1457,12 +1512,11 @@ impl Vault {
             Err(e) => return Err(e),
         };
         marker_key_id(&bytes)?;
-        let key = unseal(
+        let key = unseal_key(
             &*cipher.master,
             &bytes[..MARKER_HEAD],
             &bytes[MARKER_HEAD..],
         )
-        .and_then(|k| Some(Key(k.as_slice().try_into().ok()?)))
         .ok_or_else(|| {
             Error::new(
                 ErrorKind::PermissionDenied,
@@ -1495,8 +1549,7 @@ impl Vault {
     }
 
     fn unwrap(&self, of: &[u8], wrapped: &[u8]) -> Option<Key> {
-        let k = unseal(&*self.store, of, wrapped)?;
-        Some(Key(k.as_slice().try_into().ok()?))
+        unseal_key(&*self.store, of, wrapped)
     }
 
     fn file_aad(token: &Token) -> [u8; 20] {
@@ -1627,10 +1680,22 @@ impl Vault {
                 .ok_or_else(|| Error::from(ErrorKind::NotFound))?
         };
         // From the envelope's header, which says how much plaintext it
-        // holds: a length asked of a file nothing has read yet.
+        // holds: a length asked of a file nothing has read yet. No tag has
+        // been read, so the header is held to the envelope's own length
+        // first, as the open of one holds it (`crypt::checked_header`): a
+        // length answered here describes bytes that are there. Every
+        // chunk's tag covers it, and the first read refuses one changed.
         let mut head = [0u8; crypt::Header::LEN];
-        self.env_open(&disk.name())?.read_exact_at(&mut head, 0)?;
-        Ok(crypt::Header::parse(&head)?.plain_len())
+        let env = self.env_open(&disk.name())?;
+        env.read_exact_at(&mut head, 0)?;
+        let hdr = crypt::Header::parse(&head)?;
+        if env.len()? != hdr.stored_len() {
+            return Err(refused(&format!(
+                "{}: an envelope whose header describes another length than it has",
+                label(name, Some(&disk))
+            )));
+        }
+        Ok(hdr.plain_len())
     }
 
     fn remove(&self, name: &str) -> Result<()> {
@@ -2540,6 +2605,7 @@ impl Vault {
             .ok_or_else(|| refused("manifest is truncated"))?;
         let body = unseal(&*self.store, &slot_aad(seq), sealed)
             .ok_or_else(|| refused("manifest failed its check"))?;
+        let body = &body.0;
         let short = || refused("manifest is truncated");
         let mlen = u32::from_le_bytes(body.get(..4).ok_or_else(short)?.try_into().unwrap());
         let manifest = body.get(4..4 + mlen as usize).ok_or_else(short)?;
@@ -5189,6 +5255,47 @@ pub(crate) mod tests {
         );
     }
 
+    /// A length asked of a file nothing has read yet is its envelope's
+    /// header's, read before any tag, and held to the envelope's own length
+    /// first: a header changed to say more is refused, and so is the read
+    /// after it, at its tag.
+    #[test]
+    fn a_length_read_before_any_tag_is_held_to_the_envelope() {
+        let real = dir("len");
+        let (token, wrapped) = {
+            let held = Vault::create(&real, &cipher(1)).unwrap();
+            put(&held.dir().join("seg-1.sup"), &[7u8; 10_000]);
+            held.vault()
+                .persist(&pair("seg-1.sup", None), true)
+                .unwrap()[0]
+        };
+        let opened = || {
+            let held = Vault::open(&real, &cipher(1)).unwrap();
+            held.vault().adopt("seg-1.sup", token, wrapped, None);
+            held
+        };
+        {
+            let held = opened();
+            assert_eq!(len(held.dir().join("seg-1.sup")).unwrap(), 10_000);
+        }
+        let env = real.join(disk_name(&token, Kind::Seg));
+        let good = std::fs::read(&env).unwrap();
+        for more in [10_001u64, 1 << 40] {
+            let mut bad = good.clone();
+            bad[16..24].copy_from_slice(&more.to_le_bytes());
+            std::fs::write(&env, &bad).unwrap();
+            let held = opened();
+            let e = len(held.dir().join("seg-1.sup")).unwrap_err().to_string();
+            assert!(e.contains("another length than it has"), "{more}: {e}");
+            assert!(read(held.dir().join("seg-1.sup")).is_err(), "{more}");
+        }
+        std::fs::write(&env, &good).unwrap();
+        assert_eq!(
+            read(opened().dir().join("seg-1.sup")).unwrap(),
+            [7u8; 10_000]
+        );
+    }
+
     /// A manifest sealed opens to what was sealed, and a byte changed, a
     /// sequence changed, a slot cut or another store's slot does not.
     #[test]
@@ -5330,5 +5437,49 @@ pub(crate) mod tests {
             after[..8],
             "a spent count draws its eight bytes again"
         );
+    }
+
+    /// A child of a fork draws a prefix of its own before its first nonce:
+    /// the parent's next nonce and the child's are not one nonce.
+    #[test]
+    fn a_forked_child_takes_no_nonce_its_parent_takes() {
+        let mut n = Nonces::new().unwrap();
+        let _ = n.take().unwrap();
+        let mut fds = [0i32; 2];
+        // SAFETY: a pipe into two descriptors of this array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: the child takes a nonce, which draws from the generator
+        // and allocates nothing, writes it and exits without unwinding.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork");
+        if pid == 0 {
+            let got = n.take().unwrap_or([0xff; NONCE]);
+            // SAFETY: a write of the array to the pipe, and the exit.
+            unsafe {
+                libc::write(fds[1], got.as_ptr().cast(), NONCE);
+                libc::_exit(0);
+            }
+        }
+        let mine = n.take().unwrap();
+        let mut theirs = [0u8; NONCE];
+        // SAFETY: a read of the child's nonce into the array, and a wait
+        // for the child.
+        unsafe {
+            assert_eq!(
+                libc::read(fds[0], theirs.as_mut_ptr().cast(), NONCE),
+                NONCE as isize
+            );
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        assert_eq!(mine[8..], 1u32.to_le_bytes(), "the parent's count goes on");
+        assert_ne!(mine, theirs, "the child took the parent's next nonce");
+        assert_ne!(
+            mine[..8],
+            theirs[..8],
+            "the child drew no prefix of its own"
+        );
+        assert_eq!(theirs[8..], 0u32.to_le_bytes());
     }
 }

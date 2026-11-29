@@ -734,13 +734,18 @@ pub(crate) struct Wiped(pub(crate) Vec<u8>);
 
 impl Drop for Wiped {
     fn drop(&mut self) {
-        let (p, cap) = (self.0.as_mut_ptr(), self.0.capacity());
-        for i in 0..cap {
-            // SAFETY: inside the allocation, which a write may touch
-            // whether or not the vector's length covers it; volatile so
-            // that it is not taken for a store the free makes dead.
-            unsafe { std::ptr::write_volatile(p.add(i), 0) };
-        }
+        wipe(&mut self.0);
+    }
+}
+
+/// `v`'s allocation zeroed, to its capacity.
+fn wipe(v: &mut Vec<u8>) {
+    let (p, cap) = (v.as_mut_ptr(), v.capacity());
+    for i in 0..cap {
+        // SAFETY: inside the allocation, which a write may touch whether
+        // or not the vector's length covers it; volatile so that it is not
+        // taken for a store the free makes dead.
+        unsafe { std::ptr::write_volatile(p.add(i), 0) };
     }
 }
 
@@ -881,6 +886,12 @@ impl Kept {
         // A mapping the kernel will not make, an object past what it will
         // promise, is a reader that keeps nothing and not one that fails.
         let map: memmap2::MmapRaw = memmap2::MmapOptions::new().len(len).map_anon().ok()?.into();
+        // Plaintext, which a core file is not to hold.
+        #[cfg(target_os = "linux")]
+        // SAFETY: advice over the whole of the mapping just made.
+        unsafe {
+            libc::madvise(map.as_mut_ptr().cast(), len, libc::MADV_DONTDUMP);
+        }
         Some(Kept {
             map,
             state: (0..hdr.chunks())
@@ -1227,6 +1238,27 @@ impl<B: Bytes, A: Aead> Encrypted<B, A> {
     #[cfg(target_family = "wasm")]
     fn keep(&self, _c: u64) -> Result<bool> {
         Ok(false)
+    }
+}
+
+/// What this thread remembers of the reader's plaintext (`with_chunk`) is
+/// zeroed and forgotten where the reader drops. Another thread's is
+/// written over as that thread decrypts, and zeroed only then.
+impl<B: Bytes, A: Aead> Drop for Encrypted<B, A> {
+    fn drop(&mut self) {
+        let id = self.id;
+        let _ = SCRATCH.try_with(|s| {
+            let mut memo = s.memo.take();
+            for m in memo
+                .iter_mut()
+                .filter(|m| m.of.is_some_and(|(of, _)| of == id))
+            {
+                m.of = None;
+                wipe(&mut m.plain);
+                m.plain.clear();
+            }
+            s.memo.set(memo);
+        });
     }
 }
 
@@ -1636,7 +1668,7 @@ mod tests {
                     );
                     if let Ok(e) = open(SliceBytes(&bad), 11, keep) {
                         assert!(e.slice_at(0, p.len()).is_none(), "byte {at} lent");
-                    }
+                    };
                 }
             }
         }
@@ -2498,5 +2530,30 @@ mod tests {
         assert!(decrypt_for(&VecBytes(out.clone()), &mut none, &Toy::new(5), b"x-71").is_err());
         assert!(none.is_empty(), "nothing of another object written out");
         assert!(decrypt(&VecBytes(out), &mut none, &Toy::new(5)).is_err());
+    }
+
+    /// A reader that keeps nothing remembers its last chunks on the
+    /// thread, and where it drops they are zeroed and forgotten.
+    #[test]
+    fn a_dropped_reader_leaves_no_plaintext_remembered() {
+        let p = plain(3 * C);
+        let stored = envelope(&p, 9, 2, 4);
+        let e = open(SliceBytes(&stored), 4, 0).unwrap();
+        assert_eq!(read_whole(&e).unwrap(), p);
+        let id = e.id;
+        let held = |id| {
+            SCRATCH.with(|s| {
+                let memo = s.memo.take();
+                let n = memo
+                    .iter()
+                    .filter(|m| m.of.is_some_and(|(of, _)| of == id) || !m.plain.is_empty())
+                    .count();
+                s.memo.set(memo);
+                n
+            })
+        };
+        assert!(held(id) > 0, "the control: the reader's chunks remembered");
+        drop(e);
+        assert_eq!(held(id), 0, "plaintext remembered past the reader");
     }
 }

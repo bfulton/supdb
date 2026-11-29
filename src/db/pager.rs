@@ -1248,6 +1248,13 @@ impl Back {
         aead: Box<DynAead>,
         context: &[u8],
     ) -> Result<Back> {
+        // No tag is read here: an open decrypts nothing. The header is held
+        // to the mapping's length first, so the plaintext length it says,
+        // which sizes the file's view, describes bytes that are there: what
+        // a view of it allocates is a few bytes a chunk of an envelope on
+        // the device (`Paged::make`), and the rest is address space. Every
+        // chunk's tag covers the length, so the first read refuses a
+        // header that was changed.
         let hdr = crypt::checked_header(&crate::bytes::SliceBytes(&map))?;
         if hdr.chunk_shift() != CHUNK_SHIFT {
             return Err(Error::new(
@@ -2538,6 +2545,13 @@ impl Stream {
             if p == libc::MAP_FAILED {
                 return Err(Error::last_os_error());
             }
+            // What a stream lends from here is plaintext, which a core
+            // file is not to hold.
+            #[cfg(target_os = "linux")]
+            // SAFETY: advice over the whole of the mapping just made.
+            unsafe {
+                libc::madvise(p, mapped, libc::MADV_DONTDUMP);
+            }
             p.cast()
         };
         Ok(Arc::new(Stream {
@@ -2917,9 +2931,11 @@ fn map_shared(mem: &File, len: usize) -> Result<*mut u8> {
     // SAFETY: advice over the mapping just made. A huge page under a file
     // of which one chunk is present would be two megabytes held for four
     // kilobytes wanted, and the count of what the cache holds would be of
-    // nothing.
+    // nothing. And the file is plaintext, which a core file is not to
+    // hold.
     unsafe {
         libc::madvise(p, len, libc::MADV_NOHUGEPAGE);
+        libc::madvise(p, len, libc::MADV_DONTDUMP);
     }
     Ok(p.cast())
 }
