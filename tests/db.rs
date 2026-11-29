@@ -2747,6 +2747,19 @@ fn a_store_takes_back_the_blocks_its_tables_gave() {
             db.commit().unwrap();
             db.settle().unwrap();
         }
+        // A table goes to the pool when the state that held it is freed,
+        // past every pin, at the end of an operation of the writer's; a
+        // pin of the segment work's standing at the settle's end leaves
+        // that to a later one. The pool is read once nothing waits.
+        let quiet = |db: &Db| {
+            let t = std::time::Instant::now();
+            while db.retired_states() > 0 {
+                assert!(t.elapsed().as_secs() < 60, "{name}: a state never freed");
+                let _ = read_vec(db, &key(0));
+                std::thread::sleep(std::time::Duration::from_micros(100));
+            }
+        };
+        quiet(&db);
         let (held, takes, gives) = db.block_pool_counts();
         if pool && gate == RAW {
             assert!(
@@ -2767,6 +2780,12 @@ fn a_store_takes_back_the_blocks_its_tables_gave() {
             }
         };
         check(&db, "after the seals");
+        quiet(&db);
+        assert_eq!(
+            db.block_pool_counts(),
+            (held, takes, gives),
+            "{name}: the pool moved with nothing freed"
+        );
         let census = db.memory_census();
         let pooled = census
             .iter()
