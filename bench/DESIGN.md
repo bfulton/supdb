@@ -831,8 +831,7 @@ walk's crossing from `CONVWALK` (`Options::forms_convert_reads`,
 `forms_convert_at_walk`);
 `supdb-zhotfillquiet` is `supdb` with
 the hot-raw fill's quiet looks taking the growth share into their room
-(`Options::zpages_hot_fill_quiet`);
-The
+(`Options::zpages_hot_fill_quiet`). The
 forced arm's
 `sync` builds the form files, so its load carries the build, and in memory
 it reads slower than the raw form: it is an arm for the bound, not a

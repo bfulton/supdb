@@ -58861,7 +58861,7 @@ impl Maint {
         } else if !self.compacting.is_empty() {
             4
         } else if self.opts.zpages_land_scans_far && self.scans_near() {
-            6
+            5
         } else {
             0
         };
@@ -58869,7 +58869,7 @@ impl Maint {
             eprintln!(
                 "zland t={:.1} held_by {} due {} past_budget {} past_line {} compacting {} sealing {} partitions {}",
                 self.z_epoch.elapsed().as_secs_f64(),
-                ["none", "off", "under the line", "installed", "a merge", "a seal", "scans near"][held_by as usize],
+                ["none", "off", "under the line", "installed", "a merge", "scans near"][held_by as usize],
                 self.z_land_due,
                 self.z_past_budget,
                 self.z_land_past,
