@@ -6076,8 +6076,9 @@ impl Wal {
         } else {
             // A small write counts toward its run, and one that grows the
             // file, and so pays the journal commit either way, pre-writes
-            // a reach once the run has written one itself.
-            self.ahead_run += (self.pending.len() - from) as u64;
+            // a reach once the run has written one itself: what it writes
+            // to the file, its page headers among it.
+            self.ahead_run += end - self.written;
             end > self.extent && self.ahead_run >= self.ahead
         };
         if grow && self.extent < self.cap {
@@ -6328,8 +6329,17 @@ impl Wal {
     /// holds the tail (`WAL_DROP_BYTES`): that page takes the next
     /// append, and a partial page the cache no longer holds is read from
     /// the device before the write lands in it.
+    ///
+    /// The range a drop takes ends on a stride's boundary, as it begins on
+    /// one. Ended at the synced length's page, two synced pages a megabyte
+    /// into the log stayed cached for its life, dropped by both drops
+    /// either side of them (`the_wal_drops_its_synced_frames_from_the_
+    /// page_cache`, laid in pages); ended on a stride, none did. The reading
+    /// is that the page cache held a write across them in one folio, which
+    /// a drop that ends or begins inside it leaves whole, and a folio is
+    /// aligned to its own size; the folios were not counted.
     fn drop_synced(&mut self) {
-        let floor = self.synced & !(zselect::PAGE - 1);
+        let floor = self.synced & !(WAL_DROP_BYTES - 1);
         if floor >= self.dropped.saturating_add(WAL_DROP_BYTES) {
             self.file.drop_range(self.dropped, floor - self.dropped);
             self.dropped = floor;
