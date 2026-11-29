@@ -6979,7 +6979,17 @@ enum SyHashed {
 /// log's new name. A power cut that loses what the failed step was to make
 /// durable then leaves every commit a sync acknowledged.
 fn sy_hashed(step: SyHashed) {
-    let tag = format!("{step:?}").to_lowercase();
+    sy_hashed_as(step, true);
+    sy_hashed_as(step, false);
+}
+
+/// `sy_hashed` with the seal's pieces laid a batch at a time from the
+/// table's copy where `laid` (`Options::seal_lays_runs`: every key one
+/// value inline), and a record at a time otherwise (values past
+/// `Options::inline_bytes`): one tail after the records, the same fsyncs and
+/// the same seams, whichever way the records came.
+fn sy_hashed_as(step: SyHashed, laid: bool) {
+    let tag = format!("{step:?}-{}", if laid { "laid" } else { "records" }).to_lowercase();
     let d = dir(&format!("dur-sy-hashed-{tag}"));
     let base = if step == SyHashed::Envelope {
         under_cipher()
@@ -7004,7 +7014,11 @@ fn sy_hashed(step: SyHashed) {
     };
     let mut model = SsModel::new();
     let mut db = Db::create(&d, opts.clone()).unwrap();
-    let value = "v".repeat(200);
+    assert!(
+        opts.seal_lays_runs && opts.inline_bytes < 300,
+        "the engine's defaults"
+    );
+    let value = "v".repeat(if laid { 200 } else { 300 });
     let put = |db: &mut Db, model: &mut SsModel, k: u32| {
         db.put(&ss_key(k), value.as_bytes());
         model.insert(ss_key(k), vec![value.as_bytes().to_vec()]);
@@ -7033,6 +7047,7 @@ fn sy_hashed(step: SyHashed) {
     if dir_step {
         db.hold_readable_landing(true);
     }
+    let laid_before = db.seal_waits().seal_laid;
     db.seal().unwrap();
     // Keys above every one, appended: the run after the hashed table.
     let mut next = 50_000u32;
@@ -7056,6 +7071,16 @@ fn sy_hashed(step: SyHashed) {
         db.seals_wedged() && !db.in_flight().0
     });
     assert!(!db.seal_sync_fault_pending(), "{tag}: the case was reached");
+    assert_eq!(
+        db.seal_waits().seal_laid > laid_before,
+        laid,
+        "{tag}: premise: the failed seal's pieces were laid {}",
+        if laid {
+            "a batch at a time"
+        } else {
+            "a record at a time"
+        }
+    );
     // The commit that answers the segment work's error, and one after it
     // that takes a batch, durable in the log at the sync.
     let _ = ss_commit_answer(&mut db);
