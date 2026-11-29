@@ -1844,7 +1844,7 @@ impl<B: Bytes> Blob<B> {
     /// The record region's bytes as the section's header gives them, the
     /// `recs_len` of [`Blob::z_source_facts`] without the checksum row's
     /// hash: what the raw-tail form's size is read off where the coding is
-    /// picked again (`Options::zpages_coding_auto`).
+    /// picked again (`zselect::choose_coding`).
     #[cfg(not(target_family = "wasm"))]
     #[doc(hidden)]
     pub fn z_records_len(&self) -> Option<u64> {

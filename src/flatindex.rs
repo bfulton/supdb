@@ -1317,7 +1317,7 @@ pub(crate) fn record_into(
 /// four, so a pad is at most three bytes and lies inside the word that
 /// ends where it does -- where `record_into` filled each pad with a call
 /// whatever its length, and a sixteen-byte key copied by a fixed move
-/// (`Options::direct_lean_append`, through `MemTable::push_record`).
+/// (`MemTable::push_record`).
 pub(crate) fn record_into_lean(
     rec: &mut [u8],
     key: &[u8],

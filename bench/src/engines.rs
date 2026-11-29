@@ -6010,8 +6010,8 @@ impl Engine for Supdb {
             // The groups the walks decoded into their cursors' own buffers
             // (a first touch the memo did not admit), over every form file.
             ("zpage_walk_owned", z.walk_owned as f64),
-            // Of those, the groups decoded only as far as their walks read
-            // (`Options::zpages_walk_part`), the bytes decoded of them and
+            // Of those, the groups decoded only as far as their walks read,
+            // the bytes decoded of them and
             // the bytes they hold.
             ("zpage_walk_parts", z.walk_parts as f64),
             ("zpage_walk_part_bytes", z.walk_part_bytes as f64),

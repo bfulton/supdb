@@ -3262,7 +3262,7 @@ fn readers_on_threads_keep_answering_through_the_ordered_index() {
 }
 
 /// A streamed run whose arena's blocks are recycled once the file holds
-/// them (`Options::direct_recycle`): a handle reads every committed key
+/// them: a handle reads every committed key
 /// through the run's mapping where its block is gone and through the
 /// arena where it is not, on its own thread while the writer commits and
 /// recycles, the writer's own reads the same, and the blocks do go -- the
@@ -12067,8 +12067,8 @@ fn carry_model_with(block_cache: bool) {
     db.hold_seal_landing(true);
     db.seal().unwrap();
     assert!(db.in_flight().0, "a seal in flight");
-    // The seal's own snapshot published before anything here makes one
-    // (`Options::seal_snapshot`), so the first snapshot below is that
+    // The seal's own snapshot published before anything here makes one,
+    // so the first snapshot below is that
     // one extended over the live keys, or sorted from nothing where the
     // seal has landed already -- one either way. Left to race, a
     // snapshot sorted before the seal's publish was switched for the
@@ -17848,7 +17848,7 @@ fn a_store_from_before_the_pending_flags_opens_with_both_slots_rewritten() {
 }
 
 /// The records' sync a close issues on the writer's thread while the
-/// seal thread composes the trailer (`Options::close_presync`) reports
+/// seal thread composes the trailer reports
 /// its failure as the flush's answer. The first version discarded the
 /// result on the reading that the seal's fsync of the same file would
 /// report the error again, and Linux reports a writeback error once per
