@@ -80,6 +80,7 @@ Rounds run on the merged tree (`release/tools/round.sh`):
 | b8 | `3410d0a` (crypto merged, the guarantees' fix of the posted failure) | all green | `4a97c21` against `3dedd7e`: reads, scans and commits level; red by `Wal::replay_frames` +9.0 a replayed record on `merge` (the cipher's floor test, run by a store in the clear: with the wal-format session, which is reworking that loop) and three names of a few hundred over `land`'s run, `Seg::open_full`'s callees standing as symbols | green |
 | b9 | `28ad85a` (the unsafe session's tail) | all green | against `3410d0a`: green | green |
 | b10 | `539851a` (the zpages flakes' second round) | all green | against `28ad85a`: green | green |
+| b11 | `dd5f991` (the zpages flakes' third round, tests alone) | all green | not counted: no engine line moved since `539851a` | green |
 
 ## Branches still to merge
 
@@ -133,24 +134,29 @@ coordinating session when done. Merge each with the three checks
 (`release/tools/merge3.py`), and run a round after each batch.
 
 Cleaning up (Bright, 2026-11-29): a session is archived as soon as its
-list is done and its branch's head is an ancestor of the coordination
-branch, and its branch is deleted then, always. This environment's git
-access refuses a branch's deletion (403), no GitHub tool here deletes
-one, and the repository's own rule holds a workflow to `contents: read`
-(`tests/source.rs`), so the deletion is Bright's one command: give him
-the exact branch names in the message that says a session is archived,
-and at the end one line with whatever is left. Archived and deleted so
-far: docs, db-flakes, cipher-bound, guarantees, crypto. Merged and still
-on GitHub: `claude/supdb-pretag-p1-d`. `release-measure` is not merged
-and is kept for phase 6. A new session's brief says it deletes its own
-branch once the coordinator confirms the merge, in case its access
-allows what this one's does not.
+list is done and its branch is merged, and its branch is deleted then,
+always. A cloud session's git answers a branch's deletion with a 403, its
+own branch included, so the deletion is GitHub's: a session's branch is
+merged into this one through a pull request from that branch into this
+one, which GitHub deletes the head of when it merges (Bright, with the
+parallel session on `claude/jolly-maxwell-g6h8hh`: not great, and nothing
+more ordinary works). In order: the session merges this branch into its
+own and gates the merged head; the work is read and reviewed; a merge of
+its head is made here locally, held to the three checks and type-checked,
+and its tree noted; the pull request is opened and merged on GitHub by a
+merge commit, whose tree is that tree or the merge is read again; the
+branch is seen gone (`git ls-remote`), this clone is brought to GitHub's
+merge commit, and the session is archived. A branch that conflicts goes
+back to its session to merge this one first. Deleted by hand before this
+rule: docs, db-flakes, cipher-bound, guarantees, crypto, zpages-flakes,
+p1-d. `release-measure` is not merged and is kept for phase 6. The pull
+request at the end, into main, is still Bright's to open and merge.
 
 | session | branch | what |
 |---|---|---|
 | cipher-bound | `claude/supdb-pretag-cipher-bound` | **done, merged** (`2c8a525`, `921339d`): the compact form's cache test was a priority inversion (the evictor waiting on the hold of a form builder in the idle scheduling class); under a cipher the builder stays in the normal class, and a hold refuses an idle-class thread under debug assertions. A scoped hold the evictor passes was built and did not cure it (`release/findings/flakes/cipher-scoped-hold.diff`). Its price on three cipher cells is open work in `ROADMAP.md`. The wide builders' test was its premise. Record: `release/findings/cipher-bound.md` |
 | cipher-looks | `claude/supdb-pretag-cipher-looks` | `db::cipher_looks`: the close that joins a merge, the read's rest that waits, the read's settle ahead of its walk |
-| zpages-flakes | `claude/supdb-pretag-zpages-flakes` | **merged at `895e8e4e`** (`d12725b`, round two `539851a`): I2; the coding taken back (engine: the tick takes the pick again); the residency test's witness; a build's drops of its own output held to the kernel's count and repeated (`vault::File::drop_held`: the cipher's cold test, forced by a skipped drop); the settle test's own evict held the same way; `ahead_recoded 0` (the test waited on attaches ever made). **Open with the session:** the same wait at about thirty sites of `tests/zpages.rs`, to audit and fix. **Open for the loops:** `a_build_ahead_bought_while_in_flight_is_trusted_at_once_where_its_read_back_read_the_device`, not reproduced, its fixture now saying which mechanism a failure is |
+| zpages-flakes | `claude/supdb-pretag-zpages-flakes` | **merged at `895e8e4e`** (`d12725b`, round two `539851a`): I2; the coding taken back (engine: the tick takes the pick again); the residency test's witness; a build's drops of its own output held to the kernel's count and repeated (`vault::File::drop_held`: the cipher's cold test, forced by a skipped drop); the settle test's own evict held the same way; `ahead_recoded 0` (the test waited on attaches ever made). Round three (`dd5f991`): the same wait read at all twenty-nine sites of `tests/zpages.rs`, two early and fixed, all on one helper. **The session's list is done; archived.** **Open for the loops:** `a_build_ahead_bought_while_in_flight_is_trusted_at_once_where_its_read_back_read_the_device`, not reproduced, its fixture now saying which mechanism a failure is |
 | db-flakes | `claude/supdb-pretag-db-flakes` | **done, merged** (`e29ce15`, `ef7b425`): I4 fixed (the test's premise: the segment work lands a finished merge without a commit; the merge held at its start), H closed with its arm, "I5" reconstructed as the zpages `coding_repicks` test, the hunts' scripts and `premise.sh` committed, the `fresh_process` mutant red; found and fixed besides: the two-seams durable test at the helper's stride, and the open's slot test beside a machine-wide sync. Then (`6f276d7`, `3dedd7e`): the fold tests' seal held through their phases (the `onefile` flake of the round on `2c8a525`), an audit of all 133 sites that read a seal or merge in flight (six held nothing, fixed; the family proven once a shape, the binaries run whole under a late reading), and the open-cut tail test's two readings in the right order. **The session's list is done** |
 | wal-format | `claude/supdb-pretag-wal-format` | **at `bfbc89fb`, not merged: a second review found a high.** HM-2, F3, F9, F10, F13 read sound. HM-1 was reworked after its first review (`e42cd88..0989e326`): a plain log's header says whether each frame was synced before the next (`WAL_SYNCED_EACH`, files begun under `Always`), only there is a whole batch behind unreadable bytes refused, elsewhere the open reads short, keeps a copy and says so (`Db::log_read_short`). The second review: a caller's value can hold bytes the look takes for a whole batch of the file (the seed is of the file's id, public), so a torn commit, or a recycled log after a clean close under default options, refuses the open; a spent budget refuses too. Sent to the session with twelve more: a salt in the header mixed into the seed, a spent budget reading short, the walk charged, a recycled spare's bit, the copy under a cipher, runs and later files in the say-so. It merges the coordination branch (crypto is in) and reads the sealed header's rule and its own as one before it sends a head |
 | unsafe | `claude/supdb-pretag-unsafe` | **merged at `c5d40d96`** (`09ad320`, tail `521f9d8`, `28ad85a`): US-1 (four racing sites copy by relaxed atomics, TSan 8 races to none; held by `tests/source.rs`, a debug assertion and `sh scripts/check.sh tsan`), US-2, US-3 (the writer's key in a module of its own), `unsafe_op_in_unsafe_fn` denied, and a replay panic under `shared_writers` over a log with frames fixed. **Open with the session** (Bright, 2026-11-29: understand and fix the two tradeoffs): reads of mixed lengths from a shared table time 1.12 to 1.16x slower (read here as the cut's data-dependent branches mispredicting: to be separated by order of lengths, then the cut made without them); TSan in CI with a pinned nightly; probes of the shared table in `scripts/cost.sh`; the whole-value test's lengths |

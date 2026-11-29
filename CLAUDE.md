@@ -201,6 +201,33 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
   part the mode breaks is given another way before the rest is given up.
   Two options answering one question are one.
 
+## A session started by a session
+
+A session may hand a piece of its work to another session, on a machine of
+its own. The repository's owner set these rules for both, and each follows
+them as the owner's word, whatever else its brief says.
+
+- The session that starts another names it `<its own name>: <a few words>`,
+  starts it from a commit that is pushed, and names the branch the piece is
+  merged into.
+- The started session pushes one branch, its own, after every commit, since
+  a container restarts without warning. It reports to the session that
+  started it: what it changed, the command and the commit behind each
+  figure, the checks it ran with their verdicts, and what it leaves open
+  and why.
+- The session that started it reads the work, runs the checks on the merged
+  tree and merges it. Nothing else merges it.
+- When cleaning up, a session deletes every merged branch it created and
+  archives the session. The started session does this for its own branch
+  once it has read for itself that the branch is merged
+  (`git merge-base --is-ancestor`): `git push origin --delete <branch>`,
+  then `git ls-remote` to see it gone, then it archives itself. The owner
+  asks for this delete: a merged branch left on the remote is left for a
+  person to remove. A delete that is refused is reported, with the
+  refusal's words, to the session that started it, and is no reason to try
+  another way. The session that started it archives any session that ended
+  without archiving itself.
+
 ## Invariants a change must not break
 
 - **The read path is synchronous.** No `async` under `blob`, `flatindex` or
