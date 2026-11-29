@@ -182,3 +182,13 @@ Harness at `305851e` (release build, `HOSTILE_WHY=1`; "said" is an earlier-state
 Classified against the pristine log's record boundaries, read in the clear from their length words (`HOSTILE_KEEP`). `pristine`: shape 1 0 errors; shape 4's 178 remain (HL-4).
 
 The gate on `9060084`, each group on its own with a `TMPDIR` of its own: build, test, stride, onefile, lint, wasm, bench and lists all passed. Past the gate's ranges, `fuzz-long.sh cipher 24 1024 50 3` and `... onefile 24 1024 50 3`: 20 blocks ok of 20 each, 57,656 chunks decrypted over the cipher's.
+
+#### What the crypto session's sealed header will do to the cipher cases above, predicted before the merge
+
+The crypto pass's header is 76 bytes (the file's id in the clear, the key wrapped as of id and kind), refuses every changed header byte, and reads another file's genuine header as empty whatever `recycle_wal` says. Against the earlier-state opens nothing said in `cipher 0 3000 wal` and `walhead-cipher 0 512` at `305851e`:
+- **In the header's wrapped key (5 of the 15; in `walhead-cipher`, bytes 8..67):** refused. A changed byte there fails the key's unwrap or the header's own check, and no longer reads as an empty log.
+- **The first record's length (`walhead-cipher` bytes 68..71, 4 cases):** these offsets are header bytes under the 76-byte header, so they are refused too. The same shape moves to bytes 76..79, the new first record's length, with no record before it to name a nonce: still opened at an earlier state with nothing said, 4 cases. So `walhead-cipher`'s 64 not said should become 4, and its refusals rise by 60.
+- **In the last record (4 of the 15):** unchanged. A torn tail with nothing behind it opens at the batch before, with nothing said.
+- **A record's whole head gone, length and nonce prefix (6 of the 15):** unchanged by the header rule. Nothing names the next record without a blind look.
+
+The harness's mutations fall at fixed offsets of whatever file a seed picks, so after the header grows by 8 bytes the seeds land on other bytes. The counts by kind are the prediction, not the case-by-case list.
