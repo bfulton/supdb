@@ -36,8 +36,12 @@ Paste this into a new session:
 > margin), the open ones with their next steps in
 > `release/findings/flakes.md`, `flake-hunt-1.md` and `flake-hunt-2.md`;
 > (4) then phases 2 to 7 below. Working with Bright: no in-the-weeds
-> process questions (take the default), short statuses every so often
-> with times in US Eastern, and one pull request in all.
+> process questions (take the default), and one pull request in all. A
+> status whenever something lands, and about every half hour while long
+> work runs, in one form: the time in US Eastern first (read the clock),
+> then three or four short bullets: what finished and its verdict, what
+> is running, what is waited on. Archive a finished session at once and
+> name its branch for deletion (below).
 
 ## What the branch holds
 
