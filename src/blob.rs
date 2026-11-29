@@ -2069,7 +2069,7 @@ impl<B: Bytes> Blob<B> {
         for e in exts {
             // An inline run is in the index, which is resident after open:
             // it costs the plan nothing and fetches nothing; nor does a run
-            // of no bytes, which a read reads from nothing (`with_extent`).
+            // of no bytes, which a read hands out nothing of.
             if e.is_inline() || e.len == 0 {
                 continue;
             }
@@ -2088,20 +2088,51 @@ impl<B: Bytes> Blob<B> {
         // exists to remove, and `Reader::loc_of` carries the same note for the
         // same reason -- a `scan` that indexed the block table with a number
         // straight out of a damaged file panicked the calling process.
-        match self.blk_sec() {
+        let found = match self.blk_sec() {
             Ok(sec) => self.blocks.get(sec, id as usize),
             Err(_) => {
                 core::hint::cold_path();
                 self.blk_pieces()
                     .and_then(|sec| self.blocks.get(sec, id as usize))
             }
+        };
+        match found {
+            Some(loc) => Ok(loc),
+            None => self.no_block(id),
         }
-        .ok_or_else(|| {
-            corrupt(&format!(
-                "an extent names block {id} but the table has {}",
-                self.blocks.len()
-            ))
-        })
+    }
+
+    /// What the table answers for a block it does not hold. The block one
+    /// past its last is the one a writer was filling when it finished and
+    /// never wrote, having put nothing in it, and a key with no values that
+    /// the writer placed in a block and not inline (`set_inline_max(0)`)
+    /// names it, at no offset and of no length: it reads as a block of no
+    /// bytes, so that such a run is read as every run is and hands out
+    /// nothing, and a run of bytes that names it runs past its block and is
+    /// refused there. Any other is a number the file does not back. Out of
+    /// line and cold: the answer was first given where each read looks its
+    /// block up, in an arm beside the lookup, and cost every read and every
+    /// key of a scan two instructions (`sh scripts/cost.sh 5a5fa103 read_z
+    /// scan` at `2324c5c2`).
+    #[cold]
+    #[inline(never)]
+    fn no_block(&self, id: u32) -> Result<BlockLoc> {
+        if id as usize == self.blocks.len() {
+            return Ok(BlockLoc {
+                off: 0,
+                stored: 0,
+                uncompressed: 0,
+                cap: 0,
+                chunked: false,
+                crc: block::crc32(&[]),
+                chunk_crc: false,
+                solo: false,
+            });
+        }
+        Err(corrupt(&format!(
+            "an extent names block {id} but the table has {}",
+            self.blocks.len()
+        )))
     }
 
     /// Byte ranges holding block payload, as (offset, stored length).
@@ -2185,6 +2216,14 @@ impl<B: Bytes> Blob<B> {
         }
         let whole = |this: &Self| -> Result<()> {
             if base != 0 || raw.len() != loc.stored as usize {
+                // A run of no bytes -- a key with no values the writer put
+                // in a block, as it does with nothing inline -- asks for no
+                // chunk and hands out nothing, so nothing of the block is
+                // fetched for it to check; a reader that fetches by the
+                // piece holds a part of the block here all the same.
+                if lo == hi {
+                    return Ok(());
+                }
                 return Err(corrupt("a partial block read needs per-chunk checksums"));
             }
             if this.is_verified(id, 0) {
@@ -2256,13 +2295,6 @@ impl<B: Bytes> Blob<B> {
     fn with_extent<R>(&self, e: Ext, f: impl FnOnce(&[u8]) -> Result<R>) -> Result<R> {
         if e.is_inline() {
             return Err(corrupt("inline run read without its record"));
-        }
-        // A run of no bytes is read from nothing: a delete with no value
-        // after it, which a writer with no inline limit placed in a block
-        // it never wrote a byte of. Its count is held to the empty run by
-        // the walk of it.
-        if e.len == 0 {
-            return f(&[]);
         }
         let loc = self.loc_of(e.block)?;
         let (a, b) = (
