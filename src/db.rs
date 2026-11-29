@@ -975,6 +975,14 @@ pub struct ZCounts {
     pub raw_redrop_after: u64,
     /// Form files synced once named, on their build's thread.
     pub build_synced: u64,
+    /// Drops of a build's own output held to the kernel's count and asked
+    /// again because the count after found pages left: a cold envelope's
+    /// under a cipher, a stride file's before its read-back
+    /// (`vault::File::drop_held`).
+    pub drops_again: u64,
+    /// Held drops that met their bound with pages of the range still in
+    /// the page cache: an envelope left warm, or a read-back of the cache.
+    pub drops_short: u64,
     /// The I/O class the kernel reported for the last build thread, read
     /// on the thread after it chose: 3 idle, 2
     /// best effort, 0 none, which is best effort at the thread's nice.
@@ -28424,6 +28432,8 @@ impl Reader {
             raw_redrop_before: get(&ev.raw_redrop_before),
             raw_redrop_after: get(&ev.raw_redrop_after),
             build_synced: get(&ev.build_synced),
+            drops_again: get(&ev.drops_again),
+            drops_short: get(&ev.drops_short),
             build_nopage: get(&ev.build_nopage),
             warms: get(&ev.warms),
             warm_bytes: get(&ev.warm_bytes),
@@ -59287,6 +59297,7 @@ impl Maint {
         (plan.stride, plan.stride_spans) = self.z_stride_ask_finish();
         plan.hold = Some(self.shared.zbuild_hold.clone());
         plan.life = Some(self.shared.life.clone());
+        plan.inject = self.opts.zpages_inject.clone();
         Some(std::sync::Arc::new(ZFinish {
             dir: self.dir.clone(),
             plan,
@@ -60299,6 +60310,7 @@ impl Maint {
         plan.cancel = Some(cancel.clone());
         plan.hold = Some(shared.zbuild_hold.clone());
         plan.life = Some(shared.life.clone());
+        plan.inject = self.opts.zpages_inject.clone();
         let fail = shared.fail_zbuild.swap(false, AtomicOrdering::AcqRel);
         let hold = shared.zbuild_hold.clone();
         let wake = self.wake.clone();

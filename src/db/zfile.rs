@@ -6477,6 +6477,11 @@ pub(super) struct ZEvents {
     pub raw_redrop_after: AtomicU64,
     /// Form files synced once named (`ZCounts::build_synced`).
     pub build_synced: AtomicU64,
+    /// Drops of a build's own output asked again, and held drops that met
+    /// their bound with pages left (`ZCounts::drops_again`,
+    /// `ZCounts::drops_short`).
+    pub drops_again: AtomicU64,
+    pub drops_short: AtomicU64,
     /// The I/O class the kernel reported for the last build thread
     /// (`ZCounts::build_io_class`).
     pub build_io_class: AtomicU64,
@@ -6706,6 +6711,8 @@ impl ZEvents {
         ZEvents::add(&self.build_cpu_us, b.cpu_us);
         ZEvents::add(&self.build_majflt, b.majflt);
         ZEvents::add(&self.build_synced, u64::from(b.sync_us > 0));
+        ZEvents::add(&self.drops_again, b.drops.again);
+        ZEvents::add(&self.drops_short, b.drops.short);
         if b.coding == FileCoding::Stride {
             ZEvents::add(&self.stride_builds, 1);
         }
@@ -6859,6 +6866,30 @@ pub(super) struct Built {
     /// device alone, and whoever serves it at once asks for its pages
     /// first (`Options::zpages_ask_dropped`).
     pub dropped: bool,
+    /// What the drops of its own output the build held to the kernel's
+    /// count came to (`vault::File::drop_held`).
+    pub drops: DropTally,
+}
+
+/// The drops a build held to the kernel's count (`vault::File::drop_held`),
+/// summed: a cold envelope's under a cipher, a stride file's before its
+/// read-back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct DropTally {
+    /// Drops asked again after a count found pages left
+    /// (`ZCounts::drops_again`).
+    pub again: u64,
+    /// Held drops that met their bound with pages left
+    /// (`ZCounts::drops_short`).
+    pub short: u64,
+}
+
+impl DropTally {
+    /// One held drop, its asks and the last count's pages.
+    fn add(&mut self, asks: u32, left: Option<u64>) {
+        self.again += u64::from(asks.saturating_sub(1));
+        self.short += u64::from(left.is_some_and(|n| n > 0));
+    }
 }
 
 impl Built {
@@ -7409,6 +7440,9 @@ pub(super) struct BuildPlan {
     /// controller has not bought, beside a raw form that fits its budget,
     /// whose reads want the cache the file would take.
     pub drop_output: bool,
+    /// The store's test seams (`Options::zpages_inject`), of which a build
+    /// reads the drops it is not to ask (`ZInject::skip_drops`).
+    pub inject: Option<std::sync::Arc<ZInject>>,
     /// The form file synced (`fdatasync`) once it has its name, on the
     /// build's own thread: its pages reach
     /// the device by `sync_file_range`, which asks for no flush of the
@@ -7483,6 +7517,7 @@ impl BuildPlan {
             hold: None,
             life: None,
             drop_output: false,
+            inject: None,
             sync: false,
             stride: StrideAsk::No,
             stride_spans: None,
@@ -7512,6 +7547,14 @@ impl BuildPlan {
         self.cancel
             .as_ref()
             .is_some_and(|c| c.load(Ordering::Acquire))
+    }
+
+    /// Whether a drop this build holds to the kernel's count is one a
+    /// test's seam keeps from being asked (`ZInject::skip_drops`).
+    fn drop_skipped(&self) -> bool {
+        self.inject
+            .as_ref()
+            .is_some_and(|i| take_one(&i.drop_skips))
     }
 
     /// The test's hold before the rename waited out, or `true` where the
@@ -7896,11 +7939,12 @@ fn name_built(
         seg_path.file_name().and_then(|n| n.to_str()),
         out.file_name().and_then(|n| n.to_str()),
     ) {
-        super::vault::persist_form(dir, seg, form, plan.sync, plan.drop_output).inspect_err(
-            |_| {
-                let _ = super::vault::remove_file(out);
-            },
-        )?;
+        let skip = || plan.drop_skipped();
+        let cold: Option<&dyn Fn() -> bool> = plan.drop_output.then_some(&skip);
+        let d = super::vault::persist_form(dir, seg, form, plan.sync, cold).inspect_err(|_| {
+            let _ = super::vault::remove_file(out);
+        })?;
+        b.drops.add(d.asks, d.left);
     }
     if plan.sync {
         if let Ok(f) = super::vault::open(out) {
@@ -8431,6 +8475,7 @@ fn write_pages<I: Images, W: Walked>(
         stride_device: false,
         stride_sparse: false,
         dropped: plan.drop_output,
+        drops: DropTally::default(),
     }))
 }
 
@@ -8853,7 +8898,10 @@ fn write_stride<I: Images, W: StrideWalked>(
         damage(tmp);
     }
     read_writeback(&out)?;
-    if plan.drop_output {
+    // The drop before the read-back, which the read-back holds to the
+    // kernel's count (`reads_device`); a test's seam keeps it from being
+    // asked, as a drop that takes nothing (`ZInject::skip_drops`).
+    if plan.drop_output && !plan.drop_skipped() {
         drop_written(&out)?;
     }
     let mut dropped = 0usize;
@@ -8868,7 +8916,7 @@ fn write_stride<I: Images, W: StrideWalked>(
         end_seq,
         plan,
     )?;
-    let device = match checked {
+    let (device, drops) = match checked {
         StrideCheck::Refused(Outcome::Cancelled) => return Ok(Outcome::Cancelled),
         StrideCheck::Refused(o) if plan.stride == StrideAsk::OrBlock => return Ok(o),
         StrideCheck::Refused(o) => {
@@ -8876,7 +8924,7 @@ fn write_stride<I: Images, W: StrideWalked>(
             by.forget_dir(plan);
             return Ok(o);
         }
-        StrideCheck::Read { device } => device,
+        StrideCheck::Read { device, drops } => (device, drops),
     };
     by.forget(dropped, recs_len, plan);
     by.forget_dir(plan);
@@ -8902,6 +8950,7 @@ fn write_stride<I: Images, W: StrideWalked>(
         stride_device: device,
         stride_sparse: sparse.is_some(),
         dropped: plan.drop_output,
+        drops,
     }))
 }
 
@@ -8921,59 +8970,74 @@ fn read_back_residency(map: &MmapBytes, plan: &BuildPlan) -> Option<f64> {
 
 /// Whether the read-back about to begin over `map`, the stride file at
 /// `tmp` mapped, reads the device: none of the file's pages in the page
-/// cache now (`read_back_residency`).
+/// cache now (`read_back_residency`); and what the drop held to the
+/// kernel's count came to, where one was made.
 ///
 /// A build that dropped its output (`BuildPlan::drop_output`) and finds
-/// pages of it in the cache all the same drops the file again and looks
-/// again, twice at the most. In a store of files nothing brings a page of
-/// a file under its temp name back. In a store kept in one file
-/// (`Options::one_file`) a neighbour does: the kernel reads around a
-/// mapping's fault in the file the mapping is of, half its readahead
-/// window to either side, and stops at that file's end and not at the
-/// mapping's, which in the data file is the next file's first pages or the
-/// one before's last. A build's read-back beside this one, opening its
-/// file at the trailer, read fourteen pages of the next build's file back
-/// in a few hundred microseconds after that build had dropped them, by a
-/// trace of the two threads' calls, and the file was left with no word for
-/// its attach (`Built::left_seal`): one file of seventeen built two at a
-/// time, in one run in twelve. The pages so read are the device's, read
-/// after this build's writeback was waited for and its pages dropped. What
-/// a look cannot tell them from is a page the drop skipped, which is the
-/// cache's copy of what was written. So the file is dropped again, and a
-/// look that then finds nothing says the copy written is out of the cache:
-/// whatever page comes into it after that is read from the device, by this
+/// pages of it in the cache all the same drops the file again, held to the
+/// kernel's count (`vault::File::drop_held`: the writeback waited for, the
+/// drop asked and the pages counted, three times at the most), and looks
+/// again. In a store of files nothing brings a page of a file under its
+/// temp name back. In a store kept in one file (`Options::one_file`) a
+/// neighbour does: the kernel reads around a mapping's fault in the file
+/// the mapping is of, half its readahead window to either side, and stops
+/// at that file's end and not at the mapping's, which in the data file is
+/// the next file's first pages or the one before's last. A build's
+/// read-back beside this one, opening its file at the trailer, read
+/// fourteen pages of the next build's file back in a few hundred
+/// microseconds after that build had dropped them, by a trace of the two
+/// threads' calls, and the file was left with no word for its attach
+/// (`Built::left_seal`): one file of seventeen built two at a time, in one
+/// run in twelve. The pages so read are the device's, read after this
+/// build's writeback was waited for and its pages dropped. What a look
+/// cannot tell them from is a page the drop skipped, which is the cache's
+/// copy of what was written. So the file is dropped again, and a look that
+/// then finds nothing says the copy written is out of the cache: whatever
+/// page comes into it after that is read from the device, by this
 /// read-back or by a neighbour's reading around. A page a mapping holds is
-/// skipped by every drop, and is a read-back of the cache as before.
+/// skipped by every drop, and is a read-back of the cache as before. The
+/// tally tells the two ends apart: a held drop that met its bound
+/// (`DropTally::short`) is pages the drops did not take, and a last look
+/// that finds pages after a drop that took is pages brought back.
 ///
 /// `asks` is a build whose mappings lend nothing whole
 /// (`StrideWalked::ASKS`), under a cipher: its output is a memory file,
 /// which no drop puts on a device.
-fn reads_device(tmp: &Path, map: &MmapBytes, plan: &BuildPlan, asks: bool) -> bool {
+fn reads_device(
+    tmp: &Path,
+    map: &MmapBytes,
+    plan: &BuildPlan,
+    asks: bool,
+) -> Result<(bool, DropTally)> {
     #[cfg(test)]
     if let Some(beside) = plan.beside {
         beside(tmp);
     }
-    for looks in 1..=3 {
-        match read_back_residency(map, plan) {
-            Some(0.0) => return true,
-            Some(_) if plan.drop_output && !asks && looks < 3 => {
-                let Ok(f) = super::vault::open(tmp) else {
-                    return false;
-                };
-                f.drop_range(0, 0);
-            }
-            _ => return false,
-        }
+    let mut drops = DropTally::default();
+    match read_back_residency(map, plan) {
+        Some(0.0) => return Ok((true, drops)),
+        Some(_) if plan.drop_output && !asks => {}
+        _ => return Ok((false, drops)),
     }
-    false
+    let Ok(f) = super::vault::open(tmp) else {
+        return Ok((false, drops));
+    };
+    // A writeback the held drop waits for and that fails is the file's,
+    // and fails the build as the build's own wait for it would.
+    let d = f.drop_held(0, 0, &|| plan.drop_skipped())?;
+    // Each of its asks a drop again: the look above found the build's own
+    // drop short.
+    drops.add(d.asks + 1, d.left);
+    Ok((read_back_residency(map, plan) == Some(0.0), drops))
 }
 
 /// What the read-back of a stride file found (`check_stride`).
 enum StrideCheck {
     /// Every rank read back; `device` where none of the file's pages was in
     /// the page cache as the read-back began, by `mincore`, so that every
-    /// byte it read came from the device (`Built::stride_device`).
-    Read { device: bool },
+    /// byte it read came from the device (`Built::stride_device`); and what
+    /// the drop held before it came to (`reads_device`).
+    Read { device: bool, drops: DropTally },
     /// Not read back, and what the build answers.
     Refused(Outcome),
 }
@@ -9023,7 +9087,7 @@ fn check_stride<I: Images, W: StrideWalked>(
 ) -> Result<StrideCheck> {
     let refused = StrideCheck::Refused(Outcome::NotStride(StrideNo::SelfCheck));
     let map = by.map_out(tmp)?;
-    let device = reads_device(tmp, &map, plan, W::ASKS);
+    let (device, drops) = reads_device(tmp, &map, plan, W::ASKS)?;
     // The file's range, and for a build whose mappings lend nothing whole
     // each range of it asked for before it is read (`StrideWalked::ASKS`):
     // the trailer and the resident part here, and a page where it is
@@ -9105,7 +9169,7 @@ fn check_stride<I: Images, W: StrideWalked>(
             return Ok(refused);
         }
     }
-    Ok(StrideCheck::Read { device })
+    Ok(StrideCheck::Read { device, drops })
 }
 
 // ---- the stride form's body -------------------------------------------------
@@ -9872,6 +9936,10 @@ pub struct ZInject {
     /// and the test that holds the scaling to the wall every stamp gives
     /// failed under the gate's load, once in several runs.
     pub op_wall_ns: AtomicU64,
+    /// Drops of a build's own output that are not asked, counted down by
+    /// the drops (`ZInject::skip_drops`): a drop that takes nothing, as one
+    /// over pages dirty, under writeback, locked or mapped leaves its range.
+    pub drop_skips: AtomicU64,
 }
 
 impl Default for ZInject {
@@ -9889,8 +9957,21 @@ impl Default for ZInject {
             asked_holds: AtomicU64::new(0),
             late_ask_ms: AtomicU64::new(0),
             convert_price_ns: AtomicU64::new(0),
+            drop_skips: AtomicU64::new(0),
         }
     }
+}
+
+/// One taken off a test's count of things to do, where any is left.
+fn take_one(n: &AtomicU64) -> bool {
+    let mut now = n.load(Ordering::Acquire);
+    while now > 0 {
+        match n.compare_exchange_weak(now, now - 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(was) => now = was,
+        }
+    }
+    false
 }
 
 impl ZInject {
@@ -9905,6 +9986,16 @@ impl ZInject {
 
     pub fn set_slack(&self, bytes: u64) {
         self.slack.store(bytes, Ordering::Release);
+    }
+
+    /// The next `drops` drops a build asks of its own output, where it
+    /// holds the drop to the kernel's count (`vault::File::drop_held`: a
+    /// cold envelope's under a cipher; a stride file's before its
+    /// read-back, the first of them its whole file's drop as written), are
+    /// not asked: the range stays in the page cache as a drop that took
+    /// nothing leaves it.
+    pub fn skip_drops(&self, drops: u64) {
+        self.drop_skips.store(drops, Ordering::Release);
     }
 
     /// The next `looks` looks of a settle's wait for the asked form files
