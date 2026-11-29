@@ -7497,6 +7497,12 @@ pub(super) struct BuildPlan {
     /// file.
     #[cfg(test)]
     pub beside: Option<fn(&Path)>,
+    /// A test's: called with the stride file's temp name once the held
+    /// drop has counted the file out of the cache (`reads_device`), for a
+    /// test that brings pages of it back in after that count, as a
+    /// neighbour's read still in flight when the drop was asked lands.
+    #[cfg(test)]
+    pub landed: Option<fn(&Path)>,
 }
 
 impl BuildPlan {
@@ -7529,6 +7535,8 @@ impl BuildPlan {
             residency_unknown: false,
             #[cfg(test)]
             beside: None,
+            #[cfg(test)]
+            landed: None,
         }
     }
 
@@ -8991,14 +8999,20 @@ fn read_back_residency(map: &MmapBytes, plan: &BuildPlan) -> Option<f64> {
 /// run in twelve. The pages so read are the device's, read after this
 /// build's writeback was waited for and its pages dropped. What a look
 /// cannot tell them from is a page the drop skipped, which is the cache's
-/// copy of what was written. So the file is dropped again, and a look that
-/// then finds nothing says the copy written is out of the cache: whatever
-/// page comes into it after that is read from the device, by this
-/// read-back or by a neighbour's reading around. A page a mapping holds is
-/// skipped by every drop, and is a read-back of the cache as before. The
-/// tally tells the two ends apart: a held drop that met its bound
-/// (`DropTally::short`) is pages the drops did not take, and a last look
-/// that finds pages after a drop that took is pages brought back.
+/// copy of what was written. So the file is dropped again, and the held
+/// drop's own count that then finds nothing says the copy written is out of
+/// the cache: whatever page comes into it after that is read from the
+/// device, by this read-back or by a neighbour's reading around. That
+/// count is the last look. A page being read as the drop is asked is not
+/// up to date: the drop skips it, the count does not see it, and it lands
+/// microseconds later, the device's. A look after the held drop read such
+/// a page as the cache's copy, and the build was left with no word: the
+/// kernel's readahead behind a read of fourteen pages landed after the
+/// read returned in sixty-two of eight hundred runs beside a busy machine,
+/// and eight of eight hundred builds lost the word to it. A page a mapping
+/// holds is skipped by every drop, and is a read-back of the cache as
+/// before: a held drop that met its bound (`DropTally::short`) is pages
+/// the drops did not take.
 ///
 /// `asks` is a build whose mappings lend nothing whole
 /// (`StrideWalked::ASKS`), under a cipher: its output is a memory file,
@@ -9028,7 +9042,13 @@ fn reads_device(
     // Each of its asks a drop again: the look above found the build's own
     // drop short.
     drops.add(d.asks + 1, d.left);
-    Ok((read_back_residency(map, plan) == Some(0.0), drops))
+    #[cfg(test)]
+    if let Some(landed) = plan.landed {
+        landed(tmp);
+    }
+    // The held drop's last count is the look. A second look here read a
+    // page that landed after that count as the cache's copy.
+    Ok((d.left == Some(0), drops))
 }
 
 /// What the read-back of a stride file found (`check_stride`).
@@ -18177,6 +18197,54 @@ mod tests {
             b.stride_device && b.left_seal().is_some(),
             "pages read back in after the drop left the build with no word: read the \
              device {}, {:?}",
+            b.stride_device,
+            b.drops
+        );
+    }
+
+    /// `read_its_first_pages`, and the pages seen in the cache after it:
+    /// the premise of a test that brings them back in.
+    #[cfg(target_os = "linux")]
+    fn read_its_first_pages_back_in(tmp: &Path) {
+        read_its_first_pages(tmp);
+        let cached = crate::db::vault::open(tmp).unwrap().cached_pages(0, 0);
+        assert!(
+            matches!(cached, Some(n) if n >= 14),
+            "premise: the pages read are in the cache: {cached:?}"
+        );
+    }
+
+    /// A page that comes into the cache after the held drop counted the
+    /// file out of it is the device's, and the build leaves its word: a
+    /// read in flight as the drop is asked lands after the count, which is
+    /// what the neighbour's read of the test above left one build in a
+    /// hundred beside a busy machine, its readahead landing after the read
+    /// returned. Here the pages are read back in on purpose, after the
+    /// count, every run.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pages_that_land_after_the_held_drop_counted_none_are_the_devices() {
+        let fx = stride_fixture("stride-landed", 3000, 100, 0x5e);
+        let _ = std::fs::remove_file(&fx.out);
+        let plan = BuildPlan {
+            drop_output: true,
+            beside: Some(read_its_first_pages as fn(&Path)),
+            landed: Some(read_its_first_pages_back_in as fn(&Path)),
+            ..stride_plan(StrideAsk::OrBlock)
+        };
+        let b = match build(&fx.seg, &fx.out, ID, END, &plan).unwrap() {
+            Outcome::Built(b) if b.coding == FileCoding::Stride => b,
+            other => panic!("not a stride file: {other:?}"),
+        };
+        assert!(
+            b.drops.again >= 1 && b.drops.short == 0,
+            "premise: the held drop was asked, and took: {:?}",
+            b.drops
+        );
+        assert!(
+            b.stride_device && b.left_seal().is_some(),
+            "pages that landed after the held drop's count left the build with no word: \
+             read the device {}, {:?}",
             b.stride_device,
             b.drops
         );
