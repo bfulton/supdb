@@ -6406,6 +6406,19 @@ pub struct Options {
     /// the general path, as before: `supdb-sealrun` and
     /// `supdb-ingestsealrun`.
     pub seal_put_one: bool,
+    /// A seal from the table's copy whose piece holds one value and no
+    /// tombstone a key, each inline -- every piece a load's seals write --
+    /// lays the piece's records a batch at a time in the writer's layout
+    /// and writes each batch in one write, accounted at once, with the
+    /// keys left in the copy for the finish, which hashes them and
+    /// composes the ordered index from them in its one pass, as a direct
+    /// run's finish takes them from its table (`Db::seal_lay_runs`); where
+    /// the one-value path staged each record, wrote it a record at a time
+    /// and copied its key, hashed it and kept its spans as it went. The
+    /// same bytes. Off, the record at a time: `supdb-sealputone` and
+    /// `supdb-ingestsealputone`.
+    #[doc(hidden)]
+    pub seal_lays_runs: bool,
     /// At a flush's close of a direct run, the writer fdatasyncs the run's
     /// file -- the records committed to it so far, hinted to the page
     /// cache as they were written and flushed to the device by nothing yet
@@ -8699,6 +8712,7 @@ impl Default for Options {
             bounds_by_heads: true,
             land_bounds_read: true,
             seal_put_one: true,
+            seal_lays_runs: true,
             close_presync: true,
             ord_durable: false,
             direct_table_refs: false,
@@ -14892,6 +14906,73 @@ impl SegmentWriter {
         Ok(())
     }
 
+    /// The bytes `put_one` lays the record of a key `klen` long and one
+    /// value `vlen` long in, where it lays it in one piece: a value that
+    /// is not empty and that the record carries inline, in the
+    /// records-first layout. `None` where `put_one` takes the three calls
+    /// or refuses the record (`Options::seal_lays_runs`).
+    pub(crate) fn one_len(&self, klen: usize, vlen: usize) -> Option<usize> {
+        if vlen == 0 || !inlines(self.inline_max, vlen) || klen > u16::MAX as usize {
+            return None;
+        }
+        flatindex::record_len_for(klen, &[Self::one_ext(vlen)], vlen, self.compact_records)
+    }
+
+    /// The one extent `put_one` gives a key with one inline value.
+    #[inline]
+    fn one_ext(vlen: usize) -> Ext {
+        Ext {
+            block: Ext::INLINE,
+            off: 0,
+            len: vlen as u32,
+            last: 0,
+            count: 1 | Ext::FIXED,
+        }
+    }
+
+    /// The record `put_one` writes for `key` and `value`, laid into
+    /// `rec`, exactly `one_len` bytes, every byte of it written; where its
+    /// value begins in it.
+    #[inline]
+    pub(crate) fn lay_one(&self, rec: &mut [u8], key: &[u8], value: &[u8]) -> usize {
+        flatindex::record_into_lean(
+            rec,
+            key,
+            &[Self::one_ext(value.len())],
+            value,
+            self.compact_records,
+        )
+    }
+
+    /// A batch of `n` records the caller laid one after another in `recs`
+    /// with `lay_one`, keys in increasing order from `first` to `last`,
+    /// `payload` their keys' and values' bytes and `last_rec` the last
+    /// record's length, its value's offset in it and its value's length:
+    /// accounted at once (`put_encoded_run`) and written in one write,
+    /// the bytes `put_one` would have written a record at a time. For a
+    /// writer whose keys are deferred and that marks no commits
+    /// (`Options::seal_lays_runs`).
+    pub(crate) fn put_laid_run(
+        &mut self,
+        recs: &[u8],
+        first: &[u8],
+        last: &[u8],
+        n: usize,
+        payload: u64,
+        last_rec: (usize, usize, u32),
+    ) -> Result<()> {
+        if self.marks {
+            return Err(err(
+                "segment writer: a marking writer takes its records streamed",
+            ));
+        }
+        // The accounting first: the layout's head is written at the first
+        // record, ahead of the records' bytes.
+        self.put_encoded_run(first, last, n, recs.len(), payload, last_rec)?;
+        self.out.write_all(recs)?;
+        Ok(())
+    }
+
     fn flush_block(&mut self) -> Result<()> {
         if self.builder.is_empty() {
             return Ok(());
@@ -15900,6 +15981,36 @@ impl PieceWriter {
     fn put_one(&mut self, k: &[u8], v: &[u8]) -> Result<()> {
         self.1.push(k);
         self.0.put_one(k, v)
+    }
+
+    /// `SegmentWriter::one_len`.
+    fn one_len(&self, klen: usize, vlen: usize) -> Option<usize> {
+        self.0.one_len(klen, vlen)
+    }
+
+    /// `SegmentWriter::lay_one`.
+    #[inline]
+    fn lay_one(&self, rec: &mut [u8], key: &[u8], value: &[u8]) -> usize {
+        self.0.lay_one(rec, key, value)
+    }
+
+    /// `SegmentWriter::put_laid_run`, for a writer whose keys are deferred:
+    /// the ordered index takes them at the finish.
+    fn put_laid_run(
+        &mut self,
+        recs: &[u8],
+        first: &[u8],
+        last: &[u8],
+        n: usize,
+        payload: u64,
+        last_rec: (usize, usize, u32),
+    ) -> Result<()> {
+        if !self.3 {
+            return Err(err(
+                "segment writer: a batch accounted at once needs its keys deferred",
+            ));
+        }
+        self.0.put_laid_run(recs, first, last, n, payload, last_rec)
     }
 
     /// `SegmentWriter::put_encoded`, the key into the ordered index.
@@ -22107,6 +22218,96 @@ impl KeySource for StreamKeys<'_> {
     }
 }
 
+/// Published bytes of a snapshot's arena read through the block the last
+/// read found, so a walk over a copy laid in one block -- every seal's --
+/// looks its block up once and not at every key and every run
+/// (`SnapArena::slice` looks it up each time).
+struct SnapView<'a> {
+    arena: &'a SnapArena,
+    lo: std::cell::Cell<usize>,
+    hi: std::cell::Cell<usize>,
+    p: std::cell::Cell<*const u8>,
+}
+
+impl<'a> SnapView<'a> {
+    fn new(arena: &'a SnapArena) -> SnapView<'a> {
+        SnapView {
+            arena,
+            lo: std::cell::Cell::new(0),
+            hi: std::cell::Cell::new(0),
+            p: std::cell::Cell::new(std::ptr::null()),
+        }
+    }
+
+    /// The `len` published bytes at `off`; none touch no block.
+    #[inline]
+    fn bytes(&self, off: u32, len: u32) -> &'a [u8] {
+        if len == 0 {
+            return &[];
+        }
+        let (off, len) = (off as usize, len as usize);
+        if off < self.lo.get() || off + len > self.hi.get() {
+            self.find(off, len);
+        }
+        // SAFETY: inside a block of the arena, which lives as long as the
+        // arena and is never moved, bytes written before the entry that
+        // names them was published, as `SnapArena::slice` reads them.
+        unsafe { std::slice::from_raw_parts(self.p.get().add(off - self.lo.get()), len) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn find(&self, off: usize, len: usize) {
+        let (lo, cap, p) = self.arena.block_at(off);
+        assert!(
+            off + len <= lo + cap,
+            "snapshot arena: a read past its block"
+        );
+        self.lo.set(lo);
+        self.hi.set(lo + cap);
+        self.p.set(p);
+    }
+
+    fn key_of(&self, e: &SnapKey) -> &'a [u8] {
+        self.bytes(e.off, e.len)
+    }
+
+    /// `SnapArena::run`.
+    #[inline]
+    fn run(&self, off: u32) -> (u32, &'a [u8]) {
+        let head = self.bytes(off, 8);
+        let n = u32::from_le_bytes(head[..4].try_into().expect("four bytes"));
+        let bytes = u32::from_le_bytes(head[4..].try_into().expect("four bytes"));
+        (n, self.bytes(off + 8, bytes))
+    }
+}
+
+/// A seal's piece as the keys of its segment (`KeySource`), where the seal
+/// laid its records a batch at a time from the table's copy
+/// (`Options::seal_lays_runs`): the copy's entries of the piece in key
+/// order, their keys read where the copy keeps them, and each record's
+/// start in the record section as the seal laid it.
+struct SealKeys<'s> {
+    view: SnapView<'s>,
+    ents: &'s [SnapKey],
+    offs: &'s [u32],
+}
+
+impl KeySource for SealKeys<'_> {
+    fn len(&self) -> usize {
+        self.ents.len()
+    }
+
+    fn key_at(&self, i: usize) -> &[u8] {
+        self.view.key_of(&self.ents[i])
+    }
+
+    fn at(&self, i: usize) -> (&[u8], u32, u64) {
+        let key = self.view.key_of(&self.ents[i]);
+        (key, self.offs[i], flatindex::key_hash(key))
+    }
+}
+
 impl Drop for MemTable {
     fn drop(&mut self) {
         let p = self.index.load(AtomicOrdering::Relaxed);
@@ -25298,6 +25499,9 @@ struct SealCounts {
     seal_thread_ns: AtomicU64,
     /// Seals that sorted their table, finding no order on it.
     seal_sorts: AtomicU64,
+    /// Pieces a seal laid a batch of records at a time
+    /// (`Options::seal_lays_runs`).
+    seal_laid: AtomicU64,
     /// Tables a `sync` handed to a seal without a freeze, by which side
     /// replaced them: the writer at its next write, or the landing. For
     /// a test that wants to know which order it reached.
@@ -25388,6 +25592,7 @@ impl SealCounts {
             seal_records_ns: get(&self.seal_records_ns),
             seal_thread_ns: get(&self.seal_thread_ns),
             seal_sorts: get(&self.seal_sorts),
+            seal_laid: get(&self.seal_laid),
             deferred: get(&self.deferred),
             idle_seals: get(&self.idle_seals),
             drains_early: get(&self.drains_early),
@@ -25458,6 +25663,9 @@ pub struct SealWaits {
     /// Seals that sorted their table themselves; the rest took the order
     /// a freeze, a scan or the keeper had set on it.
     pub seal_sorts: u64,
+    /// Pieces a seal laid a batch of records at a time
+    /// (`Options::seal_lays_runs`); the rest a record at a time.
+    pub seal_laid: u64,
     /// See `SealCounts`: commits that deferred their seal, WAL rotations
     /// and the bytes they left unsynced, and the writer's time in the
     /// seals its commits started.
@@ -31278,6 +31486,11 @@ impl UKey {
 /// the entry is in, and how many bytes of the chunk: its twelve-byte
 /// header and the first lines of its value.
 const SEAL_AHEAD_ENTRY: usize = 32;
+
+/// The records a seal lays before it writes them, in bytes
+/// (`Db::seal_lay_runs`): a buffer the cache keeps, written in pieces
+/// large enough that a write's own cost is a few bytes' worth of each.
+const SEAL_LAY_BATCH: usize = 64 << 10;
 const SEAL_AHEAD_CHAIN: usize = 12;
 const SEAL_AHEAD_CHUNK_BYTES: usize = 128;
 
@@ -31477,6 +31690,19 @@ impl SnapArena {
             "snapshot arena: a read past its block"
         );
         (p, w)
+    }
+
+    /// The block `off` lies in: its first offset, its length and its
+    /// bytes, for a reader that keeps it across the reads it makes there
+    /// (`SnapView`).
+    fn block_at(&self, off: usize) -> (usize, usize, *const u8) {
+        let (b, w) = self.locate(off);
+        let p = self.blocks[b].load(AtomicOrdering::Acquire);
+        assert!(
+            !p.is_null(),
+            "snapshot arena: an offset past what was written"
+        );
+        (off - w, self.cap(b), p)
     }
 
     /// `bytes` into a reserved range at `off`; none touch no block.
@@ -51151,6 +51377,101 @@ impl Db {
     /// segment work: the WAL rotated, so the table's frames end in the
     /// file the landing retires, and the table cut at the partitions'
     /// fences into one piece per range; the second half of `seal`.
+    /// A seal's piece laid from the table's copy a batch of records at a
+    /// time (`Options::seal_lays_runs`), where every key of it has one
+    /// value, no tombstone, and a record `put_one` lays in one piece: the
+    /// records laid one after another in a buffer by the writer's own
+    /// layout, written in one write a batch and accounted at once, the keys
+    /// left in the copy for the finish and each record's start in the
+    /// section kept in `offs`. Whether it laid the piece: false, with
+    /// nothing written, where a key is not of that shape, for the caller's
+    /// record at a time.
+    fn seal_lay_runs(
+        w: &mut PieceWriter,
+        s: &Snapshot,
+        ents: &[SnapKey],
+        offs: &mut Vec<u32>,
+    ) -> Result<bool> {
+        // The one value of a run of one chunk that is not a tombstone,
+        // as `run_visible` reads it under `SEE_ALL`.
+        let view = SnapView::new(&s.arena);
+        let one = |e: &SnapKey| -> Option<&[u8]> {
+            let (n, v) = view.run(e.frun);
+            if n != 1 || v.len() < 12 {
+                return None;
+            }
+            let len = u32::from_le_bytes(v[8..12].try_into().expect("four bytes"));
+            if len == TOMB_LEN || 12 + len as usize != v.len() {
+                return None;
+            }
+            Some(&v[12..])
+        };
+        if ents.is_empty()
+            || !ents
+                .iter()
+                .all(|e| one(e).is_some_and(|v| w.one_len(e.len as usize, v.len()).is_some()))
+        {
+            return Ok(false);
+        }
+        w.set_deferred_keys()?;
+        offs.clear();
+        offs.reserve(ents.len());
+        let mut buf = vec![0u8; SEAL_LAY_BATCH];
+        let mut used = 0usize;
+        let mut from = 0usize;
+        let mut payload = 0u64;
+        let mut last_rec = (0usize, 0usize, 0u32);
+        let mut section = 0usize;
+        let put = |w: &mut PieceWriter,
+                   buf: &[u8],
+                   from: usize,
+                   to: usize,
+                   payload: u64,
+                   last_rec: (usize, usize, u32)|
+         -> Result<()> {
+            w.put_laid_run(
+                buf,
+                view.key_of(&ents[from]),
+                view.key_of(&ents[to - 1]),
+                to - from,
+                payload,
+                last_rec,
+            )
+        };
+        for (i, e) in ents.iter().enumerate() {
+            let key = view.key_of(e);
+            let v = one(e).expect("checked above");
+            let len = w.one_len(key.len(), v.len()).expect("checked above");
+            debug_assert!(
+                i == 0 || view.key_of(&ents[i - 1]) < key,
+                "a copy's keys in strictly increasing order"
+            );
+            if used + len > buf.len() {
+                if used > 0 {
+                    put(w, &buf[..used], from, i, payload, last_rec)?;
+                    used = 0;
+                    payload = 0;
+                    from = i;
+                }
+                if len > buf.len() {
+                    buf.resize(len, 0);
+                }
+            }
+            let tail = w.lay_one(&mut buf[used..used + len], key, v);
+            offs.push(
+                u32::try_from(section).map_err(|_| {
+                    err("segment writer: key section exceeds the flat index's limits")
+                })?,
+            );
+            section += len;
+            used += len;
+            payload += (key.len() + v.len()) as u64;
+            last_rec = (len, tail, v.len() as u32);
+        }
+        put(w, &buf[..used], from, ents.len(), payload, last_rec)?;
+        Ok(true)
+    }
+
     fn seal_table(&mut self, table: std::sync::Arc<MemTable>) -> Result<()> {
         // The file this seal retires, when it rotates one; otherwise the
         // seal ends at the live file's sequence and the files a size
@@ -51254,6 +51575,7 @@ impl Db {
             near || self.opts.seal_snapshot_far
         };
         let put_one = self.opts.seal_put_one;
+        let lays_runs = self.opts.seal_lays_runs && put_one;
         let bloom_pieces_only = self.opts.bloom_pieces_only;
         // As the seal's writer has them (`Shared::job_buffers`, above).
         let jobs_mapped = opts.maps();
@@ -51427,6 +51749,8 @@ impl Db {
                 Some(_) => mem.arena_used() as u64,
                 None => 0,
             };
+            // Each laid piece's record starts, kept for its finish.
+            let mut laid_offs: Vec<u32> = Vec::new();
             let mut at = 0usize;
             for (ri, (lo, hi)) in ranges.iter().enumerate() {
                 let start = at;
@@ -51457,9 +51781,24 @@ impl Db {
                         let share = said / order.len().max(1) as u64 * keys;
                         vault::expect(tmp.as_path(), share + share / 4 + keys * 16 + (64 << 10));
                     }
-                    w.reserve_keys(at - start, (at - start) * 16);
                     let t_recs = std::time::Instant::now();
+                    // Every key of the piece one value inline and no
+                    // tombstone -- every key of a load -- the records are
+                    // laid a batch at a time and the keys left in the copy
+                    // for the finish (`Options::seal_lays_runs`).
+                    let laid = match stream {
+                        Some(s) if lays_runs => {
+                            Db::seal_lay_runs(&mut w, s, &s.ents[start..at], &mut laid_offs)?
+                        }
+                        _ => false,
+                    };
+                    if laid {
+                        SealCounts::add(&counts.seal_laid, 1);
+                    } else {
+                        w.reserve_keys(at - start, (at - start) * 16);
+                    }
                     match stream {
+                        _ if laid => {}
                         Some(s) => {
                             for e in &s.ents[start..at] {
                                 // The run as `run_values` reads it: the
@@ -51536,17 +51875,39 @@ impl Db {
                     // seal composes no Bloom, which a partition's open
                     // takes none of (`Options::bloom_pieces_only`).
                     let wanted = bloom_pieces_only && whole && first_partition && !tombs;
+                    let keys = match stream {
+                        Some(s) if laid => Some(SealKeys {
+                            view: SnapView::new(&s.arena),
+                            ents: &s.ents[start..at],
+                            offs: &laid_offs,
+                        }),
+                        _ => None,
+                    };
                     let bound = (wanted || cfg!(debug_assertions))
-                        .then(|| w.finished_len_bound(None))
+                        .then(|| w.finished_len_bound(keys.as_ref().map(|k| k as &dyn KeySource)))
                         .flatten();
                     ahead = wanted && bound.is_some_and(|b| b <= limit);
-                    fact = if ahead { None } else { w.landing_facts() };
                     if ahead {
                         SealCounts::add(&counts.blooms_left, 1);
                     }
-                    (seg, ord) = w
-                        .finish_unsynced()
-                        .map_err(|e| err(&format!("seal finish: {e}")))?;
+                    match &keys {
+                        // The Bloom the landing takes composed in the
+                        // finish's pass over the keys, where the writer
+                        // kept no hashes to build it from.
+                        Some(k) => {
+                            let made;
+                            (seg, ord, made) = w
+                                .finish_unsynced_from(k, !ahead)
+                                .map_err(|e| err(&format!("seal finish: {e}")))?;
+                            fact = made;
+                        }
+                        None => {
+                            fact = if ahead { None } else { w.landing_facts() };
+                            (seg, ord) = w
+                                .finish_unsynced()
+                                .map_err(|e| err(&format!("seal finish: {e}")))?;
+                        }
+                    }
                     debug_assert!(
                         bound.is_none_or(|b| seg.len().is_ok_and(|n| n <= b)),
                         "a finished file within its bound"

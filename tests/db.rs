@@ -4453,6 +4453,143 @@ fn a_seal_through_the_one_value_path_writes_the_segment_the_general_path_does() 
     }
 }
 
+/// A seal's batched lay (`Options::seal_lays_runs`) writes the files the
+/// record at a time does, byte for byte, its ordered indexes too: a drain
+/// of a shuffled load whose keys run from the empty key through `0xff`
+/// keys, of every length either side of the records' four-byte pad, with
+/// values of every length up to and past the lay's batch; then seals cut at
+/// the partitions' fences into several pieces, the upper ones fresh keys
+/// alone and laid, the lower ones holding deletes, second values and puts
+/// over older values -- a tombstone and a value each -- which the lay
+/// leaves to the record at a time. The count says which pieces were laid.
+#[test]
+fn a_seal_laid_a_batch_at_a_time_writes_the_record_at_a_times_bytes() {
+    let mut keys: Vec<Vec<u8>> = vec![Vec::new(), vec![0xff; 1], vec![0xff; 16], vec![0xff; 40]];
+    for i in 0u32..6000 {
+        let klen = (i % 37) as usize;
+        let mut k = format!("{:05}", (i * 7919) % 6000).into_bytes();
+        k.resize(5 + klen, b'k' + (i % 3) as u8);
+        keys.push(k);
+    }
+    let value = |i: usize, round: u32| -> Vec<u8> {
+        let vlen = match i % 211 {
+            0 => 70_000,
+            1 => 1,
+            n => 1 + (n * 13) % 400,
+        };
+        (0..vlen)
+            .map(|j| (j as u32 ^ i as u32 ^ round) as u8)
+            .collect()
+    };
+    let mut files: Vec<std::collections::BTreeMap<String, Vec<u8>>> = Vec::new();
+    let mut laid = Vec::new();
+    let mut pieces = 0u64;
+    for lays in [true, false] {
+        let d = dir(if lays { "seallays" } else { "seallaysoff" });
+        let opts = Options {
+            seal_lays_runs: lays,
+            inline_bytes: 128 << 10,
+            partition_bytes: Some(256 << 10),
+            // Every seal builds the copy the lay reads, and no merge but
+            // the drain's rewrites what the seals wrote before the files
+            // are read.
+            seal_snapshot_far: true,
+            l0_trigger: usize::MAX,
+            ..common::files(wal_arm())
+        };
+        let mut db = Db::create(&d, opts).unwrap();
+        for (i, k) in keys.iter().enumerate() {
+            db.append(k, &value(i, 0));
+            if i % 300 == 299 {
+                db.commit().unwrap();
+            }
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let first = db.seal_waits().seal_laid;
+        let merges = db.seal_waits().merges;
+        let partitions = db.segments() as u64;
+        // Then rounds over every range, some keys of the first half deleted
+        // or given a second value, the second half's written once.
+        for round in 1u32..3 {
+            for (i, k) in keys.iter().enumerate().skip(round as usize).step_by(5) {
+                let low = k.get(1).is_some_and(|b| *b < b'3');
+                if low && i % 7 == 0 {
+                    db.delete(k);
+                } else if low && i % 7 == 1 {
+                    db.append(k, &value(i, round + 10));
+                    db.append(k, &value(i, round + 20));
+                } else if low {
+                    db.put(k, &value(i, round));
+                } else {
+                    // A key of its own, so its chain is the one value.
+                    let mut fresh = k.clone();
+                    fresh.push(b'0' + round as u8);
+                    db.append(&fresh, &value(i, round));
+                }
+            }
+            db.commit().unwrap();
+            db.seal().unwrap();
+            db.settle().unwrap();
+        }
+        let after = db.seal_waits().seal_laid;
+        pieces = db.segments() as u64 - partitions;
+        assert_eq!(
+            db.seal_waits().merges,
+            merges,
+            "lays {lays}: no merge past the drain's"
+        );
+        laid.push((first, after));
+        for (i, k) in keys.iter().enumerate().take(50) {
+            assert!(
+                !read_vec(&db, k).is_empty() || i % 7 == 0,
+                "lays {lays}: key {i} reads"
+            );
+        }
+        drop(db);
+        let mut m = std::collections::BTreeMap::new();
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            let name = p.file_name().unwrap().to_str().unwrap().to_string();
+            if name.ends_with(".sup") || name.ends_with(".oidx") {
+                m.insert(name, std::fs::read(&p).unwrap());
+            }
+        }
+        assert!(
+            m.len() > 2,
+            "lays {lays}: the seals left several files: {:?}",
+            m.keys()
+        );
+        files.push(m);
+    }
+    // The premise: the first drain's one piece laid; the rounds' seals laid
+    // their clean pieces and left the others; the record at a time laid none.
+    assert_eq!(laid[0].0, 1, "the drain's piece was laid");
+    assert!(
+        laid[0].1 > laid[0].0,
+        "a round laid a clean piece: {laid:?}"
+    );
+    assert!(
+        laid[0].1 - laid[0].0 < pieces,
+        "a round left a piece with a delete to the record at a time: {laid:?} of {pieces}"
+    );
+    assert_eq!(laid[1], (0, 0), "nothing laid with the option off");
+    let (a, b) = (&files[0], &files[1]);
+    assert_eq!(
+        a.keys().collect::<Vec<_>>(),
+        b.keys().collect::<Vec<_>>(),
+        "the same files"
+    );
+    for (name, bytes) in a {
+        let first = first_difference(name, bytes, &b[name]);
+        assert!(
+            first.is_none(),
+            "{name} differs between the lay and the record at a time, first at {first:?}"
+        );
+    }
+}
+
 /// The bytes of a store's files but its log's: the live WAL and its spare
 /// are pre-written and recycled at sizes of their own
 /// (`Options::recycle_wal`), and say nothing of what the store holds.

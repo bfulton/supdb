@@ -970,6 +970,12 @@ pub struct Supdb {
     /// before the one-value path (`Options::seal_put_one` off).
     /// `supdb-ingestsealrun`, and `supdb-sealrun` durable.
     sealrun: bool,
+    /// A seal writes its one-value records a record at a time, its keys
+    /// kept by the writer as it goes, as before they were laid a batch at
+    /// a time with the keys left in the table's copy
+    /// (`Options::seal_lays_runs` off). `supdb-ingestsealputone`, and
+    /// `supdb-sealputone` durable.
+    sealputone: bool,
     /// A flush's close composes the trailer on the writer's thread while
     /// a thread syncs the records (`Options::close_finish_inline`), the
     /// refuted shape. `supdb-ingestcloseinline`, and `supdb-closeinline`
@@ -2662,6 +2668,12 @@ struct Policy {
     /// before the one-value path (`Options::seal_put_one` off).
     /// `supdb-ingestsealrun`, and `supdb-sealrun` durable.
     sealrun: bool,
+    /// A seal writes its one-value records a record at a time, its keys
+    /// kept by the writer as it goes, as before they were laid a batch at
+    /// a time with the keys left in the table's copy
+    /// (`Options::seal_lays_runs` off). `supdb-ingestsealputone`, and
+    /// `supdb-sealputone` durable.
+    sealputone: bool,
     /// A flush's close composes the trailer on the writer's thread while
     /// a thread syncs the records (`Options::close_finish_inline`), the
     /// refuted shape. `supdb-ingestcloseinline`, and `supdb-closeinline`
@@ -3806,6 +3818,7 @@ impl Default for Policy {
             landnearscans: false,
             noidleplan: false,
             sealrun: false,
+            sealputone: false,
             closeinline: false,
             timers: false,
             wake: false,
@@ -7840,6 +7853,34 @@ impl Supdb {
         )
     }
 
+    /// `supdb` whose seals write their one-value records a record at a
+    /// time, as before: against `supdb` it prices the batched lay on the
+    /// durable seals.
+    pub fn create_sealputone(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                sealputone: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-ingest` whose seals write their one-value records a record
+    /// at a time, as before: against `supdb-ingest` it prices the batched
+    /// lay on the buffered seals.
+    pub fn create_ingest_sealputone(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                partition: false,
+                durable: false,
+                sealputone: true,
+                ..Policy::default()
+            },
+        )
+    }
+
     /// `supdb` whose flush composes the trailer on the writer's thread
     /// while a thread syncs the records: against `supdb` it prices the
     /// finish on the writer, which read slower, since the trailer's write
@@ -11252,6 +11293,7 @@ impl Supdb {
             landnearscans,
             noidleplan,
             sealrun,
+            sealputone,
             closeinline,
             timers,
             wake,
@@ -11823,6 +11865,7 @@ impl Supdb {
             zpages_land_scans_far: !landnearscans,
             merge_plan_idle: !noidleplan,
             seal_put_one: !sealrun,
+            seal_lays_runs: !sealputone,
             close_finish_inline: closeinline,
             upkeep_wake_parked: wake,
             scan_prefetch: !noprefetch,
@@ -12435,6 +12478,7 @@ impl Supdb {
             landnearscans,
             noidleplan,
             sealrun,
+            sealputone,
             closeinline,
             timers,
             wake,
@@ -14707,6 +14751,13 @@ impl Engine for Supdb {
                 "supdb-ingestsealrun"
             };
         }
+        if self.sealputone {
+            return if self.partition {
+                "supdb-sealputone"
+            } else {
+                "supdb-ingestsealputone"
+            };
+        }
         if self.closeinline {
             return if self.partition {
                 "supdb-closeinline"
@@ -15397,6 +15448,8 @@ impl Engine for Supdb {
             // Who sorted the frozen tables: the seals that found no order
             // on their table, and readers that sorted one alone.
             ("seal_sorts", db.seal_waits().seal_sorts as f64),
+            // The pieces the seals laid a batch of records at a time.
+            ("seal_laid", db.seal_waits().seal_laid as f64),
             ("seal_sort_ms", db.seal_waits().seal_sort_ns as f64 / 1e6),
             ("seal_snap_ms", db.seal_waits().seal_snap_ns as f64 / 1e6),
             ("frozen_sorts", db.frozen_sorts() as f64),
@@ -17796,6 +17849,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-landnearscans"
         | "supdb-noidleplan"
         | "supdb-sealrun"
+        | "supdb-sealputone"
         | "supdb-closeinline"
         | "supdb-timers"
         | "supdb-wake"
@@ -18108,6 +18162,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestlandnearscans"
         | "supdb-ingestnoidleplan"
         | "supdb-ingestsealrun"
+        | "supdb-ingestsealputone"
         | "supdb-ingestcloseinline"
         | "supdb-ingesttimers"
         | "supdb-ingestwake"
@@ -21016,6 +21071,8 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         )?,
         "supdb-sealrun" => supdb_arm(Supdb::create_sealrun, dir)?,
         "supdb-ingestsealrun" => supdb_arm(Supdb::create_ingest_sealrun, dir)?,
+        "supdb-sealputone" => supdb_arm(Supdb::create_sealputone, dir)?,
+        "supdb-ingestsealputone" => supdb_arm(Supdb::create_ingest_sealputone, dir)?,
         "supdb-closeinline" => supdb_arm(Supdb::create_closeinline, dir)?,
         "supdb-ingestcloseinline" => supdb_arm(Supdb::create_ingest_closeinline, dir)?,
         "supdb-timers" => supdb_arm(Supdb::create_timers, dir)?,
