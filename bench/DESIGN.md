@@ -283,9 +283,10 @@ which a thread beside the commits could compose ahead, 0.09-0.14 ms of
 the drain (`supdb` against an arm whose finish skipped both, 48 pairs a
 sitting); the record ring, which makes the finish read the first
 megabyte's keys back through the run's mapping, nothing (`supdb` against
-`supdb-norecycle`, 48 pairs a sitting); the seal thread's spawn 35-40 µs
-on this guest; and the commits' first touches, which the populated
-window took 8% of, nothing by rate (`Options::prefault`). The rest is
+`supdb-norecycle`, an arm of those commits, 48 pairs a sitting); the seal
+thread's spawn 35-40 µs on this guest; and the commits' first touches,
+which the populated window took 8% of, nothing by rate (`prefault`, an
+option of those commits). The rest is
 the segment itself -- the trailer's write and the head's copies, the
 ordered index, the landing -- which is what the read passes are paid
 in. At a hundred thousand keys both loads read ahead in every order of
@@ -479,13 +480,11 @@ table and makes it whole, its index and its arena populated, as FASTER's
 log and index stand from its open, so that a cell times its operations and
 not the first touches of a table made inside it. `supdb-heldnoshare` is
 that arm with the table the one writer's whoever writes, its threads
-taking the writer in turn; `supdb-heldnopopulate` installs the table at the
-claim and leaves its memory to the writes that reach it; and
-`supdb-heldsharedbig` is the arm whose every table is shared, with what a
+taking the writer in turn; and `supdb-heldsharedbig` is the arm whose every table is shared, with what a
 shared table refuses turned off for the store's life. `supdb-heldhandle`
 makes the arm's own updates a write at a time through such a handle, with
 no batch behind a commit, which is the one isolation level FASTER has, and
-never leaves the shared table. All four are for pricing.
+never leaves the shared table. All three are for pricing.
 
 A burst of its own writer's -- the lag sweep's -- is lent to the upkeep
 thread and never filed by a commit or waited for
@@ -506,27 +505,8 @@ supdb-heldnoframes supdb-heldfiles 300000 --passes load,lag --reps 4`,
 at `ac33a8c`; `docs/engine.md`, the pass after a lent burst, by what it
 walks).
 `supdb-heldfiles` files a burst's batches in their commits, as the engine
-does under every other policy; `supdb-heldpaced` lends the batches after a
-burst's first and holds each commit until the thread has filed its batch,
-which was the engine's shape, and `supdb-heldpacelends` lets the thread
-trail by a hundredth of the store; `supdb-heldnfnocache`, with no block
-cache, files nothing at all. For pricing, as `supdb-ingestpaced` and
-`supdb-ingestpacelends` are of the buffered arm.
-
-What filing a batch costs is the settle's, and the settle's four lean
-shapes each have the shape before as an arm under the durable, the
-buffered and the held log's names: `supdb-settleloads`,
-`supdb-ingestsettleloads` and `supdb-heldsettleloads` read each key's
-write and its bytes by index (`Options::settle_gathers` off);
-`...settlesortstwice` sorts the batch by key offset ahead of its sort by
-prefix (`Options::settle_sorts_once` off); `supdb-settlepatchstaged`,
-`supdb-ingestsettlestaged` and `supdb-heldsettlestaged` stage every patch
-(`Options::settle_patch_in_place` off); `...settlenoconvert` leaves a
-dense form's conversion to the fill (`Options::settle_converts` off); and
-`...settlefat` is the four together, the settle before any of them. For
-pricing: the instruction count is the measure for the arms whose commits
-file (`examples/lag_only.rs` under callgrind, toggled on the engine's
-`maintain_forms`), and the pass after a lent burst for the held log's.
+does under every other policy; `supdb-heldnfnocache`, with no block
+cache, files nothing at all.
 
 The two differ on the ordered scan and the reopen, which `faster` has not
 got and has no setting for. The check that holds a guarantee's arms to one
@@ -546,11 +526,8 @@ that seals nothing is all of them; of an ordered load none, a run's
 records going to the run's own file at each commit under every policy.
 
 `supdb-held1m` and `supdb-held8m` pin the bytes the held log spills at
-(`Options::wal_hold_bytes`) where the arm takes the engine's, and
-`supdb-heldmarch` has the held log leave the bytes it dropped where they
-lay whenever much is held behind them, so its frames go on into fresh
-pages where the default's write over the dropped ones
-(`Options::wal_hold_reuses`); all three are in no roster.
+(`Options::wal_hold_bytes`) where the arm takes the engine's; both are in
+no roster.
 
 The store is not a crate. `scripts/faster.sh` fetches its sources at the
 commit `vendor/faster/PIN` names and installs the libraries they link, and
@@ -743,11 +720,6 @@ its merges asking nothing ahead of their walks of their inputs
 (`Options::merge_read_ahead_cipher` at zero), the shape before, and
 `supdb-cipherautomergestream` the same with its merges reading their
 inputs beside the store's cache (`StoreCipher::merges_beside_cache`), and
-`supdb-cipherautodropskeep` the same with a drop of a file's pages leaving
-the plaintext it covers in the store's cache
-(`StoreCipher::drops_keep_plaintext`), the shape before, and
-`supdb-cipherautorewarmbeside` the same with its rewarm made beside the
-merges in flight (`Options::zpages_rewarm_beside_merges`), and
 `supdb-cipherautoaheadflat` the same with its merges asking ahead in one
 window for every input and over their records alone
 (`Options::merge_ahead_shares` off), the shape before. And three kept
@@ -761,16 +733,10 @@ plain store kept so is `supdb-onefile` beside `supdb`, and
 two that force the compact form
 there, each coding priced by itself: `supdb-cipherzpages`, every
 partition's form file in the block coding, and `supdb-cipherzstride`,
-every build asking for the stride form; `supdb-cipherzstrideapart` is the
-second with each chunk's ciphertext read from the device by itself
-(`StoreCipher::chunks_apart`), where the store asks for the chunks of one
-ask together. That
+every build asking for the stride form. That
 cache follows the room the process has, read as the store runs, unless an
 arm says otherwise, which at the suite's in-core rungs is a store that
-fits it; `supdb-cipherhalf` and `supdb-cipherzstridehalf` are
-`supdb-cipher` and `supdb-cipherzstride` with the cache as it was before,
-half of what the process may use as the store opens
-(`StoreCipher::cache_half_at_open`);
+fits it;
 `supdb-cipher64` is the same store with a cache of sixty-four mebibytes,
 which from a million keys up is a store several times its cache, read by
 the chunk it decrypts and gives back. The suite does not reopen a store,
@@ -873,7 +839,7 @@ the lag sweep's full rewrite, not the engine's live bytes, and three
 things set that. The memtables' blocks came from the allocator's heap
 and stayed there when their tables dropped, so the default arm held
 1.3 GB at that point with the engine holding a third, until the engine
-mapped its blocks from the kernel itself (`Options::blocks_mapped`). The
+mapped its blocks from the kernel itself. The
 cache arm whose budget counts contents (`supdb-cache256`) keeps its
 budget only where a scan builds a block, so the full rewrite builds the
 whole store's forms and the first scan sheds them into the allocator's
@@ -981,22 +947,15 @@ form file out of service refuses the pass),
 counts (a pass refuses it unless every partition has its form file and the
 reads went through the form files), and `supdb-nocachezpagesnodrop`,
 `supdb-nocachezpagesnowarm`, `supdb-nocachezpagessettle`,
-`supdb-nocachezpagesnomemo`, `supdb-nocachezpagesheads`,
-`supdb-nocachezpagesprefetch` and `supdb-nocachezpagesrankwalk` are that
+`supdb-nocachezpagesnomemo` and
+`supdb-nocachezpagesprefetch` are that
 arm with one of its options moved: the build's release of the raw
 records off, the warm of a form file after its attach off, every
 build left to the settle of the form rather than started as its
-partition lands, the memo of decoded groups off, a scan's seeks by the
-ordered index's heads instead of the form file's fence, a scan's prefetch
-of the pages it will cross on, and the overlay walk of a covered
-partition cut by rank rather than carried through a cursor; and
-`supdb-nocacheautozpagesfairio` is `supdb-nocacheautozpages` with the
-form's threads at the readers' I/O class rather than the device's idle
-class, for a build under a bound that shares the device with the faults it
-is there to remove, and `supdb-nocacheautozpagesnoahead` the same with its
-builds asking nothing of the raw records ahead of their walks, the shape
-before the window, whose every wait fetched the device's readahead and no
-more, and `supdb-nocacheautozpageseager` the controller buying the form at
+partition lands, the memo of decoded groups off, and a scan's prefetch
+of the pages it will cross on; and
+`supdb-nocacheautozpageseager` is `supdb-nocacheautozpages` with the
+controller buying the form at
 SUSPECT on the model's prediction, once the sampler has priced it and the
 partitions have stood for the settle, instead of after the ski rental's
 wait; `supdb-cache64tofit` is `supdb-cache256tofit` with its bound at
@@ -1008,109 +967,20 @@ cache under a bound: what the short scans of the Zipfian head gain from
 the merged forms against what the point reads lose to the page cache the
 cache displaces (a cache of 256 MB beside the form did not fit a 640 MiB
 bound at five million keys: the cgroup killed the harness in the shuffled
-load), and `supdb-cache64tofitautozpagesraw` is that arm with the cache's
-reads of a partition through the raw records rather than the form file
-(`Options::zpages_block_cache` off), the shape the combined arm was first
-priced in, and `supdb-cache64tofitautozpagespromote` is the combined arm
-with a block that reads have walked a block's worth of entries held as a
-merged copy in its slot under the form, a clean block included
-(`Options::zpages_promote_copies`), so the hot blocks are walked without
-a group decoded. The form's page is a container of groups, each
-compressed on its own and cut at `Options::zpages_group_bytes` of
-records, so that a point read decodes the group its record is in and not
-the page: `supdb-cache64tofitautozpagesonegroup` is the combined arm with
-the target at zero, the page as one group, the shape before the cut,
-`supdb-nocachezpagesonegroup` is the forced arm with the same, which
-prices the cut on a point read through the form from the pass's first
-read, and `supdb-cache64tofitautozpagesgroup1k` cuts at a kibibyte where
-the default cuts at two. `supdb-cache64tofitautozpagesprebuild` is the
-combined arm with the form files built ahead of the controller's
-decision once the store outgrows its budget and left dormant on disk
-(`Options::zpages_prebuild`), so that the shift to the form is an attach
-and not a build under the readers' faults; a store that fits builds
-nothing. `supdb-cache64tofitautozpagesspan` is the combined arm with a
-block-cache scan's block taken from the fence and the page's directory
-and its rank sought only for a block not held as a copy
-(`Options::zpages_seek_span`), where the default seeks every scan's rank
-through a group. `supdb-cache64tofitautozpagesmemolinear` is the combined arm with the
-memo's slot the group's number plus a multiple of the form file's
-identity (`Options::zpages_memo_hash` off), where the default hashes the
-two over every slot. `supdb-cache64tofitautozpagesexactcut` is the combined arm with a
-settle resolving every written key's cut through a seek
-(`Options::zpages_settle_span` off), where the default files a key under
-the block the fence and the directory name and leaves its cut to the build
-that reads the block. `supdb-cache64tofitautozpagescheckedviews` is the
-combined arm with every view of a form file's page checked and the memo
-asked after it (`Options::zpages_trusted_views` off), where the default
-reads a verified page's directory trusted, and `supdb-nocachezpagescheckedviews`
-is the forced arm with the same, the pair against `supdb-nocachezpages`;
-`supdb-cache64tofitautozpagesrecord` is the combined arm with the form
-file's groups holding their records one by one, each decodable alone
-(`Options::zpages_record_coding`), where the default holds a group as one
-LZ4 block, and `supdb-nocachezpagesrecord` is the forced arm with the same,
-the pair against `supdb-nocachezpages`;
-`supdb-cache64tofitautozpagesmemofirst` is the combined arm with a
-verified page's group asked of the memo before any view of the page
-(`Options::zpages_memo_first`), where the default asks after it;
-`supdb-cache64tofitautozpagesfencetree` is the combined arm with the
-form file's fence searched through a tree over the entries' words built at
-the attach (`Options::zpages_fence_tree`), where the default searches the
-keys; `supdb-cache64tofitautozpagesmemonoahead` is the combined arm
-with a decode asking nothing ahead for the memo entry its put displaces
-(`Options::zpages_memo_ahead` off), where the default asks for its line
-before the decode; `supdb-cache64tofitautozpagesstartcache` is the
-combined arm with a scan's start key kept with its block
-(`Options::scan_start_cache` at 4,096 entries), a scan starting where a
-scan started skipping the partition's seek, where the default seeks every
-start; `supdb-cache128tofitautozpages` and `supdb-cache256tofitautozpages`
+load), and `supdb-cache128tofitautozpages` and `supdb-cache256tofitautozpages`
 are the combined arm with the block cache's budget at 128 and 256 MB
 (`Options::scan_cache_bytes`), where the combined arm's is 64;
-`supdb-nocachezpagesstored` is the forced form with every group stored
-verbatim (`Options::zpages_store_all`), no LZ4, where the default compresses
-every group that shrinks; `supdb-cache64tofitzpages` is the forced form with
+`supdb-cache64tofitzpages` is the forced form with
 the combined arm's block cache and budget, the form installed from the start
-whatever the controller would decide, and `supdb-cache64tofitzpagesstored`
-the same with every group stored; `supdb-nocachezpagesrecordraw` and
+whatever the controller would decide; `supdb-nocachezpagesrecordraw` and
 `supdb-cache64tofitzpagesrecordraw` are the two under the record coding with
 every tail stored raw (`Options::zpages_raw_tails`), the heads front-coded
-and the values the records' own bytes, and
-`supdb-cache64tofitzpagesrecordrawlean` is the cached one with the memo of
-decoded groups off and the allocator trimmed once after the form files'
-install (`Options::zpages_trim_install`), the fit check of that form, and
-`supdb-cache64tofitzpagesrecordrawleantrim` the same with the trim thread
-asked to look at every upkeep pass end (`Options::upkeep_trim_look`), and
-`supdb-cache64tofitzpagesrecordrawleanresident` the same with the trim's
-stride counted by the anonymous bytes resident beyond the allocator's use
-instead of its free count (`Options::trim_by_resident`);
-`supdb-cache64tofitzpageshot4` and `supdb-cache64tofitzpageshot1` are
-`supdb-cache64tofitzpages` with the first four, or the first, partitions by
-key order in the raw-tail coding and the rest in the block coding
-(`Options::zpages_raw_tails_first`), the upper bound of a coding chosen per
-partition by its heat;
-`supdb-cache64tofitzpagesdrop` and `supdb-cache64tofitzpageshot4drop` are
-`supdb-cache64tofitzpages` and its hot4 arm with each partition's raw file
-and ordered index unmapped and dropped from the page cache once its form
-file serves it (`Options::zpages_drop_raw`);
-`supdb-cache64tofitzpageshot8drop` is the hot4 drop arm with the first
-eight partitions raw-tailed, `supdb-cache64tofitzpageshot8dropsettleevery`
-the same with every commit near reads settling its batch into the forms
-(`Options::forms_settle_every`), where the update mixes' writes are
-otherwise filed by ycsb-E's first scans,
-`supdb-cache64tofitzpageshot8dropsettlebuilds` that with the commit's fill
-building a form for every block its settle filed into that held none
-(`Options::forms_settle_builds`), and `supdb-cache64tofitzpagesrecordrawdrop`
-`supdb-cache64tofitzpagesrecordraw` with the drop, the two sides of the fit
-line the drop moves;
-`supdb-cache64tofitzpagesrecodedrop` is `supdb-cache64tofitzpagesdrop` with
-its partitions re-coded while served by what their decodes cost
-(`Options::zpages_recode`), the policy the key-order arms bound, and
-`supdb-cache64tofitzpagesrecodekeepdrop` the same with the form file a
-re-code replaced kept beside the served one, so that a partition's later
-re-codes exchange the two without a build (`Options::zpages_recode_keep`);
-`supdb-cache64tofitzpagesbothdrop` is that with both codings of every
-partition built at write time, the other beside each served file on the
-builder's thread, and the policy only exchanging them
-(`Options::zpages_both`);
+and the values the records' own bytes;
+`supdb-cache64tofitzpagesdrop` is `supdb-cache64tofitzpages` with each
+partition's raw file and ordered index unmapped and dropped from the page
+cache once its form file serves it (`Options::zpages_drop_raw`), and
+`supdb-cache64tofitzpagesrecordrawdrop` `supdb-cache64tofitzpagesrecordraw`
+with the drop, the two sides of the fit line the drop moves;
 `supdb-nocachezstride` is `supdb-nocachezpages` with every build of a form
 file asking for the stride form -- a partition's values alone at their
 stride, where its keys are one run of numbers at one width and every record
@@ -1132,18 +1002,11 @@ process's builds (`Options::zpages_stride_trust_built`), which reaches only
 a build whose read-back read the device, and a forced build keeps its pages
 and reads them back from the cache, so the forced form's every arm checks
 the pages it touches, as a file found on disk is checked;
-`supdb-settlelate` and `supdb-ingestsettlelate` are `supdb` and
-`supdb-ingest` with a commit near reads leaving a batch under the backlog
-bound to the scans, the shape before every such commit filed its batch and
-built the blocks it filed into (`Options::forms_settle_every`,
-`forms_settle_builds`), and `supdb-cache64tofitautozpagessettlebuilds` is
-`supdb-cache64tofitautozpages`, which pins that shape, with the two on;
-`supdb-rebasedrops` is `supdb` with a partition's sparse block forms
-dropped at the look that carries its table across the merge that rewrites
-it (`Options::rebase_recuts_sparse` off), `supdb-settleshedunbound` with
-the fills' forms shed where their room goes while the cache's budget is
-not bound (`Options::forms_settle_sheds_unbound`), and
-`supdb-rebasedropsshed` with both, the default as it stood before the two;
+`supdb-cache64tofitautozpagessettlebuilds` is
+`supdb-cache64tofitautozpages`, which pins a commit near reads leaving a
+batch under the backlog bound to the scans, with every such commit filing
+its batch and building the blocks it filed into
+(`Options::forms_settle_every`, `forms_settle_builds`);
 `supdb-settlegallop`, `supdb-settleformnear`, `supdb-settlepatchwhole`,
 `supdb-settlevaluenear` and `supdb-settletablenear` are `supdb` with one of
 a settle's asks ahead taken away -- each raw resolve a gallop over the
@@ -1154,185 +1017,35 @@ form's header read where its buffers are asked for
 without its value (`Options::settle_value_ahead`), the block table's own
 lines not asked for (`Options::settle_table_ahead`) -- and
 `supdb-settlenoahead` with all five, the loops as they stood;
-`supdb-headslook` is `supdb` with one look at a partition's heads'
-residency standing in for a settle's asks of the kernel for a hundred
-milliseconds (`Options::heads_look_ms`);
 `supdb-headsmapped` is `supdb` with the ordered indexes' heads read
 through their mappings throughout, no copy of a raw-served partition's
 held in the process's own memory out of core (`Options::heads_owned`
 off);
-`supdb-zpointwhole` is `supdb` with a point read through a form file
-decoding its group whole into the handle's memo at every miss, no decode
-of a first-touched group only as far as its key and no admission at the
-second touch (`Options::zpages_point_part` off), `supdb-znopointkeys`
-with no table of where the keys read through the memo lie
-(`Options::zpages_point_keys` off), and `supdb-zpointplain` with both
-off, the point read through the form as it stood; `supdb-zscanputs` is
-`supdb` with every decode of a walk through a form file put in the memo,
-no first touch of a group decoded into the cursor's own buffer
-(`Options::zpages_scan_admit` off), and `supdb-zmemoplain` with all three
-off, the memo as it stood; `supdb-zwalkwhole` is `supdb` with every group
-a walk opens through a form file decoded whole, none only as far as the
-walk reads (`Options::zpages_walk_part` off); `supdb-zbulkmemo` is
-`supdb` with every decode of the bulk walk through a form file
-(`ZFile::scan_at`) put in the memo, no first touch decoded into the
-thread's own buffer (`Options::zpages_bulk_admit` off), and
-`supdb-zbulknoahead` with the bulk walk asking for no group's lines ahead
-of its open (`Options::zpages_bulk_ahead` off), `supdb-zbulkpart` with
-its own decode of the group it ends inside made only as far as it reads
-(`Options::zpages_bulk_part` on), and `supdb-zbulkaheadwithin` with its
+`supdb-znopointkeys` is `supdb` with no table of where the keys read
+through a form file's memo lie (`Options::zpages_point_keys` off);
+`supdb-zbulknoahead` is `supdb` with the bulk walk through a form file
+(`ZFile::scan_at`) asking for no group's lines ahead
+of its open (`Options::zpages_bulk_ahead` off), and `supdb-zbulkaheadwithin` with its
 ask made for the next group of a page as well as the next page's head
-(`Options::zpages_bulk_ahead_within`), and `supdb-zbulksearch` with the
-fence searched at every page and the memo asked twice a group
-(`Options::zpages_bulk_steps` off), and `supdb-zflatshort` with the flat
-LZ4 decoder lent the fast loop's slack alone, so each group's last
-sequences go the fast loop's way (`Options::zpages_flat_slack` off);
-`supdb-noscanrawahead` is `supdb` with a walk of a partition's raw
-records asking for none of them ahead of it (`Options::scan_raw_ahead`
-off), `supdb-scanrawahead` with the ask made on every store, within the
-last-level cache or past it (`Options::scan_raw_ahead_past_llc` off), and
-`supdb-scanrawpaced` with it made a kilobyte ahead as the walk goes
-(`Options::scan_raw_ahead_lead`); `supdb-settlegated` and `supdb-ingestsettlegated` are `supdb` and
-`supdb-ingest` filing a commit's batch at the write only where the
-partitions' data passes the last-level cache
-(`Options::forms_settle_past_llc`); `supdb-readhashes` and
-`supdb-ingestreadhashes` are `supdb` and `supdb-ingest` with a point read
-hashing its key in each source it consults (`Options::read_hash_once`
-off), and `supdb-readnoahead` and `supdb-ingestreadnoahead` with it asking
-for the memtable's slot alone ahead of its probes
-(`Options::read_lines_ahead` off); `supdb-settlebuildsfiled` and
+(`Options::zpages_bulk_ahead_within`); `supdb-settlebuildsfiled` and
 `supdb-ingestsettlebuildsfiled` are `supdb` and `supdb-ingest` with a
 burst's batch filed in the commit building the forms its settle filed into
-(`Options::forms_settle_builds_filed`); `supdb-ingestpromote` is
-`supdb-ingest` with a block the reads have taken 256 entries from held as a
-merged copy beside its cheap form (`Options::promote_entries`);
+(`Options::forms_settle_builds_filed`);
 `supdb-convert16` and `supdb-ingestconvert16` are `supdb` and
 `supdb-ingest` with the upkeep thread's fill converting a sparse form to a
 copy only at the dense count, the shape before a light form of four deltas
 or more converted (`Options::forms_convert_from`), and
 `supdb-densefrom` and `supdb-ingestdensefrom` take the line from
 `DENSEFROM`, with the reads a form takes first from `CONVREADS` and the
-writer's fills, the yields and the walk's crossing from `CONVWRITER`,
-`CONVSTRICT` and `CONVWALK` (`Options::forms_convert_reads`,
-`forms_convert_light_writer`, `forms_convert_light_yields`,
-`forms_convert_at_walk`); `supdb-formahead`, `supdb-sparsespan` and
-`supdb-runsheld`, with their `supdb-ingest` siblings, are the scan's seek
-asking for the first two blocks' form headers
-(`Options::scan_form_ahead`), a sparse form asked for over the walk's share
-of it (`Options::scan_prefetch_sparse_span`) and a partition walk's raw
-runs through one walker (`Options::scan_runs_held`), and
-`supdb-scanlevers` and `supdb-ingestscanlevers` the three together;
-`supdb-widefull` and `supdb-ingestwidefull` merge a wide block's sources
-whole for a scan, where the default stops at the scan's limit
-(`Options::scan_wide_capped`), `supdb-lonetombs` and
-`supdb-ingestlonetombs` search every overlay key's sources for its newest
-tombstone, a lone source's too (`Options::emit_lone_unsearched`), and
-`supdb-widewalks` and `supdb-ingestwidewalks` walk a block wide by its
-count of keys past the end for as long as it is, where the default copies
-it once its walks have paid (`Options::forms_copy_hot_wide`), and
-`supdb-widecopyfixed` and `supdb-ingestwidecopyfixed` copy it at the walk a
-fixed ratio of a walk to a hundred copied keys names, where the default
-copies it once the keys its walks merged reach the entries the copy will
-merge (`Options::forms_copy_wide_priced`);
-`supdb-pacesyncsbatch` holds a syncing commit's paced batch within the
-share or the batch, the larger, and `supdb-pacesyncsthresholds` holds a
-batch of a twentieth of the store and at most 2048 writes within the share
-alone and paces no batch under 256 writes
-(`Options::upkeep_pace_syncs_to_share`), where the default holds a
-commit for its batch's filing where the store's own runs of commits
-between scans make a scan the likelier next operation, and paces every
-other batch within the backlog bound (`Options::upkeep_pace_syncs_model`);
-`supdb-walaheadbeside` writes the log's pre-write on a helper once the
-buying commit has synced, where the default writes it ahead of the
-commit's frames on the writer's path (`Options::wal_ahead_beside`,
-refuted);
-`supdb-probestwice` and `supdb-ingestprobestwice` have a point read over a
-store with tombstones probe every source again after its tombstone pass,
-where the default keeps what the pass found of each source
-(`Options::read_probes_once`);
-`supdb-pointexts` and `supdb-ingestpointexts` have a point read rebuild
-the extent of every record it reads and walk the run by it, where the
-default takes the values of the common record, the compact record with a
-fixed run, from the record where it lies (`Options::point_fixed`), and
-`supdb-pointsources` and `supdb-ingestpointsources` have every point read
-take the general read of its sources, where the default reads a partition
-and the live table alone, or the partition, its pieces, the frozen tables
-and the live one in a single pass, wherever each holds the key in its
-common shape (`Options::point_lone`), and
-`supdb-nopool` and `supdb-ingestnopool` unmap every block a table gives
-back at its drop, where the default keeps them for the next tables
-(`Options::blocks_pool_bytes`);
-`supdb-layersasone` and `supdb-ingestlayersasone` have that single pass
-set up for every source before it asks one, where the default asks the
-live table first and ends there at a tombstone, with the pieces over the
-key's partition placed at the state's publish
-(`Options::point_layers_lean`);
-`supdb-zhotresident` is `supdb` with the hot-raw fill asking for the
-partitions the reads have not skewed by how much of their records the cache
-holds, most first (`Options::zpages_hot_fill_resident_first`);
-`supdb-zrewarminstall` is `supdb` with the controller's install making a
-rewarm due, so the form files short of resident are asked for at once
-(`Options::zpages_rewarm_at_install`); `supdb-zhotfillquiet` is `supdb` with
+walk's crossing from `CONVWALK` (`Options::forms_convert_reads`,
+`forms_convert_at_walk`);
+`supdb-zhotfillquiet` is `supdb` with
 the hot-raw fill's quiet looks taking the growth share into their room
 (`Options::zpages_hot_fill_quiet`);
-`supdb-zpromote` is `supdb`
-with a block that scans have walked a block's worth of entries held as a
-merged copy in its slot under the form file (`Options::promote_entries` at
-sixty-four with `zpages_promote_copies`), and `supdb-zpromotestarts` the
-same with the scan start cache beside it (`Options::scan_start_cache`), so
-that a scan from a key scanned from before finds its block's copy with no
-seek through the form; `supdb-zhotstarts2` and `supdb-zhotstarts3` are
-`supdb` with a scan that starts in a block scans have started in twice,
-or three times, holding the blocks it walks as copies under the form
-(`Options::promote_starts`), and `supdb-nohotstarts` with none held so;
-`supdb-formsoffkept` is `supdb` whose writer, its block forms given up on a
-reading of its scans, keeps them off until its next scan whatever it
-commits meanwhile (`Options::scan_forms_off_stale_writes` at zero), and
-`supdb-settleroomstill` with the room its commits' fills build in closed
-for a second by any growth of the memory group's refaults since the last
-reading, however old (`Options::forms_settle_room_pressure` off);
-`supdb-snapdrops` is `supdb` whose handles, and whose writer on the merge
-paths, drop their scan snapshot at every publish their look has no tables
-to carry across, a merge's or a seal's landing among them
-(`Options::snapshot_stands` off); `supdb-mergedropscovered` with its
-merges dropping behind them the raw records of an input partition its form
-file serves (`Options::merge_drops_covered`), and
-`supdb-sameblocksrecords` with the landing's question whether a rewritten
-partition cuts the same blocks asked of the records whatever the ordered
-indexes hold (`Options::same_blocks_from_index` off), and
-`supdb-mergedropsrecords` with both, the shape the drop was first priced
-in;
 `supdb-applydeaf` and `supdb-heldpartapplydeaf` are `supdb` and
 `supdb-heldpart` with the upkeep thread's settle hearing the ask to give
 its forms up only once a batch's writes are applied, the shape before it
-heard it between them (`Options::settle_apply_looks` off);
-`supdb-zgroup1k` is `supdb` with the form's pages cut into groups of a
-kibibyte of records where the default cuts at two
-(`Options::zpages_group_bytes`);
-`supdb-cache64tofitzpagesdropparse` and `supdb-cache64tofitautozpagesparse`
-are the forced form with the drop and the combined arm with their
-block-coded groups written by the engine's parsing encoder
-(`Options::zpages_parse`), the same block format in fewer sequences;
-`supdb-cache64tofitzpagesdropflexdec` and `supdb-cache64tofitautozpagesflexdec`
-are the same two with their groups decoded by `lz4_flex` and not the engine's
-own LZ4 decoder (`Options::zpages_own_decoder` off);
-`supdb-cache64tofitautozpagescodingfixed` is the combined arm with the coding
-of its form files the options' block coding wherever the controller builds
-(`Options::zpages_coding_auto` off), where the default's selector picks the
-raw tails where the model predicts that form fits the fill share of the
-budget (`zselect::FORM_FILL`) and the block coding otherwise;
-`supdb-cache64tofitzpagesrecordrawdecode` is the forced raw-tail form with
-the block cache whose scans decode a group whole before walking it
-(`Options::zpages_inplace_walk` off), where the default reads a raw-tail
-group record by record where it lies;
-`supdb-cache64tofitautozpagesperrun` is the combined arm with a block read
-through a cursor a run, a seek a cut and a read by rank a replaced record
-(`Options::zpages_block_cursor` off), where the default reads a block through
-one cursor held across it; `supdb-cache64tofitautozpagesmemo4`,
-`supdb-cache64tofitautozpagesmemo16` and `supdb-cache64tofitautozpagesmemo32`
-are the combined arm with the memo of decoded groups capped at four, sixteen
-and thirty-two mebibytes (`Options::zpages_memo_bytes`), where the default
-caps it at eight. The
+heard it between them (`Options::settle_apply_looks` off). The
 forced arm's
 `sync` builds the form files, so its load carries the build, and in memory
 it reads slower than the raw form: it is an arm for the bound, not a

@@ -5,9 +5,10 @@
 //! answer through an envelope exactly as they answer without one, on a
 //! source that lends and on one that cannot; that AES-GCM fits the hook as
 //! the hook is drawn; and that the envelope `encrypt_with_id` writes is, byte
-//! for byte, the one on record in `tests/data/crypt-v1.bin`, which is the
-//! same file `web/crypt.test.mjs` requires the browser's reader to read. The
-//! layout is written down in Rust and in JavaScript, and that file is what
+//! for byte, the one on record in `tests/data/crypt-v2.bin`, and the one an
+//! earlier writer made, `crypt-v1.bin`, still reads: the same files
+//! `web/crypt.test.mjs` requires the browser's reader to read. The
+//! layout is written down in Rust and in JavaScript, and those files are what
 //! keeps the two from drifting.
 
 use std::path::{Path, PathBuf};
@@ -145,10 +146,7 @@ fn an_encrypted_segment_answers_as_the_plain_one_does() {
 
             // One that keeps nothing lends nothing, through a mapping and
             // through a source that cannot lend either.
-            let nothing = ReadOptions {
-                keep_bytes: 0,
-                ..ReadOptions::default()
-            };
+            let nothing = ReadOptions { keep_bytes: 0 };
             let stored_map = MmapBytes::open(&enc).unwrap();
             let bounded = Encrypted::open_with(stored_map, Gcm::new(&KEY), &nothing).unwrap();
             let blob = Blob::open(bounded).expect("open keeping nothing");
@@ -161,7 +159,6 @@ fn an_encrypted_segment_answers_as_the_plain_one_does() {
             // And one that keeps a quarter of the object reads the rest.
             let some = ReadOptions {
                 keep_bytes: hdr.plain_len() / 4,
-                ..ReadOptions::default()
             };
             let part = Encrypted::open_with(Copying(stored), Gcm::new(&KEY), &some).unwrap();
             let blob = Blob::open(part).expect("open keeping a part");
@@ -322,10 +319,12 @@ fn a_changed_byte_is_an_error_and_never_another_answer() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ------------------------------------------------- the envelope on record --
+// ------------------------------------------------ the envelopes on record --
 
-/// What `tests/data/crypt-v1.bin` holds, as `web/crypt.test.mjs` also has
-/// it: 1200 bytes under AES-256-GCM, in stored chunks of 512.
+/// What `tests/data/crypt-v1.bin` and `crypt-v2.bin` hold, as
+/// `web/crypt.test.mjs` also has it: 1200 bytes under AES-256-GCM, in stored
+/// chunks of 512. Version 2's is bound to `RECORD_CONTEXT`; version 1 binds
+/// none.
 fn on_record() -> (Vec<u8>, [u8; 32], EncryptOptions, [u8; 16]) {
     let plain = (0..1200usize).map(|i| (i * 7 + i / 251) as u8).collect();
     let key = std::array::from_fn(|i| i as u8);
@@ -336,8 +335,10 @@ fn on_record() -> (Vec<u8>, [u8; 32], EncryptOptions, [u8; 16]) {
     (plain, key, opts, std::array::from_fn(|i| 0xa0 + i as u8))
 }
 
-fn record_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/crypt-v1.bin")
+const RECORD_CONTEXT: &[u8] = b"supdb record v2";
+
+fn record_path(version: u32) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/data/crypt-v{version}.bin"))
 }
 
 fn envelope_now() -> Vec<u8> {
@@ -349,34 +350,166 @@ fn envelope_now() -> Vec<u8> {
         &Gcm::new(&key),
         &opts,
         id,
+        RECORD_CONTEXT,
     )
     .unwrap();
     out
 }
 
+/// What a reader makes of a recorded envelope under `context`.
+fn read_record(recorded: &[u8], context: &[u8]) -> std::io::Result<Vec<u8>> {
+    let (_, key, ..) = on_record();
+    let e = Encrypted::open_for(
+        VecBytes(recorded.to_vec()),
+        Gcm::new(&key),
+        context,
+        &ReadOptions::default(),
+    )?;
+    assert_eq!(e.header().key_id(), 0x0102_0304_0506_0708);
+    let mut got = vec![0u8; e.len() as usize];
+    e.read_at(0, &mut got)?;
+    let mut whole = Vec::new();
+    crypt::decrypt_for(
+        &VecBytes(recorded.to_vec()),
+        &mut whole,
+        &Gcm::new(&key),
+        context,
+    )?;
+    assert_eq!(whole, got, "the whole object and the reader agree");
+    Ok(got)
+}
+
+/// The writer writes version 2, byte for byte the record's, and a reader
+/// reads it under its context and under no other.
 #[test]
 fn the_envelope_written_is_the_one_on_record() {
-    let recorded = std::fs::read(record_path()).expect("tests/data/crypt-v1.bin");
+    let recorded = std::fs::read(record_path(2)).expect("tests/data/crypt-v2.bin");
     assert_eq!(recorded.len(), 4096 + 1200 + 3 * 16);
     assert!(
         envelope_now() == recorded,
-        "the envelope's layout moved: a reader of version 1, the browser's included, no longer \
+        "the envelope's layout moved: a reader of version 2, the browser's included, no longer \
          reads what this writes"
     );
-    let (plain, key, ..) = on_record();
-    let e = Encrypted::open(VecBytes(recorded), Gcm::new(&key)).unwrap();
-    let mut got = vec![0u8; plain.len()];
-    e.read_at(0, &mut got).unwrap();
-    assert_eq!(got, plain);
-    assert_eq!(e.header().key_id(), 0x0102_0304_0506_0708);
+    assert_eq!(
+        Header::read(&VecBytes(recorded.clone())).unwrap().version(),
+        2
+    );
+    let (plain, ..) = on_record();
+    assert_eq!(read_record(&recorded, RECORD_CONTEXT).unwrap(), plain);
+    for other in [&b""[..], b"supdb record v1", b"supdb record v2\0"] {
+        assert!(
+            read_record(&recorded, other).is_err(),
+            "the record opened under {other:?}"
+        );
+    }
 }
 
-/// Writes the record. Run by hand, once a version: `cargo test --test crypt
-/// -- --ignored`. A layout change is a new version and a new file beside
-/// this one, never this file written again.
+/// Version 1, which no writer makes now, is read as it was: under no
+/// context, and refused under one, since it binds none.
 #[test]
-#[ignore = "writes tests/data/crypt-v1.bin"]
+fn the_envelope_of_version_one_on_record_still_reads() {
+    let recorded = std::fs::read(record_path(1)).expect("tests/data/crypt-v1.bin");
+    assert_eq!(recorded.len(), 4096 + 1200 + 3 * 16);
+    assert_eq!(
+        Header::read(&VecBytes(recorded.clone())).unwrap().version(),
+        1
+    );
+    let (plain, ..) = on_record();
+    assert_eq!(read_record(&recorded, b"").unwrap(), plain);
+    let e = read_record(&recorded, RECORD_CONTEXT).expect_err("a context held to version 1");
+    assert!(e.to_string().contains("binds no context"), "{e}");
+}
+
+/// Writes the record of the version written now. Run by hand, once a
+/// version: `cargo test --test crypt -- --ignored`. A layout change is a new
+/// version and a new file beside the others, never one of them written
+/// again.
+#[test]
+#[ignore = "writes tests/data/crypt-v2.bin"]
 fn write_the_envelope_on_record() {
-    std::fs::create_dir_all(record_path().parent().unwrap()).unwrap();
-    std::fs::write(record_path(), envelope_now()).unwrap();
+    let path = record_path(2);
+    assert!(!path.exists(), "a record is never written again");
+    std::fs::write(path, envelope_now()).unwrap();
+}
+
+// ------------------------------------------------- nonces and identity --
+
+/// Two envelopes under one key whose ids differ only past their eighth
+/// byte -- an object's number and then its version, the way a caller that
+/// names an object by its version writes one -- share no chunk's nonce:
+/// under AES-GCM a repeat gives away the XOR of the two plaintexts, and the
+/// key that forges a tag.
+#[test]
+fn ids_that_share_their_first_eight_bytes_share_no_keystream() {
+    let key = [9u8; 32];
+    let id = |version: u64| {
+        let mut i = [0u8; 16];
+        i[..8].copy_from_slice(&42u64.to_le_bytes());
+        i[8..].copy_from_slice(&version.to_le_bytes());
+        i
+    };
+    let (a, b) = (vec![0x11u8; 3000], vec![0x22u8; 3000]);
+    let seal = |plain: &[u8], version: u64| {
+        let mut out = Vec::new();
+        crypt::encrypt_with_id(
+            &supdb::SliceBytes(plain),
+            &mut out,
+            &Gcm::new(&key),
+            &EncryptOptions::default(),
+            id(version),
+            &[],
+        )
+        .unwrap();
+        out
+    };
+    let (sa, sb) = (seal(&a, 1), seal(&b, 2));
+    let at = crypt::DATA_START as usize;
+    let repeated = (0..256).all(|i| sa[at + i] ^ sb[at + i] == 0x11 ^ 0x22);
+    assert!(
+        !repeated,
+        "two versions of one object were sealed under one keystream"
+    );
+}
+
+/// An envelope moved to another object's place is not that object: a
+/// reader that says which object it opens refuses another's bytes, under
+/// the same key and whole.
+#[test]
+fn an_envelope_moved_to_another_objects_place_is_refused() {
+    let key = [9u8; 32];
+    let seal = |plain: &[u8], context: &[u8]| {
+        let mut out = Vec::new();
+        crypt::encrypt_for(
+            &supdb::SliceBytes(plain),
+            &mut out,
+            &Gcm::new(&key),
+            &EncryptOptions::default(),
+            context,
+        )
+        .unwrap();
+        out
+    };
+    let a = seal(b"the object at a", b"bucket/a");
+    let b = seal(b"the object at b", b"bucket/b");
+    let open = |stored: &[u8], context: &[u8]| {
+        Encrypted::open_for(
+            VecBytes(stored.to_vec()),
+            Gcm::new(&key),
+            context,
+            &ReadOptions::default(),
+        )
+        .map(|e| {
+            let mut v = vec![0u8; e.len() as usize];
+            e.read_at(0, &mut v).unwrap();
+            v
+        })
+    };
+    assert_eq!(open(&a, b"bucket/a").unwrap(), b"the object at a");
+    assert_eq!(open(&b, b"bucket/b").unwrap(), b"the object at b");
+    let e = open(&b, b"bucket/a").expect_err("b's bytes opened as a");
+    assert!(e.to_string().contains("failed its check"), "{e}");
+    assert!(
+        open(&a, b"").is_err(),
+        "a bound envelope opened as no object's"
+    );
 }

@@ -282,7 +282,11 @@ unsafe fn crc32c_hw_x4(data: [&[u8]; 4]) -> [u32; 4] {
         c[2] = _mm_crc32_u64(c[2], u64::from_le_bytes(words[2][i]));
         c[3] = _mm_crc32_u64(c[3], u64::from_le_bytes(words[3][i]));
     }
-    std::array::from_fn(|j| crc32c_hw(c[j] as u32, &data[j][n * 8..]))
+    std::array::from_fn(|j| {
+        // SAFETY: this function is entered only where the CPU has the
+        // instruction, which is all `crc32c_hw` asks.
+        unsafe { crc32c_hw(c[j] as u32, &data[j][n * 8..]) }
+    })
 }
 
 /// `crc32_x4` on the ARM CRC extension, as on x86-64.
@@ -299,7 +303,11 @@ unsafe fn crc32c_hw_x4(data: [&[u8]; 4]) -> [u32; 4] {
         c[2] = __crc32cd(c[2], u64::from_le_bytes(words[2][i]));
         c[3] = __crc32cd(c[3], u64::from_le_bytes(words[3][i]));
     }
-    std::array::from_fn(|j| crc32c_hw(c[j], &data[j][n * 8..]))
+    std::array::from_fn(|j| {
+        // SAFETY: this function is entered only where the CPU has the
+        // instruction, which is all `crc32c_hw` asks.
+        unsafe { crc32c_hw(c[j], &data[j][n * 8..]) }
+    })
 }
 
 /// Where a block lives and how big it is in each form.
@@ -427,6 +435,15 @@ pub fn decompress_into(src: &[u8], dst: &mut Vec<u8>, uncompressed: usize) -> st
 /// old blocks stay readable.
 pub const CHUNK: usize = 4096;
 
+/// The most an LZ4 block decodes to, per stored byte. A sequence of
+/// token, two offset bytes and `k` length bytes of 255 yields at most
+/// `255 * k + 18` bytes and a run of literals one a byte, so no stored
+/// bytes decode to more than 255 times their length; a chunked block's
+/// directory and its verbatim chunks decode to less. A block whose table
+/// entry claims more is damaged, and is refused before the claim sizes a
+/// buffer.
+pub const LZ4_MAX_RATIO: usize = 255;
+
 /// How many chunk checksums a block may carry beside it.
 ///
 /// Sixteen covers a 64KiB block at `CHUNK` bytes each, which is every packed
@@ -456,22 +473,13 @@ pub fn chunk_crcs(bytes: &[u8]) -> Option<[u32; MAX_CHUNK_CRCS]> {
     Some(out)
 }
 
-/// When false, chunk checksums are written as zero. Set once at store
-/// creation; this is a measurement knob, not a per-call switch, and it is
-/// WRITE time only. Whether a reader verifies is the reader's own
-/// `BlobOptions::verify_checksums`, threaded down to the decoders here,
-/// because this switch is process-wide: while the read path consulted it,
-/// a store written with checksums off and then opened by any process that
-/// had not itself written a segment verified the zeroes it had stored on
-/// purpose and refused every run that reached a block.
-pub static CHECKSUMS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-#[inline]
-pub fn checksums_on() -> bool {
-    CHECKSUMS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-pub fn write_chunked_sz(src: &[u8], chunk: usize) -> Vec<u8> {
+/// A block compressed in chunks of `chunk` bytes, with each chunk's
+/// checksum in its directory, or zero there when `sums` is false. Whether a
+/// file's blocks carry checksums is its writer's (`SegmentOptions::checksums`)
+/// and is recorded in the file (`format::SB_NO_BLOCK_SUMS`), so the switch
+/// is an argument here and never a process's: one store's choice reaches no
+/// other store's blocks.
+pub fn write_chunked_sz(src: &[u8], chunk: usize, sums: bool) -> Vec<u8> {
     let n = src.len().div_ceil(chunk);
     let header = chunk_header_len(n);
     let mut out = Vec::with_capacity(header + src.len());
@@ -492,11 +500,7 @@ pub fn write_chunked_sz(src: &[u8], chunk: usize) -> Vec<u8> {
             // length tells the reader which it is
             None => out.extend_from_slice(raw),
         }
-        crcs.push(if checksums_on() {
-            crc32(&out[before..])
-        } else {
-            0
-        });
+        crcs.push(if sums { crc32(&out[before..]) } else { 0 });
     }
     starts.push((out.len() - header) as u32);
     for (i, st) in starts.iter().enumerate() {
@@ -665,7 +669,7 @@ mod checksum_tests {
     #[test]
     fn round_trip_is_lossless() {
         let src = payload();
-        let blk = write_chunked_sz(&src, 1024);
+        let blk = write_chunked_sz(&src, 1024, true);
         let mut out = vec![0u8; src.len()];
         read_chunked_range(&blk, src.len(), 0, src.len(), &mut out, true).unwrap();
         assert_eq!(out, src);
@@ -676,7 +680,7 @@ mod checksum_tests {
     #[test]
     fn a_flipped_bit_in_a_chunk_is_detected() {
         let src = payload();
-        let blk = write_chunked_sz(&src, 1024);
+        let blk = write_chunked_sz(&src, 1024, true);
         let header = {
             let n = u32::from_le_bytes(blk[4..8].try_into().unwrap()) as usize;
             chunk_header_len(n)
@@ -708,7 +712,7 @@ mod checksum_tests {
     #[test]
     fn a_damaged_chunk_directory_does_not_panic() {
         let src = payload();
-        let blk = write_chunked_sz(&src, 1024);
+        let blk = write_chunked_sz(&src, 1024, true);
         for off in 0..64.min(blk.len()) {
             let mut damaged = blk.clone();
             damaged[off] ^= 0xff;

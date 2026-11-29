@@ -61,25 +61,15 @@
 //!   reruns as the same configuration and the same operations with the
 //!   cache off. Unset, no seed has the cache and the draw is not made, so a
 //!   seed's other choices are not those it makes under the three.
-//! - `ZFUZZ_PROMOTE`: set, with the form forced and the cache on, the `z`
-//!   store holds a block read a few entries' worth as a copy in its slot
-//!   under a small budget (`Options::zpages_promote_copies`).
-//! - `ZFUZZ_OPTVARY`: set, a seed turns compaction, promotion, the trusted
-//!   page views of the compact form or its block cursor off, or its
-//!   memo-first ask on, each with a chance of 15%; and holds its log in
+//! - `ZFUZZ_OPTVARY`: set, a seed turns compaction, promotion or the
+//!   compact form's block cursor off, each with a chance of 15%; and holds its log in
 //!   the process in a quarter of the seeds (`SyncPolicy::Explicit`,
 //!   `Cfg::hold_small`), dropped at half its reopens and closed at the
 //!   rest; and in half of those builds no frames (`Cfg::held_frames`),
-//!   closed at every reopen; and in a quarter of the seeds reads a
-//!   record as it reaches it, no line asked ahead of its header
-//!   (`Cfg::record_ahead`), and in a quarter asks the live table before
-//!   a point read finds its partition (`Cfg::live_first`), and in
-//!   a quarter hashes a memtable's keys by FNV alone (`Cfg::mem_fold`);
+//!   closed at every reopen;
 //!   and in a quarter of the seeds that hold their log overwrites a put's
 //!   value of the put's length where it lies on the `z` store, its handles
-//!   claimed only with nothing staged (`Cfg::in_place`); and in a quarter
-//!   each takes one of the settle's four shapes before (`Cfg::settle_loads`
-//!   and the three beside it).
+//!   claimed only with nothing staged (`Cfg::in_place`).
 //! - `ZFUZZ_SHARE`: `1`, handles write in the seeds whose log is held
 //!   with no frames, where both stores share their live table on demand
 //!   (`Options::share_on_write`, the engine's); `all`, every seed holds
@@ -98,27 +88,13 @@
 //! - `ZFUZZ_SETTLEBUILDS=1`: the `z` store's commits near reads file their
 //!   batches and build the blocks they filed into, under a small cache
 //!   budget (`Options::forms_settle_every`, `forms_settle_builds`).
-//! - `ZFUZZ_BOTH=1`, with `ZFUZZ_ZPAGES`: the `z` store keeps both codings
-//!   of every partition and re-codes by exchanging them
-//!   (`Options::zpages_both`).
 //! - `ZFUZZ_FORMSOFF=1`, with `ZFUZZ_ZPAGES`: the `z` store's handles give
 //!   their block forms up for the merge path and take them back every few
 //!   scans (`Options::scan_forms_off_unreused`), a flag and not a draw.
-//! - `ZFUZZ_SNAPKEPT=1`, with `ZFUZZ_FORMSOFF`: the commits' maintenance
-//!   keeps the merge path's snapshot while the forms are off
-//!   (`Options::forms_off_snapshot_kept`), with the stale exit off so that
-//!   the forms stay off through the commits between two flips; a flag and
-//!   not a draw.
-//! - `ZFUZZ_PARSE=1`: the `z` store's block-coded groups are written by the
-//!   parsing encoder (`Options::zpages_parse`), a flag and not a draw, so
-//!   that every seed's operations are the ones it had without it.
-//! - `ZFUZZ_FLEXDEC=1`: the `z` store's block-coded groups are decoded by
-//!   `lz4_flex` and not the engine's own decoder (`Options::zpages_own_decoder`
-//!   off), a flag and not a draw for the same reason.
 //! - `ZFUZZ_KEEPONE=1`: both stores keep one table, and a byte's worth, for
 //!   the upkeep's look (`Options::upkeep_keep_bytes`), so that a look a
 //!   table behind and a pass with a table landed under its pin give the
-//!   forms up (`Options::upkeep_abandons`) and the store reads as far from
+//!   forms up and the store reads as far from
 //!   reads until its next scan; a flag and not a draw.
 //! - `ZFUZZ_AUTOCACHE=1`: both stores' caches budget themselves at 64 KB
 //!   (`Options::scan_cache_auto_bytes`), so the budget binds part way
@@ -183,8 +159,7 @@
 //!   page found damaged -- fails, since the raw form answers in their place
 //!   and the model sees nothing wrong; and a range in which the stride form
 //!   served no read fails, since a steer that reaches no partition is a run
-//!   that tested nothing. Refused beside `ZFUZZ_BOTH`, whose re-code the
-//!   store refuses beside the stride form. `concurrent_range` runs its store
+//!   that tested nothing. `concurrent_range` runs its store
 //!   forced with the stride form under it, its keys one run of numbers at
 //!   one width, each written once before the readers start and put again,
 //!   never appended or deleted, with a value of one width that says how many
@@ -270,11 +245,7 @@ fn share_mode() -> u8 {
 /// in which the stores share their live table on demand
 /// (`Options::shares`).
 fn shares(c: &Cfg) -> bool {
-    share_mode() > 0
-        && matches!(c.sync, SyncPolicy::Explicit)
-        && !c.held_frames
-        && !c.in_place
-        && !env_flag("ZFUZZ_SNAPKEPT")
+    share_mode() > 0 && matches!(c.sync, SyncPolicy::Explicit) && !c.held_frames && !c.in_place
 }
 
 fn trace_on() -> bool {
@@ -373,42 +344,8 @@ struct Cfg {
     big: bool,
     compact: bool,
     promote: bool,
-    /// A verified form page's directory read trusted
-    /// (`Options::zpages_trusted_views`); off in some seeds under
-    /// `ZFUZZ_OPTVARY`, so the shape before is read against the model too.
-    trusted: bool,
-    /// A verified page's group asked of the memo before any view
-    /// (`Options::zpages_memo_first`, off as shipped); on in some seeds
-    /// under `ZFUZZ_OPTVARY`.
-    memo_first: bool,
-    /// A block of a covered partition read through one cursor
-    /// (`Options::zpages_block_cursor`); off in some seeds under
-    /// `ZFUZZ_OPTVARY`, so the shape before is read against the model too.
-    block_cursor: bool,
-    /// The form file's groups coded record by record
-    /// (`Options::zpages_record_coding`, off as shipped); on in a quarter of
-    /// the seeds under `ZFUZZ_OPTVARY`, so the record coding is read against
-    /// the model too.
-    record_coding: bool,
-    /// The fence searched through its tree (`Options::zpages_fence_tree`,
-    /// off as shipped); on in a quarter of the seeds under `ZFUZZ_OPTVARY`,
-    /// so the tree is read against the model too.
-    fence_tree: bool,
-    /// A decode asking ahead for the memo entry its put displaces
-    /// (`Options::zpages_memo_ahead`); off in some seeds under
-    /// `ZFUZZ_OPTVARY`.
-    memo_ahead: bool,
-    /// The scans' start keys kept with their blocks
-    /// (`Options::scan_start_cache`, off); on in some seeds under
-    /// `ZFUZZ_OPTVARY`, so a scan that takes its block from the cache is
-    /// read against the model too.
-    start_cache: bool,
-    /// Every group of the form stored verbatim (`Options::zpages_store_all`,
-    /// off); on in some seeds under `ZFUZZ_OPTVARY`, so the stored form is
-    /// read against the model too.
-    store_all: bool,
-    /// The record coding's tails stored raw (`Options::zpages_raw_tails`,
-    /// off), with the record coding on; on in some seeds under
+    /// The record coding with its tails stored raw
+    /// (`Options::zpages_raw_tails`, off); on in some seeds under
     /// `ZFUZZ_OPTVARY`.
     raw_tails: bool,
     /// A point read's first touch of a group decoded in part with the
@@ -421,19 +358,6 @@ struct Cfg {
     /// when these were added.
     point_part: bool,
     point_keys: bool,
-    /// A walk's first touch of a group decoded into its cursor's own
-    /// buffer (`Options::zpages_scan_admit`): off in a quarter of the seeds
-    /// under `ZFUZZ_OPTVARY`, from the same side generator.
-    scan_admit: bool,
-    /// A walk's own decode of a group taken only as far as the walk reads
-    /// (`Options::zpages_walk_part`): off in a quarter of the seeds under
-    /// `ZFUZZ_OPTVARY`, the side generator's next draw.
-    walk_part: bool,
-    /// The scans started in a block before its scans hold the blocks they
-    /// walk as copies under the form (`Options::promote_starts`): two in
-    /// a quarter of the seeds under `ZFUZZ_OPTVARY`, the side generator's
-    /// next draw, and the engine's otherwise.
-    hot_starts: u32,
     /// The block path's cursor steps the fence to the next entry
     /// (`Options::zpages_cursor_steps`) and a sparse stride walk steps its
     /// key by the field (`Options::zpages_stride_step_direct`): each on in
@@ -454,24 +378,6 @@ struct Cfg {
     /// under `ZFUZZ_OPTVARY`, the side generator's next draw, and on
     /// otherwise, as the engine has it.
     merge_quiet: bool,
-    /// That room at any gate of the controller and not only where the
-    /// compact form is installed (`Options::merge_quiet_any_gate`): in half
-    /// the seeds that draw the third merge.
-    merge_quiet_any: bool,
-    /// A point read takes the common record where it lies
-    /// (`Options::point_fixed`) and reads a store's sources in their
-    /// common shape by the two-source and the layered read
-    /// (`Options::point_lone`): each off in a quarter of the seeds under
-    /// `ZFUZZ_OPTVARY`, the side generator's next two draws, and on
-    /// otherwise, as the engine has them, so the general read is held to
-    /// the model beside the reads that stand in for it.
-    point_fixed: bool,
-    point_lone: bool,
-    /// The layered read that places its sources first
-    /// (`Options::point_layers_lean`): off in a quarter of the seeds under
-    /// `ZFUZZ_OPTVARY`, so both layered reads meet the fuzz's stores, with
-    /// their pieces, their seals in flight and their chains of appends.
-    point_layers_lean: bool,
     /// The log held in the process (`SyncPolicy::Explicit`, which `sync`
     /// then is) in a quarter of the seeds under `ZFUZZ_OPTVARY`, and in
     /// half of those to a cap of two kibibytes (`Options::wal_hold_bytes`),
@@ -485,21 +391,6 @@ struct Cfg {
     /// layered read's. Such a seed's store is closed at every reopen, since
     /// a drop keeps nothing a drain has not covered.
     held_frames: bool,
-    /// A point read asks for its record's lines past the first as the slot
-    /// names it (`Options::point_record_ahead`): off in a quarter of the
-    /// seeds under `ZFUZZ_OPTVARY`, the side generator's draw after the
-    /// frames', and on otherwise, as the engine has it.
-    record_ahead: bool,
-    /// The read that places its sources asks the live table before it
-    /// finds the partition (`Options::point_live_first`): on in a quarter
-    /// of the seeds under `ZFUZZ_OPTVARY`, the side generator's draw after
-    /// the record ask's, and off otherwise, as the engine has it.
-    live_first: bool,
-    /// A memtable hashes a sixteen-byte key by the fold of its words
-    /// (`Options::mem_hash_fold`): off in a quarter of the seeds under
-    /// `ZFUZZ_OPTVARY`, the side generator's draw after the live table's,
-    /// and on otherwise, as the engine has it.
-    mem_fold: bool,
     /// The `z` store's puts overwrite a value of their length where it lies
     /// (`Options::put_in_place`): in a quarter of the seeds that hold their
     /// log, the side generator's draw after the memtable hash's, with the
@@ -516,14 +407,6 @@ struct Cfg {
     /// and on otherwise, as the engine has it, so a run that makes its own
     /// file is held to the model beside one that finds it made.
     run_spare: bool,
-    /// A settle's patch appends a key past a copy's last entry on one
-    /// compare and takes a lone key's run from its chain
-    /// (`Options::settle_append_last`, `Options::settle_lone_chain`): each
-    /// off in a quarter of the seeds under `ZFUZZ_OPTVARY`, the side
-    /// generator's two draws after the run file's, and on otherwise, as
-    /// the engine has them.
-    settle_append: bool,
-    settle_lone: bool,
     /// A copy's prefetch by the span its walk reads
     /// (`Options::copy_prefetch_span`): on in a quarter of the seeds under
     /// `ZFUZZ_OPTVARY`, the side generator's draw after those, and off
@@ -544,27 +427,10 @@ struct Cfg {
     /// `ZFUZZ_STRIDE` with the cache on is where the copies pack, and its
     /// deletes, runs and odd widths are what unpack them.
     copy_packed: bool,
-    /// Every batch a burst's (`Options::upkeep_inline_min` at one), so a
-    /// store of a few hundred keys reaches the rules a burst is handed by:
-    /// filed by its commit, or under the held log lent and never waited
-    /// for (`Options::held_bursts_lend`). In a quarter of the seeds under
-    /// `ZFUZZ_OPTVARY`, the side generator's draw after the packed copy's.
-    bursts_all: bool,
     /// A held log's bursts filed by their commits
     /// (`Options::held_bursts_lend` off): in a quarter of the seeds under
     /// `ZFUZZ_OPTVARY`, the side generator's next draw.
     held_files: bool,
-    /// The settle's four shapes before, each in a quarter of the seeds
-    /// under `ZFUZZ_OPTVARY` and each the side generator's next draw: its
-    /// resolve reading the pending list and the table by index
-    /// (`Options::settle_gathers` off), its batch sorted twice
-    /// (`Options::settle_sorts_once` off), every patch staged
-    /// (`Options::settle_patch_in_place` off) and the dense forms left to
-    /// the fill (`Options::settle_converts` off).
-    settle_loads: bool,
-    settle_twice: bool,
-    settle_staged: bool,
-    settle_noconvert: bool,
     /// A settle's conversion that leaves the fill no walk
     /// (`Options::settle_convert_fills` off): in a quarter of the seeds
     /// under `ZFUZZ_OPTVARY`, the side generator's draw after those.
@@ -854,31 +720,50 @@ fn cache_asked(rng: &mut Rng, want_cache: bool) -> bool {
 fn pick_cfg(rng: &mut Rng, want_cache: bool) -> Cfg {
     let vary = std::env::var("ZFUZZ_OPTVARY").is_ok();
     let mut side = Rng::new(rng.0 ^ 0x9017_7A27_0000_0001);
-    let (part_off, keys_off, scan_off) = (side.chance(25), side.chance(25), side.chance(25));
-    let walk_off = side.chance(25);
-    let hot_two = side.chance(25);
+    // The third is the draw `zpages_scan_admit` took, kept so that the
+    // draws after it stand.
+    let (part_off, keys_off, _) = (side.chance(25), side.chance(25), side.chance(25));
+    // The draw `zpages_walk_part` took, kept so that the draws after it
+    // stand.
+    let _ = side.chance(25);
+    // The draw `promote_starts` took, kept so that the draws after it
+    // stand.
+    let _ = side.chance(25);
     let (steps_on, direct_on) = (side.chance(50), side.chance(50));
     let (heads_on, land_on) = (side.chance(50), side.chance(50));
     let quiet_on = side.chance(50);
-    let quiet_any = side.chance(50);
-    let (fixed_off, lone_off) = (side.chance(25), side.chance(25));
+    // The draw `merge_quiet_any_gate` took, kept so that the draws after
+    // it stand.
+    let _ = side.chance(50);
+    // The draws `point_fixed` and `point_lone` took, kept so that the
+    // draws after them stand.
+    let _ = side.chance(25);
+    let _ = side.chance(25);
     let (explicit_on, hold_small) = (side.chance(25), side.chance(50));
-    // After every draw before it, so that it moves none of them.
-    let layers_as_one = side.chance(25);
+    // The draw `point_layers_lean` took, kept so that the draws after it
+    // stand.
+    let _ = side.chance(25);
     let no_frames = side.chance(50);
-    let ask_off = side.chance(25);
-    let live_first = side.chance(25);
-    let mem_fnv = side.chance(25);
+    // The draws `point_record_ahead` and `point_live_first` took, kept so
+    // that the draws after them stand.
+    let _ = side.chance(25);
+    let _ = side.chance(25);
+    // The draw `mem_hash_fold` took, kept so that the draws after it stand.
+    let _ = side.chance(25);
     let in_place = side.chance(25);
     let spare_off = side.chance(25);
-    let append_off = side.chance(25);
-    let lone_chain_off = side.chance(25);
+    let _ = side.chance(25);
+    let _ = side.chance(25);
     let copy_span = side.chance(25);
     let identity_blob = side.chance(25);
     let copy_packed = side.chance(50);
-    let (bursts_all, held_files) = (side.chance(25), side.chance(25));
-    let (settle_loads, settle_twice) = (side.chance(25), side.chance(25));
-    let (settle_staged, settle_noconvert) = (side.chance(25), side.chance(25));
+    // The draw `upkeep_inline_min` took, kept so that the draws after it
+    // stand.
+    let (_, held_files) = (side.chance(25), side.chance(25));
+    let _ = side.chance(25);
+    let _ = side.chance(25);
+    let _ = side.chance(25);
+    let _ = side.chance(25);
     let settle_quiet = side.chance(25);
     // A generator of its own, as `side` is, so that the switch moves none
     // of the draws below.
@@ -926,51 +811,43 @@ fn pick_cfg(rng: &mut Rng, want_cache: bool) -> Cfg {
         big: rng.chance(25),
         compact: !(std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(15)),
         promote: !(std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(15)),
-        trusted: !(std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(15)),
-        memo_first: std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(15),
-        block_cursor: !(std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(15)),
-        record_coding: std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25),
-        fence_tree: std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25),
-        memo_ahead: !(std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(15)),
-        start_cache: std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25),
-        store_all: std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25),
-        raw_tails: std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25),
+        raw_tails: {
+            // The draws the checked views, the memo asked first and the
+            // block's one cursor took (`Options::zpages_trusted_views`,
+            // `Options::zpages_memo_first`, `Options::zpages_block_cursor`,
+            // gone), kept so that no seed's draws after them move.
+            let _ = !(std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(15));
+            let _ = std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(15);
+            let _ = !(std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(15));
+            // The draws the compressed record coding, the fence's tree and
+            // the memo's victim hint took (`Options::zpages_record_coding`,
+            // `Options::zpages_fence_tree`, `Options::zpages_memo_ahead`,
+            // gone), kept so that no seed's draws after them move.
+            let _ = std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25);
+            let _ = std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25);
+            let _ = !(std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(15));
+            // The draws the start cache and the stored-whole form took
+            // (`Options::scan_start_cache`, `Options::zpages_store_all`,
+            // gone), kept so that no seed's draws after them move.
+            let _ = std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25);
+            let _ = std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25);
+            std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25)
+        },
         point_part: !(vary && part_off),
         point_keys: !(vary && keys_off),
-        scan_admit: !(vary && scan_off),
-        walk_part: !(vary && walk_off),
-        hot_starts: if vary && hot_two {
-            2
-        } else {
-            Options::default().promote_starts
-        },
         cursor_steps: vary && steps_on,
         stride_direct: vary && direct_on,
         bounds_heads: !(vary && heads_on),
         land_bounds: !(vary && land_on),
         merge_quiet: !(vary && quiet_on),
-        merge_quiet_any: vary && !quiet_on && quiet_any,
-        point_fixed: !(vary && fixed_off),
-        point_lone: !(vary && lone_off),
-        point_layers_lean: !(vary && layers_as_one),
         hold_small: vary && explicit_on && hold_small,
         held_frames: !(vary && explicit_on && no_frames),
-        record_ahead: !(vary && ask_off),
-        live_first: vary && live_first,
-        mem_fold: !(vary && mem_fnv),
         in_place: vary && explicit_on && in_place,
         run_spare: !(vary && spare_off),
-        settle_append: !(vary && append_off),
-        settle_lone: !(vary && lone_chain_off),
         copy_span: vary && copy_span,
         identity_keys: !(vary && identity_blob),
         copy_packed: !vary || copy_packed,
-        bursts_all: vary && bursts_all,
         held_files: vary && held_files,
-        settle_loads: vary && settle_loads,
-        settle_twice: vary && settle_twice,
-        settle_staged: vary && settle_staged,
-        settle_noconvert: vary && settle_noconvert,
         settle_quiet: vary && settle_quiet,
         stride,
     }
@@ -987,44 +864,24 @@ fn opts(c: &Cfg) -> Options {
         sync: c.sync,
         compact: c.compact,
         promote: c.promote,
-        zpages_trusted_views: c.trusted,
-        zpages_memo_first: c.memo_first,
-        zpages_block_cursor: c.block_cursor,
-        zpages_record_coding: c.record_coding || c.raw_tails,
         zpages_raw_tails: c.raw_tails,
-        zpages_fence_tree: c.fence_tree,
-        zpages_memo_ahead: c.memo_ahead,
         zpages_point_part: c.point_part,
         zpages_point_keys: c.point_keys,
         run_spare: c.run_spare,
-        settle_append_last: c.settle_append,
-        settle_lone_chain: c.settle_lone,
         copy_prefetch_span: c.copy_span,
         identity_by_keys: c.identity_keys,
         copy_packed: c.copy_packed,
-        zpages_scan_admit: c.scan_admit,
-        zpages_walk_part: c.walk_part,
         zpages_cursor_steps: c.cursor_steps,
         zpages_stride_step_direct: c.stride_direct,
         bounds_by_heads: c.bounds_heads,
         land_bounds_read: c.land_bounds,
         merge_parallel_quiet: if c.merge_quiet { 3 } else { 0 },
-        merge_quiet_any_gate: c.merge_quiet_any,
-        point_fixed: c.point_fixed,
-        point_lone: c.point_lone,
-        point_layers_lean: c.point_layers_lean,
         held_frames: c.held_frames,
-        point_record_ahead: c.record_ahead,
-        point_live_first: c.live_first,
-        mem_hash_fold: c.mem_fold,
         wal_hold_bytes: if c.hold_small {
             2 << 10
         } else {
             Options::default().wal_hold_bytes
         },
-        promote_starts: c.hot_starts,
-        zpages_store_all: c.store_all,
-        scan_start_cache: if c.start_cache { 4096 } else { 0 },
         // The block form unless the seed draws the other (`opts_z`,
         // `ZFUZZ_STRIDE`), whichever the engine ships: the pair is read
         // through both by the two draws, and a re-code policy, which the
@@ -1073,11 +930,6 @@ fn opts_z(c: &Cfg) -> Options {
         // And under `ZFUZZ_SPARSE` the form takes a run with gaps.
         o.zpages_stride_sparse = sparse_on();
     }
-    // Under `ZFUZZ_PROMOTE` with the form forced and the cache on, a block
-    // read a few entries' worth is held as a copy in its slot and the
-    // cache sheds under a small budget (`Options::zpages_promote_copies`),
-    // so the copies, the sheds and the writes spliced into copies are read
-    // against the raw store over the same writes.
     // Under `ZFUZZ_SETTLELATE` the commits leave their batches to the
     // backlog bound and the scans, the shape before a commit near reads
     // filed its own and built the blocks it filed into
@@ -1101,12 +953,6 @@ fn opts_z(c: &Cfg) -> Options {
             o.forms_to_fit = true;
         }
     }
-    // Under `ZFUZZ_PARSE` the form's block-coded groups are the parsing
-    // encoder's (`Options::zpages_parse`): the same format in other
-    // sequences, read against the raw store.
-    if env_flag("ZFUZZ_PARSE") {
-        o.zpages_parse = true;
-    }
     // Under `ZFUZZ_FORMSOFF`, with the form forced so that the gate is the
     // compact form's, the `z` store's handles give their forms up for the
     // merge path and take them back every three scans whatever their
@@ -1122,62 +968,19 @@ fn opts_z(c: &Cfg) -> Options {
         o.scan_forms_off_flip = true;
         o.scan_forms_off_stale_writes = 3;
     }
-    // Under `ZFUZZ_SNAPKEPT` the commit's maintenance keeps the merge
-    // path's snapshot to the commit while the forms are off
-    // (`Options::forms_off_snapshot_kept`), and the stale exit is off, so
-    // that every commit between two flips of the forms is one the
-    // maintenance keeps at: the freezes, landings and merges between them
-    // are read against the raw store through a snapshot the scan did not
-    // make. A flag and not a draw.
-    if env_flag("ZFUZZ_SNAPKEPT") {
-        o.forms_off_snapshot_kept = true;
-        o.scan_forms_off_stale_writes = 0;
-    }
-    // Under `ZFUZZ_FLEXDEC` they are decoded by `lz4_flex` and not the
-    // engine's own decoder (`Options::zpages_own_decoder`), read against the
-    // raw store.
-    if env_flag("ZFUZZ_FLEXDEC") {
-        o.zpages_own_decoder = false;
-    }
-    // Under `ZFUZZ_BOTH`, with the form forced, every partition keeps its
-    // form file in both codings and the re-code policy exchanges them
-    // (`Options::zpages_both`): the spares' builds, their collect beside the
-    // served file and their retirement with a merged segment, and whatever
-    // the reads heat into a flip, are read against the raw store.
-    if env_flag("ZFUZZ_BOTH") && zpages_forced() {
-        o.zpages_recode = true;
-        o.zpages_recode_keep = true;
-        o.zpages_both = true;
-        o.zpages_drop_raw = true;
-    }
     // Under `ZFUZZ_CIPHER` the `z` store is kept under a cipher
     // (`Encryption::Cipher`) while `r` is in the clear over the same writes:
     // its files in memory, its directory sealed, its ordered bursts through
     // the log, and a crash there a store whose memory is gone, reopened
     // from what its directory holds.
     o = with_cipher(o);
-    if env_flag("ZFUZZ_PROMOTE") && c.cache {
-        o.promote_entries = 8;
-        o.zpages_promote_copies = true;
-        o.scan_cache_bytes = 32 << 10;
-        o.forms_to_fit = true;
-    }
-    if c.bursts_all {
-        o.upkeep_inline_min = 1;
-    }
     o.held_bursts_lend = !c.held_files;
-    o.settle_gathers = !c.settle_loads;
-    o.settle_sorts_once = !c.settle_twice;
-    o.settle_patch_in_place = !c.settle_staged;
-    o.settle_converts = !c.settle_noconvert;
     o.settle_convert_fills = !c.settle_quiet;
     // Last, over whatever the flags set: the overwrite and what it needs.
     if c.in_place {
         o.put_in_place = true;
         o.scan_block_cache = false;
         o.upkeep = Upkeep::Inline;
-        o.snapshot_keeper = false;
-        o.forms_off_snapshot_kept = false;
     }
     o
 }
@@ -2424,8 +2227,8 @@ struct Handle {
 
 struct Stats {
     reopens: u64,
-    /// The times either store's upkeep thread gave its forms up
-    /// (`Options::upkeep_abandons`), summed over the store's opens: what
+    /// The times either store's upkeep thread gave its forms up,
+    /// summed over the store's opens: what
     /// says a run under `ZFUZZ_KEEPONE` reached the path it is for.
     abandons: u64,
     /// The times either store's own cache budget bound
@@ -2452,11 +2255,6 @@ struct Stats {
     /// with no forms (`Options::scan_forms_off_unreused`), summed as
     /// `abandons` is: what says a run under `ZFUZZ_FORMSOFF` switched.
     switches: u64,
-    /// The commits whose maintenance kept the `z` store's merge-path
-    /// snapshot with the forms off (`Options::forms_off_snapshot_kept`),
-    /// summed as `abandons` is: what says a run under `ZFUZZ_SNAPKEPT`
-    /// kept one.
-    kept: u64,
     /// Sparse forms either store kept across a partition's rewrite with
     /// their cuts resolved again (`Options::rebase_recuts_sparse`), summed
     /// as `abandons` is: what says a run with the cache on reached them.
@@ -2472,7 +2270,7 @@ struct Stats {
     held: [u64; 2],
     /// The point reads either store's writer answered by the two-source
     /// read, by a layered read, and of those by the one that places its
-    /// sources first (`Options::point_lone`, `point_layers_lean`), summed
+    /// sources first (`Reader::point_lean_reads`), summed
     /// as `abandons` is: what says a range reached each, since the general
     /// read answers every key they decline and the model cannot tell.
     reads: [u64; 3],
@@ -2480,10 +2278,9 @@ struct Stats {
     /// part, groups the memo took at a second touch, reads the key table
     /// sent to their record, groups a walk decoded into its own buffer and
     /// of those the groups decoded in part (`Options::zpages_point_part`,
-    /// `zpages_point_keys`, `zpages_scan_admit`, `zpages_walk_part`),
+    /// `zpages_point_keys`, a walk's first touch, a walk's partial decode),
     /// summed as `recuts` is: what says a run under `ZFUZZ_ZPAGES` reached
-    /// each; then the writers' scans that started in a block gone hot, and
-    /// on a copy (`Options::promote_starts`); then the times a writer took
+    /// each; then two slots no count fills now; then the times a writer took
     /// its forms back at a commit, its reading of the scans gone stale
     /// (`Options::scan_forms_off_stale_writes`), what says a run under
     /// `ZFUZZ_FORMSOFF` reached that exit; then the fence entries the
@@ -2648,9 +2445,6 @@ fn count_point(st: &mut Stats, db: &Db) {
     st.point[2] += c.point_key_hits;
     st.point[3] += c.walk_owned;
     st.point[4] += c.walk_parts;
-    let h = db.hot_starts();
-    st.point[5] += h[0];
-    st.point[6] += h[1];
     st.point[7] += db.forms_off_stale_exits();
     st.point[8] += c.cursor_steps;
     st.point[9] += c.bounds_by_head;
@@ -2863,7 +2657,6 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         one: 0,
         zreads: 0,
         switches: 0,
-        kept: 0,
         in_place: 0,
         share: [0; 4],
         cond: [0; 7],
@@ -3187,7 +2980,6 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     }
                     st.zreads += z.zpage_counts().reads + z.zpage_counts().scans;
                     st.switches += z.forms_off_counts()[..2].iter().sum::<u64>();
-                    st.kept += z.snapshots_kept();
                     st.in_place += z.puts_in_place();
                     st.recuts += z.forms_recut().0 + r.forms_recut().0;
                     count_point(&mut st, &z);
@@ -3426,7 +3218,6 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
     }
     st.zreads += z.zpage_counts().reads + z.zpage_counts().scans;
     st.switches += z.forms_off_counts()[..2].iter().sum::<u64>();
-    st.kept += z.snapshots_kept();
     st.in_place += z.puts_in_place();
     st.recuts += z.forms_recut().0 + r.forms_recut().0;
     count_point(&mut st, &z);
@@ -3521,23 +3312,15 @@ fn run_range() {
             env_flag("ZFUZZ_ZPAGES"),
             "ZFUZZ_STRIDE forces the stride form on the store whose form is forced: set ZFUZZ_ZPAGES"
         );
-        assert!(
-            !env_flag("ZFUZZ_BOTH"),
-            "ZFUZZ_STRIDE beside ZFUZZ_BOTH: the store refuses the stride form beside the re-code"
-        );
     }
     let (mut bad, mut reopens, mut abandons, mut bindings, mut beside, mut switches) =
         (Vec::new(), 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut recuts = 0u64;
-    let mut kept = 0u64;
     let mut point = [0u64; 18];
     let mut heads = [0u64; 2];
     let mut held = [0u64; 2];
     let mut reads = [0u64; 3];
     let mut frameless = 0u64;
-    let mut unasked = 0u64;
-    let mut live_first = 0u64;
-    let mut mem_fnv = 0u64;
     let mut in_place = [0u64; 2];
     let mut share = [0u64; 4];
     let mut cond = [0u64; 7];
@@ -3552,15 +3335,6 @@ fn run_range() {
         let drawn = seed_draws(seed, want_cache).0;
         if !drawn.held_frames {
             frameless += 1;
-        }
-        if !drawn.record_ahead {
-            unasked += 1;
-        }
-        if drawn.live_first {
-            live_first += 1;
-        }
-        if !drawn.mem_fold {
-            mem_fnv += 1;
         }
         if drawn.in_place {
             in_place[0] += 1;
@@ -3584,7 +3358,6 @@ fn run_range() {
                 zreads += s.zreads;
                 switches += s.switches;
                 recuts += s.recuts;
-                kept += s.kept;
                 in_place[1] += s.in_place;
                 for (a, b) in share.iter_mut().zip(s.share) {
                     *a += b;
@@ -3610,7 +3383,7 @@ fn run_range() {
         }
     }
     eprintln!(
-        "seeds {from}..{to}: reopens {reopens}, abandons {abandons}, bindings {bindings}, merges beside {beside}, cache units given back {evicted}, chunks decrypted {fills}, reads through a form {zreads}, forms-off switches {switches}, sparse forms recut {recuts}, heads owned {} given back {}, point parts {} admits {} key hits {} walk owned {} walk parts {} hot starts {} copy starts {} stale exits {} cursor steps {} bounds by head {} landings left {} quiet merges {} key sequences kept {} rank patches {} rank starts {} copies packed {} unpacked {}, seal pieces laid {}, snapshots kept {kept}, log frames dropped {} spilled {}, held logs with no frames {frameless}, reads with no record asked {unasked}, live table asked first {live_first}, memtables hashed by FNV {mem_fnv}, overwriting puts {} overwrites {}, point reads two-source {} layered {} placed {}, FAILURES {}",
+        "seeds {from}..{to}: reopens {reopens}, abandons {abandons}, bindings {bindings}, merges beside {beside}, cache units given back {evicted}, chunks decrypted {fills}, reads through a form {zreads}, forms-off switches {switches}, sparse forms recut {recuts}, heads owned {} given back {}, point parts {} admits {} key hits {} walk owned {} walk parts {} stale exits {} cursor steps {} bounds by head {} landings left {} quiet merges {} key sequences kept {} rank patches {} rank starts {} copies packed {} unpacked {}, seal pieces laid {}, log frames dropped {} spilled {}, held logs with no frames {frameless}, overwriting puts {} overwrites {}, point reads two-source {} layered {} placed {}, FAILURES {}",
         heads[0],
         heads[1],
         point[0],
@@ -3618,8 +3391,6 @@ fn run_range() {
         point[2],
         point[3],
         point[4],
-        point[5],
-        point[6],
         point[7],
         point[8],
         point[9],
@@ -4140,10 +3911,6 @@ fn concurrent_range() {
         assert!(
             env_flag("ZFUZZ_ZPAGES"),
             "ZFUZZ_STRIDE forces the stride form on the store whose form is forced: set ZFUZZ_ZPAGES"
-        );
-        assert!(
-            !env_flag("ZFUZZ_BOTH"),
-            "ZFUZZ_STRIDE beside ZFUZZ_BOTH: the store refuses the stride form beside the re-code"
         );
     }
     let mut bad = Vec::new();

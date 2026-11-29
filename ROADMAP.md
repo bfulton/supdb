@@ -86,6 +86,51 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   keys under 1.25 GiB (`26315ea`). Done when ten sittings of the lag sweep
   and the mixes, over numbered keys and ids, kill nothing at three and ten
   million keys under 1 GiB and 1.25 GiB.
+- [ ] **A rotation of a cipher store's own key.** `cipher_rewrap` moves a
+  store to another of the caller's keys and leaves the store's key as it
+  was, so whoever holds the old caller key and an earlier copy of the
+  marker reads the store from then on. Wanted: a new store key drawn, every
+  file's key wrapped again under it in a new slot, the log rotated onto it,
+  and the old marker's key gone; files written before stay readable to the
+  old store key until they are written again, which a full rewrite does.
+  Done when a store rotated opens under the new keys alone, the old marker
+  with the old caller key unwraps nothing a slot names, and each step's
+  crash window is tested.
+- [ ] **A log under a cipher bound to its history.** A log file put back
+  from a history the store left after a cut (the copy taken before the
+  cut, the store run on from it) replays where no later file holds the
+  sequences it holds, the newest file for one: its records are under its
+  own key, and the open splices the two histories into a state it never
+  held. Where a later file overlaps it, the open refuses already. Wanted: each log file bound to what comes before it (its
+  first sequence and a value from the file before it in its key's wrap, or
+  an epoch an open draws and the sealed slot carries). Done when the case
+  is refused in a store test, every crash window of a rotation still opens,
+  and the README's sentence on it goes.
+- [ ] **Nonces under a cipher across copies of a process the process
+  cannot see.** A fork draws a fresh prefix; a virtual machine's snapshot
+  resumed twice, or a process restored from a checkpoint, goes on from
+  one count in both copies. Done when a store's nonces are drawn so that
+  two such copies cannot share one (a per-open subkey wrapped under the
+  store's key, or a generation the platform gives, such as vmgenid), and
+  a test resumes one state twice.
+- [ ] **A form builder under a cipher out of the foreground's cores.**
+  Under a cipher the form builder runs in the normal scheduling class: it
+  holds the cache from its first read to its last, and a thread of the
+  idle class, which runs only when nothing else wants its core, held the
+  evictor while the cache filled to several times its budget. A hold
+  scoped to the builder's files did not cure it: whatever state the
+  starved builder shares with the evictor waits on it in turn, a chunk it
+  left mid-fill first. Beside the builds, `supdb-cipher`'s scan after the
+  ten-percent burst, ycsb-D and ycsb-E lean slower for it
+  (`release/findings/cipher-bound.md`). Wanted: the build's reads and
+  fills through the cache on a thread of the normal class, handing each
+  page's records over as plain bytes to an encoder in the idle class that
+  takes no hold, no fill, no lock of the pager's and no view of the
+  cache, its output handed to the store by the normal thread. Done when
+  those three cells pair at or above `1701c3f`'s under a cipher in two
+  sittings, with the compact form's cache test in `tests/cipher.rs`
+  green beside four busy loops and the idle-class check on a hold in
+  place.
 - [ ] **The page layer.** The cipher runs through the engine as an envelope
   a file, a memory file while it is written and a sealed record in the log,
   so a run's double write, an envelope written after its segment, a form
@@ -168,9 +213,35 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   merge under a cipher costs 342 ms of CPU to the plain store's 196. Done
   when it is ahead in every rep in both orders, there and at five million
   keys under 640 MiB.
+- [ ] **The shared table's copies under mixed key and value lengths.**
+  Since the sequence lock's copies became atomic on both sides
+  (`racy_copy_out`, `racy_copy_in`), a lean read of the shared table reads
+  slower than at `1701c3f` where keys and values vary in length, and not in
+  the suite's shape, whose values all lie at one alignment and length
+  (`bench/examples/shared_shapes.rs`).
+  Two mechanisms fit and neither is separated: the cut's branches on the
+  address and the length, and the caller's wide loads of a copy stored in
+  pieces, which cannot be forwarded. Wanted: the two separated on a host
+  with counters, then the copy's shape chosen by it, a byte-wise atomic
+  copy in assembly or whole aligned words where the bytes beside a value
+  are the table's own and shown to race nothing. Done when the mixed shape
+  pairs at or above `1701c3f`'s in two sittings and `sh scripts/check.sh
+  tsan` is clean.
 
 ## Low priority
 
+- [ ] **A failed sync of a store in one file's table is looked at again.**
+  After the segment work's sync of the data file through the table's
+  description fails, its look does not ask again until something new
+  rides or syncs, so a file that rode stays unlisted until then: rebuilt
+  at the next open, not lost. Done when a failed table sync is followed
+  by another within `ONE_RIDE_WAIT`, held to by
+  `tests/onefile.rs::a_failed_sync_of_the_tables_description_lists_nothing_it_was_for`
+  reading the listing after it.
+- [ ] **The browser's reader says whether it verified a file's blocks.**
+  `Blob::block_checksums` has no export in the wasm module (`web/README.md`).
+  Done when the module answers it and `web/` tests a file written without
+  checksums.
 - [ ] **The first scan after a burst.** It waits for the upkeep thread's
   pass in flight and settles what the thread trailed by, and a merge the
   idle plan starts can run beside it. Done when that scan costs what the

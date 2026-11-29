@@ -311,15 +311,15 @@ fn nothing_is_built_lent_or_kept_while_a_shared_table_stands() {
     stood_down("stood-down", options());
 }
 
-/// The same with a builder started ahead at every publish
-/// (`Options::build_ahead_on_publish`), which reads the state's tables on
-/// a thread of its own: none is started over a shared table.
+/// The same with a builder started ahead at a state's first scan
+/// (`Options::ahead_in_core_scans_div` at zero), which reads the state's
+/// tables on a thread of its own: none is started over a shared table.
 #[test]
 fn no_builder_is_started_ahead_over_a_shared_table() {
     stood_down(
         "stood-down-ahead",
         Options {
-            build_ahead_on_publish: true,
+            ahead_in_core_scans_div: 0,
             scan_cache_ahead_min_blocks: 0,
             forms_settle_backlog_pct: 0,
             commit_forms: true,
@@ -334,18 +334,20 @@ fn stood_down(name: &str, o: Options) {
     // Under the stride switch the compact form is forced, a store read out
     // of core, where no builder is started ahead at all: the variant is
     // then the test above.
-    let ahead = o.build_ahead_on_publish && !common::stride_switch();
+    let ahead = o.ahead_in_core_scans_div == 0 && !common::stride_switch();
     let (d, mut db, mut model) = loaded(name, o);
     if ahead {
-        // A publish beside a handle the forms are for starts one, in the
-        // store as it opens.
+        // A seal beside a handle the forms are for, and the first scan of
+        // the state it publishes starts one, in the store as it opens.
         let h = db.reader().unwrap();
         db.seal().unwrap();
+        db.settle().unwrap();
+        db.scan(b"", 1, kv(&mut |_, _| {})).unwrap();
         db.settle().unwrap();
         drop(h);
         assert!(
             db.forms_events()[2] > 0,
-            "a seal of the loaded store started no builder: the test has none to see stood down"
+            "a scan of the sealed store started no builder: the test has none to see stood down"
         );
         db.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
         for i in (0..3000).step_by(11) {
@@ -1387,34 +1389,12 @@ fn a_run_begun_after_a_shared_table_is_not_served_without_it() {
 
 /// The option acts only where nothing keeps a copy of a live table's
 /// values that a handle's write would have to reach, and never beside the
-/// option that shares every table: a store with the snapshot keeper, the
-/// kept snapshot runs or the hand-off of a live table refuses a handle's
-/// write as it did, and a store opened to share every table goes on
-/// sharing it with no handle writing.
+/// option that shares every table: a store with the hand-off of a live
+/// table refuses a handle's write as it did, and a store opened to share
+/// every table goes on sharing it with no handle writing.
 #[test]
 fn the_option_stands_down_beside_what_it_cannot_share_under() {
     for (name, o) in [
-        (
-            "keeper",
-            Options {
-                snapshot_keeper: true,
-                ..options()
-            },
-        ),
-        (
-            "runs",
-            Options {
-                snapshot_runs: true,
-                ..options()
-            },
-        ),
-        (
-            "kept",
-            Options {
-                forms_off_snapshot_kept: true,
-                ..options()
-            },
-        ),
         (
             "shape",
             Options {
@@ -1605,22 +1585,16 @@ fn a_claim_to_write_is_refused_where_no_handle_may_write() {
 }
 
 /// The table the writer installs for its handles is made whole before it
-/// is published (`Options::shared_populates`): its arena to its cap and
-/// its slab, counted in bytes, at a claim and at a commit that finds a
-/// handle asking alike. A table a freeze makes for the handles is not, and
-/// with the option off none is. The writes land and read back either way.
+/// is published: its arena to its cap and its slab, counted in bytes, at a
+/// claim and at a commit that finds a handle asking alike. A table a
+/// freeze makes for the handles is not. The writes land and read back.
 #[test]
 fn the_table_installed_for_the_handles_is_made_whole() {
     let _w = Watchdog::arm("a table made whole waited a minute");
     let cap = 6usize << 20;
-    for (name, populates, claimed) in [
-        ("whole-claim", true, true),
-        ("whole-asked", true, false),
-        ("whole-off", false, true),
-    ] {
+    for (name, claimed) in [("whole-claim", true), ("whole-asked", false)] {
         let o = Options {
             shared_table_bytes: cap,
-            shared_populates: populates,
             ..options()
         };
         let (d, mut db, mut model) = loaded(name, o);
@@ -1635,14 +1609,10 @@ fn the_table_installed_for_the_handles_is_made_whole() {
         };
         assert!(db.live_shared(), "{name}");
         let made = db.share_populated();
-        if populates {
-            assert!(
-                made >= cap as u64,
-                "{name}: the table's arena to its cap, {made} bytes"
-            );
-        } else {
-            assert_eq!(made, 0, "{name}: made as it is written");
-        }
+        assert!(
+            made >= cap as u64,
+            "{name}: the table's arena to its cap, {made} bytes"
+        );
         // Values enough to fill the table, so that a put is refused and
         // the commit after it freezes the table under a fresh one.
         let big = vec![0x5Au8; 64 << 10];
@@ -1673,41 +1643,39 @@ fn the_table_installed_for_the_handles_is_made_whole() {
 /// whole is laid past the blocks made ahead, each of which is a block's
 /// bytes: it reads back whole, beside the keys written before it and
 /// after, through the freeze its range ends the table's room with, the
-/// flush and a reopen. The same with the table made as it is written.
+/// flush and a reopen.
 #[test]
 fn a_value_over_an_arena_block_lands_whole_in_a_table_made_ahead() {
     let _w = Watchdog::arm("a value over a block waited a minute");
-    for (name, populates) in [("over-block-whole", true), ("over-block-bare", false)] {
-        let o = Options {
-            shared_table_bytes: 6 << 20,
-            shared_populates: populates,
-            ..options()
-        };
-        let (d, mut db, mut model) = loaded(name, o.clone());
-        let w = db.writer().unwrap();
-        for i in 0..200 {
-            let (k, v) = (key(i * 2 + 1), format!("before-{i}").into_bytes());
-            write(&mut db, || w.put(&k, &v));
-            model.insert(k, v);
-        }
-        let big: Vec<u8> = (0..(5usize << 20)).map(|i| (i % 251) as u8).collect();
-        let k = b"key-over-a-block".to_vec();
-        write(&mut db, || w.put(&k, &big));
-        model.insert(k, big);
-        for i in 200..400 {
-            let (k, v) = (key(i * 2 + 1), format!("after-{i}").into_bytes());
-            write(&mut db, || w.put(&k, &v));
-            model.insert(k, v);
-        }
-        hold(&db, &model, name);
-        drop(w);
-        db.flush().unwrap();
-        db.settle().unwrap();
-        hold(&db, &model, name);
-        drop(db);
-        let db = Db::open(&d, o).unwrap();
-        hold(&db, &model, name);
-        drop(db);
-        let _ = std::fs::remove_dir_all(&d);
+    let name = "over-block-whole";
+    let o = Options {
+        shared_table_bytes: 6 << 20,
+        ..options()
+    };
+    let (d, mut db, mut model) = loaded(name, o.clone());
+    let w = db.writer().unwrap();
+    for i in 0..200 {
+        let (k, v) = (key(i * 2 + 1), format!("before-{i}").into_bytes());
+        write(&mut db, || w.put(&k, &v));
+        model.insert(k, v);
     }
+    let big: Vec<u8> = (0..(5usize << 20)).map(|i| (i % 251) as u8).collect();
+    let k = b"key-over-a-block".to_vec();
+    write(&mut db, || w.put(&k, &big));
+    model.insert(k, big);
+    for i in 200..400 {
+        let (k, v) = (key(i * 2 + 1), format!("after-{i}").into_bytes());
+        write(&mut db, || w.put(&k, &v));
+        model.insert(k, v);
+    }
+    hold(&db, &model, name);
+    drop(w);
+    db.flush().unwrap();
+    db.settle().unwrap();
+    hold(&db, &model, name);
+    drop(db);
+    let db = Db::open(&d, o).unwrap();
+    hold(&db, &model, name);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }

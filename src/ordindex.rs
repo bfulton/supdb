@@ -283,7 +283,7 @@ impl Builder {
     }
 
     /// `new`, its copies of the keys the engine's own mappings once they
-    /// are large where `mapped` (`Options::jobs_mapped`).
+    /// are large where `mapped`, as a store's jobs have them.
     pub(crate) fn new_in(mapped: impl Into<crate::db::blocks::Maps>) -> Builder {
         let mapped = mapped.into();
         Builder {
@@ -345,7 +345,7 @@ impl Builder {
 /// prefix is theirs alone, the keys being sorted -- it writes each key's
 /// head as the key is pushed and keeps no key. A direct run's close walks
 /// its table's keys once for the segment's trailer and tells the composer
-/// each (`Options::direct_derive_keys`), so the builder's copy of the keys
+/// each, so the builder's copy of the keys
 /// is never made.
 pub struct Composer {
     out: Vec<u8>,
@@ -1320,7 +1320,7 @@ impl OrdIndex {
     /// asked for and before any is read, so a caller can ask for what it
     /// will read next by the window alone: the partition's directory
     /// words for those ranks, a fill that otherwise waits behind the
-    /// heads' (`Options::seek_prefetch_dir`). A query outside the common
+    /// heads' (the engine's scan seek). A query outside the common
     /// prefix is answered from the prefix with no window and no call;
     /// so is an empty index.
     pub fn seek_exact_hint<'a>(

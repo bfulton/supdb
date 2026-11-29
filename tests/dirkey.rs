@@ -18,6 +18,8 @@
 
 use std::path::{Path, PathBuf};
 use supdb::dirkey::{self, DirKey, DirState};
+#[cfg(target_os = "linux")]
+use supdb::SyncPolicy;
 use supdb::{Db, Encryption, Options};
 
 mod common;
@@ -429,4 +431,65 @@ fn a_store_kept_one_way_is_refused_the_other() {
         assert_eq!(names(&inner), before, "{what}");
     }
     holds(&Db::open(&inner, sealed()).unwrap(), n);
+}
+
+/// A store under a key left as a crash leaves it -- under `Always`, and
+/// under a policy that syncs only at a `sync`, after one -- with a seal in
+/// flight between its publish and its fsync, and the commits after the
+/// last flush in its log alone: it reopens under its key with every commit
+/// it acknowledged, and commits and flushes again.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs a filesystem that can encrypt: scripts/check.sh fscrypt"]
+fn a_store_under_a_key_left_by_a_crash_reopens_with_every_acknowledged_commit() {
+    for (tag, sync) in [
+        ("always", SyncPolicy::Always),
+        ("buffered", SyncPolicy::EveryN(u32::MAX)),
+    ] {
+        let (dir, key) = (on_the_filesystem(&format!("crash-{tag}")), key(14));
+        let opts = Options {
+            sync,
+            ..under(&key)
+        };
+        let n = 6_000;
+        let mut db = Db::create(&dir, opts.clone()).expect("a store under a key");
+        fill(&mut db, n);
+        // A seal held between its publish and its fsync, and commits after
+        // it in the log alone.
+        db.hold_seal_durable(true);
+        for i in (0..n).step_by(5) {
+            db.put(&k(i), &v(i, 2));
+            if i % 1000 == 0 {
+                db.commit().unwrap();
+            }
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        for i in (1..n).step_by(5) {
+            db.put(&k(i), &v(i, 2));
+        }
+        db.commit().unwrap();
+        if sync != SyncPolicy::Always {
+            db.sync().unwrap();
+        }
+        assert!(db.in_flight().0, "{tag}: the premise, a seal in flight");
+        db.crash();
+        let mut db = Db::open(&dir, under(&key)).expect("the crash reopens under its key");
+        for i in 0..n {
+            let mut got: Vec<Vec<u8>> = Vec::new();
+            db.read_all(&k(i), vf(&mut |x| got.push(x.to_vec())))
+                .unwrap();
+            let want = if i % 5 <= 1 {
+                v(i, 2)
+            } else {
+                v(i, u32::from((n - 1 - i).is_multiple_of(3)))
+            };
+            assert_eq!(got, [want], "{tag}: key {i}");
+        }
+        db.put(&k(0), &v(0, 3));
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
