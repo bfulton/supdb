@@ -293,7 +293,7 @@ the kernel's count after it ... and repeated where it fell short").
 
 ## The rule, in the engine
 
-`vault::File::drop_held(at, len, skip)` (`3d25ef2c`… see `99d15d7d`): the
+`vault::File::drop_held(at, len, skip)` (`99d15d7d`): the
 range's writeback waited for and its error answered (`written_back`), the
 drop asked (`drop_range`), the range's pages then counted by `mincore`
 over a fresh read-only mapping (`File::cached_pages`, which faults nothing
