@@ -2184,7 +2184,7 @@ fn a_conditional_write_meets_a_closed_table_as_a_full_one() {
 /// of it has one value (`Options::seal_lays_runs`), as the one writer's
 /// does, and writes the files the record at a time does, byte for byte:
 /// two stores, the lay on and off, each sealing a shared table the
-/// writer's flush froze and one a scan closed and settled, sealed by the
+/// writer's seal froze and one a scan closed and settled, sealed by the
 /// writer's next write, every key of each a handle's append of a fresh
 /// key. A handle's put is a tombstone and a value in the table, since the
 /// table cannot know what is below it, so its pieces are the record at a
@@ -2200,10 +2200,8 @@ fn a_shared_tables_seal_lays_the_record_at_a_times_bytes() {
         let d = scratch(if lays { "lays" } else { "lays-off" });
         let o = Options {
             seal_lays_runs: lays,
-            // Every seal builds the copy the lay reads, and no merge
-            // rewrites what the seals wrote before the files are read.
+            // Every seal builds the copy the lay reads.
             seal_snapshot_far: true,
-            l0_trigger: usize::MAX,
             ..common::files(options())
         };
         let mut db = Db::create(&d, o).unwrap();
@@ -2217,7 +2215,22 @@ fn a_shared_tables_seal_lays_the_record_at_a_times_bytes() {
         db.flush().unwrap();
         db.settle().unwrap();
         let before = db.seal_waits().seal_laid;
-        // A table the writer's flush freezes: the handle gone, the seal
+        // No merge reads a piece until the files are read: a shared
+        // table's piece is merged once it lands, and a merge's output is
+        // the threads' timing as much as the seals' (`hold_merge_start`).
+        // So the seals are asked by `seal`, whose landing is waited for
+        // by its frozen table leaving the state, where a flush would join
+        // the merge held.
+        db.hold_merge_start(true);
+        let landed = |db: &mut Db| {
+            let t = std::time::Instant::now();
+            while db.frozen_tables() > 0 {
+                assert!(t.elapsed().as_secs() < 30, "a seal never landed");
+                db.commit().unwrap();
+                std::thread::yield_now();
+            }
+        };
+        // A table the writer's seal freezes: the handle gone, the seal
         // makes the next table the writer's.
         let r = db.reader().unwrap();
         for i in 0..500 {
@@ -2227,9 +2240,9 @@ fn a_shared_tables_seal_lays_the_record_at_a_times_bytes() {
         }
         assert!(db.live_shared(), "lays {lays}: the handle's table");
         drop(r);
-        db.flush().unwrap();
-        db.settle().unwrap();
-        assert!(!db.live_shared(), "lays {lays}: the flush left the table");
+        db.seal().unwrap();
+        landed(&mut db);
+        assert!(!db.live_shared(), "lays {lays}: the seal left the table");
         let frozen = db.seal_waits().seal_laid;
         // A table a scan closes and settles, sealed by the writer's next
         // write: the handle alive and idle through the scans.
@@ -2249,12 +2262,8 @@ fn a_shared_tables_seal_lays_the_record_at_a_times_bytes() {
         model.insert(k, v);
         db.commit().unwrap();
         assert!(!db.live_shared(), "lays {lays}: the write sealed the table");
-        db.flush().unwrap();
-        db.settle().unwrap();
+        landed(&mut db);
         laid.push((before, frozen, db.seal_waits().seal_laid));
-        hold(&db, &model, "sealed");
-        drop((r, s));
-        drop(db);
         let mut m = BTreeMap::new();
         for e in std::fs::read_dir(&d).unwrap() {
             let p = e.unwrap().path();
@@ -2264,6 +2273,11 @@ fn a_shared_tables_seal_lays_the_record_at_a_times_bytes() {
             }
         }
         files.push(m);
+        db.hold_merge_start(false);
+        db.settle().unwrap();
+        hold(&db, &model, "sealed");
+        drop((r, s));
+        drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
     let (b, f, a) = laid[0];
