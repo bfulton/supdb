@@ -62596,6 +62596,12 @@ struct Maint {
     /// (`write_slot`) and every move of `slot` follows such a write; a
     /// publish before that sync writes the same slot, over it.
     slot_sync_due: Option<vault::File>,
+    /// Whether the newest slot written is not known durable: written and
+    /// its fdatasync owed (`slot_sync_due`), failed, or not reached. Set at
+    /// every slot's write and cleared where `slot` lands, so that a merge
+    /// starts only over inputs a slot on the device names
+    /// (`inputs_named_durable`).
+    slot_unsynced: bool,
     /// The partition merges in flight, oldest first, at most
     /// `Options::merge_parallel` of them and over disjoint inputs and
     /// ranges. Each one's inputs stay live and readable until the manifest
@@ -63587,6 +63593,7 @@ impl Maint {
             pending: Vec::new(),
             sync_helper: None,
             slot_sync_due: None,
+            slot_unsynced: false,
             retiring_wals,
             needs_log,
             retiring_tmps: Vec::new(),
@@ -64085,6 +64092,7 @@ impl Maint {
             // retires.
             self.sync_helper.as_ref().expect("started above").wait()?;
             self.slot.landed(to);
+            self.slot_unsynced = false;
             self.slot_synced(to, self.manifest_seq);
             self.pending = names.to_vec();
             self.shared
@@ -65380,12 +65388,14 @@ impl Maint {
     /// (`MERGE_NOTE_MAGIC`); with the inputs named durable first, no crash
     /// leaves a merge's output past its slot, and the open holds one there
     /// to its last key (`Db::unnamed_refusals`). The owed slot's sync here
-    /// is no drain's answer's and waits at no test's hold of it.
+    /// is no drain's answer's and waits at no test's hold of it; a slot
+    /// whose sync failed, or was never reached, is written again, whole,
+    /// and synced, as the next publish would.
     fn inputs_named_durable(&mut self) -> Result<()> {
         if self.slot_sync_due.is_some() {
             self.sync_owed_slot_held(false)?;
         }
-        if self.pending_on() && !self.pending.is_empty() {
+        if self.slot_unsynced || (self.pending_on() && !self.pending.is_empty()) {
             self.publish()?;
         }
         Ok(())
@@ -65412,6 +65422,7 @@ impl Maint {
             // write, of the sequence last written (`slot_sync_due`).
             let slot = self.slot.next();
             self.slot.landed(slot);
+            self.slot_unsynced = false;
             self.slot_synced(slot, self.manifest_seq);
             self.retire_covered();
         }
@@ -65438,6 +65449,7 @@ impl Maint {
             && self.slot_sync_due.is_some()
             && self.shared.tear_slot.swap(false, AtomicOrdering::AcqRel);
         let owed = self.slot_sync_due.take().is_some();
+        self.slot_unsynced = true;
         if owed && self.shared.seal_hold.load(AtomicOrdering::Relaxed) & SEAL_HOLD_OWED_SLOT != 0 {
             // A test's: the slot it counted owed is owed no longer.
             let _ = self.shared.owed_slots_held.try_update(
@@ -65642,6 +65654,7 @@ impl Maint {
             let (f, owed) = self.write_slot(to, self.covered_seq, &live, &[])?;
             self.sync_slot(&f)?;
             self.slot.landed(to);
+            self.slot_unsynced = false;
             self.slot_synced(to, self.manifest_seq);
             self.shared
                 .manifest_seq

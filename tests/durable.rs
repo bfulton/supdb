@@ -10007,6 +10007,69 @@ fn a_merge_over_a_run_starts_only_once_a_slot_on_the_device_names_the_run() {
     let _ = std::fs::remove_dir_all(&c);
 }
 
+/// The drain's owed slot, synced at the merge's start, fails its
+/// fdatasync: the flush answers it, and the merge does not start. The slot
+/// was never known durable, so the next merge's start writes it again,
+/// whole, and syncs it before the merge takes the run's piece -- not the
+/// merge starting over a piece only a slot of failed sync names, whose
+/// landing would write that slot's place and leave the birth slot before
+/// it. With the merge's landing slot damaged the open falls back to a slot
+/// that names the run's piece, which the merge removed, and refuses by
+/// that name.
+#[test]
+fn a_merge_after_a_failed_owed_slot_sync_starts_once_a_slot_is_on_the_device() {
+    let d = dir("oo-merge-failsync");
+    let c = dir("oo-merge-failsync-kill");
+    let opts = Options {
+        promote: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let mut model = BTreeMap::new();
+    for k in 0..2000u32 {
+        db.append(key(k).as_bytes(), b"acked");
+        model.insert(key(k).into_bytes(), vec![b"acked".to_vec()]);
+    }
+    db.commit().unwrap();
+    db.fail_next_slot_sync();
+    let failed = db.flush();
+    assert!(
+        failed.as_ref().is_err_and(|e| e
+            .to_string()
+            .contains("a test failed this manifest slot's fdatasync")),
+        "premise: the owed slot's sync failed at the merge's start: {failed:?}"
+    );
+    assert!(
+        oo_merge_ends(&d).is_empty(),
+        "premise: no merge started over the failed slot: {:?}",
+        seg_names(&d)
+    );
+    db.flush().unwrap();
+    db.close().unwrap();
+    copy_closed(&d, &c);
+    let ends = oo_merge_ends(&c);
+    assert!(!ends.is_empty(), "premise: the second flush merged the run");
+    let [newest, older] = oo_by_age(&c);
+    let (covered, names) = oo_names(&std::fs::read(&older).unwrap());
+    assert!(
+        ends.iter().all(|(_, e)| *e <= covered),
+        "no merge's output stands past the slot before its landing, covering {covered}: {ends:?}"
+    );
+    assert!(
+        names.iter().any(|(n, _)| !c.join(n).exists()),
+        "the slot before names the run's piece, which the merge removed: {names:?}"
+    );
+    let saved = std::fs::read(&newest).unwrap();
+    oo_damage(&newest);
+    oo_refused(&c, &opts, OO_GONE, "merge after a failed owed sync");
+    std::fs::write(&newest, &saved).unwrap();
+    let db = Db::open(&c, opts).expect("the store with its slot put back opens");
+    oo_holds(&db, &model, "merge after a failed owed sync, repaired");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&c);
+}
+
 /// The crash window of a merge over a run: the flush's drain leaves its
 /// merge to the background (`Options::partition_on_flush` off), the
 /// merge's outputs are written and renamed into place and its landing
