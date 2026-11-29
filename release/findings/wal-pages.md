@@ -159,6 +159,44 @@ header in page 0, not a page header. A rotation's crash windows (the new
 name before its barrier, a recycled header not yet landed) are case d's
 and the rows above: a name lost takes the file and its headers whole.
 
+**Whether the headers make the kinds redundant** (Bright's question, for
+the store in one file, whose log has no files of its own to carry a kind
+byte in). A kind says, of the boundary at a file's start, whether a gap
+there is the log's end (loose) or damage (chained). A header says, of
+every commit below its `H`, that a gap there is damage. The two agree at
+a rotation: a file begun chained begins with page 0 naming everything the
+file before it was handed, all of it synced, so a gap at the boundary is
+below `H` and refused; a file begun loose begins with page 0 naming the
+last sync's sequence, at most the start of what the cut can take, so the
+gap is above `H` and read as the end. Where they part is the first sync
+after a loose rotation: `sync_wal` syncs the loose files and runs, then
+rewrites the kind to chained before it syncs the live file, so from that
+sync a gap at the boundary is refused; a header says so only once one is
+laid after the sync -- the next page begun, or, raised at each append,
+the next commit's -- and until then damage to the loose file's synced
+tail reads as the log's end, a hole outside the contract above, since it
+is not in the last page written.
+
+The kinds can go under either design if `chain` writes a header in their
+place: at the point `chain` writes the kind byte now -- after the loose
+files and runs are synced, before the live file is -- the live file's
+current page's header is rewritten to name what those syncs covered (the
+sequence the live file began at, or the run's end), which is true then
+whatever the live file's own sync does. That is one write a loose
+rotation, at its first sync, under either design, beside the plain
+rotation's none. For this `H` has to count a run's commits once a sync
+has covered the run (`sync_wal` syncs the loose runs; the run in progress
+is `sync_run`'s, and stays out of `H` until it closes), where the
+prototype counts the log's frames alone. Without that rewrite, the kinds
+stay for both designs.
+
+The test that holds it: the cut matrix with damage instead of a cut. A
+loose rotation, a sync, nothing after it; a byte of the loose file's
+synced tail changed; the open refuses, under each design. Its mutant is
+the rewrite at `chain` taken away, which reads the damage as the log's
+end and opens. And the honest matrix across loose rotations and closed
+runs, unchanged, every state opening.
+
 ### d. Recycled and pre-written files; the old format never recycled
 
 - **Pre-written** (`prefill`, `extend_to`, a write's pad to its page's
