@@ -106,6 +106,18 @@ in the count: `Maint::z_tick` (one compare a step, a `z_repick` at a
 generation change, which returns at once unless the pick is the raw
 tails); no read path.
 
+**A first gate on `5f903e4b` was red** in `stride` by one lib test,
+`db::finish_coding::a_finish_build_records_the_coding_the_builds_ahead_record_for_its_plan`:
+the tick's repick took the finish builds' records in
+(`z_take_finish_codings`) at the store's first step, which nothing at a
+tick did before, and the test, which reads that record after its build,
+found it gone where the first step came after the build. `927cdba9` asks
+the repick at the tick only under a raw-tail pick, the one case it can
+change. Forced by `late-first-step-probe.diff` (the first step held
+500 ms, the test's read 1.5 s, `PROBE_LATE_FIRST_STEP=1`): red 4 of 4 with
+`b0dc7699`'s tick, green 4 of 4 with `927cdba9`'s, plain and under
+`SUPDB_TEST_STRIDE=1`; item 2's probe stays green 4 of 4.
+
 Whether this is the hunt's "I5": not confirmed. `git log --all -S I5`
 finds the name only in hand-off text, which assigns "what I5 was" to the
 db-flakes session; hunt 1's row for this test carries no I-number.
@@ -240,6 +252,6 @@ a drop, and the sum does not tell them apart:
   of the seven files whole.
 
 The test's message now gives each file's pages beside the sum and the
-list it dropped (`a0b1c2d`... see the commit after this file), so the
+list it dropped (`8f443655`), so the
 next failure names which. Next: that message, or a slower device
 (a `dm-delay` target) under the probe.
