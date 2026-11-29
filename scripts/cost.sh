@@ -117,7 +117,7 @@ probe() { # name -> "ops|toggle|binary|args"; the toggle one argument, spaces an
     commit_durable) echo "100000|$WB|load_only|supdb 100000 1" ;;
     commit_buffered) echo "100000|$WB|load_only|supdb-ingest 100000 1" ;;
     work) echo "300000||work_probe|100000 whole" ;;
-    merge) echo "200000||merge_walk|100000 4 1" ;;
+    merge) echo "100000||merge_walk|100000 4 1" ;;
     land) echo "100000|land_probe::rounds|land_probe|50000 8 4" ;;
     seal) echo "100000|seal_probe::seal|seal_probe|25000 4" ;;
     scan_at) echo "1000|scan_at_probe::scans|scan_at_probe|100000 1000 100" ;;

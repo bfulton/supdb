@@ -1394,43 +1394,6 @@ pub struct Options {
     /// order (the default) rather than by collecting, sorting and probing
     /// them. The probe path is kept as the comparison arm.
     pub cursor_merge: bool,
-    /// A merge's first pass -- every distinct key once, in order, for the
-    /// slices it cuts -- reads each input's keys off its ordered index's
-    /// heads where a head is a whole key (`OrdIndex::whole_key_at`), eight
-    /// bytes a key, and off the records only for an input whose keys are
-    /// not one length. Off, both passes read the records, the first for
-    /// the keys and the second for the values, so a merge streamed its
-    /// inputs through the page cache twice: 5.2 GB for a store of 1.3
-    /// rewritten whole at ten million keys under 1.25 GiB, while the scans
-    /// of the full-rewrite lag point faulted beside it.
-    /// `supdb-mergerecordkeys` and `supdb-ingestmergerecordkeys` read as
-    /// before.
-    pub merge_keys_by_heads: bool,
-    /// A merge's walks keep each input's key at its rank across the steps
-    /// it does not advance in (`merge_ranks`, `merge_keys`), and read an
-    /// input's next key only when a step advances it. Off, every input's
-    /// key was read again at every step: a merge of a partition and
-    /// fourteen pieces read fifteen keys an output key where two inputs
-    /// advance, in both passes. The output is the same key for key. The
-    /// arms `supdb-mergewalkrescan` and `supdb-ingestmergewalkrescan`
-    /// read every input at every step.
-    #[doc(hidden)]
-    pub merge_walk_cached: bool,
-    /// A merge verifies each input's key section against its checksum row
-    /// again as it opens the input, reading the whole section in one
-    /// sequential pass. REFUTED off: the open was a third of a merge's
-    /// wall in the full-rewrite lag pass at ten million keys under
-    /// 1.25 GiB, 150-170 ms with two hundred major faults, and a merge
-    /// that skipped it under the store's trust -- the row verified at the
-    /// store's open, a segment this process wrote taken unverified at its
-    /// landing -- took the same faults in its value pass instead and no
-    /// less wall: the section holds the records whose values are inline,
-    /// every record of the suite's shape, so the verification was the
-    /// merge's one sequential read of its inputs and the value pass after
-    /// it ran from the cache. The arms `supdb-mergenoverify` and
-    /// `supdb-ingestmergenoverify` skip it.
-    #[doc(hidden)]
-    pub merge_verifies_inputs: bool,
     /// REFUTED: the store's open fixes glibc's mmap threshold for the
     /// process at this many bytes (`mallopt(M_MMAP_THRESHOLD)`), where
     /// zero leaves the process's policy alone. The threshold starts at
@@ -4557,9 +4520,6 @@ impl Default for Options {
             compact: true,
             partition_on_flush: true,
             cursor_merge: true,
-            merge_keys_by_heads: true,
-            merge_walk_cached: true,
-            merge_verifies_inputs: true,
             malloc_mmap_threshold: 0,
             merge_read_ahead: 0,
             merge_read_ahead_cipher: MERGE_AHEAD_WINDOW,
@@ -18599,10 +18559,7 @@ struct MergePlan {
     sync_every: usize,
     inline_max: usize,
     ord_durable: bool,
-    /// The first pass's keys off the inputs' heads where they can be
-    /// (`Options::merge_keys_by_heads`), and where the inputs' sources are
-    /// counted (`Shared::merge_head_inputs`).
-    heads: bool,
+    /// Where the inputs' sources are counted (`Shared::merge_head_inputs`).
     counts: Option<std::sync::Arc<Shared>>,
     /// The window the second pass asks ahead of its walk of each input
     /// (`Options::merge_read_ahead`); zero asks nothing.
@@ -18610,12 +18567,6 @@ struct MergePlan {
     /// The window split by the inputs' shares and the directories asked
     /// (`Options::merge_ahead_shares`).
     ahead_shares: bool,
-    /// Each input's key kept across the steps it does not advance in
-    /// (`Options::merge_walk_cached`).
-    walk_cached: bool,
-    /// Each input's key section verified against its checksum row again
-    /// as the merge opens it (`Options::merge_verifies_inputs`).
-    verify_inputs: bool,
     /// The builds at each output's finish (`Options::zpages_build_at_finish`).
     zfinish: Option<std::sync::Arc<ZFinish>>,
 }
@@ -19131,11 +19082,10 @@ impl<'a> Slicer<'a> {
 /// Inputs are ordered oldest to newest, so draining those cursors in the
 /// order given returns a key's values in append order -- the order the probe
 /// path got by asking each input in turn. Each input's key section is read
-/// forwards, once, and nothing is hashed. With `cached`
-/// (`Options::merge_walk_cached`) each input's key at its rank is read once
-/// a rank and kept across the steps it does not advance in; without, every
-/// input's key is read again at every step, an input count's reads a key
-/// where the inputs a step advanced need one each.
+/// forwards, once, and nothing is hashed. Each input's key at its rank is
+/// read once a rank and kept across the steps it does not advance in: read
+/// again at every step, a merge of a partition and fourteen pieces read
+/// fifteen keys an output key where two inputs advance.
 ///
 /// `rest` is the merge's hold on a cache its inputs are read through
 /// (`MergeRest`; `pager::Hold`, for a store under a cipher): every
@@ -19144,7 +19094,6 @@ impl<'a> Slicer<'a> {
 /// across a step, each input's key.
 fn merge_ranks<R: MergeRest>(
     blobs: &[&Blob<MmapBytes>],
-    cached: bool,
     rest: R,
     mut f: impl FnMut(&[u8], &[(usize, usize)]) -> Result<()>,
 ) -> Result<()> {
@@ -19167,8 +19116,7 @@ fn merge_ranks<R: MergeRest>(
     let mut steps = 0usize;
     loop {
         steps += 1;
-        let rested = rest.step(steps);
-        if !cached || rested {
+        if rest.step(steps) {
             for (i, c) in cur.iter_mut().enumerate() {
                 *c = key(i, rank[i])?;
             }
@@ -19201,9 +19149,7 @@ fn merge_ranks<R: MergeRest>(
         f(k, &tied)?;
         for &(i, _) in &tied {
             rank[i] += 1;
-            if cached {
-                cur[i] = key(i, rank[i])?;
-            }
+            cur[i] = key(i, rank[i])?;
         }
     }
 }
@@ -19211,18 +19157,16 @@ fn merge_ranks<R: MergeRest>(
 /// `merge_ranks` for a merge's first pass, which wants the keys alone: an
 /// input with an ordered index in `ords` reads each key off its heads
 /// (`OrdIndex::whole_key_at`), eight bytes a key and no record touched,
-/// and an input without reads the record as `merge_ranks` does
-/// (`Options::merge_keys_by_heads`). The keys stand in a buffer an input
-/// each, compared by index, since a borrow of one input's buffer cannot
-/// stand while another's is written; with `cached` a buffer is filled
-/// once a rank, at its input's advance, as `merge_ranks` keeps its keys,
-/// and without, every input's at the head of every step.
+/// and an input without reads the record as `merge_ranks` does. The keys
+/// stand in a buffer an input each, compared by index, since a borrow of
+/// one input's buffer cannot stand while another's is written; a buffer is
+/// filled once a rank, at its input's advance, as `merge_ranks` keeps its
+/// keys.
 /// The buffers are the walk's own, so a rest (`merge_ranks`) has nothing
 /// to ask for again.
 fn merge_keys<R: MergeRest>(
     blobs: &[&Blob<MmapBytes>],
     ords: &[Option<&crate::ordindex::OrdIndex>],
-    cached: bool,
     rest: R,
     mut f: impl FnMut(&[u8], &[(usize, usize)]) -> Result<()>,
 ) -> Result<()> {
@@ -19255,11 +19199,6 @@ fn merge_keys<R: MergeRest>(
     loop {
         steps += 1;
         let _ = rest.step(steps);
-        if !cached {
-            for i in 0..blobs.len() {
-                have[i] = fill(i, rank[i], &mut bufs[i])?;
-            }
-        }
         let mut min: Option<usize> = None;
         tied.clear();
         for i in 0..blobs.len() {
@@ -19288,9 +19227,7 @@ fn merge_keys<R: MergeRest>(
         f(&bufs[m], &tied)?;
         for &(i, _) in &tied {
             rank[i] += 1;
-            if cached {
-                have[i] = fill(i, rank[i], &mut bufs[i])?;
-            }
+            have[i] = fill(i, rank[i], &mut bufs[i])?;
         }
     }
 }
@@ -19601,12 +19538,9 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
         sync_every,
         inline_max,
         ord_durable,
-        heads,
         counts,
-        walk_cached,
         read_ahead,
         ahead_shares,
-        verify_inputs,
         zfinish,
     } = plan;
     let mut steps = MergeSteps::new();
@@ -19617,7 +19551,6 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
         &dir,
         &inputs,
         &opts,
-        verify_inputs,
         read_ahead,
         counts.as_deref(),
         "compact",
@@ -19627,17 +19560,16 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
     steps.step("open");
 
     // The inputs' ordered indexes, for the first pass's keys where a head
-    // is a whole key (`Options::merge_keys_by_heads`): opened beside the
-    // records, the prefix learned off each input's first key as
-    // `Seg::open` learns it. An input whose heads cannot say, or whose
-    // index will not open, reads its keys off the records as before.
+    // is a whole key: opened beside the records, the prefix learned off
+    // each input's first key as `Seg::open` learns it. An input whose
+    // heads cannot say, or whose index will not open, reads its keys off
+    // the records. Both passes read off the records streamed a merge's
+    // inputs through the page cache twice: 5.2 GB for a store of 1.3
+    // rewritten whole at ten million keys under 1.25 GiB.
     let ords_opened: Vec<Option<crate::ordindex::OrdIndex>> = inputs
         .iter()
         .zip(&blobs)
         .map(|(name, b)| {
-            if !heads {
-                return None;
-            }
             let oname = Db::ord_name_for(name)?;
             let mut ord = crate::ordindex::OrdIndex::open(&dir.join(&oname), b.keys()).ok()?;
             ord.learn_prefix(b.key_at(0)?);
@@ -19660,7 +19592,7 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
     // holds only what the slices are taken from (`Slicer`).
     let mut slicer = Slicer::new(fences.as_deref(), parts, max_keys, opts.maps());
     let all: Vec<Vec<u8>> = if cursors {
-        merge_keys(&blobs, &ords, walk_cached, rest, |k, _| {
+        merge_keys(&blobs, &ords, rest, |k, _| {
             slicer.push(k);
             Ok(())
         })?;
@@ -19749,7 +19681,7 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
     // output's range did not have (`Emitter::fresh`).
     let from_partition: Vec<bool> = inputs.iter().map(|n| n.starts_with("par-")).collect();
     if cursors {
-        merge_ranks(&blobs, walk_cached, rest, |k, tied| {
+        merge_ranks(&blobs, rest, |k, tied| {
             let mut start = 0usize;
             let mut live = 0u64;
             for (j, &(i, rank)) in tied.iter().enumerate() {
@@ -19857,11 +19789,6 @@ struct TierPlan {
     sync_every: usize,
     inline_max: usize,
     ord_durable: bool,
-    /// Each input's key kept across the steps it does not advance in
-    /// (`Options::merge_walk_cached`).
-    walk_cached: bool,
-    /// Each input's key section verified again (`MergePlan::verify_inputs`).
-    verify_inputs: bool,
     /// The window the second pass asks ahead of its walk
     /// (`Options::merge_read_ahead`), and where its asks are counted.
     read_ahead: usize,
@@ -19873,26 +19800,21 @@ struct TierPlan {
     zfinish: Option<std::sync::Arc<ZFinish>>,
 }
 
-/// A merge's inputs, each mapped by name for the merge's own walk. With
-/// `verify` each key section is verified against its checksum row as it
-/// opens, which reads the whole section (`Options::merge_verifies_inputs`);
-/// without, the merge holds its inputs to what the store holds them to: a
-/// segment's row is verified when the store opens it, and a segment this
-/// process wrote and synced is taken unverified at its landing
-/// (`Seg::open_landed`).
-/// The merge's inputs opened over their mappings, each open's
-/// verification of its key section asking the kernel `read_ahead` bytes
-/// ahead of its walk (`BlobOptions::read_ahead`) and the asks counted
-/// where `counts` is given: that verification is the merge's one
-/// sequential read of its inputs (`Options::merge_verifies_inputs`,
-/// refuted off, said so), and out of core it faulted one kernel readahead
-/// window a wait behind the readers.
-#[allow(clippy::too_many_arguments)]
+/// A merge's inputs, each mapped by name for the merge's own walk and its
+/// key section verified against its checksum row as it opens, which reads
+/// the whole section. Each open's verification asks the kernel
+/// `read_ahead` bytes ahead of its walk (`BlobOptions::read_ahead`), and
+/// the asks are counted where `counts` is given: that verification is the
+/// merge's one sequential read of its inputs, and out of core it faulted
+/// one kernel readahead window a wait behind the readers. A merge that
+/// skipped it, under the store's trust in what it had verified at its
+/// open, took the same faults in its value pass and no less wall: the
+/// section holds the records whose values are inline, so the value pass
+/// after the verification ran from the cache.
 fn merge_open_inputs<R: MergeRest>(
     dir: &Path,
     inputs: &[String],
     opts: &SegmentOptions,
-    verify: bool,
     read_ahead: usize,
     counts: Option<&Shared>,
     what: &str,
@@ -19904,7 +19826,7 @@ fn merge_open_inputs<R: MergeRest>(
             rest.open_input(&dir.join(name))?,
             crate::blob::BlobOptions {
                 verify_checksums: opts.checksums,
-                verify_index: verify,
+                verify_index: true,
                 read_ahead,
                 ..Default::default()
             },
@@ -19952,8 +19874,6 @@ fn tier_walk<R: MergeRest>(plan: TierPlan, rest: R) -> Result<Vec<String>> {
         sync_every,
         inline_max,
         ord_durable,
-        walk_cached,
-        verify_inputs,
         read_ahead,
         ahead_shares,
         counts,
@@ -19966,7 +19886,6 @@ fn tier_walk<R: MergeRest>(plan: TierPlan, rest: R) -> Result<Vec<String>> {
         &dir,
         &inputs,
         &opts,
-        verify_inputs,
         read_ahead,
         counts.as_deref(),
         "tier",
@@ -19974,7 +19893,7 @@ fn tier_walk<R: MergeRest>(plan: TierPlan, rest: R) -> Result<Vec<String>> {
     )?;
     let blobs: Vec<&Blob<MmapBytes>> = opened.iter().collect();
     let mut total = 0usize;
-    merge_ranks(&blobs, walk_cached, rest, |_, _| {
+    merge_ranks(&blobs, rest, |_, _| {
         total += 1;
         Ok(())
     })?;
@@ -20015,7 +19934,7 @@ fn tier_walk<R: MergeRest>(plan: TierPlan, rest: R) -> Result<Vec<String>> {
         helpers: 0,
     };
     let mut ahead = MergeAhead::new(&blobs, read_ahead, ahead_shares, counts.clone());
-    merge_ranks(&blobs, walk_cached, rest, |k, tied| {
+    merge_ranks(&blobs, rest, |k, tied| {
         let mut start = 0usize;
         let mut live = 0u64;
         let mut tomb = false;
@@ -22621,7 +22540,7 @@ struct Shared {
     scans_merged: AtomicU64,
     /// A merge's inputs by where its first pass read their keys: off the
     /// ordered index's heads, and off the records
-    /// (`Options::merge_keys_by_heads`; `Db::merge_key_sources`).
+    /// (`Db::merge_key_sources`).
     merge_head_inputs: AtomicU64,
     merge_record_inputs: AtomicU64,
     /// The windows a merge's second pass asked the kernel for ahead of
@@ -28316,8 +28235,7 @@ impl Reader {
     }
 
     /// The merges' inputs over the store's life by where the first pass
-    /// read their keys: off the ordered index's heads, and off the records
-    /// (`Options::merge_keys_by_heads`).
+    /// read their keys: off the ordered index's heads, and off the records.
     pub fn merge_key_sources(&self) -> (u64, u64) {
         (
             self.shared.merge_head_inputs.load(AtomicOrdering::Relaxed),
@@ -55366,8 +55284,6 @@ impl Maint {
             sync_every: self.opts.seal_sync_every,
             inline_max: self.opts.inline_bytes,
             ord_durable: self.opts.ord_durable,
-            walk_cached: self.opts.merge_walk_cached,
-            verify_inputs: self.opts.merge_verifies_inputs,
             read_ahead: self.merge_window(),
             ahead_shares: self.opts.merge_ahead_shares,
             counts: Some(self.shared.clone()),
@@ -61603,9 +61519,6 @@ impl Maint {
         let sync_every = self.opts.seal_sync_every;
         let inline_max = self.opts.inline_bytes;
         let ord_durable = self.opts.ord_durable;
-        let heads = self.opts.merge_keys_by_heads;
-        let walk_cached = self.opts.merge_walk_cached;
-        let verify_inputs = self.opts.merge_verifies_inputs;
         let read_ahead = self.merge_window();
         let ahead_shares = self.opts.merge_ahead_shares;
         let zfinish = self.z_finish_plan_repicked();
@@ -61639,12 +61552,9 @@ impl Maint {
                 sync_every,
                 inline_max,
                 ord_durable,
-                heads,
                 counts: Some(held.clone()),
-                walk_cached,
                 read_ahead,
                 ahead_shares,
-                verify_inputs,
                 zfinish,
             });
             // A test's hold before the landing (`Db::hold_merge_landing`),

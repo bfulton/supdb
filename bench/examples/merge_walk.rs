@@ -1,14 +1,13 @@
 //! One merge of a partition and the pieces over it, priced by its own
 //! account (`SUPDB_MERGE_TRACE`'s `mergejob` line: the job's wall, its
-//! thread's CPU and its major faults by pass) under each shape of the
-//! merge's walk (`Options::merge_walk_cached`), in core and alternated.
+//! thread's CPU and its major faults by pass), in core, once a round.
 //!
 //! The store is built once: `KEYS` keys of the suite's shape into one
 //! partition, then `PIECES` seals, each rewriting a shuffled `1/PIECES` of
 //! the keys -- the full rewrite's shape, every key in the partition and in
-//! one piece. Each trial copies it, opens the copy with the merge trigger
-//! at the pieces' count and the walk under trial, scans once so the
-//! segment work's loop plans the merge, and settles.
+//! one piece. Each round copies it, opens the copy with the merge trigger
+//! at the pieces' count, seals one more piece so its landing plans the
+//! merge, and settles.
 //!
 //! usage: merge_walk [KEYS] [PIECES] [ROUNDS]
 use std::path::{Path, PathBuf};
@@ -19,13 +18,12 @@ fn key(i: u64) -> Vec<u8> {
     format!("{i:016}").into_bytes()
 }
 
-fn opts(pieces: usize, cached: bool) -> Options {
+fn opts(pieces: usize) -> Options {
     Options {
         // One partition of the whole store: a merge of it and its pieces.
         partition_bytes: Some(1 << 30),
         seal_bytes: 1 << 30,
         l0_trigger: pieces,
-        merge_walk_cached: cached,
         // In core, as a store of this size is here: no form file.
         zpages: supdb::ZPages::Off,
         ..Options::default()
@@ -56,7 +54,7 @@ fn main() {
     let _ = std::fs::remove_dir_all(&base);
     {
         // No merge while the pieces are made.
-        let mut o = opts(1000, true);
+        let mut o = opts(1000);
         o.l0_trigger = 1000;
         let mut db = Db::create(&base, o).unwrap();
         let val = vec![b'v'; 100];
@@ -91,29 +89,22 @@ fn main() {
         drop(db);
     }
     for round in 0..rounds {
-        let order = if round % 2 == 0 {
-            [true, false]
-        } else {
-            [false, true]
-        };
-        for cached in order {
-            copy_dir(&base, &trial);
-            let mut db = Db::open(&trial, opts(pieces, cached)).unwrap();
-            let before = db.levels();
-            let t = Instant::now();
-            // One more piece: its landing finds the trigger's count and
-            // plans the merge, which the settle joins.
-            db.append(&key(keys), b"x");
-            db.commit().unwrap();
-            db.seal().unwrap();
-            db.settle().unwrap();
-            println!(
-                "round {round} cached {cached} levels {before:?} -> {:?} scan+settle_ms {:.1}",
-                db.levels(),
-                t.elapsed().as_secs_f64() * 1e3
-            );
-            drop(db);
-        }
+        copy_dir(&base, &trial);
+        let mut db = Db::open(&trial, opts(pieces)).unwrap();
+        let before = db.levels();
+        let t = Instant::now();
+        // One more piece: its landing finds the trigger's count and plans
+        // the merge, which the settle joins.
+        db.append(&key(keys), b"x");
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+        println!(
+            "round {round} levels {before:?} -> {:?} seal+settle_ms {:.1}",
+            db.levels(),
+            t.elapsed().as_secs_f64() * 1e3
+        );
+        drop(db);
     }
     let _ = std::fs::remove_dir_all(&base);
     let _ = std::fs::remove_dir_all(&trial);

@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use supdb::{Db, Options};
 
 mod common;
-use common::{kv, partition_fences, seg_names, vf, without_the_clock};
+use common::{kv, partition_fences, seg_names, vf};
 
 fn scratch(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("supdb-next-fences-{name}-{}", std::process::id()));
@@ -475,203 +475,67 @@ fn a_merge_writes_an_empty_partition_for_a_fence_no_input_key_lies_in() {
 }
 
 /// A merge's first pass reads its inputs' keys off their ordered indexes'
-/// heads where a head is a whole key (`Options::merge_keys_by_heads`), and
-/// off the records otherwise. Two stores fed the same operations, one each
-/// way, merge to the same files byte for byte, the superblock's clock
-/// aside; a store whose keys are of two lengths reads every input's keys
-/// off the records under either, and merges to the same files as its
-/// twin too.
+/// heads where a head is a whole key, and off the records otherwise: a
+/// store whose keys are of one length reads every input's keys off its
+/// heads, and a store whose keys are of two reads every input's off the
+/// records.
 #[test]
 fn a_merges_first_pass_over_the_heads_writes_what_the_records_write() {
     for mixed in [false, true] {
-        let mut dirs = Vec::new();
-        for heads in [true, false] {
-            let d = scratch(&format!("merge-heads-{mixed}-{heads}"));
-            let mut db = Db::create(
-                &d,
-                Options {
-                    seal_bytes: 32 << 10,
-                    partition_bytes: Some(32 << 10),
-                    l0_trigger: 2,
-                    merge_keys_by_heads: heads,
-                    ..common::options()
-                },
-            )
-            .unwrap();
-            // One length of key, so a head is a whole key; or two, with a
-            // third of them a suffix longer, so the heads cannot say.
-            let key = |k: u32| {
-                if mixed && k.is_multiple_of(3) {
-                    format!("key-{k:05}-x").into_bytes()
-                } else {
-                    format!("key-{k:05}").into_bytes()
-                }
-            };
-            for k in 0..3000u32 {
-                db.append(&key(k), b"0");
+        let d = scratch(&format!("merge-heads-{mixed}"));
+        let mut db = Db::create(
+            &d,
+            Options {
+                seal_bytes: 32 << 10,
+                partition_bytes: Some(32 << 10),
+                l0_trigger: 2,
+                ..common::options()
+            },
+        )
+        .unwrap();
+        // One length of key, so a head is a whole key; or two, with a
+        // third of them a suffix longer, so the heads cannot say.
+        let key = |k: u32| {
+            if mixed && k.is_multiple_of(3) {
+                format!("key-{k:05}-x").into_bytes()
+            } else {
+                format!("key-{k:05}").into_bytes()
+            }
+        };
+        for k in 0..3000u32 {
+            db.append(&key(k), b"0");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        assert!(partition_fences(&d).len() >= 2, "partitions");
+        // Two pieces of updates and of new keys over every partition:
+        // the second's landing starts the merge of every range.
+        for round in 0..2u32 {
+            for k in (round..3000u32).step_by(7) {
+                db.append(&key(k), b"n");
+            }
+            for k in 0..300u32 {
+                db.append(&key(90000 + k * 10 + round), b"m");
             }
             db.commit().unwrap();
-            db.flush().unwrap();
-            assert!(partition_fences(&d).len() >= 2, "partitions");
-            // Two pieces of updates and of new keys over every partition:
-            // the second's landing starts the merge of every range.
-            for round in 0..2u32 {
-                for k in (round..3000u32).step_by(7) {
-                    db.append(&key(k), b"n");
-                }
-                for k in 0..300u32 {
-                    db.append(&key(90000 + k * 10 + round), b"m");
-                }
-                db.commit().unwrap();
-                db.seal().unwrap();
-            }
-            db.settle().unwrap();
-            let (by_heads, by_records) = db.merge_key_sources();
-            assert!(by_heads + by_records > 0, "a merge ran");
-            if heads && !mixed {
-                assert_eq!(
-                    by_records, 0,
-                    "every input's keys off its heads: {by_records} inputs off the records"
-                );
-            } else {
-                assert_eq!(
-                    by_heads, 0,
-                    "the records' pass: {by_heads} inputs off their heads"
-                );
-            }
-            db.close().unwrap();
-            dirs.push(d);
+            db.seal().unwrap();
         }
-        let names: Vec<Vec<String>> = dirs.iter().map(|d| seg_names(d)).collect();
-        assert_eq!(names[0], names[1], "the same segments (mixed {mixed})");
-        for n in &names[0] {
-            let a = std::fs::read(dirs[0].join(n)).unwrap();
-            let b = std::fs::read(dirs[1].join(n)).unwrap();
+        db.settle().unwrap();
+        let (by_heads, by_records) = db.merge_key_sources();
+        assert!(by_heads + by_records > 0, "a merge ran");
+        if mixed {
             assert_eq!(
-                without_the_clock(&a),
-                without_the_clock(&b),
-                "{n} differs between the heads' pass and the records' (mixed {mixed})"
+                by_heads, 0,
+                "the records' pass: {by_heads} inputs off their heads"
+            );
+        } else {
+            assert_eq!(
+                by_records, 0,
+                "every input's keys off its heads: {by_records} inputs off the records"
             );
         }
-        for d in &dirs {
-            let _ = std::fs::remove_dir_all(d);
-        }
-    }
-}
-
-/// A merge's walks keep each input's key across the steps it does not
-/// advance in (`Options::merge_walk_cached`), where they read every
-/// input's key again at every step without it. Two stores fed the same
-/// operations, one each way, write the same files byte for byte, the
-/// superblock's clock aside: through a partition merge, with keys of one
-/// length (the first pass off the heads) and of two (off the records), and
-/// through a piece merge, with values appended to a key across pieces and
-/// keys deleted between them.
-#[test]
-fn a_merges_walk_with_its_keys_kept_writes_what_a_walk_reading_every_input_writes() {
-    // (piece merges, the partition merge's trigger, keys of two lengths)
-    for (tier, l0, mixed) in [(0usize, 2usize, false), (0, 2, true), (2, 1000, true)] {
-        let mut dirs = Vec::new();
-        let mut merged = Vec::new();
-        for cached in [true, false] {
-            let d = scratch(&format!("merge-walk-{tier}-{mixed}-{cached}"));
-            let mut db = Db::create(
-                &d,
-                Options {
-                    seal_bytes: 32 << 10,
-                    partition_bytes: Some(32 << 10),
-                    l0_trigger: l0,
-                    tier_pieces: tier,
-                    merge_walk_cached: cached,
-                    // The scan that reads the answers below has the segment
-                    // work's loop plan a merge with none in flight
-                    // (`Options::merge_plan_idle`), and the piece merge it
-                    // starts lands before the close's drain or not by the
-                    // loop's timing, which the forced form's builds, turning
-                    // the loop, make a race.
-                    merge_plan_idle: false,
-                    ..common::options()
-                },
-            )
-            .unwrap();
-            let key = |k: u32| {
-                if mixed && k.is_multiple_of(3) {
-                    format!("key-{k:05}-x").into_bytes()
-                } else {
-                    format!("key-{k:05}").into_bytes()
-                }
-            };
-            for k in 0..3000u32 {
-                db.append(&key(k), b"0");
-            }
-            db.commit().unwrap();
-            db.flush().unwrap();
-            assert!(partition_fences(&d).len() >= 2, "partitions");
-            // Three pieces over every partition: values appended to keys a
-            // piece before held, keys deleted, keys new to the store.
-            for round in 0..3u32 {
-                for k in (round..3000u32).step_by(7) {
-                    db.append(&key(k), format!("n{round}").as_bytes());
-                }
-                for k in (round..3000u32).step_by(11) {
-                    db.delete(&key(k));
-                }
-                for k in 0..300u32 {
-                    db.append(&key(90000 + k * 10 + round), b"m");
-                }
-                db.commit().unwrap();
-                db.seal().unwrap();
-                // Each round's merges joined before the next, so both
-                // stores merge the same inputs in the same order and
-                // allocate the same segment ids: a piece merge started at
-                // a landing otherwise runs or not by the thread's timing.
-                db.settle().unwrap();
-            }
-            let (by_heads, by_records) = db.merge_key_sources();
-            if tier == 0 {
-                assert!(by_heads + by_records > 0, "a partition merge ran");
-            } else {
-                // Each seal cut a piece over every partition; the piece
-                // merges leave fewer.
-                let parts = partition_fences(&d).len();
-                assert!(
-                    db.levels().1 < 3 * parts,
-                    "a piece merge ran: {:?} over {parts} partitions",
-                    db.levels()
-                );
-            }
-            let mut all = Vec::new();
-            db.scan(
-                b"",
-                usize::MAX,
-                kv(&mut |k, v| all.push((k.to_vec(), v.to_vec()))),
-            )
-            .unwrap();
-            merged.push(all);
-            db.close().unwrap();
-            dirs.push(d);
-        }
-        assert_eq!(
-            merged[0], merged[1],
-            "the same answers (tier {tier}, mixed {mixed})"
-        );
-        let names: Vec<Vec<String>> = dirs.iter().map(|d| seg_names(d)).collect();
-        assert_eq!(
-            names[0], names[1],
-            "the same segments (tier {tier}, mixed {mixed})"
-        );
-        for n in &names[0] {
-            let a = std::fs::read(dirs[0].join(n)).unwrap();
-            let b = std::fs::read(dirs[1].join(n)).unwrap();
-            assert_eq!(
-                without_the_clock(&a),
-                without_the_clock(&b),
-                "{n} differs between the kept keys' walk and the rescan (tier {tier}, mixed {mixed})"
-            );
-        }
-        for d in &dirs {
-            let _ = std::fs::remove_dir_all(d);
-        }
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
 

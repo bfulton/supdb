@@ -622,19 +622,6 @@ pub struct Supdb {
     /// under any other policy, where the engine lends them
     /// (`Options::held_bursts_lend` off). `supdb-heldfiles`.
     heldfiles: bool,
-    /// A merge's first pass reads its inputs' keys off the records, as
-    /// before the heads carried them (`Options::merge_keys_by_heads` off).
-    /// `supdb-ingestmergerecordkeys`, and `supdb-mergerecordkeys` durable.
-    mergerecordkeys: bool,
-    /// A merge's walks read every input's key again at every step, as
-    /// before each input's key was kept across the steps it does not
-    /// advance in (`Options::merge_walk_cached` off).
-    /// `supdb-ingestmergewalkrescan`, and `supdb-mergewalkrescan` durable.
-    mergewalkrescan: bool,
-    /// A merge opens its inputs without verifying their key sections again
-    /// (`Options::merge_verifies_inputs` off, refuted).
-    /// `supdb-ingestmergenoverify`, and `supdb-mergenoverify` durable.
-    mergenoverify: bool,
     /// The store's open fixes the process's mmap threshold at 128 KB
     /// (`Options::malloc_mmap_threshold`, refuted), so every buffer of
     /// that size or more is mapped and unmapped at its free.
@@ -1265,19 +1252,6 @@ struct Policy {
     /// under any other policy, where the engine lends them
     /// (`Options::held_bursts_lend` off). `supdb-heldfiles`.
     heldfiles: bool,
-    /// A merge's first pass reads its inputs' keys off the records, as
-    /// before the heads carried them (`Options::merge_keys_by_heads` off).
-    /// `supdb-ingestmergerecordkeys`, and `supdb-mergerecordkeys` durable.
-    mergerecordkeys: bool,
-    /// A merge's walks read every input's key again at every step, as
-    /// before each input's key was kept across the steps it does not
-    /// advance in (`Options::merge_walk_cached` off).
-    /// `supdb-ingestmergewalkrescan`, and `supdb-mergewalkrescan` durable.
-    mergewalkrescan: bool,
-    /// A merge opens its inputs without verifying their key sections again
-    /// (`Options::merge_verifies_inputs` off, refuted).
-    /// `supdb-ingestmergenoverify`, and `supdb-mergenoverify` durable.
-    mergenoverify: bool,
     /// The store's open fixes the process's mmap threshold at 128 KB
     /// (`Options::malloc_mmap_threshold`, refuted), so every buffer of
     /// that size or more is mapped and unmapped at its free.
@@ -1746,9 +1720,6 @@ impl Default for Policy {
             manifestfree: false,
             oidxsync: false,
             heldfiles: false,
-            mergerecordkeys: false,
-            mergewalkrescan: false,
-            mergenoverify: false,
             mmapthr: false,
             nofitshort: false,
             bgidle: false,
@@ -3395,89 +3366,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb` whose merges read their inputs' keys off the records in the
-    /// first pass, as before the heads carried them
-    /// (`Options::merge_keys_by_heads`): against `supdb` under a bound it
-    /// prices the second streaming of the inputs.
-    pub fn create_mergerecordkeys(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                mergerecordkeys: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` whose merges read their keys off the records, as
-    /// `supdb-mergerecordkeys`.
-    pub fn create_ingest_mergerecordkeys(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                mergerecordkeys: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` whose merges read every input's key again at every step of
-    /// their walks (`Options::merge_walk_cached` off): against `supdb` it
-    /// prices the reads a step makes of the inputs it does not advance.
-    pub fn create_mergewalkrescan(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                mergewalkrescan: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` whose merges read every input's key at every step,
-    /// as `supdb-mergewalkrescan`.
-    pub fn create_ingest_mergewalkrescan(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                mergewalkrescan: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` whose merges open their inputs without verifying their key
-    /// sections again (`Options::merge_verifies_inputs` off, refuted):
-    /// under a bound the verification is the merge's sequential read of
-    /// its inputs, and the arm moves its faults into the value pass.
-    pub fn create_mergenoverify(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                mergenoverify: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` whose merges skip the verification, as
-    /// `supdb-mergenoverify`.
-    pub fn create_ingest_mergenoverify(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                mergenoverify: true,
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb` whose forms are never fitted for want of memory
     /// (`Options::forms_fit_when_short` off): against `supdb` it prices the
     /// fit under a bound, with the in-core shape the same in both.
@@ -4717,9 +4605,6 @@ impl Supdb {
             manifestfree,
             oidxsync,
             heldfiles,
-            mergerecordkeys,
-            mergewalkrescan,
-            mergenoverify,
             mmapthr,
             nofitshort,
             bgidle,
@@ -4911,9 +4796,6 @@ impl Supdb {
             // The upkeep where the arm puts it, or where the engine does.
             upkeep: upkeep.unwrap_or(supdb::Options::default().upkeep),
             held_bursts_lend: !heldfiles,
-            merge_keys_by_heads: !mergerecordkeys,
-            merge_walk_cached: !mergewalkrescan,
-            merge_verifies_inputs: !mergenoverify,
             malloc_mmap_threshold: if mmapthr { 128 << 10 } else { 0 },
             forms_fit_when_short: !nofitshort,
             background_io: if bgidle {
@@ -5244,9 +5126,6 @@ impl Supdb {
             manifestfree,
             oidxsync,
             heldfiles,
-            mergerecordkeys,
-            mergewalkrescan,
-            mergenoverify,
             mmapthr,
             nofitshort,
             bgidle,
@@ -6014,32 +5893,11 @@ impl Engine for Supdb {
                 "supdb-ingestsettlebuildsfiled"
             };
         }
-        if self.mergerecordkeys {
-            return if self.partition {
-                "supdb-mergerecordkeys"
-            } else {
-                "supdb-ingestmergerecordkeys"
-            };
-        }
-        if self.mergewalkrescan {
-            return if self.partition {
-                "supdb-mergewalkrescan"
-            } else {
-                "supdb-ingestmergewalkrescan"
-            };
-        }
         if self.mmapthr {
             return if self.partition {
                 "supdb-mmapthr"
             } else {
                 "supdb-ingestmmapthr"
-            };
-        }
-        if self.mergenoverify {
-            return if self.partition {
-                "supdb-mergenoverify"
-            } else {
-                "supdb-ingestmergenoverify"
             };
         }
         if self.bgidle {
@@ -8670,9 +8528,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-asympin"
         | "supdb-manifestfree"
         | "supdb-oidxsync"
-        | "supdb-mergerecordkeys"
-        | "supdb-mergewalkrescan"
-        | "supdb-mergenoverify"
         | "supdb-mmapthr"
         | "supdb-nofitshort"
         | "supdb-bgidle"
@@ -8795,9 +8650,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestmanifestfree"
         | "supdb-ingestoidxsync"
         | "supdb-ingestsettleconvertquiet"
-        | "supdb-ingestmergerecordkeys"
-        | "supdb-ingestmergewalkrescan"
-        | "supdb-ingestmergenoverify"
         | "supdb-ingestmmapthr"
         | "supdb-ingestnoland"
         | "supdb-ingestnoidleplan"
@@ -9545,11 +9397,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-znocrossraw" => supdb_arm(Supdb::create_znocrossraw, dir)?,
         "supdb-zloadend" => supdb_arm(Supdb::create_zloadend, dir)?,
         "supdb-zaskdropped" => supdb_arm(Supdb::create_zaskdropped, dir)?,
-        "supdb-mergerecordkeys" => supdb_arm(Supdb::create_mergerecordkeys, dir)?,
-        "supdb-ingestmergerecordkeys" => supdb_arm(Supdb::create_ingest_mergerecordkeys, dir)?,
-        "supdb-mergewalkrescan" => supdb_arm(Supdb::create_mergewalkrescan, dir)?,
-        "supdb-ingestmergewalkrescan" => supdb_arm(Supdb::create_ingest_mergewalkrescan, dir)?,
-        "supdb-mergenoverify" => supdb_arm(Supdb::create_mergenoverify, dir)?,
         "supdb-mmapthr" => supdb_arm(
             |d| {
                 Supdb::with_policy(
@@ -9576,7 +9423,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
             },
             dir,
         )?,
-        "supdb-ingestmergenoverify" => supdb_arm(Supdb::create_ingest_mergenoverify, dir)?,
         "supdb-nofitshort" => supdb_arm(Supdb::create_nofitshort, dir)?,
         "supdb-bgidle" => supdb_arm(Supdb::create_bgidle, dir)?,
         "supdb-mergeahead" => supdb_arm(Supdb::create_mergeahead, dir)?,
