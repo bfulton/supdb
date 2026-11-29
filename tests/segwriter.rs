@@ -17,7 +17,7 @@ mod common;
 use common::{kv, vf, without_the_clock};
 
 fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-segwriter-{name}"));
+    let d = std::env::temp_dir().join(format!("supdb-segwriter-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).expect("scratch dir");
     d
@@ -585,9 +585,7 @@ fn a_run_of_one_width_is_stored_without_prefixes_and_reads_the_same() {
     // per-value length prefix; a mixed run keeps the prefixes. Both must
     // read identically through every path, and the fixed one must be
     // smaller by exactly the prefixes.
-    let dir = std::env::temp_dir().join("supdb-segwriter-fixed");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = scratch("one-width");
     let path = dir.join("seg.sup");
     let o = opts();
     let mut w = SegmentWriter::create(&path, &o).expect("create");

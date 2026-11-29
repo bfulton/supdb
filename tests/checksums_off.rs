@@ -258,32 +258,67 @@ fn two_stores_one_without_checksums_seal_and_merge_side_by_side() {
     let (loud, quiet) = (dir("ck-side-on"), dir("ck-side-off"));
     const ROUNDS: u32 = 40;
     const KEYS: u32 = 200;
-    let run = |d: PathBuf, opts: Options| {
+    // Each store's writer says it is at work, so each counts the rounds the
+    // other was at work beside it, and those its own merge was in flight.
+    let busy = std::sync::Arc::new([
+        std::sync::atomic::AtomicBool::new(false),
+        std::sync::atomic::AtomicBool::new(false),
+    ]);
+    let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let run = |d: PathBuf, opts: Options, me: usize| {
+        let (busy, start) = (busy.clone(), start.clone());
         std::thread::spawn(move || {
+            use std::sync::atomic::Ordering::SeqCst;
             let mut db = Db::create(&d, opts).unwrap();
+            busy[me].store(true, SeqCst);
+            start.wait();
+            let (mut beside, mut merging_beside) = (0u32, 0u32);
             for r in 0..ROUNDS {
-                for k in r * KEYS..(r + 1) * KEYS {
+                // Each round's keys across the whole space, so its piece
+                // overlaps the partitions and merges: keys above the store's
+                // greatest would be promoted by rename and merge nothing.
+                for i in 0..KEYS {
+                    let k = r + i * ROUNDS;
                     for v in 0u32..8 {
                         db.append(&key(k), &value(k, v));
                     }
                 }
                 db.commit().unwrap();
                 // A seal a round; the level-0 pieces they leave merge.
+                let merges = db.seal_waits().merges;
+                db.seal().unwrap();
                 db.flush().unwrap();
+                // The merges this round finished, each of whose writers ran
+                // while the other store was at work.
+                if busy[1 - me].load(SeqCst) {
+                    beside += 1;
+                    merging_beside += (db.seal_waits().merges - merges) as u32;
+                }
             }
+            busy[me].store(false, SeqCst);
             db.settle().unwrap();
             let levels = db.levels();
             db.close().unwrap();
-            levels
+            (levels, beside, merging_beside)
         })
     };
-    let a = run(loud.clone(), common::files(common::options()));
-    let b = run(quiet.clone(), unchecked());
-    let (la, lb) = (a.join().unwrap(), b.join().unwrap());
-    // The premise: each store merged, so a merge's writer ran beside the
-    // other store's seals.
-    assert!(la.0 > 0, "the checksummed store merged nothing: {la:?}");
-    assert!(lb.0 > 0, "the unchecked store merged nothing: {lb:?}");
+    let a = run(loud.clone(), common::files(common::options()), 0);
+    let b = run(quiet.clone(), unchecked(), 1);
+    let ((la, a_beside, a_merging), (lb, b_beside, b_merging)) =
+        (a.join().unwrap(), b.join().unwrap());
+    // The premise: each store has partitions, the two were at work
+    // together, and merges of one finished while the other was sealing.
+    assert!(la.0 > 0, "the checksummed store has no partition: {la:?}");
+    assert!(lb.0 > 0, "the unchecked store has no partition: {lb:?}");
+    assert!(
+        a_beside > 0 && b_beside > 0,
+        "the stores never ran together: {a_beside} and {b_beside} rounds beside the other"
+    );
+    assert!(
+        a_merging + b_merging > 0,
+        "no merge ran beside the other store's seals"
+    );
+    eprintln!("rounds beside: {a_beside}, {b_beside}; merging beside: {a_merging}, {b_merging}");
 
     let mut damaged = None;
     for s in segments(&loud) {

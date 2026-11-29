@@ -5082,9 +5082,15 @@ fn wal_record(pending: &mut Vec<u8>, seq: u64, kind: u8, key: &[u8], value: &[u8
 /// is left as a process that ended is under the policies that write every
 /// commit, its commits in the file and none of them promised. A store
 /// left as a crash leaves it is not dropped (`Db::crash`), and takes what
-/// it held with it.
+/// it held with it. A log whose failed write could not be cut back
+/// (`stray`) writes nothing more: its file ends in bytes of that write,
+/// and the held batches written after them would stand as a second copy
+/// of what they begin, which a replay reads as a record lost.
 impl Drop for Wal {
     fn drop(&mut self) {
+        if self.stray {
+            return;
+        }
         let _ = self.spill();
     }
 }
@@ -5538,6 +5544,15 @@ impl Wal {
         let before = self.batch_at;
         let took = self.staged();
         if took {
+            // Under a cipher, a store whose read met a changed byte holds
+            // no commit, as it seals none (`LogCipher::seal_into`): the
+            // batch stays staged and the commit answers the failure.
+            if let Some(enc) = &self.enc {
+                if let Err(e) = enc.refused() {
+                    self.unframe_commit();
+                    return Err(e);
+                }
+            }
             self.batch_at = self.pending.len();
             self.touched = self.touched.max(self.batch_at);
             self.marks.push_back((self.seq, self.batch_at));
@@ -5838,11 +5853,16 @@ impl Wal {
         Ok(())
     }
 
+    /// The file synced, its held batches written first by the caller
+    /// (`Db::sync_wal`, which spills them and answers a failed write apart
+    /// from a failed sync): a sync acknowledges every commit before it,
+    /// wherever the commit left its frames.
     fn sync(&mut self) -> Result<()> {
-        // What the log holds is written first: a sync acknowledges every
-        // commit before it, wherever the commit left its frames.
-        self.spill()?;
-        self.file.plain().sync_data()?;
+        debug_assert_eq!(
+            self.batch_at, self.held_from,
+            "a log synced with batches held and not written"
+        );
+        self.file.plain().sync_data_at(&self.path, self.written)?;
         self.synced = self.written;
         Ok(())
     }
@@ -11941,7 +11961,10 @@ impl Seg {
                 ..Default::default()
             },
         )
-        .map_err(|e| err(&format!("segment {name}: {e}")))?;
+        // Of its kind: a segment refused as a newer writer's
+        // (`ErrorKind::Unsupported`, its superblock's flags) is not one
+        // refused as damaged.
+        .map_err(|e| std::io::Error::new(e.kind(), format!("segment {name}: {e}")))?;
         if random {
             blob.advise_random();
         } else {
@@ -11963,7 +11986,7 @@ impl Seg {
             .unwrap_or(file_len / DATA_PER_FILE.1 * DATA_PER_FILE.0);
         let oname = Db::ord_name_for(name).ok_or_else(|| err("segment name is malformed"))?;
         let (mut ord, ord_rebuilt) = Seg::open_ord(dir, name, &oname, &blob)
-            .map_err(|e| err(&format!("segment {name}: {e}")))?;
+            .map_err(|e| std::io::Error::new(e.kind(), format!("segment {name}: {e}")))?;
         // The common prefix, once, off the first key, so a seek's prefix
         // check reads no record.
         let mut key0_len = 0u32;
@@ -37773,7 +37796,18 @@ impl Db {
     #[doc(hidden)]
     pub fn refuse_one_growth(&self, on: bool) {
         if let Some(o) = self.one_table() {
-            o.refuse_growth(on);
+            o.refuse_growth(on, false);
+        }
+    }
+
+    /// A test's: while `on`, a store in one file gives no file room at
+    /// all, from what is free in its data file or by growing it, so the
+    /// first of its writers to ask for room is refused, as on a full
+    /// device. Nothing for a store of files.
+    #[doc(hidden)]
+    pub fn refuse_one_room(&self, on: bool) {
+        if let Some(o) = self.one_table() {
+            o.refuse_growth(on, true);
         }
     }
 
@@ -38090,7 +38124,7 @@ impl Db {
                             "injected: a loose log file's fdatasync failed",
                         ))
                     } else {
-                        f.sync_data()
+                        f.sync_data_at(&p)
                     };
                     if let Err(e) = r {
                         return Err(self.keep_lost(e));
@@ -39180,9 +39214,10 @@ impl Db {
         // Only the newest slot's pending names are in doubt: the slot
         // before it was written by a publish that waited for that seal's
         // durable landing.
-        let skipped = slots
-            .first()
-            .is_some_and(|m| !m.pending.is_empty() && !Db::pending_whole(dir, &opts, &m.pending));
+        let skipped = match slots.first() {
+            Some(m) if !m.pending.is_empty() => !Db::pending_whole(dir, &opts, &m.pending)?,
+            _ => false,
+        };
         if skipped {
             slots.remove(0);
         }
@@ -40825,22 +40860,41 @@ impl Db {
     /// and key section's checksum row at the open, and every block's
     /// checksum over a walk of every record (`Options::manifest_pending`).
     /// A name that is not there, or a segment that is not whole, is a seal
-    /// whose fsync a crash cut short.
-    fn pending_whole(dir: &Path, opts: &Options, names: &[String]) -> bool {
-        // Without block checksums a torn block reads as its bytes: nothing
-        // here can tell it from a whole one, so nothing pending is trusted
-        // and the WAL, kept for this, replays.
-        if !opts.segment.checksums {
-            return false;
-        }
-        names.iter().all(|name| {
-            let Ok(seg) = Seg::open(dir, name, false, false, true, true) else {
-                return false;
+    /// whose fsync a crash cut short. A segment of flags this release does
+    /// not know is a newer release's, and refuses the store
+    /// (`ErrorKind::Unsupported`); an unnamed one of such flags is swept as
+    /// any unnamed segment is (`unnamed_refusals`), its records in the log
+    /// or in the segments a slot names.
+    fn pending_whole(dir: &Path, opts: &Options, names: &[String]) -> Result<bool> {
+        let mut whole = true;
+        for name in names {
+            let seg = match Seg::open(dir, name, false, false, true, true) {
+                Ok(seg) => seg,
+                // A segment a newer writer made, of flags this reader does
+                // not know: not a torn seal, and not this release's to
+                // sweep. The store is refused before anything is removed.
+                Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                    return Err(std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "refused: the newest manifest slot names {name} pending, a segment \
+                             a newer release wrote: {e}; nothing was removed"
+                        ),
+                    ));
+                }
+                Err(_) => {
+                    whole = false;
+                    continue;
+                }
             };
-            // Nor a segment that says its blocks carry none, which a store
-            // opened with checksums on finds where it was written off.
-            if !seg.raw().block_checksums() {
-                return false;
+            // Without block checksums a torn block reads as its bytes:
+            // nothing here can tell it from a whole one, so nothing pending
+            // is trusted and the WAL, kept for this, replays; nor a segment
+            // that says its blocks carry none, which a store opened with
+            // checksums on finds where it was written off.
+            if !opts.segment.checksums || !seg.raw().block_checksums() {
+                whole = false;
+                continue;
             }
             // The walk reads every value through its block's checksum; the
             // limit is a bound the walk never reaches, well under the
@@ -40848,10 +40902,12 @@ impl Db {
             // segments the whole walk refuses: refused, every pending slot
             // read as torn and the slot before it, whose log the pending
             // slot's landing had retired, taken for the store.
-            seg.raw()
+            whole &= seg
+                .raw()
                 .scan_either(0, u32::MAX as usize, &mut |_, _| {})
-                .is_ok()
-        })
+                .is_ok();
+        }
+        Ok(whole)
     }
 
     /// The name of the empty file that says a piece holds the sequence
@@ -45699,6 +45755,22 @@ impl Db {
     #[doc(hidden)]
     pub fn trace_slot_descriptors(dir: &Path) -> Vec<(&'static str, PathBuf, i32, u64)> {
         vault::traced_descriptors(dir)
+    }
+
+    /// A test's: beside the record `trace_dir_io` keeps for `dir`, every
+    /// fdatasync of the store's log files -- the live file's and a loose
+    /// one's -- that returned, recorded where it was issued, after the call
+    /// and not from the engine's bookkeeping, with the bytes the file held
+    /// as it was issued, in order.
+    #[doc(hidden)]
+    pub fn traced_log_syncs(dir: &Path) -> Vec<(PathBuf, u64)> {
+        // Beside the descriptors, under the call's own name, the length
+        // where an offset would be (`vault::note_synced`).
+        Db::trace_slot_descriptors(dir)
+            .into_iter()
+            .filter(|r| r.0 == "fdatasync")
+            .map(|r| (r.1, r.3))
+            .collect()
     }
 
     /// A test's: the files the open that made this store fsynced, the
@@ -64934,6 +65006,9 @@ mod wal_frames {
             4,
             "held, not written"
         );
+        // Written, then synced, as a sync of the store's makes it
+        // (`Db::sync_wal`).
+        w.spill().unwrap();
         w.sync().unwrap();
         assert!(!w.frames_unsynced());
         assert_eq!(

@@ -989,12 +989,24 @@ fn a_changed_byte_is_refused_or_is_where_the_log_ends() {
 /// The store a changed byte poisoned answers every operation after the
 /// read that met it, writes as well as reads: a commit, a transaction, a
 /// `sync`, a `flush`, a `settle` and the close all answer the failure in its
-/// words, and nothing they were given is made durable over it. The byte is
-/// the first of the tamper walk's that leaves the store open and its read
-/// refused.
+/// words, and nothing they were given is made durable over it -- the byte
+/// put back, the store opens without them. Under the default policy, which
+/// writes each commit, and under `SyncPolicy::Explicit`, which holds them.
+/// The byte is the first of the tamper walk's that leaves the store open
+/// and its read refused.
 #[test]
 fn a_store_whose_read_met_a_changed_byte_answers_every_operation_after_it() {
-    let dir = scratch("poisoned");
+    for (tag, sync) in [
+        ("default", supdb::SyncPolicy::Always),
+        ("held", supdb::SyncPolicy::Explicit),
+    ] {
+        a_poisoned_store_answers_every_operation(tag, sync);
+    }
+}
+
+fn a_poisoned_store_answers_every_operation(tag: &str, sync: supdb::SyncPolicy) {
+    let opts = || Options { sync, ..tiny(3) };
+    let dir = scratch(&format!("poisoned-{tag}"));
     let _ = with_a_history(&dir, 3);
     let pristine = snapshot(&dir);
     let mut found = None;
@@ -1014,7 +1026,7 @@ fn a_store_whose_read_met_a_changed_byte_answers_every_operation_after_it() {
             let mut bad = bytes.clone();
             bad[at] ^= 1;
             std::fs::write(dir.join(name), &bad).unwrap();
-            let Ok(db) = Db::open(&dir, tiny(3)) else {
+            let Ok(db) = Db::open(&dir, opts()) else {
                 continue;
             };
             if read_digest(&db).is_err() {
@@ -1029,13 +1041,14 @@ fn a_store_whose_read_met_a_changed_byte_answers_every_operation_after_it() {
     // by whichever call comes first.
     let mut other = Vec::new();
     let mut poisoned = |r: std::io::Result<()>, what: &str| match r {
-        Ok(()) => panic!("{name}, byte {at}: {what} answered Ok after a read failed"),
+        Ok(()) => panic!("{tag}: {name}, byte {at}: {what} answered Ok after a read failed"),
         Err(e) if e.to_string().contains("did not read") => {}
         Err(e) => other.push(format!("{what}: {e}")),
     };
     db.put(b"after", b"the poison");
     poisoned(db.commit(), "a commit");
-    poisoned(db.commit(), "a commit of nothing");
+    // The batch it answered stays staged, so this is a commit of it again.
+    poisoned(db.commit(), "a commit again");
     let mut t = db.begin();
     t.append(b"after-txn", b"v");
     poisoned(t.commit(), "a transaction");
@@ -1045,9 +1058,28 @@ fn a_store_whose_read_met_a_changed_byte_answers_every_operation_after_it() {
     poisoned(db.close(), "the close");
     assert!(
         other.len() <= 1,
-        "{name}, byte {at}: answered other than the read's failure: {other:?}"
+        "{tag}: {name}, byte {at}: answered other than the read's failure: {other:?}"
     );
-    restore(&dir, &pristine);
+    // The byte put back, and nothing else of the directory: what the store
+    // made of the calls after the poison is what a reopen finds.
+    let clean = &pristine.iter().find(|(n, _)| *n == name).unwrap().1;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join(&name))
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        f.seek(SeekFrom::Start(at as u64)).unwrap();
+        f.write_all(&clean[at..at + 1]).unwrap();
+    }
+    let db = Db::open(&dir, opts()).unwrap();
+    for k in [&b"after"[..], b"after-txn"] {
+        assert!(
+            db.read_all(k, vf(&mut |_| ())).unwrap() == 0,
+            "{tag}: {} was made durable over the poison",
+            String::from_utf8_lossy(k)
+        );
+    }
+    drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

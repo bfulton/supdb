@@ -71,6 +71,11 @@ pub(crate) const SB_FLAGS: usize = 9;
 /// zero by design (`SegmentOptions::checksums` off where it was written).
 /// A reader cannot tell those zeroes from damage, so it skips the block
 /// checks for such a file and verifies everything else as before.
+///
+/// A file written with checksums off before the flag existed carries the
+/// zeroes and no flag: field 9 zero, it reads as a file with checksums,
+/// and with a reader's block checks on its blocks fail them. Such a file
+/// is read with `BlobOptions::verify_checksums` off.
 pub(crate) const SB_NO_BLOCK_SUMS: u64 = 1;
 
 /// Every flag this build knows.

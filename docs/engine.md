@@ -9547,17 +9547,20 @@ Under a policy that never syncs and torn, it is any prefix. Under
 commit in six or so; killed, the store holds every promised commit, and
 torn, each log file no shorter than its length at the last promise, it
 holds them still. Under `EveryN(8)`, with every write through the log,
-the child is stopped at a chosen commit and reports from the engine's
-trace of the log's fdatasyncs (`Db::trace_wal_syncs`) the last commit a
-sync covered and each file's length that sync covered; torn no shorter
+the child is stopped at a chosen commit and reports, from a record of
+the log's fdatasyncs, the last commit a sync covered and each file's
+length that sync covered; torn no shorter
 than that, the store holds every commit through the sync, the sync was
-at most eight commits before the last acknowledged one, and so the store
-is short of it by eight at most. The test's check on itself is four of
-those rounds torn below the synced length of the newest log file: the
-oracle must see an acknowledged, synced commit lost there, which is how
-it is known to be able to see one.
+at most seven commits before the last acknowledged one -- the eighth after
+a sync is a sync -- and so the store is short of it by seven at most. The
+lengths are recorded where each fdatasync was issued, once it returned
+(`Db::traced_log_syncs`), not from the engine's own account of its syncs.
+The test's check on itself is four of those rounds torn below the synced
+length of the newest log file: in one of them at least the oracle must
+see an acknowledged, synced commit lost, which is how it is known to be
+able to see one.
 
-It found one thing before it held. A seal then rotated to a fresh WAL (seals keep the WAL now and the log rotates by size; `Options::seal_rotates_wal` is the arm that rotates at every seal) whose
+The crash-injection test these replaced, a child that aborted at a chosen operation and a parent that tore the live log's unsynced tail, found one thing before it held. A seal then rotated to a fresh WAL (seals keep the WAL now and the log rotates by size; `Options::seal_rotates_wal` is the arm that rotates at every seal) whose
 eight-byte header is written and not synced until the first commit into
 it, and replay refused a WAL shorter than its magic -- so a power loss in
 that window left a store that would not open. A prefix of the magic is

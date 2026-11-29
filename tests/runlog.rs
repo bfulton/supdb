@@ -2422,15 +2422,21 @@ fn oracle_child(spec: &str) -> ! {
     let opts = oracle_policy(sync);
     let sync = opts.sync;
     let mut db = Db::create(Path::new(d), opts).unwrap();
+    // The log's fdatasyncs as they were issued and returned, recorded at
+    // the call (`Db::traced_log_syncs`), not from the engine's word for
+    // them.
     if park.is_some() {
-        db.trace_wal_syncs(true);
+        let _ = Db::trace_dir_io(Path::new(d), true);
     }
-    // Whether the log's trace gained an fdatasync of a live file since
-    // `seen`: the last step of every sync that covers every commit before
-    // it (`Db::sync_wal`).
+    // Whether the record gained an fdatasync of a live file since `seen`:
+    // the last step of every sync that covers every commit before it
+    // (`Db::sync_wal`).
     let mut seen = 0usize;
-    let mut synced_live = |db: &Db, lives: &[PathBuf]| -> bool {
-        let t = db.wal_syncs_traced();
+    let mut synced_live = |_: &Db, lives: &[PathBuf]| -> bool {
+        let t: Vec<(PathBuf, Option<u64>)> = Db::traced_log_syncs(Path::new(d))
+            .into_iter()
+            .map(|(p, l)| (p, Some(l)))
+            .collect();
         let new = t[seen.min(t.len())..]
             .iter()
             .any(|(p, l)| l.is_some() && lives.contains(p));
@@ -2457,6 +2463,7 @@ fn oracle_child(spec: &str) -> ! {
         // or extends a run syncs the log behind the run, not the run's batch.
         let traced = park.is_some() && matches!(sync, SyncPolicy::EveryN(8));
         let covered = traced && synced_live(&db, &[live.clone(), db.wal_durable().0]);
+        let mut synced_now = covered;
         if matches!(sync, SyncPolicy::Always) {
             // What a commit under this policy acknowledges is everything
             // so far, on whatever path the stream took to it: no run's
@@ -2492,6 +2499,7 @@ fn oracle_child(spec: &str) -> ! {
             let live = db.wal_durable().0;
             db.seal().unwrap();
             if traced && synced_live(&db, &[live, db.wal_durable().0]) {
+                synced_now = true;
                 let mut o = out.lock();
                 writeln!(o, "floor {i} end").unwrap();
                 o.flush().unwrap();
@@ -2543,12 +2551,15 @@ fn oracle_child(spec: &str) -> ! {
                 o.flush().unwrap();
             }
         }
-        if park == Some(i) {
+        // Stopped at the chosen commit, or under a traced policy at the
+        // first after it that synced nothing, so that the log holds bytes
+        // past its last sync for a tear to take.
+        if park.is_some_and(|p| i >= p) && !synced_now {
             // Every log file's length its last fdatasync covered, from the
-            // engine's trace, and then a wait for the kill.
+            // record of the calls, and then a wait for the kill.
             let mut most = std::collections::BTreeMap::<String, u64>::new();
-            for (p, l) in db.wal_syncs_traced() {
-                if let (Some(n), Some(l)) = (p.file_name(), l) {
+            for (p, l) in Db::traced_log_syncs(Path::new(d)) {
+                if let (Some(n), l) = (p.file_name(), l) {
                     let e = most.entry(n.to_string_lossy().into_owned()).or_default();
                     *e = (*e).max(l);
                 }
@@ -2623,15 +2634,18 @@ fn said_files(rest: &str) -> (u64, std::collections::BTreeMap<String, u64>) {
 /// `tear`, held to what a sync covered: a log file the writer last said
 /// was synced to `floor[name]` bytes is cut to no fewer, since what a sync
 /// covered is on the device, and one it said nothing of is torn as `tear`
-/// tears it. With `below`, the newest log file the floor names is cut
-/// under its floor instead: the self-check, a state no device that kept
-/// its syncs leaves.
+/// tears it. With `harsh`, every file is cut to exactly what a sync
+/// covered, and one no sync covered to nothing: the most a device that
+/// kept its syncs may take. With `below`, the newest log file the floor
+/// names is cut under its floor instead: the self-check, a state no device
+/// that kept its syncs leaves.
 #[cfg(target_os = "linux")]
 fn tear_above(
     d: &Path,
     rng: &mut Stream,
     floor: &std::collections::BTreeMap<String, u64>,
     below: bool,
+    harsh: bool,
 ) -> Vec<String> {
     use std::os::unix::fs::MetadataExt;
     let victim = below
@@ -2664,6 +2678,15 @@ fn tear_above(
                     md.len()
                 ));
             }
+            Some(f) if harsh && f < md.len() => {
+                cut(f);
+                did.push(format!("{name} cut from {} to its floor {f}", md.len()));
+            }
+            None if harsh => {
+                cut(0);
+                did.push(format!("{name} cut from {} to its floor 0", md.len()));
+            }
+            Some(_) if harsh => {}
             Some(f) => {
                 assert!(
                     f <= md.len(),
@@ -2716,7 +2739,7 @@ fn a_torn_store_is_a_prefix_of_what_was_committed() {
     let (mut dropped, mut spilled, mut short, mut promises) = (0u64, 0u64, 0, 0);
     // Over the rounds under `every8`: the most commits a store torn above
     // its floors lost, and the self-check rounds that saw a loss.
-    let (mut lost_most, mut checks_lost) = (0u64, 0);
+    let (mut lost_most, mut checks_lost, mut to_floor) = (0u64, 0, 0);
     for round in 0..54u64 {
         let seed = 1000 + round;
         // One round in four under a policy that syncs every commit, and
@@ -2728,14 +2751,17 @@ fn a_torn_store_is_a_prefix_of_what_was_committed() {
         // more of those torn as a machine's crash may tear them, each log
         // file no shorter than the last promise synced it to. Then eight
         // under `EveryN(8)`, torn the same way, whose store is short of
-        // its last commit by eight at most; and four of those torn under
-        // the floor, the self-check, which must see a loss.
+        // its last commit by seven at most; and four of those torn under
+        // the floor, the self-check, one of which at least must see a loss.
         let explicit = (24..42).contains(&round);
         let every8 = round >= 42;
         let below = round >= 50;
         let always = round < 24 && round % 4 == 3;
         let torn = (round < 24 && !always && round % 4 != 0) || round >= 36;
         let floored = round >= 36;
+        // Half the every8 rounds torn as hard as a device that kept its
+        // syncs may tear them.
+        let harsh = every8 && !below && round % 2 == 0;
         let d = dir(&format!("oracle-{round}"));
         let sync = match (explicit, always) {
             _ if every8 => "every8",
@@ -2831,7 +2857,7 @@ fn a_torn_store_is_a_prefix_of_what_was_committed() {
             *e = (*e).max(*l);
         }
         let did = if floored {
-            tear_above(&d, &mut pick, &files, below)
+            tear_above(&d, &mut pick, &files, below, harsh)
         } else if torn {
             tear(&d, &mut pick)
         } else {
@@ -2843,12 +2869,13 @@ fn a_torn_store_is_a_prefix_of_what_was_committed() {
             d.display()
         );
         if every8 {
-            // The policy's bound: a sync by the eighth commit after the
-            // last one, which the writer said with its floor.
+            // The policy's bound: the eighth commit after a sync is a sync
+            // itself, so at most seven stand past the last one, which the
+            // writer, stopped after a commit's every line, said exactly.
             let at = floor_at.unwrap_or_else(|| panic!("{what}: no commit was synced"));
             assert!(
-                last - at <= 8,
-                "{what}: {} commits after the last sync, past the policy's eight",
+                last - at <= 7,
+                "{what}: {} commits after the last sync, past the policy's seven",
                 last - at
             );
         }
@@ -2902,6 +2929,14 @@ fn a_torn_store_is_a_prefix_of_what_was_committed() {
                 "{what}: the store is the first {p} commits, short of the sync through {at}"
             );
             lost_most = lost_most.max(last + 1 - p.min(last + 1));
+            if harsh {
+                // Parked past its last sync: the harsh tear took something.
+                assert!(
+                    did.iter().any(|t| t.contains("to its floor")),
+                    "{what}: the harsh tear cut nothing"
+                );
+                to_floor += 1;
+            }
         } else if explicit {
             // A prefix that holds every commit a sync or a flush promised;
             // of the commits after the last of those it may hold any
@@ -2942,16 +2977,24 @@ fn a_torn_store_is_a_prefix_of_what_was_committed() {
         "the holding rounds: {dropped} bytes dropped, {spilled} spilled, {promises} rounds \
          with a promise, {short} short of their last commit"
     );
-    // The rounds torn above their floors lost commits, and none past the
-    // bound; and a tear under the floor is one the oracle sees, which is
-    // what makes a clean round above it mean anything.
+    // The rounds torn above their floors lost no commit past the bound,
+    // and the four torn hard were torn past what was synced, every file to
+    // its floor; whether a cut takes a commit turns on where its seals
+    // fell.
+    // And a tear under the floor is one the oracle sees in one of the four
+    // rounds at least, which is what makes a clean round above it mean
+    // anything.
     assert!(
-        lost_most > 0 && lost_most <= 8,
-        "the every8 rounds: the most commits a store lost was {lost_most}"
+        to_floor == 4 && lost_most <= 7,
+        "the every8 rounds: {to_floor} of 4 cut to their floors, the most commits a store \
+         lost {lost_most}"
     );
     assert!(
         checks_lost > 0,
         "no self-check round, torn under what its syncs covered, lost a commit it synced"
     );
-    println!("every8: the most commits lost {lost_most}, self-checks that lost {checks_lost} of 4");
+    println!(
+        "every8: {to_floor} of 4 cut to their floors, the most commits lost {lost_most}, \
+         self-checks that lost {checks_lost} of 4"
+    );
 }

@@ -17942,6 +17942,106 @@ fn a_pending_manifest_is_the_store_only_once_its_segment_reads_back_whole() {
     }
 }
 
+/// A segment's superblock flags (field 9 of both slots) set to `flags`
+/// under a forged FNV, as a newer writer's file would carry them.
+fn forge_flags(path: &std::path::Path, flags: u64) {
+    let mut b = std::fs::read(path).unwrap();
+    for slot in [0usize, 512] {
+        b[slot + 72..slot + 80].copy_from_slice(&flags.to_le_bytes());
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &x in &b[slot..slot + 136] {
+            h ^= x as u64;
+            h = h.wrapping_mul(0x1000_0000_01b3);
+        }
+        b[slot + 136..slot + 144].copy_from_slice(&h.to_le_bytes());
+    }
+    std::fs::write(path, &b).unwrap();
+}
+
+/// Every file of a directory and its bytes, for a refusal that is to leave
+/// it as it found it.
+fn dir_files(d: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(d)
+        .unwrap()
+        .flatten()
+        .map(|e| {
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                std::fs::read(e.path()).unwrap_or_default(),
+            )
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// A segment carrying a superblock flag this release does not know is a
+/// newer writer's: named by the manifest, or named pending by its newest
+/// slot, the store is refused as `Unsupported` -- not taken for damage, and
+/// a pending one not swept as a torn seal -- with every file as it was;
+/// unnamed, it is swept as any unnamed segment is, the store whole from its
+/// log.
+#[test]
+fn a_segment_of_a_newer_writers_flags_is_refused_or_swept_by_where_it_stands() {
+    for at in ["named", "pending", "unnamed"] {
+        let d = dir(&format!("newer-flags-{at}"));
+        let opts = Options {
+            seal_bytes: 1 << 20,
+            manifest_pending: at == "pending",
+            // The test forges a segment by its name.
+            ..common::files(common::options())
+        };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        let mut m = ScanModel::default();
+        // Written high to low, so the seal is the memtable's and the WAL
+        // holds the writes, not a direct run's.
+        for k in (0..3000u32).rev() {
+            m.append(&mut db, &format!("key-{k:05}"), "v");
+        }
+        db.commit().unwrap();
+        let before = common::seg_names(&d);
+        if at == "named" {
+            db.flush().unwrap();
+            db.settle().unwrap();
+            drop(db);
+        } else {
+            db.hold_seal_durable(true);
+            db.seal().unwrap();
+            wait_for("the seal's publish", || {
+                common::seg_names(&d).len() > before.len()
+                    && (at != "pending"
+                        || manifest_names_v3(&newest_manifest(&d).1)
+                            .iter()
+                            .any(|(_, p)| *p))
+            });
+            db.crash();
+        }
+        let seg = common::seg_names(&d)
+            .into_iter()
+            .find(|n| !before.contains(n))
+            .unwrap_or_else(|| common::seg_names(&d).pop().expect("a segment"));
+        forge_flags(&d.join(&seg), 1 << 7);
+        let found = dir_files(&d);
+        match Db::open(&d, opts.clone()) {
+            Ok(db) if at == "unnamed" => {
+                m.check(&db, "the unnamed segment swept, the log replayed");
+                assert!(!d.join(&seg).exists(), "the unnamed segment is swept");
+            }
+            Ok(_) => panic!("{at}: a segment of a newer writer's flags opened"),
+            Err(e) => {
+                assert_ne!(at, "unnamed", "an unnamed segment refused the store: {e}");
+                assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{at}: {e}");
+                assert!(e.to_string().contains(&seg), "{at}: names {seg}: {e}");
+                assert!(
+                    dir_files(&d) == found,
+                    "{at}: a refused open changed the directory"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A clean close leaves no pending name: the seals the close joined are
 /// durable, and the slot says so, so the open after verifies nothing.
 #[test]
