@@ -157,3 +157,18 @@ Same C0 binaries (`/home/user/c0/bench/target`, stamp `b3a043dc`, clean).
   - gate: class x86_64/intel-r-xeon-r-processor-2.30ghz/4c/16g/hypervisor scale full -- 0 prior rows (window 10)
   - host: no floor in band yet (4 floor quantities); the verdict stands on the engine's alone
   -   no band yet: fewer than 3 prior rows for every quantity (1336 quantities)
+
+## 11. Full row, ids, 2.30GHz class
+
+- Command: `cd /home/user/c0/bench && TMPDIR=/home/user/base/tmp/full-ids ./target/release/bench run --scale full --reps 7 --top 3000000 --arms supdb,lmdb,rocksdb-tuned,supdb-ingest,lmdb-nosync,rocksdb-tuned-nosync --keys ids --out /home/user/base/rows`
+- Sitting 1: start 2026-11-28T19:38:07Z, cut by a restart of the session's
+  worker and container at about 20:13Z, in rep 3 of the 1M rung (not a kill).
+  The container came back on the same class (2.30GHz).
+- Sitting 2: `./target/release/bench run --resume /home/user/base/rows/inflight/20261128T193807Z-b3a043d`
+  from 20:13:39Z; the cut rep taken again whole; row written by 2026-11-29T00:18:05Z
+  (its clock 14,664 s). About 4 h 40 m of the two sittings in all. No kill.
+- Row: `measure/rows/full/20261128T193807Z-b3a043d.json`.
+- Gate: `measure/logs/full-ids-gate.txt`:
+  - gate: class x86_64/intel-r-xeon-r-processor-2.30ghz/4c/16g/hypervisor/kids scale full -- 0 prior rows (window 10)
+  - host: no floor in band yet (4 floor quantities); the verdict stands on the engine's alone
+  -   no band yet: fewer than 3 prior rows for every quantity (1336 quantities)
