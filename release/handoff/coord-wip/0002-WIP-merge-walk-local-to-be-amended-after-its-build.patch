@@ -1,0 +1,1023 @@
+From 435563a2a624a524c0a09ce037c372dfff987c52 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 29 Nov 2026 02:18:31 +0000
+Subject: [PATCH 2/2] WIP merge-walk (local, to be amended after its build)
+
+---
+ bench/examples/merge_walk.rs |  53 ++++----
+ bench/src/engines.rs         | 148 ----------------------
+ scripts/cost.sh              |   2 +-
+ src/db.rs                    | 164 ++++++------------------
+ tests/fences.rs              | 237 ++++++++---------------------------
+ 5 files changed, 111 insertions(+), 493 deletions(-)
+
+diff --git a/bench/examples/merge_walk.rs b/bench/examples/merge_walk.rs
+index 6544181..f374c2f 100644
+--- a/bench/examples/merge_walk.rs
++++ b/bench/examples/merge_walk.rs
+@@ -1,14 +1,13 @@
+ //! One merge of a partition and the pieces over it, priced by its own
+ //! account (`SUPDB_MERGE_TRACE`'s `mergejob` line: the job's wall, its
+-//! thread's CPU and its major faults by pass) under each shape of the
+-//! merge's walk (`Options::merge_walk_cached`), in core and alternated.
++//! thread's CPU and its major faults by pass), in core, once a round.
+ //!
+ //! The store is built once: `KEYS` keys of the suite's shape into one
+ //! partition, then `PIECES` seals, each rewriting a shuffled `1/PIECES` of
+ //! the keys -- the full rewrite's shape, every key in the partition and in
+-//! one piece. Each trial copies it, opens the copy with the merge trigger
+-//! at the pieces' count and the walk under trial, scans once so the
+-//! segment work's loop plans the merge, and settles.
++//! one piece. Each round copies it, opens the copy with the merge trigger
++//! at the pieces' count, seals one more piece so its landing plans the
++//! merge, and settles.
+ //!
+ //! usage: merge_walk [KEYS] [PIECES] [ROUNDS]
+ use std::path::{Path, PathBuf};
+@@ -19,13 +18,12 @@ fn key(i: u64) -> Vec<u8> {
+     format!("{i:016}").into_bytes()
+ }
+ 
+-fn opts(pieces: usize, cached: bool) -> Options {
++fn opts(pieces: usize) -> Options {
+     Options {
+         // One partition of the whole store: a merge of it and its pieces.
+         partition_bytes: Some(1 << 30),
+         seal_bytes: 1 << 30,
+         l0_trigger: pieces,
+-        merge_walk_cached: cached,
+         // In core, as a store of this size is here: no form file.
+         zpages: supdb::ZPages::Off,
+         ..Options::default()
+@@ -56,7 +54,7 @@ fn main() {
+     let _ = std::fs::remove_dir_all(&base);
+     {
+         // No merge while the pieces are made.
+-        let mut o = opts(1000, true);
++        let mut o = opts(1000);
+         o.l0_trigger = 1000;
+         let mut db = Db::create(&base, o).unwrap();
+         let val = vec![b'v'; 100];
+@@ -91,29 +89,22 @@ fn main() {
+         drop(db);
+     }
+     for round in 0..rounds {
+-        let order = if round % 2 == 0 {
+-            [true, false]
+-        } else {
+-            [false, true]
+-        };
+-        for cached in order {
+-            copy_dir(&base, &trial);
+-            let mut db = Db::open(&trial, opts(pieces, cached)).unwrap();
+-            let before = db.levels();
+-            let t = Instant::now();
+-            // One more piece: its landing finds the trigger's count and
+-            // plans the merge, which the settle joins.
+-            db.append(&key(keys), b"x");
+-            db.commit().unwrap();
+-            db.seal().unwrap();
+-            db.settle().unwrap();
+-            println!(
+-                "round {round} cached {cached} levels {before:?} -> {:?} scan+settle_ms {:.1}",
+-                db.levels(),
+-                t.elapsed().as_secs_f64() * 1e3
+-            );
+-            drop(db);
+-        }
++        copy_dir(&base, &trial);
++        let mut db = Db::open(&trial, opts(pieces)).unwrap();
++        let before = db.levels();
++        let t = Instant::now();
++        // One more piece: its landing finds the trigger's count and plans
++        // the merge, which the settle joins.
++        db.append(&key(keys), b"x");
++        db.commit().unwrap();
++        db.seal().unwrap();
++        db.settle().unwrap();
++        println!(
++            "round {round} levels {before:?} -> {:?} seal+settle_ms {:.1}",
++            db.levels(),
++            t.elapsed().as_secs_f64() * 1e3
++        );
++        drop(db);
+     }
+     let _ = std::fs::remove_dir_all(&base);
+     let _ = std::fs::remove_dir_all(&trial);
+diff --git a/bench/src/engines.rs b/bench/src/engines.rs
+index baa50f5..3318954 100644
+--- a/bench/src/engines.rs
++++ b/bench/src/engines.rs
+@@ -622,19 +622,6 @@ pub struct Supdb {
+     /// under any other policy, where the engine lends them
+     /// (`Options::held_bursts_lend` off). `supdb-heldfiles`.
+     heldfiles: bool,
+-    /// A merge's first pass reads its inputs' keys off the records, as
+-    /// before the heads carried them (`Options::merge_keys_by_heads` off).
+-    /// `supdb-ingestmergerecordkeys`, and `supdb-mergerecordkeys` durable.
+-    mergerecordkeys: bool,
+-    /// A merge's walks read every input's key again at every step, as
+-    /// before each input's key was kept across the steps it does not
+-    /// advance in (`Options::merge_walk_cached` off).
+-    /// `supdb-ingestmergewalkrescan`, and `supdb-mergewalkrescan` durable.
+-    mergewalkrescan: bool,
+-    /// A merge opens its inputs without verifying their key sections again
+-    /// (`Options::merge_verifies_inputs` off, refuted).
+-    /// `supdb-ingestmergenoverify`, and `supdb-mergenoverify` durable.
+-    mergenoverify: bool,
+     /// The store's open fixes the process's mmap threshold at 128 KB
+     /// (`Options::malloc_mmap_threshold`, refuted), so every buffer of
+     /// that size or more is mapped and unmapped at its free.
+@@ -1265,19 +1252,6 @@ struct Policy {
+     /// under any other policy, where the engine lends them
+     /// (`Options::held_bursts_lend` off). `supdb-heldfiles`.
+     heldfiles: bool,
+-    /// A merge's first pass reads its inputs' keys off the records, as
+-    /// before the heads carried them (`Options::merge_keys_by_heads` off).
+-    /// `supdb-ingestmergerecordkeys`, and `supdb-mergerecordkeys` durable.
+-    mergerecordkeys: bool,
+-    /// A merge's walks read every input's key again at every step, as
+-    /// before each input's key was kept across the steps it does not
+-    /// advance in (`Options::merge_walk_cached` off).
+-    /// `supdb-ingestmergewalkrescan`, and `supdb-mergewalkrescan` durable.
+-    mergewalkrescan: bool,
+-    /// A merge opens its inputs without verifying their key sections again
+-    /// (`Options::merge_verifies_inputs` off, refuted).
+-    /// `supdb-ingestmergenoverify`, and `supdb-mergenoverify` durable.
+-    mergenoverify: bool,
+     /// The store's open fixes the process's mmap threshold at 128 KB
+     /// (`Options::malloc_mmap_threshold`, refuted), so every buffer of
+     /// that size or more is mapped and unmapped at its free.
+@@ -1746,9 +1720,6 @@ impl Default for Policy {
+             manifestfree: false,
+             oidxsync: false,
+             heldfiles: false,
+-            mergerecordkeys: false,
+-            mergewalkrescan: false,
+-            mergenoverify: false,
+             mmapthr: false,
+             nofitshort: false,
+             bgidle: false,
+@@ -3401,88 +3372,11 @@ impl Supdb {
+         )
+     }
+ 
+-    /// `supdb` whose merges read their inputs' keys off the records in the
+-    /// first pass, as before the heads carried them
+-    /// (`Options::merge_keys_by_heads`): against `supdb` under a bound it
+-    /// prices the second streaming of the inputs.
+-    pub fn create_mergerecordkeys(path: &Path) -> Res<Supdb> {
+-        Supdb::with_policy(
+-            path,
+-            Policy {
+-                mergerecordkeys: true,
+-                ..Policy::default()
+-            },
+-        )
+-    }
+ 
+-    /// `supdb-ingest` whose merges read their keys off the records, as
+-    /// `supdb-mergerecordkeys`.
+-    pub fn create_ingest_mergerecordkeys(path: &Path) -> Res<Supdb> {
+-        Supdb::with_policy(
+-            path,
+-            Policy {
+-                partition: false,
+-                durable: false,
+-                mergerecordkeys: true,
+-                ..Policy::default()
+-            },
+-        )
+-    }
+ 
+-    /// `supdb` whose merges read every input's key again at every step of
+-    /// their walks (`Options::merge_walk_cached` off): against `supdb` it
+-    /// prices the reads a step makes of the inputs it does not advance.
+-    pub fn create_mergewalkrescan(path: &Path) -> Res<Supdb> {
+-        Supdb::with_policy(
+-            path,
+-            Policy {
+-                mergewalkrescan: true,
+-                ..Policy::default()
+-            },
+-        )
+-    }
+ 
+-    /// `supdb-ingest` whose merges read every input's key at every step,
+-    /// as `supdb-mergewalkrescan`.
+-    pub fn create_ingest_mergewalkrescan(path: &Path) -> Res<Supdb> {
+-        Supdb::with_policy(
+-            path,
+-            Policy {
+-                partition: false,
+-                durable: false,
+-                mergewalkrescan: true,
+-                ..Policy::default()
+-            },
+-        )
+-    }
+ 
+-    /// `supdb` whose merges open their inputs without verifying their key
+-    /// sections again (`Options::merge_verifies_inputs` off, refuted):
+-    /// under a bound the verification is the merge's sequential read of
+-    /// its inputs, and the arm moves its faults into the value pass.
+-    pub fn create_mergenoverify(path: &Path) -> Res<Supdb> {
+-        Supdb::with_policy(
+-            path,
+-            Policy {
+-                mergenoverify: true,
+-                ..Policy::default()
+-            },
+-        )
+-    }
+ 
+-    /// `supdb-ingest` whose merges skip the verification, as
+-    /// `supdb-mergenoverify`.
+-    pub fn create_ingest_mergenoverify(path: &Path) -> Res<Supdb> {
+-        Supdb::with_policy(
+-            path,
+-            Policy {
+-                partition: false,
+-                durable: false,
+-                mergenoverify: true,
+-                ..Policy::default()
+-            },
+-        )
+-    }
+ 
+     /// `supdb` whose forms are never fitted for want of memory
+     /// (`Options::forms_fit_when_short` off): against `supdb` it prices the
+@@ -4728,9 +4622,6 @@ impl Supdb {
+             manifestfree,
+             oidxsync,
+             heldfiles,
+-            mergerecordkeys,
+-            mergewalkrescan,
+-            mergenoverify,
+             mmapthr,
+             nofitshort,
+             bgidle,
+@@ -4922,9 +4813,6 @@ impl Supdb {
+             // The upkeep where the arm puts it, or where the engine does.
+             upkeep: upkeep.unwrap_or(supdb::Options::default().upkeep),
+             held_bursts_lend: !heldfiles,
+-            merge_keys_by_heads: !mergerecordkeys,
+-            merge_walk_cached: !mergewalkrescan,
+-            merge_verifies_inputs: !mergenoverify,
+             malloc_mmap_threshold: if mmapthr { 128 << 10 } else { 0 },
+             forms_fit_when_short: !nofitshort,
+             background_io: if bgidle {
+@@ -5255,9 +5143,6 @@ impl Supdb {
+             manifestfree,
+             oidxsync,
+             heldfiles,
+-            mergerecordkeys,
+-            mergewalkrescan,
+-            mergenoverify,
+             mmapthr,
+             nofitshort,
+             bgidle,
+@@ -6025,20 +5910,6 @@ impl Engine for Supdb {
+                 "supdb-ingestsettlebuildsfiled"
+             };
+         }
+-        if self.mergerecordkeys {
+-            return if self.partition {
+-                "supdb-mergerecordkeys"
+-            } else {
+-                "supdb-ingestmergerecordkeys"
+-            };
+-        }
+-        if self.mergewalkrescan {
+-            return if self.partition {
+-                "supdb-mergewalkrescan"
+-            } else {
+-                "supdb-ingestmergewalkrescan"
+-            };
+-        }
+         if self.mmapthr {
+             return if self.partition {
+                 "supdb-mmapthr"
+@@ -6046,13 +5917,6 @@ impl Engine for Supdb {
+                 "supdb-ingestmmapthr"
+             };
+         }
+-        if self.mergenoverify {
+-            return if self.partition {
+-                "supdb-mergenoverify"
+-            } else {
+-                "supdb-ingestmergenoverify"
+-            };
+-        }
+         if self.bgidle {
+             return "supdb-bgidle";
+         }
+@@ -8681,9 +8545,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
+         | "supdb-asympin"
+         | "supdb-manifestfree"
+         | "supdb-oidxsync"
+-        | "supdb-mergerecordkeys"
+-        | "supdb-mergewalkrescan"
+-        | "supdb-mergenoverify"
+         | "supdb-mmapthr"
+         | "supdb-nofitshort"
+         | "supdb-bgidle"
+@@ -8806,9 +8667,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
+         | "supdb-ingestmanifestfree"
+         | "supdb-ingestoidxsync"
+         | "supdb-ingestsettleconvertquiet"
+-        | "supdb-ingestmergerecordkeys"
+-        | "supdb-ingestmergewalkrescan"
+-        | "supdb-ingestmergenoverify"
+         | "supdb-ingestmmapthr"
+         | "supdb-ingestnoland"
+         | "supdb-ingestnoidleplan"
+@@ -9556,11 +9414,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
+         "supdb-znocrossraw" => supdb_arm(Supdb::create_znocrossraw, dir)?,
+         "supdb-zloadend" => supdb_arm(Supdb::create_zloadend, dir)?,
+         "supdb-zaskdropped" => supdb_arm(Supdb::create_zaskdropped, dir)?,
+-        "supdb-mergerecordkeys" => supdb_arm(Supdb::create_mergerecordkeys, dir)?,
+-        "supdb-ingestmergerecordkeys" => supdb_arm(Supdb::create_ingest_mergerecordkeys, dir)?,
+-        "supdb-mergewalkrescan" => supdb_arm(Supdb::create_mergewalkrescan, dir)?,
+-        "supdb-ingestmergewalkrescan" => supdb_arm(Supdb::create_ingest_mergewalkrescan, dir)?,
+-        "supdb-mergenoverify" => supdb_arm(Supdb::create_mergenoverify, dir)?,
+         "supdb-mmapthr" => supdb_arm(
+             |d| {
+                 Supdb::with_policy(
+@@ -9587,7 +9440,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
+             },
+             dir,
+         )?,
+-        "supdb-ingestmergenoverify" => supdb_arm(Supdb::create_ingest_mergenoverify, dir)?,
+         "supdb-nofitshort" => supdb_arm(Supdb::create_nofitshort, dir)?,
+         "supdb-bgidle" => supdb_arm(Supdb::create_bgidle, dir)?,
+         "supdb-mergeahead" => supdb_arm(Supdb::create_mergeahead, dir)?,
+diff --git a/scripts/cost.sh b/scripts/cost.sh
+index 02a3a8f..d1d6c06 100644
+--- a/scripts/cost.sh
++++ b/scripts/cost.sh
+@@ -117,7 +117,7 @@ probe() { # name -> "ops|toggle|binary|args"; the toggle one argument, spaces an
+     commit_durable) echo "100000|$WB|load_only|supdb 100000 1" ;;
+     commit_buffered) echo "100000|$WB|load_only|supdb-ingest 100000 1" ;;
+     work) echo "300000||work_probe|100000 whole" ;;
+-    merge) echo "200000||merge_walk|100000 4 1" ;;
++    merge) echo "100000||merge_walk|100000 4 1" ;;
+     land) echo "100000|land_probe::rounds|land_probe|50000 8 4" ;;
+     seal) echo "100000|seal_probe::seal|seal_probe|25000 4" ;;
+     scan_at) echo "1000|scan_at_probe::scans|scan_at_probe|100000 1000 100" ;;
+diff --git a/src/db.rs b/src/db.rs
+index 6a728a1..928ab10 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -1394,43 +1394,6 @@ pub struct Options {
+     /// order (the default) rather than by collecting, sorting and probing
+     /// them. The probe path is kept as the comparison arm.
+     pub cursor_merge: bool,
+-    /// A merge's first pass -- every distinct key once, in order, for the
+-    /// slices it cuts -- reads each input's keys off its ordered index's
+-    /// heads where a head is a whole key (`OrdIndex::whole_key_at`), eight
+-    /// bytes a key, and off the records only for an input whose keys are
+-    /// not one length. Off, both passes read the records, the first for
+-    /// the keys and the second for the values, so a merge streamed its
+-    /// inputs through the page cache twice: 5.2 GB for a store of 1.3
+-    /// rewritten whole at ten million keys under 1.25 GiB, while the scans
+-    /// of the full-rewrite lag point faulted beside it.
+-    /// `supdb-mergerecordkeys` and `supdb-ingestmergerecordkeys` read as
+-    /// before.
+-    pub merge_keys_by_heads: bool,
+-    /// A merge's walks keep each input's key at its rank across the steps
+-    /// it does not advance in (`merge_ranks`, `merge_keys`), and read an
+-    /// input's next key only when a step advances it. Off, every input's
+-    /// key was read again at every step: a merge of a partition and
+-    /// fourteen pieces read fifteen keys an output key where two inputs
+-    /// advance, in both passes. The output is the same key for key. The
+-    /// arms `supdb-mergewalkrescan` and `supdb-ingestmergewalkrescan`
+-    /// read every input at every step.
+-    #[doc(hidden)]
+-    pub merge_walk_cached: bool,
+-    /// A merge verifies each input's key section against its checksum row
+-    /// again as it opens the input, reading the whole section in one
+-    /// sequential pass. REFUTED off: the open was a third of a merge's
+-    /// wall in the full-rewrite lag pass at ten million keys under
+-    /// 1.25 GiB, 150-170 ms with two hundred major faults, and a merge
+-    /// that skipped it under the store's trust -- the row verified at the
+-    /// store's open, a segment this process wrote taken unverified at its
+-    /// landing -- took the same faults in its value pass instead and no
+-    /// less wall: the section holds the records whose values are inline,
+-    /// every record of the suite's shape, so the verification was the
+-    /// merge's one sequential read of its inputs and the value pass after
+-    /// it ran from the cache. The arms `supdb-mergenoverify` and
+-    /// `supdb-ingestmergenoverify` skip it.
+-    #[doc(hidden)]
+-    pub merge_verifies_inputs: bool,
+     /// REFUTED: the store's open fixes glibc's mmap threshold for the
+     /// process at this many bytes (`mallopt(M_MMAP_THRESHOLD)`), where
+     /// zero leaves the process's policy alone. The threshold starts at
+@@ -4557,9 +4520,6 @@ impl Default for Options {
+             compact: true,
+             partition_on_flush: true,
+             cursor_merge: true,
+-            merge_keys_by_heads: true,
+-            merge_walk_cached: true,
+-            merge_verifies_inputs: true,
+             malloc_mmap_threshold: 0,
+             merge_read_ahead: 0,
+             merge_read_ahead_cipher: MERGE_AHEAD_WINDOW,
+@@ -18599,10 +18559,7 @@ struct MergePlan {
+     sync_every: usize,
+     inline_max: usize,
+     ord_durable: bool,
+-    /// The first pass's keys off the inputs' heads where they can be
+-    /// (`Options::merge_keys_by_heads`), and where the inputs' sources are
+-    /// counted (`Shared::merge_head_inputs`).
+-    heads: bool,
++    /// Where the inputs' sources are counted (`Shared::merge_head_inputs`).
+     counts: Option<std::sync::Arc<Shared>>,
+     /// The window the second pass asks ahead of its walk of each input
+     /// (`Options::merge_read_ahead`); zero asks nothing.
+@@ -18610,12 +18567,6 @@ struct MergePlan {
+     /// The window split by the inputs' shares and the directories asked
+     /// (`Options::merge_ahead_shares`).
+     ahead_shares: bool,
+-    /// Each input's key kept across the steps it does not advance in
+-    /// (`Options::merge_walk_cached`).
+-    walk_cached: bool,
+-    /// Each input's key section verified against its checksum row again
+-    /// as the merge opens it (`Options::merge_verifies_inputs`).
+-    verify_inputs: bool,
+     /// The builds at each output's finish (`Options::zpages_build_at_finish`).
+     zfinish: Option<std::sync::Arc<ZFinish>>,
+ }
+@@ -19131,11 +19082,10 @@ impl<'a> Slicer<'a> {
+ /// Inputs are ordered oldest to newest, so draining those cursors in the
+ /// order given returns a key's values in append order -- the order the probe
+ /// path got by asking each input in turn. Each input's key section is read
+-/// forwards, once, and nothing is hashed. With `cached`
+-/// (`Options::merge_walk_cached`) each input's key at its rank is read once
+-/// a rank and kept across the steps it does not advance in; without, every
+-/// input's key is read again at every step, an input count's reads a key
+-/// where the inputs a step advanced need one each.
++/// forwards, once, and nothing is hashed. Each input's key at its rank is
++/// read once a rank and kept across the steps it does not advance in: read
++/// again at every step, a merge of a partition and fourteen pieces read
++/// fifteen keys an output key where two inputs advance.
+ ///
+ /// `rest` is the merge's hold on a cache its inputs are read through
+ /// (`MergeRest`; `pager::Hold`, for a store under a cipher): every
+@@ -19144,7 +19094,6 @@ impl<'a> Slicer<'a> {
+ /// across a step, each input's key.
+ fn merge_ranks<R: MergeRest>(
+     blobs: &[&Blob<MmapBytes>],
+-    cached: bool,
+     rest: R,
+     mut f: impl FnMut(&[u8], &[(usize, usize)]) -> Result<()>,
+ ) -> Result<()> {
+@@ -19167,8 +19116,7 @@ fn merge_ranks<R: MergeRest>(
+     let mut steps = 0usize;
+     loop {
+         steps += 1;
+-        let rested = rest.step(steps);
+-        if !cached || rested {
++        if rest.step(steps) {
+             for (i, c) in cur.iter_mut().enumerate() {
+                 *c = key(i, rank[i])?;
+             }
+@@ -19201,9 +19149,7 @@ fn merge_ranks<R: MergeRest>(
+         f(k, &tied)?;
+         for &(i, _) in &tied {
+             rank[i] += 1;
+-            if cached {
+-                cur[i] = key(i, rank[i])?;
+-            }
++            cur[i] = key(i, rank[i])?;
+         }
+     }
+ }
+@@ -19211,18 +19157,16 @@ fn merge_ranks<R: MergeRest>(
+ /// `merge_ranks` for a merge's first pass, which wants the keys alone: an
+ /// input with an ordered index in `ords` reads each key off its heads
+ /// (`OrdIndex::whole_key_at`), eight bytes a key and no record touched,
+-/// and an input without reads the record as `merge_ranks` does
+-/// (`Options::merge_keys_by_heads`). The keys stand in a buffer an input
+-/// each, compared by index, since a borrow of one input's buffer cannot
+-/// stand while another's is written; with `cached` a buffer is filled
+-/// once a rank, at its input's advance, as `merge_ranks` keeps its keys,
+-/// and without, every input's at the head of every step.
++/// and an input without reads the record as `merge_ranks` does. The keys
++/// stand in a buffer an input each, compared by index, since a borrow of
++/// one input's buffer cannot stand while another's is written; a buffer is
++/// filled once a rank, at its input's advance, as `merge_ranks` keeps its
++/// keys.
+ /// The buffers are the walk's own, so a rest (`merge_ranks`) has nothing
+ /// to ask for again.
+ fn merge_keys<R: MergeRest>(
+     blobs: &[&Blob<MmapBytes>],
+     ords: &[Option<&crate::ordindex::OrdIndex>],
+-    cached: bool,
+     rest: R,
+     mut f: impl FnMut(&[u8], &[(usize, usize)]) -> Result<()>,
+ ) -> Result<()> {
+@@ -19255,11 +19199,6 @@ fn merge_keys<R: MergeRest>(
+     loop {
+         steps += 1;
+         let _ = rest.step(steps);
+-        if !cached {
+-            for i in 0..blobs.len() {
+-                have[i] = fill(i, rank[i], &mut bufs[i])?;
+-            }
+-        }
+         let mut min: Option<usize> = None;
+         tied.clear();
+         for i in 0..blobs.len() {
+@@ -19288,9 +19227,7 @@ fn merge_keys<R: MergeRest>(
+         f(&bufs[m], &tied)?;
+         for &(i, _) in &tied {
+             rank[i] += 1;
+-            if cached {
+-                have[i] = fill(i, rank[i], &mut bufs[i])?;
+-            }
++            have[i] = fill(i, rank[i], &mut bufs[i])?;
+         }
+     }
+ }
+@@ -19601,12 +19538,9 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
+         sync_every,
+         inline_max,
+         ord_durable,
+-        heads,
+         counts,
+-        walk_cached,
+         read_ahead,
+         ahead_shares,
+-        verify_inputs,
+         zfinish,
+     } = plan;
+     let mut steps = MergeSteps::new();
+@@ -19617,7 +19551,6 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
+         &dir,
+         &inputs,
+         &opts,
+-        verify_inputs,
+         read_ahead,
+         counts.as_deref(),
+         "compact",
+@@ -19627,17 +19560,16 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
+     steps.step("open");
+ 
+     // The inputs' ordered indexes, for the first pass's keys where a head
+-    // is a whole key (`Options::merge_keys_by_heads`): opened beside the
+-    // records, the prefix learned off each input's first key as
+-    // `Seg::open` learns it. An input whose heads cannot say, or whose
+-    // index will not open, reads its keys off the records as before.
++    // is a whole key: opened beside the records, the prefix learned off
++    // each input's first key as `Seg::open` learns it. An input whose
++    // heads cannot say, or whose index will not open, reads its keys off
++    // the records. Both passes read off the records streamed a merge's
++    // inputs through the page cache twice: 5.2 GB for a store of 1.3
++    // rewritten whole at ten million keys under 1.25 GiB.
+     let ords_opened: Vec<Option<crate::ordindex::OrdIndex>> = inputs
+         .iter()
+         .zip(&blobs)
+         .map(|(name, b)| {
+-            if !heads {
+-                return None;
+-            }
+             let oname = Db::ord_name_for(name)?;
+             let mut ord = crate::ordindex::OrdIndex::open(&dir.join(&oname), b.keys()).ok()?;
+             ord.learn_prefix(b.key_at(0)?);
+@@ -19660,7 +19592,7 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
+     // holds only what the slices are taken from (`Slicer`).
+     let mut slicer = Slicer::new(fences.as_deref(), parts, max_keys, opts.maps());
+     let all: Vec<Vec<u8>> = if cursors {
+-        merge_keys(&blobs, &ords, walk_cached, rest, |k, _| {
++        merge_keys(&blobs, &ords, rest, |k, _| {
+             slicer.push(k);
+             Ok(())
+         })?;
+@@ -19749,7 +19681,7 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
+     // output's range did not have (`Emitter::fresh`).
+     let from_partition: Vec<bool> = inputs.iter().map(|n| n.starts_with("par-")).collect();
+     if cursors {
+-        merge_ranks(&blobs, walk_cached, rest, |k, tied| {
++        merge_ranks(&blobs, rest, |k, tied| {
+             let mut start = 0usize;
+             let mut live = 0u64;
+             for (j, &(i, rank)) in tied.iter().enumerate() {
+@@ -19857,11 +19789,6 @@ struct TierPlan {
+     sync_every: usize,
+     inline_max: usize,
+     ord_durable: bool,
+-    /// Each input's key kept across the steps it does not advance in
+-    /// (`Options::merge_walk_cached`).
+-    walk_cached: bool,
+-    /// Each input's key section verified again (`MergePlan::verify_inputs`).
+-    verify_inputs: bool,
+     /// The window the second pass asks ahead of its walk
+     /// (`Options::merge_read_ahead`), and where its asks are counted.
+     read_ahead: usize,
+@@ -19873,26 +19800,21 @@ struct TierPlan {
+     zfinish: Option<std::sync::Arc<ZFinish>>,
+ }
+ 
+-/// A merge's inputs, each mapped by name for the merge's own walk. With
+-/// `verify` each key section is verified against its checksum row as it
+-/// opens, which reads the whole section (`Options::merge_verifies_inputs`);
+-/// without, the merge holds its inputs to what the store holds them to: a
+-/// segment's row is verified when the store opens it, and a segment this
+-/// process wrote and synced is taken unverified at its landing
+-/// (`Seg::open_landed`).
+-/// The merge's inputs opened over their mappings, each open's
+-/// verification of its key section asking the kernel `read_ahead` bytes
+-/// ahead of its walk (`BlobOptions::read_ahead`) and the asks counted
+-/// where `counts` is given: that verification is the merge's one
+-/// sequential read of its inputs (`Options::merge_verifies_inputs`,
+-/// refuted off, said so), and out of core it faulted one kernel readahead
+-/// window a wait behind the readers.
+-#[allow(clippy::too_many_arguments)]
++/// A merge's inputs, each mapped by name for the merge's own walk and its
++/// key section verified against its checksum row as it opens, which reads
++/// the whole section. Each open's verification asks the kernel
++/// `read_ahead` bytes ahead of its walk (`BlobOptions::read_ahead`), and
++/// the asks are counted where `counts` is given: that verification is the
++/// merge's one sequential read of its inputs, and out of core it faulted
++/// one kernel readahead window a wait behind the readers. A merge that
++/// skipped it, under the store's trust in what it had verified at its
++/// open, took the same faults in its value pass and no less wall: the
++/// section holds the records whose values are inline, so the value pass
++/// after the verification ran from the cache.
+ fn merge_open_inputs<R: MergeRest>(
+     dir: &Path,
+     inputs: &[String],
+     opts: &SegmentOptions,
+-    verify: bool,
+     read_ahead: usize,
+     counts: Option<&Shared>,
+     what: &str,
+@@ -19904,7 +19826,7 @@ fn merge_open_inputs<R: MergeRest>(
+             rest.open_input(&dir.join(name))?,
+             crate::blob::BlobOptions {
+                 verify_checksums: opts.checksums,
+-                verify_index: verify,
++                verify_index: true,
+                 read_ahead,
+                 ..Default::default()
+             },
+@@ -19952,8 +19874,6 @@ fn tier_walk<R: MergeRest>(plan: TierPlan, rest: R) -> Result<Vec<String>> {
+         sync_every,
+         inline_max,
+         ord_durable,
+-        walk_cached,
+-        verify_inputs,
+         read_ahead,
+         ahead_shares,
+         counts,
+@@ -19966,7 +19886,6 @@ fn tier_walk<R: MergeRest>(plan: TierPlan, rest: R) -> Result<Vec<String>> {
+         &dir,
+         &inputs,
+         &opts,
+-        verify_inputs,
+         read_ahead,
+         counts.as_deref(),
+         "tier",
+@@ -19974,7 +19893,7 @@ fn tier_walk<R: MergeRest>(plan: TierPlan, rest: R) -> Result<Vec<String>> {
+     )?;
+     let blobs: Vec<&Blob<MmapBytes>> = opened.iter().collect();
+     let mut total = 0usize;
+-    merge_ranks(&blobs, walk_cached, rest, |_, _| {
++    merge_ranks(&blobs, rest, |_, _| {
+         total += 1;
+         Ok(())
+     })?;
+@@ -20015,7 +19934,7 @@ fn tier_walk<R: MergeRest>(plan: TierPlan, rest: R) -> Result<Vec<String>> {
+         helpers: 0,
+     };
+     let mut ahead = MergeAhead::new(&blobs, read_ahead, ahead_shares, counts.clone());
+-    merge_ranks(&blobs, walk_cached, rest, |k, tied| {
++    merge_ranks(&blobs, rest, |k, tied| {
+         let mut start = 0usize;
+         let mut live = 0u64;
+         let mut tomb = false;
+@@ -22621,7 +22540,7 @@ struct Shared {
+     scans_merged: AtomicU64,
+     /// A merge's inputs by where its first pass read their keys: off the
+     /// ordered index's heads, and off the records
+-    /// (`Options::merge_keys_by_heads`; `Db::merge_key_sources`).
++    /// (`Db::merge_key_sources`).
+     merge_head_inputs: AtomicU64,
+     merge_record_inputs: AtomicU64,
+     /// The windows a merge's second pass asked the kernel for ahead of
+@@ -28316,8 +28235,7 @@ impl Reader {
+     }
+ 
+     /// The merges' inputs over the store's life by where the first pass
+-    /// read their keys: off the ordered index's heads, and off the records
+-    /// (`Options::merge_keys_by_heads`).
++    /// read their keys: off the ordered index's heads, and off the records.
+     pub fn merge_key_sources(&self) -> (u64, u64) {
+         (
+             self.shared.merge_head_inputs.load(AtomicOrdering::Relaxed),
+@@ -55366,8 +55284,6 @@ impl Maint {
+             sync_every: self.opts.seal_sync_every,
+             inline_max: self.opts.inline_bytes,
+             ord_durable: self.opts.ord_durable,
+-            walk_cached: self.opts.merge_walk_cached,
+-            verify_inputs: self.opts.merge_verifies_inputs,
+             read_ahead: self.merge_window(),
+             ahead_shares: self.opts.merge_ahead_shares,
+             counts: Some(self.shared.clone()),
+@@ -61603,9 +61519,6 @@ impl Maint {
+         let sync_every = self.opts.seal_sync_every;
+         let inline_max = self.opts.inline_bytes;
+         let ord_durable = self.opts.ord_durable;
+-        let heads = self.opts.merge_keys_by_heads;
+-        let walk_cached = self.opts.merge_walk_cached;
+-        let verify_inputs = self.opts.merge_verifies_inputs;
+         let read_ahead = self.merge_window();
+         let ahead_shares = self.opts.merge_ahead_shares;
+         let zfinish = self.z_finish_plan_repicked();
+@@ -61639,12 +61552,9 @@ impl Maint {
+                 sync_every,
+                 inline_max,
+                 ord_durable,
+-                heads,
+                 counts: Some(held.clone()),
+-                walk_cached,
+                 read_ahead,
+                 ahead_shares,
+-                verify_inputs,
+                 zfinish,
+             });
+             // A test's hold before the landing (`Db::hold_merge_landing`),
+diff --git a/tests/fences.rs b/tests/fences.rs
+index 0f18912..1682bdc 100644
+--- a/tests/fences.rs
++++ b/tests/fences.rs
+@@ -11,7 +11,7 @@ use std::path::PathBuf;
+ use supdb::{Db, Options};
+ 
+ mod common;
+-use common::{kv, partition_fences, seg_names, vf, without_the_clock};
++use common::{kv, partition_fences, seg_names, vf};
+ 
+ fn scratch(name: &str) -> PathBuf {
+     let d = std::env::temp_dir().join(format!("supdb-next-fences-{name}-{}", std::process::id()));
+@@ -475,206 +475,71 @@ fn a_merge_writes_an_empty_partition_for_a_fence_no_input_key_lies_in() {
+ }
+ 
+ /// A merge's first pass reads its inputs' keys off their ordered indexes'
+-/// heads where a head is a whole key (`Options::merge_keys_by_heads`), and
+-/// off the records otherwise. Two stores fed the same operations, one each
+-/// way, merge to the same files byte for byte, the superblock's clock
+-/// aside; a store whose keys are of two lengths reads every input's keys
+-/// off the records under either, and merges to the same files as its
+-/// twin too.
++/// heads where a head is a whole key, and off the records otherwise: a
++/// store whose keys are of one length reads every input's keys off its
++/// heads, and a store whose keys are of two reads every input's off the
++/// records.
+ #[test]
+ fn a_merges_first_pass_over_the_heads_writes_what_the_records_write() {
+     for mixed in [false, true] {
+-        let mut dirs = Vec::new();
+-        for heads in [true, false] {
+-            let d = scratch(&format!("merge-heads-{mixed}-{heads}"));
+-            let mut db = Db::create(
+-                &d,
+-                Options {
+-                    seal_bytes: 32 << 10,
+-                    partition_bytes: Some(32 << 10),
+-                    l0_trigger: 2,
+-                    merge_keys_by_heads: heads,
+-                    ..common::options()
+-                },
+-            )
+-            .unwrap();
+-            // One length of key, so a head is a whole key; or two, with a
+-            // third of them a suffix longer, so the heads cannot say.
+-            let key = |k: u32| {
+-                if mixed && k.is_multiple_of(3) {
+-                    format!("key-{k:05}-x").into_bytes()
+-                } else {
+-                    format!("key-{k:05}").into_bytes()
+-                }
+-            };
+-            for k in 0..3000u32 {
+-                db.append(&key(k), b"0");
+-            }
+-            db.commit().unwrap();
+-            db.flush().unwrap();
+-            assert!(partition_fences(&d).len() >= 2, "partitions");
+-            // Two pieces of updates and of new keys over every partition:
+-            // the second's landing starts the merge of every range.
+-            for round in 0..2u32 {
+-                for k in (round..3000u32).step_by(7) {
+-                    db.append(&key(k), b"n");
+-                }
+-                for k in 0..300u32 {
+-                    db.append(&key(90000 + k * 10 + round), b"m");
+-                }
+-                db.commit().unwrap();
+-                db.seal().unwrap();
+-            }
+-            db.settle().unwrap();
+-            let (by_heads, by_records) = db.merge_key_sources();
+-            assert!(by_heads + by_records > 0, "a merge ran");
+-            if heads && !mixed {
+-                assert_eq!(
+-                    by_records, 0,
+-                    "every input's keys off its heads: {by_records} inputs off the records"
+-                );
++        let d = scratch(&format!("merge-heads-{mixed}"));
++        let mut db = Db::create(
++            &d,
++            Options {
++                seal_bytes: 32 << 10,
++                partition_bytes: Some(32 << 10),
++                l0_trigger: 2,
++                ..common::options()
++            },
++        )
++        .unwrap();
++        // One length of key, so a head is a whole key; or two, with a
++        // third of them a suffix longer, so the heads cannot say.
++        let key = |k: u32| {
++            if mixed && k.is_multiple_of(3) {
++                format!("key-{k:05}-x").into_bytes()
+             } else {
+-                assert_eq!(
+-                    by_heads, 0,
+-                    "the records' pass: {by_heads} inputs off their heads"
+-                );
++                format!("key-{k:05}").into_bytes()
+             }
+-            db.close().unwrap();
+-            dirs.push(d);
+-        }
+-        let names: Vec<Vec<String>> = dirs.iter().map(|d| seg_names(d)).collect();
+-        assert_eq!(names[0], names[1], "the same segments (mixed {mixed})");
+-        for n in &names[0] {
+-            let a = std::fs::read(dirs[0].join(n)).unwrap();
+-            let b = std::fs::read(dirs[1].join(n)).unwrap();
+-            assert_eq!(
+-                without_the_clock(&a),
+-                without_the_clock(&b),
+-                "{n} differs between the heads' pass and the records' (mixed {mixed})"
+-            );
+-        }
+-        for d in &dirs {
+-            let _ = std::fs::remove_dir_all(d);
++        };
++        for k in 0..3000u32 {
++            db.append(&key(k), b"0");
+         }
+-    }
+-}
+-
+-/// A merge's walks keep each input's key across the steps it does not
+-/// advance in (`Options::merge_walk_cached`), where they read every
+-/// input's key again at every step without it. Two stores fed the same
+-/// operations, one each way, write the same files byte for byte, the
+-/// superblock's clock aside: through a partition merge, with keys of one
+-/// length (the first pass off the heads) and of two (off the records), and
+-/// through a piece merge, with values appended to a key across pieces and
+-/// keys deleted between them.
+-#[test]
+-fn a_merges_walk_with_its_keys_kept_writes_what_a_walk_reading_every_input_writes() {
+-    // (piece merges, the partition merge's trigger, keys of two lengths)
+-    for (tier, l0, mixed) in [(0usize, 2usize, false), (0, 2, true), (2, 1000, true)] {
+-        let mut dirs = Vec::new();
+-        let mut merged = Vec::new();
+-        for cached in [true, false] {
+-            let d = scratch(&format!("merge-walk-{tier}-{mixed}-{cached}"));
+-            let mut db = Db::create(
+-                &d,
+-                Options {
+-                    seal_bytes: 32 << 10,
+-                    partition_bytes: Some(32 << 10),
+-                    l0_trigger: l0,
+-                    tier_pieces: tier,
+-                    merge_walk_cached: cached,
+-                    // The scan that reads the answers below has the segment
+-                    // work's loop plan a merge with none in flight
+-                    // (`Options::merge_plan_idle`), and the piece merge it
+-                    // starts lands before the close's drain or not by the
+-                    // loop's timing, which the forced form's builds, turning
+-                    // the loop, make a race.
+-                    merge_plan_idle: false,
+-                    ..common::options()
+-                },
+-            )
+-            .unwrap();
+-            let key = |k: u32| {
+-                if mixed && k.is_multiple_of(3) {
+-                    format!("key-{k:05}-x").into_bytes()
+-                } else {
+-                    format!("key-{k:05}").into_bytes()
+-                }
+-            };
+-            for k in 0..3000u32 {
+-                db.append(&key(k), b"0");
+-            }
+-            db.commit().unwrap();
+-            db.flush().unwrap();
+-            assert!(partition_fences(&d).len() >= 2, "partitions");
+-            // Three pieces over every partition: values appended to keys a
+-            // piece before held, keys deleted, keys new to the store.
+-            for round in 0..3u32 {
+-                for k in (round..3000u32).step_by(7) {
+-                    db.append(&key(k), format!("n{round}").as_bytes());
+-                }
+-                for k in (round..3000u32).step_by(11) {
+-                    db.delete(&key(k));
+-                }
+-                for k in 0..300u32 {
+-                    db.append(&key(90000 + k * 10 + round), b"m");
+-                }
+-                db.commit().unwrap();
+-                db.seal().unwrap();
+-                // Each round's merges joined before the next, so both
+-                // stores merge the same inputs in the same order and
+-                // allocate the same segment ids: a piece merge started at
+-                // a landing otherwise runs or not by the thread's timing.
+-                db.settle().unwrap();
++        db.commit().unwrap();
++        db.flush().unwrap();
++        assert!(partition_fences(&d).len() >= 2, "partitions");
++        // Two pieces of updates and of new keys over every partition:
++        // the second's landing starts the merge of every range.
++        for round in 0..2u32 {
++            for k in (round..3000u32).step_by(7) {
++                db.append(&key(k), b"n");
+             }
+-            let (by_heads, by_records) = db.merge_key_sources();
+-            if tier == 0 {
+-                assert!(by_heads + by_records > 0, "a partition merge ran");
+-            } else {
+-                // Each seal cut a piece over every partition; the piece
+-                // merges leave fewer.
+-                let parts = partition_fences(&d).len();
+-                assert!(
+-                    db.levels().1 < 3 * parts,
+-                    "a piece merge ran: {:?} over {parts} partitions",
+-                    db.levels()
+-                );
++            for k in 0..300u32 {
++                db.append(&key(90000 + k * 10 + round), b"m");
+             }
+-            let mut all = Vec::new();
+-            db.scan(
+-                b"",
+-                usize::MAX,
+-                kv(&mut |k, v| all.push((k.to_vec(), v.to_vec()))),
+-            )
+-            .unwrap();
+-            merged.push(all);
+-            db.close().unwrap();
+-            dirs.push(d);
++            db.commit().unwrap();
++            db.seal().unwrap();
+         }
+-        assert_eq!(
+-            merged[0], merged[1],
+-            "the same answers (tier {tier}, mixed {mixed})"
+-        );
+-        let names: Vec<Vec<String>> = dirs.iter().map(|d| seg_names(d)).collect();
+-        assert_eq!(
+-            names[0], names[1],
+-            "the same segments (tier {tier}, mixed {mixed})"
+-        );
+-        for n in &names[0] {
+-            let a = std::fs::read(dirs[0].join(n)).unwrap();
+-            let b = std::fs::read(dirs[1].join(n)).unwrap();
++        db.settle().unwrap();
++        let (by_heads, by_records) = db.merge_key_sources();
++        assert!(by_heads + by_records > 0, "a merge ran");
++        if mixed {
+             assert_eq!(
+-                without_the_clock(&a),
+-                without_the_clock(&b),
+-                "{n} differs between the kept keys' walk and the rescan (tier {tier}, mixed {mixed})"
++                by_heads, 0,
++                "the records' pass: {by_heads} inputs off their heads"
++            );
++        } else {
++            assert_eq!(
++                by_records, 0,
++                "every input's keys off its heads: {by_records} inputs off the records"
+             );
+         }
+-        for d in &dirs {
+-            let _ = std::fs::remove_dir_all(d);
+-        }
++        db.close().unwrap();
++        let _ = std::fs::remove_dir_all(&d);
+     }
+ }
+ 
++
+ /// The segment work's loop plans a merge when none is in flight and a scan
+ /// has come since its last look (`Options::merge_plan_idle`): the chain
+ /// plans only at a landing, so a range left due when the last merge landed
+-- 
+2.43.0
+
