@@ -7552,7 +7552,9 @@ impl BuildPlan {
     /// Whether a drop this build holds to the kernel's count is one a
     /// test's seam keeps from being asked (`ZInject::skip_drops`).
     fn drop_skipped(&self) -> bool {
-        self.inject.as_ref().is_some_and(|i| take_one(&i.drop_skips))
+        self.inject
+            .as_ref()
+            .is_some_and(|i| take_one(&i.drop_skips))
     }
 
     /// The test's hold before the rename waited out, or `true` where the
@@ -9984,7 +9986,6 @@ impl ZInject {
     pub fn skip_drops(&self, drops: u64) {
         self.drop_skips.store(drops, Ordering::Release);
     }
-
 
     /// The next `looks` looks of a settle's wait for the asked form files
     /// read nothing resident.

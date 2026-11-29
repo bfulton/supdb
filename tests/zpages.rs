@@ -9326,7 +9326,10 @@ fn builds_ahead_under_a_cipher_seal_their_form_files_and_keep_them_cold() {
             "{what}: each partition built ahead once: {c:?}"
         );
         let after = db.cipher_counts().unwrap();
-        assert_eq!(after.files, 0, "{what}: a form file with no envelope: {after:?}");
+        assert_eq!(
+            after.files, 0,
+            "{what}: a form file with no envelope: {after:?}"
+        );
         assert_eq!(
             after.adopted, before.adopted,
             "{what}: the cache took a form file nothing reads: {after:?}"
@@ -9336,7 +9339,11 @@ fn builds_ahead_under_a_cipher_seal_their_form_files_and_keep_them_cold() {
             .into_iter()
             .filter(|p| p.to_string_lossy().ends_with(".z"))
             .collect();
-        assert_eq!(envelopes.len() as u64, c.partitions, "{what}: an envelope each");
+        assert_eq!(
+            envelopes.len() as u64,
+            c.partitions,
+            "{what}: an envelope each"
+        );
         for z in &envelopes {
             let len = common::store_len(z) as usize;
             let cached = cached_pages(z, 0, len);
@@ -9355,7 +9362,10 @@ fn builds_ahead_under_a_cipher_seal_their_form_files_and_keep_them_cold() {
             // short and was asked again.
             use std::sync::atomic::Ordering::Acquire;
             assert_eq!(inject.drop_skips.load(Acquire), 0, "{what}: no drop came");
-            assert!(c.drops_again >= 1, "{what}: the skipped drop not asked again: {c:?}");
+            assert!(
+                c.drops_again >= 1,
+                "{what}: the skipped drop not asked again: {c:?}"
+            );
         }
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -11239,7 +11249,8 @@ fn a_form_file_built_at_a_merges_finish_in_a_coding_taken_back_is_built_again() 
     // the merge not yet attached, and with nothing given back yet. A settle
     // joins the finish builds and attaches nothing.
     assert!(
-        tick_until(&db, 400, |c| c.form_files + c.small_partitions >= c.partitions
+        tick_until(&db, 400, |c| c.form_files + c.small_partitions
+            >= c.partitions
             && codings(&db).iter().all(|&raw| !raw)),
         "every partition block-coded: {:?} {:?}",
         db.zpage_counts(),
