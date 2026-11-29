@@ -180,3 +180,5 @@ Harness at `305851e` (release build, `HOSTILE_WHY=1`; "said" is an earlier-state
 | `cipher 0 3000` | 160 | 21 | 136 | 3: 1 header, 1 last record, 1 record head |
 
 Classified against the pristine log's record boundaries, read in the clear from their length words (`HOSTILE_KEEP`). `pristine`: shape 1 0 errors; shape 4's 178 remain (HL-4).
+
+The gate on `9060084`, each group on its own with a `TMPDIR` of its own: build, test, stride, onefile, lint, wasm, bench and lists all passed. Past the gate's ranges, `fuzz-long.sh cipher 24 1024 50 3` and `... onefile 24 1024 50 3`: 20 blocks ok of 20 each, 57,656 chunks decrypted over the cipher's.
