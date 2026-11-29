@@ -1,0 +1,202 @@
+diff --git a/src/db.rs b/src/db.rs
+index 6230500..fb34943 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -61510,7 +61510,36 @@ mod cipher_looks {
+             // The cache back under its budget with nothing reading, and
+             // its peak started again there: what follows is the drop's.
+             let t = std::time::Instant::now();
++            let mut told = 0u32;
+             while pager.held() > pager.budget() {
++                if t.elapsed() > std::time::Duration::from_secs(3 + u64::from(told) * 3) && told < 4 {
++                    told += 1;
++                    let mut zb = Vec::new();
++                    for e in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
++                        let comm = std::fs::read_to_string(e.path().join("comm")).unwrap_or_default();
++                        if comm.trim().starts_with("supdb-") && comm.trim() != "supdb-pager" {
++                            let stat = std::fs::read_to_string(e.path().join("stat")).unwrap_or_default();
++                            let f: Vec<String> = stat.rsplit(')').next().unwrap_or("").split_whitespace().map(String::from).collect();
++                            let ss = std::fs::read_to_string(e.path().join("schedstat")).unwrap_or_default();
++                            zb.push(format!("{}/{} st {} pol {} ss {}", comm.trim(), e.file_name().to_string_lossy(), f.first().cloned().unwrap_or_default(), f.get(38).cloned().unwrap_or_default(), ss.trim()));
++                        }
++                    }
++                    eprintln!(
++                        "PROBE close away {away} at {:?} held {} unbacked {} files {:?} threads {zb:?} counts {:?}",
++                        t.elapsed(), pager.held(), pager.unbacked(), pager.probe_unbacked(), pager.counts()
++                    );
++                    let names: Vec<String> = vault::names(&db.dir).unwrap_or_default().into_iter().filter(|n| n.starts_with("zpg")).collect();
++                    if told == 1 {
++                        let stuck: Vec<String> = pager.probe_unbacked().into_iter().map(|(l, _)| l.split(".zpg").next().unwrap_or("").to_string()).collect();
++                        for l in vault::PROBE_ZTRACE.lock().unwrap().iter() {
++                            if stuck.iter().any(|k| !k.is_empty() && l.contains(k.as_str())) {
++                                eprintln!("PROBE ztrace {l}");
++                            }
++                        }
++                    }
++                    eprintln!("PROBE close views {:?}", vault::probe_views(&db.dir).into_iter().filter(|v| v.contains("zpg") || v.contains("mapped")).collect::<Vec<_>>());
++                    eprintln!("PROBE close names {names:?} z {:?} finish_names {:?}", db.zpage_counts(), db.shared.z_finish_names.lock().map(|v| v.clone()).unwrap_or_default());
++                }
+                 assert!(
+                     t.elapsed() < std::time::Duration::from_secs(20),
+                     "away {away}: the cache stayed over its budget before the drop: {:?}",
+@@ -61518,6 +61547,13 @@ mod cipher_looks {
+                 );
+                 std::thread::sleep(std::time::Duration::from_millis(2));
+             }
++            if std::env::var_os("SUPDB_PROBE_ZALL").is_some() {
++                for l in vault::PROBE_ZTRACE.lock().unwrap().iter() {
++                    eprintln!("PROBE zall away {away} {l}");
++                }
++                eprintln!("PROBE zall views {:?} under {}", vault::probe_views(&db.dir).into_iter().filter(|v| v.contains("zpg")).collect::<Vec<_>>(), vault::under(&db.dir).is_some());
++                eprintln!("PROBE zall away {away} unbacked {:?} z prebuilt {} builds {} starts {} collected {}", pager.probe_unbacked(), db.zpage_counts().prebuilt, db.zpage_counts().builds, db.zpage_counts().build_starts, db.zpage_counts().build_collected);
++            }
+             pager.restart_peak();
+             let before = pager.counts();
+             drop(db);
+diff --git a/src/db/pager.rs b/src/db/pager.rs
+index 5521730..f4746e6 100644
+--- a/src/db/pager.rs
++++ b/src/db/pager.rs
+@@ -843,6 +843,23 @@ impl Pager {
+         self.freed_era.load(Ordering::Relaxed)
+     }
+ 
++    /// PROBE: a file's label.
++    #[cfg(test)]
++    pub(crate) fn probe_label_of(f: &Paged) -> String {
++        format!("{} backed {}", f.label, f.back.get().is_some())
++    }
++
++    /// PROBE: each file with no envelope yet, its label and present bytes.
++    #[cfg(test)]
++    pub(crate) fn probe_unbacked(&self) -> Vec<(String, u64)> {
++        lock(&self.files)
++            .iter()
++            .filter_map(Weak::upgrade)
++            .filter(|f| f.back.get().is_none())
++            .map(|f| (format!("{} owners {}", f.label, Arc::strong_count(&f) - 1), (f.present.load(Ordering::Relaxed) * CHUNK) as u64))
++            .collect()
++    }
++
+     /// The evictor stopped and joined: for the store's close. What the
+     /// cache holds stays lent until its files go.
+     pub(crate) fn stop(&self) {
+diff --git a/src/db/vault.rs b/src/db/vault.rs
+index a0d49b2..d465c32 100644
+--- a/src/db/vault.rs
++++ b/src/db/vault.rs
+@@ -1595,6 +1595,8 @@ impl Vault {
+     }
+ 
+     fn remove(&self, name: &str) -> Result<()> {
++        #[cfg(test)]
++        probe_ztrace("remove", name);
+         let mut files = lock(&self.files);
+         let e = files
+             .remove(name)
+@@ -1627,6 +1629,8 @@ impl Vault {
+     }
+ 
+     fn rename(&self, from: &str, to: &str) -> Result<()> {
++        #[cfg(test)]
++        probe_ztrace(&format!("rename-to {to}"), from);
+         let mut files = lock(&self.files);
+         let e = files
+             .remove(from)
+@@ -2131,6 +2135,27 @@ impl Vault {
+     /// back and dropped, as a plain store drops such a file's pages
+     /// (`zfile::BuildPlan::drop_output`).
+     fn persist_form(&self, seg: &str, form: &str, sync: bool, cold: bool) -> Result<bool> {
++        #[cfg(test)]
++        let why = {
++            let files = lock(&self.files);
++            let s = match files.get(seg) {
++                None => "seg absent".to_string(),
++                Some(e) => format!("seg mem {} page {} disk {:?}", e.mem.is_some(), e.page.is_some(), e.disk.as_ref().map(|d| d.kind == Kind::Seg)),
++            };
++            let f = match files.get(form) {
++                None => "form absent".to_string(),
++                Some(e) => format!("form mem {} page {} disk {}", e.mem.is_some(), e.page.is_some(), e.disk.is_some()),
++            };
++            let segs: Vec<&String> = files.keys().filter(|k| k.contains(seg.split('.').next().unwrap_or(seg).get(..12).unwrap_or(""))).collect();
++            format!("seg {seg}: {s}; {f}; like {segs:?}")
++        };
++        let r = self.persist_form_inner(seg, form, sync, cold);
++        #[cfg(test)]
++        probe_ztrace(&format!("persist_form {:?} [{why}]", r.as_ref().map_err(|e| e.to_string())), form);
++        r
++    }
++
++    fn persist_form_inner(&self, seg: &str, form: &str, sync: bool, cold: bool) -> Result<bool> {
+         // Outside the lock a segment's persist takes: a form file is one
+         // builder's, and its envelope, megabytes on a thread at idle
+         // priority, is not to stand in front of a seal's.
+@@ -4262,7 +4287,11 @@ pub(crate) fn map(path: impl AsRef<Path>) -> Result<MmapBytes> {
+     match behind(path) {
+         Behind::Plain => MmapBytes::open(path),
+         Behind::Vault(v, name) if passes(&name) => MmapBytes::open(&v.real.join(name)),
+-        Behind::Vault(v, name) => Ok(MmapBytes::paged(v.page_of(&name)?)),
++        Behind::Vault(v, name) => {
++            #[cfg(test)]
++            probe_ztrace("map", &name);
++            Ok(MmapBytes::paged(v.page_of(&name)?))
++        }
+         Behind::One(o, name) => match o.map(&name) {
+             Some(m) => m,
+             None => MmapBytes::open(path),
+@@ -4296,6 +4325,55 @@ pub(crate) fn check(dir: impl AsRef<Path>) -> Result<()> {
+     }
+ }
+ 
++/// PROBE: what happened to each form file's name, with where.
++#[cfg(test)]
++pub(crate) static PROBE_ZTRACE: Mutex<Vec<String>> = Mutex::new(Vec::new());
++
++#[cfg(test)]
++pub(crate) fn probe_ztrace(what: &str, name: &str) {
++    if !name.contains("zpg") {
++        return;
++    }
++    let bt = std::backtrace::Backtrace::force_capture().to_string();
++    let frames: Vec<&str> = bt
++        .lines()
++        .filter(|l| l.contains("supdb::") && !l.contains("probe_ztrace"))
++        .map(|l| l.trim().trim_start_matches(|c: char| c.is_ascii_digit() || c == ':').trim())
++        .take(7)
++        .collect();
++    let t = std::thread::current();
++    lock(&PROBE_ZTRACE).push(format!(
++        "{what} {name} on {} | {}",
++        t.name().unwrap_or("?"),
++        frames.join(" < ")
++    ));
++}
++
++/// PROBE: every place the vault holds a paged view: entries by name, and
++/// mapped files' owed views.
++#[cfg(test)]
++pub(crate) fn probe_views(dir: impl AsRef<Path>) -> Vec<String> {
++    let Some(v) = under(dir.as_ref()) else {
++        return Vec::new();
++    };
++    let mut out = Vec::new();
++    for (name, e) in lock(&v.files).iter() {
++        if let Some(p) = &e.page {
++            out.push(format!("entry {name} page {} mem {} disk {}", Pager::probe_label_of(p), e.mem.is_some(), e.disk.is_some()));
++        } else if e.mem.is_some() {
++            out.push(format!("entry {name} mem only"));
++        }
++    }
++    for m in lock(&v.mapped).iter() {
++        out.push(format!(
++            "mapped maps {} owed {:?}",
++            m.maps,
++            m.owed.as_ref().map(|(p, _)| Pager::probe_label_of(p))
++        ));
++    }
++    out
++}
++
+ /// A hold on the reads of the store in `dir` by this thread, for a thread
+ /// that reads the store's files with no slot of its reader table pinned:
+ /// nothing for a plain store, whose mappings are the kernel's to page.
