@@ -6514,8 +6514,12 @@ fn ss_commit_answer(db: &mut Db) -> std::io::Error {
 /// A store of one partition over 400,000 keys and two pieces over keys it
 /// holds, so that the second piece's durable landing starts a merge of the
 /// range, as `tests/db.rs`'s held-landing tests build it. `before_second`
-/// runs before the second piece's seal. Every commit is under
-/// `SyncPolicy::Always`, so every write is acknowledged when it returns.
+/// runs before the second piece's seal; every caller holds the merge's
+/// landing there (`Db::hold_merge_landing`), since the wait below for the
+/// merge's start, and every phase a caller reads with the merge in
+/// flight, needs it standing, and a merge nothing holds can land before
+/// either looks. Every commit is under `SyncPolicy::Always`, so every
+/// write is acknowledged when it returns.
 fn ss_store_with_a_merge_due(
     d: &Path,
     base: Options,
@@ -6658,7 +6662,9 @@ fn a_seal_whose_directory_fsync_failed_is_named_by_no_manifest() {
 fn a_seal_whose_data_fsync_failed_after_its_publish_is_named_by_no_manifest() {
     let d = dir("dur-ss-datasync");
     let mut model = SsModel::new();
-    let (mut db, opts) = ss_store_with_a_merge_due(&d, common::files(base()), &mut model, |_| {});
+    let (mut db, opts) = ss_store_with_a_merge_due(&d, common::files(base()), &mut model, |db| {
+        db.hold_merge_landing(true)
+    });
     assert_eq!(db.levels(), (1, 2));
     let pieces_before = seg_names(&d);
     let covered_before = ss_newest(&d).unwrap().1;
@@ -6670,8 +6676,10 @@ fn a_seal_whose_data_fsync_failed_after_its_publish_is_named_by_no_manifest() {
     wait_for("the third piece's publish", || db.levels() == (1, 3));
     let third = ss_new_piece(&d, &pieces_before);
     assert!(ss_end_seq(&third) > covered_before, "the premise");
-    // The merge finished and held behind the seal, so it lands after the
-    // seal's failure and not before it.
+    // The merge let go inside the window: it finishes and is held behind
+    // the seal, so it lands after the seal's failure and not before it.
+    assert!(db.in_flight().1, "the merge, held, is in flight");
+    db.hold_merge_landing(false);
     wait_for("a merge held for the seal", || {
         db.seal_waits().held_landings > 0
     });
@@ -6817,13 +6825,18 @@ fn a_later_seal_names_no_seal_whose_fsync_failed_and_retires_none_of_its_log() {
 fn a_seal_whose_envelope_failed_under_a_cipher_is_made_durable_by_no_manifest() {
     let d = dir("dur-ss-cipher");
     let mut model = SsModel::new();
-    let (mut db, opts) = ss_store_with_a_merge_due(&d, under_cipher(), &mut model, |_| {});
+    let (mut db, opts) = ss_store_with_a_merge_due(&d, under_cipher(), &mut model, |db| {
+        db.hold_merge_landing(true)
+    });
     assert_eq!(db.levels(), (1, 2));
     let late_before = db.cipher_counts().unwrap().late;
     db.hold_seal_durable(true);
     ss_third(&mut db, &mut model);
     db.seal().unwrap();
     wait_for("the third piece's publish", || db.levels() == (1, 3));
+    // The merge let go inside the window, to finish under the seal's hold.
+    assert!(db.in_flight().1, "the merge, held, is in flight");
+    db.hold_merge_landing(false);
     wait_for("a merge held for the seal", || {
         db.seal_waits().held_landings > 0
     });
@@ -14081,7 +14094,11 @@ fn a_merge_whose_helper_sync_failed_lands_nothing() {
     };
     let mut model = SsModel::new();
     let armed = fault.clone();
-    let (mut db, opts) = ss_store_with_a_merge_due(&d, base, &mut model, move |_| armed.arm(true));
+    let (mut db, opts) = ss_store_with_a_merge_due(&d, base, &mut model, move |db| {
+        armed.arm(true);
+        db.hold_merge_landing(true)
+    });
+    db.hold_merge_landing(false);
     wait_for("the merge's end", || !db.in_flight().1);
     assert!(fault.failed() >= 1, "the merge's helper met its failure");
     let e = ss_commit_answer(&mut db);

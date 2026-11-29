@@ -7187,10 +7187,23 @@ fn fold_model_with(block_cache: bool, hot_copy: bool) {
     m.append(&mut db, &key(30), "f");
     m.append(&mut db, &key(33), "f");
     db.commit().unwrap();
+    // The seal's landing held until the settle below: every phase up to
+    // it reads with the frozen table standing, which the segment work,
+    // on a thread of its own, would otherwise land as soon as the seal
+    // finished -- in one file, within the first check.
+    let standing = |db: &Db, at: &str| {
+        assert_eq!(
+            (db.frozen_tables(), db.in_flight().0),
+            (1, true),
+            "{at}: the held seal's frozen table stands"
+        );
+    };
+    db.hold_seal_landing(true);
     db.seal().unwrap();
-    assert!(db.in_flight().0);
+    standing(&db, "the seal");
     m.check(&db, "frozen over the partitions, snapshot built");
     held(&db, 0);
+    standing(&db, "frozen over the partitions, snapshot built");
     // Live writes to frozen keys, each creating a live entry.
     m.delete(&mut db, &key(300));
     m.append(&mut db, &key(303), "l");
@@ -7200,6 +7213,7 @@ fn fold_model_with(block_cache: bool, hot_copy: bool) {
     m.append(&mut db, &key(603), "l");
     m.check(&db, "live over frozen, through the side list");
     held(&db, 0);
+    standing(&db, "live over frozen, through the side list");
     // More keys than the side list may hold before a scan rebuilds the
     // snapshot: the rebuild happens with the tables standing, and the
     // writes after are filed under blocks whose bounds were walked again.
@@ -7211,6 +7225,7 @@ fn fold_model_with(block_cache: bool, hot_copy: bool) {
     }
     m.check(&db, "a burst that rebuilds the snapshot under the tables");
     held(&db, 0);
+    standing(&db, "a burst that rebuilds the snapshot under the tables");
     // With the forms holding the pieces' fold alone, a block dense with
     // memtable keys overlays the snapshot and is not held wide.
     assert!(
@@ -7224,6 +7239,7 @@ fn fold_model_with(block_cache: bool, hot_copy: bool) {
     }
     m.check(&db, "a burst the wide blocks file");
     held(&db, 0);
+    standing(&db, "a burst the wide blocks file");
     // Still under the rebuild threshold, and past the count the memtable
     // holds before it rehashes: every filed key's slot is renumbered,
     // in the wide blocks' orders and in the snapshot's side runs, and
@@ -7233,6 +7249,7 @@ fn fold_model_with(block_cache: bool, hot_copy: bool) {
     }
     m.check(&db, "a burst that rehashes under the filed keys");
     held(&db, 0);
+    standing(&db, "a burst that rehashes under the filed keys");
     // Past the snapshot's count: the rebuild happens with wide blocks
     // standing that hold filed keys, whose order names slots the new
     // snapshot holds.
@@ -7241,6 +7258,7 @@ fn fold_model_with(block_cache: bool, hot_copy: bool) {
     }
     m.check(&db, "a burst that rebuilds the snapshot under wide blocks");
     held(&db, 0);
+    standing(&db, "a burst that rebuilds the snapshot under wide blocks");
     // Keys filed into wide blocks after that rebuild: a wide block kept
     // across it would count them against the order it made before.
     for k in 10600..10640 {
@@ -7249,6 +7267,7 @@ fn fold_model_with(block_cache: bool, hot_copy: bool) {
     m.delete(&mut db, &burst(7));
     m.check(&db, "keys filed into wide blocks after the rebuild");
     held(&db, 0);
+    standing(&db, "keys filed into wide blocks after the rebuild");
     assert!(
         !block_cache || hot_copy || db.block_cache_wide() > 0,
         "the wide blocks stand after the rebuild"
@@ -7263,6 +7282,8 @@ fn fold_model_with(block_cache: bool, hot_copy: bool) {
     m.append(&mut db, "key-00151y", "between-after-rebuild");
     m.check(&db, "writes filed after the rebuild");
     held(&db, 0);
+    standing(&db, "writes filed after the rebuild");
+    db.hold_seal_landing(false);
     db.settle().unwrap();
     m.check(&db, "pieces and live");
     held(&db, 0);
@@ -8529,8 +8550,16 @@ fn a_read_consults_the_pieces_over_its_range() {
     assert_eq!(db.levels(), (parts, 2 * parts));
     assert!(db.pieces_aligned());
     write(&mut db, "f");
+    // The seal's landing held while the reads count the frozen table
+    // among their sources: the segment work, on a thread of its own,
+    // lands a finished seal itself.
+    db.hold_seal_landing(true);
     db.seal().unwrap();
-    assert!(db.in_flight().0);
+    assert_eq!(
+        (db.frozen_tables(), db.in_flight().0),
+        (1, true),
+        "the held seal's frozen table stands"
+    );
     for k in (0..600).step_by(3) {
         db.append(key(k).as_bytes(), val("l").as_bytes());
     }
@@ -8540,6 +8569,11 @@ fn a_read_consults_the_pieces_over_its_range() {
         assert_eq!(got, want(&all), "key {k} over aligned pieces");
         assert_eq!((n, c), (10, 10), "key {k}");
     }
+    assert_eq!(
+        (db.frozen_tables(), db.in_flight().0),
+        (1, true),
+        "the reads over aligned pieces: the held seal's frozen table stands"
+    );
     // Tombstones: live first, then sealed with the live values into a
     // third piece over every range, where a read of a deleted key finds
     // the tombstone and skips every source below it, and a read of its
@@ -8550,6 +8584,7 @@ fn a_read_consults_the_pieces_over_its_range() {
         let (got, n, c) = read(&db, k);
         assert!(got.is_empty() && n == 0 && c == 0, "key {k} deleted live");
     }
+    db.hold_seal_landing(false);
     db.seal().unwrap();
     db.settle().unwrap();
     assert!(db.pieces_aligned());
@@ -8603,12 +8638,25 @@ fn a_seal_drops_the_scan_snapshot_before_the_next_rehash() {
     }
     db.commit().unwrap();
     m.check(&db, "a snapshot over thousands of live keys");
+    // The seal's landing held while the inserts rehash the table it left:
+    // the segment work, on a thread of its own, lands a finished seal
+    // itself.
+    let standing = |db: &Db, at: &str| {
+        assert_eq!(
+            (db.frozen_tables(), db.in_flight().0),
+            (1, true),
+            "{at}: the held seal's frozen table stands"
+        );
+    };
+    db.hold_seal_landing(true);
     db.seal().unwrap();
-    assert!(db.in_flight().0);
+    standing(&db, "the seal");
     for k in 0..600 {
         m.append(&mut db, &format!("new-{k:05}"), "n");
     }
     m.check(&db, "inserts past a rehash of the memtable the seal made");
+    standing(&db, "inserts past a rehash of the memtable the seal made");
+    db.hold_seal_landing(false);
     db.settle().unwrap();
     m.check(&db, "the seal joined");
 }
@@ -14219,7 +14267,10 @@ fn a_merge_that_finishes_while_a_seal_is_between_its_phases_lands_after_it() {
     db.flush().unwrap();
     assert_eq!(db.levels(), (1, 0), "one partition over every key");
     // Two pieces over keys the partition holds: the second's durable
-    // landing starts the merge of the range.
+    // landing starts the merge of the range, which is held before it
+    // returns until the third piece is published below: unheld, a merge of
+    // the partition could finish and land before the writer looked.
+    db.hold_merge_landing(true);
     for (tag, base) in [("a", 1000u32), ("b", 2000u32)] {
         for i in 0..10 {
             put(&mut db, &mut model, &key(base + i), tag);
@@ -14249,8 +14300,10 @@ fn a_merge_that_finishes_while_a_seal_is_between_its_phases_lands_after_it() {
         db.in_flight().1,
         "the merge landed before the third piece was published; the case was not reached"
     );
-    // The merge finishes under the hold, and the segment work finds it
-    // finished and leaves it: that look is what the counter counts.
+    // The merge let go inside the window: it finishes under the seal's
+    // hold, and the segment work finds it finished and leaves it, which
+    // is the look the counter counts.
+    db.hold_merge_landing(false);
     wait_for("a merge held for the seal", || {
         db.seal_waits().held_landings > 0
     });
@@ -15489,6 +15542,12 @@ fn a_write_after_a_handed_seal_takes_a_fresh_table_from_whichever_side_swapped()
         }
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let readers = tail_readers(&db, n, &stop);
+        // The handed table's landing held until the writer has written
+        // over it: the seal of sixty thousand keys is tens of
+        // milliseconds, which a writer slow to come back after its sync
+        // could lose, and the segment work, on a thread of its own, lands
+        // a finished seal itself.
+        db.hold_seal_landing(true);
         db.sync().unwrap();
         assert!(db.in_flight().0, "the tail's seal is in flight");
         db.put(&tail_key(3), &tail_val(2));
@@ -15503,6 +15562,8 @@ fn a_write_after_a_handed_seal_takes_a_fresh_table_from_whichever_side_swapped()
             db.put(&tail_key(k), &tail_val(2));
         }
         db.commit().unwrap();
+        assert!(db.in_flight().0, "the held seal is in flight");
+        db.hold_seal_landing(false);
         // Until the landing, the handed table is the frozen one and the
         // reads merge both; after it, the piece and the live table.
         let t = std::time::Instant::now();
@@ -17015,8 +17076,14 @@ fn an_open_cut_tail_handed_beside_a_seal_in_flight_is_promoted_on_its_keys() {
         db.commit().unwrap();
         // Counted out at its manifest, a seal is not in flight while its
         // landing's promotion still runs: the piece must be gone too.
+        // Nothing in flight read first and the levels after it: once no
+        // seal is in flight only this thread hands one, and a seal still
+        // promoting reads as a piece. Read the other way round, a seal
+        // that landed between the two readings left the levels one
+        // partition short of the store the hold was set on.
+        let quiet = !db.in_flight().0;
         let lv = db.levels();
-        if !held && lv.0 >= 2 && lv.1 == 0 && !db.in_flight().0 {
+        if !held && quiet && lv.0 >= 2 && lv.1 == 0 {
             parts = lv.0;
             db.hold_seal_landing(true);
             held = true;
