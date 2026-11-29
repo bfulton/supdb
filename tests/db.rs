@@ -4279,7 +4279,7 @@ fn ordered_pieces_are_promoted_to_partitions_without_a_merge() {
 
 #[test]
 fn a_wal_header_torn_by_power_loss_opens_and_is_rewritten() {
-    // A seal rotates to a fresh WAL whose eight-byte header has been
+    // A seal rotates to a fresh WAL whose twenty-byte header has been
     // written and not synced -- nothing in it has, until the first commit
     // into it. A power loss there leaves a prefix of the header, and the
     // store must open on its segments alone, then write a whole header
@@ -4314,11 +4314,13 @@ fn a_wal_header_torn_by_power_loss_opens_and_is_rewritten() {
     }
     db.flush().unwrap();
     drop(db);
-    for (round, cut) in [0u64, 1, 3, 7].into_iter().enumerate() {
+    // Cut inside the name, at the kind, and inside the salt and its CRC
+    // (`WAL_SALTED`), which a power loss leaves as it leaves the rest.
+    for (round, cut) in [0u64, 1, 3, 7, 8, 12, 19].into_iter().enumerate() {
         let live = newest_wal(&d);
         assert_eq!(
             std::fs::metadata(&live).unwrap().len(),
-            8,
+            20,
             "a rotated WAL holds only its header"
         );
         std::fs::OpenOptions::new()
@@ -4382,7 +4384,7 @@ fn a_recycled_wal_never_adopts_a_frame_from_its_previous_life() {
     db.settle().unwrap();
     // The flush's landing retired the files it covers and kept one as the
     // spare; the next rotation takes it, and the live WAL is then a
-    // recycled file with a long stale tail behind an eight-byte header.
+    // recycled file with a long stale tail behind a twenty-byte header.
     assert!(
         std::fs::read_dir(&d).unwrap().any(|e| e
             .unwrap()
@@ -4729,7 +4731,12 @@ fn a_flipped_byte_anywhere_in_a_batch_is_damage_before_a_whole_batch_and_a_tear_
     let full = std::fs::read(&wal).unwrap();
     let tail = *ends.last().unwrap();
     assert!(full.len() >= tail && full[tail..].iter().all(|&b| b == 0));
-    for off in 8..tail {
+    // The header's kind (byte 7), and its salt and their CRC (bytes 8 to
+    // 19, `WAL_SALTED`): every frame is seeded by the salt, so a header
+    // changed there is refused by its own CRC, where read as empty the
+    // file's every commit was dropped.
+    const HEAD: usize = 20;
+    for off in 7..tail {
         let dd = dir(&format!("flip-{off}"));
         for e in std::fs::read_dir(&d).unwrap() {
             let e = e.unwrap();
@@ -4740,6 +4747,19 @@ fn a_flipped_byte_anywhere_in_a_batch_is_damage_before_a_whole_batch_and_a_tear_
         let mut damaged = full.clone();
         damaged[off] ^= 0x5a;
         std::fs::write(dd.join("wal-00000000"), &damaged).unwrap();
+        if off < HEAD {
+            let e = Db::open(&dd, common::options())
+                .err()
+                .unwrap_or_else(|| panic!("offset {off}: a changed header opened"));
+            let words = if off == 7 {
+                "not a supdb WAL"
+            } else {
+                "wal-00000000's header is damaged"
+            };
+            assert!(e.to_string().contains(words), "offset {off}: {e}");
+            let _ = std::fs::remove_dir_all(&dd);
+            continue;
+        }
         // The batch that holds this byte, and so the number that survive;
         // and whether a whole batch after a commit frame that verifies
         // stands behind it.
@@ -8871,10 +8891,10 @@ fn an_ordered_load_goes_straight_into_segments() {
                 m.check(&db, &format!("under the direct segment, batch {batch}"));
             }
         }
-        // Nothing but the WAL's eight-byte header.
+        // Nothing but the WAL's twenty-byte header.
         let (_, _, written) = db.wal_durable();
         assert!(
-            written <= 8,
+            written <= 20,
             "the WAL took {written} bytes under an ordered load"
         );
         // The segments closed at the seal threshold, and joined as a
@@ -8892,7 +8912,7 @@ fn an_ordered_load_goes_straight_into_segments() {
             m.append(&mut db, &key(k), &val(k));
         }
         db.commit().unwrap();
-        assert!(db.wal_durable().2 <= 8);
+        assert!(db.wal_durable().2 <= 20);
         let (parts, l0) = db.levels();
         // Not in order: inserts past the end, then an update of a loaded
         // key. The inserts went into the run; at the update the run's
@@ -9131,10 +9151,10 @@ fn a_value_the_record_cannot_hold_sends_its_batch_through_the_wal() {
         // (`Options::run_spare`).
         let began = std::fs::metadata(d.join("direct-00000000.tmp")).is_ok_and(|m| m.len() > 0);
         if big {
-            assert!(written > 8, "{name}: through the WAL");
+            assert!(written > 20, "{name}: through the WAL, past its header");
             assert!(!began, "{name}: no segment opened");
         } else {
-            assert!(written <= 8, "{name}: the WAL untouched");
+            assert!(written <= 20, "{name}: the WAL untouched");
             assert!(began, "{name}: a segment open");
         }
         db.crash();
@@ -19009,12 +19029,12 @@ fn a_loose_rotation_syncs_nothing_and_a_gap_at_its_boundary_ends_the_log() {
     db.commit().unwrap();
     drop(db);
     assert_eq!(
-        std::fs::read(d.join("wal-00000000")).unwrap()[7],
+        (std::fs::read(d.join("wal-00000000")).unwrap()[7] & 0x0f),
         4,
         "the first file heads the chain"
     );
     assert_eq!(
-        std::fs::read(d.join("wal-00000001")).unwrap()[7],
+        (std::fs::read(d.join("wal-00000001")).unwrap()[7] & 0x0f),
         5,
         "the new file says the one before it was left loose"
     );
@@ -19046,7 +19066,7 @@ fn a_loose_rotation_syncs_nothing_and_a_gap_at_its_boundary_ends_the_log() {
     }
     assert_eq!(
         std::fs::metadata(dd.join("wal-00000001")).unwrap().len(),
-        8,
+        20,
         "the live file is cut to its header"
     );
     db.append(b"after", b"A");
@@ -19060,7 +19080,11 @@ fn a_loose_rotation_syncs_nothing_and_a_gap_at_its_boundary_ends_the_log() {
     let dd = crashed("loose-rotation-chained");
     let p = dd.join("wal-00000001");
     let mut file = std::fs::read(&p).unwrap();
-    file[7] = 4;
+    // Chained as `Wal::chain` writes it: the kind, its bits kept, and the
+    // CRC over the kind and the salt (`WAL_SALTED`).
+    file[7] = file[7] & 0xf0 | 4;
+    let crc = common::crc32c_from(0, &file[7..16]);
+    file[16..20].copy_from_slice(&crc.to_le_bytes());
     std::fs::write(&p, &file).unwrap();
     let e = Db::open(&dd, buffered.clone())
         .err()
@@ -19084,9 +19108,10 @@ fn a_loose_rotation_syncs_nothing_and_a_gap_at_its_boundary_ends_the_log() {
     }
     db.commit().unwrap();
     drop(db);
-    // Chained, and begun under a policy that syncs each frame before the
-    // next is written (`WAL_SYNCED_EACH`, the kind's 0x10).
-    assert_eq!(std::fs::read(d2.join("wal-00000001")).unwrap()[7], 0x14);
+    // Chained, begun under a policy that syncs each frame before the next
+    // is written (`WAL_SYNCED_EACH`, the kind's 0x10), and salted
+    // (`WAL_SALTED`, 0x20).
+    assert_eq!(std::fs::read(d2.join("wal-00000001")).unwrap()[7], 0x34);
     tear(&d2.join("wal-00000000"));
     let e = Db::open(&d2, durable)
         .err()
@@ -19147,7 +19172,7 @@ fn the_first_sync_by_policy_after_a_loose_rotation_syncs_the_closed_file_and_cha
     );
     let w = db.seal_waits();
     assert!(w.rotated_unsynced > 0 && w.loose_synced == 0, "{w:?}");
-    let header = |d: &std::path::Path| std::fs::read(d.join("wal-00000001")).unwrap()[7];
+    let header = |d: &std::path::Path| std::fs::read(d.join("wal-00000001")).unwrap()[7] & 0x0f;
     assert_eq!(header(&d), 5, "left loose");
     // The next commit is the policy's first sync.
     for _ in 0..8 {

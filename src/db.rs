@@ -4715,6 +4715,9 @@ struct Wal {
     /// Whether the header says each frame was synced before the next was
     /// written (`WAL_SYNCED_EACH`), which a rewrite of its kind keeps.
     each: bool,
+    /// The salt the header carries (`WAL_SALTED`), which a rewrite of its
+    /// kind keeps, and the frames' CRCs are seeded with.
+    salt: Option<u64>,
     /// Under a cipher, the most plaintext one log record seals
     /// (`write_sealed`): what its 32-bit length names, less a test's.
     record_max: usize,
@@ -4928,13 +4931,47 @@ const WAL_MAGIC: &[u8; 8] = b"SUPDBWL\x04";
 /// writer under any other policy can leave a later page on the device and
 /// lose an earlier one to a power cut, and under this one cannot, so a
 /// whole batch behind bytes that do not read is damage there and nothing
-/// else (`Wal::replay_frames`). Written where a file is begun under the
-/// policy; cleared, and synced, by an open under another policy before
-/// it writes (`Wal::open_append`), since the file's next frames will not
-/// be; never set on a file begun under another, nor on a sealed log's
-/// header, whose kind byte its key's binding covers. A reader from before
-/// it refuses the kind as no WAL, an error and not a misread.
+/// else (`Wal::replay_frames`) -- in a file whose header is salted
+/// (`WAL_SALTED`), whose batches nothing but the store's writer can make.
+/// Written where a file is begun under the policy; cleared, and synced, by
+/// an open under another policy before it writes (`Wal::open_append`),
+/// since the file's next frames will not be; never set on a file begun
+/// under another, nor on a sealed log's header, whose kind byte its key's
+/// binding covers. A reader from before it refuses the kind as no WAL, an
+/// error and not a misread.
 const WAL_SYNCED_EACH: u8 = 0x10;
+
+/// A plain log's header kind with this bit is followed by eight bytes of
+/// salt, drawn for the file where it is begun (`Wal::begin`) and drawn
+/// again where it is recycled (`Wal::recycle`), which the CRCs of its
+/// frames are seeded with beside its id (`wal_seed`). What it is for: a
+/// caller's key or value is written into the log verbatim, and a seed of
+/// the id alone over an unkeyed CRC let a value hold frames that verify as
+/// a whole batch of the file's own -- one the look past a torn tail took
+/// for damage and refused the store over, under `SyncPolicy::Always`
+/// after an honest crash, and after a clean close where a recycled file's
+/// last life held it. Under the salt a value's writer cannot compute the
+/// seed, and a last life's frames, and anything made for them, do not
+/// verify under the next life's. What it is not: a secret from whoever
+/// can read the store's directory, who can read the salt; the model is
+/// hostile values, not a hostile filesystem, which a store under a cipher
+/// answers. A file whose header carries no salt -- every file from before
+/// it -- is read as before, and what the look finds behind its end is
+/// never a refusal and never read past: it is read short and said
+/// (`Db::log_read_short`). A reader from before it refuses the kind as no
+/// WAL.
+///
+/// The salt is under a CRC of its own beside the kind (`wal_head_crc`),
+/// since a changed byte of it makes no frame of the file verify, and the
+/// file would read as empty: a header that fails it is damage and
+/// refused, never a tear -- every write of a header, whole or its kind,
+/// lands inside the first sector, which a power cut keeps or loses whole
+/// (`WAL_LOST_SECTOR`). Every rewrite of the kind writes the CRC with it,
+/// in the same write (`Wal::kind_head`).
+const WAL_SALTED: u8 = 0x20;
+/// The length of a salted plain header: the name, the kind, the salt, and
+/// the CRC of the kind and the salt.
+const WAL_SALTED_LEN: usize = WAL_MAGIC.len() + 8 + 4;
 
 /// The bit a file begun under `opts` takes in its header's kind
 /// (`WAL_SYNCED_EACH`): a policy that syncs every commit before the next
@@ -4947,9 +4984,10 @@ fn wal_each_bit(opts: &Options) -> u8 {
     }
 }
 
-/// A header kind without the bit that says how its frames were synced.
+/// A header kind without the bits that say how its frames were synced
+/// and that a salt follows it.
 fn wal_base(kind: u8) -> u8 {
-    kind & !WAL_SYNCED_EACH
+    kind & !(WAL_SYNCED_EACH | WAL_SALTED)
 }
 
 /// Whether a plain log's header says each frame was synced before the
@@ -4958,11 +4996,80 @@ fn wal_synced_each(header: &[u8]) -> bool {
     wal_kind(header).is_some() && header[WAL_HEAD.len()] & WAL_SYNCED_EACH != 0
 }
 
+/// The salt a plain log's header carries (`WAL_SALTED`); none for a header
+/// without one, or one too short to hold it.
+fn wal_salt(header: &[u8]) -> Option<u64> {
+    wal_kind(header)?;
+    if header[WAL_HEAD.len()] & WAL_SALTED == 0 {
+        return None;
+    }
+    let s = header.get(WAL_MAGIC.len()..WAL_MAGIC.len() + 8)?;
+    Some(u64::from_le_bytes(s.try_into().unwrap()))
+}
+
+/// The CRC a salted header carries after its salt: of the kind byte, its
+/// bits included, and the salt.
+fn wal_head_crc(kind: u8, salt: u64) -> u32 {
+    let mut b = [0u8; 9];
+    b[0] = kind;
+    b[1..].copy_from_slice(&salt.to_le_bytes());
+    crc32(&b)
+}
+
+/// The bytes of a salted header from its kind on: the kind, the salt and
+/// their CRC (`wal_head_crc`).
+fn wal_salted_tail(kind: u8, salt: u64) -> [u8; WAL_SALTED_LEN - WAL_HEAD.len()] {
+    let mut t = [0u8; WAL_SALTED_LEN - WAL_HEAD.len()];
+    t[0] = kind;
+    t[1..9].copy_from_slice(&salt.to_le_bytes());
+    t[9..].copy_from_slice(&wal_head_crc(kind, salt).to_le_bytes());
+    t
+}
+
+/// Whether a plain log's header, `buf` its first bytes and at least the
+/// salted header's length, was changed: a salted header whose kind and
+/// salt fail their CRC, or a kind whose salt bit was cleared over a
+/// salted header's salt and CRC, which verify as of the kind with the bit.
+fn wal_head_damaged(buf: &[u8]) -> bool {
+    let at = WAL_HEAD.len();
+    let kind = buf[at];
+    let salt = u64::from_le_bytes(buf[at + 1..at + 9].try_into().unwrap());
+    let crc = u32::from_le_bytes(buf[at + 9..at + 13].try_into().unwrap());
+    if kind & WAL_SALTED != 0 {
+        wal_head_crc(kind, salt) != crc
+    } else {
+        wal_head_crc(kind | WAL_SALTED, salt) == crc
+    }
+}
+
+/// The length of a plain log's header as its kind says: the salted one's
+/// where the kind carries the bit.
+fn wal_head_len(header: &[u8]) -> usize {
+    match wal_kind(header) {
+        Some(_) if header[WAL_HEAD.len()] & WAL_SALTED != 0 => WAL_SALTED_LEN,
+        _ => WAL_MAGIC.len(),
+    }
+}
+
+/// An unsalted header of `kind`: what a sealed log's frames are walked
+/// behind once their records are opened, and what a file from before the
+/// salt holds.
 fn wal_header(kind: u8) -> [u8; 8] {
     let mut h = [0u8; 8];
     h[..WAL_HEAD.len()].copy_from_slice(WAL_HEAD);
     h[WAL_HEAD.len()] = kind;
     h
+}
+
+/// The salted header of `kind` (`WAL_SALTED`) with a salt drawn now, and
+/// the salt.
+fn wal_salted_header(kind: u8) -> Result<(Vec<u8>, u64)> {
+    let mut salt = [0u8; 8];
+    crate::crypt::random(&mut salt)?;
+    let salt = u64::from_le_bytes(salt);
+    let mut h = WAL_HEAD.to_vec();
+    h.extend_from_slice(&wal_salted_tail(kind | WAL_SALTED, salt));
+    Ok((h, salt))
 }
 
 /// The kind byte of a header, or none for bytes that are not a WAL's header.
@@ -4976,7 +5083,7 @@ fn wal_kind_named(head: &[u8; 7], header: &[u8]) -> Option<u8> {
     if header.len() < WAL_MAGIC.len() || &header[..WAL_HEAD.len()] != head {
         return None;
     }
-    // The bit for the syncs a plain header alone carries.
+    // The bits for the syncs and the salt a plain header alone carries.
     let k = header[WAL_HEAD.len()];
     let k = if head == WAL_HEAD { wal_base(k) } else { k };
     match k {
@@ -4989,41 +5096,15 @@ fn wal_kind_named(head: &[u8; 7], header: &[u8]) -> Option<u8> {
 /// on every block device; a filesystem's block is a whole number of them.
 const WAL_LOST_SECTOR: usize = 512;
 
-/// Whether a log file's bytes begin with a sector of zeroes, or are zeroes
-/// all through where shorter: the first page of a file no fdatasync ever
-/// covered, lost by a power cut that kept the file's size -- a store just
-/// created, a file a rotation began, a log under a direct run whose own
-/// file was synced at every commit -- which is a log with nothing in it.
-/// No write puts zeroes there, plain or sealed, and an fdatasync covers
-/// the header with the frames, so no frame behind such a sector was ever
-/// acknowledged. A zero header over a first sector that holds anything
-/// else is not a lost page, and stays refused as a header that is not a
-/// log's. A file `Options::recycle_wal` writes through to its length
-/// before its first use was synced with its header, so a crash leaves it
-/// whole there, and so does a recycled file's header, rewritten in place
-/// over one an earlier life synced; a file the open itself begins is not
-/// written through, and reads by this rule as any fresh file does.
-/// Whether a log file of id `id` whose first sector is zeroes holds a commit
-/// frame that verifies anywhere behind it (`wal_head_lost`): a power cut
-/// that kept a page of frames no sync covered leaves one, and so does
-/// damage to a synced first sector over frames that were acknowledged, and
-/// the file cannot say which, since the policy that wrote it was the last
-/// life's. Every offset is tried, the sector having taken the first
-/// frame's length with it; a commit frame's CRC is seeded by the file's id
-/// (`wal_seed`), so another file's frames do not verify here.
-fn wal_commit_behind(buf: &[u8], id: u64) -> bool {
-    let seed = wal_seed(id);
-    let from = WAL_MAGIC.len();
-    if buf.len() < from + FRAME_HEADER + 13 {
-        return false;
-    }
-    (from..=buf.len() - FRAME_HEADER - 13).any(|p| {
-        u32::from_le_bytes(buf[p..p + 4].try_into().unwrap()) == 13 && {
-            let body = &buf[p + FRAME_HEADER..p + FRAME_HEADER + 13];
-            body[8] == WAL_COMMIT
-                && crc32(body) ^ seed == u32::from_le_bytes(buf[p + 4..p + 8].try_into().unwrap())
-        }
-    })
+/// Whether a log file whose first sector is zeroes (`wal_head_lost`)
+/// holds any byte behind it that is not zero: frames a power cut kept
+/// where it lost a page no sync covered, or acknowledged frames behind a
+/// synced first sector that was damaged, and the file cannot say which.
+/// Nothing behind the sector can be verified -- it held the salt the
+/// frames' CRCs are seeded with (`WAL_SALTED`), or, under a cipher, the
+/// file's key -- so any byte there is answered as what it may be.
+fn wal_bytes_behind_lost_head(buf: &[u8]) -> bool {
+    buf.iter().skip(WAL_LOST_SECTOR).any(|&b| b != 0)
 }
 
 /// A log file the open read to an end it could not tell from damage, a
@@ -5037,19 +5118,21 @@ fn wal_commit_behind(buf: &[u8], id: u64) -> bool {
 /// store can keep them, for whoever can tell the two apart. Answered by
 /// `Db::log_read_short`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct LogReadShort {
     /// The log file's name in the store's directory (`wal-<id>`).
     pub file: String,
     /// The name its bytes were kept under in the store's directory before
     /// the open cut them: `wal-<id>.aside`, or `wal-<id>-<n>.aside` where
     /// that name holds other bytes. The store never reads or removes it;
-    /// whoever reads it removes it. `None` under a cipher, whose directory
-    /// holds only the names its vault classes, a copy among none of them.
+    /// whoever reads it removes it. Under a cipher the copy is of the
+    /// sealed log's bytes, as unreadable without the store's key as the
+    /// log. `None` where nothing was kept.
     pub kept: Option<String>,
 }
 
-/// The log files of `ids` in `dir` that `wal_commit_behind` finds a commit
-/// behind a lost first sector in, and those of `behind`, whose replay found
+/// The log files of `ids` in `dir` with a byte that is not zero behind a
+/// lost first sector (`wal_bytes_behind_lost_head`), and those of `behind`, whose replay found
 /// a whole batch behind the end of its walk in a file that cannot say
 /// whether a power cut or damage left it (`Wal::replay`), each copied to a
 /// name of its own (`LogReadShort::kept`) and synced before the replay
@@ -5062,19 +5145,11 @@ pub struct LogReadShort {
 /// these bytes already, as an older file that stays in the chain does at
 /// every open until it retires. A copy the open cannot make or a file it
 /// cannot read refuses the open, nothing cut: the copy is what makes the
-/// cut safe to make. A store under a cipher keeps no copy -- a name the
-/// vault does not class is held in memory and lost at the close -- and
-/// answers each such file with none.
+/// cut safe to make. Under a cipher the copy is of the sealed log's bytes
+/// as they stand, and stands in the store's real directory, where the
+/// vault passes every name of the log's (`vault::passes`): ciphertext, as
+/// the log is.
 fn wal_set_aside(dir: &Path, ids: &[u64], behind: &[u64]) -> Result<Vec<LogReadShort>> {
-    if vault::under(dir).is_some() {
-        return Ok(behind
-            .iter()
-            .map(|&id| LogReadShort {
-                file: format!("wal-{id:08}"),
-                kept: None,
-            })
-            .collect());
-    }
     let kept_nothing = |id: u64, e: std::io::Error| {
         std::io::Error::new(
             e.kind(),
@@ -5092,7 +5167,8 @@ fn wal_set_aside(dir: &Path, ids: &[u64], behind: &[u64]) -> Result<Vec<LogReadS
             .and_then(|mut f| f.read_to_end(&mut bytes))
             .map_err(|e| kept_nothing(id, e))?;
         if bytes.is_empty()
-            || !(behind.contains(&id) || wal_head_lost(&bytes) && wal_commit_behind(&bytes, id))
+            || !(behind.contains(&id)
+                || wal_head_lost(&bytes) && wal_bytes_behind_lost_head(&bytes))
         {
             continue;
         }
@@ -5130,6 +5206,20 @@ fn wal_set_aside(dir: &Path, ids: &[u64], behind: &[u64]) -> Result<Vec<LogReadS
     Ok(out)
 }
 
+/// Whether a log file's bytes begin with a sector of zeroes, or are zeroes
+/// all through where shorter: the first page of a file no fdatasync ever
+/// covered, lost by a power cut that kept the file's size -- a store just
+/// created, a file a rotation began, a log under a direct run whose own
+/// file was synced at every commit -- which is a log with nothing in it.
+/// No write puts zeroes there, plain or sealed, and an fdatasync covers
+/// the header with the frames, so no frame behind such a sector was ever
+/// acknowledged. A zero header over a first sector that holds anything
+/// else is not a lost page, and stays refused as a header that is not a
+/// log's. A file `Options::recycle_wal` writes through to its length
+/// before its first use was synced with its header, so a crash leaves it
+/// whole there, and so does a recycled file's header, rewritten in place
+/// over one an earlier life synced; a file the open itself begins is not
+/// written through, and reads by this rule as any fresh file does.
 fn wal_head_lost(buf: &[u8]) -> bool {
     buf[..buf.len().min(WAL_LOST_SECTOR)]
         .iter()
@@ -5139,10 +5229,24 @@ fn wal_head_lost(buf: &[u8]) -> bool {
 /// The per-file CRC seed. Any mix that separates neighbouring ids will do;
 /// this is splitmix64's finalizer.
 fn wal_seed(id: u64) -> u32 {
-    let mut z = id.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    wal_mix(id) as u32
+}
+
+/// `wal_seed` of a file whose header carries `salt` (`WAL_SALTED`): the
+/// id mixed with the salt, which a value's writer does not know; the id's
+/// alone for a header without one.
+fn wal_file_seed(id: u64, salt: Option<u64>) -> u32 {
+    match salt {
+        Some(salt) => wal_mix(id ^ wal_mix(salt)) as u32,
+        None => wal_seed(id),
+    }
+}
+
+fn wal_mix(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    (z ^ (z >> 31)) as u32
+    z ^ (z >> 31)
 }
 /// What a sealed log's header holds (`Wal::sealed`), `C` the file's
 /// cipher.
@@ -5336,7 +5440,8 @@ impl Wal {
             spills: 0,
             written: head.len() as u64,
             synced: 0,
-            seed: wal_seed(id),
+            seed: wal_file_seed(id, wal_salt(&head)),
+            salt: wal_salt(&head),
             loose: wal_base(kind) != WAL_CHAINED,
             after_run: wal_base(kind) == WAL_LOOSE_RUN,
             each: enc.is_none() && kind & WAL_SYNCED_EACH != 0,
@@ -5360,11 +5465,12 @@ impl Wal {
     }
 
     /// The header a file begun now takes, and under a cipher the file's
-    /// own: the plain header, or the sealed name, the kind, the file's id,
-    /// and a key drawn for this file and wrapped under the store's.
+    /// own: the plain header with a salt drawn for this file
+    /// (`WAL_SALTED`), or the sealed name, the kind, the file's id, and a
+    /// key drawn for this file and wrapped under the store's.
     fn begin(path: &Path, id: u64, kind: u8) -> Result<(Option<vault::LogCipher>, Vec<u8>)> {
         let Some(v) = path.parent().and_then(vault::under) else {
-            return Ok((None, wal_header(kind).to_vec()));
+            return Ok((None, wal_salted_header(kind)?.0));
         };
         // A sealed header's kind carries no word on its syncs
         // (`WAL_SYNCED_EACH`): the key is wrapped as of the kind alone.
@@ -5492,6 +5598,7 @@ impl Wal {
                 written: head.len() as u64,
                 synced: 0,
                 seed: wal_seed(id),
+                salt: None,
                 loose: wal_base(kind) != WAL_CHAINED,
                 after_run: wal_base(kind) == WAL_LOOSE_RUN,
                 each: false,
@@ -5517,7 +5624,16 @@ impl Wal {
         let mut file = vault::open_write(path)?;
         let extent = file.len()?;
         file.seek(SeekFrom::Start(0))?;
-        file.write_all(&wal_header(kind))?;
+        // A salt of this life's, so that nothing of the last life's
+        // verifies under this one's seed (`WAL_SALTED`). The header is one
+        // write inside the first sector: the device holds the last life's
+        // header or this one, and under the last life's salt and this
+        // file's id no frame of either life verifies, so a power cut that
+        // kept this life's frames and lost the header leaves a file that
+        // reads as empty, never one refused -- whatever bit the old kind
+        // carried.
+        let (head, salt) = wal_salted_header(kind)?;
+        file.write_all(&head)?;
         let wal = Wal {
             file,
             path: path.to_path_buf(),
@@ -5533,9 +5649,10 @@ impl Wal {
             held_dropped: 0,
             held_spilled: 0,
             spills: 0,
-            written: WAL_MAGIC.len() as u64,
+            written: head.len() as u64,
             synced: 0,
-            seed: wal_seed(id),
+            seed: wal_file_seed(id, Some(salt)),
+            salt: Some(salt),
             loose: wal_base(kind) != WAL_CHAINED,
             after_run: wal_base(kind) == WAL_LOOSE_RUN,
             each: kind & WAL_SYNCED_EACH != 0,
@@ -5549,7 +5666,7 @@ impl Wal {
             cap: 0,
             ahead_writes: 0,
             ahead_wait_ns: 0,
-            head: WAL_MAGIC.len() as u64,
+            head: head.len() as u64,
             enc: None,
             sealed: Vec::new(),
             fail_next: None,
@@ -5613,13 +5730,15 @@ impl Wal {
         let loose;
         let after_run;
         let each;
-        let mut head = WAL_MAGIC.len() as u64;
+        let mut salt = None;
+        let head;
         let mut enc = None;
         if written == 0 {
             let (e, h) = Wal::begin(path, id, kind)?;
             file.write_all(&h)?;
             written = h.len() as u64;
             head = written;
+            salt = wal_salt(&h);
             each = e.is_none() && kind & WAL_SYNCED_EACH != 0;
             enc = e;
             loose = wal_base(kind) != WAL_CHAINED;
@@ -5643,12 +5762,16 @@ impl Wal {
         } else {
             // The kind replay accepted, kept so a sync by policy knows
             // whether the header is to be rewritten chained.
-            let mut head = [0u8; 8];
+            let mut h = [0u8; WAL_SALTED_LEN];
             file.seek(SeekFrom::Start(0))?;
-            file.read_exact(&mut head)?;
-            loose = matches!(wal_kind(&head), Some(WAL_LOOSE | WAL_LOOSE_RUN));
-            after_run = wal_kind(&head) == Some(WAL_LOOSE_RUN);
-            each = wal_synced_each(&head);
+            let n = (written as usize).min(h.len());
+            file.read_exact(&mut h[..n])?;
+            let h = &h[..wal_head_len(&h[..n]).min(n)];
+            loose = matches!(wal_kind(h), Some(WAL_LOOSE | WAL_LOOSE_RUN));
+            after_run = wal_kind(h) == Some(WAL_LOOSE_RUN);
+            each = wal_synced_each(h);
+            salt = wal_salt(h);
+            head = h.len() as u64;
         }
         // Positioned at the end whichever branch read the header.
         file.seek(SeekFrom::Start(written))?;
@@ -5676,7 +5799,8 @@ impl Wal {
             spills: 0,
             written,
             synced,
-            seed: wal_seed(id),
+            seed: wal_file_seed(id, salt),
+            salt,
             loose,
             after_run,
             dropped: 0,
@@ -6195,9 +6319,18 @@ impl Wal {
             } else {
                 WAL_CHAINED
             };
-            f.write_all(&[kind])?;
-            f.sync_data()?;
             self.each = false;
+            let wrote = f.write_all(&self.kind_head(kind));
+            if let Err(e) = wrote.and_then(|()| f.sync_data()) {
+                // The page cache may now say what the device does not:
+                // the bit is put back, so that the next open reads what
+                // the device may hold, and settles it again.
+                self.each = true;
+                let _ = f
+                    .seek(SeekFrom::Start(WAL_HEAD.len() as u64))
+                    .and_then(|_| f.write_all(&self.kind_head(kind)));
+                return Err(e);
+            }
             return Ok(true);
         }
         if self.written > self.synced.max(self.head) {
@@ -6208,13 +6341,28 @@ impl Wal {
         Ok(false)
     }
 
-    /// The bit of the header's kind that says each frame was synced
-    /// before the next was written, as the file has it.
-    fn each_bit(&self) -> u8 {
+    /// The bits of the header's kind beside the kind, as the file has
+    /// them: each frame synced before the next was written
+    /// (`WAL_SYNCED_EACH`), and a salt after the kind (`WAL_SALTED`).
+    fn kind_bits(&self) -> u8 {
+        let salted = if self.salt.is_some() { WAL_SALTED } else { 0 };
         if self.each {
-            WAL_SYNCED_EACH
+            WAL_SYNCED_EACH | salted
         } else {
-            0
+            salted
+        }
+    }
+
+    /// What a plain header's rewrite to `kind` writes at the kind byte, in
+    /// one write inside the first sector: the kind with the file's bits,
+    /// and under a salt the salt and the CRC that covers them both
+    /// (`wal_head_crc`), so that a header the device holds is either
+    /// rewrite whole.
+    fn kind_head(&self, kind: u8) -> Vec<u8> {
+        let kind = kind | self.kind_bits();
+        match self.salt {
+            Some(salt) => wal_salted_tail(kind, salt).to_vec(),
+            None => vec![kind],
         }
     }
 
@@ -6234,19 +6382,18 @@ impl Wal {
         if !self.loose {
             return Ok(());
         }
-        let mut head = [0u8; WAL_SEALED_LEN - WAL_HEAD.len()];
-        head[0] = WAL_CHAINED | self.each_bit();
-        let n = match &self.enc {
-            None => 1,
+        let head = match &self.enc {
+            None => self.kind_head(WAL_CHAINED),
             Some(enc) => {
-                head[1..9].copy_from_slice(&enc.id().to_le_bytes());
-                head[9..].copy_from_slice(enc.chained());
-                head.len()
+                let mut head = vec![WAL_CHAINED];
+                head.extend_from_slice(&enc.id().to_le_bytes());
+                head.extend_from_slice(enc.chained());
+                head
             }
         };
         let mut f = vault::open_write(&self.path)?;
         f.seek(SeekFrom::Start(WAL_HEAD.len() as u64))?;
-        f.write_all(&head[..n])?;
+        f.write_all(&head)?;
         self.loose = false;
         self.after_run = false;
         if let Some(t) = trace {
@@ -6283,7 +6430,7 @@ impl Wal {
         }
         let mut f = vault::open_write(&self.path)?;
         f.seek(SeekFrom::Start(WAL_HEAD.len() as u64))?;
-        f.write_all(&[WAL_LOOSE_RUN | self.each_bit()])?;
+        f.write_all(&self.kind_head(WAL_LOOSE_RUN))?;
         self.loose = true;
         self.after_run = true;
         Ok(())
@@ -6413,13 +6560,21 @@ impl Wal {
         // sealed as several (`Wal::write_sealed`), whose first bytes are
         // no frame's, and is passed over: what it held is below too.
         let seed = wal_seed(id);
-        while enc.open_past(
-            buf,
-            &mut opened,
-            &mut |n| budget.spend(n),
-            &mut frames,
-            |plain| wal_batch_first(plain, seed).map(|s| s <= from),
-        )? {}
+        loop {
+            match enc.open_past(
+                buf,
+                &mut opened,
+                &mut |n| budget.spend(n),
+                &mut frames,
+                |plain| wal_batch_first(plain, seed).map(|s| s <= from),
+            ) {
+                Ok(true) => continue,
+                Ok(false) => break,
+                // Spent: the walk stops here, and the look below says so.
+                Err(_) if budget.spent() => break,
+                Err(e) => return Err(e),
+            }
+        }
         let (next, valid, ended, _) =
             Wal::replay_frames(&frames, id, from, floor, first, apply, fill)?;
         // The records end at the first that fails its tag. A record of
@@ -6434,9 +6589,15 @@ impl Wal {
         // which a manifest covers.
         let mut behind = false;
         if !ended {
-            behind = enc.records_behind(buf, &opened, &mut |n| budget.spend(n), |plain| {
+            // The work a log's own tail asks spent: read short and said,
+            // never refused, as in the clear (`Wal::replay_frames`).
+            behind = match enc.records_behind(buf, &opened, &mut |n| budget.spend(n), |plain| {
                 wal_record_reaches(plain, seed, next)
-            })?;
+            }) {
+                Ok(found) => found,
+                Err(_) if budget.spent() => true,
+                Err(e) => return Err(e),
+            };
         }
         let valid = opened
             .ends
@@ -6497,7 +6658,6 @@ impl Wal {
         mut apply: impl FnMut(u8, u64, &[u8], &[u8]),
         mut fill: impl FnMut(u64, u64) -> Result<u64>,
     ) -> Result<(u64, u64, bool, bool)> {
-        let seed = wal_seed(id);
         // A file shorter than the header but a prefix of it is a header a
         // power loss tore before its first barrier -- a WAL with nothing in
         // it, not a foreign one. The caller truncates it and the header is
@@ -6515,8 +6675,19 @@ impl Wal {
                 "not a supdb WAL: the header is missing or from an older format",
             ));
         };
+        // A salted header cut short of its salt is torn as one cut short
+        // of its kind.
+        let head = wal_head_len(buf);
+        if buf.len() < head {
+            return Ok((from, 0, false, false));
+        }
+        if buf.len() >= WAL_SALTED_LEN && wal_head_damaged(buf) {
+            return Err(wal_head_changed(id));
+        }
+        let salt = wal_salt(buf);
+        let seed = wal_file_seed(id, salt);
         let loose = (kind == WAL_LOOSE && !first) || kind == WAL_LOOSE_RUN;
-        let mut p = WAL_MAGIC.len();
+        let mut p = head;
         let mut next_seq = from;
         let mut committed_seq = from;
         let mut valid_len = p as u64;
@@ -6588,7 +6759,7 @@ impl Wal {
                             // A run's numbers, if anything holds them.
                             next_seq = fill(next_seq, f)?;
                             if f != next_seq && loose && committed_seq == from {
-                                return Ok((next_seq, WAL_MAGIC.len() as u64, true, false));
+                                return Ok((next_seq, head as u64, true, false));
                             }
                         }
                         for &(_, s, _, _, _) in &batch {
@@ -6649,26 +6820,39 @@ impl Wal {
             // frames after it out of line to the end.
             let mut behind = false;
             if batch_start < buf.len() {
-                // Below this, a commit frame's shape is the file's last life
-                // (`wal_whole_batch_behind`); not the replay's `floor`.
-                let life = last_commit.map_or(from, |s| s + 1);
-                // First the batch after the commit frame the walk ended at,
-                // which no scan has to find; then every offset.
-                let direct = match stopped_at {
-                    Some(e) => wal_batch_at(buf, e, seed, committed_seq, &mut budget)?
-                        .map(|(later, _)| (e - FRAME_HEADER - WAL_COMMIT_BODY, later)),
-                    None => None,
+                // A whole batch of this file's past the sequence reached,
+                // found behind the walk's end: first the batch after the
+                // commit frame the walk ended at, which no scan has to
+                // find; then every offset. Under a salt nothing but the
+                // store's writer made it, a last life's frames included,
+                // and the scan reads to the file's end; without one, a
+                // caller's value may have, and the scan ends at a last
+                // life's commit frames by their shape (`wal_whole_batch_behind`).
+                let life = match salt {
+                    Some(_) => None,
+                    None => Some(last_commit.map_or(from, |s| s + 1)),
                 };
-                let found = match direct {
-                    Some(f) => Some(f),
-                    None => wal_whole_batch_behind(
-                        buf,
-                        seed,
-                        batch_start,
-                        life,
-                        committed_seq,
-                        &mut budget,
-                    )?,
+                let look = (|| -> Result<Option<(usize, u64)>> {
+                    if let Some(e) = stopped_at {
+                        if let Some((later, _)) =
+                            wal_batch_at(buf, e, seed, committed_seq, &mut budget)?
+                        {
+                            return Ok(Some((e - FRAME_HEADER - WAL_COMMIT_BODY, later)));
+                        }
+                    }
+                    wal_whole_batch_behind(buf, seed, batch_start, life, committed_seq, &mut budget)
+                })();
+                let found = match look {
+                    Ok(found) => found,
+                    // The work a log's own tail asks spent: the look stops,
+                    // and the file is read short and said, never refused --
+                    // an honest store whose values were made to cost the
+                    // look opens.
+                    Err(_) if budget.spent() => {
+                        behind = true;
+                        None
+                    }
+                    Err(e) => return Err(e),
                 };
                 if let Some((at, later)) = found {
                     // The whole batch found begins at or below `from`: what
@@ -6676,10 +6860,13 @@ impl Wal {
                     // this file does not apply, and nothing is lost by it. The
                     // walk goes on from that batch, as if the bytes between
                     // were not there (a sealed log's records, `Wal::replay`).
+                    // Only under a salt: without one the batch may be a
+                    // value's, and its frames a caller's.
                     let b = at + FRAME_HEADER + WAL_COMMIT_BODY;
-                    if buf
-                        .get(b + FRAME_HEADER..b + FRAME_HEADER + 8)
-                        .is_some_and(|s| u64::from_le_bytes(s.try_into().unwrap()) <= from)
+                    if salt.is_some()
+                        && buf
+                            .get(b + FRAME_HEADER..b + FRAME_HEADER + 8)
+                            .is_some_and(|s| u64::from_le_bytes(s.try_into().unwrap()) <= from)
                     {
                         p = b;
                         batch_start = b;
@@ -6688,7 +6875,7 @@ impl Wal {
                         stopped_at = None;
                         continue;
                     }
-                    if wal_synced_each(&buf[..WAL_MAGIC.len()]) {
+                    if salt.is_some() && wal_synced_each(buf) {
                         return Err(wal_damaged(id, batch_start, at, later));
                     }
                     behind = true;
@@ -6718,24 +6905,42 @@ fn wal_commit_at(buf: &[u8], q: usize, seed: u32) -> Option<u64> {
 /// and a file made so that every offset leads to a long check would
 /// otherwise cost the square of its length (`wal_whole_batch_behind`,
 /// `vault::LogCipher::open_record_after`).
-pub(crate) struct WalBudget(u64);
+pub(crate) struct WalBudget {
+    left: u64,
+    spent: bool,
+}
 
 impl WalBudget {
     fn of(len: usize) -> WalBudget {
-        WalBudget(4 * len as u64 + (1 << 20))
+        WalBudget::to(4 * len as u64 + (1 << 20))
     }
 
-    /// `n` more bytes spent, or the refusal once the budget is.
+    /// A budget of `left` bytes.
+    fn to(left: u64) -> WalBudget {
+        WalBudget { left, spent: false }
+    }
+
+    /// Whether a spend was refused: the look stopped for its work, and
+    /// what it would have said is unknown.
+    fn spent(&self) -> bool {
+        self.spent
+    }
+
+    /// `n` more bytes spent, or, once the budget is, an error that ends
+    /// the look and says so (`spent`): the open reads the file short and
+    /// says it did, and refuses nothing for it.
     pub(crate) fn spend(&mut self, n: usize) -> Result<()> {
-        match self.0.checked_sub(n as u64) {
-            Some(left) => {
-                self.0 = left;
+        match self.left.checked_sub(n as u64) {
+            Some(left) if !self.spent => {
+                self.left = left;
                 Ok(())
             }
-            None => Err(err(
-                "the log's bytes past its end do not read in the work a log's own leaves: \
-                 its tail is not what a writer or a power cut leaves",
-            )),
+            _ => {
+                self.spent = true;
+                Err(err(
+                    "the look past the log's end spent the work a log's own tail asks",
+                ))
+            }
         }
     }
 }
@@ -6761,6 +6966,10 @@ fn wal_batch_at(
         if end > buf.len() || len < 9 {
             return Ok(None);
         }
+        // Every frame walked is charged, its bytes once, which the batch's
+        // CRC then reads: a run of short frames walked from each of many
+        // places would otherwise cost the square of the run, uncharged.
+        budget.spend(end - q)?;
         if len == WAL_COMMIT_BODY && buf[q + FRAME_HEADER + 8] == WAL_COMMIT {
             let Some(seq) = wal_commit_at(buf, q, seed) else {
                 return Ok(None);
@@ -6768,7 +6977,6 @@ fn wal_batch_at(
             if seq < min {
                 return Ok(None);
             }
-            budget.spend(q - at)?;
             let want = u32::from_le_bytes(buf[q + FRAME_HEADER + 9..end].try_into().unwrap());
             return Ok((crc32(&buf[at..q]) ^ seed == want).then_some((seq, end)));
         }
@@ -6782,7 +6990,7 @@ fn wal_batch_at(
 /// record holds, a file's sequences rising. None for a record that begins
 /// no batch, whose first bytes may be no frame's.
 fn wal_batch_first(plain: &[u8], seed: u32) -> Option<u64> {
-    let mut any = WalBudget(u64::MAX);
+    let mut any = WalBudget::to(u64::MAX);
     wal_batch_at(plain, 0, seed, 0, &mut any).ok()??;
     let s = plain.get(FRAME_HEADER..FRAME_HEADER + 8)?;
     Some(u64::from_le_bytes(s.try_into().unwrap()))
@@ -6793,7 +7001,7 @@ fn wal_batch_first(plain: &[u8], seed: u32) -> Option<u64> {
 /// is what one write gave the file, one batch or the several a held log
 /// spilled (`SyncPolicy::Explicit`), and its plaintext is whole by its tag.
 fn wal_record_reaches(plain: &[u8], seed: u32, need: u64) -> Result<bool> {
-    let mut any = WalBudget(u64::MAX);
+    let mut any = WalBudget::to(u64::MAX);
     let mut at = 0;
     while let Some((seq, end)) = wal_batch_at(plain, at, seed, 0, &mut any)? {
         if seq >= need {
@@ -6814,20 +7022,25 @@ fn wal_record_reaches(plain: &[u8], seed: u32, need: u64) -> Result<bool> {
 /// as any byte: a value of them is a value, and the zeros a pre-written
 /// file runs on in reach no further than `Options::wal_ahead_bytes`.
 ///
-/// What follows a torn tail in a recycled file is not read further than
-/// it must be: the look ends at the second commit frame's shape whose
-/// sequence is below `floor`, the next this file's walk could meet, which
-/// is the file's last life (`Wal::recycle`) -- every frame of which is
-/// below any this life wrote, its file having retired behind a manifest
-/// that covered it. The second and not the first: the byte changed may
-/// be the sequence of the commit frame the walk ended before. A page that
-/// an earlier life's frames came back in, two commit frames of them, is
-/// read so as the log's end.
+/// What follows a torn tail in a recycled file without a salt is not read
+/// further than it must be: with `life`, the look ends at the second
+/// commit frame's shape whose sequence is below it, the next this file's
+/// walk could meet, which is the file's last life (`Wal::recycle`) --
+/// every frame of which is below any this life wrote, its file having
+/// retired behind a manifest that covered it. The second and not the
+/// first: the byte changed may be the sequence of the commit frame the
+/// walk ended before. A page that an earlier life's frames came back in,
+/// two commit frames of them, is read so as the log's end. The stop is
+/// by shape, and a value can hold the shape, so a look that stops there
+/// decides nothing but whether a file is said to be read short. Under a
+/// salt (`WAL_SALTED`, no `life`) a last life's frames verify under no
+/// seed of this life's, nor anything made for them, and the look reads to
+/// the file's end.
 fn wal_whole_batch_behind(
     buf: &[u8],
     seed: u32,
     p: usize,
-    floor: u64,
+    life: Option<u64>,
     need: u64,
     budget: &mut WalBudget,
 ) -> Result<Option<(usize, u64)>> {
@@ -6843,7 +7056,7 @@ fn wal_whole_batch_behind(
                     .try_into()
                     .unwrap(),
             );
-            if seq < floor {
+            if life.is_some_and(|life| seq < life) {
                 below += 1;
                 if below == 2 {
                     return Ok(None);
@@ -6863,6 +7076,20 @@ fn wal_whole_batch_behind(
         q += 1;
     }
     Ok(None)
+}
+
+/// The open's refusal of a log whose salted header was changed
+/// (`wal_head_damaged`): no frame of it verifies without the salt, and read
+/// as empty it would drop every commit the file holds.
+fn wal_head_changed(id: u64) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!(
+            "wal-{id:08}'s header is damaged: its kind and salt fail their CRC, and every \
+             frame of the file is seeded by the salt, so the open cannot read it and refuses \
+             rather than read it as empty; nothing was removed"
+        ),
+    )
 }
 
 /// The open's refusal of a log whose bytes `u0..u1` do not read with a
@@ -65727,11 +65954,28 @@ mod wal_frames {
     /// A frame as a test lays it: kind, key and value.
     type Frame<'a> = (u8, &'a [u8], &'a [u8]);
 
-    /// A log file of id 7 at `path` holding `batches`, each its frames as
-    /// `(kind, key, value)` and its commit frame, numbered from zero.
+    /// The salt the tests' salted log files carry.
+    const SALT: u64 = 0x5a17_5a17_0000_0001;
+
+    /// A salted log file of id 7 at `path` holding `batches`, each its
+    /// frames as `(kind, key, value)` and its commit frame, numbered from
+    /// zero.
     fn log_of(path: &Path, batches: &[&[Frame]]) -> Vec<u8> {
-        let seed = wal_seed(7);
-        let mut buf = WAL_MAGIC.to_vec();
+        log_salted(path, batches, Some(SALT))
+    }
+
+    /// `log_of` under `salt`, or behind an unsalted header, as a file from
+    /// before the salt is.
+    fn log_salted(path: &Path, batches: &[&[Frame]], salt: Option<u64>) -> Vec<u8> {
+        let seed = wal_file_seed(7, salt);
+        let mut buf = match salt {
+            Some(salt) => {
+                let mut h = WAL_HEAD.to_vec();
+                h.extend_from_slice(&wal_salted_tail(WAL_CHAINED | WAL_SALTED, salt));
+                h
+            }
+            None => WAL_MAGIC.to_vec(),
+        };
         let mut seq = 0;
         for b in batches {
             let at = buf.len();
@@ -65794,7 +66038,7 @@ mod wal_frames {
         // put's frame of twenty bytes and its commit frame) and the put
         // before it in its own batch, past its length, CRC word, sequence,
         // kind and key length.
-        let key = WAL_MAGIC.len() + (20 + FRAME_HEADER + WAL_COMMIT_BODY) + 20 + 18;
+        let key = WAL_SALTED_LEN + (20 + FRAME_HEADER + WAL_COMMIT_BODY) + 20 + 18;
         assert_eq!(buf[key], b'n', "premise: the newer frame's key");
         buf[key] ^= 1;
         // A header that says nothing of how its frames were synced: what a
@@ -65808,8 +66052,20 @@ mod wal_frames {
         // One whose frames were each synced before the next: damage.
         buf[WAL_HEAD.len()] |= WAL_SYNCED_EACH;
         std::fs::write(&path, &buf).unwrap();
-        let e = replayed(&path, 0).expect_err("damage before a whole batch opened");
-        assert!(e.to_string().contains("is damaged"), "{e}");
+        let err = replayed(&path, 0).expect_err("damage before a whole batch opened");
+        assert!(err.to_string().contains("is damaged"), "{err}");
+        // The same under an unsalted header, a file from before the salt:
+        // what the look finds may be a value's, and is never a refusal.
+        let mut old = log_salted(&path, &[&a, &middle, &e], None);
+        let key = WAL_MAGIC.len() + (20 + FRAME_HEADER + WAL_COMMIT_BODY) + 20 + 18;
+        old[key] ^= 1;
+        old[WAL_HEAD.len()] |= WAL_SYNCED_EACH;
+        std::fs::write(&path, &old).unwrap();
+        assert_eq!(
+            replayed(&path, 0).unwrap(),
+            ["a=v"],
+            "an unsalted file read to the batch before"
+        );
         // And at the file's end, with nothing behind it: a tear.
         let mut buf = log_of(&path, &[&a, &middle]);
         let at = buf.len() - FRAME_HEADER - WAL_COMMIT_BODY - 1;
@@ -65824,11 +66080,12 @@ mod wal_frames {
     }
 
     /// The look past a frame that failed for a whole batch behind it walks
-    /// zeros as any byte -- a value of them is a value -- and stops at a
-    /// recycled file's last life, whose commit frames are below the
-    /// sequence the walk reached: the second of them, not the first, which
-    /// may be the changed byte. Each held by a whole batch of this file's
-    /// laid beyond it.
+    /// zeros as any byte -- a value of them is a value -- and, in a file
+    /// without a salt, stops at a recycled file's last life, whose commit
+    /// frames are below the sequence the walk reached: the second of them,
+    /// not the first, which may be the changed byte. Under a salt there is
+    /// no stop, and the look reads past a last life to the file's end.
+    /// Each held by a whole batch of this file's laid beyond it.
     #[test]
     fn the_look_past_a_torn_tail_walks_zeros_and_stops_at_a_last_life() {
         let seed = wal_seed(7);
@@ -65844,8 +66101,10 @@ mod wal_frames {
             b
         };
         let look = |b: &[u8]| {
-            wal_whole_batch_behind(b, seed, 0, 10, 10, &mut WalBudget::of(b.len())).unwrap()
+            wal_whole_batch_behind(b, seed, 0, Some(10), 10, &mut WalBudget::of(b.len())).unwrap()
         };
+        let salted =
+            |b: &[u8]| wal_whole_batch_behind(b, seed, 0, None, 10, &mut WalBudget::of(b.len()));
         assert!(
             look(&tail(&[1; 64])).is_some(),
             "premise: the batch behind is found"
@@ -65862,6 +66121,10 @@ mod wal_frames {
         let mut stale = vec![1u8; 3];
         stale.extend_from_slice(&old);
         assert_eq!(look(&tail(&stale)), None, "the last life");
+        assert!(
+            salted(&tail(&stale)).unwrap().is_some(),
+            "under a salt, past the last life"
+        );
         let mut one = vec![1u8; 3];
         one.extend_from_slice(&old[..old.len() / 2]);
         assert!(
@@ -65870,14 +66133,17 @@ mod wal_frames {
         );
     }
 
-    /// Two forged files the look past a torn tail must not choke on (the
-    /// review's items 6 and 8). Forged anchors every few bytes, each a
-    /// commit frame of this file's with one frame behind it running to a
-    /// common forged commit frame at the end, made the look check the
-    /// file's tail once an offset, the square of the file's length: the
-    /// work is a budget of a few lengths, refused once spent. And an anchor
-    /// whose sequence is `u64::MAX` overflowed the sequence the batch
-    /// behind it must reach.
+    /// Three forged files the look past a torn tail must not choke on (the
+    /// review's items 6 and 8, and the second review's item 2). Forged
+    /// anchors every few bytes, each a commit frame of this file's with one
+    /// frame behind it running to a common forged commit frame at the end,
+    /// made the look check the file's tail once an offset, the square of
+    /// the file's length; and anchors each followed by a length that jumps
+    /// to one common run of short frames with no commit frame made it walk
+    /// the run once an anchor, with nothing charged: every frame walked is
+    /// charged, and the work is a budget of a few lengths, which stops the
+    /// look once spent. And an anchor whose sequence is `u64::MAX`
+    /// overflowed the sequence the batch behind it must reach.
     #[test]
     fn the_look_past_a_torn_tail_is_bounded_and_takes_any_sequence() {
         let seed = wal_seed(7);
@@ -65900,9 +66166,37 @@ mod wal_frames {
         wal_frame(&mut last, 0, u64::MAX - 1, seed, WAL_COMMIT, &[], &[]);
         buf[end..].copy_from_slice(&last);
         let t = std::time::Instant::now();
-        let r = wal_whole_batch_behind(&buf, seed, 0, 0, 0, &mut WalBudget::of(buf.len()));
-        let e = r.expect_err("the forged file is refused once the work is spent");
-        assert!(e.to_string().contains("do not read in the work"), "{e}");
+        let mut budget = WalBudget::of(buf.len());
+        let r = wal_whole_batch_behind(&buf, seed, 0, None, 0, &mut budget);
+        r.expect_err("the look stops once the work is spent");
+        assert!(budget.spent(), "stopped for its work");
+        assert!(t.elapsed() < std::time::Duration::from_secs(10), "bounded");
+        // A run of 9-byte frames with no commit frame, which each anchor's
+        // length jumps into at its head.
+        let (anchors, run) = (2000usize, 64 << 10);
+        let mut buf = vec![0u8; anchors * 29 + run];
+        let start = anchors * 29;
+        let mut q = start;
+        while q + FRAME_HEADER + 9 <= buf.len() {
+            buf[q..q + 4].copy_from_slice(&9u32.to_le_bytes());
+            buf[q + 16] = WAL_PUT;
+            q += FRAME_HEADER + 9;
+        }
+        for a in 0..anchors {
+            let q = a * 29;
+            let mut c = Vec::new();
+            wal_frame(&mut c, 0, 100 + a as u64, seed, WAL_COMMIT, &[], &[]);
+            buf[q..q + 21].copy_from_slice(&c);
+            let r = q + 21;
+            let len = (start - r - FRAME_HEADER) as u32;
+            buf[r..r + 4].copy_from_slice(&len.to_le_bytes());
+            buf[r + 16] = WAL_PUT;
+        }
+        let t = std::time::Instant::now();
+        let mut budget = WalBudget::of(buf.len());
+        let r = wal_whole_batch_behind(&buf, seed, 0, None, 0, &mut budget);
+        r.expect_err("the walk of the run is charged, and the look stops");
+        assert!(budget.spent(), "stopped for its work");
         assert!(t.elapsed() < std::time::Duration::from_secs(10), "bounded");
         // An anchor at u64::MAX: nothing behind it can be past it.
         let mut b = Vec::new();
@@ -65913,9 +66207,138 @@ mod wal_frames {
         let mut pre = vec![1u8; 3];
         pre.extend_from_slice(&b);
         assert_eq!(
-            wal_whole_batch_behind(&pre, seed, 0, 0, 0, &mut WalBudget::of(pre.len())).unwrap(),
+            wal_whole_batch_behind(&pre, seed, 0, None, 0, &mut WalBudget::of(pre.len())).unwrap(),
             None
         );
+    }
+
+    /// The walk goes on past bytes that do not read only under a salt: in a
+    /// file without one, a value can hold an anchor and a whole batch
+    /// behind it that begins below the sequence the file applies from, and
+    /// a walk gone on from there meets that batch's records -- here a
+    /// commit past the sequence it reached, a gap, refused: an honest
+    /// store opened over by a value's bytes. Forged so for the unsalted
+    /// seed, in the value of a torn batch: the unsalted file reads to the
+    /// batch before; and in a salted file the same bytes, made by one who
+    /// does not know the salt, verify as nothing.
+    #[test]
+    fn the_walk_reads_past_a_failed_batch_only_under_a_salt() {
+        let dir = std::env::temp_dir().join(format!("supdb-next-wal-past-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wal-00000007");
+        let put = |k: &'static [u8]| (WAL_PUT, k, b"v".as_slice());
+        let open = |path: &Path| {
+            let mut got = Vec::new();
+            Wal::replay(
+                path,
+                7,
+                2,
+                2,
+                true,
+                |_, _, k, _| got.push(String::from_utf8_lossy(k).into_owned()),
+                |next, _| Ok(next),
+            )
+            .unwrap();
+            got
+        };
+        for salt in [None, Some(SALT)] {
+            let mut buf = log_salted(&path, &[&[put(b"a")], &[put(b"b")]], salt);
+            // An anchor at the sequence the walk reached, and behind it a
+            // whole batch whose first record is below `from`.
+            let forger = wal_seed(7);
+            let mut value = vec![1u8; 7];
+            let at = value.len();
+            wal_frame(&mut value, at, 4, forger, WAL_COMMIT, &[], &[]);
+            let at = value.len();
+            wal_frame(&mut value, at, 1, forger, WAL_PUT, b"evil", b"v");
+            wal_frame(&mut value, at, 5, forger, WAL_COMMIT, &[], &[]);
+            value.extend_from_slice(&[1u8; 64]);
+            let at = buf.len();
+            wal_frame(
+                &mut buf,
+                at,
+                4,
+                wal_file_seed(7, salt),
+                WAL_PUT,
+                b"c",
+                &value,
+            );
+            std::fs::write(&path, &buf).unwrap();
+            assert_eq!(
+                open(&path),
+                ["b"],
+                "{salt:?}: no write of the value's applied"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A spent budget stops the look, and the open reads the file short and
+    /// says so, never refuses (the second review's item 1, (ii)): a salted
+    /// file whose header says each frame was synced, two batches, then a
+    /// torn batch whose bytes hold anchors forged under the file's own seed
+    /// -- which only someone who can read the salt can make -- each with a
+    /// frame behind it running to one common forged commit frame. Where a
+    /// spent budget refused the open, an honest store with such values
+    /// would not open.
+    #[test]
+    fn a_spent_look_reads_short_and_says_so() {
+        let dir = std::env::temp_dir().join(format!("supdb-next-wal-spent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wal-00000007");
+        let salt = Some(SALT);
+        let seed = wal_file_seed(7, salt);
+        let put = |k: &'static [u8]| (WAL_PUT, k, b"v".as_slice());
+        let mut buf = log_salted(&path, &[&[put(b"a")], &[put(b"b")]], salt);
+        buf[WAL_HEAD.len()..WAL_SALTED_LEN].copy_from_slice(&wal_salted_tail(
+            WAL_CHAINED | WAL_SALTED | WAL_SYNCED_EACH,
+            SALT,
+        ));
+        // The torn batch: one put whose value is the forged bytes, and no
+        // commit frame.
+        let n = 2000;
+        let mut value = vec![0u8; n * 29 + 4096];
+        let end = value.len() - FRAME_HEADER - WAL_COMMIT_BODY;
+        for a in 0..n {
+            let q = a * 29;
+            let mut c = Vec::new();
+            wal_frame(&mut c, 0, 100 + a as u64, seed, WAL_COMMIT, &[], &[]);
+            value[q..q + 21].copy_from_slice(&c);
+            let r = q + 21;
+            let len = (end - r - FRAME_HEADER) as u32;
+            value[r..r + 4].copy_from_slice(&len.to_le_bytes());
+            value[r + 16] = WAL_PUT;
+        }
+        let mut last = Vec::new();
+        wal_frame(&mut last, 0, 1 << 62, seed, WAL_COMMIT, &[], &[]);
+        value[end..].copy_from_slice(&last);
+        let at = buf.len();
+        wal_frame(&mut buf, at, 4, seed, WAL_PUT, b"c", &value);
+        std::fs::write(&path, &buf).unwrap();
+        let mut got = Vec::new();
+        let (next, _, ended, behind) = Wal::replay(
+            &path,
+            7,
+            0,
+            0,
+            true,
+            |_, _, k, _| got.push(k.to_vec()),
+            |next, _| Ok(next),
+        )
+        .expect("a spent look refused the open");
+        assert_eq!(
+            got,
+            [b"a".to_vec(), b"b".to_vec()],
+            "read to the batches before"
+        );
+        assert_eq!(
+            (next, ended, behind),
+            (4, false, true),
+            "read short, and said"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A log that holds its commits (`SyncPolicy::Explicit`) writes none of
@@ -65928,7 +66351,7 @@ mod wal_frames {
     #[test]
     fn a_holding_log_writes_what_it_was_not_told_was_covered() {
         let (path, mut w) = held_log("wal-hold");
-        let header = WAL_MAGIC.len() as u64;
+        let header = w.head;
         let mut ends = Vec::new();
         for (k, v) in [("a", "1"), ("b", "2"), ("c", "3")] {
             w.delete(k.as_bytes());
@@ -66012,7 +66435,7 @@ mod wal_frames {
     #[test]
     fn a_holding_log_spills_at_its_cap_and_at_its_drop() {
         let (path, mut w) = held_log("wal-cap");
-        let header = WAL_MAGIC.len() as u64;
+        let header = w.head;
         w.set_hold(64, true);
         w.append(b"a", b"1");
         w.mark_commit();
@@ -66067,7 +66490,7 @@ mod wal_frames {
     #[test]
     fn a_holding_log_moves_what_it_holds_behind_a_larger_drop() {
         let (path, mut w) = held_log("wal-reuse");
-        let header = WAL_MAGIC.len() as u64;
+        let header = w.head;
         let at = w.pending.as_ptr();
         // Each batch more than the rule before moved.
         let big = vec![b'v'; HOLD_COMPACT];

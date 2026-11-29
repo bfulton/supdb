@@ -3755,9 +3755,19 @@ fn a_cipher_runs_batch_written_again_by_a_commit_of_nothing_is_synced_in_its_log
 // with nothing in it and never a refusal.
 // ---------------------------------------------------------------------
 
-/// A plain log's header length; the kind byte is its last.
-const WAL_HEAD: u64 = 8;
+/// A plain log's header length: the name, the kind byte, and the salt
+/// the kind's 0x20 says follows it (`WAL_SALTED`) with the CRC of the kind
+/// and the salt.
+const WAL_HEAD: u64 = 20;
 const WAL_KIND_AT: u64 = 7;
+/// The kind byte's bits beside the kind: each frame synced before the
+/// next (0x10), a salt behind the kind (0x20).
+const WAL_EACH_BIT: u8 = 0x10;
+const WAL_SALTED_BIT: u8 = 0x20;
+/// A kind byte's kind, without those bits.
+fn base_kind(b: u8) -> u8 {
+    b & 0x0f
+}
 const WAL_LOOSE_KIND: u8 = 5;
 const WAL_CHAINED_KIND: u8 = 4;
 
@@ -3845,7 +3855,9 @@ fn power_cut_logs(crash: &Path, lives: &[&[(PathBuf, Option<u64>)]], head: u64, 
         }
         if chained_unsynced && len > WAL_KIND_AT {
             use std::os::unix::fs::FileExt;
-            f.write_at(&[WAL_LOOSE_KIND], WAL_KIND_AT).unwrap();
+            let was = std::fs::read(&path).unwrap()[WAL_KIND_AT as usize];
+            f.write_at(&[was & !0x0f | WAL_LOOSE_KIND], WAL_KIND_AT)
+                .unwrap();
         }
     }
 }
@@ -4477,7 +4489,7 @@ fn a_reopen_with_nothing_replayed_owes_its_log_no_sync() {
                 // sync, so it says chained, and the first sync with frames
                 // to cover rewrites nothing.
                 assert_ne!(
-                    std::fs::read(&live).unwrap()[WAL_KIND_AT as usize],
+                    base_kind(std::fs::read(&live).unwrap()[WAL_KIND_AT as usize]),
                     WAL_LOOSE_KIND,
                     "{tag}: the header the open wrote beside covered files says loose"
                 );
@@ -5156,8 +5168,9 @@ fn a_changed_byte_inside_a_sealed_log_reads_to_the_batch_before() {
 /// the next was written, and a later page can reach the device before an
 /// earlier one: the open reads such a log to the batch before, as a tear,
 /// and keeps the file's bytes before the cut.
-/// - A recycled log whose first sector was lost: it still holds the last
-///   life's bytes behind the header every life writes the same.
+/// - A recycled log whose first sector was lost: it holds the last life's
+///   header, whole under that life's salt, and the last life's bytes after
+///   it; no frame of this life's verifies under that salt.
 /// - Under a cipher, a recycled log whose record's length word was cut by
 ///   a sector's edge: the device holds the sector as it was at the sync
 ///   before, its last bytes the last life's.
@@ -5184,7 +5197,12 @@ fn an_unsynced_sector_lost(tag: &str, base: Options) {
         bytes[at..(at + 511) & !511].fill(0x5a);
         k as u32
     } else {
-        bytes[8..512].fill(0x5a);
+        // The sector as the last life left it: its header whole, under its
+        // own salt (`WAL_SALTED`), and its bytes after it.
+        bytes[8..16].copy_from_slice(&0x0123_4567_89ab_cdefu64.to_le_bytes());
+        let crc = common::crc32c_from(0, &bytes[7..16]);
+        bytes[16..20].copy_from_slice(&crc.to_le_bytes());
+        bytes[20..512].fill(0x5a);
         0
     };
     std::fs::write(&log, &bytes).unwrap();
@@ -5225,8 +5243,8 @@ fn the_logs_header_says_how_its_frames_were_synced_and_the_open_keeps_it_true() 
     let kind = |d: &Path| std::fs::read(d.join(&wal)).unwrap()[WAL_KIND_AT as usize];
     assert_eq!(
         kind(&d),
-        0x14,
-        "begun under Always: chained, each frame synced"
+        WAL_CHAINED_KIND | WAL_EACH_BIT | WAL_SALTED_BIT,
+        "begun under Always: chained, each frame synced, salted"
     );
     let mut db = Db::open(&d, opts.clone()).unwrap();
     let traced = {
@@ -5241,14 +5259,18 @@ fn the_logs_header_says_how_its_frames_were_synced_and_the_open_keeps_it_true() 
     );
     holds_the_first(&db, 40, "reopened under Always");
     drop(db);
-    assert_eq!(kind(&d), 0x14);
+    assert_eq!(kind(&d), WAL_CHAINED_KIND | WAL_EACH_BIT | WAL_SALTED_BIT);
     // Under `EveryN`: the bit cleared before the first frame is written.
     let every = Options {
         sync: SyncPolicy::EveryN(u32::MAX),
         ..opts.clone()
     };
     let db = Db::open(&d, every.clone()).unwrap();
-    assert_eq!(kind(&d), WAL_CHAINED_KIND, "the bit cleared at the open");
+    assert_eq!(
+        kind(&d),
+        WAL_CHAINED_KIND | WAL_SALTED_BIT,
+        "the bit cleared at the open, the salt kept"
+    );
     drop(db);
     // And a sector lost now reads as a tear, the file set aside.
     let log = d.join(&wal);
@@ -5262,6 +5284,15 @@ fn the_logs_header_says_how_its_frames_were_synced_and_the_open_keeps_it_true() 
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// What an open said it read short (`Db::log_read_short`): each file and
+/// the name its bytes were kept under.
+fn said(db: &Db) -> Vec<(String, Option<String>)> {
+    db.log_read_short()
+        .iter()
+        .map(|s| (s.file.clone(), s.kept.clone()))
+        .collect()
+}
+
 /// Under a cipher, with a seal behind the first twenty batches -- the log
 /// not rotated by it, so its covered records stand before the rest -- a
 /// changed byte in a covered record left only covered records behind it to
@@ -5272,8 +5303,9 @@ fn the_logs_header_says_how_its_frames_were_synced_and_the_open_keeps_it_true() 
 /// walk goes on past it and reads all forty, and says nothing, having read
 /// nothing short. A byte changed past the seal is a record the open would
 /// apply: the open reads to the batch before it and says so
-/// (`Db::log_read_short`), with no copy, which a store under a cipher
-/// cannot keep.
+/// (`Db::log_read_short`), keeping the sealed log's bytes in the store's
+/// real directory, where the next open leaves them (the second review's
+/// item 4: no copy was kept, for a reason that was false).
 #[cfg(target_os = "linux")]
 #[test]
 fn a_sealed_log_with_a_covered_record_changed_reads_past_it() {
@@ -5333,15 +5365,29 @@ fn a_sealed_log_with_a_covered_record_changed_reads_past_it() {
     std::fs::write(&log, &bytes).unwrap();
     let db = Db::open(&d, opts.clone()).expect("a sealed log reads to the batch before");
     holds_the_first(&db, 29, "to the changed record");
+    let kept = format!("{wal}.aside");
     assert_eq!(
-        db.log_read_short(),
-        &[supdb::LogReadShort {
-            file: wal.clone(),
-            kept: None
-        }],
-        "said, with no copy"
+        said(&db),
+        vec![(wal.clone(), Some(kept.clone()))],
+        "said, and kept"
     );
     drop(db);
+    // The copy is the sealed log's bytes as the open found them, in the
+    // store's real directory, and the next open leaves it be.
+    assert_eq!(
+        std::fs::read(d.join(&kept)).unwrap(),
+        bytes,
+        "the bytes found"
+    );
+    let db = Db::open(&d, opts.clone()).expect("an open beside the copy");
+    holds_the_first(&db, 29, "the copy read as no log");
+    assert!(said(&db).is_empty(), "nothing read short again");
+    drop(db);
+    assert_eq!(
+        std::fs::read(d.join(&kept)).unwrap(),
+        bytes,
+        "the copy left as it was"
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -5451,13 +5497,7 @@ fn the_copy_of_a_log_read_short_has_a_life_of_its_own() {
     // Kept, under its name.
     let db = Db::open(&d, opts.clone()).unwrap();
     let first = format!("{wal}.aside");
-    assert_eq!(
-        db.log_read_short(),
-        &[supdb::LogReadShort {
-            file: wal.clone(),
-            kept: Some(first.clone())
-        }]
-    );
+    assert_eq!(said(&db), vec![(wal.clone(), Some(first.clone()))]);
     drop(db);
     assert_eq!(std::fs::read(d.join(&first)).unwrap(), bytes);
     assert!(
@@ -5643,11 +5683,8 @@ fn a_lost_sector_inside_the_log_with_a_batch_behind_it_reads_as_a_tear_and_is_se
         let db = Db::open(&d, opts.clone()).expect("a lost sector opens");
         holds_the_first(&db, 10, &format!("a sector of {what}"));
         assert_eq!(
-            db.log_read_short(),
-            &[supdb::LogReadShort {
-                file: wal.clone(),
-                kept: Some(format!("{wal}.aside"))
-            }],
+            said(&db),
+            vec![(wal.clone(), Some(format!("{wal}.aside")))],
             "{what}: said"
         );
         assert_eq!(
@@ -5783,7 +5820,8 @@ fn a_zero_older_file_before_a_chained_one(tag: &str, base: Options) {
     assert_eq!(names.len(), 2, "{tag}: the closed file and the live one");
     let live = std::fs::read(d.join(&names[1])).unwrap();
     assert_ne!(
-        live[WAL_KIND_AT as usize], WAL_LOOSE_KIND,
+        base_kind(live[WAL_KIND_AT as usize]),
+        WAL_LOOSE_KIND,
         "{tag}: the live header says chained"
     );
     zero_prefix(&d.join(&names[0]), 512);
@@ -5986,7 +6024,7 @@ fn a_sync_after_a_reopen_syncs_every_replayed_older_file_oldest_first() {
     assert_eq!(names.len(), 3, "three log files");
     for n in &names[1..] {
         assert_eq!(
-            std::fs::read(d.join(n)).unwrap()[WAL_KIND_AT as usize],
+            base_kind(std::fs::read(d.join(n)).unwrap()[WAL_KIND_AT as usize]),
             WAL_LOOSE_KIND,
             "{n}: both rotations left the file before loose"
         );
@@ -16231,6 +16269,287 @@ fn a_pause_asked_inside_a_landing_returns_after_it() {
     drop(paused);
     lifter.join().unwrap();
     db.watch_slot_writes(None);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The seed a log file's CRCs were seeded with before the header carried
+/// a salt: splitmix64's finalizer of the file's id, public to anyone who
+/// can guess the id.
+fn unsalted_seed(id: u64) -> u32 {
+    let mut z = id.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (z ^ (z >> 31)) as u32
+}
+
+/// A commit frame of sequence `seq` whose own CRC verifies under `seed`,
+/// its batch CRC `batch`: length, CRC, sequence, kind 2, batch CRC.
+fn forged_commit(seq: u64, batch: u32, seed: u32) -> Vec<u8> {
+    let mut body = seq.to_le_bytes().to_vec();
+    body.push(2);
+    body.extend_from_slice(&batch.to_le_bytes());
+    let mut f = 13u32.to_le_bytes().to_vec();
+    f.extend_from_slice(&(common::crc32c_from(0, &body) ^ seed).to_le_bytes());
+    f.extend_from_slice(&body);
+    f
+}
+
+/// Forty-two bytes a caller can put in a value that read, under the seed
+/// of the file `id` as it was computed, as a whole batch of that file's:
+/// a commit frame, and an empty batch closed by a second whose batch CRC
+/// is the empty input's under the seed.
+fn forged_batch(id: u64) -> Vec<u8> {
+    let seed = unsalted_seed(id);
+    let mut b = forged_commit(1 << 62, 0, seed);
+    b.extend_from_slice(&forged_commit((1 << 62) + 1, seed, seed));
+    b
+}
+
+fn file_id(wal: &str) -> u64 {
+    wal.strip_prefix("wal-").unwrap().parse().unwrap()
+}
+
+/// The second review's item 1 (a): under `Always`, a commit whose value
+/// holds a batch forged for the live file's seed, cut short by a kill
+/// mid-write -- never acknowledged -- left every later open refusing the
+/// store as damaged. The open reads the log to the three commits before.
+#[test]
+fn a_value_that_holds_a_forged_batch_in_a_torn_commit_does_not_refuse_the_store() {
+    let d = dir("dur-forged-torn");
+    let opts = Options {
+        direct_ingest: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+    for k in ["a", "b", "c"] {
+        put_commit(&mut db, k, "small").unwrap();
+    }
+    let wal = live_wal_name(&db);
+    let forged = forged_batch(file_id(&wal));
+    let mut value = vec![b'v'; 100];
+    value.extend_from_slice(&forged);
+    value.resize(8192, b'w');
+    db.put(b"d", &value);
+    db.commit().unwrap();
+    killed(db, &d);
+    let log = d.join(&wal);
+    let mut bytes = std::fs::read(&log).unwrap();
+    let at = bytes
+        .windows(forged.len())
+        .position(|w| w == forged)
+        .expect("premise: the forged bytes in the log");
+    bytes.truncate(at + forged.len() + 100);
+    std::fs::write(&log, &bytes).unwrap();
+    let db = Db::open(&d, opts).expect("a torn commit's value refused the store");
+    for k in ["a", "b", "c"] {
+        reads(&db, k, "small", "the three before");
+    }
+    assert!(read_vec(&db, b"d").is_empty(), "the torn commit");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The second review's item 1 (b): under the default options (`Always`,
+/// `recycle_wal`, `seal_rotates_wal` off), a value of a last life holding
+/// a batch forged for the id its file is recycled under stands behind the
+/// live file's tail, and the store, closed cleanly, refused every open
+/// after. It opens whole.
+#[test]
+fn a_last_lifes_value_that_holds_a_forged_batch_does_not_refuse_a_store_closed_cleanly() {
+    let d = dir("dur-forged-recycled");
+    let opts = Options {
+        direct_ingest: false,
+        seal_bytes: 64 << 10,
+        seal_max_pct: 0,
+        ..Options::default()
+    };
+    let mut value = Vec::new();
+    for id in 0..48 {
+        value.extend_from_slice(&forged_batch(id));
+    }
+    value.resize(2400, b'x');
+    let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+    let mut i = 0u32;
+    while db.seal_waits().wal_rotations < 6 {
+        db.put(format!("r{i:07}").as_bytes(), &value);
+        db.commit().unwrap();
+        i += 1;
+        assert!(i < 100_000, "the log never rotated");
+    }
+    // On until the live file is a recycled one with its last life's
+    // values behind its own frames.
+    let made = d.with_extension("made");
+    loop {
+        db.put(format!("r{i:07}").as_bytes(), &value);
+        db.commit().unwrap();
+        i += 1;
+        let (live, _, written) = db.wal_durable();
+        let file = std::fs::read(made.join(live.file_name().unwrap())).unwrap_or_default();
+        let id = file_id(live.file_name().unwrap().to_str().unwrap());
+        let forged = forged_batch(id);
+        if file.len() as u64 > written
+            && file[written as usize..]
+                .windows(forged.len())
+                .any(|w| w == forged)
+        {
+            break;
+        }
+        assert!(i < 6_000, "the live file never was a recycled one");
+    }
+    drop(db);
+    std::fs::rename(&made, &d).unwrap();
+    let db = Db::open(&d, opts.clone()).expect("a store closed cleanly refused");
+    assert_eq!(
+        read_vec(&db, format!("r{:07}", i - 1).as_bytes()),
+        vec![value.clone()],
+        "the last commit"
+    );
+    drop(db);
+    let db = Db::open(&d, opts).expect("and at the next open");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The second review's item 1 (c): in any plain store, forty anchors forged
+/// in a value, each a commit frame with a record frame behind it whose
+/// length runs to one common forged commit frame, in a torn last batch:
+/// each anchor's batch walk checksummed the value to its end, the look's
+/// budget was spent, and the open refused, under `EveryN` too. The open
+/// reads the log to the commits before.
+#[test]
+fn forged_anchors_that_spend_the_looks_budget_do_not_refuse_the_store() {
+    for (tag, sync) in [
+        ("always", SyncPolicy::Always),
+        ("every", SyncPolicy::EveryN(u32::MAX)),
+    ] {
+        let d = dir(&format!("dur-forged-budget-{tag}"));
+        let opts = Options {
+            direct_ingest: false,
+            sync,
+            ..Options::default()
+        };
+        let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+        for k in ["a", "b", "c"] {
+            put_commit(&mut db, k, "small").unwrap();
+        }
+        let wal = live_wal_name(&db);
+        let seed = unsalted_seed(file_id(&wal));
+        let len = 256 << 10;
+        let common_at = len - 64;
+        let mut value = vec![b'z'; len];
+        for n in 0..40usize {
+            let a = n * 64;
+            let anchor = forged_commit((1 << 62) + n as u64, 0, seed);
+            value[a..a + 21].copy_from_slice(&anchor);
+            let r = a + 21;
+            let frame = (common_at - r - 8) as u32;
+            value[r..r + 4].copy_from_slice(&frame.to_le_bytes());
+            value[r + 4..r + 8].fill(0);
+            value[r + 16] = 0;
+        }
+        value[common_at..common_at + 21].copy_from_slice(&forged_commit(1 << 63, 0, seed));
+        db.put(b"d", &value);
+        db.commit().unwrap();
+        db.sync().unwrap();
+        killed(db, &d);
+        let log = d.join(&wal);
+        let mut bytes = std::fs::read(&log).unwrap();
+        let tail = forged_commit(1 << 63, 0, seed);
+        let at = bytes
+            .windows(tail.len())
+            .position(|w| w == tail)
+            .expect("premise: the common commit frame in the log");
+        bytes.truncate(at + tail.len() + 16);
+        std::fs::write(&log, &bytes).unwrap();
+        let db = Db::open(&d, opts).unwrap_or_else(|e| panic!("{tag}: refused: {e}"));
+        for k in ["a", "b", "c"] {
+            reads(&db, k, "small", tag);
+        }
+        assert!(read_vec(&db, b"d").is_empty(), "{tag}: the torn commit");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// `bytes`, a salted log file of id `id`, as a release from before the
+/// salt wrote it: its eight-byte header, its kind without the salt's bit,
+/// and every commit frame's CRCs under the seed of the id alone.
+fn unsalted(bytes: &[u8], id: u64) -> Vec<u8> {
+    let seed = unsalted_seed(id);
+    let mut out = bytes[..8].to_vec();
+    out[7] &= !WAL_SALTED_BIT;
+    let mut p = WAL_HEAD as usize;
+    let mut batch = out.len();
+    while p + 8 <= bytes.len() {
+        let len = u32::from_le_bytes(bytes[p..p + 4].try_into().unwrap()) as usize;
+        if len < 9 || p + 8 + len > bytes.len() {
+            break;
+        }
+        let body = &bytes[p + 8..p + 8 + len];
+        if len == 13 && body[8] == 2 {
+            let mut c = body.to_vec();
+            let crc = common::crc32c_from(0, &out[batch..]) ^ seed;
+            c[9..13].copy_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&13u32.to_le_bytes());
+            out.extend_from_slice(&(common::crc32c_from(0, &c) ^ seed).to_le_bytes());
+            out.extend_from_slice(&c);
+            batch = out.len();
+        } else {
+            out.extend_from_slice(&bytes[p..p + 8 + len]);
+        }
+        p += 8 + len;
+    }
+    out
+}
+
+/// A log file from before the salt (`WAL_SALTED`) -- its header eight
+/// bytes, its CRCs seeded by its id alone -- opens to every commit it
+/// holds, takes the commits after it behind its own header, and reopens
+/// to all of them. Under `Always` and its kind's bit, a changed byte with
+/// whole batches behind it is no refusal there: a value can make what the
+/// look finds in such a file, so the file is read to the batch before,
+/// kept, and said.
+#[test]
+fn a_log_from_before_the_salt_opens_and_its_damage_is_never_refused() {
+    let d = dir("dur-unsalted");
+    let opts = Options {
+        direct_ingest: false,
+        ..Options::default()
+    };
+    let (wal, _, _) = forty_batches(&d, &opts, 100);
+    let log = d.join(&wal);
+    let old = unsalted(&std::fs::read(&log).unwrap(), file_id(&wal));
+    assert_eq!(
+        old[7],
+        WAL_CHAINED_KIND | WAL_EACH_BIT,
+        "premise: the bit, no salt"
+    );
+    let pristine = files_of(&d);
+    std::fs::write(&log, &old).unwrap();
+    let mut db = Db::open(&d, opts.clone()).expect("a log from before the salt opens");
+    holds_the_first(&db, 40, "every commit of the old file");
+    put_commit(&mut db, "k0040", &"v".repeat(100)).unwrap();
+    drop(db);
+    assert_eq!(
+        &std::fs::read(&log).unwrap()[..8],
+        &old[..8],
+        "the old header kept"
+    );
+    let db = Db::open(&d, opts.clone()).expect("and reopens");
+    holds_the_first(&db, 40, "the old commits");
+    reads(&db, "k0040", &"v".repeat(100), "the commit after them");
+    drop(db);
+    // A changed byte in the tenth batch, thirty batches behind it.
+    for (n, b) in &pristine {
+        std::fs::write(d.join(n), b).unwrap();
+    }
+    let mut bad = old.clone();
+    bad[8 + 10 * 167 + 30] ^= 1;
+    std::fs::write(&log, &bad).unwrap();
+    let db = Db::open(&d, opts).expect("damage in a file from before the salt refused");
+    holds_the_first(&db, 10, "read to the batch before");
+    assert_eq!(said(&db), vec![(wal.clone(), Some(format!("{wal}.aside")))]);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
