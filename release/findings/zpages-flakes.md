@@ -1,4 +1,4 @@
-# Five `tests/zpages.rs` flakes
+# Six `tests/zpages.rs` flakes
 
 A session of its own, off `1701c3f` on `claude/supdb-pretag-zpages-flakes`.
 Read with `flake-hunt-1.md` and `flake-hunt-2.md`, whose rows for these
@@ -255,3 +255,22 @@ The test's message now gives each file's pages beside the sum and the
 list it dropped (`8f443655`), so the
 next failure names which. Next: that message, or a slower device
 (a `dm-delay` target) under the probe.
+
+## The gate
+
+On `7bfa462f`, in a worktree of its own with its own `TMPDIR`:
+`sh scripts/check.sh` ran build, test, stride, onefile, lint (with door,
+seal and the cost-red anchors) and wasm green, then stopped in `bench` at
+the suite's build: the worktree had no FASTER sources (`bench/vendor/faster/src`
+is git-ignored). With them copied from the main checkout (`faster.sh`:
+"sources at 332ea7da"), `sh scripts/check.sh bench lists` ended
+"all checks passed: bench lists". No tree change between the two runs.
+
+The fuzz past the gate's ranges, `env $v=1 ZFUZZ_FROM=24 ZFUZZ_TO=524
+cargo test --profile checked --test fuzz fuzz_range -- --exact`: green
+under `ZFUZZ_CIPHER=1` and under `ZFUZZ_ONEFILE=1`.
+
+`cost` was not run. The functions expected to move in its count are
+`Maint::z_tick` (the repick on a changed generation under a raw-tail
+pick), `Maint::z_sample_collect` and `Maint::z_sample_start` (the
+`samples_collected` count); no read path and no form.
