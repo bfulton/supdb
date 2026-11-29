@@ -162,14 +162,16 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   across a release that moves the layout is the caller's own scan and load.
   Wanted: one call that writes every key with its values, in key order, as
   JSON Lines, a key a line, streamed; and one that loads such a file into
-  an empty store. A key or a value that is valid UTF-8 is written as a
-  JSON string and any other as base64 under a tag, so text reads as text
-  and an import writes back the bytes it was given, whichever it met. A
-  number is written as one only where the caller says how its keys or its
-  values hold numbers: eight bytes of an integer cannot be told from eight
-  of anything else, and a JSON number past 2^53 is not exact in every
-  reader. An export of a store under a cipher is sealed in an envelope
-  where the caller asks. Open: CSV beside it, and whether a value past some
+  an empty store. By default the export finds the likely type of each
+  column, the keys and the values, from what the store holds: text where
+  every one is valid UTF-8, a number where every one is an integer's width
+  and not text (the keys' byte order the one their order in the store
+  agrees with), and base64 otherwise; the caller can name a column's type
+  over the guess. The file's first line says what was chosen, so an import
+  reads it and writes back the bytes it was given, never guessing again. A
+  JSON number past 2^53 is not exact in every reader, so a wide integer is
+  written as a string of digits. An export of a store under a cipher is
+  sealed in an envelope where the caller asks. Open: CSV beside it, and whether a value past some
   size is written in parts. Done when a file one release exported is kept
   in `tests/data` and every later release imports it to the same store, and
   a store exported and imported reads back equal under the differential
