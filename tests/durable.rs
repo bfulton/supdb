@@ -1858,15 +1858,31 @@ fn run_arms() -> Vec<(&'static str, Options)> {
 
 /// The open run's temp file in `d`: the run's own log until it closes.
 fn run_tmp_name(d: &Path) -> std::ffi::OsString {
-    std::fs::read_dir(d)
+    // The next run's spare stands beside the open run's file wherever a
+    // landing's directory sync has made it since the run took the last one
+    // (`Options::run_spare`): empty, under the id the run reserved as it
+    // began, so above the run's. The first temp name in the directory's
+    // order was taken here once, and where the spare came first a test
+    // waited on the spare's inode for a link no run makes. The run's file
+    // may be empty itself, its writes refused, so it is told by its id.
+    let mut temps: Vec<std::ffi::OsString> = std::fs::read_dir(d)
         .unwrap()
         .map(|e| e.unwrap().file_name())
-        .find(|n| {
-            // An open run has taken the spare, so its file is the one.
+        .filter(|n| {
             let n = n.to_string_lossy();
             n.starts_with("direct-") && n.ends_with(".tmp")
         })
-        .expect("an open run's temp file")
+        .collect();
+    temps.sort();
+    let (run, spares) = temps.split_first().expect("an open run's temp file");
+    for s in spares {
+        assert_eq!(
+            std::fs::metadata(d.join(s)).unwrap().len(),
+            0,
+            "a temp name beside the open run's {run:?} that is not an empty spare: {s:?}"
+        );
+    }
+    run.clone()
 }
 
 /// A power cut of a store whose run is open: its files copied from `d` to
