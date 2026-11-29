@@ -47260,15 +47260,12 @@ impl Db {
                 std::sync::Arc::downgrade(&shared),
             ))));
         }
-        let pin_slot = Some(
-            shared
-                .readers
-                .claim_engine()
-                .ok_or_else(|| err("reader table: the engine's slots are taken"))?,
-        );
-        shared
-            .writer_pin
-            .store(pin_slot.unwrap_or(usize::MAX), AtomicOrdering::Release);
+        let writer_pin = shared
+            .readers
+            .claim_engine()
+            .ok_or_else(|| err("reader table: the engine's slots are taken"))?;
+        shared.writer_pin.store(writer_pin, AtomicOrdering::Release);
+        let pin_slot = Some(writer_pin);
         let r = Reader {
             shared,
             counted: false,
@@ -48744,15 +48741,12 @@ impl Db {
                 std::sync::Arc::downgrade(&shared),
             ))));
         }
-        let pin_slot = Some(
-            shared
-                .readers
-                .claim_engine()
-                .ok_or_else(|| err("reader table: the engine's slots are taken"))?,
-        );
-        shared
-            .writer_pin
-            .store(pin_slot.unwrap_or(usize::MAX), AtomicOrdering::Release);
+        let writer_pin = shared
+            .readers
+            .claim_engine()
+            .ok_or_else(|| err("reader table: the engine's slots are taken"))?;
+        shared.writer_pin.store(writer_pin, AtomicOrdering::Release);
+        let pin_slot = Some(writer_pin);
         let r = Reader {
             shared,
             counted: false,

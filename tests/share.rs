@@ -1955,9 +1955,9 @@ fn a_closed_table_settles_only_past_the_writers_pin() {
             [1, 0],
             "the table settled while the writer was pinned below its close"
         );
-        assert!(scan_until(&r, &model, || r.share_idle_counts() == [1, 1]));
+        assert!(scan_until(&r, model, || r.share_idle_counts() == [1, 1]));
         assert!(!db.sharing());
-        hold(&db, &model, "settled past the writer's pin");
+        hold(&db, model, "settled past the writer's pin");
     });
 
     // An empty shared table: claimed, written by nobody, closed by the
