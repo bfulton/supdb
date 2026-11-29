@@ -39730,7 +39730,13 @@ impl Db {
         }
         wal_ids.sort_unstable();
         let block_pool = opts.block_pool();
-        let mem = opts.live_table(&block_pool, opts.seal_bytes);
+        // The one writer's table whatever the store shares: the replay
+        // writes through the one writer's path (`MemTable::write`), which a
+        // shared table's records do not hold. A store opened with every
+        // table shared (`Options::shared_writers`) has it sealed once the
+        // store is made, before any handle can write, and an empty one is
+        // the shared table from the start (below).
+        let mem = opts.table_of(false, &block_pool, opts.seal_bytes);
         // Replay's own table, for the index resizes a replayed delete
         // frees through; nothing reads beside it.
         let readers = Readers::new(false);
@@ -39842,6 +39848,12 @@ impl Db {
         // after. The builder ahead of the reader found it missing, reading
         // a reopened store at its watermark.
         mem.commit(wkey.writing());
+        let seal_replayed = opts.shared_writers && !mem.is_empty();
+        let mem = if opts.shared_writers && mem.is_empty() {
+            opts.live_table(&block_pool, opts.seal_bytes)
+        } else {
+            mem
+        };
         for p in &spare_extra {
             let _ = vault::remove_file(p);
         }
@@ -40371,6 +40383,14 @@ impl Db {
         // The files the last life made ahead of runs that never began.
         for (_, tmp) in empty_tmps {
             let _ = vault::remove_file(&tmp);
+        }
+        // What the replay laid into the one writer's table, sealed before
+        // the store is handed out: the freeze makes the next table the
+        // shared one (`Db::fresh_table`), so while a shared table stands,
+        // nothing stands in the live table that a handle's write cannot
+        // reach.
+        if seal_replayed {
+            db.seal_live(false)?;
         }
         Ok(db)
     }
