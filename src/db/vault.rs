@@ -2140,10 +2140,7 @@ impl Vault {
         // priority, is not to stand in front of a seal's.
         let (sdisk, mem) = {
             let files = lock(&self.files);
-            if !files.contains_key(seg) {
-                Counts::add(&self.counts.forms_renamed, 1);
-            }
-            let Some(sdisk) = Vault::seg_disk(&files, seg) else {
+            let Some(sdisk) = self.standing_disk(&files, seg) else {
                 return Ok(false);
             };
             match files.get(form) {
@@ -2195,31 +2192,31 @@ impl Vault {
         Ok(held)
     }
 
-    /// The envelope of the segment `seg` names, by that name or, where
+    /// The envelope of the segment `name` names, by that name or, where
     /// the segment stands under another by now, by its identity: the id
     /// and the covered sequence its name carries, which a promotion keeps
-    /// when it gives the segment new fences (`Db::apply_promotion`) and
-    /// which the ordered index's and the form file's names are made of
-    /// (`Db::ord_name`). A form file's build is handed its segment's name
+    /// when it gives the segment new fences (`Db::apply_promotion`), and
+    /// which its ordered index's name is made of (`Db::ord_name_for`, as
+    /// `persist_one` names the index), as the form file's is. A form file's build is handed its segment's name
     /// when it begins, and a promotion that gives an ordered run's last
     /// partition its upper fence renames that partition: looked up by the
     /// old name alone, a build that finished after the rename found no
     /// segment and wrote no envelope, and its file stayed in memory whole
     /// until the store closed, held by the cache and nothing it could give
     /// back.
-    fn seg_disk(files: &HashMap<String, Entry>, seg: &str) -> Option<Disk> {
+    /// The vault counts each look that found the name gone
+    /// (`Counts::forms_renamed`).
+    fn standing_disk(&self, files: &HashMap<String, Entry>, name: &str) -> Option<Disk> {
         let disk = |e: &Entry| e.disk.clone().filter(|d| d.kind == Kind::Seg);
-        if let Some(e) = files.get(seg) {
+        if let Some(e) = files.get(name) {
             return disk(e);
         }
-        let id = crate::db::Db::name_id(seg)?;
-        let end = crate::db::Db::name_end_seq(seg)?;
+        Counts::add(&self.counts.forms_renamed, 1);
+        let ident = |n: &str| crate::db::Db::ord_name_for(n);
+        let of = ident(name)?;
         files
             .iter()
-            .filter(|(name, _)| {
-                crate::db::Db::name_id(name) == Some(id)
-                    && crate::db::Db::name_end_seq(name) == Some(end)
-            })
+            .filter(|(n, _)| ident(n).as_ref() == Some(&of))
             .find_map(|(_, e)| disk(e))
     }
 

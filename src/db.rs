@@ -59565,6 +59565,7 @@ impl Maint {
             zfile::ZEvents::add(&ev.builds_raw_tails, 1);
         }
         plan.cancel = Some(cancel.clone());
+        plan.idle_cpu = true;
         plan.hold = Some(shared.zbuild_hold.clone());
         plan.life = Some(shared.life.clone());
         let fail = shared.fail_zbuild.swap(false, AtomicOrdering::AcqRel);
@@ -59590,17 +59591,8 @@ impl Maint {
                     .z
                     .build_io_class
                     .store(io_priority_class(), AtomicOrdering::Relaxed);
-                // Under a cipher the build reads its segment through the
-                // store's cache under a hold (`pager::Hold`), and the
-                // evictor waits for the hold to rest before it gives back
-                // anything: a thread of the idle class, preempted between
-                // two rests by readers that keep the cores, stood at its
-                // era for a second and more while the cache took in
-                // twelve times its budget. There the build keeps the
-                // readers' class, and its I/O the idle one.
-                if io_ev.pager.is_none() {
-                    idle_cpu_priority();
-                }
+                // And its CPU the idle class where it walks a segment it
+                // maps itself (`zfile::BuildPlan::idle_cpu`).
                 let r = if zbuild_hold_wait(&hold, ZHOLD_START, Some(&io_ev.life)) {
                     Ok(zfile::Outcome::Cancelled)
                 } else if fail {
@@ -61342,13 +61334,14 @@ mod cipher_looks {
     /// A partition's form file under a cipher is built through the store's
     /// cache under a hold (`pager::Hold`), and the cache's evictor waits
     /// for every hold to rest before it gives anything back: the builder's
-    /// thread keeps the readers' scheduling class there, where a plain
-    /// store's takes the idle one. In the idle class, beside readers that
-    /// kept every core, the builder was preempted between two rests and
-    /// stood at its era for a second and more, and the cache took in
-    /// twelve times its budget behind it. The builds are parked at their
-    /// start, after the thread has chosen its class, and the class read
-    /// from the kernel's account of each builder's thread.
+    /// thread keeps the readers' scheduling class there
+    /// (`zfile::BuildPlan::idle_cpu`, taken by a build that maps its
+    /// segment itself), where a plain store's takes the idle one. In the
+    /// idle class, beside readers that kept every core, the builder was
+    /// preempted between two rests and stood at its era for a second and
+    /// more, and the cache took in twelve times its budget behind it. The
+    /// builds are parked before their rename, past their walk, and the
+    /// class read from the kernel's account of each builder's thread.
     #[test]
     fn a_form_build_under_a_cipher_keeps_the_readers_class() {
         // The scheduling policy of each of this process's threads named
@@ -61387,11 +61380,13 @@ mod cipher_looks {
                 },
                 zpages: ZPages::Always,
                 zpages_under_cipher: true,
+                // Every partition built, none declined for its size.
+                zpages_min_bytes: 0,
                 partition_bytes: Some(256 << 10),
                 ..Options::default()
             };
             let mut db = Db::create(&dir, opts).unwrap();
-            db.hold_zpage_build(true);
+            db.hold_zpage_rename(true);
             for i in 0..60_000u32 {
                 let mut v = format!("value {i:08} ").into_bytes();
                 v.resize(100, b'x');
@@ -61406,13 +61401,13 @@ mod cipher_looks {
             while !db.zpage_build_held() {
                 assert!(
                     t.elapsed() < std::time::Duration::from_secs(60),
-                    "paged {paged}: no build parked at its start: {:?}",
+                    "paged {paged}: no build parked before its rename: {:?}",
                     db.zpage_counts()
                 );
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
             let found = builders();
-            db.hold_zpage_build(false);
+            db.hold_zpage_rename(false);
             db.zpages_settle().unwrap();
             assert!(
                 !found.is_empty(),
