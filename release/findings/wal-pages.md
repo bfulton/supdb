@@ -49,3 +49,246 @@ which makes a second write call for the tail page's header and hands the
 kernel a buffer made that instant; the engine would make one write from the
 buffer it keeps. A probe, not the engine: the figure that counts is a
 prototype's, paired on the durable cells.
+
+
+## The page headers, worked through
+
+The design Bright chose. Every 4096-byte page of a log file begins with a
+header; the frames (or, under a cipher, the sealed records) are laid
+around the headers, as one stream of bytes that skips them. A header holds:
+
+| bytes | what |
+|---|---|
+| 0..4 | a magic of the page header's own, so a page of zeroes is no header |
+| 4..12 | `H`: the sequence below which every commit is durable, as the process that wrote the header knew it (below) |
+| 12..16 | a check: CRC-32C over bytes 0..12, the file's id and the page's index, seeded by `wal_seed(id)` |
+
+Page 0 holds the file's header first (8 bytes plain, 76 sealed) and its
+page header after it; every other page holds its page header at its first
+byte. The open walks the frames as it does now, to the first that fails,
+the sequence it reaches being `R` (the `from` the walk ends at, after the
+runs of ordered ingest `fill` takes). It then reads the headers of every
+page of every log file it listed, the files past a loose boundary
+included. A header whose check holds and whose `H` is past `R` (`H > R`)
+says a commit below `H` was durable and is missing: the open refuses, in
+words, before it removes or writes anything. None: what the walk did not
+read is a torn tail, as now.
+
+**The contract (the limit).** A commit is held against damage once a
+header written after its sync returned, naming it, is on the device. A
+header shares its page with the commits it speaks for, so a page lost
+whole takes its header with it: under either design, damage that takes
+the whole of the last page written reads as a tear, and so does a
+truncation of the file. What the designs differ in is damage narrower
+than a page inside the last page written:
+
+- one header per page begun: such damage reads as a tear wherever it
+  falls in that page, since its header was laid before any commit in it
+  was synced;
+- a header raised at each append: such damage is refused, except in the
+  commits of the last sync and after, which no header can yet name.
+
+### b. The invariant, and every site that advances `H`
+
+**The invariant:** every commit below a header's `H` was on the device
+when the header was laid out: a sync this process issued returned over
+it, or a manifest on the device covers it. Read back is not synced, so no
+read moves `H`.
+
+`H` lives in the writer (`Wal::durable`, beside `written` and `synced`),
+and is a sequence, not a length: it is compared with the walk's sequence.
+It moves at these sites only, and never down within a life:
+
+| site | `H` becomes | why it holds |
+|---|---|---|
+| `Db::sync_wal`, after `Wal::sync` returns `Ok` | the sequence after the last commit handed to the live file (`Wal::handed`, set by `put_out` and `write_sealed` to the batch's end, and to the last mark written where a spill writes the held batches; a rotation hands the new file the old one's) | `sync_wal` syncs, in order, the directory a rotation owes, the runs closed loose, the files closed loose and then the live file: when the last returns, every frame of every log is behind a sync. The staged batch (`batch_at..`) and the held batches a failed spill kept are not handed, so not named |
+| the open, before the writer's first commit | the greater of the slot's covered sequence (`sealed`) and the greatest `H` of a header the open read that checked out (all of them at most `R`, or the open refused) | the slot's sequence is a manifest on the device; a header's `H` was true when it was written, the sync it names having returned, whether or not the header itself reached the device |
+| a landing's manifest synced (`Shared::log_covered`) | not moved | `H` could take it (a manifest on the device covers it), and does not need to: the walk starts at the slot's sequence, so a covered commit is never `R` |
+
+What does not move `H`, each a mutant the tests hold:
+- a sync that failed (`keep_lost`): `synced` does not move, nor `H`;
+- the open's cut of a torn tail, `set_len` and `sync_data` of the live
+  file alone: the files before it that replay applied are loose
+  (`loose_wals`), unsynced, so the cut's sync is not everything's;
+- a run's own sync (`commit_direct`, `sync_run`): the run's commits are
+  in its file, not the log's, and a run carries its own word
+  (`RUN_NOTE_CHAINED`). `H` stays at the last commit the log's frames
+  hold. Under a cipher a run's records are frames of the log as well
+  (`log_run`), and its sync is `sync_wal`'s;
+- `held_frames` off: no frame is written, `sync` is `flush`, and no page
+  is begun.
+
+### a. Each crash window, under each policy
+
+`H` names only what a returned sync covered, and the page a write lands in
+holds the bytes of that write and of writes before it. A power cut keeps
+any subset of the pages no sync covered, each page whole or as it was
+(the sector the repository takes as the least a cut loses). In every
+window below, every header the device holds names an `H` at most the
+first commit the cut can take, so `H <= R`, and the open reads what it
+reads now.
+
+| window | `Always` | `EveryN(n)` | `Explicit` (held, `wal_hold_bytes`) |
+|---|---|---|---|
+| a commit's write torn: some of its pages, its page headers among them, on the device | its headers name the commit before it at most (`H` is the sequence after the last synced, and the commit being written is not synced) | the same; the pages of the unsynced commits before it may be lost while a later page is kept, and every header in them names the last sync's sequence, below the first of those | a spill at the cap, a rotation's spill or the drop's: the same as `EveryN`, all of it unsynced |
+| written, `fdatasync` not yet returned | the same as torn | the same | a `sync`'s spill and its sync: the same |
+| `fdatasync` returned | the commit is durable and `R` passes it | the same for every commit before it | the same |
+| the header raised over the tail page (case i's second design) lands without the frames, or they without it | it names the commit before the one being written | the same | the same |
+| a held batch dropped unwritten as covered (`drop_covered`) | | | a gap in the file's sequences below what the manifest on the device covers; the walk starts at or past it, so it is never `R` |
+| a failed sync kept (`Db::lost`) | `H` stays; the store answers nothing more until reopened | the same | the same |
+| the open's cut of a torn tail, before its sync | the file still holds the torn bytes and the pages after them: the next open reads the same state and answers the same | the same | the same |
+
+The mutant "a header names the commit being written" breaks the first row:
+a torn commit at `R` under a header that names `R + 1` refuses an honest
+store.
+
+### c. Rotation
+
+The new file's page 0 header, and every header after, names the writer's
+`H`, which may lie in a file before it. The chained and loose kinds keep
+their meaning: a file begun loose (`WAL_LOOSE`, `WAL_LOOSE_RUN`) may follow
+a file whose tail a cut took, and the log ends there. Its headers name the
+`H` of the last sync, at most the start of what the cut took, until the
+first sync by policy, which syncs the loose files before the live one and
+only then raises `H` (b). So a loose boundary that ended the log has no
+header past it naming more than it kept, and the files after it are read
+for their headers before they are removed (`wal_later`), so damage behind
+a loose boundary is refused too. A gap at a chained boundary is refused as
+now. `chain` and `mark_loose_run` rewrite the kind byte, inside the file's
+header in page 0, not a page header. A rotation's crash windows (the new
+name before its barrier, a recycled header not yet landed) are case d's
+and the rows above: a name lost takes the file and its headers whole.
+
+### d. Recycled and pre-written files; the old format never recycled
+
+- **Pre-written** (`prefill`, `extend_to`, a write's pad to its page's
+  end): zeroes, whose magic fails. A pad stops at the page's end, and the
+  page after is begun by the write that first enters it.
+- **Recycled** (`Wal::recycle`): the last life's page headers are checked
+  under its own id, and fail under the new one, which is what "tied to the
+  file's life" buys; its frames fail the seed as now. A crash that leaves
+  the name on the last life's file header reads as empty, as now, and its
+  page headers fail as above.
+- **An old-format file is never recycled into a paged one.** In an old
+  file a caller's value can lie at a page's first byte, and the next id
+  and the page's index are known, so a value can hold a header that checks
+  out for the file it would be recycled as: a store a caller's write makes
+  refuse. Paged files are safe because the writer lays every page's first
+  sixteen bytes itself. A spare of an old kind is cut to nothing before it is
+  taken (`Wal::recycle`, in the prototype).
+- The mutant "a stale-life header counted" (the check without the id) is
+  held by a test that hands the store a liar: a spare holding pages whose
+  headers name an `H` past anything the new life writes. No store makes
+  one (every spare is older than the life it is recycled into, so its `H`
+  is below the slot's sequence), which is why the test builds it.
+
+### e. Resume behind a torn tail
+
+The open cuts the live file to the end of its last whole batch and syncs
+it, and the writer appends there, inside the tail page. That page's header
+is the last process's and true. Under one header per page begun it stays;
+raised at each append, the first commit rewrites it. The pages past the
+cut are gone with the cut, their headers with them. `H` starts at the
+open's site of b. A crash before the cut's sync leaves the same state for
+the next open (a, last row).
+
+### f. Cipher and one-file stores
+
+- **One file** (`Options::one_file`): the log is a file of the
+  directory's own, written with no look at the store's kind
+  (`put_out`'s `plain()`), so the same.
+- **Cipher:** the page layer is below the records. A record is sealed
+  over its stream bytes (its nonce and its offset stay the stream's, so
+  `seal_into` does not change) and laid around the headers; the walk
+  reads the stream back into one buffer before it opens records, as the
+  plaintext is already copied into `frames`. The headers are in the clear
+  with the same check. A key is not needed: a forged header can only make
+  the store refuse, which damage the forger can do anyway, and a header
+  erased can only make damage read as a tear, which a truncation does
+  anyway. A lost first sector (the wrapped key) today reads as an empty
+  log; with headers behind it naming past `R`, it is refused, which closes
+  the ROADMAP item "a log's lost first sector told from damage" for a file
+  of more than one page, plain and sealed.
+- **The sealed read-past across a split write** (the coordinator's read of
+  step 0): where the record that fails is a piece of a write sealed as
+  several, the piece before it has left a cut batch at the end of
+  `frames`, and the record the read-past takes is appended behind it; the
+  walk reads the cut frame's length into the taken record and ends there.
+  It fails safe (no batch verifies across the splice; the walk ends where
+  the base's does) but does not do what its comment says. The fix, on the
+  restarted branch: before the splice, `frames` and `opened.ends` are cut
+  back to the end of the last whole batch, which the batches the failed
+  write held cannot be anyway (every one of them is covered, the taken
+  record's first batch being so); tested by a covered write sealed as
+  three records with the middle one changed, and an uncovered batch
+  behind it that the open applies.
+
+### g. Checkpoints
+
+`Db::checkpoint` writes no log: a manifest covering what the store's does
+and the segments behind it (`checkpoint_fill`). The open of a checkpoint
+makes its log. Nothing changes. A directory copied by hand while the
+store runs is not a checkpoint, and under either design such a copy can
+refuse: it can read a page before a commit lands in it and a later page
+after its header names that commit. Nothing promises such a copy opens
+today either (its manifest and segments are not read at one moment).
+
+### h. The magic rule
+
+A paged file takes new header kinds (the three, each with a bit,
+`0x10 | kind`). A release from before reads them as no log's
+(`wal_kind` answers none) and refuses, an error and not a misread, so by
+the rule neither the magic nor `STORE_FORMAT` moves. Held to evidence: a
+store the prototype left as a crash leaves it (20 durable commits, its log
+of kind `0x14`), opened by 26f4c5f5's own build, is refused with
+"not a supdb WAL: the header is missing or from an older format"
+(`InvalidData`), its directory as found. The words say the log is from
+an *older* format, of a log a newer release wrote. Whether that misleads
+enough to move `STORE_FORMAT` is Bright's; moved, the refusal would name
+the store's version as a newer release's before anything is read
+(`check_store_format`).
+
+Moved, it is 4 (3 is `STORE_FORMAT_ONE`) and a store kept in one file
+takes a number beside it, as 3 sits beside 2; `STORE_FORMAT_OLDEST` stays
+1, so every older store opens, its old-kind files read as now and never
+written again: the writer begins a paged file at the open where the live
+file is of an old kind, as a rotation would.
+
+### i. One header per page begun, or one raised at each append
+
+| | one per page begun | raised at each append |
+|---|---|---|
+| what damage reads as a tear (the limit) | the whole of the last page written, and any damage inside it: up to a page of synced commits, about thirty of the suite's 128-byte commits under `Always` | the whole of the last page written, and damage inside it to the commits of the last sync and after |
+| writes a commit | one: the headers laid inline with the frames (the prototype copies the batch around them, `wal_lay`; a gathered write of the pieces is the copy's alternative) | two (the tail page's header, then the frames), or one from the page's start, which keeps up to a page of written bytes to send again |
+| bytes to the device a commit | the same pages as now; 16 bytes a page more of the stream | the same pages: the tail page is the one the commit writes anyway |
+| measured | see below | the probe above (`page_probe.py`): 1.000 to 1.021x at 128 B, 1.005 to 1.027x at 4 KB, 1.023 to 1.049x at 128 KB, pair by pair |
+
+Recommendation: one header per page begun, unless the prototype shows the
+raised header free in the engine. The limit is wider (a page's worth of
+acknowledged commits under `Always`) but its writes are the plain log's.
+
+### The replay's price, counted
+
+Callgrind over the reopen of a log of 200,000 records of 100 bytes in
+commits of a hundred, the log synced once at its end and the store left
+as a crash leaves it, collected inside `Wal::replay` (the walk and the
+records' apply to the table) and inside `Wal::durable_named` (the
+headers' read at the open). The probe is `commitprobe/` here, built
+against the engine at 6163432b and at the prototype (`--features pages`
+there), and run as
+
+    cargo build --release [--features pages]
+    valgrind --tool=callgrind --collect-atstart=no \
+      --toggle-collect='<supdb::db::Wal>::replay::*' \
+      target/release/probe DIR vda 100 100 2000 reopen
+
+with `--toggle-collect='<supdb::db::Wal>::durable_named'` for the second.
+
+| | 6163432b | prototype | predicted |
+|---|---|---|---|
+| `replay`, instructions a record | 1,394.5 | 1,413.3: +18.8, all of it the stream's copy out of the pages (`wal_unlay`, 3,760,199), nearly all libc's `memcpy` | +5 to +7 |
+| `durable_named`, instructions a record | | 1.9 | 1.5 |
+
+The prediction missed by taking the copy at 32 bytes an instruction; under
+callgrind it ran at 7.6, 537 instructions a page. The walk itself is the
+same to one instruction (`replay_frames`, 31,290,711 and 31,290,712).
