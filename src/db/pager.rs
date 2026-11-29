@@ -3755,8 +3755,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The idle class's thread to the scheduling class `policy`: the
-    /// test's, as `db::idle_cpu_priority` does for a form builder.
+    /// The calling thread put in the scheduling class `policy`: the
+    /// test's, as `db::idle_cpu_priority` does for a form builder. Its one
+    /// caller is a test of a check made under debug assertions.
+    #[cfg(debug_assertions)]
     fn set_policy(policy: libc::c_int) {
         // SAFETY: a parameter block owned here, for the calling thread.
         let r = unsafe {
