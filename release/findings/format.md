@@ -89,6 +89,7 @@ Ordered by severity. Each finding gives where it is, why it matters, and the fix
   - Two stores in one process with different settings write zero CRCs into the store that wants them; `tests/checksums_off.rs` puts its test in a process of its own because of this.
   - The option is `keep-stable` and public, so this ships.
 - **Fix:** record "no checksums" in the file: a BlockRec flag bit, which is free today, or a superblock field such as f9, which is unread. Then drop the static and pass the setting per writer.
+- **State: fixed at `855320f`.** A reader cannot tell a block stored without a checksum from a damaged one (a zero CRC is a value CRC32C takes, and LZ4 decodes damage into plausible bytes), so the file says it: superblock field 9 is the file's flags (`format::SB_FLAGS`), bit 0 `SB_NO_BLOCK_SUMS`, under the superblock's FNV. A reader skips the block checks of a file that sets it whatever its options, and refuses a flag it does not know as `Unsupported`. The magic does not move: a reader from before the flag errors on such a file (its blocks fail their checksums) and never misreads it, which is the rule's case for no move. The static is gone; the flag is per writer. Field 9 is no longer unchecked (F8): any bit but 0 is refused. Tests in `tests/checksums_off.rs`.
 
 **F6. Medium. The public writer API reaches layout variants the engine never writes, so the promise would cover them.**
 - **Where:** `pub mod flatindex` exports `encode` / `encode_inline` with `prev` checkpoint words, `insert_slack` (a second directory and the `dir_state` publish word) and `record_slack` (`recs_cap` and `bump`) (`flatindex.rs:1725-1815`). Every reader still parses these (`parse_head` at `2168-2206`). They are the old in-place `Store`'s.
@@ -100,7 +101,7 @@ Ordered by severity. Each finding gives where it is, why it matters, and the fix
 
 **F8. Low. Spare fields are not checked, so none of them is spare.**
 - **Unchecked fields:**
-  - superblock f1, f9-11 and f15, and the zero page outside its parts;
+  - superblock f1, f10-11 and f15, and the zero page outside its parts (f9 is the file's flags since `855320f`, its unknown bits refused);
   - SX word 19;
   - key-section words 176-191;
   - BlockRec flags bits 3-7 and its pad (under no checksum at all);
@@ -195,3 +196,17 @@ The tests should:
 ## 5. Proposed compatibility statement for the tag
 
 > A store written by this release (store format 2), and every file it holds that is not derived (segments, manifest slots, logs, and the run and recovery files a crash leaves), will be opened, recovered and read by every later release, which refuses rather than misreads anything it cannot read. Ordered indexes and compact-form files are caches that any release may refuse and rebuild, and no promise covers them. A later release that changes the format upgrades the store in place when it opens it, and from then on this release refuses that store. Files are little-endian, keys are at most 65,535 bytes, and an object for the browser reader is under 4 GiB. Encrypted objects written with `supdb::crypt` stay readable as envelope version 1; stores kept in one file and stores under `Encryption::Cipher` are experimental and carry no format promise. *(The last clause depends on F2 and F3.)*
+
+## State after the pre-tag fixes (branch `claude/supdb-pretag-wal-format`, without HM-1's rule)
+
+Each test fails on the base `26f4c5f5` and passes on the branch. HM-1's rule
+is taken out (`hostile-input.md`, "The branch without HM-1's rule"); these
+stand without it.
+
+| id | state | test |
+|---|---|---|
+| F3, the medium bug | **fixed**. `Vault::open_manifest` refuses `SUPDBMA`, `E` and a version byte above 1 as `Unsupported` ("sealed manifest version N is a newer release's; this release reads up to 1"), so `manifest_read_all` stops there rather than taking the other slot. The decision half of F3 stays open. | `tests/cipher.rs` `a_sealed_manifest_of_a_newer_layout_is_refused_and_not_taken_for_torn`, each slot in turn, the directory as found. On the base the open took the other slot. |
+| F9 | **fixed**. `MAX_VALUE_LEN` is 4 GiB less the longest key and a log record's head (12 bytes): at the old bound a value with any key named a WAL frame whose 32-bit length wrapped, and a value of `u32::MAX` bytes was the live table's tombstone word (`TOMB_LEN`). Both are constant assertions; `write_fits` and `batch_fits` refuse past the bound. A run of ordered ingest named a value's length in 24 bits (`ref_pack`), and the live table's arena let the next reservation into the rounding room of a value's own oversized block; both fixed with it. | `src/db.rs` `value_bound::a_value_is_refused_where_its_log_frame_would_not_hold_it`; `tests/hostile.rs` `a_value_past_what_a_run_names_is_taken_whole`. |
+| F10 | **fixed**. A frame of a kind this release does not read, or a record frame it cannot parse, is walked past by its length and judged by its batch: in one that verifies it is refused as a newer release's (`Unsupported`), and in one that does not it is a tear like any byte. | `src/db.rs` `wal_frames::a_frame_of_a_kind_this_release_does_not_read_is_judged_by_its_batch`. On the base the walk ended there and the open dropped the batch and every one behind it. |
+| F13, the 4 GiB refusal | **fixed**. `supdb_host_len` and `supdb_open_plan`'s `object_len` cross as `f64`, the JavaScript number, and an object at or over the limit (or a length that is no whole number) is refused at every open and open plan, the sparse plan included. | `web/hostile.test.mjs`, in the `wasm` group: every pristine shape behind lengths of 2^32 - 1, 2^32, 2^32 + n, 2^40 + n and 2.5, through `openCached` and `openSparse`. |
+| F14 | not here: the crypto session's. | |

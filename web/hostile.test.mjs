@@ -14,7 +14,7 @@
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { openCached, openMemory, openSparse } from "./supdb.mjs";
+import { hostImports, openCached, openMemory, openSparse } from "./supdb.mjs";
 
 const [wasmPath, dir] = process.argv.slice(2);
 if (!wasmPath || !dir) {
@@ -113,8 +113,76 @@ for (const [file, shape, verdict, name] of cases) {
   }
 }
 
+// An object of 4 GiB or more is refused at the open, whatever its bytes:
+// the host ABI addresses offsets in 32 bits. Its length crosses as the
+// JavaScript number it is; taken as a u32, as it was, 2^32 + n arrived as
+// n and a pristine segment behind a length past the limit opened as one
+// of n bytes. Each pristine shape's bytes, under lengths at and past it.
+let large = 0;
+for (const [file, , , name] of cases.filter((c) => c[3].startsWith("pristine"))) {
+  const bytes = new Uint8Array(readFileSync(join(dir, file)));
+  for (const length of [2 ** 32 - 1, 2 ** 32, 2 ** 32 + bytes.length, 2 ** 40 + bytes.length, 2.5]) {
+    const cache = { ...memCache(bytes), length };
+    for (const [how, open] of [
+      ["cached", () => openCached(wasm, cache)],
+      ["sparse", () => openSparse(wasm, cache)],
+    ]) {
+      const r = await attempt(name, `${how} open of ${length} bytes`, open);
+      if (r.trap) continue;
+      if (!r.error) {
+        fails.push(`OPENED ${name} ${how}: an object of ${length} bytes`);
+        continue;
+      }
+      if (!/this ABI addresses objects below 4294967295 bytes/.test(r.error.message)) {
+        fails.push(`REFUSED ${name} ${how} of ${length} bytes, not as too large: ${r.error.message}`);
+        continue;
+      }
+      large++;
+    }
+  }
+}
+if (large === 0) fails.push("LARGE: no pristine case was opened past the limit");
+
+// The host's read takes the module's u32 offset, pointer and length,
+// which arrive in JavaScript signed: an offset of 2^31 or more arrived
+// negative, and an object of 2 to 4 GiB opened and then refused every read
+// past 2 GiB. Each is normalized at the boundary.
+{
+  const seen = [];
+  const memory = { buffer: new ArrayBuffer(16) };
+  const host = hostImports(
+    3 * 2 ** 30,
+    (off, dst) => {
+      if (off < 0) throw new Error(`a negative offset ${off}`);
+      seen.push(off);
+      dst.fill(7);
+    },
+    () => memory,
+    (e) => fails.push(`HOSTREAD ${e.message}`),
+  );
+  for (const off of [2 ** 31, 2 ** 32 - 16]) {
+    const r = host.supdb_host_read(off | 0, 4, 8);
+    if (r !== 0 || seen.at(-1) !== off) fails.push(`HOSTREAD at ${off}: ${r}, saw ${seen.at(-1)}`);
+  }
+  if (new Uint8Array(memory.buffer)[4] !== 7) fails.push("HOSTREAD wrote nothing");
+  // A pointer at or past 2^31 into the module's memory, which a memory
+  // past 2 GiB holds: it arrived negative, and the write into the memory
+  // was refused. The buffer is allocated lazily; one page of it is touched.
+  const big = { buffer: new ArrayBuffer(2 ** 31 + 4096) };
+  const into = hostImports(
+    16,
+    (_off, dst) => dst.fill(9),
+    () => big,
+    (e) => fails.push(`HOSTREAD ptr ${e.message}`),
+  );
+  const ptr = 2 ** 31 + 8;
+  if (into.supdb_host_read(0, ptr | 0, 4) !== 0) fails.push("HOSTREAD ptr: the read refused");
+  if (new Uint8Array(big.buffer)[ptr] !== 9) fails.push("HOSTREAD ptr: nothing written at 2^31 + 8");
+}
+
 for (const f of fails.slice(0, 40)) console.log(f);
 console.log(
-  `hostile: ${cases.length} cases, ${opened} opened, ${refused} refused, ${fails.length} failures`,
+  `hostile: ${cases.length} cases, ${opened} opened, ${refused} refused, ` +
+    `${large} opens past 4 GiB refused, ${fails.length} failures`,
 );
 process.exit(fails.length ? 1 : 0);

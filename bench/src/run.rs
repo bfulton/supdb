@@ -926,10 +926,6 @@ fn counters_line(
             // (`Db::heads_owned_counts`).
             "heads_owned",
             "heads_disowned",
-            // The scans that started in a block scans keep starting in,
-            // and on a copy with no seek (`Db::hot_starts`).
-            "hot_starts",
-            "hot_copy_starts",
             "builds_copy",
             "builds_sparse",
             "builds_wide",

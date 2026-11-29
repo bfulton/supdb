@@ -149,3 +149,29 @@ The gate runs 0..24 of each. Nothing failed past it.
 - **A newer sealed-slot version** (`format.md` F3's medium): this is a refusal a later release would need, not a damage case. Not run.
 - **AddressSanitizer over the whole store paths' longer ranges:** the ASan runs below are shorter than the plain runs, because ASan is slower. The plain runs' ranges were not repeated under it.
 - **An attacker who rewrites a mapped file while it is open:** a `MAP_SHARED` file truncated or rewritten by another process under a live reader is SIGBUS, or bytes changing under a borrow. That is a contract of the mapping (`unsafe.md`) and not something a harness over copies can show.
+
+## The branch without HM-1's rule
+
+HM-1's rule, a look past where a log's walk ends for a later batch, is
+taken out: what it read could not be told from a power cut's honest state
+without something durable saying how far the log reaches, which the page
+headers of `wal-pages.md` are to say. Out with it: the look and its
+budget, the header bit for a file synced each commit (`WAL_SYNCED_EACH`)
+and its settling, the salt the plain log's checksums were seeded with, the
+`wal-<id>.aside` copy of a log read short and `Db::log_read_short`. A
+damaged newest log reads as a torn tail again, the commits behind it gone
+with no error: HM-1 stands open.
+
+What stays, each because it holds without anything the rule built:
+
+| fix | why it stands alone | test |
+|---|---|---|
+| HM-2, a key with no values and nothing inline | a reader's answer to a valid file, nowhere near the log | `tests/segwriter.rs` `a_key_with_no_values_and_nothing_inline_reads_in_every_reader` |
+| F3, F9, F10's own part, F13 | each a refusal or a bound of its own (`format.md`, the table above); F10's frame is judged by the batch it is in, which the walk already verifies, and never by what lies past the walk's end | as in `format.md` |
+| a sealed write past one record is sealed as several, each filled with whole batches | a write the cipher refused at 4 GiB (`seal_into`), now split at `RECORD_MAX` with each record ending on a batch, so that a cut at a record leaves whole batches before it; it reads nothing past a failure | `tests/cipher.rs` `a_write_past_one_sealed_record_is_sealed_as_several`, `a_sealed_spill_past_one_record_keeps_the_batches_before_the_one_cut` |
+| a sealed record that held only what the manifest covers is read past | the record's batches are named by the records behind it, each opening under the store's key with its own tag, so a caller's bytes cannot pass for one; and every sequence it could have held is below what the manifest covers, so reading past it loses nothing and keeps nothing uncovered. In the clear the same read was forgeable without the salt, so the plain half is out | `tests/cipher.rs` `a_changed_record_of_a_covered_write_sealed_as_several_is_read_past`; `tests/durable.rs` `a_sealed_log_with_a_covered_record_changed_reads_past_it` |
+| the floor asked once a batch, and only where it differs from `from` | a price, not a fix: the overlap refusal (`Wal::overlap`) is the base's, asked per record; in the clear the floor is `from`, so the walk of each record now asks nothing of it, and under a cipher it is asked once a batch, before the batch is applied | `tests/cipher.rs` `a_retired_log_put_back_from_another_history_is_refused` |
+| a caller's value made to read as a whole batch does not refuse a store | holds of the walk without the look: nothing past a tear is read | `tests/durable.rs` `a_value_that_holds_a_forged_batch_in_a_torn_commit_does_not_refuse_the_store`, `a_last_lifes_value_that_holds_a_forged_batch_does_not_refuse_a_store_closed_cleanly`, `forged_anchors_in_a_torn_value_do_not_refuse_the_store` |
+
+Out besides the rule: a failure kept (`Db::lost`) for a step the rule
+added, whose steps went with it.

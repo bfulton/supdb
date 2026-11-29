@@ -263,20 +263,33 @@ fn handles_on_threads_write_one_live_table_and_every_write_lands() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// Handles on three threads put values of one length over a set of keys in
-/// common, round after round -- each put after a key's first in a table
-/// overwriting its value where it lies -- while
-/// a handle on a fourth reads every key and scans the store, under a table
-/// small enough to freeze about once a round. Every value a read or a scan
-/// meets is one put's whole, each a run of one byte, which a read of bytes a
-/// writer was overwriting would break; the writers made overwrites in the
-/// thousands; and each key reads one whole value after the flush and after
-/// a reopen.
+/// The value lengths of the in-place test: none, each under eight, eight,
+/// multiples of eight and lengths either side of them, either side of 32,
+/// 64 and 128, and either side of the longest value a lean read copies
+/// (256), past which the layered path overwrites.
+const INPLACE_LENS: [usize; 31] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 40, 63, 64, 65, 100, 127, 128, 129,
+    200, 255, 256, 257, 300, 511,
+];
+
+/// Handles on three threads put values over a set of keys in common, round
+/// after round -- each put after a key's first in a table overwriting its
+/// value where it lies, a key keeping its length -- while a handle on a
+/// fourth reads every key, and the key the first writer is putting beside
+/// each, and scans the store; the first writer seals at the end of each of
+/// its rounds, so the live table freezes once a round under the others'
+/// writes. Key `i`'s value is `INPLACE_LENS[i % 31]` long, and its key one
+/// to eight bytes longer by `i / 31`, so values start at every alignment
+/// the table gives them. Every
+/// value a read or a scan meets is one put's whole, at its key's length and
+/// each a run of one byte, which a read of bytes a writer was overwriting
+/// would break; the writers made overwrites in the thousands; and each key
+/// reads one whole value after the flush and after a reopen.
 #[test]
 fn handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole() {
     const THREADS: usize = 3;
-    const KEYS: usize = 2000;
-    const ROUNDS: usize = 30;
+    const KEYS: usize = INPLACE_LENS.len() * 8 * 4;
+    const ROUNDS: usize = 60;
     let _w = Watchdog::arm("the in-place test waited a minute: a freeze never let go");
     let d = scratch("inplace");
     let db = Db::create(&d, options(256 << 10)).unwrap();
@@ -287,27 +300,43 @@ fn handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole() 
     // stops the reader, whose first pass a loaded host may start after the
     // writes are done -- one run in several hundred, with nothing wrong.
     let read_one = std::sync::atomic::AtomicBool::new(false);
-    let key = |i: usize| format!("inplace-{i:05}").into_bytes();
-    let whole = |v: &[u8]| v.len() == 64 && v.iter().all(|&b| b == v[0]);
+    // The key the first writer is putting, which the reader reads beside
+    // each key of its pass: a read of a key a writer is overwriting is
+    // otherwise one read in the key count, and a torn copy one run in
+    // several.
+    let on = std::sync::atomic::AtomicUsize::new(0);
+    let key = |i: usize| {
+        let mut k = format!("inplace-{i:05}").into_bytes();
+        k.extend(std::iter::repeat_n(b'k', 1 + (i / INPLACE_LENS.len()) % 8));
+        k
+    };
+    let vlen = |i: usize| INPLACE_LENS[i % INPLACE_LENS.len()];
+    let whole = |i: usize, v: &[u8]| v.len() == vlen(i) && v.iter().all(|&b| b == v[0]);
+    let index = |k: &[u8]| -> usize { std::str::from_utf8(&k[8..13]).unwrap().parse().unwrap() };
     let rewrites: u64 = std::thread::scope(|s| {
         let mut handles = handles.into_iter();
         let reader = handles.next().unwrap();
         let watcher = {
-            let (stop, read_one) = (&stop, &read_one);
+            let (stop, read_one, on) = (&stop, &read_one, &on);
             s.spawn(move || {
                 let mut seen = 0u64;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     for i in 0..KEYS {
-                        reader
-                            .read_all(
-                                &key(i),
-                                vf(&mut |v| {
-                                    assert!(whole(v), "a read met a value torn: {v:?}");
-                                    seen += 1;
-                                    read_one.store(true, std::sync::atomic::Ordering::Release);
-                                }),
-                            )
-                            .unwrap();
+                        for j in [i, on.load(std::sync::atomic::Ordering::Relaxed)] {
+                            reader
+                                .read_all(
+                                    &key(j),
+                                    vf(&mut |v| {
+                                        assert!(
+                                            whole(j, v),
+                                            "key {j}: a read met a value torn: {v:?}"
+                                        );
+                                        seen += 1;
+                                        read_one.store(true, std::sync::atomic::Ordering::Release);
+                                    }),
+                                )
+                                .unwrap();
+                        }
                     }
                     reader
                         .scan(
@@ -315,7 +344,7 @@ fn handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole() 
                             usize::MAX,
                             kv(&mut |k, v| {
                                 assert!(
-                                    whole(v),
+                                    whole(index(k), v),
                                     "a scan met {}'s value torn",
                                     String::from_utf8_lossy(k)
                                 );
@@ -330,12 +359,21 @@ fn handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole() 
         let writers: Vec<_> = handles
             .enumerate()
             .map(|(t, r)| {
-                let db = &db;
+                let (db, on) = (&db, &on);
                 s.spawn(move || {
                     for round in 0..ROUNDS {
                         for i in 0..KEYS {
-                            let v = [(1 + (t * 31 + round * 7 + i) % 250) as u8; 64];
+                            if t == 0 {
+                                on.store(i, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            let v = vec![(1 + (t * 31 + round * 7 + i) % 250) as u8; vlen(i)];
                             write(db, || r.put(&key(i), &v));
+                        }
+                        // A freeze a round, beside the others' writes: the
+                        // key set fits a table, which overwrites in place do
+                        // not grow.
+                        if t == 0 {
+                            db.lock().unwrap().seal().unwrap();
                         }
                     }
                     r.rewrites_made()
@@ -367,7 +405,7 @@ fn handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole() 
     let hold = |db: &Db, when: &str| {
         for i in 0..KEYS {
             let v = values(db, &key(i));
-            assert!(v.len() == 1 && whole(&v[0]), "{when}: key {i}: {v:?}");
+            assert!(v.len() == 1 && whole(i, &v[0]), "{when}: key {i}: {v:?}");
         }
     };
     hold(&db, "before the flush");
@@ -1115,6 +1153,51 @@ fn a_handle_writes_only_where_the_store_shares_its_table() {
     r.snapshot();
     assert!(r.put(b"k", b"v").is_err());
     drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A store whose log holds committed frames no seal covered, written by
+/// the one writer, reopened with every table shared: the replay lays the
+/// frames into the open's table, and each key reads back its value.
+#[test]
+fn a_log_written_by_one_writer_replays_into_a_store_opened_shared() {
+    let d = scratch("replayshared");
+    {
+        // The defaults: each commit a frame of the log, synced by the
+        // policy, and nothing sealed before the crash.
+        let mut db = Db::create(&d, common::options()).unwrap();
+        for i in 0..100 {
+            db.put(&own_key(0, i), format!("v{i}").as_bytes());
+        }
+        db.commit().unwrap();
+        assert_eq!(db.segments(), 0, "the premise: nothing sealed");
+        db.crash();
+    }
+    let db = Db::open(&d, options(64 << 20)).unwrap();
+    for i in 0..100 {
+        assert_eq!(
+            values(&db, &own_key(0, i)),
+            vec![format!("v{i}").into_bytes()],
+            "key {i}"
+        );
+    }
+    // The live table is the shared one: a handle's write lands, and masks
+    // the replayed value under it.
+    let r = db.reader().unwrap();
+    assert!(
+        r.put(&own_key(0, 7), b"w7").unwrap(),
+        "a handle's put found no shared table"
+    );
+    assert_eq!(values(&db, &own_key(0, 7)), vec![b"w7".to_vec()]);
+    drop(r);
+    drop(db);
+    let db = Db::open(&d, options(64 << 20)).unwrap();
+    assert_eq!(
+        values(&db, &own_key(0, 8)),
+        vec![b"v8".to_vec()],
+        "after a second open"
+    );
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }

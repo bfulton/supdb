@@ -202,6 +202,29 @@ jobs:
       - name: Build and test under emulation
         run: sh scripts/check.sh cross-arm
 
+  tsan:
+    # The shared table's concurrency tests under ThreadSanitizer: its
+    # sequence lock's copies are a race no test sees, since a torn copy is
+    # thrown away, and the sanitizer does. The group's red input, a plain
+    # copy at the lean read in a copy of the tree, runs first and has to
+    # report a race there.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The toolchain rust-toolchain.toml names, the one the local gate runs
+      # under; no workflow names a version or a channel of its own.
+      - name: The pinned toolchain
+        run: sh scripts/toolchain.sh
+      # The sanitizer is a nightly's alone: the dated nightly the script
+      # names, installed by the script, so the date is written once.
+      - name: The sanitizer's nightly
+        run: sh scripts/tsan.sh --install
+      - name: The concurrency tests under the sanitizer
+        run: sh scripts/check.sh tsan
+
   enc:
     # The encrypted comparators: LMDB's 1.0 line behind its page hook and
     # RocksDB on its encrypted Env, each under a cipher from OpenSSL, which

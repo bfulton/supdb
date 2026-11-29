@@ -412,6 +412,17 @@ pub(crate) struct One {
     /// The store this table was of is gone, as a process's death takes it
     /// (`kill`): nothing more is written through it.
     dead: AtomicBool,
+    /// A test's (`Db::fail_next_one_sync`): the next sync of the data
+    /// file through a file's own handle (`ExtFile::sync`, `FAIL_OWN`) or
+    /// through the table's (`One::sync`, `FAIL_TABLE`) fails as a
+    /// writeback error fails it, before it is issued.
+    fail_sync: std::sync::atomic::AtomicU8,
+    /// A test's (`Db::refuse_one_growth`, `Db::refuse_one_room`): while
+    /// `NO_GROWTH`, the data file is made longer by nothing, as a device
+    /// with no room refuses it (`reserve`); while `NO_ROOM`, no file is
+    /// given room either, from what is free in the data file or behind it
+    /// (`room`, `ExtFile::grow`), so the first writer to ask is refused.
+    no_room: std::sync::atomic::AtomicU8,
     /// A test's: the room a file is given at its first write where it
     /// said nothing, in place of the write's own length, so that a file
     /// outgrows its room at its second.
@@ -427,6 +438,16 @@ pub(crate) struct One {
     #[cfg(test)]
     mid_sync: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
+
+/// `One::fail_sync`'s values: the sync of a file's own handle, or the
+/// table's.
+const FAIL_OWN: u8 = 1;
+const FAIL_TABLE: u8 = 2;
+
+/// `One::no_room`'s values: the data file grown by nothing, and no room
+/// given at all.
+const NO_GROWTH: u8 = 1;
+const NO_ROOM: u8 = 2;
 
 /// Whether a name the engine makes is a file this module keeps: a seal's
 /// or a merge's output under its temp name, an ordered index, a form
@@ -508,6 +529,8 @@ impl One {
             forgotten: AtomicU64::new(0),
             head_reads: AtomicU64::new(0),
             dead: AtomicBool::new(false),
+            fail_sync: std::sync::atomic::AtomicU8::new(0),
+            no_room: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
             tight: AtomicBool::new(false),
             #[cfg(test)]
@@ -568,6 +591,7 @@ impl One {
     /// building the form files those reads were waiting for.
     fn room(&self, s: &mut Inner, len: u64, align: u64) -> Result<u64> {
         debug_assert!(len.is_multiple_of(GRAIN) && len > 0);
+        self.no_room_at_all()?;
         if let Some(at) = s.space.take(len, align) {
             return Ok(at);
         }
@@ -605,6 +629,9 @@ impl One {
     /// device with no room refuses here and not at a page's writeback; the
     /// length alone elsewhere, and where the filesystem has no such call.
     fn reserve(&self, from: u64, to: u64) -> Result<()> {
+        if self.no_room.load(Ordering::Acquire) != 0 {
+            return Err(Error::from_raw_os_error(libc::ENOSPC));
+        }
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
@@ -891,9 +918,57 @@ impl One {
     /// alone (`ExtFile::sync`), which answers its writes' errors.
     pub(crate) fn sync(&self) -> Result<()> {
         let b = self.sync_begun.fetch_add(1, Ordering::AcqRel) + 1;
+        self.failed_sync(FAIL_TABLE)?;
         self.file.sync_data()?;
         self.sync_done.fetch_max(b, Ordering::AcqRel);
         self.news.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// The test's failed sync, where one of `how` is asked for
+    /// (`fail_sync`): taken once, by the first such sync.
+    #[inline]
+    fn failed_sync(&self, how: u8) -> Result<()> {
+        if self.fail_sync.load(Ordering::Relaxed) == how
+            && self
+                .fail_sync
+                .compare_exchange(how, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            return Err(Error::other("injected: the data file's fdatasync failed"));
+        }
+        Ok(())
+    }
+
+    /// A test's: the next sync of the data file through a file's own handle
+    /// (`own`) or through the table's fails (`fail_sync`).
+    pub(crate) fn fail_next_sync(&self, own: bool) {
+        let how = if own { FAIL_OWN } else { FAIL_TABLE };
+        self.fail_sync.store(how, Ordering::Release);
+    }
+
+    /// A test's: whether the failed sync asked for is still to be taken.
+    pub(crate) fn sync_fault_pending(&self) -> bool {
+        self.fail_sync.load(Ordering::Acquire) != 0
+    }
+
+    /// A test's: the data file is made longer by nothing while `on`
+    /// (`no_room`), and with `all` no file is given room at all.
+    pub(crate) fn refuse_growth(&self, on: bool, all: bool) {
+        let v = match (on, all) {
+            (false, _) => 0,
+            (true, false) => NO_GROWTH,
+            (true, true) => NO_ROOM,
+        };
+        self.no_room.store(v, Ordering::Release);
+    }
+
+    /// The test's refusal of any room (`no_room`, `NO_ROOM`).
+    #[inline]
+    fn no_room_at_all(&self) -> Result<()> {
+        if self.no_room.load(Ordering::Relaxed) == NO_ROOM {
+            return Err(Error::from_raw_os_error(libc::ENOSPC));
+        }
         Ok(())
     }
 
@@ -1487,6 +1562,7 @@ impl ExtFile {
             };
             return Ok(());
         }
+        one.no_room_at_all()?;
         // Half as much again, a step at the least: a file that keeps
         // growing asks a few times a doubling.
         let want = up(end.max(loc.cap + (loc.cap / 2).max(STEP)), GRAIN);
@@ -1773,6 +1849,7 @@ impl ExtFile {
         if let Some(h) = lock(&self.u.one.mid_sync).as_ref() {
             h();
         }
+        self.u.one.failed_sync(FAIL_OWN)?;
         self.os.sync_data()?;
         self.u.one.sync_done.fetch_max(b, Ordering::AcqRel);
         self.u.ext.covered.fetch_max(w + 1, Ordering::AcqRel);

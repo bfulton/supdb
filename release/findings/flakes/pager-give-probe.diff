@@ -1,0 +1,19 @@
+diff --git a/src/db/pager.rs b/src/db/pager.rs
+index 8d19da14..c0ed790b 100644
+--- a/src/db/pager.rs
++++ b/src/db/pager.rs
+@@ -1155,6 +1155,14 @@ impl Pager {
+             std::thread::sleep(nap);
+             nap = (nap * 2).min(Duration::from_millis(2));
+         }
++        // PROBE: the evictor off its core between its wait and its frees.
++        #[cfg(test)]
++        if let Some(us) = std::env::var("SUPDB_PROBE_GIVE_US")
++            .ok()
++            .and_then(|v| v.parse::<u64>().ok())
++        {
++            std::thread::sleep(Duration::from_micros(us));
++        }
+         let waited = began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+         self.counts.waited_us.fetch_add(waited, Ordering::Relaxed);
+         self.counts

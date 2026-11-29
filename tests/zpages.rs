@@ -2516,7 +2516,7 @@ fn the_compact_form_touches_no_raw_page() {
 /// The same reads with the block cache on: the forms the walks build over
 /// the unsealed keys, the walks between a form's keys and over the clean
 /// blocks, the cuts, the block boundaries and the owners of the written
-/// keys go through the form file (`Options::zpages_block_cache`), on the
+/// keys go through the form file, on the
 /// writer, a handle and the upkeep thread's understudy, and the raw form
 /// is touched by none of them.
 #[test]
@@ -4126,7 +4126,7 @@ fn windows_in(name: &str, shape: Windows) {
     // after the counts a page and a block make interesting. Without the
     // block cache the walks are the form files'; with it they are the block
     // path's, whose forms are built from the form file and whose walks
-    // between a form's keys go through it (`Options::zpages_block_cache`),
+    // between a form's keys go through it,
     // each run between two cuts a walk of its own, and the raw form is
     // touched by neither.
     let counts = cfg!(debug_assertions);
@@ -7651,8 +7651,7 @@ fn a_partition_asked_for_or_released_raw_is_not_dropped_again() {
         db.zpage_counts()
     );
     assert!(
-        tick_until_built(&db, |c| c.attached >= c.partitions
-            && c.warms >= c.partitions),
+        tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
         "{what}: every file attached and warmed: {:?}",
         db.zpage_counts()
     );
@@ -8886,8 +8885,7 @@ fn a_lifted_hold_holds_nothing_and_the_builders_jobs_balance_at_rest() {
         db.zpage_counts()
     );
     assert!(
-        tick_until(&db, 400, |c| c.attached >= c.partitions
-            && c.warms >= c.partitions),
+        tick_until(&db, 400, |c| all_served(c) && c.warms >= c.partitions),
         "every file attached and warmed: {:?}",
         db.zpage_counts()
     );
@@ -9280,57 +9278,96 @@ fn two_builds_ahead_run_beside_each_other_and_build_each_partition_once() {
 /// none; and a form file nothing reads yet takes nothing of the store's
 /// cache or of the kernel's -- its plaintext is not taken into the cache,
 /// where it would stand in the raw form's place, and its envelope's pages
-/// are written back and dropped.
+/// are written back and dropped, the drop held to the kernel's count
+/// (`vault::File::drop_held`). The drop is advice and can take nothing, of
+/// a range dirty, under writeback or locked: through the seam, a first drop
+/// that is not asked (`ZInject::skip_drops`), each envelope is cold all the
+/// same, the drop asked again where its count found pages, and none of the
+/// held drops met its bound.
 #[cfg(target_os = "linux")]
 #[test]
 fn builds_ahead_under_a_cipher_seal_their_form_files_and_keep_them_cold() {
-    let (dir, db, _model, inject, raw) = land_store_with("auto-ahead-cipher", 50, |o| {
-        o.encryption = supdb::Encryption::Cipher(supdb::StoreCipher::new(
-            common::Gcm::new(&[0x5a; 32]),
-            common::Gcm::new,
-        ));
-        o.zpages_under_cipher = true;
-        o.partition_bytes = Some(400 << 10);
-        one_build_ahead_in_one_file(o);
-    });
-    let before = db.cipher_counts().expect("a store under a cipher");
-    inject.set_budget(raw * 3 / 2);
-    assert!(
-        tick_until(&db, 200, |c| c.prebuilt >= c.partitions),
-        "built ahead: {:?}",
-        db.zpage_counts()
-    );
-    let c = db.zpage_counts();
-    assert!(c.partitions >= 3, "{c:?}");
-    assert_eq!(
-        (c.phase, c.prebuilt, c.build_starts, c.attached),
-        (0, c.partitions, c.partitions, 0),
-        "each partition built ahead once: {c:?}"
-    );
-    let after = db.cipher_counts().unwrap();
-    assert_eq!(after.files, 0, "a form file with no envelope: {after:?}");
-    assert_eq!(
-        after.adopted, before.adopted,
-        "the cache took a form file nothing reads: {after:?}"
-    );
-    assert_eq!(after.left - before.left, c.partitions, "{after:?}");
-    let envelopes: Vec<PathBuf> = common::store_paths(&dir)
-        .into_iter()
-        .filter(|p| p.to_string_lossy().ends_with(".z"))
-        .collect();
-    assert_eq!(envelopes.len() as u64, c.partitions, "an envelope each");
-    for z in &envelopes {
-        let len = common::store_len(z) as usize;
-        let cached = cached_pages(z, 0, len);
-        assert!(
-            cached * 4 <= len.div_ceil(4096),
-            "{}: {cached} of its {} pages in the page cache",
-            z.display(),
-            len.div_ceil(4096)
-        );
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Seam {
+        None,
+        Skipped,
     }
-    db.close().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
+    for seam in [Seam::None, Seam::Skipped] {
+        let what = format!("{seam:?}");
+        let (dir, db, _model, inject, raw) =
+            land_store_with(&format!("auto-ahead-cipher-{what}"), 50, |o| {
+                o.encryption = supdb::Encryption::Cipher(supdb::StoreCipher::new(
+                    common::Gcm::new(&[0x5a; 32]),
+                    common::Gcm::new,
+                ));
+                o.zpages_under_cipher = true;
+                o.partition_bytes = Some(400 << 10);
+                one_build_ahead_in_one_file(o);
+            });
+        let before = db.cipher_counts().expect("a store under a cipher");
+        // The first held drop of the first build ahead, its envelope's.
+        match seam {
+            Seam::None => {}
+            Seam::Skipped => inject.skip_drops(1),
+        }
+        inject.set_budget(raw * 3 / 2);
+        assert!(
+            tick_until(&db, 200, |c| c.prebuilt >= c.partitions),
+            "{what}: built ahead: {:?}",
+            db.zpage_counts()
+        );
+        let c = db.zpage_counts();
+        assert!(c.partitions >= 3, "{what}: {c:?}");
+        assert_eq!(
+            (c.phase, c.prebuilt, c.build_starts, c.attached),
+            (0, c.partitions, c.partitions, 0),
+            "{what}: each partition built ahead once: {c:?}"
+        );
+        let after = db.cipher_counts().unwrap();
+        assert_eq!(
+            after.files, 0,
+            "{what}: a form file with no envelope: {after:?}"
+        );
+        assert_eq!(
+            after.adopted, before.adopted,
+            "{what}: the cache took a form file nothing reads: {after:?}"
+        );
+        assert_eq!(after.left - before.left, c.partitions, "{what}: {after:?}");
+        let envelopes: Vec<PathBuf> = common::store_paths(&dir)
+            .into_iter()
+            .filter(|p| p.to_string_lossy().ends_with(".z"))
+            .collect();
+        assert_eq!(
+            envelopes.len() as u64,
+            c.partitions,
+            "{what}: an envelope each"
+        );
+        for z in &envelopes {
+            let len = common::store_len(z) as usize;
+            let cached = cached_pages(z, 0, len);
+            assert!(
+                cached * 4 <= len.div_ceil(4096),
+                "{what}: {}: {cached} of its {} pages in the page cache: drops again {}, short {}",
+                z.display(),
+                len.div_ceil(4096),
+                c.drops_again,
+                c.drops_short
+            );
+        }
+        assert_eq!(c.drops_short, 0, "{what}: a held drop met its bound: {c:?}");
+        if seam == Seam::Skipped {
+            // The seam's premise: the drop it held back came, was found
+            // short and was asked again.
+            use std::sync::atomic::Ordering::Acquire;
+            assert_eq!(inject.drop_skips.load(Acquire), 0, "{what}: no drop came");
+            assert!(
+                c.drops_again >= 1,
+                "{what}: the skipped drop not asked again: {c:?}"
+            );
+        }
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Under a cipher the builds ahead start past a percent of the store's
@@ -9725,6 +9762,27 @@ fn a_merges_outputs_have_their_form_files_when_it_lands() {
                     && c.finish_starts <= builders as u64,
                 "{what}: at most the builders' count at once: {c:?}"
             );
+            // The refresh's premise: no sample in flight once the builds
+            // end. A sample the landing asked for, still on its thread of
+            // the idle class when they end, is taken in after them and
+            // finds every file on disk: a reading at the partitions'
+            // generation, which no refresh replaces, and the selector
+            // installs from it. Two mechanisms reach the install; this test
+            // is of the refresh, so the sample is taken in first, ticked
+            // for since only a tick takes it in.
+            let t = std::time::Instant::now();
+            while {
+                let c = db.zpage_counts();
+                c.samples_collected < c.samples
+            } {
+                assert!(
+                    t.elapsed() < JOB_WALL,
+                    "{what}: a sample in flight past {JOB_WALL:?}: {:?}",
+                    db.zpage_counts()
+                );
+                wait_steps(&db, 1);
+            }
+            let samples = db.zpage_counts().samples;
             db.hold_zpage_build(false);
             wait_for("the builds at the outputs' finish to end", || {
                 db.zpage_counts().finish_live == 0 && db.merges_in_flight() == 0
@@ -9761,6 +9819,10 @@ fn a_merges_outputs_have_their_form_files_when_it_lands() {
             // disk, which no landing asked for: a reading is of the
             // partitions at a generation, and the builds' end changes none.
             let c = db.zpage_counts();
+            assert_eq!(
+                c.samples, samples,
+                "{what}: no sample since the builds were let go: {c:?}"
+            );
             assert!(
                 c.sample_refreshed >= 1,
                 "{what}: the reading refreshed against the files: {c:?}"
@@ -10057,6 +10119,66 @@ fn builds_ahead_at_landing_read_the_records_residency_and_not_the_directorys() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The premise of a test that reads what the kernel keeps in the page
+/// cache: nothing outside it drops or reclaims the cache while it runs.
+/// A drop between a build and the residency read fails a "kept cached"
+/// check and passes a "dropped" check that then tests nothing; the cost
+/// count drops the whole cache between its runs, and a test beside it read
+/// records the builds had left cached as gone. The witness is a file of the
+/// test's own, written, synced and read whole into the cache at the
+/// fixture, so its pages are clean, as the records are: a drop or a reclaim
+/// from outside takes them, and `holds`, called beside each read of the
+/// cache, then fails the test by its premise rather than by the check.
+#[cfg(target_os = "linux")]
+struct Witness {
+    path: PathBuf,
+    pages: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl Witness {
+    fn new(name: &str) -> Witness {
+        use std::io::{Read, Write};
+        let pages = 64usize;
+        let path =
+            std::env::temp_dir().join(format!("supdb-next-witness-{name}-{}", std::process::id()));
+        let mut f = std::fs::File::create(&path).unwrap();
+        let bytes: Vec<u8> = (0..pages * 4096).map(|i| (i % 251) as u8).collect();
+        f.write_all(&bytes).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        let mut back = Vec::new();
+        std::fs::File::open(&path)
+            .unwrap()
+            .read_to_end(&mut back)
+            .unwrap();
+        assert_eq!(back, bytes);
+        let w = Witness { path, pages };
+        w.holds("the witness read in at the fixture");
+        w
+    }
+
+    /// The witness's pages all still in the page cache, by the kernel's
+    /// count: else the page cache was dropped or reclaimed from outside
+    /// since the fixture, and the test's reading of it proves nothing.
+    fn holds(&self, what: &str) {
+        let n = cached_pages(&self.path, 0, self.pages * 4096);
+        assert_eq!(
+            n, self.pages,
+            "{what}: the premise, that nothing outside the test drops the page cache while it runs, \
+             does not hold: {n} of the witness's {} pages are cached",
+            self.pages
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Witness {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// The builds ahead at landing (`Options::zpages_land_pct`): a store whose
 /// raw populations pass the percent of its budget and stay under the whole
 /// of it builds every partition's form file ahead, dormant, while the
@@ -10074,14 +10196,13 @@ fn builds_ahead_at_landing_read_the_records_residency_and_not_the_directorys() {
 #[cfg(target_os = "linux")]
 #[test]
 fn builds_ahead_at_landing_start_past_the_percent_and_only_from_resident_records() {
+    let witness = Witness::new("auto-land");
     // Past half, under the whole: the populations are two thirds of it.
     let (dir, db, model, inject, raw) = land_store("auto-land", 50);
     inject.set_budget(raw * 3 / 2);
-    assert!(
-        tick_until(&db, 200, |c| c.prebuilt >= c.partitions),
-        "built ahead: {:?}",
-        db.zpage_counts()
-    );
+    let done = tick_until(&db, 200, |c| c.prebuilt >= c.partitions);
+    witness.holds("built ahead from the resident records");
+    assert!(done, "built ahead: {:?}", db.zpage_counts());
     let c = db.zpage_counts();
     assert_eq!(
         (c.phase, c.gate, c.prebuilt, c.build_starts, c.ahead_cold),
@@ -10100,27 +10221,37 @@ fn builds_ahead_at_landing_start_past_the_percent_and_only_from_resident_records
     #[cfg(target_os = "linux")]
     {
         let page = 4096usize;
-        for f in form_files(&dir) {
-            let len = common::store_len(&f) as usize;
-            assert_eq!(cached_pages(&f, 0, len), 0, "{} left cached", f.display());
-        }
-        let parts: Vec<PathBuf> = common::store_paths(&dir)
+        let files: Vec<(PathBuf, usize)> = form_files(&dir)
+            .into_iter()
+            .map(|f| {
+                let len = common::store_len(&f) as usize;
+                let cached = cached_pages(&f, 0, len);
+                (f, cached)
+            })
+            .collect();
+        let parts: Vec<(PathBuf, usize, usize)> = common::store_paths(&dir)
             .into_iter()
             .filter(|p| {
                 p.file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.starts_with("par-") && n.ends_with(".sup"))
             })
+            .map(|f| {
+                let len = common::store_len(&f) as usize;
+                let cached = cached_pages(&f, 0, len);
+                (f, cached, len.div_ceil(page))
+            })
             .collect();
+        witness.holds("the records kept and the files dropped");
+        for (f, cached) in files {
+            assert_eq!(cached, 0, "{} left cached", f.display());
+        }
         assert!(!parts.is_empty());
-        for f in parts {
-            let len = common::store_len(&f) as usize;
-            let cached = cached_pages(&f, 0, len);
+        for (f, cached, pages) in parts {
             assert!(
-                cached * 2 >= len.div_ceil(page),
-                "{}: {cached} of {} pages cached",
+                cached * 2 >= pages,
+                "{}: {cached} of {pages} pages cached",
                 f.display(),
-                len.div_ceil(page)
             );
         }
     }
@@ -10218,11 +10349,9 @@ fn builds_ahead_at_landing_start_past_the_percent_and_only_from_resident_records
             o.zpages_suspect_at_crossing = false;
         });
         inject.set_budget(raw * 2 / 3);
-        assert!(
-            tick_until_built(&db, |c| c.prebuilt >= c.partitions),
-            "{what}: built ahead: {:?}",
-            db.zpage_counts()
-        );
+        let done = tick_until_built(&db, |c| c.prebuilt >= c.partitions);
+        witness.holds(&format!("{what}: built ahead"));
+        assert!(done, "{what}: built ahead: {:?}", db.zpage_counts());
         let c = db.zpage_counts();
         assert_eq!(
             (
@@ -10249,6 +10378,7 @@ fn builds_ahead_at_landing_start_past_the_percent_and_only_from_resident_records
             }
         }
         assert!(pages > 0, "{what}");
+        witness.holds(&what);
         assert!(
             cached * 4 < pages,
             "{what}: {cached} of {pages} record pages left cached"
@@ -10287,11 +10417,9 @@ fn builds_ahead_at_landing_start_past_the_percent_and_only_from_resident_records
                 o.zpages_attach_eager = false;
             });
         inject.set_budget(raw * 3 / 2);
-        assert!(
-            tick_until_built(&db, |c| c.prebuilt >= c.partitions),
-            "{what}: built ahead: {:?}",
-            db.zpage_counts()
-        );
+        let done = tick_until_built(&db, |c| c.prebuilt >= c.partitions);
+        witness.holds(&format!("{what}: built ahead"));
+        assert!(done, "{what}: built ahead: {:?}", db.zpage_counts());
         let pages_of = |pick: &dyn Fn(&str) -> bool| -> (usize, usize) {
             let (mut cached, mut pages) = (0usize, 0usize);
             for f in common::store_paths(&dir) {
@@ -10312,17 +10440,16 @@ fn builds_ahead_at_landing_start_past_the_percent_and_only_from_resident_records
         let forms = |n: &str| n.starts_with("zpg-") && !n.ends_with(".tmp");
         let (rc, rp) = pages_of(&records);
         let (fc, fp) = pages_of(&forms);
+        witness.holds(&format!("{what}: under"));
         assert!(
             rc * 2 >= rp && fc * 4 < fp,
             "{what}: under: records {rc}/{rp} forms {fc}/{fp}"
         );
         inject.set_budget(if near { raw * 98 / 100 } else { raw * 2 / 3 });
         if !near {
-            assert!(
-                tick_until(&db, 200, |c| c.ahead_swapped >= c.partitions),
-                "{what}: swapped: {:?}",
-                db.zpage_counts()
-            );
+            let done = tick_until(&db, 200, |c| c.ahead_swapped >= c.partitions);
+            witness.holds(&format!("{what}: swapped"));
+            assert!(done, "{what}: swapped: {:?}", db.zpage_counts());
             // The files' pages come in behind the advice, asynchronously.
             let t0 = std::time::Instant::now();
             while pages_of(&forms).0 * 2 < fp && t0.elapsed() < std::time::Duration::from_secs(20) {
@@ -10330,6 +10457,7 @@ fn builds_ahead_at_landing_start_past_the_percent_and_only_from_resident_records
             }
             let (rc, _) = pages_of(&records);
             let (fc, _) = pages_of(&forms);
+            witness.holds(&format!("{what}: past"));
             assert!(
                 rc * 4 < rp && fc * 2 >= fp,
                 "{what}: past: records {rc}/{rp} forms {fc}/{fp}"
@@ -10345,6 +10473,7 @@ fn builds_ahead_at_landing_start_past_the_percent_and_only_from_resident_records
             assert_eq!(db.zpage_counts().ahead_swapped, 0, "{what}");
             let (rc, _) = pages_of(&records);
             let (fc, _) = pages_of(&forms);
+            witness.holds(&format!("{what}: near"));
             assert!(
                 rc * 2 >= rp && fc * 4 < fp,
                 "{what}: past: records {rc}/{rp} forms {fc}/{fp}"
@@ -10377,15 +10506,22 @@ fn builds_ahead_at_landing_start_past_the_percent_and_only_from_resident_records
 /// asks again as often as it may and gives up at the looks a stall is after
 /// the last. A settle before any ask and a settle after the wait look at
 /// nothing, and the store reads as it did throughout.
+///
+/// The test's own drop is advice too, and skips a page dirty, locked by a
+/// read in flight or mapped: it is held to the kernel's count after it and
+/// asked again where the count found the files not out, three times at the
+/// most, and a first drop that is not made (`Case::Short`) is answered by
+/// the drop again.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_settle_waits_for_the_form_files_the_store_asked_for() {
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Case {
         Evicted,
+        Short,
         Held,
     }
-    for case in [Case::Evicted, Case::Held] {
+    for case in [Case::Evicted, Case::Short, Case::Held] {
         let what = format!("settle joins asks, {case:?}");
         let (dir, mut db, model, inject, raw) =
             land_store_with(&format!("auto-join-asks-{case:?}"), 50, |o| {
@@ -10415,21 +10551,71 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
             db.zpage_counts()
         );
         // The crossing's own ask answered, and then the files put out: the
-        // state an ask the kernel dropped leaves, made on purpose.
+        // state an ask the kernel dropped leaves, made on purpose. The ask
+        // waits for none of its reads: its pages stand in the cache locked
+        // until each read lands, a drop of the cache passes a locked page
+        // by, and the kernel's count takes a page only once it is read. Put
+        // out once half the files were in, the reads still in flight landed
+        // after the drop, a quarter of the files back by the check under the
+        // gate's load and nearly half within a third of a second with the
+        // device's reads throttled. So the ask is waited out whole first:
+        // with no pressure on the cache the kernel reads every page it asked
+        // for.
         let t0 = std::time::Instant::now();
-        while {
+        loop {
             let (size, resident) = resident_under(&dir, "zpg-");
-            resident * 2 < size && t0.elapsed() < std::time::Duration::from_secs(20)
-        } {
+            if resident >= size {
+                break;
+            }
+            assert!(
+                t0.elapsed() < std::time::Duration::from_secs(60),
+                "{what}: the crossing's ask unanswered: {resident} of {size}"
+            );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        for f in form_files(&dir) {
-            evict(&f);
+        // Put out and held to the kernel's count, again where it fell
+        // short; under `Case::Short` the first is not made, as a drop that
+        // takes nothing.
+        let mut drops = 0;
+        let (size, out) = loop {
+            drops += 1;
+            if !(case == Case::Short && drops == 1) {
+                for f in form_files(&dir) {
+                    evict(&f);
+                }
+            }
+            let (size, out) = resident_under(&dir, "zpg-");
+            if out * 4 < size || drops == 3 {
+                break (size, out);
+            }
+        };
+        if case == Case::Short {
+            assert!(drops >= 2, "{what}: the drop not made was not made again");
         }
-        let (size, out) = resident_under(&dir, "zpg-");
+        // Each file's pages beside the sum, so that a failure says whether
+        // whole files stayed (mapped, or not among those put out) or every
+        // file kept a part (reads still in flight at the drop).
+        let by_file = || -> Vec<(String, usize, u64)> {
+            common::store_paths(&dir)
+                .into_iter()
+                .filter_map(|p| {
+                    let name = p.file_name()?.to_string_lossy().into_owned();
+                    let len = common::store_len(&p);
+                    (name.starts_with("zpg-") && len > 0).then(|| {
+                        (
+                            name,
+                            common::cached_pages(&p, 0, len as usize),
+                            len.div_ceil(4096),
+                        )
+                    })
+                })
+                .collect()
+        };
         assert!(
             size > 0 && out * 4 < size,
-            "{what}: the files were not put out: {out} of {size}"
+            "{what}: the files were not put out: {out} of {size} after {drops} drops, by file {:?}, put out {:?}",
+            by_file(),
+            form_files(&dir)
         );
         if case == Case::Held {
             inject.hold_asked(100);
@@ -10438,7 +10624,7 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
         let c = db.zpage_counts();
         let (size, resident) = resident_under(&dir, "zpg-");
         match case {
-            Case::Evicted => {
+            Case::Evicted | Case::Short => {
                 assert_eq!(c.ask_joins, 1, "{what}: one wait an ask: {c:?}");
                 assert!(
                     c.ask_join_reasks >= 1,
@@ -10601,9 +10787,10 @@ fn a_buy_attaches_every_form_file_built_ahead_before_any_warm() {
 /// buy attaches the files on disk and installs the form with that one
 /// partition left to the raw form, where without the option the install
 /// waits for its build. The largest partition's file is taken away after
-/// the builds ahead, the builds ahead held off by a scan near and the
-/// controller's own build of it held at its start, so it stays without a
-/// file, a share of the footprint past the tenth the install leaves out.
+/// the builds ahead, with the builds ahead held off by a scan near and the
+/// controller's own build of it held at its start first, so it stays
+/// without a file, a share of the footprint past the tenth the install
+/// leaves out.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_partition_whose_raw_records_are_resident_counts_as_covered() {
@@ -10642,9 +10829,18 @@ fn a_partition_whose_raw_records_are_resident_counts_as_covered() {
             .skip(1)
             .max_by_key(|f| common::store_len(f))
             .unwrap();
-        std::fs::remove_file(&largest).unwrap();
+        // Both holds before the file goes: `tick_until` returns at the
+        // count, which the last build ahead's thread moves before the upkeep
+        // has taken its end in, and the take-in drives the builder
+        // (`Options::zpages_drive_at_job_end`) -- the step after it builds
+        // ahead any partition without a file on disk, which with no scan
+        // yet and no hold was the removed one, once in a gate under load.
+        // A census step runs the same drive, so the removal is followed by
+        // one, and the file has to stay gone through it.
         db.scan(b"", 10, kv(&mut |_, _| {})).unwrap();
         db.hold_zpage_build(true);
+        std::fs::remove_file(&largest).unwrap();
+        wait_steps(&db, 1);
         inject.set_records_resident(1.0);
         inject.set_budget(1 << 20);
         inject.set_refault_rate(1_000_000.0);
@@ -10900,8 +11096,7 @@ fn a_raw_tail_pick_is_taken_back_once_the_store_grows_past_the_fill_share() {
         inject.set_budget(budget);
         inject.set_refault_rate(1_000_000.0);
         assert!(
-            tick_until(&db, 400, |c| c.sel_installs >= 1
-                && c.attached >= c.partitions),
+            tick_until(&db, 400, |c| c.sel_installs >= 1 && all_served(c)),
             "{what}: bought and installed: {:?}",
             db.zpage_counts()
         );
@@ -10939,8 +11134,7 @@ fn a_raw_tail_pick_is_taken_back_once_the_store_grows_past_the_fill_share() {
         db.flush().unwrap();
         db.settle().unwrap();
         assert!(
-            tick_until(&db, 400, |c| c.builds > built0
-                && c.attached >= c.partitions),
+            tick_until(&db, 400, |c| c.builds > built0 && all_served(c)),
             "{what}: the partitions after the writes attached: {:?}",
             db.zpage_counts()
         );
@@ -11018,8 +11212,7 @@ fn a_form_file_built_at_a_merges_finish_in_a_coding_taken_back_is_built_again() 
     inject.set_budget(records * 7 / 4);
     inject.set_refault_rate(1_000_000.0);
     assert!(
-        tick_until(&db, 400, |c| c.sel_installs >= 1
-            && c.attached >= c.partitions),
+        tick_until(&db, 400, |c| c.sel_installs >= 1 && all_served(c)),
         "bought and installed: {:?}",
         db.zpage_counts()
     );
@@ -11068,8 +11261,14 @@ fn a_form_file_built_at_a_merges_finish_in_a_coding_taken_back_is_built_again() 
         db.zpage_counts().finish_live == 0 && db.merges_in_flight() == 0
     });
     db.settle().unwrap();
+    // Every live partition served, by the files installed now
+    // (`ZCounts::form_files`) and not by the attaches ever made, which the
+    // partitions the merges retired attached once each: seven attaches over
+    // six partitions read every partition served with the two outputs of
+    // the merge not yet attached, and with nothing given back yet. A settle
+    // joins the finish builds and attaches nothing.
     assert!(
-        tick_until(&db, 400, |c| c.attached >= c.partitions
+        tick_until(&db, 400, |c| all_served(c)
             && codings(&db).iter().all(|&raw| !raw)),
         "every partition block-coded: {:?} {:?}",
         db.zpage_counts(),
@@ -11129,7 +11328,7 @@ fn a_form_file_built_ahead_in_the_coding_the_pick_refuses_is_built_again() {
         db.zpage_counts()
     );
     assert!(
-        tick_until(&db, 400, |c| c.attached >= n),
+        tick_until(&db, 400, all_served),
         "every partition attached: {:?}",
         db.zpage_counts()
     );
@@ -11249,7 +11448,7 @@ fn an_attach_of_form_files_built_ahead_is_bought_on_the_prediction() {
             assert!(bought, "{what}: installed with no read: {c:?}");
             assert_eq!(c.census_reads, 0, "{what}: nothing read: {c:?}");
             assert!(
-                tick_until(&db, 400, |c| c.attached >= n),
+                tick_until(&db, 400, all_served),
                 "{what}: every partition attached: {:?}",
                 db.zpage_counts()
             );
@@ -11349,7 +11548,7 @@ fn a_buy_before_the_crossing_makes_the_crossing() {
             db.zpage_counts()
         );
         assert!(
-            tick_until(&db, 400, |c| c.attached >= n),
+            tick_until(&db, 400, all_served),
             "{what}: every partition attached: {:?}",
             db.zpage_counts()
         );
@@ -11466,7 +11665,7 @@ fn the_reading_at_the_crossing_comes_from_the_files_on_disk() {
             c.sel_steps - before.sel_steps
         );
         assert!(
-            tick_until(&db, 400, |c| c.attached >= n),
+            tick_until(&db, 400, all_served),
             "{what}: every partition attached: {:?}",
             db.zpage_counts()
         );
@@ -12004,6 +12203,20 @@ fn keys_of_partition(db: &Db, model: &Model, i: usize) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// Every live partition served by a form file installed now
+/// (`ZCounts::form_files`), those under the floor apart
+/// (`ZCounts::small_partitions`): the one reading of "every partition
+/// attached" a wait takes. Never the attaches made (`ZCounts::attached`),
+/// a count of every attach the store has made, which keeps one for each
+/// partition a merge has since retired and each file the hot-raw policy
+/// has since released, and so reads every partition served while some are
+/// not: seven attaches over six partitions, a merge's two outputs not yet
+/// attached, ended a wait before their file was given back.
+#[cfg(target_os = "linux")]
+fn all_served(c: &supdb::db::ZCounts) -> bool {
+    c.form_files + c.small_partitions >= c.partitions
+}
+
 /// Each partition's coding by key order, from its form file.
 #[cfg(target_os = "linux")]
 fn codings(db: &Db) -> Vec<bool> {
@@ -12150,8 +12363,7 @@ fn the_controller_serves_the_hottest_partition_raw_within_the_budget() {
             db.zpage_counts()
         );
         assert!(
-            tick_until_built(&db, |c| c.attached >= c.partitions
-                && c.warms >= c.partitions),
+            tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
             "{what}: every file attached and warmed: {:?}",
             db.zpage_counts()
         );
@@ -12419,8 +12631,7 @@ fn scans_after_a_quiet_stretch_have_the_cold_form_files_asked_for() {
             db.zpage_counts()
         );
         assert!(
-            tick_until_built(&db, |c| c.attached >= c.partitions
-                && c.warms >= c.partitions),
+            tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
             "{what}: every file attached and warmed: {:?}",
             db.zpage_counts()
         );
@@ -12954,8 +13165,7 @@ fn a_rewarm_due_beside_a_merge_in_flight_waits_for_its_landing() {
             db.zpage_counts()
         );
         assert!(
-            tick_until_built(&db, |c| c.attached >= c.partitions
-                && c.warms >= c.partitions),
+            tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
             "{what}: every file attached and warmed: {:?}",
             db.zpage_counts()
         );
@@ -13067,8 +13277,7 @@ fn a_rewarm_is_asked_for_at_the_turn_after_the_scan_and_not_the_step() {
             db.zpage_counts()
         );
         assert!(
-            tick_until(&db, 400, |c| c.attached >= c.partitions
-                && c.warms >= c.partitions),
+            tick_until(&db, 400, |c| all_served(c) && c.warms >= c.partitions),
             "{what}: every file attached and warmed: {:?}",
             db.zpage_counts()
         );
@@ -13163,8 +13372,7 @@ fn the_hot_raw_policy_rates_a_partitions_skew_over_the_windows_looks() {
             db.zpage_counts()
         );
         assert!(
-            tick_until_built(&db, |c| c.attached >= c.partitions
-                && c.warms >= c.partitions),
+            tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
             "{what}: every file attached and warmed: {:?}",
             db.zpage_counts()
         );
@@ -13259,8 +13467,7 @@ fn the_hot_raw_policy_reads_a_burst_over_its_window() {
         db.zpage_counts()
     );
     assert!(
-        tick_until_built(&db, |c| c.attached >= c.partitions
-            && c.warms >= c.partitions),
+        tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
         "{what}: every file attached and warmed: {:?}",
         db.zpage_counts()
     );
@@ -13338,8 +13545,7 @@ fn a_raw_partitions_scans_count_the_groups_a_form_walk_would_open() {
         db.zpage_counts()
     );
     assert!(
-        tick_until_built(&db, |c| c.attached >= c.partitions
-            && c.warms >= c.partitions),
+        tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
         "every file attached and warmed: {:?}",
         db.zpage_counts()
     );
@@ -13426,8 +13632,7 @@ fn a_raw_partition_read_under_the_median_stays_raw_until_the_fill() {
         db.zpage_counts()
     );
     assert!(
-        tick_until_built(&db, |c| c.attached >= c.partitions
-            && c.warms >= c.partitions),
+        tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
         "{what}: every file attached and warmed: {:?}",
         db.zpage_counts()
     );
@@ -13524,8 +13729,7 @@ fn the_hot_raw_policy_holds_its_skew_bar_where_the_candidate_fits_the_room() {
         db.zpage_counts()
     );
     assert!(
-        tick_until_built(&db, |c| c.attached >= c.partitions
-            && c.warms >= c.partitions),
+        tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
         "{what}: every file attached and warmed: {:?}",
         db.zpage_counts()
     );
@@ -13604,8 +13808,7 @@ fn the_hot_raw_fill_releases_partitions_read_alike_into_the_room_and_gives_them_
             db.zpage_counts()
         );
         assert!(
-            tick_until_built(&db, |c| c.attached >= c.partitions
-                && c.warms >= c.partitions),
+            tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
             "{what}: every file attached and warmed: {:?}",
             db.zpage_counts()
         );
@@ -13795,8 +13998,7 @@ fn the_hot_raw_policy_releases_into_the_groups_unused_memory_where_the_line_woul
             db.zpage_counts()
         );
         assert!(
-            tick_until_built(&db, |c| c.attached >= c.partitions
-                && c.warms >= c.partitions),
+            tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
             "{what}: every file attached and warmed: {:?}",
             db.zpage_counts()
         );
@@ -16136,7 +16338,7 @@ fn a_stride_file_built_ahead_is_trusted_at_its_late_attach_where_its_read_back_r
             db.zpage_counts()
         );
         assert!(
-            tick_until(&db, 400, |c| c.attached >= n && c.form_files == n),
+            tick_until(&db, 400, |c| all_served(c) && c.form_files == n),
             "{what}: every partition attached: {:?}",
             db.zpage_counts()
         );
@@ -16389,6 +16591,10 @@ fn stride_store_with_a_build_ahead_held(
         },
         |db| numbered_load(db, 20_000, 100, 0xA4EB),
     );
+    // The first build's drop of its file as written is not made, as a
+    // drop that takes nothing: its read-back finds the file in the cache,
+    // drops it again held to the kernel's count, and reads the device.
+    inject.skip_drops(1);
     inject.set_budget(raw * 3 / 2);
     assert!(
         tick_until_built(&db, |c| c.prebuilt >= c.partitions),
@@ -16399,7 +16605,18 @@ fn stride_store_with_a_build_ahead_held(
     assert_eq!(
         (c.build_starts, c.prebuilt, db.zpage_left_seals() as u64),
         (c.partitions, c.partitions, c.partitions),
-        "{name}: each partition built ahead once, its word kept: {c:?}"
+        "{name}: each partition built ahead once, its word kept: drops again {}, short {}: {c:?}",
+        c.drops_again,
+        c.drops_short
+    );
+    assert_eq!(
+        inject.drop_skips.load(std::sync::atomic::Ordering::Acquire),
+        0,
+        "{name}: the drop not made never came"
+    );
+    assert!(
+        c.drops_again >= 1 && c.drops_short == 0,
+        "{name}: the drop not made not made again: {c:?}"
     );
     let before = named_form_files(&dir);
     assert_eq!(before.len() as u64, c.partitions, "{name}: {before:?}");
@@ -16523,7 +16740,7 @@ fn a_build_ahead_in_flight_across_a_promotion_is_the_one_build_of_its_form_file(
     );
     let n = c.partitions;
     assert!(
-        tick_until(&db, 400, |c| c.attached >= n && c.form_files == n),
+        tick_until(&db, 400, |c| all_served(c) && c.form_files == n),
         "{what}: every partition attached: {:?}",
         db.zpage_counts()
     );
@@ -16576,7 +16793,7 @@ fn a_build_ahead_bought_while_in_flight_is_trusted_at_once_where_its_read_back_r
     db.hold_zpage_rename(false);
     let n = held.partitions;
     assert!(
-        tick_until_built(&db, |c| c.attached >= n && c.form_files == n),
+        tick_until_built(&db, |c| all_served(c) && c.form_files == n),
         "{what}: every partition attached: {:?}",
         db.zpage_counts()
     );
@@ -17547,8 +17764,7 @@ fn convert_store_with(
         );
     }
     assert!(
-        tick_until_built(&db, |c| c.attached >= c.partitions
-            && c.warms >= c.partitions),
+        tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
         "{name}: every file attached and warmed: {:?}",
         db.zpage_counts()
     );
@@ -17664,7 +17880,7 @@ fn a_run_with_gaps_waits_for_a_reader_and_is_converted_at_no_rent_where_it_fits(
             );
         }
         assert!(
-            tick_until(&db, 400, |c| c.attached >= c.partitions),
+            tick_until(&db, 400, all_served),
             "{what}: every file attached: {:?}",
             db.zpage_counts()
         );
@@ -19356,8 +19572,7 @@ fn the_hot_raw_policy_releases_a_block_partition_beside_stride_files_and_never_a
             db.zpage_counts()
         );
         assert!(
-            tick_until_built(&db, |c| c.attached >= c.partitions
-                && c.warms >= c.partitions),
+            tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
             "{what}: every file attached and warmed: {:?}",
             db.zpage_counts()
         );
@@ -19609,8 +19824,7 @@ fn the_words_kept_for_stride_files_are_held_to_the_live_partitions() {
         db.zpage_counts()
     );
     assert!(
-        tick_until(&db, 400, |c| c.attached >= n as u64
-            && c.form_files == n as u64),
+        tick_until(&db, 400, |c| all_served(c) && c.form_files == n as u64),
         "{what}: every partition attached: {:?}",
         db.zpage_counts()
     );
@@ -19683,7 +19897,7 @@ fn a_stride_file_built_ahead_is_not_given_back_when_the_pick_moves() {
         db.zpage_counts()
     );
     assert!(
-        tick_until(&db, 400, |c| c.attached >= n),
+        tick_until(&db, 400, all_served),
         "{what}: every partition attached: {:?}",
         db.zpage_counts()
     );

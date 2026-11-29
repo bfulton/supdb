@@ -134,6 +134,17 @@
 #            bench/scripts/check.sh. Not in the default set: it is a second
 #            build of the comparators, ten minutes of C++ the first time,
 #            and needs OpenSSL's headers (`sh scripts/deps.sh openssl`)
+#   tsan     the shared table's concurrency tests under ThreadSanitizer
+#            (scripts/tsan.sh): the lib's db::shared_table, tests/share.rs
+#            and tests/shared.rs, with the standard library rebuilt under
+#            the sanitizer, failing a data race, a failed test and a target
+#            that ran none, its red input (the lean read's copy made plain
+#            again, in a copy of the tree) first. The sequence lock's copies
+#            are a race no other check sees: a torn copy is thrown away and
+#            every test passes. Not in the default set: it needs a nightly
+#            toolchain with rust-src, where alone the sanitizer is, and
+#            builds the standard library twice over (5 min 38 s from cold
+#            on the four-core host that first ran it)
 #   machine  the suite's machine capture on an Apple Silicon host: `bench
 #            machine` read its line size and read 128. Not in the default
 #            set: it is that host's alone, and refuses any other.
@@ -206,6 +217,20 @@ for g in $groups; do
       one_tmp=$(cd "$one_tmp" && pwd -P)
       TMPDIR="$one_tmp" SUPDB_TEST_ONEFILE=1 \
         cargo test --profile checked --no-fail-fast
+      # The fault binary builds on a helper of its own (tests/durable.rs,
+      # `base`), its one link to the switch: its count that a store it
+      # builds is in one file, asked for by name, so a helper gone back to
+      # the default fails here and not by holding nothing.
+      out=$(TMPDIR="$one_tmp" SUPDB_TEST_ONEFILE=1 cargo test --profile checked \
+        --test durable the_stores_here_are_kept_in_one_file_under_the_switch -- --exact 2>&1) || {
+        printf '%s\n' "$out"
+        exit 1
+      }
+      printf '%s\n' "$out" |
+        grep -q "^test the_stores_here_are_kept_in_one_file_under_the_switch \.\.\. ok" || {
+        echo "onefile: the fault binary's count of its stores in one file did not run" >&2
+        exit 1
+      }
       TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
         cargo test --profile checked --test fuzz fuzz_range -- --exact
       TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 ZFUZZ_FROM=0 ZFUZZ_TO=4 \
@@ -248,6 +273,11 @@ for g in $groups; do
           cargo clippy --release --all-targets --target "$mac" -- -D warnings
       fi
       sh scripts/fmt.sh --check
+      # The crate's docs, built with rustdoc's warnings denied: a link from
+      # a public item's doc to a private one, or to a name that is gone,
+      # is refused here. Clippy and the format read no doc link.
+      say "rustdoc"
+      RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
       # The door, by symbol, and its red input (scripts/door/run.sh).
       say "door"
       sh scripts/door/run.sh || exit 1
@@ -272,7 +302,7 @@ for g in $groups; do
       # sizes; the check is that the module still links, and builds clean.
       sh web/build.sh
       # The envelope's layout is written down in src/crypt.rs and again in
-      # web/crypt.mjs; tests/data/crypt-v1.bin is what holds the two to one
+      # web/crypt.mjs; tests/data/crypt-v2.bin is what holds the two to one
       # answer, and this is the half of that the test group does not run.
       node web/crypt.test.mjs
       # The browser reader held to the hostile-input cases the segment
@@ -320,6 +350,10 @@ for g in $groups; do
       # (scripts/signed.sh), its red input first.
       sh scripts/signed.sh --red || exit 1
       sh scripts/signed.sh || exit 1
+      ;;
+    tsan)
+      say "tsan"
+      sh scripts/tsan.sh || exit 1
       ;;
     cross-arm)
       say "cross-arm"
@@ -389,7 +423,8 @@ for g in $groups; do
         a_store_under_a_key_is_ciphertext_on_the_device_and_reads_as_itself \
         a_locked_store_is_refused_by_name_and_opens_under_its_key \
         a_directory_under_one_key_refuses_a_store_under_another \
-        a_store_kept_one_way_is_refused_the_other; do
+        a_store_kept_one_way_is_refused_the_other \
+        a_store_under_a_key_left_by_a_crash_reopens_with_every_acknowledged_commit; do
         printf '%s\n' "$out" | grep -q "^test $t \.\.\. ok" || {
           echo "fscrypt: $t did not run" >&2
           exit 1
@@ -398,7 +433,7 @@ for g in $groups; do
       ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: $ALL (the default), quick cost fscrypt cross-arm machine enc" >&2
+      echo "groups: $ALL (the default), quick cost fscrypt cross-arm tsan machine enc" >&2
       exit 2
       ;;
   esac

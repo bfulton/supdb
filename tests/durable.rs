@@ -22,6 +22,36 @@ use supdb::{
 mod common;
 use common::{kv, seg_names, vf, Gcm};
 
+/// The options the tests here build on: the default, and the store kept in
+/// one file under the switch (`common::one_file_switch`), so that the
+/// `onefile` group runs every seam here through the data file -- a seal's
+/// durability is a sync of the data file through its segment's own handle
+/// there (`vault::File::ride`, `One::sync`). A test about the files a store
+/// of files keeps in its directory names that store (`common::files`).
+fn base() -> Options {
+    Options {
+        one_file: common::one_file_switch(),
+        ..Options::default()
+    }
+}
+
+/// The switch's count: a store built on `base()` keeps a data file exactly
+/// where the switch says, so that the `onefile` group's green over this
+/// binary is read after a count that its stores were in one file. The
+/// group asks for this test by name (`scripts/check.sh onefile`).
+#[test]
+fn the_stores_here_are_kept_in_one_file_under_the_switch() {
+    let d = dir("dur-base-one");
+    let db = Db::create(&d, base()).unwrap();
+    assert_eq!(
+        db.one_counts().is_some(),
+        common::one_file_switch(),
+        "a store built on base() keeps a data file only under the switch"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 fn dir(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
@@ -117,7 +147,7 @@ fn under_cipher() -> Options {
     let c = StoreCipher::new(Gcm::new(&[7; 32]), Gcm::new).key_id(7);
     Options {
         encryption: Encryption::Cipher(c),
-        ..Options::default()
+        ..base()
     }
 }
 
@@ -344,7 +374,7 @@ fn an_append_after_an_unraised_delete_is_ordered_by_its_sequence_at_the_open() {
         let tag = format!("unraised-{held:?}");
         let d = dir(&format!("dur-del-unraised-{tag}"));
         let c = dir(&format!("dur-del-unraised-{tag}-crash"));
-        let opts = Options::default();
+        let opts = base();
         let mut db = loaded(&d, opts.clone());
         db.emulate_unraised_deletes(true);
         let k = key(500_000);
@@ -370,7 +400,7 @@ fn an_append_after_an_unraised_delete_is_ordered_by_its_sequence_at_the_open() {
 #[test]
 fn an_append_after_a_delete_survives_a_crash_before_the_deletes_seal_writes() {
     delete_then_write_crash_while_sealing(
-        Options::default(),
+        base(),
         SealHeld::BeforeWrite,
         Del::Delete,
         Then::Append,
@@ -381,7 +411,7 @@ fn an_append_after_a_delete_survives_a_crash_before_the_deletes_seal_writes() {
 #[test]
 fn an_append_after_a_delete_survives_a_crash_between_the_deletes_seal_phases() {
     delete_then_write_crash_while_sealing(
-        Options::default(),
+        base(),
         SealHeld::BetweenPhases,
         Del::Delete,
         Then::Append,
@@ -392,7 +422,7 @@ fn an_append_after_a_delete_survives_a_crash_between_the_deletes_seal_phases() {
 #[test]
 fn an_append_batch_after_a_delete_survives_a_crash_before_the_deletes_seal_writes() {
     delete_then_write_crash_while_sealing(
-        Options::default(),
+        base(),
         SealHeld::BeforeWrite,
         Del::Delete,
         Then::AppendBatch,
@@ -405,7 +435,7 @@ fn an_append_batch_after_a_delete_survives_a_crash_before_the_deletes_seal_write
 #[test]
 fn an_append_after_a_transactions_delete_survives_a_crash_before_its_seal_writes() {
     delete_then_write_crash_while_sealing(
-        Options::default(),
+        base(),
         SealHeld::BeforeWrite,
         Del::Txn,
         Then::Append,
@@ -418,7 +448,7 @@ fn an_append_after_a_transactions_delete_survives_a_crash_before_its_seal_writes
 #[test]
 fn an_append_after_a_delete_second_in_its_batch_survives_a_crash_before_its_seal_writes() {
     delete_then_write_crash_while_sealing(
-        Options::default(),
+        base(),
         SealHeld::BeforeWrite,
         Del::DeleteSecond,
         Then::Append,
@@ -432,7 +462,7 @@ fn an_append_after_a_delete_second_in_its_batch_survives_a_crash_before_its_seal
 #[test]
 fn an_append_after_a_delete_its_seal_commits_survives_a_crash_before_the_seal_writes() {
     delete_then_write_crash_while_sealing(
-        Options::default(),
+        base(),
         SealHeld::BeforeWrite,
         Del::SealCommits,
         Then::Append,
@@ -445,7 +475,7 @@ fn an_append_after_a_delete_its_seal_commits_survives_a_crash_before_the_seal_wr
 #[test]
 fn an_append_after_a_lone_delete_survives_a_crash_before_its_seal_writes() {
     delete_then_write_crash_while_sealing(
-        Options::default(),
+        base(),
         SealHeld::BeforeWrite,
         Del::Alone,
         Then::Append,
@@ -458,7 +488,7 @@ fn an_append_after_a_lone_delete_survives_a_crash_before_its_seal_writes() {
 #[test]
 fn a_put_after_a_delete_survives_a_crash_before_the_deletes_seal_writes() {
     delete_then_write_crash_while_sealing(
-        Options::default(),
+        base(),
         SealHeld::BeforeWrite,
         Del::Delete,
         Then::Put,
@@ -491,7 +521,7 @@ fn an_append_after_a_delete_that_ends_a_run_survives_a_crash_before_its_seal_wri
     let tag = "ends-a-run";
     let d = dir("dur-del-above-max-ends-a-run");
     let c = dir("dur-del-above-max-ends-a-run-crash");
-    let opts = Options::default();
+    let opts = base();
     let mut db = Db::create(&d, opts.clone()).unwrap();
     for k in 0..1000 {
         db.append(key(k).as_bytes(), b"base");
@@ -551,7 +581,7 @@ fn an_append_after_a_replayed_delete_survives_a_crash_before_its_seal_writes() {
     let d = dir("dur-del-above-max-replayed");
     let c1 = dir("dur-del-above-max-replayed-crash1");
     let c2 = dir("dur-del-above-max-replayed-crash2");
-    let opts = Options::default();
+    let opts = base();
     let mut db = loaded(&d, opts.clone());
     let k = key(500_000);
     delete_and_commit(&mut db, &k, Del::Delete);
@@ -597,7 +627,7 @@ fn a_buffered_crash_never_recovers_a_batch_without_its_first_key() {
     let c = dir("dur-del-above-max-buffered-crash");
     let opts = Options {
         sync: supdb::SyncPolicy::EveryN(u32::MAX),
-        ..Options::default()
+        ..base()
     };
     let mut db = loaded(&d, opts.clone());
     let k = key(500_000);
@@ -671,7 +701,7 @@ fn appends_below_the_greatest_read_back(
         seal_bytes: 4 << 10,
         l0_trigger: 2,
         partition_bytes: None,
-        ..Options::default()
+        ..base()
     };
     let mut model: BTreeMap<u32, Vec<Vec<u8>>> = BTreeMap::new();
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -903,7 +933,7 @@ fn a_failed_write_is_written_again(tag: &str, opts: Options, after: usize, reope
 /// A write that failed whole: nothing of it on the file.
 #[test]
 fn a_failed_log_write_loses_no_commit_acknowledged_after_it() {
-    a_failed_write_is_written_again("zero", Options::default(), 0, false);
+    a_failed_write_is_written_again("zero", base(), 0, false);
 }
 
 /// A write that put part of the batch on the file and then failed: the
@@ -915,7 +945,7 @@ fn a_failed_log_write_loses_no_commit_acknowledged_after_it() {
 #[test]
 fn a_log_write_that_failed_part_way_loses_no_commit_acknowledged_after_it() {
     for after in [1usize, 5, 20] {
-        a_failed_write_is_written_again(&format!("part-{after}"), Options::default(), after, false);
+        a_failed_write_is_written_again(&format!("part-{after}"), base(), after, false);
     }
 }
 
@@ -925,12 +955,7 @@ fn a_log_write_that_failed_part_way_loses_no_commit_acknowledged_after_it() {
 #[test]
 fn a_log_write_that_failed_part_way_in_a_reopened_store_loses_no_commit_acknowledged_after_it() {
     for after in [1usize, 5, 20] {
-        a_failed_write_is_written_again(
-            &format!("reopened-part-{after}"),
-            Options::default(),
-            after,
-            true,
-        );
+        a_failed_write_is_written_again(&format!("reopened-part-{after}"), base(), after, true);
     }
 }
 
@@ -965,7 +990,7 @@ fn a_log_record_that_fails_to_seal_loses_no_commit_acknowledged_after_it() {
 /// batch, and its `Ok` is that batch's durability.
 #[test]
 fn a_commit_with_nothing_staged_after_a_failed_write_makes_the_batch_durable() {
-    let mut arms = vec![("plain", Options::default())];
+    let mut arms = vec![("plain", base())];
     if cfg!(target_os = "linux") {
         arms.push(("cipher", under_cipher()));
     }
@@ -1184,7 +1209,7 @@ fn a_sync_after_a_failed_log_write_makes_every_commit_before_it_durable() {
     let crash = dir("dur-walwrite-sync-crash");
     let opts = Options {
         sync: SyncPolicy::EveryN(u32::MAX),
-        ..Options::default()
+        ..base()
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     put_commit(&mut db, "k0", "v0").unwrap();
@@ -1226,7 +1251,7 @@ fn a_store_whose_log_rotated_after_a_failed_write_opens_with_every_acknowledged_
         // `put` a delete frame as well.
         seal_bytes: 64 << 10,
         seal_max_pct: 0,
-        ..Options::default()
+        ..base()
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     put_commit(&mut db, "a0000000", "v").unwrap();
@@ -1274,7 +1299,7 @@ fn a_store_whose_log_rotated_after_a_failed_write_opens_with_every_acknowledged_
 #[test]
 fn a_failed_write_that_cannot_be_put_back_is_kept_until_the_store_is_reopened() {
     let d = dir("dur-walwrite-stuck");
-    let opts = Options::default();
+    let opts = base();
     let mut db = Db::create(&d, opts.clone()).unwrap();
     put_commit(&mut db, "k0", "v0").unwrap();
     db.fail_next_wal_write(5);
@@ -1348,20 +1373,20 @@ fn a_stray_write_is_kept(
 
 #[test]
 fn a_write_that_cannot_be_put_back_is_kept_by_a_sync() {
-    a_stray_write_is_kept("sync", Options::default(), false, |db| db.sync());
+    a_stray_write_is_kept("sync", base(), false, |db| db.sync());
 }
 
 #[test]
 fn a_write_that_cannot_be_put_back_is_kept_by_a_flush() {
-    a_stray_write_is_kept("flush", Options::default(), false, |db| db.flush());
+    a_stray_write_is_kept("flush", base(), false, |db| db.flush());
 }
 
 #[test]
 fn a_write_that_cannot_be_put_back_is_kept_by_a_seal() {
-    a_stray_write_is_kept("seal", Options::default(), false, |db| db.seal());
+    a_stray_write_is_kept("seal", base(), false, |db| db.seal());
     let rotates = Options {
         seal_rotates_wal: true,
-        ..Options::default()
+        ..base()
     };
     a_stray_write_is_kept("seal-rotates", rotates, false, |db| db.seal());
 }
@@ -1429,7 +1454,7 @@ fn a_commit_after_a_failed_sync(tag: &str, opts: Options) {
 
 #[test]
 fn a_commit_answered_ok_after_a_failed_log_sync_survives_a_crash() {
-    a_commit_after_a_failed_sync("plain", Options::default());
+    a_commit_after_a_failed_sync("plain", base());
 }
 
 #[cfg(target_os = "linux")]
@@ -1447,7 +1472,7 @@ fn a_sync_answered_ok_after_a_failed_one_makes_every_commit_before_it_durable() 
     let crash = dir("dur-walsync-sync-crash");
     let opts = Options {
         sync: SyncPolicy::EveryN(u32::MAX),
-        ..Options::default()
+        ..base()
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     for c in 0u32..100 {
@@ -1497,7 +1522,7 @@ fn a_sync_answered_ok_after_a_failed_one_makes_every_commit_before_it_durable() 
 #[test]
 fn a_failed_log_sync_is_kept_until_the_store_is_reopened() {
     let d = dir("dur-walsync-kept");
-    let opts = Options::default();
+    let opts = base();
     let mut db = Db::create(&d, opts.clone()).unwrap();
     put_commit(&mut db, "a", "A").unwrap();
     db.flush().unwrap();
@@ -1518,14 +1543,25 @@ fn a_failed_log_sync_is_kept_until_the_store_is_reopened() {
     kept_as(db.seal(), full, "a seal after");
     reads(&db, "a", "A", "reads go on");
     reads(&db, "b", "B", "reads go on");
-    let segs = seg_names(&d);
+    // By the levels, which read the same of a store in one file, closed,
+    // whose segments no listing of the directory names; and in a store of
+    // files by the listing too, which sees a piece sealed and not named.
+    let levels = db.levels();
+    let segs = (!common::one_file_switch()).then(|| seg_names(&d));
     kept(db.close(), "the close");
+    if let Some(segs) = segs {
+        assert_eq!(
+            seg_names(&d),
+            segs,
+            "the close under a kept error sealed nothing"
+        );
+    }
+    let mut db = Db::open(&d, opts).unwrap();
     assert_eq!(
-        seg_names(&d),
-        segs,
+        db.levels(),
+        levels,
         "the close under a kept error sealed nothing"
     );
-    let mut db = Db::open(&d, opts).unwrap();
     reads(&db, "a", "A", "reopened: flushed");
     reads(&db, "b", "B", "reopened: synced before the failure");
     assert!(
@@ -1539,6 +1575,510 @@ fn a_failed_log_sync_is_kept_until_the_store_is_reopened() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+// The held log's failures (`SyncPolicy::Explicit`): the seams above, at
+// the writes and the sync a log that holds its commits makes -- a `sync`,
+// the cap, a rotation -- and a seal that fails with batches held.
+
+/// A store whose log holds its commits, under a cap a commit of one
+/// `HELD_VALUE` stays under and a commit of two crosses.
+fn held_opts() -> Options {
+    Options {
+        sync: SyncPolicy::Explicit,
+        wal_hold_bytes: 1000,
+        ..base()
+    }
+}
+
+fn held_value(k: &str) -> String {
+    format!("{k}-{}", "h".repeat(600))
+}
+
+fn held_commit(db: &mut Db, k: &str) -> std::io::Result<()> {
+    put_commit(db, k, &held_value(k))
+}
+
+fn held_reads(db: &Reader, k: &str, what: &str) {
+    reads(db, k, &held_value(k), what);
+}
+
+/// An answer that is an error and not the kept one: a write put back,
+/// which the next write of the log makes again.
+fn put_back(r: std::io::Result<()>, what: &str) {
+    match r {
+        Ok(()) => panic!("{what}: answered Ok over the injected write failure"),
+        Err(e) => assert!(
+            !e.to_string().contains(KEPT),
+            "{what}: a write that was put back is kept: {e}"
+        ),
+    }
+}
+
+/// The commit whose batch crosses the cap, and whose spill of every held
+/// batch fails after `after` bytes: it answers the error, the batch held
+/// before it stays held, and its own batch is staged again, seen by no
+/// handle and in no held mark. With `then`, a commit after it closes the
+/// failed batch with its own and both are visible, written and, after a
+/// `sync`, on a copy of the files; without, the store is dropped, which
+/// writes what it holds, and the open finds the batch held before and not
+/// the one whose commit failed.
+fn a_failed_spill_at_the_cap(tag: &str, after: usize, then: bool) {
+    let d = dir(&format!("dur-held-cap-{tag}"));
+    let crash = dir(&format!("dur-held-cap-{tag}-crash"));
+    let opts = held_opts();
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    held_commit(&mut db, "k0").unwrap();
+    let h0 = db.wal_held();
+    assert!(h0.held > 0 && h0.spills == 0, "{tag}: k0 is held: {h0:?}");
+    db.fail_next_wal_write(after);
+    put_back(
+        held_commit(&mut db, "k1"),
+        &format!("{tag}: the commit at the cap"),
+    );
+    let h1 = db.wal_held();
+    assert_eq!(
+        (h1.held, h1.spills),
+        (h0.held, 0),
+        "{tag}: the batch held before stays held, and the failed one is not: {h1:?}"
+    );
+    let h = db.reader().unwrap();
+    assert!(
+        read_vec(&h, b"k1").is_empty(),
+        "{tag}: a batch whose commit failed is not visible to a handle"
+    );
+    held_reads(&h, "k0", &format!("{tag}: committed before"));
+    if then {
+        held_commit(&mut db, "k2").unwrap();
+        assert_eq!(db.wal_held().spills, 1, "{tag}: the next commit spilled");
+        for (r, what) in [(&*db, "the writer"), (&h, "a handle")] {
+            for k in ["k0", "k1", "k2"] {
+                held_reads(r, k, &format!("{tag}, live through {what}"));
+            }
+        }
+        drop(h);
+        db.sync().unwrap();
+        copy_live(&db, &d, &crash);
+        drop(db);
+        let db = Db::open(&crash, opts).unwrap();
+        for k in ["k0", "k1", "k2"] {
+            held_reads(&db, k, &format!("{tag}: synced after the failure"));
+        }
+        drop(db);
+    } else {
+        drop(h);
+        drop(db);
+        let db = Db::open(&d, opts).unwrap();
+        held_reads(&db, "k0", &format!("{tag}: held, and written by the drop"));
+        assert!(
+            read_vec(&db, b"k1").is_empty(),
+            "{tag}: the batch whose commit failed, committed by nothing after, is in the log"
+        );
+        drop(db);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&crash);
+}
+
+#[test]
+fn a_held_commit_whose_spill_at_the_cap_fails_is_staged_again() {
+    for after in [0usize, 5, 700] {
+        a_failed_spill_at_the_cap(&format!("then-{after}"), after, true);
+        a_failed_spill_at_the_cap(&format!("dropped-{after}"), after, false);
+    }
+}
+
+/// A `sync` whose write of the held batches fails after `after` bytes
+/// answers the error and promises nothing; the batches stay held, the
+/// commits after it are answered, and the next `sync` writes them and
+/// promises every commit before it. A copy taken between the two is a
+/// prefix of the commits.
+#[test]
+fn a_sync_whose_write_of_the_held_log_fails_is_answered_and_made_by_the_next() {
+    for after in [0usize, 5, 700] {
+        let tag = format!("sync-{after}");
+        let d = dir(&format!("dur-held-{tag}"));
+        let crash = dir(&format!("dur-held-{tag}-crash"));
+        let opts = Options {
+            wal_hold_bytes: 64 << 10,
+            ..held_opts()
+        };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        held_commit(&mut db, "k0").unwrap();
+        held_commit(&mut db, "k1").unwrap();
+        let held = db.wal_held().held;
+        db.fail_next_wal_write(after);
+        put_back(db.sync(), &format!("{tag}: the sync"));
+        assert_eq!(db.wal_held().held, held, "{tag}: every batch still held");
+        held_commit(&mut db, "k2").unwrap();
+        held_reads(&db, "k1", &tag);
+        copy_live(&db, &d, &crash);
+        {
+            let db = Db::open(&crash, opts.clone()).unwrap();
+            let got: Vec<bool> = ["k0", "k1", "k2"]
+                .iter()
+                .map(|k| !read_vec(&db, k.as_bytes()).is_empty())
+                .collect();
+            assert!(
+                got.windows(2).all(|w| w[0] || !w[1]),
+                "{tag}: the copy after a failed sync is a prefix: {got:?}"
+            );
+        }
+        db.sync().unwrap();
+        assert_eq!(db.wal_held().held, 0, "{tag}: the sync wrote what was held");
+        copy_live(&db, &d, &crash);
+        held_commit(&mut db, "k3").expect("a commit after the sync");
+        drop(db);
+        let db = Db::open(&crash, opts).unwrap();
+        for k in ["k0", "k1", "k2"] {
+            held_reads(&db, k, &format!("{tag}: promised by the second sync"));
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&crash);
+    }
+}
+
+/// A write of the held batches whose bytes cannot be cut back off the log,
+/// at a `sync`, at the cap and at a rotation: kept, and answered by every
+/// commit, `sync` and `flush` after it until the store is reopened, which
+/// opens at what its log holds.
+#[test]
+fn a_held_write_that_cannot_be_put_back_is_kept() {
+    // Torn inside a frame's header, and whole: a write that lands every
+    // byte and then fails leaves the stray bytes ending on a batch's end,
+    // where the same batches written again after them would pass their
+    // checks and stand as a gap in the sequence.
+    for (at, after) in [
+        ("sync", 5),
+        ("cap", 5),
+        ("rotation", 5),
+        ("sync", usize::MAX),
+        ("cap", usize::MAX),
+        ("rotation", usize::MAX),
+    ] {
+        let d = dir(&format!("dur-held-stray-{at}-{after}"));
+        let opts = if at == "rotation" {
+            held_rotating()
+        } else {
+            held_opts()
+        };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        held_commit(&mut db, "k0").unwrap();
+        db.sync().unwrap();
+        if at == "rotation" {
+            fill_past_rotation(&mut db);
+        } else {
+            held_commit(&mut db, "k1").unwrap();
+        }
+        db.fail_next_wal_write(after);
+        db.fail_next_wal_cut();
+        match at {
+            "sync" => kept(db.sync(), "the sync whose write could not be put back"),
+            "cap" => kept(
+                held_commit(&mut db, "k2"),
+                "the commit whose spill could not be put back",
+            ),
+            _ => {
+                // The rotation is after the commit's batch is held: the
+                // next call answers it.
+                held_commit(&mut db, "k2").unwrap();
+                assert_eq!(db.seal_waits().wal_rotations, 0, "the rotation failed");
+                kept(held_commit(&mut db, "k3"), "the call after the rotation");
+            }
+        }
+        kept(held_commit(&mut db, "k4"), &format!("{at}: a commit after"));
+        kept(db.sync(), &format!("{at}: a sync after"));
+        kept(db.flush(), &format!("{at}: a flush after"));
+        held_reads(&db, "k0", &format!("{at}: reads go on"));
+        kept(db.close(), &format!("{at}: the close"));
+        let db = Db::open(&d, opts)
+            .unwrap_or_else(|e| panic!("{at}, {after}: the store does not open: {e}"));
+        held_reads(&db, "k0", &format!("{at}: reopened, synced before"));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A store whose log holds its commits and rotates by size, at a size the
+/// held batches reach before the memtable seals.
+fn held_rotating() -> Options {
+    Options {
+        sync: SyncPolicy::Explicit,
+        seal_rotates_wal: false,
+        seal_bytes: 64 << 10,
+        seal_max_pct: 0,
+        ..base()
+    }
+}
+
+/// The log's file written past `seal_bytes` by a `sync` of what it held,
+/// which rotates nothing: the next commit's batch is held, and the
+/// rotation after it spills the batch to the file it committed under.
+fn fill_past_rotation(db: &mut Db) {
+    let val = "x".repeat(100);
+    let mut i = 0u32;
+    while db.wal_durable().2 < 64 << 10 {
+        put_commit(db, &format!("b{i:07}"), &val).unwrap();
+        i += 1;
+        if i.is_multiple_of(64) {
+            db.sync().unwrap();
+        }
+        assert!(i < 10_000, "the log never reached its size");
+    }
+    assert_eq!(db.seal_waits().wal_rotations, 0, "rotated by a sync");
+    assert_eq!(db.wal_held().held, 0, "the sync wrote what was held");
+}
+
+/// The rotation's spill of the held batches fails, put back: the log stays
+/// on the file the batches committed under, the next call answers the
+/// failure, and the rotation after it writes them there; a `sync` then
+/// promises every commit acknowledged, on both files.
+#[test]
+fn a_held_rotation_whose_write_fails_stays_on_its_file_and_is_answered_by_the_next_call() {
+    let d = dir("dur-held-rot");
+    let crash = dir("dur-held-rot-crash");
+    let opts = held_rotating();
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    fill_past_rotation(&mut db);
+    let live = db.wal_durable().0;
+    db.fail_next_wal_write(5);
+    held_commit(&mut db, "r0").expect("the commit before the rotation holds its batch");
+    assert_eq!(db.seal_waits().wal_rotations, 0, "the rotation failed");
+    assert_eq!(
+        db.wal_durable().0,
+        live,
+        "on the file the batch committed under"
+    );
+    assert!(db.wal_held().held > 0, "r0 is still held");
+    put_back(
+        held_commit(&mut db, "r1"),
+        "the call after the failed rotation",
+    );
+    held_commit(&mut db, "r2").unwrap();
+    assert_eq!(db.seal_waits().wal_rotations, 1, "the rotation made again");
+    for k in ["r0", "r1", "r2"] {
+        held_reads(&db, k, "live");
+    }
+    db.sync().unwrap();
+    copy_live(&db, &d, &crash);
+    drop(db);
+    let db = Db::open(&crash, opts).unwrap();
+    for k in ["r0", "r1", "r2"] {
+        held_reads(&db, k, "synced across the rotation");
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&crash);
+}
+
+/// A failed fdatasync of the held log at a `sync`, after the sync wrote
+/// what was held: kept, and every commit, `sync`, `flush`, transaction and
+/// seal after it answers it, of its kind, while reads go on; the close
+/// answers it; and the store reopens at what a `sync` promised before the
+/// failure, the frames the failure lost gone, and commits again.
+#[test]
+fn a_failed_sync_of_the_held_log_is_kept_until_the_store_is_reopened() {
+    let d = dir("dur-held-synckept");
+    let opts = Options {
+        wal_hold_bytes: 64 << 10,
+        ..held_opts()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    held_commit(&mut db, "a").unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    held_commit(&mut db, "b").unwrap();
+    db.sync().unwrap();
+    held_commit(&mut db, "c").unwrap();
+    held_commit(&mut db, "d").unwrap();
+    assert!(db.wal_held().held > 0, "the premise: c and d are held");
+    db.fail_next_wal_sync();
+    let full = std::io::ErrorKind::StorageFull;
+    kept_as(db.sync(), full, "the sync whose fdatasync failed");
+    assert_eq!(
+        db.wal_held().held,
+        0,
+        "the failed sync wrote what was held before its fdatasync"
+    );
+    kept_as(held_commit(&mut db, "e"), full, "a commit after");
+    kept_as(db.commit(), full, "a commit of nothing after");
+    kept_as(db.sync(), full, "a sync after");
+    kept_as(db.flush(), full, "a flush after");
+    let mut t = db.begin();
+    t.append(b"f", b"F");
+    kept_as(t.commit(), full, "a transaction after");
+    kept_as(db.seal(), full, "a seal after");
+    for k in ["a", "b", "c", "d"] {
+        held_reads(&db, k, "reads go on");
+    }
+    kept(db.close(), "the close");
+    let mut db = Db::open(&d, opts).unwrap();
+    held_reads(&db, "a", "reopened: flushed");
+    held_reads(&db, "b", "reopened: synced before the failure");
+    for k in ["c", "d", "e"] {
+        assert!(
+            read_vec(&db, k.as_bytes()).is_empty(),
+            "reopened: {k}, which the failed sync lost"
+        );
+    }
+    held_commit(&mut db, "g").expect("a reopened store commits again");
+    db.sync().expect("and syncs");
+    held_reads(&db, "g", "reopened");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A seal whose data fsync fails after its publish, with batches held: its
+/// publish covers their records in the live state, but no manifest on the
+/// device names its segments, so it drops none of the batches it would
+/// have covered, however many commits look at the log meanwhile. A `sync`
+/// answers nothing of the failure and writes and promises them, and a
+/// power cut that then takes the seal's segment whole leaves every commit
+/// in the log.
+#[test]
+fn a_failed_seal_drops_no_held_batch_it_would_have_covered() {
+    let d = dir("dur-held-seal");
+    let crash = dir("dur-held-seal-crash");
+    // A store of files: it cuts the seal's piece by its name.
+    let opts = common::files(Options {
+        wal_hold_bytes: 64 << 10,
+        ..held_opts()
+    });
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let before = seg_names(&d);
+    // Written high to low, so the seal is the memtable's and the log
+    // holds the writes, not a direct run's.
+    let keys: Vec<String> = (0..20u32).rev().map(key).collect();
+    for k in &keys {
+        held_commit(&mut db, k).unwrap();
+    }
+    db.hold_seal_durable(true);
+    db.seal().unwrap();
+    wait_for("the seal's publish", || db.levels().1 == 1);
+    let piece = seg_names(&d)
+        .into_iter()
+        .find(|n| !before.contains(n))
+        .expect("the seal's piece");
+    // Commits beside the held seal: each looks at what the log may drop.
+    let after: Vec<String> = (100..110u32).map(key).collect();
+    for k in &after {
+        held_commit(&mut db, k).unwrap();
+    }
+    let held = db.wal_held();
+    assert!(held.held > 0 && held.dropped == 0, "the premise: {held:?}");
+    db.fail_next_seal_sync();
+    db.hold_seal_durable(false);
+    wait_for("the seal's end", || !db.in_flight().0);
+    assert!(
+        !db.seal_sync_fault_pending(),
+        "the seal's fsync was failed; the case was reached"
+    );
+    // The first commit after a failure the segment work met on its own
+    // answers it, its batch given to the log first (`SyncPolicy`).
+    assert!(
+        held_commit(&mut db, "z").is_err(),
+        "the commit after answers the seal's failure"
+    );
+    let h = db.wal_held();
+    assert_eq!(h.dropped, 0, "the failed seal dropped held batches: {h:?}");
+    assert!(db.flush().is_err(), "the flush answers the seal's failure");
+    db.sync()
+        .expect("a sync answers nothing of a seal's failure");
+    assert_eq!(db.wal_held().held, 0, "the sync wrote what was held");
+    copy_live(&db, &d, &crash);
+    drop(db);
+    // The power cut: the piece's data, which no fsync that succeeded
+    // covered, is lost whole.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(crash.join(&piece))
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+    let db = Db::open(&crash, opts).unwrap();
+    for k in keys.iter().chain(&after).chain([&"z".to_string()]) {
+        held_reads(&db, k, "held behind the failed seal, then synced");
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&crash);
+}
+
+/// A seal's failure the segment work meets on its own turn is answered by
+/// the first commit after it, whichever moment of that turn the commit
+/// comes in: held past the landing that failed, the seal counted out of
+/// those in flight and the turn's rest to come (`Db::hold_failed_seal_collect`),
+/// the commit answers the failure and its batch stays staged, seen by no
+/// handle, for the `sync` after it to write and promise; and before the
+/// failure, with the seal held ahead of its fsync, a commit answers `Ok`
+/// and its batch is the log's as its policy makes it. Under the default
+/// policy and the held log.
+#[test]
+fn a_commit_after_a_seal_failed_on_the_segment_works_turn_answers_it() {
+    for (tag, opts) in [("default", base()), ("held", held_opts())] {
+        // A store of files: the power cut takes the seal's piece by name.
+        let opts = common::files(Options {
+            wal_hold_bytes: 64 << 10,
+            ..opts
+        });
+        let d = dir(&format!("dur-seal-turn-{tag}"));
+        let crash = dir(&format!("dur-seal-turn-{tag}-crash"));
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        let before = seg_names(&d);
+        // High to low: the memtable's seal, the log holding the writes.
+        let keys: Vec<String> = (0..20u32).rev().map(key).collect();
+        for k in &keys {
+            held_commit(&mut db, k).unwrap();
+        }
+        db.hold_seal_durable(true);
+        db.seal().unwrap();
+        wait_for("the seal's publish", || db.levels().1 == 1);
+        let piece = seg_names(&d)
+            .into_iter()
+            .find(|n| !before.contains(n))
+            .expect("the seal's piece");
+        // Before the failure: answered Ok.
+        held_commit(&mut db, "before").expect("a commit before the seal's failure");
+        db.hold_failed_seal_collect(true);
+        db.fail_next_seal_sync();
+        db.hold_seal_durable(false);
+        wait_for("the seal counted out, the turn held after it", || {
+            !db.in_flight().0
+        });
+        assert!(!db.seal_sync_fault_pending(), "{tag}: the case was reached");
+        assert!(db.seals_wedged(), "{tag}: the queue stopped");
+        // Inside the turn, after the failure: answered.
+        let e = held_commit(&mut db, "after")
+            .err()
+            .unwrap_or_else(|| panic!("{tag}: a commit after the seal's failure answered Ok"));
+        assert!(e.to_string().contains("fsync"), "{tag}: {e}");
+        let h = db.reader().unwrap();
+        assert!(
+            read_vec(&h, b"after").is_empty(),
+            "{tag}: the batch its commit answered is seen"
+        );
+        drop(h);
+        db.hold_failed_seal_collect(false);
+        db.sync()
+            .expect("a sync answers nothing of a seal's failure");
+        held_reads(&db, "after", &format!("{tag}: written by the sync"));
+        copy_live(&db, &d, &crash);
+        drop(db);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(crash.join(&piece))
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        let db = Db::open(&crash, opts).unwrap();
+        for k in keys.iter().map(String::as_str).chain(["before", "after"]) {
+            held_reads(&db, k, &format!("{tag}: after the power cut"));
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&crash);
+    }
+}
+
 /// A buffered store whose log has rotated by size with frames no sync had
 /// covered: a loose file, synced by the first sync after it, behind the
 /// directory fsync the new file's name is owed.
@@ -1549,7 +2089,7 @@ fn rotated_loose_opts() -> Options {
         seal_rotates_wal: false,
         seal_bytes: 64 << 10,
         seal_max_pct: 0,
-        ..Options::default()
+        ..base()
     }
 }
 
@@ -1754,7 +2294,7 @@ fn a_failed_sync_of_the_log_directory_at_a_rotation_is_made_by_a_guard() {
             seal_rotates_wal: false,
             seal_bytes: 64 << 10,
             seal_max_pct: 0,
-            ..Options::default()
+            ..base()
         };
         let mut db = Db::create(&d, opts).unwrap();
         db.fail_next_wal_dir_sync();
@@ -2536,7 +3076,7 @@ fn a_due_commit_is_not_acknowledged_over_a_failed_helper_sync() {
             fail_helper_syncs: Some(failed.clone()),
             ..Default::default()
         },
-        ..Options::default()
+        ..base()
     };
     let mut db = Db::create(&d, opts).unwrap();
     // Ascending into an empty store: a direct run.
@@ -2657,7 +3197,7 @@ fn a_commit_under_always_is_not_acknowledged_over_a_failed_helper_sync() {
             fail_helper_syncs: Some(failed.clone()),
             ..Default::default()
         },
-        ..Options::default()
+        ..base()
     };
     assert!(matches!(opts.sync, SyncPolicy::Always), "the premise");
     let mut db = Db::create(&d, opts).unwrap();
@@ -2766,7 +3306,7 @@ fn a_run_closed_over_a_failed_write(tag: &str, opts: Options, fails: Fails) {
     if always && matches!(fails, Fails::Head) {
         // The run's next commit writes the head and the stream behind it
         // and syncs them, and the stream's blocks the file then holds are
-        // given up to it (`Options::direct_recycle`): read back through the
+        // given up to it: read back through the
         // file, at the offset the stream landed at.
         db.append(b"b0000000", b"v");
         db.commit()
@@ -2963,7 +3503,7 @@ fn a_run_written_again_restarts_the_policys_count() {
     let d = dir("dur-run-again-count");
     let opts = Options {
         sync: SyncPolicy::EveryN(2),
-        ..Options::default()
+        ..base()
     };
     let mut db = Db::create(&d, opts).unwrap();
     db.append(b"a0000000", b"v");
@@ -3420,7 +3960,7 @@ fn a_prefix_of(db: &Reader, batches: &[(char, u32)], what: &str) -> usize {
 fn buffered() -> Options {
     Options {
         sync: SyncPolicy::EveryN(u32::MAX),
-        ..Options::default()
+        ..base()
     }
 }
 
@@ -3512,7 +4052,7 @@ fn a_sync_after_a_reopen_makes_the_replayed_writes_durable_buffered() {
 
 #[test]
 fn a_sync_after_a_reopen_makes_the_replayed_writes_durable_always() {
-    a_sync_after_a_reopen("always", buffered(), Options::default(), WAL_HEAD);
+    a_sync_after_a_reopen("always", buffered(), base(), WAL_HEAD);
 }
 
 /// The sealed log's header, the kind and the file's wrapped key, is longer
@@ -3598,7 +4138,7 @@ fn a_flush_after_a_reopen_is_answered_only_once_its_writes_are_durable_buffered(
 
 #[test]
 fn a_flush_after_a_reopen_is_answered_only_once_its_writes_are_durable_always() {
-    a_flush_after_a_reopen("always", buffered(), Options::default());
+    a_flush_after_a_reopen("always", buffered(), base());
 }
 
 /// The same under a cipher: the drain's segment gets its envelope and its
@@ -3636,7 +4176,7 @@ fn a_drain_answered_before_its_slots_sync_keeps_the_log_file_the_slot_covers() {
     let opts = Options {
         seal_rotates_wal: true,
         compact: false,
-        ..Options::default()
+        ..base()
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     put_batch(&mut db, 'a', 100);
@@ -3749,7 +4289,7 @@ fn rotating() -> Options {
         seal_rotates_wal: false,
         seal_bytes: 64 << 10,
         seal_max_pct: 0,
-        ..Options::default()
+        ..base()
     }
 }
 
@@ -3928,7 +4468,7 @@ fn a_reopen_with_nothing_replayed_owes_its_log_no_sync() {
         ),
     ] {
         let d = dir(&format!("dur-reopen-clean-{how}"));
-        for opts in [buffered(), Options::default()] {
+        for opts in [buffered(), base()] {
             let _ = std::fs::remove_dir_all(&d);
             let life1 = if how >= 3 { rotating() } else { buffered() };
             let mut db = Db::create(&made(&d), life1).unwrap();
@@ -4142,7 +4682,7 @@ fn a_store_just_created(tag: &str, opts: Options) {
 /// empty, and takes writes that a reopen reads back.
 #[test]
 fn a_store_just_created_opens_after_a_power_cut_loses_its_logs_unsynced_header() {
-    a_store_just_created("plain", Options::default());
+    a_store_just_created("plain", base());
 }
 
 #[cfg(target_os = "linux")]
@@ -4161,7 +4701,7 @@ fn a_store_just_created_opens_after_a_power_cut_loses_its_logs_unsynced_header_u
 fn acknowledged_direct_run_commits_survive_a_power_cut_that_loses_the_logs_unsynced_header() {
     let d = dir("dur-run-header");
     let crash = dir("dur-run-header-cut");
-    let opts = Options::default();
+    let opts = base();
     assert!(
         matches!(opts.sync, SyncPolicy::Always),
         "the default is durable"
@@ -4278,7 +4818,7 @@ fn a_flush_survives_a_lost_first_page(tag: &str, base: Options) {
 
 #[test]
 fn a_flush_survives_a_power_cut_that_loses_the_first_page_of_a_never_synced_log() {
-    a_flush_survives_a_lost_first_page("plain", Options::default());
+    a_flush_survives_a_lost_first_page("plain", base());
 }
 
 #[cfg(target_os = "linux")]
@@ -4300,7 +4840,7 @@ fn a_log_file_a_rotation_began_whose_header_a_power_cut_lost_opens_with_every_co
         seal_rotates_wal: false,
         seal_bytes: 64 << 10,
         seal_max_pct: 0,
-        ..Options::default()
+        ..base()
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let val = "x".repeat(100);
@@ -4380,7 +4920,7 @@ fn frames_behind_a_lost_first_sector_are_dropped_as_unsynced() {
             seal_rotates_wal: false,
             seal_bytes: 64 << 10,
             seal_max_pct: 0,
-            ..Options::default()
+            ..base()
         };
         let mut db = Db::create(&made(&d), always.clone()).unwrap();
         let val = "x".repeat(100);
@@ -4443,7 +4983,7 @@ fn a_lost_first_sector_over_frames_that_verify_is_set_aside_and_not_cut() {
     let d = dir("dur-header-aside");
     let opts = Options {
         direct_ingest: false,
-        ..Options::default()
+        ..base()
     };
     let mut db = Db::create(&made(&d), opts.clone()).unwrap();
     for i in 0..40u32 {
@@ -4493,7 +5033,7 @@ fn a_lost_first_sector_over_frames_that_verify_is_set_aside_and_not_cut() {
 #[test]
 fn a_zeroed_header_over_frames_in_its_first_sector_is_refused_as_damage() {
     let d = dir("dur-header-damage");
-    let opts = Options::default();
+    let opts = base();
     let mut db = Db::create(&made(&d), opts.clone()).unwrap();
     put_commit(&mut db, "k0", "v0").unwrap();
     put_commit(&mut db, "k1", "v1").unwrap();
@@ -4521,7 +5061,7 @@ fn a_foreign_log_header_is_refused() {
         ("noise", *b"\x00\x00\x00\x00\x00\x00\x00\x01"),
     ] {
         let d = dir(&format!("dur-header-foreign-{tag}"));
-        let opts = Options::default();
+        let opts = base();
         let db = Db::create(&d, opts.clone()).unwrap();
         drop(db);
         {
@@ -4609,7 +5149,7 @@ fn a_zero_older_file_before_a_chained_one(tag: &str, base: Options) {
 
 #[test]
 fn a_zeroed_older_log_file_before_a_chained_one_is_refused_as_damage() {
-    a_zero_older_file_before_a_chained_one("plain", Options::default());
+    a_zero_older_file_before_a_chained_one("plain", base());
 }
 
 #[cfg(target_os = "linux")]
@@ -4740,7 +5280,7 @@ fn a_failed_loose_sync_leaves_the_header(tag: &str, base: Options) {
 
 #[test]
 fn a_failed_sync_of_a_loose_log_file_leaves_the_live_header_loose() {
-    a_failed_loose_sync_leaves_the_header("plain", Options::default());
+    a_failed_loose_sync_leaves_the_header("plain", base());
 }
 
 #[cfg(target_os = "linux")]
@@ -4843,7 +5383,7 @@ fn a_sync_after_a_reopen_syncs_every_replayed_older_file_oldest_first() {
 fn a_failed_log_write_in_a_recycled_log_loses_no_commit_acknowledged_after_it() {
     let opts = Options {
         recycle_wal: true,
-        ..Options::default()
+        ..base()
     };
     a_failed_write_is_written_again("recycled", opts.clone(), 5, false);
     a_failed_write_is_written_again("recycled-reopened", opts, 5, true);
@@ -4864,7 +5404,7 @@ fn a_store_whose_log_rotated_after_a_failed_write_survives_a_power_cut() {
             seal_bytes: 64 << 10,
             seal_max_pct: 0,
             recycle_wal,
-            ..Options::default()
+            ..base()
         };
         let mut db = Db::create(&d, opts.clone()).unwrap();
         db.trace_wal_syncs(true);
@@ -5124,7 +5664,7 @@ fn a_sync_makes_an_open_runs_commits_survive_a_power_cut() {
 /// commits, and the run's file of the second, and both read back.
 #[test]
 fn a_sync_with_a_run_open_makes_the_logs_unsynced_frames_survive_a_power_cut() {
-    let opts = sr_opts(SyncPolicy::EveryN(u32::MAX), Options::default());
+    let opts = sr_opts(SyncPolicy::EveryN(u32::MAX), base());
     let d = dir("dur-srlog");
     let crash = dir("dur-srlog-crash");
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -5185,7 +5725,7 @@ fn a_sync_with_a_run_open_makes_the_logs_unsynced_frames_survive_a_power_cut() {
 fn a_sync_that_hands_an_open_run_to_a_seal_has_put_its_commits_on_the_file() {
     let mut failures = Vec::new();
     {
-        let (arm, base) = ("default", Options::default());
+        let (arm, base) = ("default", base());
         for held in [RunHeld::Small, RunHeld::Large] {
             let tag = format!("{arm}-{held:?}");
             let opts = Options {
@@ -5344,7 +5884,7 @@ fn a_sync_whose_write_of_the_runs_tail_fails_is_written_by_the_next_sync() {
 /// commits only with the log's before them.
 #[test]
 fn a_sync_with_a_run_open_syncs_the_log_before_the_run() {
-    let opts = sr_opts(SyncPolicy::EveryN(u32::MAX), Options::default());
+    let opts = sr_opts(SyncPolicy::EveryN(u32::MAX), base());
     let d = dir("dur-srorder");
     let crash = dir("dur-srorder-crash");
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -5400,7 +5940,7 @@ fn a_sync_with_nothing_of_the_run_unsynced_syncs_nothing_of_it() {
         ("every5-due", SyncPolicy::EveryN(5), 5),
     ] {
         let d = dir(&format!("dur-srnothing-{pol}"));
-        let mut db = Db::create(&d, sr_opts(sync, Options::default())).unwrap();
+        let mut db = Db::create(&d, sr_opts(sync, base())).unwrap();
         sr_commits(&mut db, 0, commits * 100, 100);
         let synced = db.run_synced_bytes().expect("the run is open");
         db.fail_next_run_sync();
@@ -5433,7 +5973,7 @@ fn a_sync_with_nothing_of_the_run_unsynced_syncs_nothing_of_it() {
 #[test]
 fn a_sync_starts_the_policys_count_over_for_an_open_run() {
     let d = dir("dur-srcount");
-    let mut db = Db::create(&d, sr_opts(SyncPolicy::EveryN(5), Options::default())).unwrap();
+    let mut db = Db::create(&d, sr_opts(SyncPolicy::EveryN(5), base())).unwrap();
     sr_commits(&mut db, 0, 300, 100);
     db.sync().unwrap();
     let synced = db.run_synced_bytes().expect("the run is open");
@@ -5460,11 +6000,7 @@ fn a_sync_starts_the_policys_count_over_for_an_open_run() {
 #[test]
 fn a_sync_with_only_the_run_owing_syncs_nothing_of_the_log() {
     let d = dir("dur-srlogclean");
-    let mut db = Db::create(
-        &d,
-        sr_opts(SyncPolicy::EveryN(u32::MAX), Options::default()),
-    )
-    .unwrap();
+    let mut db = Db::create(&d, sr_opts(SyncPolicy::EveryN(u32::MAX), base())).unwrap();
     sr_commits(&mut db, 0, 300, 100);
     db.sync().unwrap();
     db.trace_wal_syncs(true);
@@ -5496,7 +6032,7 @@ fn a_sync_with_only_the_run_owing_syncs_nothing_of_the_log() {
 fn a_run_commit_after_a_failed_due_write_is_due() {
     let d = dir("dur-srdue-after-fail");
     let crash = dir("dur-srdue-after-fail-crash");
-    let opts = sr_opts(SyncPolicy::EveryN(3), Options::default());
+    let opts = sr_opts(SyncPolicy::EveryN(3), base());
     let mut db = Db::create(&d, opts.clone()).unwrap();
     sr_commits(&mut db, 0, 200, 100);
     let ino = run_ino(&db, &d);
@@ -5538,7 +6074,7 @@ fn a_flush_after_a_run_closed_into_a_seal_makes_the_runs_commits_durable() {
     for (closed, how) in [(false, "lower-key"), (true, "seal")] {
         let d = dir(&format!("dur-srclosedflush-{how}"));
         let crash = dir(&format!("dur-srclosedflush-{how}-crash"));
-        let opts = sr_opts(SyncPolicy::EveryN(u32::MAX), Options::default());
+        let opts = sr_opts(SyncPolicy::EveryN(u32::MAX), base());
         let mut db = Db::create(&d, opts.clone()).unwrap();
         sr_commits(&mut db, 0, 300, 100);
         if closed {
@@ -5653,7 +6189,7 @@ fn a_sync_over_a_run_whose_helper_sync_failed_answers_it_and_keeps_it() {
             fail_helper_syncs: Some(failed.clone()),
             ..Default::default()
         },
-        ..sr_opts(SyncPolicy::EveryN(u32::MAX), Options::default())
+        ..sr_opts(SyncPolicy::EveryN(u32::MAX), base())
     };
     let mut db = Db::create(&d, opts).unwrap();
     sr_commits(&mut db, 0, 3000, 1000);
@@ -5678,7 +6214,7 @@ fn a_sync_over_a_run_whose_helper_sync_failed_answers_it_and_keeps_it() {
 fn a_runs_commits_count_toward_the_policys_sync_after_it_closes() {
     for (seal, how) in [(false, "lower-key"), (true, "seal")] {
         let d = dir(&format!("dur-srclosedcount-{how}"));
-        let mut db = Db::create(&d, sr_opts(SyncPolicy::EveryN(5), Options::default())).unwrap();
+        let mut db = Db::create(&d, sr_opts(SyncPolicy::EveryN(5), base())).unwrap();
         sr_commits(&mut db, 0, 300, 100);
         if seal {
             db.seal().unwrap();
@@ -5846,7 +6382,7 @@ fn a_writer_beside_segment_work_that_panicked_answers_its_failure() {
         seal_bytes: 64 << 10,
         seal_max_pct: 0,
         direct_ingest: false,
-        ..Options::default()
+        ..base()
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let val = "v".repeat(100);
@@ -6093,8 +6629,12 @@ fn ss_commit_answer(db: &mut Db) -> std::io::Error {
 /// A store of one partition over 400,000 keys and two pieces over keys it
 /// holds, so that the second piece's durable landing starts a merge of the
 /// range, as `tests/db.rs`'s held-landing tests build it. `before_second`
-/// runs before the second piece's seal. Every commit is under
-/// `SyncPolicy::Always`, so every write is acknowledged when it returns.
+/// runs before the second piece's seal; every caller holds the merge's
+/// landing there (`Db::hold_merge_landing`), since the wait below for the
+/// merge's start, and every phase a caller reads with the merge in
+/// flight, needs it standing, and a merge nothing holds can land before
+/// either looks. Every commit is under `SyncPolicy::Always`, so every
+/// write is acknowledged when it returns.
 fn ss_store_with_a_merge_due(
     d: &Path,
     base: Options,
@@ -6176,7 +6716,8 @@ fn ss_named_by_no_manifest(d: &Path, piece: &str, why: &str) {
 fn a_seal_whose_directory_fsync_failed_is_named_by_no_manifest() {
     let d = dir("dur-ss-dirsync");
     let mut model = SsModel::new();
-    let (mut db, opts) = ss_store_with_a_merge_due(&d, Options::default(), &mut model, |db| {
+    // A store of files: it removes a segment by its name.
+    let (mut db, opts) = ss_store_with_a_merge_due(&d, common::files(base()), &mut model, |db| {
         db.hold_merge_landing(true)
     });
     // The merge's outputs written and their directory fsynced, before the
@@ -6237,7 +6778,10 @@ fn a_seal_whose_directory_fsync_failed_is_named_by_no_manifest() {
 fn a_seal_whose_data_fsync_failed_after_its_publish_is_named_by_no_manifest() {
     let d = dir("dur-ss-datasync");
     let mut model = SsModel::new();
-    let (mut db, opts) = ss_store_with_a_merge_due(&d, Options::default(), &mut model, |_| {});
+    // A store of files: it cuts the seal's piece by its name.
+    let (mut db, opts) = ss_store_with_a_merge_due(&d, common::files(base()), &mut model, |db| {
+        db.hold_merge_landing(true)
+    });
     assert_eq!(db.levels(), (1, 2));
     let pieces_before = seg_names(&d);
     let covered_before = ss_newest(&d).unwrap().1;
@@ -6249,8 +6793,10 @@ fn a_seal_whose_data_fsync_failed_after_its_publish_is_named_by_no_manifest() {
     wait_for("the third piece's publish", || db.levels() == (1, 3));
     let third = ss_new_piece(&d, &pieces_before);
     assert!(ss_end_seq(&third) > covered_before, "the premise");
-    // The merge finished and held behind the seal, so it lands after the
-    // seal's failure and not before it.
+    // The merge let go inside the window: it finishes and is held behind
+    // the seal, so it lands after the seal's failure and not before it.
+    assert!(db.in_flight().1, "the merge, held, is in flight");
+    db.hold_merge_landing(false);
     wait_for("a merge held for the seal", || {
         db.seal_waits().held_landings > 0
     });
@@ -6311,7 +6857,8 @@ fn a_later_seal_names_no_seal_whose_fsync_failed_and_retires_none_of_its_log() {
         direct_ingest: false,
         seal_bytes: 1 << 20,
         l0_trigger: 1000,
-        ..Options::default()
+        // A store of files: it cuts a segment by its name.
+        ..common::files(base())
     };
     let mut model = SsModel::new();
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -6396,13 +6943,18 @@ fn a_later_seal_names_no_seal_whose_fsync_failed_and_retires_none_of_its_log() {
 fn a_seal_whose_envelope_failed_under_a_cipher_is_made_durable_by_no_manifest() {
     let d = dir("dur-ss-cipher");
     let mut model = SsModel::new();
-    let (mut db, opts) = ss_store_with_a_merge_due(&d, under_cipher(), &mut model, |_| {});
+    let (mut db, opts) = ss_store_with_a_merge_due(&d, under_cipher(), &mut model, |db| {
+        db.hold_merge_landing(true)
+    });
     assert_eq!(db.levels(), (1, 2));
     let late_before = db.cipher_counts().unwrap().late;
     db.hold_seal_durable(true);
     ss_third(&mut db, &mut model);
     db.seal().unwrap();
     wait_for("the third piece's publish", || db.levels() == (1, 3));
+    // The merge let go inside the window, to finish under the seal's hold.
+    assert!(db.in_flight().1, "the merge, held, is in flight");
+    db.hold_merge_landing(false);
     wait_for("a merge held for the seal", || {
         db.seal_waits().held_landings > 0
     });
@@ -6504,7 +7056,13 @@ fn ss_failed_presync(tag: &str, both: bool, pending: bool) {
             write_piece: 4096,
             ..Default::default()
         },
-        ..Options::default()
+        // The pending shape is a store of files' (`Options::one_file`
+        // refuses it).
+        ..if pending {
+            common::files(base())
+        } else {
+            base()
+        }
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     for k in 0..3000u32 {
@@ -6677,7 +7235,7 @@ fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool) {
     let opts = Options {
         close_readable_inline: !strict,
         drain_answers_readable: !strict,
-        ..Options::default()
+        ..base()
     };
     let mut model = SsModel::new();
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -6817,7 +7375,8 @@ fn ss_pending_close(tag: &str, inline: bool) {
         seal_bytes: 1 << 20,
         manifest_pending: true,
         publish_in_background: !inline,
-        ..Options::default()
+        // A store of files: the pending shape, which one_file refuses.
+        ..common::files(base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     // High to low, so the seal is the memtable's and the log holds them.
@@ -6885,7 +7444,7 @@ fn a_seal_whose_fsync_failed_is_not_named_durable_by_the_close() {
 fn a_run_closed_after_its_kept_sync_failure_answers_the_device_and_reads_on() {
     let d = dir("dur-ss-runlost");
     let crash = dir("dur-ss-runlost-crash");
-    let opts = Options::default();
+    let opts = base();
     let mut model = SsModel::new();
     let mut db = Db::create(&d, opts.clone()).unwrap();
     for k in 0..900u32 {
@@ -6948,7 +7507,7 @@ fn ss_no_room_for_the_run(tag: &str, seal_first: bool) {
     let opts = Options {
         seal_bytes: 64 << 20,
         l0_trigger: 1000,
-        ..Options::default()
+        ..base()
     };
     let mut model = SsModel::new();
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -7055,7 +7614,7 @@ fn a_write_that_ends_a_run_beside_a_segment_work_error_waits_for_room_and_is_tak
     let opts = Options {
         seal_bytes: 64 << 20,
         l0_trigger: 1000,
-        ..Options::default()
+        ..base()
     };
     let cause = "a test's error of the segment work";
     let mut model = SsModel::new();
@@ -7123,7 +7682,7 @@ fn ss_handed_over_a_stopped_queue(tag: &str, full: bool) {
         seal_bytes: 64 << 20,
         l0_trigger: 1000,
         adaptive_shape: true,
-        ..Options::default()
+        ..base()
     };
     let cause = "a test failed this landing";
     let mut model = SsModel::new();
@@ -7235,7 +7794,7 @@ fn a_write_that_ends_a_run_over_a_stopped_queue_with_room_is_taken() {
             seal_bytes: 64 << 20,
             l0_trigger: 1000,
             publish_in_background: background,
-            ..Options::default()
+            ..base()
         };
         let cause = "a test failed this landing";
         let mut model = SsModel::new();
@@ -7365,7 +7924,7 @@ fn a_presync_that_fails_before_its_seals_publish_stops_every_manifest() {
     // is not closed readable on the writer (`Options::close_readable_inline`).
     let base = Options {
         close_readable_inline: false,
-        ..Options::default()
+        ..base()
     };
     let (mut db, opts) =
         ss_store_with_a_merge_due(&d, base, &mut model, |db| db.hold_merge_landing(true));
@@ -7456,7 +8015,7 @@ fn a_presync_that_fails_before_its_seals_publish_stops_every_manifest_inline() {
         seal_bytes: 1 << 20,
         partition_bytes: Some(64 << 20),
         l0_trigger: 1000,
-        ..Options::default()
+        ..base()
     };
     let mut model = SsModel::new();
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -7561,7 +8120,7 @@ fn a_stopped_queue_is_answered_by_every_seal_inline() {
         publish_in_background: false,
         seal_bytes: 1 << 20,
         l0_trigger: 1000,
-        ..Options::default()
+        ..base()
     };
     let mut model = SsModel::new();
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -7629,7 +8188,7 @@ fn a_stopped_queue_answers_the_failure_that_stopped_it() {
         &d,
         Options {
             close_readable_inline: false,
-            ..Options::default()
+            ..base()
         },
     )
     .unwrap();
@@ -7693,9 +8252,8 @@ fn a_stopped_queue_answers_the_failure_that_stopped_it() {
 fn a_merge_finished_beside_a_failing_seal_is_held_in_the_same_look() {
     let d = dir("dur-ss-same-look");
     let mut model = SsModel::new();
-    let (mut db, opts) = ss_store_with_a_merge_due(&d, Options::default(), &mut model, |db| {
-        db.hold_merge_landing(true)
-    });
+    let (mut db, opts) =
+        ss_store_with_a_merge_due(&d, base(), &mut model, |db| db.hold_merge_landing(true));
     wait_for("the merge at its landing hold", || {
         db.merge_waits_at_landing()
     });
@@ -8172,7 +8730,7 @@ fn a_publish_after_a_slot(tag: &str, base: Options, count: u32, reached: fn(&OsT
 
 #[test]
 fn a_publish_after_a_drains_owed_slot_never_overwrites_the_last_durable_slot() {
-    a_publish_after_an_owed_slot("plain", Options::default());
+    a_publish_after_an_owed_slot("plain", base());
 }
 
 /// The same under a cipher, whose slots are sealed and written through the
@@ -8183,19 +8741,19 @@ fn a_publish_after_a_drains_owed_slot_never_overwrites_the_last_durable_slot_und
     a_publish_after_an_owed_slot("cipher", under_cipher());
 }
 
-/// The arms that write the slots another way: a drain that waits for its
-/// slot's fdatasync (`flush_waits_manifest`), and a seal's slot written
+/// The arms that write the slots another way: a seal's slot written
 /// pending at its readable landing and synced by the helper beside its
-/// fsync (`manifest_pending`), after which the slot the helper made
-/// durable is the one the next publish keeps off. And the drain that
-/// fsyncs the log first (`drain_syncs_wal`), which changes nothing here.
+/// fsync (`manifest_pending`), plain and under a cipher, after which the
+/// slot the helper made durable is the one the next publish keeps off;
+/// and the seal's publish made inline (`publish_in_background` off).
 #[test]
 fn every_arm_that_writes_a_slot_keeps_the_last_durable_one() {
     a_publish_after_a_slot(
         "pending",
         Options {
             manifest_pending: true,
-            ..Options::default()
+            // A store of files: the pending shape's arms, which one_file refuses.
+            ..common::files(base())
         },
         OS_KEYS,
         OsTracker::reached_pending,
@@ -8205,7 +8763,8 @@ fn every_arm_that_writes_a_slot_keeps_the_last_durable_one() {
             "pending-cipher",
             Options {
                 manifest_pending: true,
-                ..under_cipher()
+                // A store of files: the pending shape's arms, which one_file refuses.
+                ..common::files(under_cipher())
             },
             OS_KEYS,
             OsTracker::reached_pending,
@@ -8215,7 +8774,8 @@ fn every_arm_that_writes_a_slot_keeps_the_last_durable_one() {
         "inline",
         Options {
             publish_in_background: false,
-            ..Options::default()
+            // A store of files: the pending shape's arms, which one_file refuses.
+            ..common::files(base())
         },
         OS_KEYS / 4,
         |t| t.reached(false),
@@ -8228,7 +8788,7 @@ fn every_arm_that_writes_a_slot_keeps_the_last_durable_one() {
 /// and before that sync, must leave every acknowledged commit.
 #[test]
 fn a_second_seal_landed_by_a_drain_never_overwrites_the_last_durable_slot() {
-    let opts = os_opts(&Options::default());
+    let opts = os_opts(&base());
     let (d, mut db, mut model, t) = os_start("os-two-seals", &opts);
     // A seal in flight when the flush's own seal is handed: the drain
     // lands both (`join_seal(true)`). The first table is large enough that
@@ -8356,7 +8916,7 @@ fn an_open_over_an_owed_slot(tag: &str, base: Options) {
 
 #[test]
 fn an_open_that_takes_an_unsynced_slot_never_overwrites_the_durable_one() {
-    an_open_over_an_owed_slot("plain", Options::default());
+    an_open_over_an_owed_slot("plain", base());
 }
 
 #[cfg(target_os = "linux")]
@@ -8513,7 +9073,13 @@ fn os_page_cache_kept_unwritten(path: &Path) -> Option<bool> {
 /// flags where the process may read them, the page cache's drop of clean
 /// pages where it may not (`os_page_kept_unwritten`) -- with a file the
 /// open never touches, written the same way, the control that the
-/// instrument sees a page not yet written back.
+/// instrument sees a page not yet written back. The kernel's word says
+/// a page was written back, never by whom: a sync of the whole machine's
+/// beside the test (another process's, a drop's) writes the slots back
+/// too. The control is written before the slots, so that any writeback
+/// after their writes reaches it as well, and the kernel's word is judged
+/// only while the control still reads not written back; where it does
+/// not, the test says so and the calls are the test.
 fn an_open_syncs_its_slot(tag: &str, base: Options) {
     use std::os::unix::fs::FileExt;
     let opts = os_opts(&base);
@@ -8529,6 +9095,9 @@ fn an_open_syncs_its_slot(tag: &str, base: Options) {
     let seqs = [0, 1].map(|j| os_seq_of(&bytes[j]));
     let newest = if seqs[0] > seqs[1] { 0 } else { 1 };
     assert!(seqs[newest].is_some(), "{tag}: a slot: {seqs:?}");
+    // The control first: a writeback after the slots' writes is after
+    // its write too.
+    std::fs::write(&control, &bytes[newest]).unwrap();
     // Both slots written again as they are, so neither is on the device
     // until something syncs it: what a kill after their writes leaves.
     for j in 0..2 {
@@ -8538,7 +9107,6 @@ fn an_open_syncs_its_slot(tag: &str, base: Options) {
             .unwrap();
         f.write_all_at(&bytes[j], 0).unwrap();
     }
-    std::fs::write(&control, &bytes[newest]).unwrap();
     #[cfg(target_os = "linux")]
     let before = [0, 1].map(|j| os_page_unwritten(&d.join(OS_SLOTS[j])));
     let from = Db::trace_dir_io(&d, true).len();
@@ -8558,6 +9126,20 @@ fn an_open_syncs_its_slot(tag: &str, base: Options) {
     // page was written, which is Linux's alone (a drop of clean pages and
     // `mincore` after it); elsewhere the calls' record above is the test.
     #[cfg(target_os = "linux")]
+    let foreign = |control: Option<bool>| {
+        // Written before the slots and synced by nobody here, the control
+        // read as written back is a writeback this test did not cause,
+        // after the slots' writes: the kernel's word cannot tell the
+        // open's fdatasync from it.
+        let foreign = control == Some(false);
+        if foreign {
+            eprintln!(
+                "{tag}: a writeback beside the test reached the control; the calls are the test"
+            );
+        }
+        foreign
+    };
+    #[cfg(target_os = "linux")]
     if !os_pages_track_the_device() {
         eprintln!("{tag}: the kernel's word on a page says nothing of the device here");
     } else if before.iter().any(|b| b.is_none()) {
@@ -8565,37 +9147,42 @@ fn an_open_syncs_its_slot(tag: &str, base: Options) {
         // each page was written: the control, written and synced by
         // nobody, has to read as not written, or the instrument read
         // nothing.
-        let control_kept = os_page_kept_unwritten(&control);
         let after = [0, 1].map(|j| os_page_kept_unwritten(&d.join(OS_SLOTS[j])));
-        assert_eq!(
-            control_kept,
-            Some(true),
-            "{tag}: the control, a file the open does not touch, is still not written back"
-        );
-        assert_eq!(
-            after,
-            [Some(false), Some(false)],
-            "{tag}: both slots (the open took {}) are on the device once the open has returned",
-            OS_SLOTS[newest]
-        );
+        let control_kept = os_page_kept_unwritten(&control);
+        if !foreign(control_kept) {
+            assert_eq!(
+                control_kept,
+                Some(true),
+                "{tag}: the control, a file the open does not touch, is still not written back"
+            );
+            assert_eq!(
+                after,
+                [Some(false), Some(false)],
+                "{tag}: both slots (the open took {}) are on the device once the open has returned",
+                OS_SLOTS[newest]
+            );
+        }
     } else {
-        assert_eq!(
-            before,
-            [Some(true), Some(true)],
-            "{tag}: the instrument sees the slots just written as not on the device"
-        );
         let after = [0, 1].map(|j| os_page_unwritten(&d.join(OS_SLOTS[j])));
-        assert_eq!(
-            after,
-            [Some(false), Some(false)],
-            "{tag}: both slots (the open took {}) are on the device once the open has returned",
-            OS_SLOTS[newest]
-        );
-        assert_eq!(
-            os_page_unwritten(&control),
-            Some(true),
-            "{tag}: the control, a file the open does not touch, still waits for writeback"
-        );
+        let control_waits = os_page_unwritten(&control);
+        if !foreign(control_waits) {
+            assert_eq!(
+                control_waits,
+                Some(true),
+                "{tag}: the control, a file the open does not touch, still waits for writeback"
+            );
+            assert_eq!(
+                before,
+                [Some(true), Some(true)],
+                "{tag}: the instrument sees the slots just written as not on the device"
+            );
+            assert_eq!(
+                after,
+                [Some(false), Some(false)],
+                "{tag}: both slots (the open took {}) are on the device once the open has returned",
+                OS_SLOTS[newest]
+            );
+        }
     }
     for (k, v) in model.iter().step_by(97) {
         assert_eq!(read_vec(&db, k), vec![v.clone()], "{tag}");
@@ -8607,7 +9194,7 @@ fn an_open_syncs_its_slot(tag: &str, base: Options) {
 
 #[test]
 fn an_open_makes_the_slot_it_takes_durable() {
-    an_open_syncs_its_slot("plain", Options::default());
+    an_open_syncs_its_slot("plain", base());
 }
 
 #[cfg(target_os = "linux")]
@@ -8644,7 +9231,7 @@ fn drains_after_an_owed_sync(tag: &str, base: Options) {
 
 #[test]
 fn a_drain_after_an_owed_slot_was_synced_keeps_that_slot() {
-    drains_after_an_owed_sync("plain", Options::default());
+    drains_after_an_owed_sync("plain", base());
 }
 
 #[cfg(target_os = "linux")]
@@ -8799,7 +9386,7 @@ fn a_torn_write_over_an_owed_slot(tag: &str, base: Options) {
 
 #[test]
 fn a_slot_write_torn_over_an_owed_slot_is_not_named_durable_by_the_owed_sync() {
-    a_torn_write_over_an_owed_slot("plain", Options::default());
+    a_torn_write_over_an_owed_slot("plain", base());
 }
 
 #[cfg(target_os = "linux")]
@@ -8833,6 +9420,8 @@ fn os_files(d: &Path) -> BTreeMap<String, Vec<u8>> {
 /// are gone. A failed fdatasync there (`Options::fail_open_slot_sync`) is
 /// the open's answer, and the directory is left as the open found it.
 fn an_open_whose_slot_sync_fails(tag: &str, base: Options) {
+    // A store of files: it lists the files the open removes.
+    let base = common::files(base);
     let under = matches!(base.encryption, Encryption::Cipher(_));
     let opts = os_opts(&base);
     let reopen = opts.clone();
@@ -8985,7 +9574,7 @@ fn an_open_whose_slot_sync_fails(tag: &str, base: Options) {
 
 #[test]
 fn an_open_whose_slot_sync_fails_leaves_the_directory_as_it_found_it() {
-    an_open_whose_slot_sync_fails("plain", Options::default());
+    an_open_whose_slot_sync_fails("plain", base());
 }
 
 #[cfg(target_os = "linux")]
@@ -9181,7 +9770,7 @@ fn a_seal_publish_slot_sync_fails_under_the_slots(tag: &str, base: Options) {
 
 #[test]
 fn a_seals_publish_whose_slot_sync_fails_is_written_again_by_the_next_under_the_slots() {
-    a_seal_publish_slot_sync_fails_under_the_slots("plain", Options::default());
+    a_seal_publish_slot_sync_fails_under_the_slots("plain", base());
 }
 
 #[cfg(target_os = "linux")]
@@ -9192,7 +9781,7 @@ fn a_seals_publish_whose_slot_sync_fails_is_written_again_under_the_slots_and_a_
 
 #[test]
 fn a_slot_whose_fdatasync_failed_is_not_the_one_a_publish_keeps_off() {
-    a_failed_slot_sync("plain", Options::default(), false);
+    a_failed_slot_sync("plain", base(), false);
 }
 
 #[cfg(target_os = "linux")]
@@ -9203,7 +9792,7 @@ fn a_slot_whose_fdatasync_failed_is_not_the_one_a_publish_keeps_off_under_a_ciph
 
 #[test]
 fn a_slot_whose_owed_fdatasync_failed_is_not_the_one_a_publish_keeps_off() {
-    a_failed_slot_sync("owed-plain", Options::default(), true);
+    a_failed_slot_sync("owed-plain", base(), true);
 }
 
 #[cfg(target_os = "linux")]
@@ -9274,7 +9863,7 @@ fn a_torn_second_seal_slot(tag: &str, base: Options) {
 
 #[test]
 fn a_second_seals_slot_torn_over_an_owed_slot_is_not_named_durable_by_the_owed_sync() {
-    a_torn_second_seal_slot("plain", Options::default());
+    a_torn_second_seal_slot("plain", base());
 }
 
 #[cfg(target_os = "linux")]
@@ -9293,6 +9882,8 @@ fn a_second_seals_slot_torn_over_an_owed_slot_is_not_named_durable_by_the_owed_s
 /// the pending slot as written or torn, and either opens to every
 /// acknowledged commit, the log behind it unretired.
 fn a_failed_pending_slot_sync(tag: &str, base: Options) {
+    // A store of files: the pending shape, which one_file refuses.
+    let base = common::files(base);
     let opts = os_opts(&Options {
         manifest_pending: true,
         ..base
@@ -9374,7 +9965,7 @@ fn a_failed_pending_slot_sync(tag: &str, base: Options) {
 
 #[test]
 fn a_pending_slot_whose_fdatasync_failed_stops_the_slots_until_a_reopen() {
-    a_failed_pending_slot_sync("plain", Options::default());
+    a_failed_pending_slot_sync("plain", base());
 }
 
 #[cfg(target_os = "linux")]
@@ -9392,7 +9983,8 @@ fn a_pending_slot_whose_fdatasync_failed_stops_the_slots_until_a_reopen_under_a_
 /// seals its slots and has none from before the flags.
 #[test]
 fn an_upgrade_never_writes_first_over_the_slot_the_store_was_read_from() {
-    let opts = os_opts(&Options::default());
+    // A store of files: it writes slots naming segments by their files.
+    let opts = os_opts(&common::files(base()));
     let d = dir("os-upgrade-torn");
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let mut model = BTreeMap::new();
@@ -9516,7 +10108,7 @@ fn the_first_publish_after_create(tag: &str, base: Options) {
 
 #[test]
 fn the_first_publish_after_create_keeps_off_the_slot_create_wrote() {
-    the_first_publish_after_create("plain", Options::default());
+    the_first_publish_after_create("plain", base());
 }
 
 #[cfg(target_os = "linux")]
@@ -9531,7 +10123,7 @@ fn the_first_publish_after_create_keeps_off_the_slot_create_wrote_under_a_cipher
 /// its birth.
 #[test]
 fn a_store_opened_without_a_manifest_keeps_the_slot_its_open_wrote() {
-    let opts = os_opts(&Options::default());
+    let opts = os_opts(&base());
     let d = dir("os-nomanifest");
     drop(Db::create(&d, opts.clone()).unwrap());
     for s in OS_SLOTS {
@@ -9557,7 +10149,7 @@ fn a_store_opened_without_a_manifest_keeps_the_slot_its_open_wrote() {
 /// is never in the directory.
 #[test]
 fn an_open_that_recovers_a_run_keeps_the_slot_that_names_it() {
-    let opts = os_opts(&Options::default());
+    let opts = os_opts(&base());
     let d = dir("os-recover");
     let k = dir("os-recover-kill");
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -9755,7 +10347,8 @@ fn a_run_below_the_slots_ids_is_not_lost_when_the_newest_slot_is_damaged() {
         partition_on_flush: false,
         flush_schedules: false,
         drain_names_partition: false,
-        ..Options::default()
+        // A store of files: it reads which segments a slot names by their files.
+        ..common::files(base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let mut model = BTreeMap::new();
@@ -9811,7 +10404,8 @@ fn a_damaged_slot_over_a_flushed_run(again: Option<u32>, below: bool, n: u32) {
         partition_on_flush: !below,
         flush_schedules: !below,
         drain_names_partition: !below,
-        ..Options::default()
+        // A store of files: it reads which segments a slot names by their files.
+        ..common::files(base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let mut model = BTreeMap::new();
@@ -9973,7 +10567,7 @@ fn an_open_that_recycles_no_log_removes_the_spare_it_finds() {
         recycle_wal: true,
         seal_bytes: 32 << 10,
         l0_trigger: 2,
-        ..Options::default()
+        ..base()
     };
     let spares = |d: &Path| -> Vec<String> {
         files_of(d)
@@ -10072,7 +10666,7 @@ fn a_fallback_onto_a_slot_naming_files_gone(tag: &str, base: Options) {
 
 #[test]
 fn a_fallback_onto_a_slot_naming_files_gone_is_refused_before_anything_is_removed() {
-    a_fallback_onto_a_slot_naming_files_gone("plain", Options::default());
+    a_fallback_onto_a_slot_naming_files_gone("plain", base());
 }
 
 #[cfg(target_os = "linux")]
@@ -10089,7 +10683,8 @@ fn a_fallback_onto_a_slot_naming_files_gone_is_refused_under_a_cipher() {
 #[test]
 fn an_open_whose_newest_slot_names_a_file_gone_refuses_and_leaves_every_file() {
     let d = dir("oo-gone-newest");
-    let opts = oo_slot_opts(Options::default());
+    // A store of files: it removes a named segment's file.
+    let opts = oo_slot_opts(common::files(base()));
     let model = oo_populated(&d, &opts, 5_000);
     let [newest, older] = oo_by_age(&d);
     let names = oo_names(&std::fs::read(&newest).unwrap()).1;
@@ -10127,7 +10722,8 @@ fn an_open_under_a_cipher_adopts_a_pending_segment_and_opens_again() {
         direct_ingest: false,
         seal_bytes: 1 << 20,
         l0_trigger: 1000,
-        ..under_cipher()
+        // A store of files: the pending shape, which one_file refuses.
+        ..common::files(under_cipher())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let mut model: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
@@ -10205,7 +10801,8 @@ fn the_windows_a_torn_publish_leaves_open_through_the_slot_before() {
             flush_schedules: case == "merge" || case == "empty" || case.starts_with("inputs"),
             seal_bytes: 1 << 20,
             l0_trigger: 1000,
-            ..Options::default()
+            // A store of files: it lists the segments no slot names.
+            ..common::files(base())
         };
         let mut db = Db::create(&d, opts.clone()).unwrap();
         let mut model: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
@@ -10451,7 +11048,8 @@ fn oo_populated(d: &Path, opts: &Options, n: u32) -> BTreeMap<Vec<u8>, Vec<Vec<u
 fn an_open_with_no_readable_slot_beside_partitions_refuses_and_leaves_every_file() {
     for how in ["emptied", "removed", "pieces"] {
         let d = dir(&format!("oo-noslot-{how}"));
-        let opts = oo_slot_opts(Options::default());
+        // A store of files: it lists and removes the partitions' files.
+        let opts = oo_slot_opts(common::files(base()));
         let model = oo_populated(&d, &opts, 20_000);
         let names = seg_names(&d);
         assert!(
@@ -10492,7 +11090,7 @@ fn an_open_with_no_readable_slot_beside_partitions_refuses_and_leaves_every_file
 #[test]
 fn an_open_with_both_slots_zeroed_refuses_and_leaves_every_file() {
     let d = dir("oo-zeroed");
-    let opts = oo_slot_opts(Options::default());
+    let opts = oo_slot_opts(base());
     let model = oo_populated(&d, &opts, 20_000);
     let saved: Vec<Vec<u8>> = OO_SLOTS
         .iter()
@@ -10519,7 +11117,8 @@ fn an_open_with_both_slots_zeroed_refuses_and_leaves_every_file() {
 #[test]
 fn an_open_with_no_readable_slot_beside_envelopes_refuses_under_a_cipher() {
     let d = dir("oo-noslot-cipher");
-    let opts = oo_slot_opts(under_cipher());
+    // A store of files: it lists the envelopes' files.
+    let opts = oo_slot_opts(common::files(under_cipher()));
     let model = oo_populated(&d, &opts, 5_000);
     let saved: Vec<Vec<u8>> = OO_SLOTS
         .iter()
@@ -10597,7 +11196,8 @@ fn a_pending_segment_adopted_by_an_open(how: OoTear, ord_durable: bool, pieces: 
         seal_bytes: 1 << 20,
         partition_bytes: Some(64 << 10),
         l0_trigger: 1000,
-        ..Options::default()
+        // A store of files: the pending shape, which one_file refuses.
+        ..common::files(base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let mut model: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
@@ -10796,7 +11396,8 @@ fn an_open_whose_pending_fsync_fails_names_nothing_durable() {
         direct_ingest: false,
         seal_bytes: 1 << 20,
         l0_trigger: 1000,
-        ..Options::default()
+        // A store of files: the pending shape, which one_file refuses.
+        ..common::files(base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let mut model: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
@@ -10871,7 +11472,8 @@ fn an_open_adopts_a_pending_segment_whose_durable_index_a_power_cut_took() {
         direct_ingest: false,
         seal_bytes: 1 << 20,
         l0_trigger: 1000,
-        ..Options::default()
+        // A store of files: the pending shape, which one_file refuses.
+        ..common::files(base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let mut model: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
@@ -10992,6 +11594,8 @@ fn osl_changed(found: &BTreeMap<String, Vec<u8>>, d: &Path) -> Vec<String> {
 }
 
 fn a_torn_publish_over_an_owed_slot(tag: &str, base: Options) {
+    // A store of files: it forges slots over the segments' files.
+    let base = common::files(base);
     let opts = os_opts(&base);
     let (d, mut db, mut model, t) = os_start(&format!("osl-torn-{tag}"), &opts);
     for r in 1..=6u32 {
@@ -11349,7 +11953,7 @@ fn osl_skipped(
 
 #[test]
 fn a_torn_publish_over_an_owed_slot_survives_a_power_cut_after_the_reopen() {
-    a_torn_publish_over_an_owed_slot("plain", Options::default());
+    a_torn_publish_over_an_owed_slot("plain", base());
 }
 
 #[cfg(target_os = "linux")]
@@ -11373,6 +11977,8 @@ fn osl_one_slot_file(d: &Path) {
 /// where the open refuses: the directory is left as the open found it,
 /// the file still absent. An open that answers Ok makes it.
 fn an_absent_other_slot(tag: &str, base: Options) {
+    // A store of files: it removes a slot's file, which a store in one file refuses to open without.
+    let base = common::files(base);
     let slots = os_opts(&base);
     let d = dir(&format!("osl-absent-{tag}"));
     let mut db = Db::create(&d, slots.clone()).unwrap();
@@ -11425,7 +12031,7 @@ fn an_absent_other_slot(tag: &str, base: Options) {
 
 #[test]
 fn an_open_makes_no_slot_file_it_does_not_find() {
-    an_absent_other_slot("plain", Options::default());
+    an_absent_other_slot("plain", base());
 }
 
 #[cfg(target_os = "linux")]
@@ -11512,7 +12118,7 @@ fn a_crossing_slots_open(tag: &str, base: Options) {
 
 #[test]
 fn a_crossing_slots_open_fsyncs_the_directory_around_the_slot_file_it_makes() {
-    a_crossing_slots_open("plain", Options::default());
+    a_crossing_slots_open("plain", base());
 }
 
 #[cfg(target_os = "linux")]
@@ -11759,7 +12365,7 @@ fn a_runs_due_commit_syncs_the_log_frames_of_a_table_frozen_before_it() {
 
 #[test]
 fn a_runs_due_commit_syncs_a_log_file_a_rotation_left_loose_before_it() {
-    a_due_commit_beside_a_log_that_owes("loose", Options::default(), LogOwes::Loose, false);
+    a_due_commit_beside_a_log_that_owes("loose", base(), LogOwes::Loose, false);
 }
 
 #[test]
@@ -11773,7 +12379,7 @@ fn a_runs_commit_under_always_after_a_reopen_syncs_the_replayed_log_first() {
 /// answers the failure and nothing of the run is on the device.
 #[test]
 fn a_runs_due_commit_whose_log_sync_fails_leaves_the_run_unsynced() {
-    a_due_commit_beside_a_log_that_owes("fail", Options::default(), LogOwes::Frames, true);
+    a_due_commit_beside_a_log_that_owes("fail", base(), LogOwes::Frames, true);
 }
 
 /// A run opened over a log that owes nothing -- synced before the run
@@ -11788,11 +12394,11 @@ fn a_runs_due_commit_over_a_log_that_owes_nothing_syncs_no_log() {
         ("everyn-synced-after", SyncPolicy::EveryN(5), true),
     ] {
         let d = dir(&format!("dur-duelog-clean-{p}"));
-        let opts = sr_opts(sync, Options::default());
+        let opts = sr_opts(sync, base());
         let mut db = Db::create(&d, opts).unwrap();
         // A table of the log first, synced by a `sync` before the run
         // opens, or with `after` by one once it has.
-        let big = vec![b'x'; Options::default().inline_bytes + 1];
+        let big = vec![b'x'; base().inline_bytes + 1];
         for k in 0..50u32 {
             db.append(&dl_key(0, k), &big);
         }
@@ -11930,7 +12536,7 @@ fn a_runs_commits_its_helper_synced_before_a_due_one_outlive_older_log_frames_un
             write_piece: 4096,
             ..SegmentOptions::default()
         },
-        ..sr_opts(SyncPolicy::EveryN(every), Options::default())
+        ..sr_opts(SyncPolicy::EveryN(every), base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     db.trace_wal_syncs(true);
@@ -12049,7 +12655,7 @@ fn a_runs_due_commit_whose_log_sync_could_not_open_a_loose_file_syncs_it_at_the_
         sync,
         seal_rotates_wal: false,
         seal_bytes: 64 << 10,
-        ..sr_opts(SyncPolicy::Always, Options::default())
+        ..sr_opts(SyncPolicy::Always, base())
     };
     let val = "x".repeat(100);
     let put_until_rotated = |db: &mut Db| {
@@ -12321,7 +12927,7 @@ fn a_runs_owed_batch_written_again_by_a_commit_of_nothing_syncs_the_log_first() 
 
 #[test]
 fn a_runs_owed_batch_written_again_by_a_sync_syncs_the_log_first() {
-    a_run_written_again_beside_a_log_that_owes("sync", Options::default(), DlAgain::Sync, false);
+    a_run_written_again_beside_a_log_that_owes("sync", base(), DlAgain::Sync, false);
 }
 
 /// The log's sync comes before the run's there too: where it fails, the
@@ -12333,7 +12939,7 @@ fn a_runs_owed_batch_written_again_whose_log_sync_fails_leaves_the_run_unsynced(
         ("fail-commit", DlAgain::Commit),
         ("fail-sync", DlAgain::Sync),
     ] {
-        a_run_written_again_beside_a_log_that_owes(tag, Options::default(), how, true);
+        a_run_written_again_beside_a_log_that_owes(tag, base(), how, true);
     }
 }
 
@@ -12341,7 +12947,7 @@ fn a_runs_owed_batch_written_again_whose_log_sync_fails_leaves_the_run_unsynced(
 /// table's frames no sync covered and that table's seal held between its
 /// phases (`hold_seal_durable`), so no manifest names its segment: the
 /// flush that closes the run syncs the run's records on the writer's
-/// thread (`Options::close_presync`) and the run's seal job would sync the
+/// thread and the run's seal job would sync the
 /// whole file on its own, neither ordered behind the log. A power cut that
 /// keeps what the presync covered -- the records on the file when the run
 /// closed -- and the log as its own syncs left it loses the log's older
@@ -12359,7 +12965,7 @@ fn a_runs_commits_its_close_synced_before_a_due_one_outlive_older_log_frames() {
             write_piece: 4096,
             ..SegmentOptions::default()
         },
-        ..sr_opts(SyncPolicy::EveryN(10), Options::default())
+        ..sr_opts(SyncPolicy::EveryN(10), base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     db.trace_wal_syncs(true);
@@ -12477,7 +13083,7 @@ fn a_runs_owed_batch_written_again_over_a_log_a_sync_paid_syncs_no_log() {
             write_piece: 4096,
             ..SegmentOptions::default()
         },
-        ..sr_opts(SyncPolicy::EveryN(5), Options::default())
+        ..sr_opts(SyncPolicy::EveryN(5), base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     db.trace_wal_syncs(true);
@@ -12594,7 +13200,7 @@ fn dl_reopened_loose(d: &Path) -> (Db, Options, Traced, Vec<Vec<u8>>) {
         sync,
         seal_rotates_wal: false,
         seal_bytes: 64 << 10,
-        ..sr_opts(SyncPolicy::Always, Options::default())
+        ..sr_opts(SyncPolicy::Always, base())
     };
     let val = "x".repeat(100);
     let mut db = Db::create(&made(d), shape(buffered().sync)).unwrap();
@@ -12729,7 +13335,7 @@ fn a_runs_owed_batch_written_again_whose_log_sync_could_not_open_a_loose_file_sy
             write_piece: 4096,
             ..SegmentOptions::default()
         },
-        ..sr_opts(SyncPolicy::Always, Options::default())
+        ..sr_opts(SyncPolicy::Always, base())
     };
     let val = "x".repeat(100);
     let put_until_rotated = |db: &mut Db| {
@@ -12860,7 +13466,7 @@ fn a_runs_due_commit_after_a_run_closed_into_a_held_seal_outlives_that_runs_comm
             write_piece: 4096,
             ..SegmentOptions::default()
         },
-        ..sr_opts(SyncPolicy::EveryN(5), Options::default())
+        ..sr_opts(SyncPolicy::EveryN(5), base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     db.sync().unwrap();
@@ -13031,7 +13637,7 @@ fn wait_count_fault(f: &HelperFault, what: &str) {
 
 #[test]
 fn a_run_commit_beside_a_helper_sync_that_met_an_error_answers_it() {
-    a_run_commit_beside_a_helper_sync_that_met_an_error("plain", Options::default());
+    a_run_commit_beside_a_helper_sync_that_met_an_error("plain", base());
 }
 
 /// Under a cipher the run's file is a memory file, which has no writeback
@@ -13206,12 +13812,24 @@ fn a_sync_failed_by_a_test_beside_a_helper_seam_answers_the_failure() {
             SegmentWriter::create(&d.join(format!("run-{helper_failed}.sup")), &opts).unwrap();
         w.set_inline_max(256);
         w.set_marks(true);
-        for k in 0..100u32 {
+        // Records the mark leaves below the helper's stride: the helper
+        // syncs once the file is `sync_ahead` past what is synced, and a
+        // hundred of them marked left it at 16384 bytes, the stride
+        // itself, so a helper that looked before the count below took a
+        // sync, failed it where armed, and the count read 1.
+        for k in 0..50u32 {
             w.begin(&hkey(k)).unwrap();
             w.value(&hval(k));
             w.end_with(false).unwrap();
         }
         w.mark().unwrap();
+        let on_file = std::fs::metadata(d.join(format!("run-{helper_failed}.sup")))
+            .unwrap()
+            .len();
+        assert!(
+            on_file < opts.sync_ahead,
+            "the premise: the marked file, {on_file} bytes, is below the helper's stride"
+        );
         assert_eq!(fault.failed(), 0, "no helper runs below its stride");
         w.fail_next_sync();
         assert!(
@@ -13227,7 +13845,7 @@ fn a_sync_failed_by_a_test_beside_a_helper_seam_answers_the_failure() {
             helper_fault: Some(fault.clone()),
             ..Default::default()
         },
-        ..Options::default()
+        ..base()
     };
     let st = d.join("store");
     let mut db = Db::create(&st, opts).unwrap();
@@ -13549,7 +14167,7 @@ fn a_seal_whose_helper_sync_failed_is_named_by_no_manifest() {
             helper_fault: Some(fault.clone()),
             ..Default::default()
         },
-        ..Options::default()
+        ..base()
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let mut model = SsModel::new();
@@ -13609,11 +14227,15 @@ fn a_merge_whose_helper_sync_failed_lands_nothing() {
             helper_fault: Some(fault.clone()),
             ..Default::default()
         },
-        ..Options::default()
+        ..base()
     };
     let mut model = SsModel::new();
     let armed = fault.clone();
-    let (mut db, opts) = ss_store_with_a_merge_due(&d, base, &mut model, move |_| armed.arm(true));
+    let (mut db, opts) = ss_store_with_a_merge_due(&d, base, &mut model, move |db| {
+        armed.arm(true);
+        db.hold_merge_landing(true)
+    });
+    db.hold_merge_landing(false);
     wait_for("the merge's end", || !db.in_flight().1);
     assert!(fault.failed() >= 1, "the merge's helper met its failure");
     let e = ss_commit_answer(&mut db);
@@ -13668,7 +14290,7 @@ fn do_drain_lands_its_run(tag: &str, inline: bool, strict: bool, presync: bool) 
         publish_in_background: !inline,
         drain_answers_readable: !strict,
         close_readable_inline: !presync,
-        ..Options::default()
+        ..base()
     };
     let early = !inline && !strict && !presync;
     let mut db = Db::create(&d, opts).unwrap();
@@ -13778,7 +14400,7 @@ fn ps_opts() -> Options {
             write_piece: 4096,
             ..Default::default()
         },
-        ..Options::default()
+        ..base()
     }
 }
 
@@ -14173,7 +14795,7 @@ fn an_open_reads_each_slot_once(tag: &str, base: Options) {
 
 #[test]
 fn an_open_opens_each_slot_file_once() {
-    an_open_reads_each_slot_once("plain", Options::default());
+    an_open_reads_each_slot_once("plain", base());
 }
 
 #[cfg(target_os = "linux")]
@@ -14217,7 +14839,7 @@ fn an_open_looks_for_named_segments(tag: &str, base: Options, one_by_one: bool) 
 
 #[test]
 fn a_plain_open_finds_its_named_segments_in_its_listing() {
-    an_open_looks_for_named_segments("plain", Options::default(), false);
+    an_open_looks_for_named_segments("plain", base(), false);
 }
 
 /// Under a cipher the listing is of the store's own names, which the slot
@@ -14260,7 +14882,8 @@ fn an_open_after_a_crash_reads_only_the_segments_over_an_unnamed_segments_keys()
         flush_schedules: true,
         seal_bytes: 1 << 20,
         l0_trigger: 1000,
-        ..Options::default()
+        // A store of files: it lists the merge's unnamed outputs.
+        ..common::files(base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let mut model: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
@@ -14345,7 +14968,7 @@ fn an_open_that_refuses_an_unnamed_segment_replays_no_log_first() {
         partition_on_flush: true,
         flush_schedules: true,
         drain_names_partition: true,
-        ..Options::default()
+        ..base()
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     for k in 0..2000u32 {
@@ -14390,7 +15013,8 @@ fn an_open_after_a_crash_holds_an_unnamed_segments_keys_to_pieces_without_fences
     let opts = Options {
         partition_on_flush: false,
         l0_trigger: 3,
-        ..Options::default()
+        // A store of files: it lists the merge's unnamed outputs.
+        ..common::files(base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let mut model: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
@@ -14463,7 +15087,8 @@ fn an_open_after_a_crash_reads_no_piece_whose_fences_leave_an_unnamed_segments_k
         flush_schedules: true,
         seal_bytes: 1 << 20,
         l0_trigger: 2,
-        ..Options::default()
+        // A store of files: it lists the merge's unnamed outputs.
+        ..common::files(base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let mut model: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
@@ -14582,7 +15207,8 @@ fn an_open_after_a_crash_holds_an_unnamed_segments_key_at_its_ranges_lower_fence
         flush_schedules: true,
         seal_bytes: 1 << 20,
         l0_trigger: 1000,
-        ..Options::default()
+        // A store of files: it lists the merge's unnamed outputs.
+        ..common::files(base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let mut model: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
@@ -14767,7 +15393,8 @@ fn a_fallback_past_a_slot_whose_log_retired_is_refused() {
         // A retired log removed, not kept as the next file's: a recycled
         // one holds its last life's frames behind a new header.
         recycle_wal: false,
-        ..Options::default()
+        // A store of files: it reads which files the older slot names.
+        ..common::files(base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let mut model: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
@@ -14826,9 +15453,8 @@ fn a_fallback_past_a_slot_whose_log_retired_is_refused() {
 fn a_paused_segment_work_lands_nothing_until_it_goes_on() {
     let d = dir("dur-tidy-pause");
     let mut model = SsModel::new();
-    let (db, _) = ss_store_with_a_merge_due(&d, Options::default(), &mut model, |db| {
-        db.hold_merge_landing(true)
-    });
+    let (db, _) =
+        ss_store_with_a_merge_due(&d, base(), &mut model, |db| db.hold_merge_landing(true));
     wait_for("the merge at its landing hold", || {
         db.merge_waits_at_landing()
     });
@@ -14849,8 +15475,10 @@ fn a_paused_segment_work_lands_nothing_until_it_goes_on() {
         assert!(slots() == before, "a slot was written under the pause");
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
+    // By the store's names, a store in one file's among them.
+    let now = common::store_names(&d);
     assert!(
-        segs.iter().all(|n| d.join(n).exists()),
+        segs.iter().all(|n| now.contains(n)),
         "an input was removed under the pause"
     );
     drop(paused);
@@ -14871,8 +15499,8 @@ fn the_call_record_holds_the_directory_asked_for_until_it_is_let_go() {
     let d = dir("dur-tidy-trace");
     let other = dir("dur-tidy-trace-other");
     assert!(Db::trace_dir_io(&d, true).is_empty(), "a fresh record");
-    let db = Db::create(&d, Options::default()).unwrap();
-    let db2 = Db::create(&other, Options::default()).unwrap();
+    let db = Db::create(&d, base()).unwrap();
+    let db2 = Db::create(&other, base()).unwrap();
     drop(db2);
     let rec = Db::trace_dir_io(&d, true);
     assert!(
@@ -14906,9 +15534,8 @@ fn a_pause_asked_inside_a_landing_returns_after_it() {
     use std::sync::Arc;
     let d = dir("dur-tidy-pause-inside");
     let mut model = SsModel::new();
-    let (db, _) = ss_store_with_a_merge_due(&d, Options::default(), &mut model, |db| {
-        db.hold_merge_landing(true)
-    });
+    let (db, _) =
+        ss_store_with_a_merge_due(&d, base(), &mut model, |db| db.hold_merge_landing(true));
     wait_for("the merge at its landing hold", || {
         db.merge_waits_at_landing()
     });
@@ -14950,4 +15577,285 @@ fn a_pause_asked_inside_a_landing_returns_after_it() {
     db.watch_slot_writes(None);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// What a store opened at the end of `forty_batches` holds: the keys of
+/// the first `n` batches, and none after.
+#[cfg(target_os = "linux")]
+fn holds_the_first(db: &Db, n: u32, what: &str) {
+    for i in 0..40u32 {
+        let k = format!("k{i:04}");
+        let got = read_vec(db, k.as_bytes());
+        assert_eq!(got.len(), usize::from(i < n), "{what}: {k}");
+    }
+}
+
+/// Under a cipher, with a seal behind the first twenty batches -- the log
+/// not rotated by it, so its covered records stand before the rest -- a
+/// changed byte in a covered record ended the walk there, and the open
+/// dropped the twenty acknowledged batches after the seal. What failed held
+/// only sequences below those of the record of this file's behind it,
+/// which begins below what the seal covers: nothing the open applies, so
+/// the walk goes on past it and reads all forty. A byte changed past the
+/// seal is a record the open would apply: the walk ends there, as at a
+/// torn write.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sealed_log_with_a_covered_record_changed_reads_past_it() {
+    let d = dir("dur-sealed-covered");
+    let opts = Options {
+        direct_ingest: false,
+        seal_rotates_wal: false,
+        ..under_cipher()
+    };
+    let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+    for i in 0..40u32 {
+        put_commit(&mut db, &format!("k{i:04}"), &"v".repeat(100)).unwrap();
+        if i == 19 {
+            db.flush().unwrap();
+            db.settle().unwrap();
+        }
+    }
+    let wal = live_wal_name(&db);
+    assert_eq!(
+        wal_names(&d.with_extension("made")).len(),
+        1,
+        "premise: one log, the seal behind its frames"
+    );
+    killed(db, &d);
+    let log = d.join(&wal);
+    let pristine = std::fs::read(&log).unwrap();
+    // The sealed header, then forty records of one batch each.
+    let (head, record) = (76, 4 + 12 + 167 + 16);
+    assert_eq!(
+        pristine.len(),
+        head + 40 * record,
+        "premise: the records' size"
+    );
+    // A byte of the sixth record's ciphertext: covered by the seal.
+    let mut bytes = pristine.clone();
+    bytes[head + 5 * record + 40] ^= 1;
+    std::fs::write(&log, &bytes).unwrap();
+    let db = Db::open(&d, opts.clone()).expect("a sealed log read past a covered record");
+    holds_the_first(&db, 40, "all forty, past the changed record");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    // A byte of the thirtieth's: past the seal.
+    let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+    for i in 0..40u32 {
+        put_commit(&mut db, &format!("k{i:04}"), &"v".repeat(100)).unwrap();
+        if i == 19 {
+            db.flush().unwrap();
+            db.settle().unwrap();
+        }
+    }
+    let wal = live_wal_name(&db);
+    killed(db, &d);
+    let log = d.join(&wal);
+    let mut bytes = std::fs::read(&log).unwrap();
+    bytes[head + 29 * record + 40] ^= 1;
+    std::fs::write(&log, &bytes).unwrap();
+    let db = Db::open(&d, opts.clone()).expect("a sealed log reads to the batch before");
+    holds_the_first(&db, 29, "to the changed record");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The seed a log file's CRCs are seeded with: splitmix64's finalizer of
+/// the file's id, which anyone who can guess the id can compute.
+fn file_seed(id: u64) -> u32 {
+    let mut z = id.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (z ^ (z >> 31)) as u32
+}
+
+/// A commit frame of sequence `seq` whose own CRC verifies under `seed`,
+/// its batch CRC `batch`: length, CRC, sequence, kind 2, batch CRC.
+fn forged_commit(seq: u64, batch: u32, seed: u32) -> Vec<u8> {
+    let mut body = seq.to_le_bytes().to_vec();
+    body.push(2);
+    body.extend_from_slice(&batch.to_le_bytes());
+    let mut f = 13u32.to_le_bytes().to_vec();
+    f.extend_from_slice(&(common::crc32c_from(0, &body) ^ seed).to_le_bytes());
+    f.extend_from_slice(&body);
+    f
+}
+
+/// Forty-two bytes a caller can put in a value that read, under the seed
+/// of the file `id`, as a whole batch of that file's:
+/// a commit frame, and an empty batch closed by a second whose batch CRC
+/// is the empty input's under the seed.
+fn forged_batch(id: u64) -> Vec<u8> {
+    let seed = file_seed(id);
+    let mut b = forged_commit(1 << 62, 0, seed);
+    b.extend_from_slice(&forged_commit((1 << 62) + 1, seed, seed));
+    b
+}
+
+fn file_id(wal: &str) -> u64 {
+    wal.strip_prefix("wal-").unwrap().parse().unwrap()
+}
+
+/// A value can hold bytes that read, under the file's seed, as a whole
+/// batch of the file's own (`forged_batch`): an open never refuses a store
+/// over them. Under `Always`, a commit whose value holds them, cut short
+/// by a kill mid-write -- never acknowledged -- reads as a torn tail: the
+/// open reads the log to the three commits before (the second review of
+/// the scan past a torn tail, item 1 (a), where that scan refused it).
+#[test]
+fn a_value_that_holds_a_forged_batch_in_a_torn_commit_does_not_refuse_the_store() {
+    let d = dir("dur-forged-torn");
+    let opts = Options {
+        direct_ingest: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+    for k in ["a", "b", "c"] {
+        put_commit(&mut db, k, "small").unwrap();
+    }
+    let wal = live_wal_name(&db);
+    let forged = forged_batch(file_id(&wal));
+    let mut value = vec![b'v'; 100];
+    value.extend_from_slice(&forged);
+    value.resize(8192, b'w');
+    db.put(b"d", &value);
+    db.commit().unwrap();
+    killed(db, &d);
+    let log = d.join(&wal);
+    let mut bytes = std::fs::read(&log).unwrap();
+    let at = bytes
+        .windows(forged.len())
+        .position(|w| w == forged)
+        .expect("premise: the forged bytes in the log");
+    bytes.truncate(at + forged.len() + 100);
+    std::fs::write(&log, &bytes).unwrap();
+    let db = Db::open(&d, opts).expect("a torn commit's value refused the store");
+    for k in ["a", "b", "c"] {
+        reads(&db, k, "small", "the three before");
+    }
+    assert!(read_vec(&db, b"d").is_empty(), "the torn commit");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Under the default options (`Always`, `recycle_wal`, `seal_rotates_wal`
+/// off), a value of a recycled file's last life holding a batch forged for
+/// the id the file is recycled under stands behind the live file's tail:
+/// the store, closed cleanly, opens whole, and again (item 1 (b) of that
+/// review).
+#[test]
+fn a_last_lifes_value_that_holds_a_forged_batch_does_not_refuse_a_store_closed_cleanly() {
+    let d = dir("dur-forged-recycled");
+    let opts = Options {
+        direct_ingest: false,
+        seal_bytes: 64 << 10,
+        seal_max_pct: 0,
+        ..Options::default()
+    };
+    let mut value = Vec::new();
+    for id in 0..48 {
+        value.extend_from_slice(&forged_batch(id));
+    }
+    value.resize(2400, b'x');
+    let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+    let mut i = 0u32;
+    while db.seal_waits().wal_rotations < 6 {
+        db.put(format!("r{i:07}").as_bytes(), &value);
+        db.commit().unwrap();
+        i += 1;
+        assert!(i < 100_000, "the log never rotated");
+    }
+    // On until the live file is a recycled one with its last life's
+    // values behind its own frames.
+    let made = d.with_extension("made");
+    loop {
+        db.put(format!("r{i:07}").as_bytes(), &value);
+        db.commit().unwrap();
+        i += 1;
+        let (live, _, written) = db.wal_durable();
+        let file = std::fs::read(made.join(live.file_name().unwrap())).unwrap_or_default();
+        let id = file_id(live.file_name().unwrap().to_str().unwrap());
+        let forged = forged_batch(id);
+        if file.len() as u64 > written
+            && file[written as usize..]
+                .windows(forged.len())
+                .any(|w| w == forged)
+        {
+            break;
+        }
+        assert!(i < 6_000, "the live file never was a recycled one");
+    }
+    drop(db);
+    std::fs::rename(&made, &d).unwrap();
+    let db = Db::open(&d, opts.clone()).expect("a store closed cleanly refused");
+    assert_eq!(
+        read_vec(&db, format!("r{:07}", i - 1).as_bytes()),
+        vec![value.clone()],
+        "the last commit"
+    );
+    drop(db);
+    let db = Db::open(&d, opts).expect("and at the next open");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Forty anchors forged in a value, each a commit frame with a record frame
+/// behind it whose length runs to one common forged commit frame, in a
+/// torn last batch: the open reads the log to the commits before, under
+/// `Always` and `EveryN` alike (item 1 (c) of that review, where the scan
+/// past the tail spent its budget and refused).
+#[test]
+fn forged_anchors_in_a_torn_value_do_not_refuse_the_store() {
+    for (tag, sync) in [
+        ("always", SyncPolicy::Always),
+        ("every", SyncPolicy::EveryN(u32::MAX)),
+    ] {
+        let d = dir(&format!("dur-forged-budget-{tag}"));
+        let opts = Options {
+            direct_ingest: false,
+            sync,
+            ..Options::default()
+        };
+        let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+        for k in ["a", "b", "c"] {
+            put_commit(&mut db, k, "small").unwrap();
+        }
+        let wal = live_wal_name(&db);
+        let seed = file_seed(file_id(&wal));
+        let len = 256 << 10;
+        let common_at = len - 64;
+        let mut value = vec![b'z'; len];
+        for n in 0..40usize {
+            let a = n * 64;
+            let anchor = forged_commit((1 << 62) + n as u64, 0, seed);
+            value[a..a + 21].copy_from_slice(&anchor);
+            let r = a + 21;
+            let frame = (common_at - r - 8) as u32;
+            value[r..r + 4].copy_from_slice(&frame.to_le_bytes());
+            value[r + 4..r + 8].fill(0);
+            value[r + 16] = 0;
+        }
+        value[common_at..common_at + 21].copy_from_slice(&forged_commit(1 << 63, 0, seed));
+        db.put(b"d", &value);
+        db.commit().unwrap();
+        db.sync().unwrap();
+        killed(db, &d);
+        let log = d.join(&wal);
+        let mut bytes = std::fs::read(&log).unwrap();
+        let tail = forged_commit(1 << 63, 0, seed);
+        let at = bytes
+            .windows(tail.len())
+            .position(|w| w == tail)
+            .expect("premise: the common commit frame in the log");
+        bytes.truncate(at + tail.len() + 16);
+        std::fs::write(&log, &bytes).unwrap();
+        let db = Db::open(&d, opts).unwrap_or_else(|e| panic!("{tag}: refused: {e}"));
+        for k in ["a", "b", "c"] {
+            reads(&db, k, "small", tag);
+        }
+        assert!(read_vec(&db, b"d").is_empty(), "{tag}: the torn commit");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

@@ -1865,6 +1865,90 @@ fn a_frozen_tables_sixteen_byte_key_is_read_beside_an_open_run() {
     }
 }
 
+/// A damaged key index fails the open: a byte flipped anywhere in a named
+/// segment's key section -- here at a spread of places through it -- and
+/// the store is refused, in words that name the segment, with every file of
+/// its directory as it was found; put back, the store opens as itself. The
+/// section is verified against its checksum row at every open of a store
+/// in the clear (`Blob::open_with`), and nothing else stands in for it: an
+/// ordered index or a form file is rebuilt, a key section is not.
+#[test]
+fn a_flipped_byte_in_a_named_segments_key_section_refuses_the_open() {
+    let d = dir("key-section-damaged");
+    // A store of files: the test cuts a segment by its name.
+    let opts = common::files(common::options());
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let mut model = BTreeMap::new();
+    for k in 0..3000u32 {
+        let key = format!("key-{k:06}").into_bytes();
+        let v = format!("v{k}").into_bytes();
+        db.put(&key, &v);
+        model.insert(key, v);
+        if k % 500 == 499 {
+            db.commit().unwrap();
+        }
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.close().unwrap();
+    let seg = common::seg_names(&d)
+        .into_iter()
+        .max_by_key(|n| std::fs::metadata(d.join(n)).unwrap().len())
+        .expect("a named segment");
+    let path = d.join(&seg);
+    let clean = std::fs::read(&path).unwrap();
+    let (off, len) = {
+        let b = supdb::Blob::open(supdb::bytes::VecBytes(clean.clone())).unwrap();
+        assert!(b.index_checksummed(), "the premise: a checksum row");
+        (b.index_offset() as usize, b.index_bytes())
+    };
+    let files = || {
+        let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .map(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                let b = std::fs::read(e.path()).unwrap_or_default();
+                (n, b)
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    let mut tried = 0;
+    for at in (off..off + len).step_by((len / 13).max(1)) {
+        let mut bytes = clean.clone();
+        bytes[at] ^= 0x10;
+        std::fs::write(&path, &bytes).unwrap();
+        let before = files();
+        let e = Db::open(&d, opts.clone())
+            .err()
+            .unwrap_or_else(|| panic!("a flip at {} of the key section opened", at - off));
+        assert!(
+            e.to_string().contains(&seg),
+            "the refusal names the damaged segment {seg}: {e}"
+        );
+        assert!(files() == before, "a refused open changed the directory");
+        tried += 1;
+    }
+    assert!(tried >= 10, "the flips tried: {tried}");
+    std::fs::write(&path, &clean).unwrap();
+    let db = Db::open(&d, opts).unwrap();
+    let mut got = BTreeMap::new();
+    db.scan(
+        b"",
+        usize::MAX,
+        kv(&mut |k, v| {
+            got.insert(k.to_vec(), v.to_vec());
+        }),
+    )
+    .unwrap();
+    assert_eq!(got, model, "put back, the store opens as itself");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Every live segment has an ordered index, and one the open finds
 /// missing, damaged or describing another segment is rebuilt from the
 /// segment's keys, byte for byte, and counted.
@@ -3262,7 +3346,7 @@ fn readers_on_threads_keep_answering_through_the_ordered_index() {
 }
 
 /// A streamed run whose arena's blocks are recycled once the file holds
-/// them (`Options::direct_recycle`): a handle reads every committed key
+/// them: a handle reads every committed key
 /// through the run's mapping where its block is gone and through the
 /// arena where it is not, on its own thread while the writer commits and
 /// recycles, the writer's own reads the same, and the blocks do go -- the
@@ -7103,10 +7187,23 @@ fn fold_model_with(block_cache: bool, hot_copy: bool) {
     m.append(&mut db, &key(30), "f");
     m.append(&mut db, &key(33), "f");
     db.commit().unwrap();
+    // The seal's landing held until the settle below: every phase up to
+    // it reads with the frozen table standing, which the segment work,
+    // on a thread of its own, would otherwise land as soon as the seal
+    // finished -- in one file, within the first check.
+    let standing = |db: &Db, at: &str| {
+        assert_eq!(
+            (db.frozen_tables(), db.in_flight().0),
+            (1, true),
+            "{at}: the held seal's frozen table stands"
+        );
+    };
+    db.hold_seal_landing(true);
     db.seal().unwrap();
-    assert!(db.in_flight().0);
+    standing(&db, "the seal");
     m.check(&db, "frozen over the partitions, snapshot built");
     held(&db, 0);
+    standing(&db, "frozen over the partitions, snapshot built");
     // Live writes to frozen keys, each creating a live entry.
     m.delete(&mut db, &key(300));
     m.append(&mut db, &key(303), "l");
@@ -7116,6 +7213,7 @@ fn fold_model_with(block_cache: bool, hot_copy: bool) {
     m.append(&mut db, &key(603), "l");
     m.check(&db, "live over frozen, through the side list");
     held(&db, 0);
+    standing(&db, "live over frozen, through the side list");
     // More keys than the side list may hold before a scan rebuilds the
     // snapshot: the rebuild happens with the tables standing, and the
     // writes after are filed under blocks whose bounds were walked again.
@@ -7127,6 +7225,7 @@ fn fold_model_with(block_cache: bool, hot_copy: bool) {
     }
     m.check(&db, "a burst that rebuilds the snapshot under the tables");
     held(&db, 0);
+    standing(&db, "a burst that rebuilds the snapshot under the tables");
     // With the forms holding the pieces' fold alone, a block dense with
     // memtable keys overlays the snapshot and is not held wide.
     assert!(
@@ -7140,6 +7239,7 @@ fn fold_model_with(block_cache: bool, hot_copy: bool) {
     }
     m.check(&db, "a burst the wide blocks file");
     held(&db, 0);
+    standing(&db, "a burst the wide blocks file");
     // Still under the rebuild threshold, and past the count the memtable
     // holds before it rehashes: every filed key's slot is renumbered,
     // in the wide blocks' orders and in the snapshot's side runs, and
@@ -7149,6 +7249,7 @@ fn fold_model_with(block_cache: bool, hot_copy: bool) {
     }
     m.check(&db, "a burst that rehashes under the filed keys");
     held(&db, 0);
+    standing(&db, "a burst that rehashes under the filed keys");
     // Past the snapshot's count: the rebuild happens with wide blocks
     // standing that hold filed keys, whose order names slots the new
     // snapshot holds.
@@ -7157,6 +7258,7 @@ fn fold_model_with(block_cache: bool, hot_copy: bool) {
     }
     m.check(&db, "a burst that rebuilds the snapshot under wide blocks");
     held(&db, 0);
+    standing(&db, "a burst that rebuilds the snapshot under wide blocks");
     // Keys filed into wide blocks after that rebuild: a wide block kept
     // across it would count them against the order it made before.
     for k in 10600..10640 {
@@ -7165,6 +7267,7 @@ fn fold_model_with(block_cache: bool, hot_copy: bool) {
     m.delete(&mut db, &burst(7));
     m.check(&db, "keys filed into wide blocks after the rebuild");
     held(&db, 0);
+    standing(&db, "keys filed into wide blocks after the rebuild");
     assert!(
         !block_cache || hot_copy || db.block_cache_wide() > 0,
         "the wide blocks stand after the rebuild"
@@ -7179,6 +7282,8 @@ fn fold_model_with(block_cache: bool, hot_copy: bool) {
     m.append(&mut db, "key-00151y", "between-after-rebuild");
     m.check(&db, "writes filed after the rebuild");
     held(&db, 0);
+    standing(&db, "writes filed after the rebuild");
+    db.hold_seal_landing(false);
     db.settle().unwrap();
     m.check(&db, "pieces and live");
     held(&db, 0);
@@ -8445,8 +8550,16 @@ fn a_read_consults_the_pieces_over_its_range() {
     assert_eq!(db.levels(), (parts, 2 * parts));
     assert!(db.pieces_aligned());
     write(&mut db, "f");
+    // The seal's landing held while the reads count the frozen table
+    // among their sources: the segment work, on a thread of its own,
+    // lands a finished seal itself.
+    db.hold_seal_landing(true);
     db.seal().unwrap();
-    assert!(db.in_flight().0);
+    assert_eq!(
+        (db.frozen_tables(), db.in_flight().0),
+        (1, true),
+        "the held seal's frozen table stands"
+    );
     for k in (0..600).step_by(3) {
         db.append(key(k).as_bytes(), val("l").as_bytes());
     }
@@ -8456,6 +8569,11 @@ fn a_read_consults_the_pieces_over_its_range() {
         assert_eq!(got, want(&all), "key {k} over aligned pieces");
         assert_eq!((n, c), (10, 10), "key {k}");
     }
+    assert_eq!(
+        (db.frozen_tables(), db.in_flight().0),
+        (1, true),
+        "the reads over aligned pieces: the held seal's frozen table stands"
+    );
     // Tombstones: live first, then sealed with the live values into a
     // third piece over every range, where a read of a deleted key finds
     // the tombstone and skips every source below it, and a read of its
@@ -8466,6 +8584,7 @@ fn a_read_consults_the_pieces_over_its_range() {
         let (got, n, c) = read(&db, k);
         assert!(got.is_empty() && n == 0 && c == 0, "key {k} deleted live");
     }
+    db.hold_seal_landing(false);
     db.seal().unwrap();
     db.settle().unwrap();
     assert!(db.pieces_aligned());
@@ -8519,12 +8638,25 @@ fn a_seal_drops_the_scan_snapshot_before_the_next_rehash() {
     }
     db.commit().unwrap();
     m.check(&db, "a snapshot over thousands of live keys");
+    // The seal's landing held while the inserts rehash the table it left:
+    // the segment work, on a thread of its own, lands a finished seal
+    // itself.
+    let standing = |db: &Db, at: &str| {
+        assert_eq!(
+            (db.frozen_tables(), db.in_flight().0),
+            (1, true),
+            "{at}: the held seal's frozen table stands"
+        );
+    };
+    db.hold_seal_landing(true);
     db.seal().unwrap();
-    assert!(db.in_flight().0);
+    standing(&db, "the seal");
     for k in 0..600 {
         m.append(&mut db, &format!("new-{k:05}"), "n");
     }
     m.check(&db, "inserts past a rehash of the memtable the seal made");
+    standing(&db, "inserts past a rehash of the memtable the seal made");
+    db.hold_seal_landing(false);
     db.settle().unwrap();
     m.check(&db, "the seal joined");
 }
@@ -10024,11 +10156,16 @@ fn a_seal_lands_while_the_writer_is_away() {
 
 /// A flush that does not partition leaves what promotion cannot make
 /// partitions -- pieces that overlap -- to a merge it starts in the
-/// background, and the writer publishes that merge at its first commit
-/// after it finishes. Before `flush_schedules` nothing ever did: the
-/// background waits for `l0_trigger` pieces, and a store of fewer stayed
-/// pieces, every scan on the merge path. Held against the same store with
-/// the option off, which is the check that the test reaches the path.
+/// background, which the segment work lands once it finishes where it
+/// has a thread of its own, and the writer at its first commit after it
+/// finishes where it has none. Before `flush_schedules` nothing ever did:
+/// the background waits for `l0_trigger` pieces, and a store of fewer
+/// stayed pieces, every scan on the merge path. Held against the same
+/// store with the option off, which is the check that the test reaches
+/// the path. The merge is held at its start until the flush's own shape
+/// is read: on its own thread the segment work lands a finished merge at
+/// its next look, without a commit, and a writer slow to read after the
+/// flush read a partition the merge had made.
 #[test]
 fn a_flush_that_does_not_partition_merges_the_rest_in_the_background() {
     let key = |k: u32| format!("key-{k:06}").into_bytes();
@@ -10043,8 +10180,10 @@ fn a_flush_that_does_not_partition_merges_the_rest_in_the_background() {
         x ^= x << 17;
         order.swap(i, (x % (i as u64 + 1)) as usize);
     }
-    for schedules in [false, true] {
-        let d = dir(&format!("flush-schedules-{schedules}"));
+    // The segment work on a thread of its own, which lands the merge,
+    // and inline, where the writer's commit does.
+    for (schedules, away) in [(false, true), (true, true), (true, false)] {
+        let d = dir(&format!("flush-schedules-{schedules}-{away}"));
         let mut db = Db::create(
             &d,
             Options {
@@ -10054,6 +10193,7 @@ fn a_flush_that_does_not_partition_merges_the_rest_in_the_background() {
                 // No merge of the seals' own: the pieces the flush leaves
                 // are the whole of what happens to the store.
                 l0_trigger: 100,
+                publish_in_background: away,
                 ..common::options()
             },
         )
@@ -10065,23 +10205,33 @@ fn a_flush_that_does_not_partition_merges_the_rest_in_the_background() {
             }
         }
         db.commit().unwrap();
+        assert_eq!(db.merges_in_flight(), 0, "no merge before the flush");
+        db.hold_merge_start(true);
         db.flush().unwrap();
         let (parts, pieces) = db.levels();
         assert_eq!(
             parts, 0,
-            "schedules {schedules}: nothing partitioned in the flush"
+            "schedules {schedules}, away {away}: nothing partitioned in the flush ({pieces} pieces, {} merges in flight, promotions {:?})",
+            db.merges_in_flight(),
+            db.promotions()
         );
         assert!(
             pieces >= 2,
-            "schedules {schedules}: overlapping pieces, which no promotion tiles: {pieces}"
+            "schedules {schedules}, away {away}: overlapping pieces, which no promotion tiles: {pieces}"
+        );
+        assert_eq!(
+            db.merges_in_flight(),
+            usize::from(schedules),
+            "schedules {schedules}, away {away}: the merge the flush started, held at its start"
         );
         for k in [0, 1234, keys - 1] {
             assert_eq!(
                 read_vec(&db, &key(k)),
                 vec![val(k)],
-                "schedules {schedules}"
+                "schedules {schedules}, away {away}"
             );
         }
+        db.hold_merge_start(false);
         let t = std::time::Instant::now();
         loop {
             db.commit().unwrap();
@@ -10096,7 +10246,7 @@ fn a_flush_that_does_not_partition_merges_the_rest_in_the_background() {
         if schedules {
             assert!(
                 parts >= 1 && pieces == 0,
-                "the merge the flush started was published at a commit: {parts} partitions, {pieces} pieces"
+                "away {away}: the merge the flush started was published: {parts} partitions, {pieces} pieces"
             );
         } else {
             assert_eq!(parts, 0, "without the option the store stays pieces");
@@ -12067,8 +12217,8 @@ fn carry_model_with(block_cache: bool) {
     db.hold_seal_landing(true);
     db.seal().unwrap();
     assert!(db.in_flight().0, "a seal in flight");
-    // The seal's own snapshot published before anything here makes one
-    // (`Options::seal_snapshot`), so the first snapshot below is that
+    // The seal's own snapshot published before anything here makes one,
+    // so the first snapshot below is that
     // one extended over the live keys, or sorted from nothing where the
     // seal has landed already -- one either way. Left to race, a
     // snapshot sorted before the seal's publish was switched for the
@@ -14117,7 +14267,10 @@ fn a_merge_that_finishes_while_a_seal_is_between_its_phases_lands_after_it() {
     db.flush().unwrap();
     assert_eq!(db.levels(), (1, 0), "one partition over every key");
     // Two pieces over keys the partition holds: the second's durable
-    // landing starts the merge of the range.
+    // landing starts the merge of the range, which is held before it
+    // returns until the third piece is published below: unheld, a merge of
+    // the partition could finish and land before the writer looked.
+    db.hold_merge_landing(true);
     for (tag, base) in [("a", 1000u32), ("b", 2000u32)] {
         for i in 0..10 {
             put(&mut db, &mut model, &key(base + i), tag);
@@ -14147,8 +14300,10 @@ fn a_merge_that_finishes_while_a_seal_is_between_its_phases_lands_after_it() {
         db.in_flight().1,
         "the merge landed before the third piece was published; the case was not reached"
     );
-    // The merge finishes under the hold, and the segment work finds it
-    // finished and leaves it: that look is what the counter counts.
+    // The merge let go inside the window: it finishes under the seal's
+    // hold, and the segment work finds it finished and leaves it, which
+    // is the look the counter counts.
+    db.hold_merge_landing(false);
     wait_for("a merge held for the seal", || {
         db.seal_waits().held_landings > 0
     });
@@ -15326,18 +15481,17 @@ fn a_write_after_a_handed_seal_takes_a_fresh_table_from_whichever_side_swapped()
         let d = dir("handed-tail-landing-first");
         let n = 14_000u32;
         let mut db = load_ordered_with_tail(&d, n);
+        assert_eq!(db.tail_swaps(), (0, 0), "no table replaced before the sync");
         db.sync().unwrap();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let readers = tail_readers(&db, n, &stop);
-        let t = std::time::Instant::now();
-        while db.unsealed_keys() > 0 {
-            assert!(
-                t.elapsed() < std::time::Duration::from_secs(20),
-                "the tail did not land"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        // Waited for by the count the replacing leaves: the landing
+        // publishes the state its fresh table is in and counts the swap
+        // after, so the store reads no unsealed key a moment before the
+        // count says who replaced the table.
+        wait_for("the handed table's replacing", || db.tail_swaps() != (0, 0));
         assert_eq!(db.tail_swaps(), (0, 1), "the landing replaced the table");
+        assert_eq!(db.unsealed_keys(), 0, "the tail landed");
         // Writes of every kind after: updates of loaded keys under the
         // readers, then -- the readers' model ends at `n` -- keys above
         // the store's greatest, which go direct again over the empty
@@ -15387,6 +15541,12 @@ fn a_write_after_a_handed_seal_takes_a_fresh_table_from_whichever_side_swapped()
         }
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let readers = tail_readers(&db, n, &stop);
+        // The handed table's landing held until the writer has written
+        // over it: the seal of sixty thousand keys is tens of
+        // milliseconds, which a writer slow to come back after its sync
+        // could lose, and the segment work, on a thread of its own, lands
+        // a finished seal itself.
+        db.hold_seal_landing(true);
         db.sync().unwrap();
         assert!(db.in_flight().0, "the tail's seal is in flight");
         db.put(&tail_key(3), &tail_val(2));
@@ -15401,6 +15561,8 @@ fn a_write_after_a_handed_seal_takes_a_fresh_table_from_whichever_side_swapped()
             db.put(&tail_key(k), &tail_val(2));
         }
         db.commit().unwrap();
+        assert!(db.in_flight().0, "the held seal is in flight");
+        db.hold_seal_landing(false);
         // Until the landing, the handed table is the frozen one and the
         // reads merge both; after it, the piece and the live table.
         let t = std::time::Instant::now();
@@ -16913,8 +17075,14 @@ fn an_open_cut_tail_handed_beside_a_seal_in_flight_is_promoted_on_its_keys() {
         db.commit().unwrap();
         // Counted out at its manifest, a seal is not in flight while its
         // landing's promotion still runs: the piece must be gone too.
+        // Nothing in flight read first and the levels after it: once no
+        // seal is in flight only this thread hands one, and a seal still
+        // promoting reads as a piece. Read the other way round, a seal
+        // that landed between the two readings left the levels one
+        // partition short of the store the hold was set on.
+        let quiet = !db.in_flight().0;
         let lv = db.levels();
-        if !held && lv.0 >= 2 && lv.1 == 0 && !db.in_flight().0 {
+        if !held && quiet && lv.0 >= 2 && lv.1 == 0 {
             parts = lv.0;
             db.hold_seal_landing(true);
             held = true;
@@ -17691,10 +17859,17 @@ fn a_commit_that_freezes_leaves_the_carry_to_the_upkeep_thread() {
 #[test]
 fn a_pending_manifest_is_the_store_only_once_its_segment_reads_back_whole() {
     // Torn or whole, with block checksums; and whole without them, which
-    // the open cannot tell from torn and so falls back from.
-    for (torn, checksums) in [(true, true), (false, true), (false, false)] {
-        let d = dir(&format!("manifest-pending-{torn}-{checksums}"));
-        let opts = Options {
+    // the open cannot tell from torn and so falls back from, whether it is
+    // opened without them or with them: the segment says its blocks carry
+    // none, so an open with checksums on can verify no more of it.
+    for (torn, checksums, reopened) in [
+        (true, true, true),
+        (false, true, true),
+        (false, false, false),
+        (false, false, true),
+    ] {
+        let d = dir(&format!("manifest-pending-{torn}-{checksums}-{reopened}"));
+        let with = |checksums| Options {
             seal_bytes: 1 << 20,
             manifest_pending: true,
             segment: supdb::SegmentOptions {
@@ -17704,6 +17879,7 @@ fn a_pending_manifest_is_the_store_only_once_its_segment_reads_back_whole() {
             // A store in one file keeps no pending name.
             ..common::files(common::options())
         };
+        let opts = with(checksums);
         let mut db = Db::create(&d, opts.clone()).unwrap();
         let mut m = ScanModel::default();
         // Written high to low, so the seal is the memtable's and the WAL
@@ -17738,10 +17914,13 @@ fn a_pending_manifest_is_the_store_only_once_its_segment_reads_back_whole() {
             let f = std::fs::OpenOptions::new().write(true).open(&seg).unwrap();
             f.write_all_at(&[0u8; 4096], 8192).unwrap();
         }
-        let db = Db::open(&d, opts).unwrap();
+        let db = Db::open(&d, with(reopened)).unwrap();
         m.check(
             &db,
-            &format!("torn {torn} checksums {checksums}: every key, from the piece or the WAL"),
+            &format!(
+                "torn {torn} checksums {checksums} reopened with {reopened}: every key, \
+                 from the piece or the WAL"
+            ),
         );
         if torn || !checksums {
             assert_eq!(
@@ -17759,6 +17938,106 @@ fn a_pending_manifest_is_the_store_only_once_its_segment_reads_back_whole() {
             "the open leaves every name durable"
         );
         drop(db);
+    }
+}
+
+/// A segment's superblock flags (field 9 of both slots) set to `flags`
+/// under a forged FNV, as a newer writer's file would carry them.
+fn forge_flags(path: &std::path::Path, flags: u64) {
+    let mut b = std::fs::read(path).unwrap();
+    for slot in [0usize, 512] {
+        b[slot + 72..slot + 80].copy_from_slice(&flags.to_le_bytes());
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &x in &b[slot..slot + 136] {
+            h ^= x as u64;
+            h = h.wrapping_mul(0x1000_0000_01b3);
+        }
+        b[slot + 136..slot + 144].copy_from_slice(&h.to_le_bytes());
+    }
+    std::fs::write(path, &b).unwrap();
+}
+
+/// Every file of a directory and its bytes, for a refusal that is to leave
+/// it as it found it.
+fn dir_files(d: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(d)
+        .unwrap()
+        .flatten()
+        .map(|e| {
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                std::fs::read(e.path()).unwrap_or_default(),
+            )
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// A segment carrying a superblock flag this release does not know is a
+/// newer writer's: named by the manifest, or named pending by its newest
+/// slot, the store is refused as `Unsupported` -- not taken for damage, and
+/// a pending one not swept as a torn seal -- with every file as it was;
+/// unnamed, it is swept as any unnamed segment is, the store whole from its
+/// log.
+#[test]
+fn a_segment_of_a_newer_writers_flags_is_refused_or_swept_by_where_it_stands() {
+    for at in ["named", "pending", "unnamed"] {
+        let d = dir(&format!("newer-flags-{at}"));
+        let opts = Options {
+            seal_bytes: 1 << 20,
+            manifest_pending: at == "pending",
+            // The test forges a segment by its name.
+            ..common::files(common::options())
+        };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        let mut m = ScanModel::default();
+        // Written high to low, so the seal is the memtable's and the WAL
+        // holds the writes, not a direct run's.
+        for k in (0..3000u32).rev() {
+            m.append(&mut db, &format!("key-{k:05}"), "v");
+        }
+        db.commit().unwrap();
+        let before = common::seg_names(&d);
+        if at == "named" {
+            db.flush().unwrap();
+            db.settle().unwrap();
+            drop(db);
+        } else {
+            db.hold_seal_durable(true);
+            db.seal().unwrap();
+            wait_for("the seal's publish", || {
+                common::seg_names(&d).len() > before.len()
+                    && (at != "pending"
+                        || manifest_names_v3(&newest_manifest(&d).1)
+                            .iter()
+                            .any(|(_, p)| *p))
+            });
+            db.crash();
+        }
+        let seg = common::seg_names(&d)
+            .into_iter()
+            .find(|n| !before.contains(n))
+            .unwrap_or_else(|| common::seg_names(&d).pop().expect("a segment"));
+        forge_flags(&d.join(&seg), 1 << 7);
+        let found = dir_files(&d);
+        match Db::open(&d, opts.clone()) {
+            Ok(db) if at == "unnamed" => {
+                m.check(&db, "the unnamed segment swept, the log replayed");
+                assert!(!d.join(&seg).exists(), "the unnamed segment is swept");
+            }
+            Ok(_) => panic!("{at}: a segment of a newer writer's flags opened"),
+            Err(e) => {
+                assert_ne!(at, "unnamed", "an unnamed segment refused the store: {e}");
+                assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{at}: {e}");
+                assert!(e.to_string().contains(&seg), "{at}: names {seg}: {e}");
+                assert!(
+                    dir_files(&d) == found,
+                    "{at}: a refused open changed the directory"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
 
@@ -17848,7 +18127,7 @@ fn a_store_from_before_the_pending_flags_opens_with_both_slots_rewritten() {
 }
 
 /// The records' sync a close issues on the writer's thread while the
-/// seal thread composes the trailer (`Options::close_presync`) reports
+/// seal thread composes the trailer reports
 /// its failure as the flush's answer. The first version discarded the
 /// result on the reading that the seal's fsync of the same file would
 /// report the error again, and Linux reports a writeback error once per
@@ -18207,16 +18486,13 @@ fn a_landing_makes_a_fresh_table_only_where_it_installs_one() {
         // every landing's but the sync's.
         wait_for("the mid-load seal's landing", || !db.in_flight().0);
         let before = db.seal_waits().landing_tables;
+        assert_eq!(db.tail_swaps(), (0, 0), "no table replaced before the sync");
         db.sync().unwrap();
-        let t = std::time::Instant::now();
-        while db.unsealed_keys() > 0 {
-            assert!(
-                t.elapsed() < std::time::Duration::from_secs(20),
-                "the tail did not land"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        // Waited for by the count the replacing leaves, which the landing
+        // makes after it publishes the state its fresh table is in.
+        wait_for("the handed table's replacing", || db.tail_swaps() != (0, 0));
         assert_eq!(db.tail_swaps(), (0, 1), "the landing replaced the table");
+        assert_eq!(db.unsealed_keys(), 0, "the tail landed");
         assert_eq!(
             db.seal_waits().landing_tables - before,
             1,
@@ -18461,6 +18737,7 @@ fn a_load_nobody_reads_files_no_forms() {
     db.settle().unwrap();
     assert!(db.levels().0 > 0, "the load left partitions");
     let built0 = db.blocks_built().1;
+    let far0 = db.settle_refusals()[1];
     // Random-order updates over the whole key space, committed in
     // batches of a thousand, with nothing reading between them.
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
@@ -18490,6 +18767,13 @@ fn a_load_nobody_reads_files_no_forms() {
         db.settle_refusals(),
         db.upkeep_abandon_state(),
         db.upkeep_outran()
+    );
+    // The premise: the commits' maintenance was asked over the stretch
+    // and refused it as far from every scan, so that nothing built is
+    // the clause's and not a stretch no maintenance looked at.
+    assert!(
+        db.settle_refusals()[1] > far0,
+        "the commits' maintenance refused nothing as far: {did}"
     );
     assert_eq!(
         built, 0,

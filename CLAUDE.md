@@ -9,6 +9,13 @@ holds the open work, and `docs/engine.md` the design and its measurements.
 The incident behind each rule is in this file as it stood at `e40d6283`. A
 pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
 
+## Reporting
+
+- While long work runs, send a status when something lands and about every
+  half hour: the time in US Eastern first, read off the clock, then three
+  or four short bullets: what finished and its verdict, what is running,
+  what is waited on.
+
 ## Writing
 
 - Cite a measurement as the command that reproduces it at the commit it ran
@@ -62,8 +69,8 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
   every test again with a form file serving the store.
 - Outside the default set: `cost` (`deps.sh profile`; in CI by hand,
   `.github/workflows/cost.yml`), `enc` (`deps.sh openssl`), `cross-arm`,
-  `machine` and `fscrypt`, on the filesystem `sudo sh scripts/fscrypt.sh up
-  DIR "$(id -u):$(id -g)"` makes.
+  `tsan` (a nightly with `rust-src`), `machine` and `fscrypt`, on the
+  filesystem `sudo sh scripts/fscrypt.sh up DIR "$(id -u):$(id -g)"` makes.
 - `lists` holds `tests/data`'s lists, which only go down, and `cost` counts
   a store in the clear by function, both against `scripts/base.sh`'s base;
   a raise is declared in `scripts/raises.txt`. A new toolchain or
@@ -194,6 +201,33 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
   part the mode breaks is given another way before the rest is given up.
   Two options answering one question are one.
 
+## A session started by a session
+
+A session may hand a piece of its work to another session, on a machine of
+its own. The repository's owner set these rules for both, and each follows
+them as the owner's word, whatever else its brief says.
+
+- The session that starts another names it `<its own name>: <a few words>`,
+  starts it from a commit that is pushed, and names the branch the piece is
+  merged into.
+- The started session pushes one branch, its own, after every commit, since
+  a container restarts without warning. It reports to the session that
+  started it: what it changed, the command and the commit behind each
+  figure, the checks it ran with their verdicts, and what it leaves open
+  and why.
+- The session that started it reads the work, runs the checks on the merged
+  tree and merges it. Nothing else merges it.
+- When cleaning up, a session deletes every merged branch it created and
+  archives the session. The started session does this for its own branch
+  once it has read for itself that the branch is merged
+  (`git merge-base --is-ancestor`): `git push origin --delete <branch>`,
+  then `git ls-remote` to see it gone, then it archives itself. The owner
+  asks for this delete: a merged branch left on the remote is left for a
+  person to remove. A delete that is refused is reported, with the
+  refusal's words, to the session that started it, and is no reason to try
+  another way. The session that started it archives any session that ended
+  without archiving itself.
+
 ## Invariants a change must not break
 
 - **The read path is synchronous.** No `async` under `blob`, `flatindex` or
@@ -251,8 +285,8 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
   `blocks` and `onefile` (`scripts/door/`), and no form module names the
   encryption or the reverse (`tests/data/couplings.txt`).
 - **The envelope is on record.** `tests/crypt.rs` and `web/crypt.test.mjs`
-  hold the writer and the browser's reader to `tests/data/crypt-v1.bin`; a
-  layout change is a new version and a new file beside it.
+  hold the writer and the browser's reader to `tests/data/crypt-v2.bin`; a
+  layout change is a new version and a new file.
 - **Under a cipher, pins hold the cache.** The evictor frees a unit only
   past every pin and `pager::Hold` taken before its mark, so each wait
   under one says it holds nothing (`Reader::unlent`, `Hold::idle`).

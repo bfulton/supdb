@@ -280,6 +280,9 @@ struct Super {
     /// reader's contract to serve.
     log_off: u64,
     log_len: u64,
+    /// The file's flags (`format::SB_FLAGS`), every bit one this reader
+    /// knows: `pick_super` refuses the rest.
+    flags: u64,
 }
 
 impl Super {
@@ -323,6 +326,7 @@ impl Super {
             high_water: f[12],
             log_off: f[13],
             log_len: f[14],
+            flags: f[crate::format::SB_FLAGS],
         })
     }
 }
@@ -356,6 +360,17 @@ fn pick_super(head: &[u8], object_len: u64) -> Result<Super> {
         (None, Some(y)) => y,
         (None, None) => return Err(corrupt("no valid supdb checkpoint")),
     };
+    // A flag is under the FNV, so an unknown one is a newer writer's, about
+    // a file this reader would misread: refused, never read past.
+    if sb.flags & !crate::format::SB_KNOWN_FLAGS != 0 {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            format!(
+                "the superblock carries flags {:#x} this reader does not know: a newer writer's",
+                sb.flags & !crate::format::SB_KNOWN_FLAGS
+            ),
+        ));
+    }
     if sb.high_water > object_len {
         return Err(corrupt(
             "the superblock describes more bytes than the object holds: it is truncated",
@@ -785,7 +800,9 @@ mod ahead_tests {
 pub struct BlobOptions {
     /// Verify block checksums. On by default, matching `ReadOptions`: a
     /// browser reading an object off a CDN has more reason to check than a
-    /// process reading its own disk, not less.
+    /// process reading its own disk, not less. A file whose writer stored
+    /// no block checksums says so in its superblock, and its blocks are
+    /// read unverified whatever this says (`Blob::block_checksums`).
     pub verify_checksums: bool,
     /// The open's verification of the key section's checksum row asks the
     /// kernel for the section this many bytes ahead of its walk, a window
@@ -811,6 +828,18 @@ pub struct BlobOptions {
     /// one dependent read -- the records -- instead of two. Costs the
     /// directory (four bytes a key) at open; off by default.
     pub resident_directory: bool,
+}
+
+impl BlobOptions {
+    /// These options as they apply to the file `sb` heads: a file that
+    /// stored no block checksums has none to verify, and its zeroes would
+    /// read as damage.
+    fn for_file(mut self, sb: &Super) -> BlobOptions {
+        if sb.flags & crate::format::SB_NO_BLOCK_SUMS != 0 {
+            self.verify_checksums = false;
+        }
+        self
+    }
 }
 
 impl Default for BlobOptions {
@@ -867,6 +896,8 @@ pub struct Blob<B: Bytes> {
     blocks: MappedBlocks,
     generation: u64,
     timestamp: u64,
+    /// Whether the file's writer stored block checksums (`format::SB_FLAGS`).
+    block_sums: bool,
     opts: BlobOptions,
     /// One bit per (block, chunk), so a chunk is checksummed once per reader
     /// and not once per value. Same argument as `Reader::verified`: an
@@ -1159,12 +1190,20 @@ macro_rules! indexed {
 }
 
 impl<B: Bytes> Blob<B> {
+    /// Whether this file's blocks carry checksums: false for a file its
+    /// writer wrote with `SegmentOptions::checksums` off, which says so in
+    /// its superblock, and whose blocks no reader can verify.
+    pub fn block_checksums(&self) -> bool {
+        self.block_sums
+    }
+
     pub fn open(src: B) -> Result<Blob<B>> {
         Blob::open_with(src, BlobOptions::default())
     }
 
     pub fn open_with(src: B, opts: BlobOptions) -> Result<Blob<B>> {
         let sb = open_head(&src)?;
+        let opts = opts.for_file(&sb);
         let key = Sec::read(&src, sb.key_off, sb.key_stored as usize)?;
         let blk = Sec::read(&src, sb.blk_off, sb.blk_stored as usize)?;
         let idx = match key.pieces(&src) {
@@ -1245,6 +1284,7 @@ impl<B: Bytes> Blob<B> {
             blk,
             blocks,
             timestamp: sb.timestamp,
+            block_sums: sb.flags & crate::format::SB_NO_BLOCK_SUMS == 0,
             opts,
             verified: verified.into_iter().map(AtomicU64::new).collect(),
             id: NEXT_BLOB_ID.fetch_add(1, AtomicOrdering::Relaxed),
@@ -1844,7 +1884,7 @@ impl<B: Bytes> Blob<B> {
     /// The record region's bytes as the section's header gives them, the
     /// `recs_len` of [`Blob::z_source_facts`] without the checksum row's
     /// hash: what the raw-tail form's size is read off where the coding is
-    /// picked again (`Options::zpages_coding_auto`).
+    /// picked again (`zselect::choose_coding`).
     #[cfg(not(target_family = "wasm"))]
     #[doc(hidden)]
     pub fn z_records_len(&self) -> Option<u64> {
@@ -2039,20 +2079,51 @@ impl<B: Bytes> Blob<B> {
         // exists to remove, and `Reader::loc_of` carries the same note for the
         // same reason -- a `scan` that indexed the block table with a number
         // straight out of a damaged file panicked the calling process.
-        match self.blk_sec() {
+        let found = match self.blk_sec() {
             Ok(sec) => self.blocks.get(sec, id as usize),
             Err(_) => {
                 core::hint::cold_path();
                 self.blk_pieces()
                     .and_then(|sec| self.blocks.get(sec, id as usize))
             }
+        };
+        match found {
+            Some(loc) => Ok(loc),
+            None => self.no_block(id),
         }
-        .ok_or_else(|| {
-            corrupt(&format!(
-                "an extent names block {id} but the table has {}",
-                self.blocks.len()
-            ))
-        })
+    }
+
+    /// What the table answers for a block it does not hold. The block one
+    /// past its last is the one a writer was filling when it finished and
+    /// never wrote, having put nothing in it, and a key with no values that
+    /// the writer placed in a block and not inline (`set_inline_max(0)`)
+    /// names it, at no offset and of no length: it reads as a block of no
+    /// bytes, so that such a run is read as every run is and hands out
+    /// nothing, and a run of bytes that names it runs past its block and is
+    /// refused there. Any other is a number the file does not back. Out of
+    /// line and cold: the answer was first given where each read looks its
+    /// block up, in an arm beside the lookup, and cost every read and every
+    /// key of a scan two instructions (`sh scripts/cost.sh 5a5fa103 read_z
+    /// scan` at `2324c5c2`).
+    #[cold]
+    #[inline(never)]
+    fn no_block(&self, id: u32) -> Result<BlockLoc> {
+        if id as usize == self.blocks.len() {
+            return Ok(BlockLoc {
+                off: 0,
+                stored: 0,
+                uncompressed: 0,
+                cap: 0,
+                chunked: false,
+                crc: block::crc32(&[]),
+                chunk_crc: false,
+                solo: false,
+            });
+        }
+        Err(corrupt(&format!(
+            "an extent names block {id} but the table has {}",
+            self.blocks.len()
+        )))
     }
 
     /// Byte ranges holding block payload, as (offset, stored length).
@@ -2131,11 +2202,19 @@ impl<B: Bytes> Blob<B> {
         // `raw` holds the block's bytes from `base` on: the whole block when
         // `base` is zero and `raw` is `stored` long, else the chunks a
         // partial read fetched. `lo..hi` are block offsets.
-        if !self.opts.verify_checksums || !block::checksums_on() {
+        if !self.opts.verify_checksums {
             return Ok(());
         }
         let whole = |this: &Self| -> Result<()> {
             if base != 0 || raw.len() != loc.stored as usize {
+                // A run of no bytes -- a key with no values the writer put
+                // in a block, as it does with nothing inline -- asks for no
+                // chunk and hands out nothing, so nothing of the block is
+                // fetched for it to check; a reader that fetches by the
+                // piece holds a part of the block here all the same.
+                if lo == hi {
+                    return Ok(());
+                }
                 return Err(corrupt("a partial block read needs per-chunk checksums"));
             }
             if this.is_verified(id, 0) {
@@ -3334,6 +3413,7 @@ impl<B: Bytes> SparseBlob<B> {
 
     pub fn open_with(src: B, opts: BlobOptions) -> Result<SparseBlob<B>> {
         let sb = open_head(&src)?;
+        let opts = opts.for_file(&sb);
         let sec_len = sb.key_stored as usize;
         if sec_len < flatindex::HEADER_BYTES {
             return Err(corrupt("the key index is shorter than its header"));
@@ -3457,6 +3537,7 @@ impl<B: Bytes> SparseBlob<B> {
                 blk,
                 blocks,
                 timestamp: sb.timestamp,
+                block_sums: sb.flags & crate::format::SB_NO_BLOCK_SUMS == 0,
                 opts,
                 verified: verified.into_iter().map(AtomicU64::new).collect(),
                 open_ahead: (0, 0),

@@ -59,6 +59,8 @@ impl Aead for Gcm {
     }
 }
 
+/// The cipher under a demonstration key, never a real one: a real key comes
+/// from wherever the caller keeps keys, and never from the source.
 fn gcm() -> Gcm {
     Gcm(LessSafeKey::new(
         UnboundKey::new(&AES_256_GCM, &[7u8; 32]).expect("a 32-byte key"),

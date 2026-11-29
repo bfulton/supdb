@@ -1,0 +1,17 @@
+--- a/tests/db.rs
++++ b/tests/db.rs
+@@ -17082,6 +17082,14 @@
+         // that landed between the two readings left the levels one
+         // partition short of the store the hold was set on.
+         let quiet = !db.in_flight().0;
++        // Probe: a landing between the look above and the reading below.
++        if std::env::var("PROBE_TAIL_LAND_BETWEEN").is_ok() && !held && quiet {
++            let lv = db.levels();
++            if lv.0 >= 2 && lv.1 == 0 {
++                db.flush().unwrap();
++                eprintln!("PROBE landed between: {lv:?} -> {:?}", db.levels());
++            }
++        }
+         let lv = db.levels();
+         if !held && quiet && lv.0 >= 2 && lv.1 == 0 {
+             parts = lv.0;
