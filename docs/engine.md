@@ -1806,11 +1806,25 @@ second by pass, the first pass the rent's:
 | 300,000 | shared, left by its scans | 23-32 | 47-63 | 282-302 | 482-557 | 540-704 | 573-858 |
 | | the one writer's | 47-80 | 182-544 | 432-704 | 448-732 | 508-807 | 528-838 |
 
-The table closed and settled once a round in every round. The store pays
-the rent's pass at the merge's rate and builds its cache a pass behind
-the one writer's, and from the fourth pass the two read alike; the
-passes before the writes, the same code in both, read 280 to 440
-thousand across the sitting's rounds.
+A second sitting at `76db5fd`, the engine as it lands, the arms listed
+the other way (`share_left supdb-heldnoshare,supdb-heldnoframes SIZE 4 2
+6`):
+
+| keys | | pass 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|---|
+| 100,000 | shared, left by its scans | 24-26 | 47-51 | 229-341 | 407-535 | 554-660 | 578-645 |
+| | the one writer's | 58-254 | 255-735 | 482-824 | 476-840 | 589-933 | 500-891 |
+| 300,000 | shared, left by its scans | 29-35 | 58-68 | 304-419 | 520-687 | 705-752 | 770-824 |
+| | the one writer's | 31-112 | 302-563 | 422-673 | 483-757 | 487-813 | 524-857 |
+
+The table closed and settled once a round in every round of both
+sittings. The store pays the rent's pass at the merge's rate and builds
+its cache a pass behind the one writer's, and from the fifth pass the
+two read alike; the passes before the writes, the same code in both,
+read 270 to 440 thousand across the sittings' rounds. The rent's pass
+itself is the merge it was: the base's engine and this one alternated
+in the second sitting, four processes each, read its first pass at 34
+to 39 and 25 to 38 thousand.
 
 A settled table turned up a count no path had asked of a shared table: a
 builder ahead (`Reader::start_ahead`), which a scan starts over a
