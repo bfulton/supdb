@@ -12179,8 +12179,6 @@ fn keys_of_partition(db: &Db, model: &Model, i: usize) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// Each partition's coding by key order, from its form file.
-#[cfg(target_os = "linux")]
 /// Every live partition served by a form file installed now
 /// (`ZCounts::form_files`), those under the floor apart
 /// (`ZCounts::small_partitions`): the one reading of "every partition
@@ -12194,6 +12192,8 @@ fn all_served(c: &supdb::db::ZCounts) -> bool {
     c.form_files + c.small_partitions >= c.partitions
 }
 
+/// Each partition's coding by key order, from its form file.
+#[cfg(target_os = "linux")]
 fn codings(db: &Db) -> Vec<bool> {
     db.zpage_heat().iter().map(|h| h.coded).collect()
 }
