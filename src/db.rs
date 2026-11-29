@@ -1359,23 +1359,6 @@ pub struct Options {
     /// merge. The brief's open "partitioned compaction policy" question in
     /// one number; it was chosen by sweeping it.
     pub l0_trigger: usize,
-    /// EXPERIMENT: aligned pieces over one partition's range at which they
-    /// are merged into one piece on a thread of their own, so a read meets
-    /// fewer pieces while the partition merge lags; zero, the default,
-    /// leaves the pieces for the partition merge. `supdb-tier` prices it
-    /// at three. What a read pays over an unmerged range is the pieces --
-    /// a block's build at the sweep's fully-unmerged point is 74,000
-    /// instructions at seven or eight pieces and 18,000 at two -- and the
-    /// merge takes them from seven or eight to one or two there, but the
-    /// point reads 1.11x-1.13x for it and nothing else on the ladder
-    /// moves, and the pieces it makes count one each toward `l0_trigger`,
-    /// so a range that keeps folding never reaches it and the partition
-    /// merge waits for a flush while the merged piece is rewritten every
-    /// few seals; `docs/engine.md` has the measurement and what a version
-    /// worth turning on would count. A piece merge carries the tombstones
-    /// its inputs held, since the partition below still holds what they
-    /// mask, and no partition merge starts while one runs.
-    pub tier_pieces: usize,
     /// The measurement instrument: false keeps every segment in the
     /// unrouted L0 fan, which is milestone 3's behaviour exactly.
     pub compact: bool,
@@ -1796,52 +1779,6 @@ pub struct Options {
     /// dispatches a block (`tests/zpages.rs`).
     #[doc(hidden)]
     pub zpages_scan_cursor: bool,
-    /// EXPERIMENT: a scan's seek of a covered partition, and the cut where
-    /// an unsealed key falls inside its walk, by the ordered index's heads
-    /// and the raw records, as before the form served scans, instead of by
-    /// the form file's fence and one group (`ZFile::seek`, `ZFile::cut_in`);
-    /// the walk after the seek stays the form file's. `supdb-nocachezpagesheads`
-    /// prices the seek by the fence against it. Off.
-    #[doc(hidden)]
-    pub zpages_seek_ord: bool,
-    /// A block-cache scan of a covered partition takes the block its start
-    /// falls in from the form file's fence and the page's directory where
-    /// they name one block (`ZFile::owner_span`), and seeks the rank only
-    /// where the block's form is not a merged copy: a copy is walked from
-    /// the start key by its own search and needs the block and not the
-    /// rank, and the seek for the rank decoded a group for nothing -- a
-    /// fifth of the E mix's thread at five million keys under 640 MiB in
-    /// a profile, where the Zipfian head's blocks are copies. Priced there
-    /// against the seek for every scan it cut E's group decodes by 7% and
-    /// its memo looks by 12% and read E 2-3% slower in both orders, the
-    /// other cells position-bound: the seeks it skipped were mostly memo
-    /// hits, and its own fence and directory lookup, with a second seek for
-    /// the blocks that are not copies, cost what they saved. Off, the
-    /// default; `supdb-cache64tofitautozpagesspan` is the arm.
-    #[doc(hidden)]
-    pub zpages_seek_span: bool,
-    /// EXPERIMENT: a scan's start key kept with the block its partition
-    /// holds it in, so that a scan starting at a key a scan started at
-    /// before skips the partition's seek -- the form file's fence, the
-    /// page's view, a group opened and sought. A hit names the block alone;
-    /// a block held as a copy walks from the key by its own search, as it
-    /// does under `zpages_seek_span`, and a block held any other way seeks
-    /// the rank where that option seeks it. The block of a key in a
-    /// partition is a function of the two, kept against the partition's
-    /// blob identity, so a partition replaced or re-opened is a miss
-    /// (`db::StartCache`); a key over sixteen bytes is never kept. The
-    /// entries, in a direct-mapped table of thirty-two bytes each made at
-    /// the handle's first scan, rounded up to a power of two; zero is off.
-    /// Off: built for the E mix's Zipfian starts at five million keys under
-    /// 640 MiB, half of them among four thousand keys, it hit a fifth of
-    /// the starts -- 63,000 puts a pass churn 4,096 slots -- and every seek
-    /// it skipped was a memo hit, the cheapest fifth: in the arm pair's
-    /// profile the seek's subtree lost 4% of its samples and the scan's
-    /// own gained as much in the cache's lookups, the decodes unchanged
-    /// and the pairing level. `supdb-cache64tofitautozpagesstartcache` is
-    /// the arm, at 4,096 entries.
-    #[doc(hidden)]
-    pub scan_start_cache: usize,
     /// EXPERIMENT: a scan of a covered partition that wants more keys than
     /// its first page holds asks the kernel for the pages it will cross
     /// after it, at once (`MADV_WILLNEED`, `zfile::ZPREFETCH_PAGES` of them
@@ -1856,21 +1793,6 @@ pub struct Options {
     /// reads ahead of its walk but the ask (`zfile::ZFile::attach`).
     #[doc(hidden)]
     pub zpages_scan_prefetch: bool,
-    /// EXPERIMENT: under the form file, a block that reads have walked
-    /// `promote_entries` entries' worth is held as a merged copy in place
-    /// of its form, a clean block included, with the copy the block's one
-    /// form -- listed and shed under the budget like any other, patched by
-    /// the writes into it -- rather than a second way beside the cheap
-    /// form (`promote_entries` alone, which copies a block walked as
-    /// deltas and leaves a clean one, since a clean block's raw walk
-    /// streams the records and has nothing to gain). Under the form a
-    /// clean block's walk is a group decoded a walk, five microseconds a
-    /// page here, and the E mix's hot head at five million keys is walked
-    /// as sparse and clean forms through the form file, 0.96 groups opened
-    /// a scan; a copy is walked without one. Off as shipped; the arm is
-    /// `supdb-cache64tofitautozpagespromote`.
-    #[doc(hidden)]
-    pub zpages_promote_copies: bool,
     /// Whether the writer's own reads are counted by the controller's
     /// census, as a handle's are, through the writer's engine slot, while
     /// the gate is the census's -- the controller deciding -- and not while
@@ -2582,50 +2504,6 @@ pub struct Options {
     /// into the block it overlays: adopting saves the sort and buys that
     /// list. See the sweep in the pull request for where the two cross.
     pub snapshot_adopt_behind: usize,
-    /// EXPERIMENT: entries reads must have taken from a block before the
-    /// store holds it a second way, as a merged copy beside the cheap
-    /// form, so that the reads ask for the shape rather than the writes
-    /// implying it. Zero holds every block one way, which is the cache
-    /// as it was, with `CACHE_DENSE` choosing that way from the
-    /// overlay's size. The number is a measured crossover and nothing
-    /// else: walking a copy saves about twenty-two cycles an entry over
-    /// walking deltas over the partition, and building one costs three
-    /// to five thousand, so a block repays a copy after a few hundred
-    /// entries of reading. A write to a block drops its copy and halves
-    /// its count, which is the hysteresis: a block the writes own never
-    /// holds one, and a block the reads own has it back after half the
-    /// entries. Priced again in core on the scrambled E, whose scans walk
-    /// the write mixes' few-delta blocks as sparse forms over the raw
-    /// records (6,900 sparse walks to 1,300 copies at thirty thousand
-    /// keys, where the unscrambled E walks copies): at 256 entries the
-    /// buffered arm read the scrambled E 0.69x and 0.77x at thirty thousand
-    /// keys and 0.64x and 0.61x at a hundred thousand, and E 0.83-0.92x
-    /// (`pair.sh supdb-ingest supdb-ingestpromote 100000 --reps 8`, at
-    /// `577c932`). Zero, and `supdb-ingestpromote` is the buffered arm.
-    pub promote_entries: usize,
-    /// EXPERIMENT: under the form file, a scan that starts in a block scans
-    /// have started in this many times holds the blocks it walks as merged
-    /// copies in their slots, as `zpages_promote_copies` holds a block
-    /// read `promote_entries` entries' worth, and a scan that starts in a
-    /// block held so walks the copy from its key with no seek through the
-    /// form; zero is off. The start's block is read off the ordered
-    /// index's samples, in memory (`OrdIndex::floor_stride`), and counted
-    /// in the handle's table, a byte a block, the counts halved every
-    /// window of starts in the partition (`PROMOTE_STARTS_WINDOW`), so the
-    /// line is a rate against the partition's mean and not a count a long
-    /// enough pass reaches everywhere; and a copy is taken only into the
-    /// cache's spare room, under three quarters of its budget.
-    ///
-    /// A block's walk through the form is its groups decoded, and a copy
-    /// repays its build only where the block is walked again. Entries read
-    /// do not say that: a uniform pass reads every block a block's worth
-    /// and none twice, and `promote_entries` copied each of them. Scans
-    /// that keep starting in one block do: a Zipfian's hot keys, wherever
-    /// they lie -- the scrambled Zipfian's are scattered one to a block,
-    /// no partition of them hot enough to be served raw, and its scans
-    /// decoded four groups each from starts half of which a scan had
-    /// started at before (`docs/engine.md`).
-    pub promote_starts: u32,
     /// EXPERIMENT: unfiled writes, as a share of the partitions' keys,
     /// past which a commit settles into the forms whether or not a scan
     /// has preceded it; zero never does.
@@ -3412,7 +3290,7 @@ pub struct Options {
     /// merge at a time, each a few seconds of the thread's CPU in ten of
     /// wall, through the first third of the pass after it. The first
     /// partitioning, which takes every segment, runs alone whatever this
-    /// says, and a piece merge still waits for every partition merge. Two
+    /// says. Two
     /// was first priced level, its pass after the merges moved by the cold
     /// form files and the settle's decodes as much as by the merges; with
     /// those fixed, at ten million keys under 1.25 GiB the full rewrite's
@@ -3593,7 +3471,7 @@ pub struct Options {
     /// before the scrambled E, which itself fills nothing, its commits each
     /// filed inline after a scan; converted on the scan's own path at a
     /// count of entries read (`forms_convert_at_walk`) the scrambled E read
-    /// 0.85x, as the promotion did (`promote_entries`). `supdb-convert16`
+    /// 0.85x, as the promotion did. `supdb-convert16`
     /// and `supdb-ingestconvert16` keep the dense count.
     pub forms_convert_from: usize,
     /// EXPERIMENT: entries the walks must have taken from a light sparse
@@ -3614,7 +3492,7 @@ pub struct Options {
     /// thousand keys -- and the conversions on the scan's path cost more
     /// than the walks they shortened: the scrambled E read 0.85x and E
     /// 0.90x in twenty pairs at a hundred thousand keys, as the promotion
-    /// did (`promote_entries`). Off, the walk marks the tables for the next
+    /// did. Off, the walk marks the tables for the next
     /// fill.
     pub forms_convert_at_walk: bool,
     /// The block cache costs what its forms' buffers allocate, and its
@@ -4516,7 +4394,6 @@ impl Default for Options {
             direct_ingest: true,
             segment: SegmentOptions::default(),
             l0_trigger: 4,
-            tier_pieces: 0,
             compact: true,
             partition_on_flush: true,
             cursor_merge: true,
@@ -4547,9 +4424,6 @@ impl Default for Options {
             zpages_eager: true,
             zpages_warm: true,
             zpages_memo: true,
-            zpages_seek_ord: false,
-            zpages_seek_span: false,
-            scan_start_cache: 0,
             settle_lazy_raw: false,
             identity_by_keys: true,
             copy_packed: true,
@@ -4564,7 +4438,6 @@ impl Default for Options {
             zpages_stride_step_direct: false,
             zpages_scan_cursor: true,
             zpages_scan_prefetch: false,
-            zpages_promote_copies: false,
             zpages_writer_census: true,
             zpages_attach_eager: true,
             zpages_land_pct: 50,
@@ -4609,8 +4482,6 @@ impl Default for Options {
             commit_forms_build: true,
             share_snapshot: true,
             snapshot_adopt_behind: 0,
-            promote_entries: 0,
-            promote_starts: 0,
             forms_settle_backlog_pct: 2,
             forms_settle_every: true,
             forms_settle_builds: true,
@@ -6715,10 +6586,6 @@ impl BlockedBloom {
         Some(BlockedBloom::of_blocks(blocks))
     }
 }
-
-/// A merge in flight: the input names it will retire, and the thread
-/// producing the outputs that replace them.
-type Compaction = (Vec<String>, std::thread::JoinHandle<Result<Vec<String>>>);
 
 /// A partition merge in flight (`Maint::compacting`): the input names it
 /// will retire, the fences it rewrites (`None` for the first
@@ -19470,8 +19337,7 @@ impl<R: MergeRest> Emitter<'_, R> {
     fn key(&mut self, k: &[u8], pull: impl FnOnce(&mut PieceWriter) -> Result<()>) -> Result<()> {
         // A partition merge writes the bottom level, so no output extent
         // carries the tombstone flag: there is nothing older left for it
-        // to mask. A piece merge carries it, since the partition below
-        // still holds what it masks.
+        // to mask.
         self.key_with(k, false, pull)
     }
 
@@ -19775,31 +19641,6 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
     Ok(out)
 }
 
-/// A piece merge: the aligned pieces over one partition's range, oldest
-/// first, into one piece over the same range.
-struct TierPlan {
-    dir: PathBuf,
-    inputs: Vec<String>,
-    id: u64,
-    end_seq: u64,
-    lo: Vec<u8>,
-    hi: Option<Vec<u8>>,
-    opts: SegmentOptions,
-    background_io: BackgroundIo,
-    sync_every: usize,
-    inline_max: usize,
-    ord_durable: bool,
-    /// The window the second pass asks ahead of its walk
-    /// (`Options::merge_read_ahead`), and where its asks are counted.
-    read_ahead: usize,
-    /// The window split by the inputs' shares and the directories asked
-    /// (`Options::merge_ahead_shares`).
-    ahead_shares: bool,
-    counts: Option<std::sync::Arc<Shared>>,
-    /// The builds at each output's finish (`Options::zpages_build_at_finish`).
-    zfinish: Option<std::sync::Arc<ZFinish>>,
-}
-
 /// A merge's inputs, each mapped by name for the merge's own walk and its
 /// key section verified against its checksum row as it opens, which reads
 /// the whole section. Each open's verification asks the kernel
@@ -19841,141 +19682,6 @@ fn merge_open_inputs<R: MergeRest>(
         blobs.push(b);
     }
     Ok(blobs)
-}
-
-/// The piece merge's body: the inputs' keys walked once for their count
-/// and once for their values, as the partition merge walks them, into one
-/// piece named by a fresh id and the newest input's covered sequence, so
-/// it sorts among the range's pieces where that input did. For each key
-/// the inputs older than its newest flagged extent are dropped as the
-/// partition merge drops them, and the flag is carried when any input
-/// held it: the partition below, and pieces older than the inputs, still
-/// hold what it masks. A key whose inputs hold nothing live and a
-/// tombstone is written as the tombstone alone, which is what a seal
-/// writes for a deleted key.
-fn tier_run(plan: TierPlan) -> Result<Vec<String>> {
-    // As `compact_job` holds the store's cache for a partition merge.
-    match vault::hold(&plan.dir) {
-        Some(held) => tier_walk(plan, &held),
-        None => tier_walk(plan, NoRest),
-    }
-}
-
-fn tier_walk<R: MergeRest>(plan: TierPlan, rest: R) -> Result<Vec<String>> {
-    let TierPlan {
-        dir,
-        inputs,
-        id,
-        end_seq,
-        lo,
-        hi,
-        opts,
-        background_io,
-        sync_every,
-        inline_max,
-        ord_durable,
-        read_ahead,
-        ahead_shares,
-        counts,
-        zfinish,
-    } = plan;
-    if background_io == BackgroundIo::Idle {
-        idle_io_priority();
-    }
-    let opened = merge_open_inputs(
-        &dir,
-        &inputs,
-        &opts,
-        read_ahead,
-        counts.as_deref(),
-        "tier",
-        rest,
-    )?;
-    let blobs: Vec<&Blob<MmapBytes>> = opened.iter().collect();
-    let mut total = 0usize;
-    merge_ranks(&blobs, rest, |_, _| {
-        total += 1;
-        Ok(())
-    })?;
-    if total == 0 {
-        return Ok(Vec::new());
-    }
-    let name = format!(
-        "pcs-{id:08}-{end_seq:016}-{}-{}.sup",
-        hex(&lo),
-        hi.as_deref().map(hex).unwrap_or_default()
-    );
-    let tmp = dir.join(format!("tier-{id:08}.tmp"));
-    let mut em = Emitter {
-        rest,
-        dir: &dir,
-        opts: &opts,
-        sync_every,
-        inline_max,
-        ord_durable,
-        index_first: vault::one_under(&dir).is_some(),
-        pieces: vec![Piece {
-            from: 0,
-            to: total,
-            lo,
-            hi,
-            name,
-            tmp,
-            bytes: announced_inputs(&dir, &inputs),
-        }],
-        pi: 0,
-        r: 0,
-        w: None,
-        out: Vec::new(),
-        fresh: 0,
-        kept_keys: Vec::new(),
-        zfinish: zfinish.clone(),
-        syncs: 0,
-        helpers: 0,
-    };
-    let mut ahead = MergeAhead::new(&blobs, read_ahead, ahead_shares, counts.clone());
-    merge_ranks(&blobs, rest, |k, tied| {
-        let mut start = 0usize;
-        let mut live = 0u64;
-        let mut tomb = false;
-        for (j, &(i, rank)) in tied.iter().enumerate() {
-            if let Some(a) = ahead.as_mut() {
-                a.at(&blobs, i, rank);
-            }
-            let Some((_, exts)) = blobs[i].exts_at(rank) else {
-                return Err(err("segment key walk: a rank the index does not have"));
-            };
-            if exts.iter().any(|e| e.is_tombstone()) {
-                start = j;
-                live = 0;
-                tomb = true;
-            }
-            live += exts.iter().map(|e| u64::from(e.records())).sum::<u64>();
-        }
-        if live == 0 && !tomb {
-            return em.skip();
-        }
-        em.key_with(k, tomb, |w| {
-            for &(i, rank) in &tied[start..] {
-                blobs[i]
-                    .values_at(rank, |v| w.value(v))
-                    .map_err(|e| err(&format!("tier read: {e}")))?;
-            }
-            Ok(())
-        })
-    })?;
-    if let Some(c) = &counts {
-        c.merge_syncs.fetch_add(em.syncs, AtomicOrdering::Relaxed);
-        c.merge_helpers
-            .fetch_add(em.helpers, AtomicOrdering::Relaxed);
-    }
-    let out = em.finish(total)?.names;
-    // As `compact_run` refuses outputs written from a file that did not
-    // read.
-    vault::check(&dir)?;
-    vault::persist(&dir, || Db::with_ords(&out))?;
-    vault::sync_dir(&dir)?;
-    Ok(out)
 }
 
 impl Db {}
@@ -20333,7 +20039,7 @@ pub struct SealWaits {
     pub joins: u64,
     /// Manifests written: every publish of the live set.
     pub publishes: u64,
-    /// Looks at a finished merge or piece merge that found a seal between
+    /// Looks at a finished merge that found a seal between
     /// its phases -- its segments published, their fsyncs not yet paid --
     /// and left the merge unlanded until the seal was durable, since the
     /// landing writes the manifest. One per look, so a merge held across
@@ -21535,22 +21241,6 @@ struct Keep {
 /// one or two.
 const CACHE_BLOCK: usize = 64;
 
-/// `Options::promote_starts`: the blocks of a partition a start for which
-/// makes a window of its start counts, after which they are halved. Four:
-/// a block the scans start in at the partition's mean rate holds a count
-/// of half a start, and the line of `promote_starts` is that many times
-/// eight over the mean. A bare count over a mix was the first shape, and
-/// the scrambled E mix at ten million keys, 158,000 scans over 156,000
-/// blocks, put a start a block on the tail and three on one block in
-/// twelve by chance: 17,800 copies built for blocks scanned a third time
-/// and not again, the cache past its budget and 33,000 forms shed and
-/// built again, the pass 1.8x longer.
-const PROMOTE_STARTS_WINDOW: usize = 4;
-/// What a block's copy is taken to cost the cache before it is built, for
-/// the room a hot scan's copies need: a block of records of the suite's
-/// size and their entries.
-const PROMOTE_STARTS_COPY: usize = CACHE_BLOCK * 256;
-
 /// PROTOTYPE: one key of a block's overlay, the sources above the
 /// partition that hold it: the memtables (`sk`, folded from the
 /// snapshot's runs) and
@@ -21606,23 +21296,13 @@ struct BlockTable {
     /// forms table (`SharedForms`) and made this handle's own by a
     /// copy-on-write the first time a settle touches it.
     slots: Vec<Option<std::sync::Arc<Cached>>>,
-    /// EXPERIMENT: the same block held a second way, as a merged copy,
-    /// for as long as the reads pay for it. A read walks this when it is
-    /// here and the cheap form when it is not, so the block is two
-    /// shapes at once and the choice is the read's; see
-    /// `Options::promote_entries`.
+    /// EXPERIMENT: the same block held a second way, as a merged copy. No
+    /// path promotes a block to one now; the writes and the census that
+    /// drop and count them read it empty.
     dense: Vec<Option<std::sync::Arc<Cached>>>,
     /// EXPERIMENT: entries reads have taken from each block since it was
     /// last written, which is what pays for a copy.
     reads: Vec<u32>,
-    /// EXPERIMENT: scans that started in each block, saturating and halved
-    /// every `nblocks / PROMOTE_STARTS_WINDOW` starts in the partition
-    /// (`Options::promote_starts`): what says a block's scans recur, as a
-    /// rate against the partition's own. Kept for the table's life, a
-    /// merge's new table starting at none.
-    starts: Vec<u8>,
-    /// Starts counted in the partition since the counts were last halved.
-    starts_n: u32,
     /// The scan count when each block was last walked.
     touched: Vec<u32>,
     /// Each block's index in `Db::built`, or `u32::MAX` when unlisted.
@@ -24016,117 +23696,6 @@ impl ZWindow {
     }
 }
 
-/// A handle's upkeep for its range reads: its block tables, its scan
-/// snapshot, the writes it has read from the log and not yet filed,
-/// and the positions all of them are current to. Apart from the
-/// `Reader` that holds it because the writer's can be lent: see
-/// `FormsCell`.
-/// EXPERIMENT: a scan's start key mapped to the block its partition holds
-/// it in, for the keys a workload starts at again (`Options::scan_start_cache`,
-/// off, with the verdict: the starts that repeat are the seeks that were
-/// cheap).
-/// A scan's first step is the partition's seek of its start key -- the
-/// form file's fence, the page's view, a group opened and sought, a
-/// microsecond and a half and a fifth of the E mix's thread at five million
-/// keys under 640 MiB -- and two thirds of E's scans start in a block the
-/// cache holds as a copy, which answers the start by its own search and
-/// needs the block alone. The block of a key in a partition is a function
-/// of the two, so it is kept here against the partition's blob identity, a
-/// number no other open blob has: a partition a merge replaced or a
-/// promotion re-opened is a miss and never a stale block. Direct-mapped;
-/// an entry holds the whole key, up to sixteen bytes, and a longer key is
-/// never kept, since a hit has to be exact -- a wrong block walks the wrong
-/// records with nothing raised. The slots are made at the first put, so a
-/// handle that never scans pays nothing for them.
-struct StartCache {
-    slots: Vec<StartSlot>,
-    hits: u64,
-    puts: u64,
-}
-
-#[derive(Clone, Copy)]
-struct StartSlot {
-    blob: u64,
-    /// `u32::MAX` for an empty slot.
-    block: u32,
-    len: u8,
-    key: [u8; 16],
-}
-
-impl StartCache {
-    fn new() -> StartCache {
-        StartCache {
-            slots: Vec::new(),
-            hits: 0,
-            puts: 0,
-        }
-    }
-
-    /// The slot for `key` in `blob`: the key's two prefix words, its length
-    /// and the identity mixed, over a power of two of slots.
-    fn slot(&self, blob: u64, key: &[u8]) -> usize {
-        let (a, b) = key_prefix(key);
-        let h = a.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ b.rotate_left(29).wrapping_mul(0xD6E8_FEB8_6659_FD93)
-            ^ blob.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
-            ^ (key.len() as u64).wrapping_mul(0x1656_67B1_9E37_79F9);
-        ((h ^ (h >> 32)) as usize) & (self.slots.len() - 1)
-    }
-
-    /// The block kept for `key` in `blob`, counted a hit.
-    fn get(&mut self, blob: u64, key: &[u8]) -> Option<u32> {
-        if self.slots.is_empty() || key.len() > 16 {
-            return None;
-        }
-        let s = &self.slots[self.slot(blob, key)];
-        if s.block != u32::MAX
-            && s.blob == blob
-            && usize::from(s.len) == key.len()
-            && s.key[..key.len()] == *key
-        {
-            self.hits += 1;
-            return Some(s.block);
-        }
-        None
-    }
-
-    /// `block` kept for `key` in `blob`, over whatever the slot held; the
-    /// slots made at `entries` rounded up to a power of two on the first.
-    /// A key over sixteen bytes is not kept.
-    fn put(&mut self, entries: usize, blob: u64, key: &[u8], block: u32) {
-        if key.len() > 16 || entries == 0 {
-            return;
-        }
-        if self.slots.is_empty() {
-            let n = entries.next_power_of_two();
-            self.slots = vec![
-                StartSlot {
-                    blob: 0,
-                    block: u32::MAX,
-                    len: 0,
-                    key: [0; 16],
-                };
-                n
-            ];
-        }
-        let i = self.slot(blob, key);
-        let mut k = [0u8; 16];
-        k[..key.len()].copy_from_slice(key);
-        self.slots[i] = StartSlot {
-            blob,
-            block,
-            len: key.len() as u8,
-            key: k,
-        };
-        self.puts += 1;
-    }
-
-    /// The slots' bytes, for the census.
-    fn bytes(&self) -> usize {
-        self.slots.capacity() * std::mem::size_of::<StartSlot>()
-    }
-}
-
 /// Whether a commit's fill may build forms for the blocks its settle filed
 /// into (`Options::forms_settle_builds`): the forms it builds stay in the
 /// process's memory from the write until a scan reads them, and under a
@@ -24230,6 +23799,11 @@ impl<const N: usize> Counts<N> {
     }
 }
 
+/// A handle's upkeep for its range reads: its block tables, its scan
+/// snapshot, the writes it has read from the log and not yet filed,
+/// and the positions all of them are current to. Apart from the
+/// `Reader` that holds it because the writer's can be lent: see
+/// `FormsCell`.
 struct FormsState {
     /// PROTOTYPE: the block cache's table for each segment, by position
     /// in `segs`, made on first use and dropped whenever the segments
@@ -24377,14 +23951,6 @@ struct FormsState {
     /// Copies packed at their build (`Options::copy_packed`), and packed
     /// copies a patch made the three buffers again.
     copy_packs: Counts<2>,
-    /// Scans that started in a block scans keep starting in, and scans
-    /// that started on a copy with no seek (`Options::promote_starts`).
-    hot_starts: Counts<2>,
-    /// Scans whose first block was a copy walked from the start key with
-    /// the rank never sought (`Options::zpages_seek_span`).
-    span_starts: std::cell::Cell<u64>,
-    /// The scans' start keys and their blocks (`Options::scan_start_cache`).
-    start_cache: std::cell::RefCell<StartCache>,
     /// Writes a settle filed with their cut unresolved, and filed cuts a
     /// build resolved by a seek; a build
     /// under `Options::zpages_block_cursor` resolves them where its walk
@@ -24551,9 +24117,6 @@ impl FormsState {
             copy_starts: Counts::new(),
             copy_patches: Counts::new(),
             copy_packs: Counts::new(),
-            hot_starts: Counts::new(),
-            span_starts: std::cell::Cell::new(0),
-            start_cache: std::cell::RefCell::new(StartCache::new()),
             lazy_cuts: Counts::new(),
             settle_short: Counts::new(),
             seeks_planned: std::cell::Cell::new(0),
@@ -26646,53 +26209,6 @@ mod radix {
                     "run of {n}, answer {at}"
                 );
             }
-        }
-    }
-
-    /// The start cache answers a key kept under its blob and nothing else:
-    /// not the same key under another blob, a longer or shorter key, or a
-    /// key over sixteen bytes, which it never keeps; a put over a slot's
-    /// occupant replaces it; the slots are made at the first put, at the
-    /// power of two above the entries asked for; and the empty key is a
-    /// key like any other.
-    #[test]
-    fn the_start_cache_answers_the_key_it_kept_and_no_other() {
-        let mut c = super::StartCache::new();
-        assert_eq!(c.bytes(), 0);
-        assert_eq!(c.get(7, b"key"), None);
-        c.put(100, 7, b"key", 5);
-        assert_eq!(c.slots.len(), 128);
-        assert_eq!(c.bytes(), 128 * std::mem::size_of::<super::StartSlot>());
-        assert_eq!(c.get(7, b"key"), Some(5));
-        assert_eq!(c.get(8, b"key"), None, "another blob");
-        assert_eq!(c.get(7, b"ke"), None, "a prefix");
-        assert_eq!(c.get(7, b"key\0"), None, "an extension");
-        c.put(100, 7, b"", 0);
-        assert_eq!(c.get(7, b""), Some(0), "the empty key");
-        assert_eq!(c.get(7, b"key"), Some(5));
-        let long = [b'x'; 17];
-        c.put(100, 7, &long, 9);
-        assert_eq!(
-            c.get(7, &long),
-            None,
-            "a key over sixteen bytes is never kept"
-        );
-        let sixteen = [b'y'; 16];
-        c.put(100, 7, &sixteen, 11);
-        assert_eq!(c.get(7, &sixteen), Some(11));
-        c.put(100, 7, b"key", 6);
-        assert_eq!(c.get(7, b"key"), Some(6), "the newer put stands");
-        assert_eq!((c.hits, c.puts), (5, 4));
-        // Many keys over few slots: every key asked answers its own block
-        // or nothing, never another's.
-        let mut small = super::StartCache::new();
-        for i in 0..64u32 {
-            small.put(8, 1, format!("{i:016}").as_bytes(), i);
-        }
-        assert_eq!(small.slots.len(), 8);
-        for i in 0..64u32 {
-            let got = small.get(1, format!("{i:016}").as_bytes());
-            assert!(got.is_none() || got == Some(i), "key {i}: {got:?}");
         }
     }
 }
@@ -29092,7 +28608,7 @@ impl Reader {
     /// form where it holds none or the form file cannot say.
     fn part_seek_z(&self, seg: &Seg, key: &[u8]) -> usize {
         let raw = || seg.ord.seek(key, |r| seg.raw().key_at(r));
-        if !self.z_on() || self.opts.zpages_seek_ord {
+        if !self.z_on() {
             return raw();
         }
         let Some(z) = seg.z.get() else {
@@ -29119,7 +28635,7 @@ impl Reader {
     /// (`ZFile::cut_in`) where the cell holds one in service, over the
     /// ordered index's heads and the raw records otherwise.
     fn part_cut_z(&self, seg: &Seg, rank: usize, end: usize, uk: &[u8]) -> (usize, Ordering) {
-        if !self.z_on() || self.opts.zpages_seek_ord {
+        if !self.z_on() {
             return self.cut_raw(seg, rank, end, uk);
         }
         let Some(z) = seg.z.get() else {
@@ -29544,10 +29060,6 @@ impl Reader {
     /// fallback counted where a check failed.
     fn pwalk_seek<'a>(&'a self, seg: &'a Seg, key: &[u8]) -> PWalk<'a> {
         if let Some(z) = seg.z.get().filter(|_| self.z_on()) {
-            if self.opts.zpages_seek_ord {
-                let rank = seg.ord.seek(key, |r| seg.raw().key_at(r));
-                return self.pwalk_at(seg, rank);
-            }
             match zfile::ZCursor::seek(&self.zmemo, z, seg.blob.for_zfile(), key) {
                 Ok(c) => return PWalk::Z(c),
                 Err(zfile::ZSeek::Fallback) => self.zbump(|s| &s.zfallbacks),
@@ -31093,7 +30605,7 @@ impl Reader {
 
     /// The writer's tables carried to `st`, a state published over the
     /// same live memtable since this handle last read its log -- a
-    /// seal's landing, a merge, a promotion, a piece merge -- where a
+    /// seal's landing, a merge, a promotion -- where a
     /// handle drops them. A publish no longer carries them itself, since
     /// the thread that publishes may not be the writer's: the forms it
     /// published are copied into the new state by the publish
@@ -32879,28 +32391,12 @@ impl Reader {
         self.fs().choices.get()
     }
 
-    /// This handle's scans that started in a block its scans keep starting
-    /// in, and those that started on a copy with no seek through the form
-    /// (`Options::promote_starts`).
-    #[doc(hidden)]
-    pub fn hot_start_counts(&self) -> [u64; 2] {
-        self.fs().hot_starts.get()
-    }
-
     /// EXPERIMENT: the settles' backlog density: settles, keys, and the
     /// blocks those keys fall in. Keys over blocks is what prices a patch
     /// against a build.
     #[doc(hidden)]
     pub fn settle_density(&self) -> [u64; 3] {
         self.fs().settle_density.get()
-    }
-
-    /// This handle's scans whose start block the start cache named, and
-    /// the starts it kept (`Options::scan_start_cache`).
-    #[doc(hidden)]
-    pub fn start_cache_counts(&self) -> (u64, u64) {
-        let c = self.fs().start_cache.borrow();
-        (c.hits, c.puts)
     }
 
     /// EXPERIMENT: the canonical forms table's size: forms held, their
@@ -35808,8 +35304,6 @@ impl Reader {
             slots: vec![None; nblocks],
             dense: vec![None; nblocks],
             reads: vec![0; nblocks],
-            starts: vec![0; nblocks],
-            starts_n: 0,
             touched: vec![0; nblocks],
             listed: vec![u32::MAX; nblocks],
             last_key: {
@@ -35991,12 +35485,6 @@ impl Reader {
         // an allocation of its own, so reading one is a cold line of its
         // own on a scan that streams past the cache.
         let bookkeep = self.cache_binds();
-        let promoting = self.opts.promote_entries > 0;
-        // `Options::promote_starts`: whether this scan started in a block
-        // scans keep starting in, found at its first partition and held
-        // for the blocks it walks.
-        let hot_n = self.opts.promote_starts;
-        let mut hot = false;
         let mut seen = 0usize;
         let mut cursor: &[u8] = from;
         // The partitions tile the key space in order, so the first that
@@ -36013,85 +35501,14 @@ impl Reader {
             // (`Options::zpages_scan_cursor`); under the seam's off each
             // block places its own below.
             let mut shared = PartReader::new(self, seg);
-            // The scan's first partition: the one whose start is the
-            // scan's own key, which the start cache answers for.
-            let scan_start = pi == first;
             cursor = seg.cursor_from(cursor);
             // An empty partition has one block, over no record and
             // whatever the memtables and the pieces hold in its range:
             // the seek answers rank zero, the table's one block is
             // walked as the overlay alone.
             let keys = seg.blob.keys();
-            // The block the start falls in: from the start cache, where a
-            // scan started at this key before (`Options::scan_start_cache`);
-            // else by the fence and the page's directory where they name one
-            // (`Options::zpages_seek_span`). Either way the rank is sought
-            // below only where the block's form is not a copy, which is
-            // walked from the start key by its own search. `usize::MAX`
-            // stands for the rank not sought yet.
-            let start_cached = self.opts.scan_start_cache > 0 && scan_start;
-            let blob_id = seg.blob.id();
-            let cached_b = if start_cached {
-                self.fs()
-                    .start_cache
-                    .borrow_mut()
-                    .get(blob_id, cursor)
-                    .map(|b| b as usize)
-            } else {
-                None
-            };
-            // The start's block by the ordered index's samples, in memory
-            // (`Options::promote_starts`): counted below, and where this
-            // handle holds it as a copy the copy is walked from the key by
-            // its own search, the seek through the form not made. A key
-            // whose head ties a sample names no block, and is sought.
-            let hot_on = hot_n > 0 && self.zc(seg).is_some();
-            let hot_b = if hot_on && scan_start {
-                seg.ord.floor_stride(cursor)
-            } else {
-                None
-            };
-            let hot_copy = hot_b.is_some_and(|b| {
-                let tables = self.fs().tables.borrow();
-                let held = tables[pi].borrow();
-                held.as_ref().is_some_and(|t| {
-                    matches!(
-                        t.slots.get(b).and_then(|s| s.as_deref()),
-                        Some(Cached::Block(_))
-                    )
-                })
-            });
-            let span_b = if cached_b.is_some() {
-                cached_b
-            } else if hot_copy {
-                let fs = self.fs();
-                fs.hot_starts.add(1, 1);
-                hot_b
-            } else if self.opts.zpages_seek_span {
-                self.zc(seg)
-                    .and_then(|z| z.owner_span(cursor))
-                    .and_then(|(lo, hi)| {
-                        (hi > lo && lo / CACHE_BLOCK == (hi - 1) / CACHE_BLOCK)
-                            .then_some(lo / CACHE_BLOCK)
-                    })
-            } else {
-                None
-            };
-            let (mut rank, mut same) = match span_b {
-                Some(_) => (usize::MAX, false),
-                None => self.scan_seek(seg, cursor),
-            };
+            let (rank, same) = self.scan_seek(seg, cursor);
             let owner = if same { rank } else { rank.saturating_sub(1) };
-            // The block the seek found, kept for the next scan from this
-            // key; a seek deferred below finds a block the cache named.
-            if start_cached && cached_b.is_none() && rank != usize::MAX {
-                self.fs().start_cache.borrow_mut().put(
-                    self.opts.scan_start_cache,
-                    blob_id,
-                    cursor,
-                    (owner / CACHE_BLOCK) as u32,
-                );
-            }
             let nblocks = seg.blocks();
             let tables = self.fs().tables.borrow();
             let mut held = tables[pi].borrow_mut();
@@ -36104,70 +35521,17 @@ impl Reader {
             if table.snap_gen != self.fs().snap_gen.get() {
                 table.resnap(seg, unsealed, self.fs().snap_gen.get());
             }
-            // The start counted against its block, and the scan hot from
-            // the `promote_starts`-th on: the block the samples named, or
-            // the one the seek found where the key's head tied a sample --
-            // a block's first key, one start in sixty-four.
-            let count_b = if hot_on && scan_start {
-                hot_b.or((rank != usize::MAX).then_some(owner / CACHE_BLOCK))
-            } else {
-                None
-            };
-            if let Some(b) = count_b {
-                if let Some(n) = table.starts.get_mut(b) {
-                    *n = n.saturating_add(1);
-                    hot = u32::from(*n) >= hot_n;
-                }
-                // The window: the counts halved once the partition has
-                // taken a start for every few of its blocks, so a count is
-                // a rate against the partition's mean and a block the
-                // starts pass over at that mean never reaches the line,
-                // however long the store is scanned.
-                table.starts_n += 1;
-                if table.starts_n as usize >= (table.starts.len() / PROMOTE_STARTS_WINDOW).max(16) {
-                    table.starts_n = 0;
-                    for n in table.starts.iter_mut() {
-                        *n >>= 1;
-                    }
-                }
-                // A copy is taken into the cache's spare room and never
-                // into room the forms the walks need would be shed for:
-                // where a block's worth more would pass three quarters of
-                // the budget a hot scan copies nothing, and walks what
-                // copies there are.
-                let budget = self.cache_budget();
-                let with_copy = self.fs().cache_bytes.get() + PROMOTE_STARTS_COPY;
-                if hot && budget > 0 && with_copy / 3 > budget / 4 {
-                    hot = false;
-                }
-                let fs = self.fs();
-                fs.hot_starts.add(0, u64::from(hot));
-            }
             // Clean throughout is a statement about the snapshot's span
             // over the partition, which is re-taken above only with a
             // snapshot in hand: a carry leaves the span empty, so without
             // one the shortcut would walk the partition past every
             // unsealed key over it. The blocks below answer rightly
             // either way.
-            // Not under the form file with the promotion on: the bulk
-            // walk decodes a group a page every time, and only the walk
-            // through the blocks promotes the blocks read again to
-            // copies, which decode nothing (`Options::zpages_promote_copies`).
-            // Nor for a scan that started in a block scans keep starting
-            // in, or on a copy (`Options::promote_starts`): its blocks are
-            // the ones to copy, and a copy is walked through the blocks.
-            let promote_copies = (self.opts.zpages_promote_copies
-                && self.opts.promote_entries > 0
-                && self.zc(seg).is_some())
-                || (hot_on && (hot || hot_copy));
-            if table.clean_throughout() && !canonical && !promote_copies {
+            if table.clean_throughout() && !canonical {
                 // The suite's scan workload, and any store between a flush
                 // and its next write: one walk from the seek, as the bulk
                 // walk makes it. Measured through the blocks it was a
                 // tenth slower, in first touches and bookkeeping.
-                if rank == usize::MAX {
-                    (rank, _) = self.scan_seek(seg, cursor);
-                }
                 if rank < keys {
                     let want = (keys - rank).min(limit - seen);
                     if self.blocks_willneed(seg) {
@@ -36188,7 +35552,7 @@ impl Reader {
                     None => break,
                 }
             }
-            let mut b = span_b.unwrap_or(owner / CACHE_BLOCK);
+            let mut b = owner / CACHE_BLOCK;
             let mut first = true;
             // Whether the block this iteration walks was fetched by the
             // one before, as the next block it would cross into: the
@@ -36310,52 +35674,20 @@ impl Reader {
                 // not. Both are current -- a write drops the copy and
                 // patches the cheap form -- so the pick costs one load
                 // and a branch.
-                // Under the form file a copy this handle promoted stands in
-                // its own slot and is read before the canonical form, which
-                // a handle at the writer's commit otherwise takes as the
-                // block (`Options::zpages_promote_copies`): the copy is
-                // current to this handle's own position, which its settle
-                // keeps, and the canonical form would cost a group decoded.
-                let in_slot = (self.opts.zpages_promote_copies || hot_on) && self.zc(seg).is_some();
-                let own_copy =
-                    in_slot && matches!(table.slots[b].as_deref(), Some(Cached::Block(_)));
-                let cheap: &Cached = match canon {
-                    Some(f) if !own_copy => f,
-                    _ => table.slots[b].as_deref().expect("just built"),
+                let form: &Cached = match canon {
+                    Some(f) => f,
+                    None => table.slots[b].as_deref().expect("just built"),
                 };
-                let dense: Option<&Cached> = if promoting {
-                    table.dense[b].as_deref()
-                } else {
-                    None
-                };
-                let form: &Cached = dense.unwrap_or(cheap);
-                // The rank the span left unsought, sought now for a form
-                // walked by rank; a copy needs none.
-                if first && rank == usize::MAX && !matches!(form, Cached::Block(_)) {
-                    (rank, same) = self.scan_seek(seg, cursor);
-                    debug_assert_eq!(
-                        (if same { rank } else { rank.saturating_sub(1) }) / CACHE_BLOCK,
-                        b,
-                        "the span named another block than the seek"
-                    );
-                }
-                let start = if !first || rank == usize::MAX {
-                    lo
-                } else {
-                    rank.max(lo)
-                };
-                // The kind the walk reads, for the promotion after it,
-                // which judges what was walked -- the canonical form as
-                // much as this handle's own.
+                let start = if !first { lo } else { rank.max(lo) };
+                // The kind the walk reads, for the conversion's credit after
+                // it, which judges what was walked.
                 let walked_kind: u8 = match form {
                     Cached::Block(_) => 0,
                     Cached::Sparse(_) => 1,
                     Cached::Clean => 2,
                     Cached::Wide(_) => 3,
                 };
-                self.fs()
-                    .choices
-                    .add(if dense.is_some() { 2 } else { 3 }, 1);
+                self.fs().choices.add(3, 1);
                 self.fs().walk_kinds.add(
                     match form {
                         Cached::Block(_) => 0,
@@ -36366,13 +35698,12 @@ impl Reader {
                 );
                 let took_from = seen;
                 // The first block this turn walks: the clean run below may
-                // take several, and the promotion after the walk credits
-                // each with what the run took from it.
+                // take several, and the conversion's credit after the walk
+                // is for a turn of one.
                 let run_b0 = b;
                 // The entry a copy's walk starts at, where the walk takes
                 // it by rank: this block's start less its first rank.
-                let copy_at =
-                    (self.opts.copy_prefetch_span && rank != usize::MAX).then(|| start - lo);
+                let copy_at = self.opts.copy_prefetch_span.then(|| start - lo);
                 let copy_span = self.opts.copy_prefetch_span;
                 // The entry a packed copy's walk starts at: the first of a
                 // block after the scan's first, and in the first the
@@ -36381,7 +35712,7 @@ impl Reader {
                 let packed_at = if !first {
                     Some((0, false))
                 } else {
-                    (rank != usize::MAX).then(|| (start - lo, true))
+                    Some((start - lo, true))
                 };
                 if !fetched {
                     prefetch_block(
@@ -36500,7 +35831,7 @@ impl Reader {
                         // entries are the block's records; the cursor is
                         // above record `start - 1` and not above `start`,
                         // so no entry between them is skipped.
-                        let at_rank = blk.identity_for(src.seg.keyseq) && rank != usize::MAX;
+                        let at_rank = blk.identity_for(src.seg.keyseq);
                         let i = if !first {
                             0
                         } else if at_rank {
@@ -36516,10 +35847,6 @@ impl Reader {
                         };
                         if first {
                             self.fs().copy_starts.add(usize::from(!at_rank), 1);
-                            if rank == usize::MAX {
-                                let fs = self.fs();
-                                fs.span_starts.set(fs.span_starts.get() + 1);
-                            }
                         }
                         if let Some((kl, vl)) = blk.fixed {
                             // One stream of records, key then value: no
@@ -36587,105 +35914,6 @@ impl Reader {
                                     self.convert_walked(&ctx, src, table, pi, b, Some(unsealed))?;
                                 } else {
                                     self.fs().tables_complete.set(false);
-                                }
-                            }
-                        }
-                    }
-                }
-                // What this read took from the block is what pays for a
-                // copy of it; past the crossover the store holds it both
-                // ways from here on. Only a block walked as deltas has
-                // anything to gain: a clean one is already the bulk
-                // walk's, and a dense cheap form is a copy already.
-                // Under `Options::promote_starts` a hot scan's blocks are
-                // copied at once, whatever it took from each, and no other
-                // scan's.
-                let promote = if hot_on {
-                    usize::from(hot)
-                } else {
-                    self.opts.promote_entries
-                };
-                // Under the form file the copy stands in this handle's slot
-                // as the block's one form (`Options::zpages_promote_copies`);
-                // a block walked as a copy has nothing to promote.
-                // A copy is built from the snapshot; a walk without one
-                // leaves the promotion to the next.
-                if promote > 0 && !(in_slot && walked_kind == 0) {
-                    // The blocks this turn walked -- one, or the clean run's
-                    // several -- each credited with the keys the walk took
-                    // from it, and each judged on its own ranks: a run's
-                    // keys credited to its last block, and that block copied
-                    // from the first block's ranks, answered a later scan
-                    // from the wrong block's records.
-                    let took_all = seen - took_from;
-                    for k in run_b0..=b {
-                        if table.dense[k].is_some() {
-                            continue;
-                        }
-                        let (klo, khi) = (k * CACHE_BLOCK, ((k + 1) * CACHE_BLOCK).min(keys));
-                        let took = if run_b0 == b {
-                            took_all
-                        } else {
-                            // The run's records are the ranks from its
-                            // start, one a key.
-                            (start + took_all).min(khi).saturating_sub(start.max(klo))
-                        };
-                        if took == 0 {
-                            continue;
-                        }
-                        table.reads[k] = table.reads[k].saturating_add(took as u32);
-                        // A walked block is copied only below the wide bound:
-                        // past it the block holds more than a copy should. Under
-                        // the form file the walked form is judged, the canonical
-                        // one included, and a clean block repays a copy, since
-                        // its walk is a group decoded a walk; the raw walk
-                        // streams its records, and the copy beside the cheap
-                        // form is for a block walked as deltas.
-                        let repays = if in_slot {
-                            match walked_kind {
-                                1 | 2 => true,
-                                3 => BuildCtx::overlay_count(table, k) <= WIDE,
-                                _ => false,
-                            }
-                        } else {
-                            match table.slots[k].as_deref() {
-                                Some(Cached::Sparse(_)) => true,
-                                Some(Cached::Wide(_)) => BuildCtx::overlay_count(table, k) <= WIDE,
-                                _ => false,
-                            }
-                        };
-                        if table.reads[k] as usize >= promote && repays {
-                            let ctx = BuildCtx {
-                                dense_from: 1,
-                                copy_dense: true,
-                                ..self.build_ctx()
-                            };
-                            // `materialize` leaves a block with nothing over
-                            // it clean, so a clean block's copy is the records
-                            // between the overlay's keys, all of them.
-                            let copied = if in_slot && walked_kind == 2 {
-                                let ov = ctx.overlay_all(src, table, k, unsealed)?;
-                                let mut own = PartReader::new(self, seg);
-                                Cached::Block(ctx.copy_block(src, &mut own, klo..khi, &ov)?)
-                            } else {
-                                ctx.materialize(src, None, table, k, unsealed)?
-                            };
-                            if matches!(copied, Cached::Block(_)) {
-                                let bytes = self.fbytes(&copied);
-                                self.fs().choices.add(0, 1);
-                                self.fs().choices.add(4, bytes as u64);
-                                if in_slot {
-                                    self.unlist(pi, k, table);
-                                    let built = self.share_form(copied);
-                                    self.count_built_kind(&built);
-                                    table.slots[k] = Some(built);
-                                    self.list_built_bytes(pi, k, table, bytes);
-                                    self.shed(pi, k, table);
-                                } else {
-                                    self.fs()
-                                        .cache_bytes
-                                        .set(self.fs().cache_bytes.get() + bytes);
-                                    table.dense[k] = Some(std::sync::Arc::new(copied));
                                 }
                             }
                         }
@@ -37290,7 +36518,6 @@ impl Reader {
             aux += (t.slots.capacity() * 8
                 + t.dense.capacity() * 8
                 + t.reads.capacity() * 4
-                + t.starts.capacity()
                 + t.touched.capacity() * 4
                 + t.listed.capacity() * 4
                 + t.dirty.capacity()
@@ -37324,7 +36551,6 @@ impl Reader {
             + fs.settle_run.borrow().capacity()
             + fs.settle_offs.borrow().capacity() * 8
             + fs.emit_offs.borrow().capacity() * 8
-            + fs.start_cache.borrow().bytes()
             + fs.pending_frozen
                 .borrow()
                 .iter()
@@ -37576,9 +36802,8 @@ impl Reader {
             cursor = seg.cursor_from(cursor);
             // A covered partition walks through a cursor that keeps its
             // group across the unsealed keys it meets
-            // (`zfile::ZCursor::walk_until`); the heads arm takes the loop
-            // below.
-            if !self.opts.zpages_seek_ord && self.z_on() && seg.z.get().is_some() {
+            // (`zfile::ZCursor::walk_until`).
+            if self.z_on() && seg.z.get().is_some() {
                 if let PWalk::Z(c) = self.pwalk_seek(seg, cursor) {
                     seen = self.scan_partition_cursor(
                         seg,
@@ -44898,14 +44123,6 @@ impl Db {
         self.r.fs().copy_packs.get()
     }
 
-    /// The writer's scans that started in a block its scans keep starting
-    /// in, and those that started on a copy with no seek through the form
-    /// (`Options::promote_starts`).
-    pub fn hot_starts(&self) -> [u64; 2] {
-        self.take_back_upkeep();
-        self.r.fs().hot_starts.get()
-    }
-
     /// The sweeps at an operation's end answered from the remembered pin
     /// without a walk of the reader table (`Readers::oldest_for`).
     pub fn sweep_shortcuts(&self) -> u64 {
@@ -44973,21 +44190,6 @@ impl Db {
         self.shared
             .settle_sheds_declined
             .load(AtomicOrdering::Relaxed)
-    }
-
-    /// The writer's own scans whose first block was a copy walked with the
-    /// rank never sought (`Options::zpages_seek_span`).
-    pub fn span_starts(&self) -> u64 {
-        self.take_back_upkeep();
-        self.r.fs().span_starts.get()
-    }
-
-    /// The writer's own scans whose start block the start cache named,
-    /// and the starts it kept (`Options::scan_start_cache`).
-    pub fn start_cache_counts(&self) -> (u64, u64) {
-        self.take_back_upkeep();
-        let c = self.r.fs().start_cache.borrow();
-        (c.hits, c.puts)
     }
 
     /// The writer's own writes a settle filed with their cut unresolved,
@@ -48198,8 +47400,6 @@ impl Reader {
                 slots: (0..nblocks).map(|_| None).collect(),
                 dense: (0..nblocks).map(|_| None).collect(),
                 reads: vec![0; nblocks],
-                starts: vec![0; nblocks],
-                starts_n: 0,
                 touched: vec![0; nblocks],
                 listed: vec![u32::MAX; nblocks],
                 last_key: Vec::new(),
@@ -53233,10 +52433,6 @@ struct Maint {
     /// names its outputs instead, which is what makes the swap atomic
     /// across a crash.
     compacting: Vec<Merging>,
-    /// A piece merge in flight: its inputs' names and its thread. Its
-    /// inputs and a partition merge's are disjoint, each excluding the
-    /// other's at its start, so the two run beside each other.
-    tiering: Option<Compaction>,
     /// The seals in flight, landed in the order they were handed: a seal's
     /// WAL is retired only after its own manifest, and the manifest's
     /// covered sequence is a maximum, so a later seal landed first would
@@ -53674,7 +52870,6 @@ impl Maint {
             MaintAsk::Settle => {
                 self.join_seal(false)?;
                 self.join_compact()?;
-                self.join_tier()?;
                 z_finish_wait(&self.shared);
                 self.z_rewarm_join();
                 self.z_join_asks();
@@ -53696,7 +52891,6 @@ impl Maint {
             MaintAsk::ZSettle => {
                 self.join_seal(false)?;
                 self.join_compact()?;
-                self.join_tier()?;
                 z_finish_wait(&self.shared);
                 self.z_rewarm_join();
                 self.z_join_asks();
@@ -53708,9 +52902,7 @@ impl Maint {
                 loop {
                     self.collect();
                     self.z_step();
-                    let quiet = self.compacting.is_empty()
-                        && self.tiering.is_none()
-                        && self.sealing.is_empty();
+                    let quiet = self.compacting.is_empty() && self.sealing.is_empty();
                     if quiet && !self.z_pending() {
                         break;
                     }
@@ -53736,14 +52928,13 @@ impl Maint {
     }
 
     /// Whatever finished, landed: a seal's phase as its thread signals it,
-    /// a merge, a piece merge. On the thread of its own, nothing else
+    /// a merge. On the thread of its own, nothing else
     /// would; inline, the next seal or the commit that finds a seal
     /// finished does the same through `Db::commit`.
     fn collect(&mut self) {
         let (readable, sealed) = self.seal_phases_due();
         let merged = self.merge_finished();
-        let tiered = self.tiering.as_ref().is_some_and(|(_, h)| h.is_finished());
-        if !(readable || sealed || merged || tiered) {
+        if !(readable || sealed || merged) {
             return;
         }
         // A test's hold, asked where the landings' syscalls follow.
@@ -53761,14 +52952,11 @@ impl Maint {
         // or replays the WAL over a whole one. The landing waits for phase
         // D, two fsyncs at most.
         let between = self.seal_between_phases();
-        if between && (merged || tiered) {
+        if between && merged {
             SealCounts::add(&self.shared.seal_counts.held_landings, 1);
         }
         if merged && done.is_ok() && !between {
             done = self.join_finished();
-        }
-        if tiered && done.is_ok() && !between {
-            done = self.join_tier();
         }
         // The merges the landed set makes due, planned here as a seal's
         // durable landing plans them (`Options::merge_chains`), while reads
@@ -53781,7 +52969,7 @@ impl Maint {
         // plans, since merges chained through a burst ran beside its
         // writes; a settle joins the merge in flight itself and plans
         // nothing, as before.
-        if (merged || tiered) && done.is_ok() && !between {
+        if merged && done.is_ok() && !between {
             let life = self.scan_life();
             let reads = life != self.chain_life;
             self.chain_life = life;
@@ -53947,7 +53135,6 @@ impl Maint {
         // either; the seal's durable landing looks again.
         if !(self.opts.adaptive_shape && self.opts.compact)
             || !self.compacting.is_empty()
-            || self.tiering.is_some()
             || self.seal_between_phases()
         {
             return;
@@ -54052,9 +53239,6 @@ impl Maint {
         for m in self.compacting.drain(..) {
             let _ = m.handle.join();
         }
-        if let Some((_, h)) = self.tiering.take() {
-            let _ = h.join();
-        }
         if self.pending_on()
             && !self.pending.is_empty()
             && !self.shared.seal_wedged.load(AtomicOrdering::Acquire)
@@ -54097,7 +53281,6 @@ impl Maint {
         }
         if !self.sealing.is_empty()
             || !self.compacting.is_empty()
-            || self.tiering.is_some()
             || self.seal_between_phases()
             || self.shared.seal_wedged.load(AtomicOrdering::Acquire)
         {
@@ -54181,7 +53364,6 @@ impl Maint {
             retiring_tmps: Vec::new(),
             spares: Vec::new(),
             compacting: Vec::new(),
-            tiering: None,
             sealing: std::collections::VecDeque::new(),
             seals_stopped: false,
             flush_merge: false,
@@ -54324,8 +53506,7 @@ impl Maint {
         hi.is_none()
     }
 
-    /// Whether `name` is an input of the merge or the piece merge in
-    /// flight. A promotion renames what it promotes, and a merge's landing
+    /// Whether `name` is an input of a merge in flight. A promotion renames what it promotes, and a merge's landing
     /// replaces its inputs by name, so a partition promoted under a merge
     /// survived its landing beside the outputs that replaced it: two
     /// generations of partitions over one range, and the next merge over
@@ -54335,10 +53516,6 @@ impl Maint {
         self.compacting
             .iter()
             .any(|m| m.inputs.iter().any(|n| n == name))
-            || self
-                .tiering
-                .as_ref()
-                .is_some_and(|(inputs, _)| inputs.iter().any(|n| n == name))
     }
 
     /// A merge's writers' options (`Db::segment_opts`), their arrays
@@ -54407,8 +53584,8 @@ impl Maint {
     /// left the queue, where the drain still has work, where the seal's
     /// thread returned before it was readable, and where a seal handed
     /// before the drain's is still in flight. The work is what `drain`
-    /// does, named as it names it: a merge or a piece merge to join, and a
-    /// level-0 piece to partition. Either merge holds a level-0 input
+    /// does, named as it names it: a merge to join, and a
+    /// level-0 piece to partition. A merge holds a level-0 input
     /// while it runs, so the piece is what a store reaching here shows,
     /// and the two are asked apart all the same, as the joins they are.
     fn drain_readable(&mut self) -> Result<bool> {
@@ -54438,7 +53615,6 @@ impl Maint {
         }
         if !self.sealing.front().is_some_and(|f| f.landed)
             || !self.compacting.is_empty()
-            || self.tiering.is_some()
             || self.segs().iter().any(|s| s.level == 0)
         {
             return Ok(false);
@@ -54648,7 +53824,7 @@ impl Maint {
             )?));
         }
         self.rank_before_publish(&segs)?;
-        self.publish_segs_with(segs, false, Some(table));
+        self.publish_segs_with(segs, Some(table));
         self.shared.drain_steps.stamp(17);
         // What the manifests on the device cover as this landing begins:
         // the seal before this one's end, durable before this one landed.
@@ -54880,7 +54056,6 @@ impl Maint {
     fn landed_decisions(&mut self) -> Result<()> {
         if self.opts.compact {
             self.maybe_compact()?;
-            self.maybe_tier()?;
         }
         self.chain_life = self.scan_life();
         SealCounts::add(&self.shared.seal_counts.plans, 1);
@@ -54903,15 +54078,11 @@ impl Maint {
         if !(self.opts.merge_plan_idle && self.opts.merge_chains && self.opts.compact) {
             return;
         }
-        // As the landing's chain: no plan while a merge or a piece merge
-        // runs, and none while a seal is between its phases, since a
+        // As the landing's chain: no plan while a merge runs, and none while a seal is between its phases, since a
         // promotion the plan makes publishes a manifest that would name
         // the seal's segments before they are durable; the count is left
         // as it was, so the next turn of the loop looks again.
-        if self.compacting.len() >= self.merges_room()
-            || self.tiering.is_some()
-            || self.seal_between_phases()
-        {
+        if self.compacting.len() >= self.merges_room() || self.seal_between_phases() {
             return;
         }
         let life = self.scan_life();
@@ -54961,7 +54132,7 @@ impl Maint {
     }
 
     fn publish_segs(&mut self, segs: Vec<std::sync::Arc<Seg>>) {
-        self.publish_segs_with(segs, false, None)
+        self.publish_segs_with(segs, None)
     }
 
     /// What a flush does once its seal has landed: the merges in flight
@@ -54969,7 +54140,6 @@ impl Maint {
     /// scheduled where the flush does not partition; see `Db::flush`.
     fn drain(&mut self) -> Result<()> {
         self.join_compact()?;
-        self.join_tier()?;
         // Leave the store routed. A flush is a caller saying it has
         // stopped writing, and what it leaves behind otherwise is a set of
         // OVERLAPPING full-range segments -- each one costing every
@@ -55034,7 +54204,6 @@ impl Maint {
                 }
             }
             self.join_compact()?;
-            self.join_tier()?;
             rounds += 1;
             if rounds > 64 {
                 return Err(err("flush: level 0 did not drain in 64 merge rounds"));
@@ -55056,8 +54225,7 @@ impl Maint {
     /// and the retry finds it there, at the front once the seals before it
     /// have landed. The published forms are carried by the publish
     /// (`State::carry_published`), and the writer carries its own at its
-    /// next look at the log (`Reader::rebase_tables`); with `tier`, a
-    /// piece merge's, no partition is rewritten. Not where the landing
+    /// next look at the log (`Reader::rebase_tables`). Not where the landing
     /// replaces the live table: a freeze files the writer's backlog first,
     /// so every form of the state it replaces is current to the frozen
     /// table's whole log, but a hand-off files nothing, and a form copied
@@ -55073,7 +54241,6 @@ impl Maint {
     fn publish_segs_with(
         &mut self,
         mut segs: Vec<std::sync::Arc<Seg>>,
-        tier: bool,
         landed: Option<&std::sync::Arc<MemTable>>,
     ) {
         let l0_aligned = sort_segs(&mut segs);
@@ -55116,7 +54283,7 @@ impl Maint {
             let layout = Db::layout_of(
                 cur,
                 &segs,
-                !tier,
+                true,
                 &self.shared.same_blocks_asked,
                 Some(&self.r),
             );
@@ -55223,124 +54390,6 @@ impl Maint {
         self.sweep_retired_forms();
     }
 
-    /// Start a piece merge where a partition's range holds `tier_pieces`
-    /// aligned pieces that no partition merge holds as inputs, one range
-    /// at a time; collect a finished one first, since the pieces it
-    /// replaced are what the decision counts.
-    fn maybe_tier(&mut self) -> Result<()> {
-        let n = self.opts.tier_pieces;
-        if n == 0 {
-            return Ok(());
-        }
-        if let Some((_, h)) = &self.tiering {
-            if !h.is_finished() {
-                return Ok(());
-            }
-            self.join_tier()?;
-        }
-        let busy: Vec<String> = self
-            .compacting
-            .iter()
-            .flat_map(|m| m.inputs.iter().cloned())
-            .collect();
-        let parts: Vec<Fence> = self
-            .segs()
-            .iter()
-            .filter(|s| s.level > 0)
-            .map(|s| (s.lo.clone(), s.hi.clone()))
-            .collect();
-        for (lo, hi) in parts {
-            let pieces: Vec<String> = self
-                .segs()
-                .iter()
-                .filter(|s| s.level == 0 && s.lo == lo && s.hi == hi && !busy.contains(&s.name))
-                .map(|s| s.name.clone())
-                .collect();
-            if pieces.len() >= n {
-                return self.start_tier(lo, hi, pieces);
-            }
-        }
-        Ok(())
-    }
-
-    /// `inputs` are the range's pieces oldest first, as the live set
-    /// orders them; the output takes the newest one's covered sequence.
-    fn start_tier(&mut self, lo: Vec<u8>, hi: Option<Vec<u8>>, inputs: Vec<String>) -> Result<()> {
-        let end_seq = inputs
-            .iter()
-            .filter_map(|n| Db::name_end_seq(n))
-            .max()
-            .unwrap_or(self.covered_seq);
-        let id = self.alloc_segs(1);
-        let plan = TierPlan {
-            dir: self.dir.clone(),
-            inputs: inputs.clone(),
-            id,
-            end_seq,
-            lo,
-            hi,
-            opts: self.merge_opts(),
-            background_io: self.opts.background_io,
-            sync_every: self.opts.seal_sync_every,
-            inline_max: self.opts.inline_bytes,
-            ord_durable: self.opts.ord_durable,
-            read_ahead: self.merge_window(),
-            ahead_shares: self.opts.merge_ahead_shares,
-            counts: Some(self.shared.clone()),
-            zfinish: self.z_finish_plan_repicked(),
-        };
-        let wake = self.wake.clone();
-        let live = self.shared.life.job();
-        let handle = std::thread::spawn(move || {
-            let _live = live;
-            let out = tier_run(plan);
-            if let Some(t) = wake {
-                t.unpark();
-            }
-            out
-        });
-        self.tiering = Some((inputs, handle));
-        Ok(())
-    }
-
-    /// Collect a piece merge as a partition merge is collected: the
-    /// output in for the inputs, the manifest naming it, then the inputs
-    /// deleted; a crash on either side of the manifest leaves one
-    /// complete set and an orphan the open sweeps.
-    fn join_tier(&mut self) -> Result<()> {
-        let Some((inputs, handle)) = self.tiering.take() else {
-            return Ok(());
-        };
-        self.z_cancel_inputs(&inputs);
-        let outputs = self
-            .r
-            .unlent(|| handle.join())
-            .map_err(|_| err("tier thread panicked"))??;
-        let mut merged: Vec<std::sync::Arc<Seg>> = self
-            .segs()
-            .iter()
-            .filter(|seg| !inputs.contains(&seg.name))
-            .cloned()
-            .collect();
-        for name in &outputs {
-            merged.push(std::sync::Arc::new(Seg::open(
-                &self.dir,
-                name,
-                self.advice_random(),
-                self.opts.read_advice != ReadAdvice::Normal,
-                self.opts.segment.checksums,
-                true,
-            )?));
-        }
-        self.rank_before_publish(&merged)?;
-        self.publish_segs_with(merged, true, None);
-        self.publish()?;
-        for name in &inputs {
-            self.retire_seg(name);
-        }
-        Ok(())
-    }
-
     /// Unlink a retired segment, and the ordered index named after it when
     /// no live segment still claims that index.
     ///
@@ -55444,21 +54493,7 @@ impl Maint {
         self.join_finished()?;
         // Level 0 is newer than the level below it, every piece of it, so
         // a partition merge may take only a prefix of a range's pieces by
-        // age: the pieces present when it starts. A piece merge in flight
-        // holds some of them, and a partition merge started beside it took
-        // the piece sealed after them and folded it under them -- the
-        // oracle read a key's values out of order, and lost a deleted
-        // key's older values to a tombstone the merge had dropped. So no
-        // partition merge starts while a piece merge runs; a finished one
-        // is collected first, since the piece it made is what the count
-        // below sees. The other way round is safe: a partition merge's
-        // inputs are the range's oldest pieces, so the pieces a merge
-        // beside it takes are all newer.
-        match &self.tiering {
-            Some((_, h)) if h.is_finished() => self.join_tier()?,
-            Some(_) => return Ok(()),
-            None => {}
-        }
+        // age: the pieces present when it starts.
         // One selection rule for both schedulers, so they cannot drift: a
         // range is due when it holds `l0_trigger` pieces, a piece not
         // aligned to the live ranges selects every range it overlaps, and
@@ -55531,7 +54566,7 @@ impl Maint {
 
     /// The landing's chain and the idle plan: merges planned at `trigger`
     /// until as many run as may (`Options::merge_parallel`) or a plan
-    /// starts none, then a piece merge.
+    /// starts none.
     fn plan_merges(&mut self, trigger: usize) -> Result<()> {
         loop {
             let before = self.compacting.len();
@@ -55541,7 +54576,7 @@ impl Maint {
                 break;
             }
         }
-        self.maybe_tier()
+        Ok(())
     }
 
     /// The due ranges one merge takes under the landing's plan
@@ -56084,7 +55119,7 @@ impl Maint {
         // durable, and nothing here asks: the paths that write a manifest
         // are held where they already hold one while a seal is between its
         // phases, which a stopped queue is for good
-        // (`seal_between_phases`): a merge's and a tier's landing
+        // (`seal_between_phases`): a merge's landing
         // (`collect`, and inline the commit's look), a promotion
         // (`shape_if_read`) and the idle plan; the writer's asks (a drain,
         // a settle) end at `join_seal`, which answers the stopped queue
@@ -56608,8 +55643,7 @@ impl Maint {
         }
         self.z_conv_seen = seen;
         self.z_conv_heat = heats;
-        let rewriting =
-            !self.compacting.is_empty() || self.tiering.is_some() || !self.sealing.is_empty();
+        let rewriting = !self.compacting.is_empty() || !self.sealing.is_empty();
         let (Some(budget), Some(dt)) = (budget, dt) else {
             return None;
         };
@@ -57332,7 +56366,7 @@ impl Maint {
                 (self.state().lives, self.mem().committed_len())
             };
             let wrote = self.z_hot_fill_writes.replace(writes) != Some(writes);
-            let quiet = !wrote && self.compacting.is_empty() && self.tiering.is_none();
+            let quiet = !wrote && self.compacting.is_empty();
             // A quiet look's room with the growth share in it
             // (`Options::zpages_hot_fill_quiet`): the share is kept for a
             // write mix's growth, and a stretch with no writes has none to
@@ -57684,7 +56718,7 @@ impl Maint {
                 self.z_rewarm_due = true;
             }
         }
-        let merging = !self.compacting.is_empty() || self.tiering.is_some();
+        let merging = !self.compacting.is_empty();
         if !self.z_rewarm_due || self.z_rewarm.is_some() || merging {
             return;
         }
@@ -58223,9 +57257,7 @@ impl Maint {
             census,
             build,
             footprint,
-            rewriting: !self.compacting.is_empty()
-                || self.tiering.is_some()
-                || !self.sealing.is_empty(),
+            rewriting: !self.compacting.is_empty() || !self.sealing.is_empty(),
         };
         let d = self.zsel.step(&input);
         // The buy before the crossing: the crossing made now, ahead of the
@@ -59828,23 +58860,20 @@ impl Maint {
             3
         } else if !self.compacting.is_empty() {
             4
-        } else if self.tiering.is_some() {
-            5
         } else if self.opts.zpages_land_scans_far && self.scans_near() {
-            7
+            6
         } else {
             0
         };
         if self.z_trace && land && self.z_land_reason.replace(held_by) != held_by {
             eprintln!(
-                "zland t={:.1} held_by {} due {} past_budget {} past_line {} compacting {} tiering {} sealing {} partitions {}",
+                "zland t={:.1} held_by {} due {} past_budget {} past_line {} compacting {} sealing {} partitions {}",
                 self.z_epoch.elapsed().as_secs_f64(),
-                ["none", "off", "under the line", "installed", "a merge", "a piece merge", "a seal", "scans near"][held_by as usize],
+                ["none", "off", "under the line", "installed", "a merge", "a seal", "scans near"][held_by as usize],
                 self.z_land_due,
                 self.z_past_budget,
                 self.z_land_past,
                 !self.compacting.is_empty(),
-                self.tiering.is_some(),
                 self.sealing.len(),
                 self.segs().iter().filter(|s| s.level > 0).count(),
             );
@@ -60485,7 +59514,7 @@ impl Maint {
             let (saving, vanished) = self.zsel.evidence_state();
             let buy = self.zsel.buy_state(input.now);
             eprintln!(
-                "zselect t={:.2} {:?} gate {} census {} build {} sample {} event {:?} rewriting {} ops {} model {:?} e2 {:?} costs {:?} win r {}/{} s {}/{} refaults {:?} saving {:?} vanished {} theta {:.4}/{:.4} foot {}/{} gen {:x} inflight {}{}{} buy {:?}",
+                "zselect t={:.2} {:?} gate {} census {} build {} sample {} event {:?} rewriting {} ops {} model {:?} e2 {:?} costs {:?} win r {}/{} s {}/{} refaults {:?} saving {:?} vanished {} theta {:.4}/{:.4} foot {}/{} gen {:x} inflight {}{} buy {:?}",
                 self.z_epoch.elapsed().as_secs_f64(),
                 d.phase,
                 d.gate,
@@ -60511,7 +59540,6 @@ impl Maint {
                 ev.model_records.load(AtomicOrdering::Relaxed),
                 input.generation,
                 u8::from(!self.compacting.is_empty()),
-                u8::from(self.tiering.is_some()),
                 self.sealing.len(),
                 buy,
             );
@@ -61403,12 +60431,6 @@ impl Maint {
                 return Ok(());
             }
         }
-        // No piece merge runs when a partition merge starts, so the pieces
-        // taken here are every piece of the ranges, the oldest included.
-        debug_assert!(
-            self.tiering.is_none(),
-            "a partition merge started beside a piece merge"
-        );
         let fences = fences.map(|fs| self.cover_inputs(fs));
         let inputs: Vec<String> = match &fences {
             None => self.live_names(),

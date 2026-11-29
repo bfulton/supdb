@@ -57,9 +57,6 @@
 //!   reruns as the same configuration and the same operations with the
 //!   cache off. Unset, no seed has the cache and the draw is not made, so a
 //!   seed's other choices are not those it makes under the three.
-//! - `ZFUZZ_PROMOTE`: set, with the form forced and the cache on, the `z`
-//!   store holds a block read a few entries' worth as a copy in its slot
-//!   under a small budget (`Options::zpages_promote_copies`).
 //! - `ZFUZZ_OPTVARY`: set, a seed turns compaction, promotion or the
 //!   compact form's block cursor off, each with a chance of 15%; and holds its log in
 //!   the process in a quarter of the seeds (`SyncPolicy::Explicit`,
@@ -343,11 +340,6 @@ struct Cfg {
     big: bool,
     compact: bool,
     promote: bool,
-    /// The scans' start keys kept with their blocks
-    /// (`Options::scan_start_cache`, off); on in some seeds under
-    /// `ZFUZZ_OPTVARY`, so a scan that takes its block from the cache is
-    /// read against the model too.
-    start_cache: bool,
     /// The record coding with its tails stored raw
     /// (`Options::zpages_raw_tails`, off); on in some seeds under
     /// `ZFUZZ_OPTVARY`.
@@ -362,11 +354,6 @@ struct Cfg {
     /// when these were added.
     point_part: bool,
     point_keys: bool,
-    /// The scans started in a block before its scans hold the blocks they
-    /// walk as copies under the form (`Options::promote_starts`): two in
-    /// a quarter of the seeds under `ZFUZZ_OPTVARY`, the side generator's
-    /// next draw, and the engine's otherwise.
-    hot_starts: u32,
     /// The block path's cursor steps the fence to the next entry
     /// (`Options::zpages_cursor_steps`) and a sparse stride walk steps its
     /// key by the field (`Options::zpages_stride_step_direct`): each on in
@@ -735,7 +722,9 @@ fn pick_cfg(rng: &mut Rng, want_cache: bool) -> Cfg {
     // The draw `zpages_walk_part` took, kept so that the draws after it
     // stand.
     let _ = side.chance(25);
-    let hot_two = side.chance(25);
+    // The draw `promote_starts` took, kept so that the draws after it
+    // stand.
+    let _ = side.chance(25);
     let (steps_on, direct_on) = (side.chance(50), side.chance(50));
     let (heads_on, land_on) = (side.chance(50), side.chance(50));
     let quiet_on = side.chance(50);
@@ -818,7 +807,7 @@ fn pick_cfg(rng: &mut Rng, want_cache: bool) -> Cfg {
         big: rng.chance(25),
         compact: !(std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(15)),
         promote: !(std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(15)),
-        start_cache: {
+        raw_tails: {
             // The draws the checked views, the memo asked first and the
             // block's one cursor took (`Options::zpages_trusted_views`,
             // `Options::zpages_memo_first`, `Options::zpages_block_cursor`,
@@ -833,21 +822,15 @@ fn pick_cfg(rng: &mut Rng, want_cache: bool) -> Cfg {
             let _ = std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25);
             let _ = std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25);
             let _ = !(std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(15));
-            std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25)
-        },
-        raw_tails: {
-            // The draw the stored-whole form took (`Options::zpages_store_all`,
-            // gone), kept so that no seed's draws after it move.
+            // The draws the start cache and the stored-whole form took
+            // (`Options::scan_start_cache`, `Options::zpages_store_all`,
+            // gone), kept so that no seed's draws after them move.
+            let _ = std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25);
             let _ = std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25);
             std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25)
         },
         point_part: !(vary && part_off),
         point_keys: !(vary && keys_off),
-        hot_starts: if vary && hot_two {
-            2
-        } else {
-            Options::default().promote_starts
-        },
         cursor_steps: vary && steps_on,
         stride_direct: vary && direct_on,
         bounds_heads: !(vary && heads_on),
@@ -895,8 +878,6 @@ fn opts(c: &Cfg) -> Options {
         } else {
             Options::default().wal_hold_bytes
         },
-        promote_starts: c.hot_starts,
-        scan_start_cache: if c.start_cache { 4096 } else { 0 },
         // The block form unless the seed draws the other (`opts_z`,
         // `ZFUZZ_STRIDE`), whichever the engine ships: the pair is read
         // through both by the two draws, and a re-code policy, which the
@@ -945,11 +926,6 @@ fn opts_z(c: &Cfg) -> Options {
         // And under `ZFUZZ_SPARSE` the form takes a run with gaps.
         o.zpages_stride_sparse = sparse_on();
     }
-    // Under `ZFUZZ_PROMOTE` with the form forced and the cache on, a block
-    // read a few entries' worth is held as a copy in its slot and the
-    // cache sheds under a small budget (`Options::zpages_promote_copies`),
-    // so the copies, the sheds and the writes spliced into copies are read
-    // against the raw store over the same writes.
     // Under `ZFUZZ_SETTLELATE` the commits leave their batches to the
     // backlog bound and the scans, the shape before a commit near reads
     // filed its own and built the blocks it filed into
@@ -994,12 +970,6 @@ fn opts_z(c: &Cfg) -> Options {
     // the log, and a crash there a store whose memory is gone, reopened
     // from what its directory holds.
     o = with_cipher(o);
-    if env_flag("ZFUZZ_PROMOTE") && c.cache {
-        o.promote_entries = 8;
-        o.zpages_promote_copies = true;
-        o.scan_cache_bytes = 32 << 10;
-        o.forms_to_fit = true;
-    }
     o.held_bursts_lend = !c.held_files;
     o.settle_convert_fills = !c.settle_quiet;
     // Last, over whatever the flags set: the overwrite and what it needs.
@@ -1926,8 +1896,7 @@ struct Stats {
     /// of those the groups decoded in part (`Options::zpages_point_part`,
     /// `zpages_point_keys`, a walk's first touch, `zpages_walk_part`),
     /// summed as `recuts` is: what says a run under `ZFUZZ_ZPAGES` reached
-    /// each; then the writers' scans that started in a block gone hot, and
-    /// on a copy (`Options::promote_starts`); then the times a writer took
+    /// each; then two slots no count fills now; then the times a writer took
     /// its forms back at a commit, its reading of the scans gone stale
     /// (`Options::scan_forms_off_stale_writes`), what says a run under
     /// `ZFUZZ_FORMSOFF` reached that exit; then the fence entries the
@@ -2081,9 +2050,6 @@ fn count_point(st: &mut Stats, db: &Db) {
     st.point[2] += c.point_key_hits;
     st.point[3] += c.walk_owned;
     st.point[4] += c.walk_parts;
-    let h = db.hot_starts();
-    st.point[5] += h[0];
-    st.point[6] += h[1];
     st.point[7] += db.forms_off_stale_exits();
     st.point[8] += c.cursor_steps;
     st.point[9] += c.bounds_by_head;
@@ -2958,7 +2924,7 @@ fn run_range() {
         }
     }
     eprintln!(
-        "seeds {from}..{to}: reopens {reopens}, abandons {abandons}, bindings {bindings}, merges beside {beside}, cache units given back {evicted}, chunks decrypted {fills}, reads through a form {zreads}, forms-off switches {switches}, sparse forms recut {recuts}, heads owned {} given back {}, point parts {} admits {} key hits {} walk owned {} walk parts {} hot starts {} copy starts {} stale exits {} cursor steps {} bounds by head {} landings left {} quiet merges {} key sequences kept {} rank patches {} rank starts {} copies packed {} unpacked {}, log frames dropped {} spilled {}, held logs with no frames {frameless}, overwriting puts {} overwrites {}, point reads two-source {} layered {} placed {}, FAILURES {}",
+        "seeds {from}..{to}: reopens {reopens}, abandons {abandons}, bindings {bindings}, merges beside {beside}, cache units given back {evicted}, chunks decrypted {fills}, reads through a form {zreads}, forms-off switches {switches}, sparse forms recut {recuts}, heads owned {} given back {}, point parts {} admits {} key hits {} walk owned {} walk parts {} stale exits {} cursor steps {} bounds by head {} landings left {} quiet merges {} key sequences kept {} rank patches {} rank starts {} copies packed {} unpacked {}, log frames dropped {} spilled {}, held logs with no frames {frameless}, overwriting puts {} overwrites {}, point reads two-source {} layered {} placed {}, FAILURES {}",
         heads[0],
         heads[1],
         point[0],
@@ -2966,8 +2932,6 @@ fn run_range() {
         point[2],
         point[3],
         point[4],
-        point[5],
-        point[6],
         point[7],
         point[8],
         point[9],

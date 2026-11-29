@@ -129,7 +129,6 @@ src/db.rs	Hold::open_input	vault::stream	code	1	stays	the hold opens a merge's i
 src/db.rs	Maint::answer	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::join_merge	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::join_seal	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
-src/db.rs	Maint::join_tier	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::land_front	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::merge_window	cipher	code	1	stays	the window a merge asks ahead of its inputs, the plain store's option or the cipher's (merge_read_ahead_cipher), chosen once a merge by whether the store has a cache
 src/db.rs	Maint::merge_window	pager	code	1	stays	the same: whether the store has a cache, once a merge
@@ -272,11 +271,6 @@ src/db.rs	the_forms_word_under_a_cipher_is_a_rest_and_stays_one	attn/rest word	t
 src/db.rs	the_forms_word_under_a_cipher_is_a_rest_and_stays_one	cipher	test	4	stays	cipher_looks: the plain/cipher look words of the plumbing
 src/db.rs	the_forms_word_under_a_cipher_is_a_rest_and_stays_one	crypt	test	3	stays	cipher_looks: the plain/cipher look words of the plumbing
 src/db.rs	the_forms_word_under_a_cipher_is_a_rest_and_stays_one	vault::tests	test	1	stays	cipher_looks: the plain/cipher look words of the plumbing
-src/db.rs	tier_run	MergeRest/NoRest	code	1	R4	the hold picks MergeRest: the lease
-src/db.rs	tier_run	vault::hold	code	1	S1	vault::hold -> pin::hold; the MergeRest it picks falls at R4
-src/db.rs	tier_walk	MergeRest/NoRest	code	1	R4	R: MergeRest
-src/db.rs	tier_walk	vault::check	code	1	S1	vault::check -> pin::verify (R8)
-src/db.rs	tier_walk	vault::persist	code	1	S6	a merge output's envelope
 src/db.rs	wal_set_aside	vault::under	code	1	S6	a log's lost first sector set aside, plain stores only; the log goes behind the door at S6
 src/db/onefile.rs	One::head_page	path out of the encryption modules	code	1	stays	the data file's head is checked by the format's CRC (block::crc32)
 src/db/onefile.rs	One::head_sum	path out of the encryption modules	code	1	stays	the checksum of a file's first page is the format's CRC (block::crc32), one definition

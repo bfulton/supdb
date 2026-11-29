@@ -926,10 +926,6 @@ fn counters_line(
             // (`Db::heads_owned_counts`).
             "heads_owned",
             "heads_disowned",
-            // The scans' start blocks the start cache named, and the
-            // starts it kept (`Db::start_cache_counts`).
-            "start_cache_hits",
-            "start_cache_puts",
             // The scans that started in a block scans keep starting in,
             // and on a copy with no seek (`Db::hot_starts`).
             "hot_starts",

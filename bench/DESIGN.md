@@ -737,14 +737,13 @@ form file out of service refuses the pass),
 counts (a pass refuses it unless every partition has its form file and the
 reads went through the form files), and `supdb-nocachezpagesnodrop`,
 `supdb-nocachezpagesnowarm`, `supdb-nocachezpagessettle`,
-`supdb-nocachezpagesnomemo`, `supdb-nocachezpagesheads` and
+`supdb-nocachezpagesnomemo` and
 `supdb-nocachezpagesprefetch` are that
 arm with one of its options moved: the build's release of the raw
 records off, the warm of a form file after its attach off, every
 build left to the settle of the form rather than started as its
-partition lands, the memo of decoded groups off, a scan's seeks by the
-ordered index's heads instead of the form file's fence, and a scan's
-prefetch of the pages it will cross on; and
+partition lands, the memo of decoded groups off, and a scan's prefetch
+of the pages it will cross on; and
 `supdb-nocacheautozpageseager` is `supdb-nocacheautozpages` with the
 controller buying the form at
 SUSPECT on the model's prediction, once the sampler has priced it and the
@@ -758,19 +757,7 @@ cache under a bound: what the short scans of the Zipfian head gain from
 the merged forms against what the point reads lose to the page cache the
 cache displaces (a cache of 256 MB beside the form did not fit a 640 MiB
 bound at five million keys: the cgroup killed the harness in the shuffled
-load), and `supdb-cache64tofitautozpagespromote` is the combined arm
-with a block that reads have walked a block's worth of entries held as a
-merged copy in its slot under the form, a clean block included
-(`Options::zpages_promote_copies`), so the hot blocks are walked without
-a group decoded. `supdb-cache64tofitautozpagesspan` is the combined arm with a
-block-cache scan's block taken from the fence and the page's directory
-and its rank sought only for a block not held as a copy
-(`Options::zpages_seek_span`), where the default seeks every scan's rank
-through a group. `supdb-cache64tofitautozpagesstartcache` is the
-combined arm with a scan's start key kept with its block
-(`Options::scan_start_cache` at 4,096 entries), a scan starting where a
-scan started skipping the partition's seek, where the default seeks every
-start; `supdb-cache128tofitautozpages` and `supdb-cache256tofitautozpages`
+load), and `supdb-cache128tofitautozpages` and `supdb-cache256tofitautozpages`
 are the combined arm with the block cache's budget at 128 and 256 MB
 (`Options::scan_cache_bytes`), where the combined arm's is 64;
 `supdb-cache64tofitzpages` is the forced form with
@@ -833,9 +820,7 @@ ask made for the next group of a page as well as the next page's head
 (`Options::zpages_bulk_ahead_within`); `supdb-settlebuildsfiled` and
 `supdb-ingestsettlebuildsfiled` are `supdb` and `supdb-ingest` with a
 burst's batch filed in the commit building the forms its settle filed into
-(`Options::forms_settle_builds_filed`); `supdb-ingestpromote` is
-`supdb-ingest` with a block the reads have taken 256 entries from held as a
-merged copy beside its cheap form (`Options::promote_entries`);
+(`Options::forms_settle_builds_filed`);
 `supdb-convert16` and `supdb-ingestconvert16` are `supdb` and
 `supdb-ingest` with the upkeep thread's fill converting a sparse form to a
 copy only at the dense count, the shape before a light form of four deltas
@@ -847,17 +832,8 @@ walk's crossing from `CONVWALK` (`Options::forms_convert_reads`,
 `supdb-zhotfillquiet` is `supdb` with
 the hot-raw fill's quiet looks taking the growth share into their room
 (`Options::zpages_hot_fill_quiet`);
-`supdb-zpromote` is `supdb`
-with a block that scans have walked a block's worth of entries held as a
-merged copy in its slot under the form file (`Options::promote_entries` at
-sixty-four with `zpages_promote_copies`), and `supdb-zpromotestarts` the
-same with the scan start cache beside it (`Options::scan_start_cache`), so
-that a scan from a key scanned from before finds its block's copy with no
-seek through the form; `supdb-zhotstarts2` and `supdb-zhotstarts3` are
-`supdb` with a scan that starts in a block scans have started in twice,
-or three times, holding the blocks it walks as copies under the form
-(`Options::promote_starts`), and `supdb-nohotstarts` with none held so.
-The forced arm's
+The
+forced arm's
 `sync` builds the form files, so its load carries the build, and in memory
 it reads slower than the raw form: it is an arm for the bound, not a
 default.

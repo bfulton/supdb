@@ -8162,7 +8162,6 @@ fn a_key_held_by_many_pieces_counts_once_toward_a_wide_block() {
         l0_trigger: 64,
         scan_block_cache: true,
         // The premise is sixteen pieces over every range, so none merge.
-        tier_pieces: 0,
         // What is counted is the wide form: the block stays wide.
         forms_copy_hot_wide: false,
         ..common::options()
@@ -8224,7 +8223,6 @@ fn a_wide_blocks_window_stops_at_the_scans_limit() {
         l0_trigger: 64,
         scan_block_cache: true,
         // Four pieces over the last range, none merged.
-        tier_pieces: 0,
         // The window is what is tested: the block stays wide.
         forms_copy_hot_wide: false,
         ..common::options()
@@ -8799,7 +8797,6 @@ fn an_ordered_load_goes_straight_into_segments() {
             partition_bytes: Some(256 << 10),
             scan_block_cache: block_cache,
             // The segments as the threshold left them, none merged.
-            tier_pieces: 0,
             ..common::options()
         };
         let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -11334,140 +11331,6 @@ fn a_commit_that_syncs_lends_its_burst_to_the_thread() {
     std::hint::black_box(sink);
 }
 
-/// A block held two ways at once, and the read choosing: with
-/// `promote_entries` the store keeps a merged copy of a block beside its
-/// cheap form once reads have taken enough entries from it, and every
-/// read after that walks the copy. A write to the block drops the copy
-/// and halves the count, so a block the writes own is never held twice.
-/// The answers are the model's throughout, whichever form a read picked.
-#[test]
-fn a_block_the_reads_pay_for_is_held_as_a_copy_too() {
-    let d = dir("promote-forms");
-    fn opts_promote() -> usize {
-        300
-    }
-    let opts = Options {
-        seal_bytes: 1 << 20,
-        partition_bytes: Some(8 << 10),
-        l0_trigger: 64,
-        scan_block_cache: true,
-        scan_cache_ahead: false,
-        promote_entries: opts_promote(),
-        // Read-driven promotion is what this test is about, and it is a
-        // property of a handle that builds its own forms: with the
-        // writer maintaining them a reader walks what it is given, pays
-        // for no block and promotes nothing, which is the point of the
-        // maintenance rather than a fault in it.
-        commit_forms: false,
-        ..common::options()
-    };
-    let mut db = Db::create(&d, opts).unwrap();
-    let mut m = ScanModel::default();
-    let key = |k: u32| format!("key-{k:05}");
-    for k in 0..4000u32 {
-        m.append(&mut db, &key(k), "v0");
-    }
-    db.commit().unwrap();
-    db.flush().unwrap();
-    m.flushed();
-    db.settle().unwrap();
-    assert!(db.levels().0 > 1, "several partitions");
-    // A few overlay keys in every block, which is the shape a block is
-    // walked as deltas in: below `CACHE_DENSE`, so nothing is a copy yet.
-    for k in (0..4000u32).step_by(23) {
-        m.append(&mut db, &key(k), "v1");
-    }
-    db.commit().unwrap();
-    let mut sink = 0usize;
-    db.scan(key(0).as_bytes(), 64, kv(&mut |_k, v| sink += v.len()))
-        .unwrap();
-    let [promoted, dropped, on_copy, on_cheap, bytes] = db.form_choices();
-    assert_eq!(promoted, 0, "nothing promoted by one scan of a block");
-    assert_eq!(on_copy, 0, "no copy to walk yet");
-    assert!(on_cheap > 0 && dropped == 0 && bytes == 0);
-    // The hot range, read until the reads have paid for a copy of it.
-    for _ in 0..12 {
-        db.scan(key(0).as_bytes(), 64, kv(&mut |_k, v| sink += v.len()))
-            .unwrap();
-    }
-    let [promoted, _, on_copy, _, bytes] = db.form_choices();
-    assert!(promoted > 0, "the reads paid for a copy: {promoted}");
-    assert!(on_copy > 0, "and the reads after walk it: {on_copy}");
-    assert!(bytes > 0, "the copy holds bytes: {bytes}");
-    m.check(&db, "a block held as a copy too");
-    // A write into the hot block drops its copy; the reads that follow
-    // walk the cheap form until they have paid for it again, which the
-    // halved count makes half the entries.
-    let hot = key(0);
-    let before = db.form_choices();
-    m.append(&mut db, &key(7), "v2");
-    db.commit().unwrap();
-    db.scan(hot.as_bytes(), 64, kv(&mut |_k, v| sink += v.len()))
-        .unwrap();
-    let after = db.form_choices();
-    assert!(
-        after[1] > before[1],
-        "the write dropped the copy: {after:?} against {before:?}"
-    );
-    let (_, _, dense, reads, kind) = db.block_state(hot.as_bytes()).expect("the hot block");
-    assert!(!dense, "and the block is held one way again");
-    assert_eq!(kind, "sparse", "as deltas over the partition");
-    assert!(
-        reads > 0 && (reads as usize) < opts_promote(),
-        "the count is halved, not cleared: {reads}"
-    );
-    // Nothing but scans of the hot range from here, so the promotion
-    // that follows is the reads' and no model check is between.
-    let mut promoted_again = 0u64;
-    for _ in 0..4 {
-        db.scan(hot.as_bytes(), 64, kv(&mut |_k, v| sink += v.len()))
-            .unwrap();
-        let now = db.form_choices();
-        if now[0] > after[0] {
-            promoted_again = now[0] - after[0];
-            break;
-        }
-    }
-    assert_eq!(
-        promoted_again,
-        1,
-        "the copy is back for a block the reads still own: {:?} against {after:?}",
-        db.form_choices()
-    );
-    let (_, _, dense, _, _) = db.block_state(hot.as_bytes()).expect("the hot block");
-    assert!(dense, "held both ways again");
-    m.check(&db, "after the copy came back");
-    // A cold range the writes own: every scan of it is one entry, and
-    // its blocks are never held twice.
-    let cold = db.form_choices()[0];
-    for r in 0..40u32 {
-        m.append(&mut db, &key(3000 + r), "w");
-        db.commit().unwrap();
-        db.scan(key(3000).as_bytes(), 1, kv(&mut |_k, v| sink += v.len()))
-            .unwrap();
-    }
-    assert_eq!(
-        db.form_choices()[0],
-        cold,
-        "a block the writes own is not promoted"
-    );
-    m.check(&db, "a range the writes own");
-    // Through a reader handle, which holds its own forms and makes its
-    // own choices, over the same store.
-    let r = db.reader().unwrap();
-    for _ in 0..12 {
-        r.scan(key(0).as_bytes(), 64, kv(&mut |_k, v| sink += v.len()))
-            .unwrap();
-    }
-    assert!(
-        r.form_choices()[0] > 0,
-        "a reader handle promotes for itself: {:?}",
-        r.form_choices()
-    );
-    m.check(&r, "through a reader handle");
-    std::hint::black_box(sink);
-}
-
 /// A piece sealed while a merge of its range runs is kept across the
 /// merge's publish, under a new partition over the same range. The ranks
 /// it was given at its own publish -- each key's cut in the partition it
@@ -13909,106 +13772,6 @@ fn a_handle_claimed_after_a_burst_adopts_the_writers_snapshot() {
     m.check(&r3, "a handle after the commit");
     m.check(&db, "the writer after the commit");
     std::hint::black_box(sink);
-}
-
-/// Pieces over one partition's range are merged into one piece beside the
-/// partition merge, carrying their tombstones: a store that tiers and one
-/// that does not, driven identically -- a load, then rounds of appends and
-/// deletes each sealed with no partition merge due -- answer every key and
-/// every scan alike, the tiering store holds fewer pieces, and a reopen of
-/// it answers the same.
-#[test]
-fn pieces_merge_into_a_piece_and_carry_their_tombstones() {
-    // Once with the partition merge out of the way, so every seal's piece
-    // waits for the piece merge, and once with both merges due every few
-    // seals, since a partition merge that took a piece sealed after a
-    // piece merge's inputs folded newer values under older ones.
-    for (tier, l0) in [(2usize, 1000usize), (2, 3)] {
-        pieces_merge_case(tier, l0);
-    }
-}
-
-fn pieces_merge_case(tier_pieces: usize, l0_trigger: usize) {
-    let opts = |tier: usize, l0: usize| Options {
-        seal_bytes: 1 << 20,
-        partition_on_flush: true,
-        l0_trigger: l0,
-        tier_pieces: tier,
-        scan_block_cache: true,
-        commit_forms: true,
-        ..common::options()
-    };
-    let key = |i: u64| format!("{i:016}");
-    let (da, dbd) = (
-        dir(&format!("tier-a-{l0_trigger}")),
-        dir(&format!("tier-b-{l0_trigger}")),
-    );
-    let mut a = Db::create(&da, opts(tier_pieces, l0_trigger)).unwrap();
-    let mut b = Db::create(&dbd, opts(0, 1000)).unwrap();
-    let n = 3000u64;
-    for db in [&mut a, &mut b] {
-        for i in 0..n {
-            db.append(key(i).as_bytes(), format!("v0-{i}").as_bytes());
-        }
-        db.flush().unwrap();
-        assert_eq!(db.levels(), (1, 0));
-    }
-    // The rounds' operations decided once, applied to both.
-    let mut x = 0x9E37_79B9_7F4A_7C15u64;
-    let mut next = move || {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        x
-    };
-    for round in 1..=6 {
-        let ops: Vec<(u64, bool)> = (0..400).map(|j| (next() % n, j % 5 == 0)).collect();
-        for db in [&mut a, &mut b] {
-            for &(k, delete) in &ops {
-                if delete {
-                    db.delete(key(k).as_bytes());
-                } else {
-                    db.append(key(k).as_bytes(), format!("v{round}-{k}").as_bytes());
-                }
-            }
-            db.seal().unwrap();
-        }
-    }
-    a.settle().unwrap();
-    b.settle().unwrap();
-    assert_eq!(b.levels(), (1, 6), "every seal left a piece");
-    assert!(a.levels().1 < 6, "the pieces were merged: {:?}", a.levels());
-    let opts = |tier: usize| opts(tier, l0_trigger);
-    let scan_all = |db: &Db| {
-        let mut out = Vec::new();
-        db.scan(
-            b"",
-            usize::MAX,
-            kv(&mut |k, v| out.push((k.to_vec(), v.to_vec()))),
-        )
-        .unwrap();
-        out
-    };
-    let want = scan_all(&b);
-    assert!(want.len() > n as usize, "appends kept: {}", want.len());
-    assert_eq!(scan_all(&a), want);
-    for i in 0..n {
-        assert_eq!(
-            read_vec(&a, key(i).as_bytes()),
-            read_vec(&b, key(i).as_bytes()),
-            "key {i}"
-        );
-    }
-    drop(a);
-    let a = Db::open(&da, opts(2)).unwrap();
-    assert_eq!(scan_all(&a), want, "after a reopen");
-    for i in 0..n {
-        assert_eq!(
-            read_vec(&a, key(i).as_bytes()),
-            read_vec(&b, key(i).as_bytes()),
-            "key {i} after a reopen"
-        );
-    }
 }
 
 /// A run no longer than the one it replaces is written over it in the
