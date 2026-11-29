@@ -8116,11 +8116,17 @@ fn name_built(
         seg_path.file_name().and_then(|n| n.to_str()),
         out.file_name().and_then(|n| n.to_str()),
     ) {
-        super::vault::persist_form(dir, seg, form, plan.sync, plan.drop_output).inspect_err(
-            |_| {
-                let _ = super::vault::remove_file(out);
-            },
-        )?;
+        super::vault::persist_form(
+            dir,
+            seg,
+            &|n| same_zpg(n, seg),
+            form,
+            plan.sync,
+            plan.drop_output,
+        )
+        .inspect_err(|_| {
+            let _ = super::vault::remove_file(out);
+        })?;
     }
     if plan.sync {
         if let Ok(f) = super::vault::open(out) {

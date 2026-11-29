@@ -2177,17 +2177,35 @@ impl Vault {
     /// form's place, and the kernel's cache of its envelope is written
     /// back and dropped, as a plain store drops such a file's pages
     /// (`zfile::BuildPlan::drop_output`).
-    fn persist_form(&self, seg: &str, form: &str, sync: bool, cold: bool) -> Result<bool> {
+    ///
+    /// `same` says which other names address the same form file: a build
+    /// is begun under its segment's name, and a promotion re-opens a
+    /// partition under a new one while its form is built, the old name
+    /// gone by the build's end. Looked for by the old name alone, such a
+    /// form was left a memory file for its life, past the cache's budget
+    /// by its size.
+    fn persist_form(
+        &self,
+        seg: &str,
+        same: &dyn Fn(&str) -> bool,
+        form: &str,
+        sync: bool,
+        cold: bool,
+    ) -> Result<bool> {
         // Outside the lock a segment's persist takes: a form file is one
         // builder's, and its envelope, megabytes on a thread at idle
         // priority, is not to stand in front of a seal's.
         let (sdisk, mem) = {
             let files = lock(&self.files);
-            let Some(sdisk) = files
-                .get(seg)
-                .and_then(|e| e.disk.clone())
-                .filter(|d| d.kind == Kind::Seg)
-            else {
+            let seg_disk = |e: &Entry| e.disk.clone().filter(|d| d.kind == Kind::Seg);
+            let found = match files.get(seg) {
+                Some(e) => seg_disk(e),
+                None => files
+                    .iter()
+                    .filter(|(n, _)| same(n))
+                    .find_map(|(_, e)| seg_disk(e)),
+            };
+            let Some(sdisk) = found else {
                 return Ok(false);
             };
             match files.get(form) {
@@ -4293,12 +4311,13 @@ pub(crate) fn persist_one(dir: impl AsRef<Path>, seg: &str) -> Result<()> {
 pub(crate) fn persist_form(
     dir: impl AsRef<Path>,
     seg: &str,
+    same: &dyn Fn(&str) -> bool,
     form: &str,
     sync: bool,
     cold: bool,
 ) -> Result<()> {
     match under(dir.as_ref()) {
-        Some(v) => v.persist_form(seg, form, sync, cold).map(|_| ()),
+        Some(v) => v.persist_form(seg, same, form, sync, cold).map(|_| ()),
         None => Ok(()),
     }
 }
@@ -4687,7 +4706,7 @@ pub(crate) mod tests {
         let second = b"another coding of it, and a longer file, ".repeat(3000);
         put(&d.join("zpg-1.zpg"), &first);
         assert!(v
-            .persist_form("par-1.sup", "zpg-1.zpg", false, false)
+            .persist_form("par-1.sup", &|_| false, "zpg-1.zpg", false, false)
             .unwrap());
         let forms = |real: &Path| {
             on_disk(real)
@@ -4701,7 +4720,7 @@ pub(crate) mod tests {
         rename(d.join("zpg-1.zpg"), d.join("dead-1")).unwrap();
         put(&d.join("zpg-1.zpg"), &second);
         assert!(v
-            .persist_form("par-1.sup", "zpg-1.zpg", false, false)
+            .persist_form("par-1.sup", &|_| false, "zpg-1.zpg", false, false)
             .unwrap());
         assert_eq!(forms(&real), 1, "one envelope a segment's form");
         {
@@ -4725,6 +4744,65 @@ pub(crate) mod tests {
         // And with the last name, it goes.
         remove_file(d.join("zpg-1.zpg")).unwrap();
         assert_eq!(forms(&real), 0);
+    }
+
+    /// A form whose segment a promotion re-opened under a new name while
+    /// the form was built: the build's end asks by the name it began under,
+    /// which the store holds no more, and the form's envelope is written
+    /// beside the segment's under its new name, found by what the two
+    /// names share (`same`). Asked by the old name alone, the form stayed
+    /// a memory file for its life, which the cache could give nothing of
+    /// back. A name no segment answers to still leaves the form as it is.
+    #[test]
+    fn a_form_whose_segment_was_renamed_while_it_was_built_gets_its_envelope() {
+        let real = dir("formrenamed");
+        let held = Vault::create(&real, &cipher(4).cache_bytes(1 << 20)).unwrap();
+        let d = held.dir();
+        let v = held.vault();
+        let forms = |real: &Path| {
+            on_disk(real)
+                .into_iter()
+                .filter(|(n, _)| n.ends_with(".z"))
+                .count()
+        };
+        put(&d.join("par-1-a-.sup"), &b"a segment ".repeat(100));
+        v.persist(&pair("par-1-a-.sup", None), false).unwrap();
+        // The promotion, the form's build under way.
+        rename(d.join("par-1-a-.sup"), d.join("par-1-a-b.sup")).unwrap();
+        let form = b"a form of the segment, ".repeat(2000);
+        put(&d.join("zpg-1.zpg"), &form);
+        // Mapped, as the store maps a form it serves: the plaintext is the
+        // cache's from here.
+        let m = map(d.join("zpg-1.zpg")).unwrap();
+        assert!(
+            v.pager().unbacked() >= form.len() as u64,
+            "the premise: the form is a memory file the cache cannot give back"
+        );
+        let same = |n: &str| n.starts_with("par-1-");
+        assert!(v
+            .persist_form("par-1-a-.sup", &same, "zpg-1.zpg", false, false)
+            .unwrap());
+        assert_eq!(forms(&real), 1, "the form's envelope beside the segment's");
+        assert_eq!(
+            v.pager().unbacked(),
+            0,
+            "nothing the cache cannot give back"
+        );
+        assert!(read(d.join("zpg-1.zpg")).unwrap() == form);
+        drop(m);
+
+        put(&d.join("zpg-2.zpg"), &form);
+        assert!(!v
+            .persist_form(
+                "par-2-.sup",
+                &|n| n.starts_with("par-2-"),
+                "zpg-2.zpg",
+                false,
+                false
+            )
+            .unwrap());
+        assert_eq!(forms(&real), 1, "no segment, no envelope");
+        remove_file(d.join("zpg-2.zpg")).unwrap();
     }
 
     /// A room gives way at once to what its store announces: the bytes
