@@ -472,3 +472,30 @@ The user memory was empty, so nothing above comes from it.
   fails at C0 whenever the page cache is dropped while it runs. Correct
   for what it tests; a cost count, which drops the cache, must not run
   beside it.
+
+## The review's tail, after `cbbf80c`
+
+- A held log whose write could not be cut back spilled its batches at its
+  drop after the stray bytes; where those ended on a batch's end the open
+  refused the store as a record lost. Fixed: a stray log writes nothing
+  more. `a_held_write_that_cannot_be_put_back_is_kept` with the write
+  landed whole, red before.
+- `tests/segwriter.rs`'s two tests on one directory: separate, and every
+  scratch directory carries the pid. The race was not reproduced.
+- Under `Explicit` with a cipher a commit held its batch after the poison:
+  the hold asks the log's cipher first (`LogCipher::refused`); the
+  poisoned store's test checks durability under the default policy and
+  `Explicit`, the `Explicit` arm red before.
+- The `onefile` group asks for `the_stores_here_are_kept_in_one_file_under_the_switch`
+  by name; each `common::files` exemption in `tests/durable.rs` gives its
+  reason.
+- The no-room tests are a seal's (in the clear), a merge's (refused any
+  room, `Db::refuse_one_room`), and a flush's under a cipher; the
+  table-sync test reads the listing after a pause the segment work answers.
+- The oracle's floors are the log's fdatasyncs recorded at the call
+  (`Db::traced_log_syncs`); the bound is seven; mutants dropping the
+  fdatasync and syncing one commit late fail it.
+- A segment of a newer writer's flags: named or pending refuses the store
+  as `Unsupported`, unnamed is swept; the named case red before.
+- Nits: docs and the two stores' test, whose earlier premise ("each
+  merged") was met by promoted partitions, not merges.
