@@ -203,8 +203,8 @@ clock and then timed, last on the store the mixes leave (`run::cold_reads`):
   2.7 and 26 MB, with no trend in the size, and the cold reads read
   0.9-1.5x the control. The control there was as dear as a cold get,
   789-1,728 ns: its walk of twice the core's own L2 is already past the
-  last cache the host names, so the two sides do not differ in what the
-  premise sets apart, and no size of churn makes them.
+  last cache the host names, so the two sides did not differ in what the
+  premise sets apart at any size of churn tried.
 
 The sizes are counts (`examples/cold_curve.rs`, the price of a get by its
 place after a churn beside the same keys again, at `33d3a8c`). A store
