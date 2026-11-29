@@ -17076,8 +17076,14 @@ fn an_open_cut_tail_handed_beside_a_seal_in_flight_is_promoted_on_its_keys() {
         db.commit().unwrap();
         // Counted out at its manifest, a seal is not in flight while its
         // landing's promotion still runs: the piece must be gone too.
+        // Nothing in flight read first and the levels after it: once no
+        // seal is in flight only this thread hands one, and a seal still
+        // promoting reads as a piece. Read the other way round, a seal
+        // that landed between the two readings left the levels one
+        // partition short of the store the hold was set on.
+        let quiet = !db.in_flight().0;
         let lv = db.levels();
-        if !held && lv.0 >= 2 && lv.1 == 0 && !db.in_flight().0 {
+        if !held && quiet && lv.0 >= 2 && lv.1 == 0 {
             parts = lv.0;
             db.hold_seal_landing(true);
             held = true;
