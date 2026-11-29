@@ -246,7 +246,12 @@ fn sparse_verdict<B: Bytes>(open: std::io::Result<SparseBlob<B>>, m: &Model) -> 
         walked.push((k.to_vec(), n));
         true
     });
-    let want: Vec<(Vec<u8>, u64)> = m.iter().map(|(k, v)| (k.clone(), v.len() as u64)).collect();
+    // A record with no value is no key of the walk's (`Blob::scan`).
+    let want: Vec<(Vec<u8>, u64)> = m
+        .iter()
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(k, v)| (k.clone(), v.len() as u64))
+        .collect();
     if r.is_ok() && walked != want {
         return Verdict::Misread(format!("dictionary_counts gave {} keys", walked.len()));
     }
