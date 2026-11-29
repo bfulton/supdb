@@ -419,6 +419,7 @@ Reader::shared_len_carried	-	main #30-#33: a test seam or a counter: reads or se
 Reader::shared_rmw_below	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::shared_writes_held	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::share_idle_counts	-	a counter of the closes scans began over a shared live table no handle wrote and those settled, read by tests/share.rs and tests/fuzz.rs, at no key, entry, block or step of an operation
+Reader::sharing_read	-	a test seam that reads whether the state a handle holds stands a shared table that may still be written, read by tests/share.rs, at no key, entry, block or step of an operation
 Reader::unshare_holding	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::upkeep_passes_ended	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::writer	-	main #30: claims a handle that writes (Options::shared_writers, share_on_write), once a handle

@@ -30909,6 +30909,15 @@ impl Reader {
         ]
     }
 
+    /// A test's: whether the state this handle reads holds a shared table
+    /// that may still be written (`State::sharing`), as `Db::sharing` says
+    /// through the writer, for a test whose writer is inside an operation.
+    #[doc(hidden)]
+    pub fn sharing_read(&self) -> bool {
+        let _e = self.enter();
+        self.sharing()
+    }
+
     /// A test's: whether the writer waits at `Db::hold_unshare`.
     #[doc(hidden)]
     pub fn unshare_holding(&self) -> bool {
@@ -33798,20 +33807,32 @@ impl Reader {
 
 impl State {
     /// Whether a shared table that may still be written stands in this
-    /// state, live or frozen (`SharedTable`): one not yet settled, which a
-    /// write that read it open may still be in. A settled table is one
+    /// state, live or frozen (`SharedTable`). A settled table is one
     /// nothing writes, as the one writer's frozen tables are: a freeze
     /// settles a table before it publishes it frozen (`Db::close_shared`),
-    /// and a scan settles a live one no handle writes
-    /// (`Reader::leave_idle`). Asked of the tables themselves, so that no
-    /// publish can make a state that says otherwise of what it holds; a
-    /// table goes from open to settled and never back, and no state a
-    /// table stands in open holds a form (`Db::share`), so every form a
-    /// state takes once its tables have settled is made over what they
-    /// hold for good. At most `FROZEN_CAP` tables beside the live one.
+    /// and a scan's close settles a live one no handle writes
+    /// (`Reader::leave_idle`). So a frozen table stands while it is not
+    /// settled, which no published one is, and the live one while it is
+    /// not settled by a scan's close: a live table the writer's freeze has
+    /// settled is still the state's for the moment until the freeze
+    /// publishes, and a landing in that moment took the store for one no
+    /// handle wrote and walked its pieces' bounds for forms nothing would
+    /// make. Asked of the tables themselves, so that no publish can make a
+    /// state that says otherwise of what it holds; a table goes from open
+    /// to settled and never back, and no state a table stands in open
+    /// holds a form (`Db::share`), so every form a state takes once its
+    /// tables have settled is made over what they hold for good. At most
+    /// `FROZEN_CAP` tables beside the live one.
     fn sharing(&self) -> bool {
-        std::iter::once(&self.mem)
-            .chain(&self.frozen)
+        // The settling read first: a scan's close stores its tag before it
+        // settles the table (`settle_idle`).
+        let live = self.mem.shared.as_deref().is_some_and(|st| {
+            !self.mem.settled.load(AtomicOrdering::Acquire)
+                || st.idle_tag.load(AtomicOrdering::Acquire) == 0
+        });
+        live || self
+            .frozen
+            .iter()
             .any(|t| t.shared.is_some() && !t.settled.load(AtomicOrdering::Acquire))
     }
 

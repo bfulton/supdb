@@ -603,9 +603,18 @@ fn a_write_that_lands_as_the_writer_leaves_the_table_is_kept() {
             std::thread::yield_now();
         }
         let refused = later.put(&key(9), b"later").unwrap();
+        // Settled by the freeze and not yet published frozen: the state
+        // still stands the cache down, as it did while the table was open,
+        // for whatever reads it in the moment -- a landing that took it
+        // for a store no handle wrote walked its pieces' bounds.
+        let stood = gate.sharing_read();
         gate.release_shared_closed();
         leaving.join().unwrap();
         assert!(!refused, "a closed table took a write");
+        assert!(
+            stood,
+            "a live table the writer's freeze had settled read as left before the freeze published"
+        );
         (late, later)
     });
     db.hold_shared_writes(0);
