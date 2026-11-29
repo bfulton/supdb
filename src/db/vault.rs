@@ -4263,19 +4263,23 @@ impl HeldDir {
 /// file its seal syncs on another thread through the run's own writer.
 pub(crate) struct Watch {
     f: File,
-    key: (u64, u64),
+    /// The last of a test's marks on the file this watch heard of: the
+    /// mark standing at its open, read only where a test has marked some
+    /// inode (`SEAM_MARK`), so a watch opened with none costs its open
+    /// alone and hears of every mark made after.
     heard: u64,
 }
 
 /// A watch (`Watch`) on the file at `path`.
+#[inline(never)]
 pub(crate) fn watch(path: impl AsRef<Path>) -> Result<Watch> {
     let f = open(path)?;
-    let key = file_key(&f)?;
-    Ok(Watch {
-        f,
-        key,
-        heard: mark_at(key),
-    })
+    let heard = if IO_SEAMS.load(Ordering::Relaxed) & SEAM_MARK != 0 {
+        mark_at(file_key(&f)?)
+    } else {
+        0
+    };
+    Ok(Watch { f, heard })
 }
 
 impl Watch {
@@ -4284,7 +4288,7 @@ impl Watch {
     pub(crate) fn sync_data(&mut self) -> Result<()> {
         self.f.sync_data()?;
         if IO_SEAMS.load(Ordering::Relaxed) & SEAM_MARK != 0 {
-            return heard(self.key, &mut self.heard, "file");
+            return heard(file_key(&self.f)?, &mut self.heard, "file");
         }
         Ok(())
     }
