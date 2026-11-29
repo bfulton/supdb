@@ -5899,7 +5899,7 @@ impl Wal {
             self.batch_at, self.held_from,
             "a log synced with batches held and not written"
         );
-        self.file.plain().sync_data_at(&self.path)?;
+        self.file.plain().sync_data_at(&self.path, self.written)?;
         self.synced = self.written;
         Ok(())
     }
@@ -64520,6 +64520,9 @@ mod wal_frames {
             4,
             "held, not written"
         );
+        // Written, then synced, as a sync of the store's makes it
+        // (`Db::sync_wal`).
+        w.spill().unwrap();
         w.sync().unwrap();
         assert!(!w.frames_unsynced());
         assert_eq!(

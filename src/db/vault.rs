@@ -2811,18 +2811,18 @@ impl Plain<'_> {
         self.0.sync_data()
     }
 
-    /// `sync_data` of the file at `path`, recorded where the trace is on
-    /// (`trace_io`, `note_synced`) once the fdatasync has returned, with
-    /// the bytes the file held as it was issued, which is what it covers:
-    /// a test's record of the calls, not of the engine's word for them.
+    /// `sync_data` of the file at `path`, whose first `covers` bytes were
+    /// written before it: recorded where the trace is on (`trace_io`,
+    /// `note_synced`) once the fdatasync has returned, and only then, so
+    /// the record is of calls made, not of a caller's word that it made
+    /// one. The length is the caller's, since a file written into room
+    /// made ahead of it (`Options::wal_ahead_bytes`) is longer than what
+    /// its writer has put in it.
     #[inline]
-    pub(crate) fn sync_data_at(&self, path: &Path) -> Result<()> {
-        let len = tracing()
-            .then(|| self.0.metadata().map(|m| m.len()).ok())
-            .flatten();
+    pub(crate) fn sync_data_at(&self, path: &Path, covers: u64) -> Result<()> {
         self.0.sync_data()?;
-        if let Some(len) = len {
-            note_synced(path, len);
+        if tracing() {
+            note_synced(path, covers);
         }
         Ok(())
     }
@@ -2946,7 +2946,8 @@ impl File {
     }
 
     /// `sync_data` of the file at `path`, recorded as `Plain::sync_data_at`
-    /// records it.
+    /// records it, covering the whole file: one nothing is written to once
+    /// it is synced so (a log file a rotation closed).
     #[inline]
     pub(crate) fn sync_data_at(&self, path: &Path) -> Result<()> {
         let len = tracing().then(|| self.len().ok()).flatten();
