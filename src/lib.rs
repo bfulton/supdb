@@ -255,5 +255,5 @@ pub use db::OneCounts;
 pub use db::{
     BackgroundIo, CondWrite, Db, Encryption, HelperFault, Isolation, Options, Page, ReadAdvice,
     Reader, SegmentOptions, SegmentWrite, SegmentWriter, SyncPolicy, Txn, Upkeep, ZInject, ZPages,
-    ZStride, MERGE_AHEAD_WINDOW, STORE_FORMAT, STORE_FORMAT_OLDEST,
+    ZStride, MAX_KEY_LEN, MAX_VALUE_LEN, MERGE_AHEAD_WINDOW, STORE_FORMAT, STORE_FORMAT_OLDEST,
 };

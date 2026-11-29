@@ -1,0 +1,13 @@
+--- a/tests/db.rs
++++ b/tests/db.rs
+@@ -7188,6 +7188,10 @@
+     m.append(&mut db, &key(33), "f");
+     db.commit().unwrap();
+     db.seal().unwrap();
++    // Probe: the writer late after the seal.
++    if let Ok(ms) = std::env::var("PROBE_SEAL_LATE_MS") {
++        std::thread::sleep(std::time::Duration::from_millis(ms.parse().unwrap()));
++    }
+     assert!(db.in_flight().0);
+     m.check(&db, "frozen over the partitions, snapshot built");
+     held(&db, 0);

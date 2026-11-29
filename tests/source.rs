@@ -123,8 +123,6 @@ const DOOR: &[&str] = &[
     "open_lock",
     "sync_file",
     "sync_slot",
-    "sync_dir_as",
-    "DirSync",
     "hold_one",
     "one_under",
     "one_of",
@@ -142,8 +140,6 @@ const DOOR: &[&str] = &[
     "note_file",
     "trace_io",
     "traced_descriptors",
-    "hook_dir_sync",
-    "DirHook",
     "HeldDir",
     "hold_dir",
     "Watch",
@@ -1939,7 +1935,7 @@ fn the_encryption_side_naming_the_engine_fails() {
     )
     .expect_err("impl super::Db in the vault");
     assert!(
-        e.contains("src/db/vault.rs path out of the encryption modules code: 5 > 4"),
+        e.contains("src/db/vault.rs path out of the encryption modules code: 4 > 3"),
         "{e}"
     );
     assert!(
@@ -1952,7 +1948,7 @@ fn the_encryption_side_naming_the_engine_fails() {
     });
     let e = check(&src, &listed).expect_err("use super::{Options, Shared}");
     assert!(
-        e.contains("src/db/vault.rs path out of the encryption modules code: 6 > 4"),
+        e.contains("src/db/vault.rs path out of the encryption modules code: 5 > 3"),
         "{e}"
     );
     // A method given to a seam type by the pager, named by a form.
@@ -2662,7 +2658,9 @@ fn foreign_blocks(lines: &[lex::Line]) -> Vec<usize> {
 fn door_cfg(name: &str, value: Option<&str>) -> Option<bool> {
     match (name, value) {
         ("debug_assertions" | "unix", None) => Some(true),
-        ("test" | "windows" | "doc" | "miri" | "supdb_emulated", None) => Some(false),
+        ("test" | "windows" | "doc" | "miri" | "supdb_emulated" | "supdb_tsan", None) => {
+            Some(false)
+        }
         (k, Some(v)) => {
             let have = match k {
                 "target_os" => "linux",
@@ -3948,6 +3946,8 @@ fn a_cfg_predicate_is_read_as_the_doors_build_reads_it() {
         ("doc", Some(false)),
         ("miri", Some(false)),
         ("supdb_emulated", Some(false)),
+        ("supdb_tsan", Some(false)),
+        ("all(target_arch = \"x86_64\", not(supdb_tsan))", Some(true)),
         ("target_family = \"unix\"", Some(true)),
         ("target_family = \"windows\"", Some(false)),
         ("target_env = \"gnu\"", Some(true)),
@@ -4736,6 +4736,11 @@ const CI_SETUP: &[(&str, &str)] = &[
         "the pinned toolchain and the target the cross-arm group builds for",
     ),
     (
+        "sh scripts/tsan.sh --install",
+        "installs the dated nightly scripts/tsan.sh names, with its sources, for the tsan group; \
+         checks nothing and writes nothing to the job's environment",
+    ),
+    (
         "sh bench/scripts/libclang.sh",
         "installs libclang for bindgen and names it to the build",
     ),
@@ -4760,36 +4765,58 @@ const CI_APT: &str = "sh scripts/apt.sh ";
 /// Actions a step may use, matched whole: each fetches, installs or
 /// publishes, and none checks.
 const CI_ACTIONS: &[(&str, &str)] = &[
-    ("actions/checkout@v7", "the tree"),
-    ("Swatinem/rust-cache@v2", "the build cache"),
-    ("actions/upload-artifact@v7", "publishes the quick row"),
+    (
+        "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "the tree",
+    ),
+    (
+        "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
+        "the build cache",
+    ),
+    (
+        "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+        "publishes the quick row",
+    ),
 ];
 
 /// Inputs an action may be given, matched by action and name: none
 /// chooses what is checked.
 const CI_WITH: &[(&str, &str, &str)] = &[
     (
-        "actions/checkout@v7",
+        "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
         "fetch-depth",
         "the whole history, which the base needs",
     ),
     (
-        "Swatinem/rust-cache@v2",
+        "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "persist-credentials",
+        "the job token is not left in .git/config for the steps after the checkout",
+    ),
+    (
+        "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
         "workspaces",
         "which target directories to cache",
     ),
     (
-        "Swatinem/rust-cache@v2",
+        "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
         "shared-key",
         "the one key every job that builds the suite's binary alone restores",
     ),
-    ("actions/upload-artifact@v7", "name", "the artifact's name"),
     (
-        "actions/upload-artifact@v7",
+        "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+        "name",
+        "the artifact's name",
+    ),
+    (
+        "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
         "if-no-files-found",
         "a run that wrote no row publishes nothing",
     ),
-    ("actions/upload-artifact@v7", "path", "what is published"),
+    (
+        "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+        "path",
+        "what is published",
+    ),
 ];
 
 /// The environment a workflow, a job or a step may set, matched whole,
@@ -4830,7 +4857,7 @@ const CI_ENV: &[(&str, &str, &str)] = &[
 /// check runs.
 const CI_IF: &[(&str, &str, &str)] = &[(
     "always()",
-    "actions/upload-artifact@v7",
+    "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
     "the quick row is published whether or not the run passed: it decides nothing",
 )];
 
@@ -5115,7 +5142,9 @@ fn ci_steps(yaml: &str, on: &[(&str, &str, &str)]) -> CiRead {
                         true
                     }
                     "uses" => {
-                        st.uses = Some((ln, v.to_string()));
+                        // A pin's tag rides after it as a comment.
+                        let a = v.split_once(" #").map_or(v, |(a, _)| a).trim_end();
+                        st.uses = Some((ln, a.to_string()));
                         true
                     }
                     "run" => {
@@ -6057,7 +6086,7 @@ fn a_ci_step_that_checks_outside_check_sh_fails() {
     let e = ci_check(
         &ci_edit(
             &yaml,
-            "uses: Swatinem/rust-cache@v2",
+            "uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3",
             "uses: actions-rs/clippy-check@v1",
         ),
         &sh,
@@ -6095,7 +6124,7 @@ fn a_ci_step_that_checks_outside_check_sh_fails() {
         ("  wasm:\n", "  wasm:\n    env:\n      COST_BASE: HEAD\n", "the environment `COST_BASE: HEAD`"),
         ("  wasm:\n", "  wasm:\n    defaults:\n      run:\n        working-directory: bench\n", "the key `defaults`"),
         (lists, "        working-directory: bench\n        run: sh scripts/check.sh lists\n", "the key `working-directory`"),
-        ("        with:\n          fetch-depth: 0\n", "        with:\n          fetch-depth: 0\n          ref: HEAD~1\n", "the input `ref` of `actions/checkout@v7`"),
+        ("          fetch-depth: 0\n", "          fetch-depth: 0\n          ref: HEAD~1\n", "the input `ref` of `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1`"),
         (lists, "        uses: actions/checkout@v7\n        run: sh scripts/check.sh lists\n", "both a run and an action"),
         (cross, "      - <<: *anchor\n      - name: Build and test under emulation\n", "a step the test cannot read"),
         (cross, "      - name: x\n        <<: *anchor\n        run: cargo test\n      - name: Build and test under emulation\n", "a step the test cannot read"),
@@ -6105,7 +6134,7 @@ fn a_ci_step_that_checks_outside_check_sh_fails() {
         // A name the test lists, with a value it does not.
         ("          SUPDB_PR_BASE: ${{ github.event.pull_request.base.sha }}\n", "          SUPDB_PR_BASE: HEAD~1\n", "the environment `SUPDB_PR_BASE: HEAD~1`"),
         // An input the test lists for another action.
-        ("        with:\n          fetch-depth: 0\n", "        with:\n          fetch-depth: 0\n          path: elsewhere\n", "the input `path` of `actions/checkout@v7`"),
+        ("          fetch-depth: 0\n", "          fetch-depth: 0\n          path: elsewhere\n", "the input `path` of `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1`"),
         // A list where the workflow has none, and a step's keys with no step.
         ("env:\n  CARGO_TERM_COLOR: always\n", "env:\n  - CARGO_TERM_COLOR: always\n", "a list outside a job's steps"),
         ("  wasm:\n", "  wasm:\n    steps:\n      name: x\n", "a key before any step"),
@@ -7677,4 +7706,205 @@ fn a_maps_reader_or_a_backtrace_in_the_library_fails() {
         format!("{t}\n// reads /proc/self/maps for a Backtrace under RUST_BACKTRACE\n")
     });
     assert_eq!(maps_readers(&src), Vec::<String>::new());
+}
+
+// The shared table's sequence lock (`release/findings/unsafe.md`, US-1):
+// the four places a value is copied beside the writers that overwrite it
+// in place copy it by relaxed atomics, the readers' two by atomic loads
+// and the writers' two by atomic stores, each through the function that
+// does so. A plain copy at any of them races the other side's accesses,
+// which the memory model makes undefined however the lock's fences order
+// them, and passes every test: a torn copy is thrown away. So each body is
+// held here to naming its atomic copy and no plain one.
+
+/// Each site, the scope the lexer keys it by in `src/db.rs`, and the
+/// atomic copy it makes.
+const RACY_SITES: &[(&str, &str)] = &[
+    ("MemTable::lean_read", "racy_copy_out"),
+    ("MemTable::copy_chain", "copy_racy_into"),
+    ("MemTable::lean_overwrite", "racy_copy_in"),
+    ("MemTable::rewrite_in_place", "overwrite_racy"),
+];
+
+/// The plain copies: of a slice, into a vector, a chunk's value lent as a
+/// slice, an arena's range filled through one.
+const RACY_PLAIN: &[&str] = &[
+    "copy_nonoverlapping",
+    "copy_from_slice",
+    "extend_from_slice",
+    ".value()",
+    "fill(",
+    ".write(",
+];
+
+/// Where a site's body breaks the rule, or names a site no longer there.
+fn racy_check(db_rs: &str) -> Result<(), String> {
+    let lines = lex::regions(db_rs);
+    let mut bad = Vec::new();
+    for (scope, copy) in RACY_SITES {
+        let body: String = lines
+            .iter()
+            .filter(|l| !l.test && l.scope == *scope)
+            .map(|l| format!("{}\n", l.code))
+            .collect();
+        if body.is_empty() {
+            bad.push(format!("{scope}: no such scope in src/db.rs"));
+            continue;
+        }
+        if !body.contains(&format!("{copy}(")) {
+            bad.push(format!("{scope}: does not copy by `{copy}`"));
+        }
+        for plain in RACY_PLAIN {
+            if body.contains(plain) {
+                bad.push(format!("{scope}: a plain copy, `{plain}`"));
+            }
+        }
+    }
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(bad.join("\n"))
+    }
+}
+
+#[test]
+fn the_sequence_locks_copies_are_atomic_on_both_sides() {
+    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    if let Err(e) = racy_check(&text) {
+        panic!("{e}\nEach copy of a value a shared table overwrites in place is made by its atomic copy (US-1).");
+    }
+}
+
+/// The check's red inputs: each site with its atomic copy swapped for the
+/// plain one it replaced, and a plain copy added beside one.
+#[test]
+fn a_plain_copy_at_a_sequence_locks_site_fails() {
+    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    let swaps = [
+        (
+            "unsafe { racy_copy_out(src, buf.as_mut_ptr() as *mut u8, len) }",
+            "unsafe { std::ptr::copy_nonoverlapping(src, buf.as_mut_ptr() as *mut u8, len) }",
+            "MemTable::lean_read",
+        ),
+        (
+            "unsafe { racy_copy_in(value.as_ptr(), old as *mut u8, len) }",
+            "unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), old as *mut u8, len) }",
+            "MemTable::lean_overwrite",
+        ),
+        (
+            "c.copy_racy_into(&mut out.bytes);",
+            "out.bytes.extend_from_slice(c.value());",
+            "MemTable::copy_chain",
+        ),
+        (
+            "self.vals.overwrite_racy(head as usize + CHUNK_HDR, value);",
+            "self.vals.fill(head as usize + CHUNK_HDR, value.len(), |b| b.copy_from_slice(value));",
+            "MemTable::rewrite_in_place",
+        ),
+    ];
+    for (from, to, scope) in swaps {
+        assert_eq!(
+            text.matches(from).count(),
+            1,
+            "the red input's anchor: {from}"
+        );
+        let e = racy_check(&text.replacen(from, to, 1)).expect_err(scope);
+        assert!(
+            e.contains(&format!("{scope}: does not copy by")),
+            "{scope}: {e}"
+        );
+        assert!(
+            e.contains(&format!("{scope}: a plain copy")),
+            "{scope}: {e}"
+        );
+    }
+    let (from, _, scope) = swaps[0];
+    let added = format!("{from};\n        unsafe {{ std::ptr::copy_nonoverlapping(src, buf.as_mut_ptr() as *mut u8, len) }}");
+    let e = racy_check(&text.replacen(from, &added, 1)).expect_err("a plain copy beside");
+    assert!(
+        e.contains(&format!("{scope}: a plain copy, `copy_nonoverlapping`")),
+        "{e}"
+    );
+}
+
+/// Where the store's writer key and a test's proof are made
+/// (`src/db.rs`, `mod writer_seal`): a key at the two places a store is
+/// made, one each, and a test's proof in test code alone. A key made
+/// anywhere else is a second writer of some store's tables, which the
+/// key's type is there to rule out.
+const WRITER_KEYS_AT: &[&str] = &["Db::create", "Db::open"];
+
+fn writer_keys_check(db_rs: &str) -> Result<(), String> {
+    let mut bad = Vec::new();
+    let mut made = BTreeMap::new();
+    for l in lex::regions(db_rs) {
+        if l.code.contains("WriterKey::new(") {
+            if l.test || !WRITER_KEYS_AT.contains(&l.scope.as_str()) {
+                bad.push(format!("a writer's key made in {}", l.scope));
+            } else {
+                *made.entry(l.scope.clone()).or_insert(0) += 1;
+            }
+        }
+        if l.code.contains("Writing::for_test(") && !l.test {
+            bad.push(format!(
+                "a test's proof made outside test code, in {}",
+                l.scope
+            ));
+        }
+    }
+    for at in WRITER_KEYS_AT {
+        if made.get(*at) != Some(&1) {
+            bad.push(format!(
+                "{at} makes {} keys, not one",
+                made.get(*at).unwrap_or(&0)
+            ));
+        }
+    }
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(bad.join("\n"))
+    }
+}
+
+#[test]
+fn the_writers_key_is_made_where_a_store_is_and_nowhere_else() {
+    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    if let Err(e) = writer_keys_check(&text) {
+        panic!("{e}\nA store's writer key is made once, by the code that makes the store (`WriterKey`).");
+    }
+}
+
+/// The check's red inputs: a key made in a reader's method, a second key
+/// in the open, and a test's proof in the library's code.
+#[test]
+fn a_writers_key_made_elsewhere_fails() {
+    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    let at = "    pub fn shared_lean_ops(&self) -> u64 {\n";
+    assert_eq!(text.matches(at).count(), 1, "the red input's anchor");
+    let elsewhere = text.replacen(
+        at,
+        &format!("{at}        let _k = unsafe {{ WriterKey::new() }};\n"),
+        1,
+    );
+    let e = writer_keys_check(&elsewhere).expect_err("a key in a reader's method");
+    assert!(
+        e.contains("a writer's key made in Reader::shared_lean_ops"),
+        "{e}"
+    );
+    let proof = text.replacen(
+        at,
+        &format!("{at}        let _w = unsafe {{ Writing::for_test() }};\n"),
+        1,
+    );
+    let e = writer_keys_check(&proof).expect_err("a test's proof in the library");
+    assert!(
+        e.contains("a test's proof made outside test code, in Reader::shared_lean_ops"),
+        "{e}"
+    );
+    let open = "        let mut wkey = unsafe { WriterKey::new() };\n";
+    assert_eq!(text.matches(open).count(), 1, "the open's key");
+    let twice = text.replacen(open, &format!("{open}{open}"), 1);
+    let e = writer_keys_check(&twice).expect_err("two keys in the open");
+    assert!(e.contains("Db::open makes 2 keys, not one"), "{e}");
 }

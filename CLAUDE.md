@@ -9,6 +9,13 @@ holds the open work, and `docs/engine.md` the design and its measurements.
 The incident behind each rule is in this file as it stood at `e40d6283`. A
 pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
 
+## Reporting
+
+- While long work runs, send a status when something lands and about every
+  half hour: the time in US Eastern first, read off the clock, then three
+  or four short bullets: what finished and its verdict, what is running,
+  what is waited on.
+
 ## Writing
 
 - Cite a measurement as the command that reproduces it at the commit it ran
@@ -62,8 +69,8 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
   every test again with a form file serving the store.
 - Outside the default set: `cost` (`deps.sh profile`; in CI by hand,
   `.github/workflows/cost.yml`), `enc` (`deps.sh openssl`), `cross-arm`,
-  `machine` and `fscrypt`, on the filesystem `sudo sh scripts/fscrypt.sh up
-  DIR "$(id -u):$(id -g)"` makes.
+  `tsan` (a nightly with `rust-src`), `machine` and `fscrypt`, on the
+  filesystem `sudo sh scripts/fscrypt.sh up DIR "$(id -u):$(id -g)"` makes.
 - `lists` holds `tests/data`'s lists, which only go down, and `cost` counts
   a store in the clear by function, both against `scripts/base.sh`'s base;
   a raise is declared in `scripts/raises.txt`. A new toolchain or
@@ -281,8 +288,9 @@ them as the owner's word, whatever else its brief says.
   `blocks` and `onefile` (`scripts/door/`), and no form module names the
   encryption or the reverse (`tests/data/couplings.txt`).
 - **The envelope is on record.** `tests/crypt.rs` and `web/crypt.test.mjs`
-  hold the writer and the browser's reader to `tests/data/crypt-v1.bin`; a
-  layout change is a new version and a new file beside it.
+  hold the writer and the browser's reader to `tests/data/crypt-v2.bin`, and
+  the readers to `crypt-v1.bin`; a layout change is a new version and a new
+  file beside it.
 - **Under a cipher, pins hold the cache.** The evictor frees a unit only
   past every pin and `pager::Hold` taken before its mark, so each wait
   under one says it holds nothing (`Reader::unlent`, `Hold::idle`).
