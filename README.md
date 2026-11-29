@@ -289,8 +289,10 @@ let mut db = Db::create(std::path::Path::new("./store"), opts)?;
 ```
 
 Everything the store writes to its directory is sealed and authenticated:
-the segments, the log, the manifest, and the names of the files, which in
-a plain store carry the first bytes of keys. Your cipher wraps one key, the
+the segments, the log and the manifest. What that hides is the store's
+contents, not its files' names or their sizes; a segment's file goes under
+a name of the store's own making, where a plain store's carries the first
+bytes of keys. Your cipher wraps one key, the
 store's own, at `create` and at each `open`, so your key can be slow to
 reach or kept elsewhere; the store draws a key for each file and makes
 their ciphers with your constructor. It needs no filesystem feature and no
