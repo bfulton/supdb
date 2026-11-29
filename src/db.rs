@@ -28,7 +28,6 @@
 //! manifest does not name, swept at open, beside a log that replays it,
 //! and replay skips what the manifest covers by sequence number.
 
-use std::cell::UnsafeCell;
 use std::cmp::Ordering;
 use std::io::{Read, Result, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -12881,77 +12880,101 @@ impl FrozenSnaps {
 unsafe impl Sync for MemTable {}
 unsafe impl Send for MemTable {}
 
-/// The store's one writer, as a value: made once a store, with the `Db`
-/// that writes it, and lent as a `Writing` to each operation that touches
-/// a table's writer-only state (`WriterOnly`). Neither copies nor clones,
-/// so a thread without the `Db` (a `Reader` on another thread, a shared
-/// table's writer) has no way to reach that state, and the compiler says
-/// so.
-struct WriterKey(());
+pub(crate) use writer_seal::{WriterKey, WriterOnly, Writing};
 
-impl WriterKey {
-    /// # Safety
-    /// One key a store, held by whatever holds the store's writer, and the
-    /// store's tables are written with it and no other: a table's
-    /// writer-only state is then touched by one thread at a time, the one
-    /// that holds the key.
-    unsafe fn new() -> WriterKey {
-        WriterKey(())
+/// The writer's key, its proof and the cells it opens, in a module of
+/// their own: the fields are private to it, so nothing else in `db` can
+/// make a proof but through a key (`WriterKey::writing`), nor make a key
+/// but by the unsafe constructor, which `tests/source.rs` holds to the
+/// two places a store is made (`Db::create`, `Db::open`), nor reach a
+/// cell's state but through a proof.
+mod writer_seal {
+    use std::cell::UnsafeCell;
+
+    /// The store's one writer, as a value: made once a store, with the
+    /// `Db` that writes it, and lent as a `Writing` to each operation that
+    /// touches a table's writer-only state (`WriterOnly`). Neither copies,
+    /// clones nor defaults, so a thread without the `Db` (a `Reader` on
+    /// another thread, a shared table's writer) has no way to reach that
+    /// state, and the compiler says so.
+    ///
+    /// Not branded to its store: `r.mem().append(other.wkey.writing(), ..)`
+    /// type-checks. What a brand would hold -- one store's key on another
+    /// store's table -- needs a key of the other store in the same code,
+    /// which only a `Db`'s own methods hold, of their own `Db`; a brand by
+    /// type would put a lifetime on `Db` and every table it hands out, and
+    /// a brand by a store's number would be a compare on every write.
+    pub(crate) struct WriterKey(());
+
+    impl WriterKey {
+        /// # Safety
+        /// One key a store, held by whatever holds the store's writer, and
+        /// the store's tables are written with it and no other: a table's
+        /// writer-only state is then touched by one thread at a time, the
+        /// one that holds the key.
+        pub(crate) unsafe fn new() -> WriterKey {
+            WriterKey(())
+        }
+
+        /// The proof lent to one operation, for as long as the key is.
+        #[inline(always)]
+        pub(crate) fn writing(&mut self) -> Writing<'_> {
+            Writing(std::marker::PhantomData)
+        }
     }
 
-    /// The proof lent to one operation, for as long as the key is.
-    #[inline(always)]
-    fn writing(&mut self) -> Writing<'_> {
-        Writing(std::marker::PhantomData)
-    }
-}
+    /// A `WriterKey` lent: zero-sized and costing a call nothing. Each use
+    /// of a writer-only cell takes one by value, so a cell's borrow cannot
+    /// be taken again inside its own (`Writing::by_ref` holds the one it is
+    /// made from for as long as it lives).
+    pub(crate) struct Writing<'a>(std::marker::PhantomData<&'a mut WriterKey>);
 
-/// A `WriterKey` lent: zero-sized and costing a call nothing. Each use of
-/// a writer-only cell takes one by value, so a cell's borrow cannot be
-/// taken again inside its own (`Writing::by_ref` holds the one it is made
-/// from for as long as it lives).
-struct Writing<'a>(std::marker::PhantomData<&'a mut WriterKey>);
-
-impl Writing<'_> {
-    /// This proof lent again, for one call, after which it is this one's.
-    #[inline(always)]
-    fn by_ref(&mut self) -> Writing<'_> {
-        Writing(std::marker::PhantomData)
-    }
-}
-
-#[cfg(test)]
-impl Writing<'static> {
-    /// A test's: the proof for a table the test made and writes on its
-    /// one thread, where no store holds a key.
-    fn for_test() -> Writing<'static> {
-        Writing(std::marker::PhantomData)
-    }
-}
-
-/// State only the store's writer touches, in a structure readers share:
-/// reached only with the writer's proof (`Writing`), which no other thread
-/// can hold.
-struct WriterOnly<T>(UnsafeCell<T>);
-
-impl<T> WriterOnly<T> {
-    fn new(v: T) -> WriterOnly<T> {
-        WriterOnly(UnsafeCell::new(v))
+    impl Writing<'_> {
+        /// This proof lent again, for one call, after which it is this
+        /// one's.
+        #[inline(always)]
+        pub(crate) fn by_ref(&mut self) -> Writing<'_> {
+            Writing(std::marker::PhantomData)
+        }
     }
 
-    /// `f` given the state, under the writer's proof, which `f` cannot
-    /// use again while it holds the state.
-    #[inline(always)]
-    fn with<R>(&self, _: Writing<'_>, f: impl FnOnce(&mut T) -> R) -> R {
-        // SAFETY: the proof is the one writer's (`WriterKey::new`), moved
-        // into this call, so no other borrow of the cell stands while `f`
-        // runs: not on another thread, which has no proof, nor in `f`,
-        // which cannot make one.
-        f(unsafe { &mut *self.0.get() })
+    #[cfg(test)]
+    impl Writing<'static> {
+        /// A test's: the proof for a table the test made, where no store
+        /// holds a key.
+        ///
+        /// # Safety
+        /// The table is the test's own and written on one thread, and no
+        /// two proofs from here are used on one cell at once.
+        pub(crate) unsafe fn for_test() -> Writing<'static> {
+            Writing(std::marker::PhantomData)
+        }
     }
 
-    fn get_mut(&mut self) -> &mut T {
-        self.0.get_mut()
+    /// State only the store's writer touches, in a structure readers
+    /// share: reached only with the writer's proof (`Writing`), which no
+    /// other thread can hold.
+    pub(crate) struct WriterOnly<T>(UnsafeCell<T>);
+
+    impl<T> WriterOnly<T> {
+        pub(crate) fn new(v: T) -> WriterOnly<T> {
+            WriterOnly(UnsafeCell::new(v))
+        }
+
+        /// `f` given the state, under the writer's proof, which `f` cannot
+        /// use again while it holds the state.
+        #[inline(always)]
+        pub(crate) fn with<R>(&self, _: Writing<'_>, f: impl FnOnce(&mut T) -> R) -> R {
+            // SAFETY: the proof is the one writer's (`WriterKey::new`),
+            // moved into this call, so no other borrow of the cell stands
+            // while `f` runs: not on another thread, which has no proof,
+            // nor in `f`, which cannot make one.
+            f(unsafe { &mut *self.0.get() })
+        }
+
+        pub(crate) fn get_mut(&mut self) -> &mut T {
+            self.0.get_mut()
+        }
     }
 }
 
@@ -15532,7 +15555,7 @@ impl MemTable {
             Ok(id) => {
                 let e = self.fat(id);
                 let head = e.chain_head();
-                if overwrite && self.overwrite(head, value) {
+                if overwrite && self.overwrite(w.by_ref(), head, value) {
                     self.log_write(w, id, false);
                     return true;
                 }
@@ -15559,7 +15582,7 @@ impl MemTable {
     /// over a tombstone. Sound only while no other thread reads the table's
     /// values: no handle live (`Db::put_pinned`), and none of the engine's
     /// threads that read a live table's values (`check_options`).
-    fn overwrite(&self, head: u64, value: &[u8]) -> bool {
+    fn overwrite(&self, _: Writing<'_>, head: u64, value: &[u8]) -> bool {
         if head == NO_CHUNK || head < CHUNK_HDR as u64 {
             return false;
         }
@@ -61303,17 +61326,17 @@ mod streaming_writes {
             for i in 0..n {
                 let k = key(i);
                 mem.append(
-                    super::Writing::for_test(),
+                    unsafe { super::Writing::for_test() },
                     BlockedBloom::hash(&k),
                     &k,
                     &value,
                     &rd,
                 );
                 if i % 97 == 0 {
-                    mem.commit(super::Writing::for_test());
+                    mem.commit(unsafe { super::Writing::for_test() });
                 }
             }
-            mem.commit(super::Writing::for_test());
+            mem.commit(unsafe { super::Writing::for_test() });
             let mut biased = 0;
             for i in 0..n {
                 let e = mem.entry(i);
@@ -62405,11 +62428,12 @@ mod threading {
     }
 
     /// The store's writer key, and the proof it lends, are one each: the
-    /// compiler refuses a copy or a clone of either, which is what keeps a
-    /// table's writer-only state to the one thread that holds the key. A
-    /// type that is `Clone` or `Copy` makes the call below ambiguous and
-    /// the module fails to compile (the construction `static_assertions`'s
-    /// `assert_not_impl_any!` uses).
+    /// compiler refuses a copy, a clone or a default of either, which is
+    /// what keeps a table's writer-only state to the one thread that holds
+    /// the key. A type that is `Clone`, `Copy` or `Default` makes the call
+    /// below ambiguous and the module fails to compile (the construction
+    /// `static_assertions`'s `assert_not_impl_any!` uses). Where a key is
+    /// made is `tests/source.rs`'s to hold.
     #[test]
     fn the_writer_key_and_its_proof_neither_copy_nor_clone() {
         trait Ambiguous<A> {
@@ -62420,6 +62444,8 @@ mod threading {
         impl<T: Clone> Ambiguous<IsClone> for T {}
         struct IsCopy;
         impl<T: Copy> Ambiguous<IsCopy> for T {}
+        struct IsDefault;
+        impl<T: Default> Ambiguous<IsDefault> for T {}
         <super::WriterKey as Ambiguous<_>>::one();
         <super::Writing<'static> as Ambiguous<_>>::one();
     }
@@ -62442,7 +62468,7 @@ mod threading {
                     let k = key(i);
                     let v = vec![b'v'; (i % 7) as usize + 1];
                     mem.append(
-                        super::Writing::for_test(),
+                        unsafe { super::Writing::for_test() },
                         super::BlockedBloom::hash(&k),
                         &k,
                         &v,
@@ -62450,7 +62476,7 @@ mod threading {
                     );
                     i += 1;
                 }
-                mem.commit(super::Writing::for_test());
+                mem.commit(unsafe { super::Writing::for_test() });
                 on_commit(mem);
             }
         };
@@ -64091,7 +64117,7 @@ mod put_index {
             for i in 0..4_000u32 {
                 let k = format!("pop-{i:08}").into_bytes();
                 m.put(
-                    super::Writing::for_test(),
+                    unsafe { super::Writing::for_test() },
                     mem_hash(&k),
                     &k,
                     b"v",
@@ -64140,7 +64166,14 @@ mod put_index {
                 } else {
                     assert_eq!(m.hash(k), mem_hash(k));
                 }
-                m.put(super::Writing::for_test(), m.hash(k), k, b"v", &rd, false);
+                m.put(
+                    unsafe { super::Writing::for_test() },
+                    m.hash(k),
+                    k,
+                    b"v",
+                    &rd,
+                    false,
+                );
             }
             for k in &keys {
                 let fnv = crate::flatindex::key_hash(k);
@@ -64170,7 +64203,14 @@ mod put_index {
             });
             let k = b"overwritten-key".to_vec();
             let wrote = |m: &MemTable, v: &[u8]| {
-                m.put(super::Writing::for_test(), m.hash(&k), &k, v, &rd, in_place)
+                m.put(
+                    unsafe { super::Writing::for_test() },
+                    m.hash(&k),
+                    &k,
+                    v,
+                    &rd,
+                    in_place,
+                )
             };
             assert!(!wrote(&m, b"first"), "a new key's put appends");
             let used = m.vals.used();
@@ -64187,7 +64227,7 @@ mod put_index {
             // An append makes the chain two values: the head's predecessor
             // is a value, not the tombstone, so the next put appends.
             m.append(
-                super::Writing::for_test(),
+                unsafe { super::Writing::for_test() },
                 m.hash(&k),
                 &k,
                 b"extra value!",
@@ -64201,11 +64241,23 @@ mod put_index {
             // tombstone's, so a head appended right after one sits where a
             // put's would: only the tombstone check tells them apart.
             let j = b"empty-then-more".to_vec();
-            m.append(super::Writing::for_test(), m.hash(&j), &j, b"", &rd);
-            m.append(super::Writing::for_test(), m.hash(&j), &j, b"abc", &rd);
+            m.append(
+                unsafe { super::Writing::for_test() },
+                m.hash(&j),
+                &j,
+                b"",
+                &rd,
+            );
+            m.append(
+                unsafe { super::Writing::for_test() },
+                m.hash(&j),
+                &j,
+                b"abc",
+                &rd,
+            );
             assert!(
                 !m.put(
-                    super::Writing::for_test(),
+                    unsafe { super::Writing::for_test() },
                     m.hash(&j),
                     &j,
                     b"xyz",
@@ -64220,10 +64272,16 @@ mod put_index {
             // older source's values below it are live, and a put of its
             // length appends the tombstone that masks them.
             let a = b"appended-first".to_vec();
-            m.append(super::Writing::for_test(), m.hash(&a), &a, b"abcd", &rd);
+            m.append(
+                unsafe { super::Writing::for_test() },
+                m.hash(&a),
+                &a,
+                b"abcd",
+                &rd,
+            );
             assert!(
                 !m.put(
-                    super::Writing::for_test(),
+                    unsafe { super::Writing::for_test() },
                     m.hash(&a),
                     &a,
                     b"wxyz",
@@ -64261,7 +64319,7 @@ mod put_index {
         for i in 0..20_000u32 {
             let k = key(i);
             m.put(
-                super::Writing::for_test(),
+                unsafe { super::Writing::for_test() },
                 mem_hash(&k),
                 &k,
                 format!("v{i}").as_bytes(),
@@ -64291,7 +64349,7 @@ mod put_index {
         for i in (0..20_000u32).step_by(3) {
             let k = key(i);
             m.put(
-                super::Writing::for_test(),
+                unsafe { super::Writing::for_test() },
                 mem_hash(&k),
                 &k,
                 format!("w{i}").as_bytes(),
@@ -64331,7 +64389,7 @@ mod put_index {
         let rd = Readers::new(false);
         let m = table();
         m.put(
-            super::Writing::for_test(),
+            unsafe { super::Writing::for_test() },
             mem_hash(&ka),
             &ka,
             b"a1",
@@ -64339,7 +64397,7 @@ mod put_index {
             false,
         );
         m.put(
-            super::Writing::for_test(),
+            unsafe { super::Writing::for_test() },
             mem_hash(&kb),
             &kb,
             b"b1",
@@ -64356,7 +64414,7 @@ mod put_index {
         assert!(ia.is_ok() && ib.is_ok() && ia != ib, "{ia:?} {ib:?}");
         // A second put of each lands on its own chain.
         m.put(
-            super::Writing::for_test(),
+            unsafe { super::Writing::for_test() },
             mem_hash(&kb),
             &kb,
             b"b2",
@@ -64364,7 +64422,7 @@ mod put_index {
             false,
         );
         m.put(
-            super::Writing::for_test(),
+            unsafe { super::Writing::for_test() },
             mem_hash(&ka),
             &ka,
             b"a2",

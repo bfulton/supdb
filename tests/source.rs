@@ -7816,3 +7816,85 @@ fn a_plain_copy_at_a_sequence_locks_site_fails() {
         "{e}"
     );
 }
+
+/// Where the store's writer key and a test's proof are made
+/// (`src/db.rs`, `mod writer_seal`): a key at the two places a store is
+/// made, one each, and a test's proof in test code alone. A key made
+/// anywhere else is a second writer of some store's tables, which the
+/// key's type is there to rule out.
+const WRITER_KEYS_AT: &[&str] = &["Db::create", "Db::open"];
+
+fn writer_keys_check(db_rs: &str) -> Result<(), String> {
+    let mut bad = Vec::new();
+    let mut made = BTreeMap::new();
+    for l in lex::regions(db_rs) {
+        if l.code.contains("WriterKey::new(") {
+            if l.test || !WRITER_KEYS_AT.contains(&l.scope.as_str()) {
+                bad.push(format!("a writer's key made in {}", l.scope));
+            } else {
+                *made.entry(l.scope.clone()).or_insert(0) += 1;
+            }
+        }
+        if l.code.contains("Writing::for_test(") && !l.test {
+            bad.push(format!(
+                "a test's proof made outside test code, in {}",
+                l.scope
+            ));
+        }
+    }
+    for at in WRITER_KEYS_AT {
+        if made.get(*at) != Some(&1) {
+            bad.push(format!(
+                "{at} makes {} keys, not one",
+                made.get(*at).unwrap_or(&0)
+            ));
+        }
+    }
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(bad.join("\n"))
+    }
+}
+
+#[test]
+fn the_writers_key_is_made_where_a_store_is_and_nowhere_else() {
+    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    if let Err(e) = writer_keys_check(&text) {
+        panic!("{e}\nA store's writer key is made once, by the code that makes the store (`WriterKey`).");
+    }
+}
+
+/// The check's red inputs: a key made in a reader's method, a second key
+/// in the open, and a test's proof in the library's code.
+#[test]
+fn a_writers_key_made_elsewhere_fails() {
+    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    let at = "    pub fn shared_lean_ops(&self) -> u64 {\n";
+    assert_eq!(text.matches(at).count(), 1, "the red input's anchor");
+    let elsewhere = text.replacen(
+        at,
+        &format!("{at}        let _k = unsafe {{ WriterKey::new() }};\n"),
+        1,
+    );
+    let e = writer_keys_check(&elsewhere).expect_err("a key in a reader's method");
+    assert!(
+        e.contains("a writer's key made in Reader::shared_lean_ops"),
+        "{e}"
+    );
+    let proof = text.replacen(
+        at,
+        &format!("{at}        let _w = unsafe {{ Writing::for_test() }};\n"),
+        1,
+    );
+    let e = writer_keys_check(&proof).expect_err("a test's proof in the library");
+    assert!(
+        e.contains("a test's proof made outside test code, in Reader::shared_lean_ops"),
+        "{e}"
+    );
+    let open = "        let mut wkey = unsafe { WriterKey::new() };\n";
+    assert_eq!(text.matches(open).count(), 1, "the open's key");
+    let twice = text.replacen(open, &format!("{open}{open}"), 1);
+    let e = writer_keys_check(&twice).expect_err("two keys in the open");
+    assert!(e.contains("Db::open makes 2 keys, not one"), "{e}");
+}
