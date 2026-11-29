@@ -303,11 +303,6 @@ a revocation: the store's own key does not change, so whoever holds the old
 key and an earlier copy of the marker (a backup, a snapshot) can still read
 the store, what it writes later included.
 
-The layout of a store under a cipher can change from one release to the
-next and keeps no reader of the one before: `open` refuses a store of
-another layout by its version and leaves the directory as it found it. An
-envelope keeps its readers: a file an earlier release sealed is read.
-
 The cipher is in your process, so the kernel's page cache cannot hold the
 store's plaintext, and the store keeps a cache of its own: a chunk of a
 file is decrypted where it is first read, borrowed from in place as a
@@ -365,7 +360,8 @@ directory made without the key does, each held by the test named
 
 The layout of a store under a cipher is not yet one a release promises to
 read: its marker names the layout's version, and a build refuses a store
-of a version it does not read, by name, before it touches anything.
+of a version it does not read, by name, before it touches anything. An
+envelope keeps its readers: a file an earlier release sealed is read.
 
 What is not detected is the store taken back to an earlier state of
 itself: the directory, or files of it, put back from an older copy, or the
@@ -432,6 +428,12 @@ open, naming both versions, before it sweeps, replays or rewrites
 anything; it never opens a store it would misread. Each file also carries
 a magic that moves whenever an older reader would misread it, so a reader
 refuses the file rather than serving wrong bytes.
+
+The layout on disk is not settled. A store is a directory of files today,
+and a later release may keep it another way and refuse this one's stores
+by their version, as a release already may a store under a cipher.
+`ROADMAP.md` has the store kept in one file, and the export and import
+that carry a store across such a release.
 
 A store is open in one place at a time. A second open, from another process
 or from the same one, fails at once while the first holds the store's
