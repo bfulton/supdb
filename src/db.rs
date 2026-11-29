@@ -179,7 +179,10 @@ fn write_fits(key: &[u8], value: &[u8]) -> Result<()> {
 /// `write_fits` for every record of a batch, as one pass with no branch a
 /// record: the bits of each length past its limit, gathered. A refusal
 /// finds the record to name off the loads' path (`Db::refuse_batch`).
-#[inline]
+/// Out of line: the pass is vector code, and inlined it left the vector
+/// registers' upper halves in use across the caller's record loop, which
+/// then cleared them before every record's call.
+#[inline(never)]
 fn batch_fits(items: &[(&[u8], &[u8])]) -> bool {
     let past = items.iter().fold(0u64, |m, &(k, v)| {
         m | (k.len() as u64 >> 16) | (v.len() as u64 >> 32)
@@ -14341,6 +14344,15 @@ impl Readers {
                 return epoch;
             }
         }
+        self.oldest_walk(lowest)
+    }
+
+    /// `oldest_for` where the remembered pin does not answer: the walk of
+    /// every slot, behind the barrier where the plain walk frees nothing,
+    /// and the lowest pin it finds remembered. Out of line, so that the
+    /// remembered pin's answer saves no register for it.
+    #[inline(never)]
+    fn oldest_walk(&self, lowest: u64) -> u64 {
         let (oldest, at) = if self.asym {
             let seen = self.walk_pins_at();
             if seen.0 < lowest {
@@ -30498,6 +30510,12 @@ impl Reader {
     /// block is marked dirty unless `st`'s slot holds the very form this
     /// table does. Returns whether it was done; when not, the caller
     /// drops everything as a handle does.
+    ///
+    /// Out of line: it runs once a state, and inlined into `sync_log` its
+    /// move of the tables left the vector registers' upper halves in use
+    /// on the way to the log's loop, which then cleared them before each
+    /// entry's calls.
+    #[inline(never)]
     fn rebase_tables(&self, st: &State) -> bool {
         if self.slot.is_some()
             || !(self.opts.commit_forms && self.opts.scan_block_cache)
@@ -34824,10 +34842,7 @@ impl Reader {
         // A patch is what grows a form in a burst, and nothing shed for
         // it: the budget was kept only where a scan built a block, so a
         // burst built the cache to the size of the store and the first
-        // scan after it shed the difference. Kept here and not in the
-        // splice, which the rebase's fold (`fold_piece_block`) also calls
-        // while the tables are away: a block that fold grows is not shed
-        // for (`Options::forms_fit_shed`).
+        // scan after it shed the difference.
         // The cache's own budget, not yet bound, binds here as well as
         // where a scan builds: a burst's patches grow forms no scan built.
         if (self.fits() && self.opts.forms_fit_shed)
@@ -34845,6 +34860,11 @@ impl Reader {
     /// bytes are re-counted, a form grown past twice its live bytes is
     /// unlisted for a rebuild, and a sparse form grown dense asks the fill
     /// to convert it.
+    ///
+    /// Out of line: `patch_block` returns before it for a block with no
+    /// form, and inlined its vector code cost that return a clearing of
+    /// the vector registers.
+    #[inline(never)]
     fn splice_run(
         &self,
         at: usize,
