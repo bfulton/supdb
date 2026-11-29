@@ -499,7 +499,10 @@ fn cmd_ab(a: Args) -> i32 {
         "\n{:<34} {:>13} {:>13} {:>8} {:>9} {:>8}",
         "quantity", a0, b0, "B/A", "B above A", "sign p"
     );
-    let held = run::holm(&got.iter().map(|q| q.p).collect::<Vec<_>>(), 0.05);
+    let held = run::holm(
+        &got.iter().map(|q| q.p).collect::<Vec<_>>(),
+        run::SIGN_ALPHA,
+    );
     for (q, held) in got.iter().zip(&held) {
         // A ratio is only the size of the thing; the sign test is whether
         // there is a thing. Marked where a coin would give this or worse
