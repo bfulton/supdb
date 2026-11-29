@@ -136,9 +136,15 @@ supdb::db::zlz4::
 # instructions in every listing) and `land`, its seal joined inline, under
 # the toggle's slack (320); its park, the part that moves, no other probe
 # runs, so nothing holds that closer than this line. `land` holds the sweep
-# to the instruction.
+# to the instruction. The walk of the reader table is `Readers::oldest_walk`,
+# out of line since `oldest_for` kept only the test in front of it: called
+# 22 to 26 times a run in sixteen listings of eight counts (its rows of
+# src/db.rs 39,472 to 46,650 over the run, 1,794 a call), and in the count
+# where it read red under the slack 24 times and 26, at 2,476 instructions
+# a call with what it inlines on both sides: 0.05 an op between the least
+# and the most.
 ~merge: supdb::db::Reader::sweep_retired_states 35
-~merge: supdb::db::Readers::oldest_for 6
+~merge: supdb::db::Readers::oldest_walk 0.15
 ~merge: supdb::db::WriterOp::drop 1.2
 # And the engine's free of its mapped blocks, as many as the seals and the
 # merges leave (`blocks::free`): 11,324 to 14,510 over the run in sixteen
