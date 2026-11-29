@@ -113,8 +113,39 @@ for (const [file, shape, verdict, name] of cases) {
   }
 }
 
+// An object of 4 GiB or more is refused at the open, whatever its bytes:
+// the host ABI addresses offsets in 32 bits. Its length crosses as the
+// JavaScript number it is; taken as a u32, as it was, 2^32 + n arrived as
+// n and a pristine segment behind a length past the limit opened as one
+// of n bytes. Each pristine shape's bytes, under lengths at and past it.
+let large = 0;
+for (const [file, , , name] of cases.filter((c) => c[3].startsWith("pristine"))) {
+  const bytes = new Uint8Array(readFileSync(join(dir, file)));
+  for (const length of [2 ** 32 - 1, 2 ** 32, 2 ** 32 + bytes.length, 2 ** 40 + bytes.length, 2.5]) {
+    const cache = { ...memCache(bytes), length };
+    for (const [how, open] of [
+      ["cached", () => openCached(wasm, cache)],
+      ["sparse", () => openSparse(wasm, cache)],
+    ]) {
+      const r = await attempt(name, `${how} open of ${length} bytes`, open);
+      if (r.trap) continue;
+      if (!r.error) {
+        fails.push(`OPENED ${name} ${how}: an object of ${length} bytes`);
+        continue;
+      }
+      if (!/this ABI addresses objects below 4294967295 bytes/.test(r.error.message)) {
+        fails.push(`REFUSED ${name} ${how} of ${length} bytes, not as too large: ${r.error.message}`);
+        continue;
+      }
+      large++;
+    }
+  }
+}
+if (large === 0) fails.push("LARGE: no pristine case was opened past the limit");
+
 for (const f of fails.slice(0, 40)) console.log(f);
 console.log(
-  `hostile: ${cases.length} cases, ${opened} opened, ${refused} refused, ${fails.length} failures`,
+  `hostile: ${cases.length} cases, ${opened} opened, ${refused} refused, ` +
+    `${large} opens past 4 GiB refused, ${fails.length} failures`,
 );
 process.exit(fails.length ? 1 : 0);
