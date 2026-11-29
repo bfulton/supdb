@@ -50122,8 +50122,10 @@ impl Db {
             let mut opts = Db::segment_opts(&self.opts);
             self.shared.job_buffers(&self.opts, &mut opts);
             let mut w = PieceWriter::create(&tmp, &opts, 0, self.opts.inline_bytes)?;
-            let logged = self.r.mem().after & RUN_LOGGED != 0;
-            let watch = if logged {
+            // A run whose file is a memory file until its envelope has no
+            // file to watch.
+            let memory_file = self.r.mem().after & RUN_LOGGED != 0;
+            let watch = if memory_file {
                 None
             } else {
                 Some(vault::watch(&tmp)?)
@@ -50162,7 +50164,7 @@ impl Db {
                 unsynced: false,
                 // A logged run's file is a memory file until its envelope,
                 // with no name in the directory to make durable.
-                named: named || logged,
+                named: named || memory_file,
                 watch,
             });
         }

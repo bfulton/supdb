@@ -88,7 +88,9 @@ const FORM: &[&str] = &[
 /// The vault's functions that are the door every file operation of the
 /// engine goes through, a plain store's included, and so name no cipher:
 /// forms.md R0's verbs, the plain I/O verbs beside them, the directory's
-/// guards and fsync counters, the table of a store kept in one file by
+/// guards and fsync counters, a party's held handle on a directory or a
+/// file for its syncs (`HeldDir`, `Watch`) and a test's mark of a failed
+/// sync on one, the table of a store kept in one file by
 /// its directory -- a plain store's (`one_under`) or whichever store's
 /// (`one_of`), whose callers do with it what they do for a plain store --
 /// and the I/O trace the tests read. Any other
@@ -105,7 +107,6 @@ const DOOR: &[&str] = &[
     "open_write",
     "open_append",
     "open_slot",
-    "open_dir",
     "map",
     "rename",
     "hard_link",
@@ -143,6 +144,12 @@ const DOOR: &[&str] = &[
     "traced_descriptors",
     "hook_dir_sync",
     "DirHook",
+    "HeldDir",
+    "hold_dir",
+    "Watch",
+    "watch",
+    "mark_failed",
+    "mark_failed_dir",
 ];
 
 /// The stages a line may name (forms.md section 4, design.md section 10).
