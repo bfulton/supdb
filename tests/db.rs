@@ -1444,17 +1444,12 @@ fn a_fill_with_a_newer_commit_posted_is_left_for_the_pass_caught_up() {
 /// was kept as owed, the later pass was due by its own backlog or by a
 /// burst's batch near reads and by nothing else, so a fill left before a
 /// commit that filed nothing was made by no pass and the store's forms
-/// waited for a scan to build them. Both shapes that reach it: a
-/// mix's small commit near reads, in the store as it ships, and a burst
-/// far from reads under the arm that files there
-/// (`Options::forms_settle_far`) -- where a test that ends its writes
-/// with a commit of nothing read no form built at all, in seven runs of a
-/// hundred and fifty beside the whole binary's load and once on a hosted
-/// runner.
+/// waited for a scan to build them. The shape that reaches it as the
+/// store ships: a mix's small commit near reads.
 #[test]
 fn a_fill_left_for_a_later_pass_is_made_by_a_pass_with_nothing_to_file() {
     const KEYS: u32 = 40_000;
-    let run = |name: &str, far: bool, batch: u32| {
+    let run = |name: &str, batch: u32| {
         let d = dir(name);
         let mut db = Db::create(
             &d,
@@ -1463,7 +1458,6 @@ fn a_fill_left_for_a_later_pass_is_made_by_a_pass_with_nothing_to_file() {
                 // Unpaced, so that a commit posts and returns where a
                 // paced one would wait for the held thread.
                 upkeep_pace_syncs_bp: 0,
-                forms_settle_far: far,
                 scan_cache_ahead: false,
                 partition_bytes: Some(256 << 10),
                 seal_max_pct: 0,
@@ -1479,12 +1473,10 @@ fn a_fill_left_for_a_later_pass_is_made_by_a_pass_with_nothing_to_file() {
         db.flush().unwrap();
         db.settle().unwrap();
         assert!(db.levels().0 > 0, "{name}: partitions for the forms");
-        if !far {
-            // Reads around: a scan over the store before the writes.
-            let mut n = 0usize;
-            db.scan(&key(0), 8, kv(&mut |_, _| n += 1)).unwrap();
-            assert_eq!(n, 8);
-        }
+        // Reads around: a scan over the store before the writes.
+        let mut n = 0usize;
+        db.scan(&key(0), 8, kv(&mut |_, _| n += 1)).unwrap();
+        assert_eq!(n, 8);
         let built0 = db.blocks_built().1;
         let walked0 = db.pass_steps().1;
         let _held = Watchdog::arm("the held pass or a commit behind it never returned");
@@ -1562,8 +1554,7 @@ fn a_fill_left_for_a_later_pass_is_made_by_a_pass_with_nothing_to_file() {
         let h = db.reader().unwrap();
         check(&h, "through a handle after the writes");
     };
-    run("fill-owed-near", false, 100);
-    run("fill-owed-far", true, 10_000);
+    run("fill-owed-near", 100);
 }
 
 /// The probe merge stays behind `cursor_merge` as the comparison arm -- and
@@ -12664,8 +12655,6 @@ fn a_write_burst_is_settled_once_its_backlog_passes_the_bound() {
             scan_cache_ahead: false,
             forms_from_reader_scans: 0,
             forms_settle_backlog_pct: pct,
-            // The bound alone: the recency window is the next test's.
-            forms_settle_recent_pct: 0,
             // The commit's own rules, whose deferred burst the upkeep
             // thread would file ahead of the read.
             upkeep: supdb::Upkeep::Inline,
@@ -12724,11 +12713,11 @@ fn a_write_burst_is_settled_once_its_backlog_passes_the_bound() {
 /// sealed from updates holds keys a partition holds already, and summed
 /// with them the bound grew with every seal, until a batch past the share
 /// the bound meant no longer crossed it and was left for the first read
-/// to file. `forms_settle_keys_all` is the old sum.
+/// to file.
 #[test]
 fn the_settle_bound_is_a_share_of_the_partitions_keys() {
-    let run = |all: bool| -> (bool, ScanModel, Db) {
-        let d = dir(&format!("settle-keys-{all}"));
+    let run = || -> (bool, ScanModel, Db) {
+        let d = dir("settle-keys");
         let opts = Options {
             seal_bytes: 1 << 20,
             partition_bytes: Some(2 << 10),
@@ -12737,8 +12726,6 @@ fn the_settle_bound_is_a_share_of_the_partitions_keys() {
             scan_cache_ahead: false,
             forms_from_reader_scans: 0,
             forms_settle_backlog_pct: 5,
-            forms_settle_recent_pct: 0,
-            forms_settle_keys_all: all,
             // The commit's own rules; see the test above.
             upkeep: supdb::Upkeep::Inline,
             // The settle waits for the backlog bound, which is what is measured here
@@ -12786,18 +12773,12 @@ fn the_settle_bound_is_a_share_of_the_partitions_keys() {
         db.commit().unwrap();
         (db.forms_position() != before, m, db)
     };
-    let (moved, m, db) = run(false);
+    let (moved, m, db) = run();
     assert!(
         moved,
         "a batch past the share of the store's keys settles at its commit"
     );
     m.check(&db, "the bound on the partitions' keys");
-    let (moved, m, db) = run(true);
-    assert!(
-        !moved,
-        "summed over the pieces too, the same batch falls short of the bound"
-    );
-    m.check(&db, "the bound on every segment's keys");
 }
 
 /// A block whose overlay outgrows every form but the wide one -- the
@@ -13928,87 +13909,6 @@ fn a_handle_claimed_after_a_burst_adopts_the_writers_snapshot() {
     m.check(&r3, "a handle after the commit");
     m.check(&db, "the writer after the commit");
     std::hint::black_box(sink);
-}
-
-/// EXPERIMENT: the backlog bound settles a burst only while the store
-/// was scanned within `forms_settle_recent_pct` of its keys written
-/// since. Filing costs the same at the commit and at the next read, and
-/// the forms are discarded at the next seal, so a burst far from any
-/// scan is left for the read that wants it and a burst near one is filed
-/// as it goes. `forms_position` is the log position the forms are
-/// settled to: a commit that maintained them moves it.
-#[test]
-fn a_burst_is_settled_by_its_backlog_only_near_a_scan() {
-    let d = dir("settle-recent");
-    let opts = Options {
-        seal_bytes: 1 << 20,
-        partition_bytes: Some(2 << 10),
-        l0_trigger: 64,
-        scan_block_cache: true,
-        scan_cache_ahead: false,
-        forms_from_reader_scans: 0,
-        // Five percent of 1,500 keys is 75 writes, a tenth is 150.
-        forms_settle_backlog_pct: 5,
-        forms_settle_recent_pct: 10,
-        // The commit's own rules, whose deferred burst the upkeep thread
-        // would file ahead of the read.
-        upkeep: supdb::Upkeep::Inline,
-        ..common::options()
-    };
-    let mut db = Db::create(&d, opts).unwrap();
-    let mut m = ScanModel::default();
-    let key = |k: u32| format!("key-{k:05}");
-    for k in 0..1500u32 {
-        m.append(&mut db, &key(k), "v0");
-    }
-    db.commit().unwrap();
-    db.flush().unwrap();
-    m.flushed();
-    db.settle().unwrap();
-    assert!(db.levels().0 > 1, "several partitions");
-    let scan = |db: &Db| {
-        let mut sink = 0usize;
-        db.scan(key(0).as_bytes(), 1500, kv(&mut |_k, v| sink += v.len()))
-            .unwrap();
-        std::hint::black_box(sink);
-    };
-    // A handle the forms are published for, and one scan and a commit,
-    // so the forms exist and are current.
-    let _handle = db.reader().unwrap();
-    scan(&db);
-    db.commit().unwrap();
-    let at_scan = db.forms_position();
-    assert_ne!(at_scan, usize::MAX, "maintained once");
-    // A hundred writes, within a tenth of the store of that scan and past
-    // the bound: filed at their commit.
-    for k in (0..1500u32).step_by(15).take(100) {
-        m.append(&mut db, &key(k), "near");
-    }
-    db.commit().unwrap();
-    let near = db.forms_position();
-    assert!(
-        near > at_scan,
-        "near a scan, a batch past the bound is filed at its commit: {near} <= {at_scan}"
-    );
-    // A hundred more, two hundred since the scan: past the window, left
-    // where they are.
-    for k in (1..1500u32).step_by(15).take(100) {
-        m.append(&mut db, &key(k), "far");
-    }
-    db.commit().unwrap();
-    let far = db.forms_position();
-    assert_eq!(
-        far, near,
-        "far from a scan, a batch past the bound is left for the next read"
-    );
-    // The next read files it, as it always did.
-    scan(&db);
-    db.commit().unwrap();
-    assert!(
-        db.forms_position() > far,
-        "the read after the burst files it"
-    );
-    m.check(&db, "after the burst");
 }
 
 /// Pieces over one partition's range are merged into one piece beside the
@@ -18859,185 +18759,100 @@ fn a_seek_counts_its_directory_hint_once_a_scan_and_the_threads_pass_none() {
     std::hint::black_box(sink);
 }
 
-/// Under the idle seals (`seal_idle`) a commit in a stretch nobody reads
-/// files no backlog into the forms, even under the arm that files far from
-/// a scan (`forms_settle_far`): the writer's commit says whether a read
-/// came before it (`Db::note_read_mode`, the note's `quiet`), and a quiet
-/// one leaves the backlog for the first scan. With a point read before
-/// every commit the same writes file as the arm files them. The segment
-/// work is inline, so no idle seal runs and the forms the backlog builds
-/// are the count's alone.
-#[test]
-fn a_quiet_stretch_under_the_idle_seals_files_no_backlog() {
-    let mut built_by = Vec::new();
-    for reads in [false, true] {
-        let d = dir(&format!("forms-quiet-{reads}"));
-        let opts = Options {
-            seal_bytes: 1 << 20,
-            forms_settle_far: true,
-            seal_idle: true,
-            upkeep: supdb::Upkeep::Inline,
-            publish_in_background: false,
-            ..common::options()
-        };
-        let mut db = Db::create(&d, opts).unwrap();
-        let key = |i: u32| format!("k{i:08}").into_bytes();
-        let n = 40_000u32;
-        for i in 0..n {
-            db.append(&key(i), b"v0");
-            if i % 1000 == 999 {
-                db.commit().unwrap();
-            }
-        }
-        db.flush().unwrap();
-        db.settle().unwrap();
-        assert!(db.levels().0 > 0, "the load left partitions");
-        let built0 = db.blocks_built().1;
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
-        for step in 0..8_000u32 {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            let i = (state % n as u64) as u32;
-            db.append(&key(i), b"v1");
-            if step % 1000 == 999 {
-                if reads {
-                    let mut got = 0usize;
-                    db.read_all(&key(i), vf(&mut |_| got += 1)).unwrap();
-                    assert!(got >= 2, "the key reads its values");
-                }
-                db.commit().unwrap();
-            }
-        }
-        let built = db.blocks_built().1 - built0;
-        let did = format!(
-            "events {:?}, refusals {:?}",
-            db.forms_events(),
-            db.settle_refusals()
-        );
-        built_by.push((reads, built, did));
-        drop(db);
-        let _ = std::fs::remove_dir_all(&d);
-    }
-    let (_, quiet, did) = &built_by[0];
-    assert_eq!(*quiet, 0, "the quiet stretch filed its backlog: {did}");
-    let (_, read, did) = &built_by[1];
-    assert!(
-        *read > 0,
-        "the stretch read before its commits filed nothing: {did}"
-    );
-}
-
 /// A load nobody reads files no forms. With the forms maintained at
 /// every commit, a stretch of random writes over a partitioned store had
 /// the upkeep thread copying every block the writes overlaid into forms
 /// the next landing dropped: the shuffled load at three million keys
 /// held the store's own size in them. Far from any scan the commit's
-/// maintenance files nothing now, the scan after builds its own and
-/// reads every key; `forms_settle_far` is the shape that filed, kept as
-/// the arm, and it still files.
+/// maintenance files nothing now, and the scan after builds its own and
+/// reads every key.
 #[test]
 fn a_load_nobody_reads_files_no_forms() {
-    for far in [false, true] {
-        let d = dir(&format!("forms-far-{far}"));
-        let opts = Options {
-            // Small seals, so the first flush leaves partitions and the
-            // random writes after it overlay their blocks.
-            seal_bytes: 1 << 20,
-            forms_settle_far: far,
-            ..common::options()
-        };
-        let mut db = Db::create(&d, opts).unwrap();
-        // The handle the suite holds from the open, so the forms are
-        // maintained as they are there; nothing scans through it yet.
-        let r = db.reader().unwrap();
-        let key = |i: u32| format!("k{i:08}").into_bytes();
-        let val = |i: u32, g: u32| format!("v{i}-{g}").into_bytes();
-        let n = 40_000u32;
-        for i in 0..n {
-            db.append(&key(i), &val(i, 0));
-            if i % 1000 == 999 {
-                db.commit().unwrap();
-            }
+    let d = dir("forms-far");
+    let opts = Options {
+        // Small seals, so the first flush leaves partitions and the
+        // random writes after it overlay their blocks.
+        seal_bytes: 1 << 20,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    // The handle the suite holds from the open, so the forms are
+    // maintained as they are there; nothing scans through it yet.
+    let r = db.reader().unwrap();
+    let key = |i: u32| format!("k{i:08}").into_bytes();
+    let val = |i: u32, g: u32| format!("v{i}-{g}").into_bytes();
+    let n = 40_000u32;
+    for i in 0..n {
+        db.append(&key(i), &val(i, 0));
+        if i % 1000 == 999 {
+            db.commit().unwrap();
         }
-        db.flush().unwrap();
-        db.settle().unwrap();
-        assert!(db.levels().0 > 0, "the load left partitions");
-        let built0 = db.blocks_built().1;
-        // Random-order updates over the whole key space, committed in
-        // batches of a thousand, with nothing reading between them.
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
-        let mut rng = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        let mut model: HashMap<u32, Vec<Vec<u8>>> = (0..n).map(|i| (i, vec![val(i, 0)])).collect();
-        for step in 0..20_000u32 {
-            let i = (rng() % n as u64) as u32;
-            db.append(&key(i), &val(i, step + 1));
-            model.get_mut(&i).unwrap().push(val(i, step + 1));
-            if step % 1000 == 999 {
-                db.commit().unwrap();
-            }
-        }
-        db.commit().unwrap();
-        db.settle().unwrap();
-        let built = db.blocks_built().1 - built0;
-        // What the upkeep did over the stretch, said with either failure.
-        // The arm's forms are built on the upkeep thread, so a count of
-        // none is a schedule of that thread's, and these are what tell
-        // one schedule from another: the hosted x86 runner read none
-        // once, on a tree the same job had passed half an hour before,
-        // and the assertion had only its own sentence to say.
-        let did = format!(
-            "upkeep {:?}, events {:?}, refusals {:?}, abandon {:?}, outran {}",
-            db.upkeep_counts(),
-            db.forms_events(),
-            db.settle_refusals(),
-            db.upkeep_abandon_state(),
-            db.upkeep_outran()
-        );
-        if far {
-            assert!(
-                built > 0,
-                "the arm that files far from a scan built no forms: {did}"
-            );
-        } else {
-            assert_eq!(
-                built, 0,
-                "a stretch nobody read built {built} blocks: {did}"
-            );
-        }
-        // A scan through the handle and through the writer reads every
-        // key with every value in order, forms or none.
-        for (who, n_seen) in [("handle", 0usize), ("writer", 0usize)] {
-            let mut seen = n_seen;
-            let mut last: Option<Vec<u8>> = None;
-            let mut check = |k: &[u8], v: &[u8]| {
-                if last.as_deref() != Some(k) {
-                    seen += 1;
-                    last = Some(k.to_vec());
-                }
-                let i: u32 = std::str::from_utf8(&k[1..]).unwrap().parse().unwrap();
-                let want = &model[&i];
-                assert!(
-                    want.iter().any(|w| w == v),
-                    "{who}: key {i} value {:?}",
-                    std::str::from_utf8(v)
-                );
-            };
-            if who == "handle" {
-                r.scan(b"", usize::MAX, &mut check).unwrap();
-            } else {
-                db.scan(b"", usize::MAX, &mut check).unwrap();
-            }
-            assert_eq!(seen, n as usize, "{who}: every key");
-        }
-        drop(r);
-        db.close().unwrap();
     }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert!(db.levels().0 > 0, "the load left partitions");
+    let built0 = db.blocks_built().1;
+    // Random-order updates over the whole key space, committed in
+    // batches of a thousand, with nothing reading between them.
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut rng = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut model: HashMap<u32, Vec<Vec<u8>>> = (0..n).map(|i| (i, vec![val(i, 0)])).collect();
+    for step in 0..20_000u32 {
+        let i = (rng() % n as u64) as u32;
+        db.append(&key(i), &val(i, step + 1));
+        model.get_mut(&i).unwrap().push(val(i, step + 1));
+        if step % 1000 == 999 {
+            db.commit().unwrap();
+        }
+    }
+    db.commit().unwrap();
+    db.settle().unwrap();
+    let built = db.blocks_built().1 - built0;
+    // What the upkeep did over the stretch, said with a failure.
+    let did = format!(
+        "upkeep {:?}, events {:?}, refusals {:?}, abandon {:?}, outran {}",
+        db.upkeep_counts(),
+        db.forms_events(),
+        db.settle_refusals(),
+        db.upkeep_abandon_state(),
+        db.upkeep_outran()
+    );
+    assert_eq!(
+        built, 0,
+        "a stretch nobody read built {built} blocks: {did}"
+    );
+    // A scan through the handle and through the writer reads every
+    // key with every value in order, forms or none.
+    for (who, n_seen) in [("handle", 0usize), ("writer", 0usize)] {
+        let mut seen = n_seen;
+        let mut last: Option<Vec<u8>> = None;
+        let mut check = |k: &[u8], v: &[u8]| {
+            if last.as_deref() != Some(k) {
+                seen += 1;
+                last = Some(k.to_vec());
+            }
+            let i: u32 = std::str::from_utf8(&k[1..]).unwrap().parse().unwrap();
+            let want = &model[&i];
+            assert!(
+                want.iter().any(|w| w == v),
+                "{who}: key {i} value {:?}",
+                std::str::from_utf8(v)
+            );
+        };
+        if who == "handle" {
+            r.scan(b"", usize::MAX, &mut check).unwrap();
+        } else {
+            db.scan(b"", usize::MAX, &mut check).unwrap();
+        }
+        assert_eq!(seen, n as usize, "{who}: every key");
+    }
+    drop(r);
+    db.close().unwrap();
 }
 
 /// The merge path's filing of the keys created since the scan snapshot
@@ -20882,7 +20697,7 @@ fn a_bounds_walk_places_a_boundary_by_its_head_and_reads_its_record_only_on_a_ti
             write(&mut db, &mut want, 0);
             // Taken after the commit's fill of the burst's snapshot: whether
             // a commit fills is the fills' room's to say, read off the
-            // group's refaults (`Options::forms_settle_room_pressure`), so
+            // group's refaults (`SettleRoom`), so
             // one store's commit may walk the snapshot where the other's
             // does not, and the walks held below are the ones after it.
             let before = db.zpage_counts();

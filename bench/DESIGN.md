@@ -805,15 +805,11 @@ process's builds (`Options::zpages_stride_trust_built`), which reaches only
 a build whose read-back read the device, and a forced build keeps its pages
 and reads them back from the cache, so the forced form's every arm checks
 the pages it touches, as a file found on disk is checked;
-`supdb-settlelate` and `supdb-ingestsettlelate` are `supdb` and
-`supdb-ingest` with a commit near reads leaving a batch under the backlog
-bound to the scans, the shape before every such commit filed its batch and
-built the blocks it filed into (`Options::forms_settle_every`,
-`forms_settle_builds`), and `supdb-cache64tofitautozpagessettlebuilds` is
-`supdb-cache64tofitautozpages`, which pins that shape, with the two on;
-`supdb-settleshedunbound` is `supdb` with the fills' forms shed where
-their room goes while the cache's budget is not bound
-(`Options::forms_settle_sheds_unbound`);
+`supdb-cache64tofitautozpagessettlebuilds` is
+`supdb-cache64tofitautozpages`, which pins a commit near reads leaving a
+batch under the backlog bound to the scans, with every such commit filing
+its batch and building the blocks it filed into
+(`Options::forms_settle_every`, `forms_settle_builds`);
 `supdb-settlegallop`, `supdb-settleformnear`, `supdb-settlepatchwhole`,
 `supdb-settlevaluenear` and `supdb-settletablenear` are `supdb` with one of
 a settle's asks ahead taken away -- each raw resolve a gallop over the
@@ -834,11 +830,7 @@ through a form file's memo lie (`Options::zpages_point_keys` off);
 (`ZFile::scan_at`) asking for no group's lines ahead
 of its open (`Options::zpages_bulk_ahead` off), and `supdb-zbulkaheadwithin` with its
 ask made for the next group of a page as well as the next page's head
-(`Options::zpages_bulk_ahead_within`);
-`supdb-settlegated` and `supdb-ingestsettlegated` are `supdb` and
-`supdb-ingest` filing a commit's batch at the write only where the
-partitions' data passes the last-level cache
-(`Options::forms_settle_past_llc`); `supdb-settlebuildsfiled` and
+(`Options::zpages_bulk_ahead_within`); `supdb-settlebuildsfiled` and
 `supdb-ingestsettlebuildsfiled` are `supdb` and `supdb-ingest` with a
 burst's batch filed in the commit building the forms its settle filed into
 (`Options::forms_settle_builds_filed`); `supdb-ingestpromote` is
@@ -864,11 +856,8 @@ that a scan from a key scanned from before finds its block's copy with no
 seek through the form; `supdb-zhotstarts2` and `supdb-zhotstarts3` are
 `supdb` with a scan that starts in a block scans have started in twice,
 or three times, holding the blocks it walks as copies under the form
-(`Options::promote_starts`), and `supdb-nohotstarts` with none held so;
-`supdb-settleroomstill` is `supdb` with the room its commits' fills build in closed
-for a second by any growth of the memory group's refaults since the last
-reading, however old (`Options::forms_settle_room_pressure` off). The
-forced arm's
+(`Options::promote_starts`), and `supdb-nohotstarts` with none held so.
+The forced arm's
 `sync` builds the form files, so its load carries the build, and in memory
 it reads slower than the raw form: it is an arm for the bound, not a
 default.

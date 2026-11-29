@@ -609,24 +609,12 @@ pub struct Supdb {
     settle: bool,
     /// Whether the forms wait for a caller's handle; `supdb-lazyforms`.
     lazyforms: bool,
-    /// The settle backlog this arm pins, or none for the engine's own;
-    /// `supdb-nosettle` pins zero. `supdb-eager`.
-    eager: Option<usize>,
-    /// The recency window this arm pins, or none for the engine's own.
-    /// `supdb-recency`.
-    recent: Option<usize>,
-    /// Keys of one block in a settle's backlog from which the block is
-    /// rebuilt rather than patched key by key. `supdb-rebuild`.
-    rebuild: usize,
     /// The writer's scan snapshot carried across a publish rather than
     /// dropped. `supdb-snapcarry`.
     snapcarry: bool,
     /// Every record written with its extent, as before the compact
     /// record. `supdb-fullrec`.
     fullrec: bool,
-    /// The settle bound taken on every segment's keys, level-0 pieces
-    /// included, rather than the partitions'. `supdb-settleall`.
-    settleall: bool,
     /// Who keeps the writer's upkeep, where not the engine's own choice:
     /// the writer itself, as before the thread. `supdb-inline`.
     upkeep: Option<supdb::Upkeep>,
@@ -665,10 +653,6 @@ pub struct Supdb {
     /// window ahead of its walk (`Options::merge_read_ahead` at
     /// `MERGE_AHEAD_WINDOW`). `supdb-mergeahead`, durable.
     mergeahead: bool,
-    /// The fills' forms shed where their room goes while the cache's
-    /// budget is not bound, for the commit's fill to build again
-    /// (`Options::forms_settle_sheds_unbound`): `supdb-settleshedunbound`.
-    settleshedunbound: bool,
     /// The settle's patch loop asking for the next block form's buffers
     /// alone, its header read cold (`Options::settle_form_ahead` zero):
     /// `supdb-settleformnear`.
@@ -730,11 +714,6 @@ pub struct Supdb {
     /// were gated (`Options::scan_timers`). `supdb-timers`, and
     /// `supdb-ingesttimers` buffered.
     timers: bool,
-    /// The commit's maintenance filing its backlog into the forms far
-    /// from any scan (`Options::forms_settle_far`), the shape before a
-    /// stretch nobody reads filed nothing. `supdb-settlefar`, and
-    /// `supdb-ingestsettlefar` buffered.
-    settlefar: bool,
     /// The block cache's forms counted, built and grown by what their
     /// buffers cost, with the budget kept where they grow, the retired
     /// snapshots and forms swept when an operation ends and the
@@ -808,10 +787,6 @@ pub struct Supdb {
     /// the shape before `Options::scan_forms_off_unreused`.
     /// `supdb-formson`.
     formson: bool,
-    /// The fills' room closed for a second by any growth of the group's
-    /// refaults since the last reading, however old the reading
-    /// (`Options::forms_settle_room_pressure` off). `supdb-settleroomstill`.
-    settleroomstill: bool,
     /// A syncing commit's batches of a burst lent unpaced, the shape before
     /// `Options::upkeep_pace_syncs_bp`. `supdb-nopacesyncs`.
     nopacesyncs: bool,
@@ -885,10 +860,6 @@ pub struct Supdb {
     /// records alone, the shape before (`Options::merge_ahead_shares`
     /// off): `supdb-cipherautoaheadflat`.
     aheadflat: bool,
-    /// Write-time filing only past the last-level cache
-    /// (`Options::forms_settle_past_llc`): `supdb-settlegated` and
-    /// `supdb-ingestsettlegated`.
-    settlegated: bool,
     /// A copy asked for over the entries its walk reads
     /// (`Options::copy_prefetch_span`): `supdb-copyspan` and
     /// `supdb-ingestcopyspan`.
@@ -1019,9 +990,7 @@ pub struct Supdb {
     /// filed into that held none (`Options::forms_settle_builds`), the
     /// engine's where this is `None`:
     /// `supdb-cache64tofitautozpagessettlebuilds` against a base that pins
-    /// both off, and both off on the shipping arms as `supdb-settlelate`
-    /// and `supdb-ingestsettlelate`, the shape before they were the
-    /// default.
+    /// both off.
     settlebuilds: Option<bool>,
     /// The combined arm with a scan's start key kept with its block
     /// (`Options::scan_start_cache` at 4,096 entries, a repeated start
@@ -1283,23 +1252,12 @@ struct Policy {
     /// Whether the forms wait for a caller's handle to have scanned, as
     /// they did before the seal cap. `supdb-lazyforms`.
     lazyforms: bool,
-    /// The settle backlog this arm pins, or none for the engine's own.
-    eager: Option<usize>,
-    /// The recency window this arm pins, or none for the engine's own.
-    /// `supdb-recency`.
-    recent: Option<usize>,
-    /// Keys of one block in a settle's backlog from which the block is
-    /// rebuilt rather than patched key by key. `supdb-rebuild`.
-    rebuild: usize,
     /// The writer's scan snapshot carried across a publish rather than
     /// dropped. `supdb-snapcarry`.
     snapcarry: bool,
     /// Every record written with its extent, as before the compact
     /// record. `supdb-fullrec`.
     fullrec: bool,
-    /// The settle bound taken on every segment's keys, level-0 pieces
-    /// included, rather than the partitions'. `supdb-settleall`.
-    settleall: bool,
     /// Who keeps the writer's upkeep, where not the engine's own choice:
     /// the writer itself, as before the thread. `supdb-inline`.
     upkeep: Option<supdb::Upkeep>,
@@ -1338,10 +1296,6 @@ struct Policy {
     /// window ahead of its walk (`Options::merge_read_ahead` at
     /// `MERGE_AHEAD_WINDOW`). `supdb-mergeahead`, durable.
     mergeahead: bool,
-    /// The fills' forms shed where their room goes while the cache's
-    /// budget is not bound, for the commit's fill to build again
-    /// (`Options::forms_settle_sheds_unbound`): `supdb-settleshedunbound`.
-    settleshedunbound: bool,
     /// The settle's patch loop asking for the next block form's buffers
     /// alone, its header read cold (`Options::settle_form_ahead` zero):
     /// `supdb-settleformnear`.
@@ -1403,11 +1357,6 @@ struct Policy {
     /// were gated (`Options::scan_timers`). `supdb-timers`, and
     /// `supdb-ingesttimers` buffered.
     timers: bool,
-    /// The commit's maintenance filing its backlog into the forms far
-    /// from any scan (`Options::forms_settle_far`), the shape before a
-    /// stretch nobody reads filed nothing. `supdb-settlefar`, and
-    /// `supdb-ingestsettlefar` buffered.
-    settlefar: bool,
     /// The block cache's forms counted, built and grown by what their
     /// buffers cost, with the budget kept where they grow, the retired
     /// snapshots and forms swept when an operation ends and the
@@ -1481,10 +1430,6 @@ struct Policy {
     /// the shape before `Options::scan_forms_off_unreused`.
     /// `supdb-formson`.
     formson: bool,
-    /// The fills' room closed for a second by any growth of the group's
-    /// refaults since the last reading, however old the reading
-    /// (`Options::forms_settle_room_pressure` off). `supdb-settleroomstill`.
-    settleroomstill: bool,
     /// A syncing commit's batches of a burst lent unpaced, the shape before
     /// `Options::upkeep_pace_syncs_bp`. `supdb-nopacesyncs`.
     nopacesyncs: bool,
@@ -1555,8 +1500,6 @@ struct Policy {
     /// A merge's asks in one window, records alone:
     /// `supdb-cipherautoaheadflat`.
     aheadflat: bool,
-    /// Write-time filing past the cache alone: `...settlegated`.
-    settlegated: bool,
     /// A copy's ask over its walk's entries: `...copyspan`.
     copyspan: bool,
     /// A copy's identity by its file: `...identityblob`.
@@ -1632,8 +1575,7 @@ struct Policy {
     /// (`Options::forms_settle_every`), the engine's where `None`.
     settleevery: Option<bool>,
     /// Its settles' blocks built by the fill (`Options::forms_settle_builds`),
-    /// the engine's where `None`: `...settlebuilds` on the pinned families,
-    /// and both off as the shipping arms' `...settlelate`.
+    /// the engine's where `None`: `...settlebuilds` on the pinned families.
     settlebuilds: Option<bool>,
     /// A scan's start key kept with its block (`Options::scan_start_cache`
     /// at 4,096 entries): `supdb-cache64tofitautozpagesstartcache`.
@@ -1811,7 +1753,6 @@ impl Default for Policy {
             nofitshort: false,
             bgidle: false,
             mergeahead: false,
-            settleshedunbound: false,
             settleformnear: false,
             settlegallop: false,
             settlepatchwhole: false,
@@ -1828,7 +1769,6 @@ impl Default for Policy {
             noland: false,
             noidleplan: false,
             timers: false,
-            settlefar: false,
             tofit: false,
             notrim: false,
             noshed: false,
@@ -1845,7 +1785,6 @@ impl Default for Policy {
             runspare: None,
             formsoffbuilt: None,
             formson: false,
-            settleroomstill: false,
             nopacesyncs: false,
             pacesyncs5: false,
             oocz: false,
@@ -1859,7 +1798,6 @@ impl Default for Policy {
             zhotgrowth5: false,
             zhotfillquiet: false,
             aheadflat: false,
-            settlegated: false,
             copyspan: false,
             identityblob: false,
             copythree: false,
@@ -1918,12 +1856,8 @@ impl Default for Policy {
             noshare: false,
             ownhandle: false,
             lazyforms: false,
-            eager: None,
-            recent: None,
-            rebuild: 0,
             snapcarry: false,
             fullrec: false,
-            settleall: false,
             upkeep: None,
             tier: None,
             leave: false,
@@ -3276,59 +3210,11 @@ impl Supdb {
         )
     }
 
-    /// `supdb` with no settle backlog at all: a write burst's filing waits
-    /// for the first read after it, which is the shape before the bound.
-    pub fn create_nosettle(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                eager: Some(0),
-                ..Policy::default()
-            },
-        )
-    }
-
     pub fn create_tier(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
             path,
             Policy {
                 tier: Some(3),
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` with the canonical forms dropped at every seal, the shape
-    /// before they were carried. Against `supdb` it prices the carry:
-    /// what a table that survives the seal is worth to the reads after
-    /// it, and what keeping it whole through a write-only burst costs
-    /// the writes.
-    /// `supdb` with a block rebuilt instead of patched once a settle's
-    /// backlog holds six of its keys. Against `supdb` it prices a cost
-    /// per key against a cost per block: six is near where the two met
-    /// when the patch was timed, and the density the settles meet says
-    /// how often the bound is reached at all.
-    pub fn create_rebuild(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                rebuild: 6,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` dropping and rebuilding a block from six keys of
-    /// it in a settle's backlog, as `supdb-rebuild`: the buffered arm's
-    /// passes carry tens of keys a block where the durable arm's carry
-    /// two, which is the density the bound was measured against.
-    pub fn create_ingest_rebuild(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                rebuild: 6,
                 ..Policy::default()
             },
         )
@@ -3357,20 +3243,6 @@ impl Supdb {
             path,
             Policy {
                 fullrec: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` taking the settle bound on every segment's keys, level-0
-    /// pieces included, as before. Against `supdb` it prices the bound on
-    /// the partitions': the lag sweep's pass after a burst, and the mixes'
-    /// commits, which settle more often where pieces stand.
-    pub fn create_settleall(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                settleall: true,
                 ..Policy::default()
             },
         )
@@ -3413,47 +3285,6 @@ impl Supdb {
                 partition: false,
                 durable: false,
                 upkeep: Some(supdb::Upkeep::Background(2)),
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` settling by its backlog only within `RECENT` percent of
-    /// the store's keys written since the last scan (ten unless set), at
-    /// `BACKLOG` percent of the store's keys or the engine's own bound.
-    /// Against `supdb` it prices the recency window: what a burst's
-    /// filing costs the mixes when nothing reads it before the next seal,
-    /// and what leaving it costs the first read after the burst.
-    pub fn create_recency(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                recent: Some(
-                    std::env::var("RECENT")
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(10),
-                ),
-                eager: std::env::var("BACKLOG").ok().and_then(|v| v.parse().ok()),
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` settling past a pinned backlog, `BACKLOG` percent of the
-    /// store's keys (one unless set). Against `supdb` it prices moving a
-    /// write burst's filing from the first read after it onto the
-    /// commits themselves, at a bound other than the engine's own.
-    pub fn create_eager(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                eager: Some(
-                    std::env::var("BACKLOG")
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(1),
-                ),
                 ..Policy::default()
             },
         )
@@ -3732,20 +3563,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb` whose commits file their backlog into the forms far from
-    /// any scan (`Options::forms_settle_far`), the shape before: against
-    /// `supdb` it prices the filing a stretch nobody reads paid for, in
-    /// the load's rate and the process's memory.
-    pub fn create_settlefar(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                settlefar: true,
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb` whose block cache costs what its forms' buffers allocate
     /// (`Options::forms_to_fit`): against `supdb` it prices the forms
     /// built and grown to fit, and the process's memory they leave.
@@ -3972,19 +3789,6 @@ impl Supdb {
                 budget: 256 << 20,
                 tofit: true,
                 nosweep: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` as `supdb-settlefar`.
-    pub fn create_ingest_settlefar(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                settlefar: true,
                 ..Policy::default()
             },
         )
@@ -4222,18 +4026,6 @@ impl Supdb {
             path,
             Policy {
                 zrewarmturn: Some(false),
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` whose fills' room is closed by any growth of the group's
-    /// refaults (`Options::forms_settle_room_pressure` off).
-    pub fn create_settleroomstill(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                settleroomstill: true,
                 ..Policy::default()
             },
         )
@@ -4668,36 +4460,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb` whose commits leave their batches to the backlog bound and
-    /// the first scans after them, and whose fill builds no block of its
-    /// own (`Options::forms_settle_every` and `forms_settle_builds` off),
-    /// `supdb-settlelate`: the shape before a commit near reads filed and
-    /// built its own.
-    pub fn create_settlelate(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                settleevery: Some(false),
-                settlebuilds: Some(false),
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` with the same, `supdb-ingestsettlelate`.
-    pub fn create_ingest_settlelate(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                settleevery: Some(false),
-                settlebuilds: Some(false),
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb-cache64tofitautozpages` with the same,
     /// `supdb-cache64tofitautozpagessettlebuilds`: the combined arm out of
     /// core, whose block cache runs under a budget, where the fill builds
@@ -4962,7 +4724,6 @@ impl Supdb {
             nofitshort,
             bgidle,
             mergeahead,
-            settleshedunbound,
             settleformnear,
             settlegallop,
             settlepatchwhole,
@@ -4979,7 +4740,6 @@ impl Supdb {
             noland,
             noidleplan,
             timers,
-            settlefar,
             tofit,
             notrim,
             noshed,
@@ -4996,7 +4756,6 @@ impl Supdb {
             runspare,
             formsoffbuilt,
             formson,
-            settleroomstill,
             nopacesyncs,
             pacesyncs5,
             oocz,
@@ -5004,12 +4763,8 @@ impl Supdb {
             noalert,
             shape,
             lazyforms,
-            eager,
-            recent,
-            rebuild,
             snapcarry,
             fullrec,
-            settleall,
             upkeep,
             tier,
             leave,
@@ -5020,7 +4775,6 @@ impl Supdb {
             zhotgrowth5,
             zhotfillquiet,
             aheadflat,
-            settlegated,
             copyspan,
             identityblob,
             copythree,
@@ -5149,25 +4903,11 @@ impl Supdb {
                 _ => supdb::Options::default().forms_from_reader_scans,
             },
             commit_forms_build: !settle,
-            // The writer's own reads take the forms it maintains. Off in
-            // the shipping arm until the pair is measured: the suite's
-            // ycsb-E reads through the writer, so it pays for the
-            // maintenance and today cannot read it.
-            // Settle every commit, so a write burst never leaves its
-            // filing to the first read after it.
-            forms_settle_backlog_pct: eager
-                .unwrap_or(supdb::Options::default().forms_settle_backlog_pct),
-            // The window within which the bound settles at all: since the
-            // last scan, as a share of the store's keys written.
-            forms_settle_recent_pct: recent
-                .unwrap_or(supdb::Options::default().forms_settle_recent_pct),
             // The forms carried across a seal, or the table started
             // afresh at every publish as it was.
             manifest_spare: !manifestfree,
             ord_durable: oidxsync,
             forms_convert_yield: !noyield,
-            // The settle bound on every segment's keys, as it was.
-            forms_settle_keys_all: settleall,
             // The upkeep where the arm puts it, or where the engine does.
             upkeep: upkeep.unwrap_or(supdb::Options::default().upkeep),
             held_bursts_lend: !heldfiles,
@@ -5186,7 +4926,6 @@ impl Supdb {
             } else {
                 0
             },
-            forms_settle_sheds_unbound: settleshedunbound,
             settle_form_ahead: if settleformnear {
                 0
             } else {
@@ -5217,7 +4956,6 @@ impl Supdb {
             zpages_bulk_ahead_within: zbulkaheadwithin,
             promote_starts: zhotstarts.unwrap_or(supdb::Options::default().promote_starts),
             merge_plan_idle: !noidleplan,
-            forms_settle_far: settlefar,
             forms_to_fit: tofit,
             forms_trim_bytes: if notrim {
                 0
@@ -5240,7 +4978,6 @@ impl Supdb {
             scan_forms_off_counts_built: formsoffbuilt
                 .unwrap_or(supdb::Options::default().scan_forms_off_counts_built),
             scan_forms_off_unreused: !formson,
-            forms_settle_room_pressure: !settleroomstill,
             upkeep_pace_syncs_bp: if nopacesyncs {
                 0
             } else if pacesyncs5 {
@@ -5256,7 +4993,6 @@ impl Supdb {
             scan_timers: timers
                 || std::env::var_os("SUPDB_LAG_COUNTERS").is_some()
                 || std::env::var_os("SUPDB_MIX_COUNTERS").is_some(),
-            forms_settle_rebuild_from: rebuild,
             snapshot_carry: snapcarry,
             // The pieces over a range merged into one piece beside the
             // partition merge, or left for it as the engine has it.
@@ -5321,7 +5057,6 @@ impl Supdb {
             zpages_hot_growth_pct: if zhotgrowth5 { 5 } else { 10 },
             zpages_hot_fill_quiet: zhotfillquiet,
             merge_ahead_shares: !aheadflat,
-            forms_settle_past_llc: settlegated,
             copy_prefetch_span: copyspan,
             identity_by_keys: !identityblob,
             copy_packed: !copythree,
@@ -5516,7 +5251,6 @@ impl Supdb {
             nofitshort,
             bgidle,
             mergeahead,
-            settleshedunbound,
             settleformnear,
             settlegallop,
             settlepatchwhole,
@@ -5533,7 +5267,6 @@ impl Supdb {
             noland,
             noidleplan,
             timers,
-            settlefar,
             tofit,
             notrim,
             noshed,
@@ -5550,7 +5283,6 @@ impl Supdb {
             runspare,
             formsoffbuilt,
             formson,
-            settleroomstill,
             nopacesyncs,
             pacesyncs5,
             oocz,
@@ -5558,12 +5290,8 @@ impl Supdb {
             noalert,
             shape,
             lazyforms,
-            eager,
-            recent,
-            rebuild,
             snapcarry,
             fullrec,
-            settleall,
             upkeep,
             tier,
             leave,
@@ -5574,7 +5302,6 @@ impl Supdb {
             zhotgrowth5,
             zhotfillquiet,
             aheadflat,
-            settlegated,
             copyspan,
             identityblob,
             copythree,
@@ -6196,21 +5923,11 @@ impl Engine for Supdb {
         if self.settle {
             return "supdb-settle";
         }
-        if self.rebuild > 0 {
-            return if self.partition {
-                "supdb-rebuild"
-            } else {
-                "supdb-ingestrebuild"
-            };
-        }
         if self.snapcarry {
             return "supdb-snapcarry";
         }
         if self.fullrec {
             return "supdb-fullrec";
-        }
-        if self.settleall {
-            return "supdb-settleall";
         }
         match self.upkeep {
             Some(supdb::Upkeep::Background(2)) => {
@@ -6228,14 +5945,6 @@ impl Engine for Supdb {
         }
         if self.leave {
             return "supdb-ingestleave";
-        }
-        if self.recent.is_some() {
-            return "supdb-recency";
-        }
-        match self.eager {
-            Some(0) => return "supdb-nosettle",
-            Some(_) => return "supdb-eager",
-            None => {}
         }
         if self.lazyforms {
             return "supdb-lazyforms";
@@ -6258,20 +5967,6 @@ impl Engine for Supdb {
                 "supdb-oidxsync"
             } else {
                 "supdb-ingestoidxsync"
-            };
-        }
-        if self.settlebuilds == Some(false) {
-            return if self.partition {
-                "supdb-settlelate"
-            } else {
-                "supdb-ingestsettlelate"
-            };
-        }
-        if self.settlegated {
-            return if self.partition {
-                "supdb-settlegated"
-            } else {
-                "supdb-ingestsettlegated"
             };
         }
         if self.convert16 {
@@ -6359,9 +6054,6 @@ impl Engine for Supdb {
             } else {
                 "supdb-nofitshort"
             };
-        }
-        if self.settleshedunbound {
-            return "supdb-settleshedunbound";
         }
         if self.settleconvertquiet {
             return if self.partition {
@@ -6458,13 +6150,6 @@ impl Engine for Supdb {
                 "supdb-ingesttimers"
             };
         }
-        if self.settlefar {
-            return if self.partition {
-                "supdb-settlefar"
-            } else {
-                "supdb-ingestsettlefar"
-            };
-        }
         if self.tofit {
             return if self.partition {
                 "supdb-tofit"
@@ -6533,9 +6218,6 @@ impl Engine for Supdb {
         }
         if self.formson {
             return "supdb-formson";
-        }
-        if self.settleroomstill {
-            return "supdb-settleroomstill";
         }
         if self.nopacesyncs {
             return "supdb-nopacesyncs";
@@ -6964,7 +6646,6 @@ impl Engine for Supdb {
             ("settle_notdue", db.settle_refusals()[3] as f64),
             ("settle_keys", sd[1] as f64),
             ("settle_blocks", sd[2] as f64),
-            ("settle_rebuilds", sd[3] as f64),
             ("settle_built", db.settle_built() as f64),
             ("settle_shed", db.settle_shed() as f64),
             ("settle_sheds_declined", db.settle_sheds_declined() as f64),
@@ -8915,13 +8596,8 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-settle"
         | "supdb-noseal"
         | "supdb-lazyforms"
-        | "supdb-eager"
-        | "supdb-nosettle"
-        | "supdb-recency"
-        | "supdb-rebuild"
         | "supdb-snapcarry"
         | "supdb-fullrec"
-        | "supdb-settleall"
         | "supdb-inline"
         | "supdb-tier"
         | "supdb-nosnap"
@@ -8994,7 +8670,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-asympin"
         | "supdb-manifestfree"
         | "supdb-oidxsync"
-        | "supdb-settlelate"
         | "supdb-mergerecordkeys"
         | "supdb-mergewalkrescan"
         | "supdb-mergenoverify"
@@ -9003,7 +8678,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-bgidle"
         | "supdb-mergeahead"
         | "supdb-nozpagesnofitshort"
-        | "supdb-settleshedunbound"
         | "supdb-settleformnear"
         | "supdb-settlegallop"
         | "supdb-settlepatchwhole"
@@ -9023,7 +8697,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-noland"
         | "supdb-noidleplan"
         | "supdb-timers"
-        | "supdb-settlefar"
         | "supdb-tofit"
         | "supdb-cache256tofit"
         | "supdb-cache256tofitnotrim"
@@ -9039,7 +8712,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-zrewarmtick"
         | "supdb-formsoffbuilt"
         | "supdb-formson"
-        | "supdb-settleroomstill"
         | "supdb-nopacesyncs"
         | "supdb-pacesyncs5"
         | "supdb-oocz"
@@ -9054,8 +8726,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-zhotline"
         | "supdb-zhotgrowth5"
         | "supdb-zhotfillquiet"
-        | "supdb-settlegated"
-        | "supdb-ingestsettlegated"
         | "supdb-copyspan"
         | "supdb-ingestcopyspan"
         | "supdb-identityblob"
@@ -9125,7 +8795,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestmanifestfree"
         | "supdb-ingestoidxsync"
         | "supdb-ingestsettleconvertquiet"
-        | "supdb-ingestsettlelate"
         | "supdb-ingestmergerecordkeys"
         | "supdb-ingestmergewalkrescan"
         | "supdb-ingestmergenoverify"
@@ -9135,13 +8804,11 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingesttimers"
         | "supdb-ingestsyncbeside"
         | "supdb-ingestruncreate"
-        | "supdb-ingestsettlefar"
         | "supdb-ingesttofit"
         | "supdb-ingestmanifestrename"
         | "supdb-ingestmanifestpending"
         | "supdb-ingestpiece256"
         | "supdb-ingestnoalert"
-        | "supdb-ingestrebuild"
         | "supdb-ingesthold"
         | "lmdb-nosync"
         | "lmdb3-nosync"
@@ -9251,14 +8918,8 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb" => supdb_arm(Supdb::create, dir)?,
         "supdb-forms" => supdb_arm(Supdb::create_forms, dir)?,
         "supdb-settle" => supdb_arm(Supdb::create_settle, dir)?,
-        "supdb-nosettle" => supdb_arm(Supdb::create_nosettle, dir)?,
-        "supdb-eager" => supdb_arm(Supdb::create_eager, dir)?,
-        "supdb-recency" => supdb_arm(Supdb::create_recency, dir)?,
-        "supdb-rebuild" => supdb_arm(Supdb::create_rebuild, dir)?,
-        "supdb-ingestrebuild" => supdb_arm(Supdb::create_ingest_rebuild, dir)?,
         "supdb-snapcarry" => supdb_arm(Supdb::create_snapcarry, dir)?,
         "supdb-fullrec" => supdb_arm(Supdb::create_fullrec, dir)?,
-        "supdb-settleall" => supdb_arm(Supdb::create_settleall, dir)?,
         "supdb-inline" => supdb_arm(Supdb::create_inline, dir)?,
         "supdb-hold" => supdb_arm(Supdb::create_hold, dir)?,
         "supdb-ingesthold" => supdb_arm(Supdb::create_ingest_hold, dir)?,
@@ -9833,32 +9494,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
             },
             dir,
         )?,
-        "supdb-settlegated" => supdb_arm(
-            |d| {
-                Supdb::with_policy(
-                    d,
-                    Policy {
-                        settlegated: true,
-                        ..Policy::default()
-                    },
-                )
-            },
-            dir,
-        )?,
-        "supdb-ingestsettlegated" => supdb_arm(
-            |d| {
-                Supdb::with_policy(
-                    d,
-                    Policy {
-                        partition: false,
-                        durable: false,
-                        settlegated: true,
-                        ..Policy::default()
-                    },
-                )
-            },
-            dir,
-        )?,
         "supdb-zhotfillquiet" => supdb_arm(
             |d| {
                 Supdb::with_policy(
@@ -9910,8 +9545,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-znocrossraw" => supdb_arm(Supdb::create_znocrossraw, dir)?,
         "supdb-zloadend" => supdb_arm(Supdb::create_zloadend, dir)?,
         "supdb-zaskdropped" => supdb_arm(Supdb::create_zaskdropped, dir)?,
-        "supdb-settlelate" => supdb_arm(Supdb::create_settlelate, dir)?,
-        "supdb-ingestsettlelate" => supdb_arm(Supdb::create_ingest_settlelate, dir)?,
         "supdb-mergerecordkeys" => supdb_arm(Supdb::create_mergerecordkeys, dir)?,
         "supdb-ingestmergerecordkeys" => supdb_arm(Supdb::create_ingest_mergerecordkeys, dir)?,
         "supdb-mergewalkrescan" => supdb_arm(Supdb::create_mergewalkrescan, dir)?,
@@ -9948,18 +9581,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-bgidle" => supdb_arm(Supdb::create_bgidle, dir)?,
         "supdb-mergeahead" => supdb_arm(Supdb::create_mergeahead, dir)?,
         "supdb-nozpagesnofitshort" => supdb_arm(Supdb::create_nozpages_nofitshort, dir)?,
-        "supdb-settleshedunbound" => supdb_arm(
-            |d| {
-                Supdb::with_policy(
-                    d,
-                    Policy {
-                        settleshedunbound: true,
-                        ..Policy::default()
-                    },
-                )
-            },
-            dir,
-        )?,
         "supdb-settleformnear" => supdb_arm(
             |d| {
                 Supdb::with_policy(
@@ -10261,8 +9882,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         )?,
         "supdb-timers" => supdb_arm(Supdb::create_timers, dir)?,
         "supdb-ingesttimers" => supdb_arm(Supdb::create_ingest_timers, dir)?,
-        "supdb-settlefar" => supdb_arm(Supdb::create_settlefar, dir)?,
-        "supdb-ingestsettlefar" => supdb_arm(Supdb::create_ingest_settlefar, dir)?,
         "supdb-tofit" => supdb_arm(Supdb::create_tofit, dir)?,
         "supdb-ingesttofit" => supdb_arm(Supdb::create_ingest_tofit, dir)?,
         "supdb-cache256tofit" => supdb_arm(Supdb::create_cache256_tofit, dir)?,
@@ -10282,7 +9901,6 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-zrewarmtick" => supdb_arm(Supdb::create_zrewarmtick, dir)?,
         "supdb-formsoffbuilt" => supdb_arm(Supdb::create_formsoffbuilt, dir)?,
         "supdb-formson" => supdb_arm(Supdb::create_formson, dir)?,
-        "supdb-settleroomstill" => supdb_arm(Supdb::create_settleroomstill, dir)?,
         "supdb-nopacesyncs" => supdb_arm(Supdb::create_nopacesyncs, dir)?,
         "supdb-pacesyncs5" => supdb_arm(Supdb::create_pacesyncs5, dir)?,
         "supdb-oocz" => supdb_arm(Supdb::create_oocz, dir)?,
@@ -12366,21 +11984,6 @@ mod tests {
             }
             {
                 let z = Supdb::with_policy(
-                    &dir("settlegated"),
-                    Policy {
-                        settlegated: true,
-                        ..Policy::default()
-                    },
-                )
-                .unwrap();
-                assert_eq!(z.name(), "supdb-settlegated");
-                assert_eq!(z.features(), base.features());
-                let o = z.db.as_ref().unwrap().options();
-                assert!(o.forms_settle_past_llc && !b.forms_settle_past_llc);
-                assert!(o.forms_settle_every && o.forms_settle_builds);
-            }
-            {
-                let z = Supdb::with_policy(
                     &dir("copyspan"),
                     Policy {
                         copyspan: true,
@@ -12715,13 +12318,6 @@ mod tests {
                 let o = z.db.as_ref().unwrap().options();
                 assert!(o.zpages_bulk_ahead_within && !b.zpages_bulk_ahead_within);
                 assert!(o.zpages_bulk_ahead);
-            }
-            {
-                let z = Supdb::create_settleroomstill(&dir("settleroomstill")).unwrap();
-                assert_eq!(z.name(), "supdb-settleroomstill");
-                assert_eq!(z.features(), base.features());
-                let o = z.db.as_ref().unwrap().options();
-                assert!(!o.forms_settle_room_pressure && b.forms_settle_room_pressure);
             }
             {
                 let z = Supdb::create_nopacesyncs(&dir("nopacesyncs")).unwrap();
@@ -13223,30 +12819,15 @@ mod tests {
             );
             drop(hot);
         }
-        // The shipping arms without settle-builds, and the combined arm with
-        // it: their bases' options but for the two.
-        for (name, make, base_name, base_make) in [
-            (
-                "supdb-settlelate",
-                Supdb::create_settlelate as fn(&Path) -> Res<Supdb>,
-                "supdb",
-                Supdb::create as fn(&Path) -> Res<Supdb>,
-            ),
-            (
-                "supdb-ingestsettlelate",
-                Supdb::create_ingest_settlelate,
-                "supdb-ingest",
-                Supdb::create_ingest,
-            ),
-            (
+        // The combined arm with settle-builds: its base's options but for
+        // the two, the default pinned on a base pinned without.
+        {
+            let (name, base_name) = (
                 "supdb-cache64tofitautozpagessettlebuilds",
-                Supdb::create_cache64_tofit_auto_zpages_settlebuilds,
                 "supdb-cache64tofitautozpages",
-                Supdb::create_cache64_tofit_auto_zpages,
-            ),
-        ] {
-            let arm = new(name, make);
-            let base_arm = new(base_name, base_make);
+            );
+            let arm = new(name, Supdb::create_cache64_tofit_auto_zpages_settlebuilds);
+            let base_arm = new(base_name, Supdb::create_cache64_tofit_auto_zpages);
             assert_eq!(arm.name(), name);
             assert_eq!(guarantee(arm.name()), guarantee(base_arm.name()));
             assert_eq!(arm.features(), base_arm.features());
@@ -13254,17 +12835,14 @@ mod tests {
                 arm.db.as_ref().unwrap().options(),
                 base_arm.db.as_ref().unwrap().options(),
             );
-            // The shipping arms' is the shape before the default, the
-            // combined arm's the default pinned on a base pinned without.
-            let late = name.ends_with("settlelate");
             assert_eq!(
                 (a.forms_settle_every, a.forms_settle_builds),
-                (!late, !late),
+                (true, true),
                 "{name}"
             );
             assert_eq!(
                 (o.forms_settle_every, o.forms_settle_builds),
-                (late, late),
+                (false, false),
                 "{base_name}"
             );
             assert_eq!(
@@ -13900,71 +13478,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// `supdb-settlefar` and `supdb-ingestsettlefar` are the policy with
-    /// `settlefar` alone set over their row's default, open under that
-    /// name, and the options they open the engine with differ from the
-    /// default's in `forms_settle_far` alone among the forms' settings.
-    #[test]
-    fn the_settlefar_arms_differ_from_their_defaults_in_the_far_filing_alone() {
-        let root =
-            std::env::temp_dir().join(format!("supdb-bench-settlefar-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        for (name, buffered) in [("supdb-settlefar", false), ("supdb-ingestsettlefar", true)] {
-            let d = root.join(name);
-            std::fs::create_dir_all(&d).unwrap();
-            let arm = if buffered {
-                Supdb::create_ingest_settlefar(&d)
-            } else {
-                Supdb::create_settlefar(&d)
-            }
-            .unwrap();
-            assert_eq!(arm.name(), name);
-            assert!(arm.settlefar && !arm.lazyforms, "{name}");
-            let base_d = root.join(format!("{name}-base"));
-            std::fs::create_dir_all(&base_d).unwrap();
-            let base = if buffered {
-                Supdb::create_ingest(&base_d)
-            } else {
-                Supdb::create(&base_d)
-            }
-            .unwrap();
-            assert_eq!(arm.partition, base.partition, "{name}: the row's shape");
-            assert_eq!(arm.durable, base.durable, "{name}: the row's guarantee");
-            assert_eq!(arm.features(), base.features(), "{name}");
-            let (a, b) = (
-                arm.db.as_ref().unwrap().options(),
-                base.db.as_ref().unwrap().options(),
-            );
-            assert!(
-                a.forms_settle_far && !b.forms_settle_far,
-                "{name}: the one option"
-            );
-            assert_eq!(a.commit_forms, b.commit_forms, "{name}");
-            assert_eq!(a.scan_block_cache, b.scan_block_cache, "{name}");
-            assert_eq!(
-                a.forms_from_reader_scans, b.forms_from_reader_scans,
-                "{name}"
-            );
-            assert_eq!(
-                a.forms_settle_backlog_pct, b.forms_settle_backlog_pct,
-                "{name}"
-            );
-            assert_eq!(
-                a.forms_settle_recent_pct, b.forms_settle_recent_pct,
-                "{name}"
-            );
-            assert_eq!(a.seal_idle, b.seal_idle, "{name}");
-            drop(arm);
-            drop(base);
-            // The dispatch opens the arm by its name.
-            let opened_d = root.join(format!("{name}-open"));
-            std::fs::create_dir_all(&opened_d).unwrap();
-            let e = open(name, &opened_d, 1).unwrap();
-            assert_eq!(e.name(), name, "the dispatch");
-        }
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
     /// `supdb-tofit`, `supdb-ingesttofit` and `supdb-cache256tofit` are
     /// `supdb`, `supdb-ingest` and `supdb-cache256` with `forms_to_fit`
     /// alone set: each opens under its name, in its default's row and
@@ -14022,7 +13535,6 @@ mod tests {
             assert_eq!(a.commit_forms, b.commit_forms, "{name}");
             assert_eq!(a.scan_cache_ahead, b.scan_cache_ahead, "{name}");
             assert_eq!(a.upkeep, b.upkeep, "{name}");
-            assert_eq!(a.forms_settle_far, b.forms_settle_far, "{name}");
             // The three parts of the flag are the default's, which is on:
             // the arm is the whole of it.
             assert_eq!(a.forms_fit_shed, b.forms_fit_shed, "{name}");
@@ -14108,7 +13620,6 @@ mod tests {
             assert_eq!(a.commit_forms, b.commit_forms, "{name}");
             assert_eq!(a.scan_cache_ahead, b.scan_cache_ahead, "{name}");
             assert_eq!(a.upkeep, b.upkeep, "{name}");
-            assert_eq!(a.forms_settle_far, b.forms_settle_far, "{name}");
             drop(arm);
             // The dispatch opens the arm by its name.
             let opened_d = root.join(format!("{name}-open"));

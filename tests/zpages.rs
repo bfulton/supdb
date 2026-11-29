@@ -3420,8 +3420,9 @@ fn a_settle_asks_for_the_heads_its_resolves_will_seek_only_out_of_core() {
         }
     };
     db.zgate_set(1);
-    // A scan first: the commit after it files its batch into the forms
-    // (`Options::forms_settle_far`), and that settle is what asks. The
+    // A scan first: the commit after it files its batch into the forms,
+    // which a commit far from a scan does not, and that settle is what
+    // asks. The
     // drained store's scans build their blocks and ask for no heads.
     check(&db, &model, "drained, the gate at the census");
     assert_eq!(

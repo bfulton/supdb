@@ -904,9 +904,9 @@ fn counters_line(
             "zpage_stride_no_small",
             "zpage_stride_no_self_check",
             // The writer's settles over the mix: runs, keys, the blocks
-            // the keys grouped into, the blocks dropped for a rebuild, and
-            // the keys filed with their cut unresolved against those
-            // resolved by a seek (`Db::settle_density`, `Db::lazy_cuts`).
+            // the keys grouped into, and the keys filed with their cut
+            // unresolved against those resolved by a seek
+            // (`Db::settle_density`, `Db::lazy_cuts`).
             "settle_runs",
             // The commits that filed nothing, by why: the forms given
             // up, far from the scans, no room to build, nothing due
@@ -917,7 +917,6 @@ fn counters_line(
             "settle_notdue",
             "settle_keys",
             "settle_blocks",
-            "settle_rebuilds",
             "lazy_cuts_filed",
             "lazy_cuts_resolved",
             "seeks_planned",

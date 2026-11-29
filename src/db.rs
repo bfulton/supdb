@@ -2701,6 +2701,7 @@ pub struct Options {
     /// crosses or the first read after it, and the point that reads
     /// after a tenth of the store rewritten was at half of LMDB either
     /// way this engine charged it to the reads.
+    #[doc(hidden)]
     pub forms_settle_backlog_pct: usize,
     /// A commit near reads (`reads_around`: a scan in the
     /// store's life and no more than two stores' worth of writes since)
@@ -2784,80 +2785,6 @@ pub struct Options {
     /// `supdb-ingestsettlebuildsfiled` build in the commit.
     #[doc(hidden)]
     pub forms_settle_builds_filed: bool,
-    /// EXPERIMENT: `forms_settle_every` and `forms_settle_builds` apply only
-    /// where the partitions' key and value bytes pass the last-level cache
-    /// (`llc_bytes`), as a raw walk's ask ahead does (`Shared::raw_ahead`).
-    /// They were priced at three
-    /// million keys and up, where a scan's first settle of the write mixes'
-    /// keys is misses; in a store the cache holds that settle is cheap and
-    /// the filing is the writer's cost alone: the buffered arm's one-percent
-    /// burst at thirty thousand keys read 0.73x and 0.79x of the shape
-    /// without them and its ten-percent burst at ten thousand 0.86x and
-    /// 0.84x, with the passes after level (`pair.sh supdb-ingestsettlelate
-    /// supdb-ingest 30000 --passes load,lag --reps 16`, at `84d4ce4`).
-    /// Paired against the default at every rung of the quick scale, the
-    /// gate gave back what the filing costs and took what it buys: the
-    /// buffered arm's A and F read 1.04-1.18x and the one-percent burst
-    /// 1.06-1.23x, and E 0.76-0.94x in both orders at ten, thirty, a
-    /// hundred and three hundred thousand keys, the durable arm's E 0.87x
-    /// and 0.89x at three hundred thousand (`pair.sh supdb-ingest
-    /// supdb-ingestsettlegated SIZE --reps 8`, and `supdb
-    /// supdb-settlegated`, at `200bbd5`). The cells it buys stand two and
-    /// three times the comparators' but for the bursts at ten and thirty
-    /// thousand; E is a cell the comparators contest at every rung. Off;
-    /// `supdb-settlegated` and `supdb-ingestsettlegated` turn it on.
-    #[doc(hidden)]
-    pub forms_settle_past_llc: bool,
-    /// What "the group's refaults hold still" is for `forms_settle_builds`'s
-    /// room (`SettleRoom`): the group refaulting under the line the
-    /// controller's pressure term is drawn at
-    /// (`zselect::PRESSURE_REFAULTS_PER_S`), read over a period no longer
-    /// than the quiet the room keeps after it. The first shape closed the
-    /// room for a second at any growth of the counter since the last
-    /// reading, however old that reading: in the row's order at ten million
-    /// keys under 1.25 GiB the first commit to ask after the read passes
-    /// compared the counter with a reading twenty-six seconds old, twenty-
-    /// four thousand refaults of the read pass's first seconds, and closed
-    /// the room for B and A; and three pages refaulted in a hundred
-    /// milliseconds, a group at its limit's background, closed it for F
-    /// and D with three hundred megabytes of room by the gate's own byte
-    /// count beside it. With the room closed the write mixes filed nothing,
-    /// and E built its block cache inside its own window, fifteen thousand
-    /// sparse forms and eight thousand first touches, in the reps where a
-    /// refault fell so. On; `supdb-settleroomstill` is the room closed by
-    /// any growth.
-    #[doc(hidden)]
-    pub forms_settle_room_pressure: bool,
-    /// Whether the forms the fills built are shed where their room goes
-    /// (`forms_settle_builds`) while the cache's budget is not bound. The
-    /// shed gives the page cache back what the fills took, and stands
-    /// where nothing builds the forms again: under a budget that binds,
-    /// where a block with no form is left to the scan that wants it. Short
-    /// of that the commit's own fill builds a form for every overlaid
-    /// block that holds none (`commit_forms_build`), so the pass that shed
-    /// them built each again, from the sources and sized for the whole
-    /// overlay: at three million keys under 1.25 GiB the group's refaults
-    /// moved inside the full rewrite's burst in about half the sweeps,
-    /// forty thousand of the store's forty-seven thousand forms were shed
-    /// and built a second time, the burst ran a sixth longer with a
-    /// hundred megabytes more in use, and the pass after it met the forms
-    /// the second builds left sparse. Off, the default: no shed while the
-    /// fill would undo it, and the forms listed for one are the fill's
-    /// from there on. `supdb-settleshedunbound` is the shed as it was.
-    #[doc(hidden)]
-    pub forms_settle_sheds_unbound: bool,
-    /// Take the store's keys for `forms_settle_backlog_pct` and
-    /// `forms_settle_recent_pct` as every live segment's (`true`, as they
-    /// were) rather than the partitions'. A level-0 piece sealed from a
-    /// burst of updates holds keys a partition holds already, so counting
-    /// the pieces grew the bound with every seal: at thirty thousand keys,
-    /// three pieces into the lag sweep's burst, 2% of the store was 1,040
-    /// writes against the 600 it meant, a commit of a thousand stopped
-    /// crossing it, and the commits after the seal's publish settled every
-    /// other time. Whether the last one did came down to where the seal
-    /// published, and when it did not, the first scan filed its thousand
-    /// writes -- 0.5-0.8 ms of a pass of 0.45. Kept as the comparison arm.
-    pub forms_settle_keys_all: bool,
     /// Who keeps the writer's upkeep current; see `Upkeep`. A thread at
     /// level 1, to which every commit hands its writes and for which none
     /// waits: no write pays for the reads, and the first reads after a
@@ -3075,21 +3002,6 @@ pub struct Options {
     /// first scan after -- so what it buys is the pass and what it costs
     /// is the burst. `supdb-snapcarry` prices it.
     pub snapshot_carry: bool,
-    /// EXPERIMENT: keys of one block in a settle's backlog from which
-    /// the block is dropped and built once rather than patched key by
-    /// key. A patch resolves one key's run against every source and
-    /// splices it into the form; a build resolves the whole block once.
-    /// So the patch is priced per key and the build per block, and the
-    /// backlog's density -- keys per block it touches -- says which is
-    /// cheaper. `settle_density` reports that density: 1.8-1.9 keys a
-    /// block at a hundred thousand keys and at three hundred thousand,
-    /// 6.1 at ten thousand, so a bound of six is reached by a block in
-    /// a hundred at the larger rungs and by three in five at the
-    /// smallest. Where it is reached it loses -- six pairs at ten
-    /// thousand read the threaded scan mix at 0.77x for 2.7x the blocks
-    /// built, the rebuilt block being the one the reads want -- so zero
-    /// is the default and `supdb-rebuild` prices it.
-    pub forms_settle_rebuild_from: usize,
     /// The bytes the live tables kept for the writer's upkeep's next look
     /// (`State::replaced`) may take, each counted at twice its capacity,
     /// the table and the snapshot copy a seal near reads makes of it; the
@@ -3662,68 +3574,6 @@ pub struct Options {
     /// default, twice `seal_bytes`. The mapping grows when the run's file
     /// outgrows it. For a test of the growth.
     pub direct_map_bytes: usize,
-    /// EXPERIMENT: the writes since the last scan over the store, as a
-    /// share of the partitions' keys, within which the backlog bound
-    /// above settles at all; zero, the default, settles by the bound
-    /// whenever it is passed.
-    ///
-    /// Filing a write into a block form costs the same whoever does it,
-    /// about 0.7 us at a hundred thousand keys, on the commit path or in
-    /// the first scan after the burst; the bound only moves it. What
-    /// makes the move a loss is that the forms belong to one memtable
-    /// generation and a seal discards them: a burst with no scan between
-    /// its commits and the next seal was filed for nobody. Over the
-    /// suite's mixes at a hundred thousand keys, ycsb-A's settles under
-    /// a bound of two percent built a thousand forms in four commits
-    /// and ycsb-F's two seals threw every one away, while the lag
-    /// sweep's same-sized burst is scanned a thousand times before any
-    /// seal. This window was the bet that a scan within the last tenth
-    /// of the store written says the reads are near, a share and not a
-    /// count of commits since the same burst is nine commits at a
-    /// hundred thousand keys and 270 at three million.
-    ///
-    /// Measured in the suite's shape at a hundred thousand keys, the bet
-    /// does not pay where it was meant to. Both bursts are nine percent
-    /// of the store written after a scan pass, so the window cannot
-    /// tell A's from the sweep's at the commit that decides: A settles
-    /// four times either way. What the window does is leave F's tail
-    /// and D's inserts unfiled, which spares F about a tenth and D
-    /// nothing and charges ycsb-E, the first reader after them, the
-    /// filing of eight thousand writes it inherited: about a tenth of
-    /// E. The lag sweep reads as the bound alone reads. Zero is the
-    /// default; `supdb-recency` prices it. What the measurement says
-    /// instead is that the loss is the seal's discard, not the bound's
-    /// timing.
-    ///
-    /// Tried again with the forms carried across a seal, which is what
-    /// made the discard's cost go away, it still does not pay and the
-    /// reason is now in this code rather than in the seal: a closed
-    /// window returns from the maintenance before the fill, so the
-    /// blocks nothing has filed are also blocks nothing has built, and
-    /// the pass after the burst builds them all. At ten percent it cut
-    /// the fully-unmerged point's writes to 366-432 ms from 467-518 and
-    /// read the pass at 22-27 µs a scan against 3.5, while the burst's
-    /// seals filed the backlog anyway, a carry having to leave the
-    /// forms current to the whole log. Deferring the filing and
-    /// rebuilding the dense blocks together wrote in 270-311 ms and
-    /// read 22-57 µs, which is the trade of carrying nothing.
-    pub forms_settle_recent_pct: usize,
-    /// The commit's maintenance files its backlog into the forms far
-    /// from any scan: none in the store's life, or two stores' worth of
-    /// writes since the last (`reads_around`), the regime the upkeep's
-    /// hand-over and the idle seals already ask. Off, the default, such
-    /// a commit files nothing and the forms wait for the first scan,
-    /// which builds its own: a form filed in a stretch nobody reads is
-    /// dropped at the next seal or merge, and the shuffled load at
-    /// three million keys had the upkeep thread copying every block of
-    /// the store into forms as the random writes overlaid them, dropped
-    /// and built again at every landing -- anonymous memory of the
-    /// store's own size beside it, which killed the load under a
-    /// one-gibibyte bound where the arm that filed nothing ran in a
-    /// third of the memory, and the scans after the drain settling
-    /// stale forms. `supdb-settlefar` and `supdb-ingestsettlefar` are
-    /// the shape that filed.
-    pub forms_settle_far: bool,
     /// Whether the freeze carries the forms itself, as the carry first
     /// did: it takes the upkeep home, waiting for a pass in flight, files
     /// the backlog and publishes it, and only then swaps the tables --
@@ -4805,10 +4655,6 @@ impl Default for Options {
             forms_settle_every: true,
             forms_settle_builds: true,
             forms_settle_builds_filed: false,
-            forms_settle_past_llc: false,
-            forms_settle_room_pressure: true,
-            forms_settle_sheds_unbound: false,
-            forms_settle_keys_all: false,
             upkeep: Upkeep::default(),
             upkeep_alert: true,
             upkeep_alert_poll_us: 200,
@@ -4824,7 +4670,6 @@ impl Default for Options {
             scan_forms_off_window: 512,
             scan_forms_off_ghost_bits: 10,
             scan_forms_off_flip: false,
-            forms_settle_rebuild_from: 0,
             upkeep_keep_bytes: 0,
             frozen_bytes: 0,
             upkeep_yields: false,
@@ -4857,8 +4702,6 @@ impl Default for Options {
             land_bounds_read: true,
             ord_durable: false,
             direct_map_bytes: 0,
-            forms_settle_recent_pct: 0,
-            forms_settle_far: false,
             freeze_settles: false,
             copy_prefetch_span: false,
             forms_to_fit: false,
@@ -22138,12 +21981,6 @@ fn raw_ahead_on(data_bytes: u64) -> bool {
     data_bytes > llc_bytes()
 }
 
-/// Whether write-time filing applies to a store whose partitions hold
-/// `data_bytes` of keys and values (`Shared::settle_write`).
-fn settle_write_on(opts: &Options, data_bytes: u64) -> bool {
-    !opts.forms_settle_past_llc || data_bytes > llc_bytes()
-}
-
 /// The last-level cache's bytes as the platform reports them, read once:
 /// the line `raw_ahead_on` draws, past which a raw
 /// walk's records come from memory rather than the cache. The size of the
@@ -22574,11 +22411,6 @@ struct Shared {
     /// every segment publish, beside `State::data_bytes`, and read relaxed:
     /// a hint a walk takes or leaves.
     raw_ahead: std::sync::atomic::AtomicBool,
-    /// Whether a commit files its batch and builds what it filed into at
-    /// the write (`Options::forms_settle_every`, `forms_settle_builds`) for
-    /// a store of this size: everywhere, or past the last-level cache where
-    /// `Options::forms_settle_past_llc` says so. Set beside `raw_ahead`.
-    settle_write: std::sync::atomic::AtomicBool,
     /// The out-of-core asks' counts (`AskCounts`), on a line of their own.
     asks: AskCounts,
     /// Which mode the segment mappings are in: `true` is `MADV_RANDOM`.
@@ -22767,8 +22599,7 @@ struct Shared {
     forms_recut: AtomicU64,
     deltas_recut: AtomicU64,
     /// The times the fills' room went while the commit's fill would have
-    /// built the shed forms again, and nothing was shed
-    /// (`Options::forms_settle_sheds_unbound`).
+    /// built the shed forms again, and nothing was shed.
     settle_sheds_declined: AtomicU64,
     /// Scans that reached the test for walking the forms, and the ones
     /// that passed it. A mechanism that holds 1,562 forms and is taken
@@ -24398,16 +24229,14 @@ const SETTLE_ROOM_PERIOD: std::time::Duration = std::time::Duration::from_millis
 const SETTLE_ROOM_QUIET: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Whether a reading of the group's refaults says they moved, for the
-/// fills' room (`Options::forms_settle_room_pressure`): `grew` refaults
-/// since the reading `over` ago. Under the option, the group refaulting
-/// past the controller's pressure line over a period the quiet covers; a
-/// reading older than the quiet is a baseline for the next and says
-/// nothing of now, since the growth it shows cannot be placed. Without
-/// it, any growth over any period.
-fn refaults_moved(pressure: bool, grew: u64, over: std::time::Duration) -> bool {
-    if !pressure {
-        return grew > 0;
-    }
+/// fills' room: `grew` refaults since the reading `over` ago, the group
+/// refaulting past the controller's pressure line over a period the quiet
+/// covers. A reading older than the quiet is a baseline for the next and
+/// says nothing of now, since the growth it shows cannot be placed. The
+/// first shape closed the room at any growth over any period: a reading
+/// twenty-six seconds old, or three pages in a hundred milliseconds, a
+/// group at its limit's background.
+fn refaults_moved(grew: u64, over: std::time::Duration) -> bool {
     over <= SETTLE_ROOM_QUIET && grew as f64 > zselect::PRESSURE_REFAULTS_PER_S * over.as_secs_f64()
 }
 
@@ -24417,11 +24246,9 @@ mod settle_room_tests {
     use std::time::Duration;
 
     /// The fills' room reads the group's refaults as moved where they grew
-    /// past the controller's pressure line over a period the quiet covers
-    /// (`Options::forms_settle_room_pressure`): a few pages a reading are a
-    /// group at its limit's background, and growth since a reading older
-    /// than the quiet cannot be placed in it. Without the option any growth
-    /// moves them, over any period.
+    /// past the controller's pressure line over a period the quiet covers:
+    /// a few pages a reading are a group at its limit's background, and
+    /// growth since a reading older than the quiet cannot be placed in it.
     #[test]
     fn the_fills_room_reads_the_groups_pressure_and_not_a_refault() {
         let line = zselect::PRESSURE_REFAULTS_PER_S;
@@ -24429,27 +24256,21 @@ mod settle_room_tests {
         let at = (line * period.as_secs_f64()) as u64;
         // The row's own readings: three pages in a hundred milliseconds,
         // and the read pass's refaults seen across twenty-six seconds.
-        assert!(!refaults_moved(true, 3, period));
-        assert!(!refaults_moved(true, 24_481, Duration::from_millis(26_806)));
-        assert!(refaults_moved(false, 3, period));
-        assert!(refaults_moved(false, 24_481, Duration::from_millis(26_806)));
+        assert!(!refaults_moved(3, period));
+        assert!(!refaults_moved(24_481, Duration::from_millis(26_806)));
         // The line itself, either side, at the period and at the quiet.
-        assert!(!refaults_moved(true, at, period), "at the line: {at}");
-        assert!(refaults_moved(true, at + 1, period), "past it");
+        assert!(!refaults_moved(at, period), "at the line: {at}");
+        assert!(refaults_moved(at + 1, period), "past it");
         let quiet = (line * SETTLE_ROOM_QUIET.as_secs_f64()) as u64;
         assert_eq!(quiet as f64, line * SETTLE_ROOM_QUIET.as_secs_f64());
-        assert!(!refaults_moved(true, quiet, SETTLE_ROOM_QUIET), "at it");
-        assert!(refaults_moved(true, quiet + 1, SETTLE_ROOM_QUIET));
+        assert!(!refaults_moved(quiet, SETTLE_ROOM_QUIET), "at it");
+        assert!(refaults_moved(quiet + 1, SETTLE_ROOM_QUIET));
         assert!(
-            !refaults_moved(
-                true,
-                100 * quiet,
-                SETTLE_ROOM_QUIET + Duration::from_millis(1)
-            ),
+            !refaults_moved(100 * quiet, SETTLE_ROOM_QUIET + Duration::from_millis(1)),
             "a reading older than the quiet is a baseline"
         );
-        // Nothing grew: nothing moved, under either.
-        assert!(!refaults_moved(true, 0, period) && !refaults_moved(false, 0, period));
+        // Nothing grew: nothing moved.
+        assert!(!refaults_moved(0, period));
     }
 }
 
@@ -24600,7 +24421,7 @@ struct FormsState {
     /// maintained the canonical forms at; a commit with the count
     /// unmoved maintains nothing.
     scans_seen: std::cell::Cell<u64>,
-    /// EXPERIMENT: for `forms_settle_recent_pct`: the store's scan count
+    /// The store's scan count
     /// as this handle last saw it at a commit, the writes it has counted
     /// over the store's life (the log's growth, summed across the live
     /// tables, from the table and length it last counted at), and the
@@ -24682,9 +24503,8 @@ struct FormsState {
     /// scan to build them.
     fill_owed: std::cell::Cell<bool>,
     /// EXPERIMENT: what the settles met, for a measurement of the
-    /// backlog's density: settles, keys, blocks those keys fall in, and
-    /// blocks at or past `Options::forms_settle_rebuild_from`.
-    settle_density: Counts<4>,
+    /// backlog's density: settles, keys, and blocks those keys fall in.
+    settle_density: Counts<3>,
     /// The commits whose maintenance filed nothing, by the clause of
     /// `settle_due` that said so: the forms given up, the store far from
     /// its scans, every commit's filing wanted and no room to build what
@@ -25722,8 +25542,6 @@ struct ModeNote {
     point_at: std::cell::Cell<(u64, usize)>,
     scans: std::cell::Cell<u64>,
     points: std::cell::Cell<u64>,
-    /// The writer's: its last commit came after no read at all.
-    quiet: std::cell::Cell<bool>,
     /// The writer's: whether it has published the stretch as quiet and no
     /// read of its own has cleared it since (`Shared::write_quiet`).
     quiet_out: std::cell::Cell<bool>,
@@ -25741,7 +25559,6 @@ impl Default for ModeNote {
             point_at: std::cell::Cell::new((0, usize::MAX)),
             scans: std::cell::Cell::new(0),
             points: std::cell::Cell::new(0),
-            quiet: std::cell::Cell::new(false),
             quiet_out: std::cell::Cell::new(false),
             near_out: std::cell::Cell::new(false),
         }
@@ -29489,13 +29306,6 @@ impl Reader {
         Ok(got)
     }
 
-    /// Whether a commit files at the write for this store's size
-    /// (`Shared::settle_write`).
-    #[inline]
-    fn settle_at_write(&self) -> bool {
-        self.shared.settle_write.load(AtomicOrdering::Relaxed)
-    }
-
     /// A walk of `n` of the partition's raw records from `rank`, with its
     /// records asked for ahead of it where the store is past the cache
     /// (`Shared::raw_ahead`): the run's span at its start, at most
@@ -33159,12 +32969,11 @@ impl Reader {
         self.fs().hot_starts.get()
     }
 
-    /// EXPERIMENT: the settles' backlog density: settles, keys, the
-    /// blocks those keys fall in, and the blocks at or past
-    /// `Options::forms_settle_rebuild_from`. Keys over blocks is what
-    /// decides a patch against a build.
+    /// EXPERIMENT: the settles' backlog density: settles, keys, and the
+    /// blocks those keys fall in. Keys over blocks is what prices a patch
+    /// against a build.
     #[doc(hidden)]
-    pub fn settle_density(&self) -> [u64; 4] {
+    pub fn settle_density(&self) -> [u64; 3] {
         self.fs().settle_density.get()
     }
 
@@ -33550,12 +33359,14 @@ impl Reader {
         let backlog = log_len.saturating_sub(self.fs().log_seen.get());
         // The store's keys are the partitions': a level-0 piece sealed
         // from a burst of updates holds keys a partition holds already,
-        // and counted again the bound grew with every seal. See
-        // `Options::forms_settle_keys_all`.
+        // and counted again the bound grew with every seal. At thirty
+        // thousand keys, three pieces into the lag sweep's burst, two
+        // percent of the store was 1,040 writes against the 600 it meant,
+        // and a commit of a thousand stopped crossing it.
         let keys: usize = self
             .segs()
             .iter()
-            .filter(|s| s.level > 0 || self.opts.forms_settle_keys_all)
+            .filter(|s| s.level > 0)
             .map(|s| s.blob.keys())
             .sum();
         // The bound is a share of the store's keys and not a count, for
@@ -33565,9 +33376,8 @@ impl Reader {
         // it files into (`SettleRoom`): filing alone cost F and D a tenth
         // and bought E nothing, and with no room to build that is all a
         // commit's filing would be.
-        let every = self.opts.forms_settle_every
-            && self.settle_at_write()
-            && (!self.opts.forms_settle_builds || self.settle_room());
+        let every =
+            self.opts.forms_settle_every && (!self.opts.forms_settle_builds || self.settle_room());
         let bound = if every {
             1
         } else if self.opts.forms_settle_backlog_pct == 0 {
@@ -33601,10 +33411,9 @@ impl Reader {
             self.fs().scans_life_seen.set(life);
             self.fs().writes_at_scan.set(writes);
         }
-        // A burst is settled by its backlog only near a scan, see
-        // `Options::forms_settle_recent_pct`: far from one, what it would
-        // file is more likely discarded at the next seal than read.
-        // Under the idle seals a commit in a stretch nobody reads, with
+        // A burst is settled by its backlog only near a scan: far from one,
+        // what it would file is more likely discarded at the next seal
+        // than read. Under the idle seals a commit in a stretch nobody reads, with
         // no scan near, files no backlog: they put partitions under a load
         // from its first megabyte, and every commit of a load nobody reads
         // filed its batch into forms the next seal replaced, which took a
@@ -33620,24 +33429,23 @@ impl Reader {
         let far = !reads_around(life, writes - self.fs().writes_at_scan.get(), keys)
             || self.shared.outran();
         // Far from any scan nothing is filed unless the hand-over forces
-        // it (`Options::forms_settle_far`): what a commit files here is
-        // dropped at the next landing before anything reads it, and the
-        // one-shot reasons below keep until a scan comes around, when the
-        // commit after it files the lot.
-        if far && !self.opts.forms_settle_far && !self.force_due.get() {
+        // it: what a commit files here is dropped at the next landing
+        // before anything reads it, and the one-shot reasons below keep
+        // until a scan comes around, when the commit after it files the
+        // lot. Filed, the shuffled load at three million keys had the
+        // upkeep thread copying every block into forms dropped and built
+        // again at every landing, anonymous memory of the store's own
+        // size, which killed the load under a gibibyte where the shape
+        // that filed nothing ran in a third of the memory.
+        if far && !self.force_due.get() {
             self.settle_refuse(consume, 1);
             return Some(false);
         }
-        let quiet = self.opts.seal_idle && self.mode_note.quiet.get() && far;
         // A burst's batch on the upkeep thread is filed at once: the bound
         // below is for a mix's small commits and for a commit that files on
         // its own path.
         let burst =
             self.understudy && !far && self.fs().pass_batch.get() >= UPKEEP_WAKE_WRITES as u64;
-        let recent = !quiet
-            && (self.opts.forms_settle_recent_pct == 0
-                || writes - self.fs().writes_at_scan.get()
-                    <= (keys / 100 * self.opts.forms_settle_recent_pct) as u64);
         // Forms the builder has posted are installed now, and the batch
         // settled with them, so the first read after finds them in
         // place.
@@ -33667,7 +33475,7 @@ impl Reader {
         let owed = self.understudy && self.fs().fill_owed.get();
         let other = self.force_due.get()
             || scans != self.fs().scans_seen.get()
-            || (backlog >= bound && recent)
+            || backlog >= bound
             || burst
             || posted
             || publish_due
@@ -33768,7 +33576,6 @@ impl Reader {
             // settle starts the list afresh.
             if moved
                 && self.opts.forms_settle_builds
-                && self.settle_at_write()
                 && (self.opts.forms_settle_builds_filed || !self.filing.get())
                 && !self.abandon_pending()
             {
@@ -33951,14 +33758,8 @@ impl Reader {
         let mut r = self.fs().settle_room.get();
         let was = r.room;
         let inject = self.opts.zpages_inject.as_ref();
-        let pressure = self.opts.forms_settle_room_pressure;
         if let Some(rate) = inject.and_then(|i| i.refault_rate()) {
-            let still = if pressure {
-                rate <= zselect::PRESSURE_REFAULTS_PER_S
-            } else {
-                rate <= 0.0
-            };
-            r.room = still
+            r.room = rate <= zselect::PRESSURE_REFAULTS_PER_S
                 && inject
                     .and_then(|i| i.budget())
                     .is_none_or(|b| self.settle_room_bytes(b) > 0);
@@ -33970,7 +33771,7 @@ impl Reader {
             let refaults = platform.and_then(|b| b.refaults);
             if let (Some(n), Some(n0), Some(t0)) = (refaults, r.refaults, r.checked) {
                 let (grew, over) = (n.saturating_sub(n0), now.duration_since(t0));
-                let moved = refaults_moved(pressure, grew, over);
+                let moved = refaults_moved(grew, over);
                 if moved {
                     r.faulted = Some(now);
                 }
@@ -33997,9 +33798,11 @@ impl Reader {
             // Shed only where nothing builds the forms again: while the
             // budget is not bound the fill that follows this builds every
             // overlaid block that holds no form, the shed ones first among
-            // them (`Options::forms_settle_sheds_unbound`).
+            // them. A shed there built every form it took a second time:
+            // forty thousand of the store's forty-seven thousand at three
+            // million keys under 1.25 GiB, the burst a sixth longer.
             let refilled = self.opts.commit_forms_build && !self.cache_binds();
-            if refilled && !self.opts.forms_settle_sheds_unbound {
+            if refilled {
                 self.fs().settle_built_at.borrow_mut().clear();
                 self.shared
                     .settle_sheds_declined
@@ -35108,16 +34911,16 @@ impl Reader {
                 .all(|w| w[0].6 != w[1].6 || w[0].6 == u32::MAX),
             "a settle resolved one key's writes as two keys"
         );
-        // The backlog by block, which is what decides a patch against a
-        // build: a cut packs the rank it is taken at, so the sort above
-        // leaves one block's keys contiguous and the count is this
-        // loop's own. See `Options::forms_settle_rebuild_from`.
-        let from = self.opts.forms_settle_rebuild_from;
+        // The backlog by block: a cut packs the rank it is taken at, so
+        // the sort above leaves one block's keys contiguous and the count
+        // is this loop's own. A block dropped and built once past a count
+        // of its keys, rather than patched key by key, lost: six pairs at
+        // ten thousand read the threaded scan mix at 0.77x for 2.7x the
+        // blocks built, the rebuilt block being the one the reads want.
         let tombs = self.has_tombstones();
         let mut density = self.fs().settle_density.get();
         density[0] += 1;
         let mut group_end = 0usize;
-        let mut rebuild = false;
         let mut ahead: Option<(u32, u32, bool)> = None;
         let far = self.opts.settle_form_ahead;
         let at_cut = self.opts.settle_patch_at_cut;
@@ -35135,10 +34938,6 @@ impl Reader {
                 let keys = group_end - i;
                 density[1] += keys as u64;
                 density[2] += 1;
-                rebuild = from > 0 && keys >= from;
-                if rebuild {
-                    density[3] += 1;
-                }
                 // The block the next group patches, fetched while this
                 // group is patched: a splice's lower bound is six
                 // dependent misses into the form's entries and its keys,
@@ -35272,14 +35071,6 @@ impl Reader {
                 }
             }
             if b < table.slots.len() {
-                // Dropped for the backlog's density, at the first of the
-                // block's keys: what follows patches nothing, since a
-                // block with no form has nothing to patch, and the fill
-                // builds it once. The published form goes with it, as a
-                // marker `unlist` publishes.
-                if rebuild && table.slots[b].is_some() {
-                    self.unlist(at, b, table);
-                }
                 // The copy this block was also held as is the writes'
                 // to drop: patching two forms for one write is what the
                 // promotion is paid out of, and the halved count is
@@ -35366,7 +35157,6 @@ impl Reader {
             // A block the settle filed into and nothing formed, for the
             // fill to build (`Options::forms_settle_builds`).
             if self.opts.forms_settle_builds
-                && self.settle_at_write()
                 && i + 1 == group_end
                 && table.slots.get(b).is_some_and(|s| s.is_none())
             {
@@ -39131,7 +38921,6 @@ impl Db {
         let quiet = scans == s0 && points == p0;
         self.read_mode = (scans, points, quiet);
         let note = &self.mode_note;
-        note.quiet.set(quiet);
         note.near_out.set(!far);
         // Published for the segment work's room (`Shared::write_quiet`),
         // on a change of the flag itself: a handle's read clears it behind
@@ -39509,7 +39298,6 @@ impl Db {
             readers: Readers::new(opts.asym_pins),
             retired: RetireList::new(),
             raw_ahead: std::sync::atomic::AtomicBool::new(raw_ahead_on(data_bytes)),
-            settle_write: std::sync::atomic::AtomicBool::new(settle_write_on(&opts, data_bytes)),
             advice_random: std::sync::atomic::AtomicBool::new(starts_random),
             retired_forms: RetireList::new(),
             retired_snaps: RetireList::new(),
@@ -40897,7 +40685,6 @@ impl Db {
             readers,
             retired: RetireList::new(),
             raw_ahead: std::sync::atomic::AtomicBool::new(raw_ahead_on(data_bytes)),
-            settle_write: std::sync::atomic::AtomicBool::new(settle_write_on(&opts, data_bytes)),
             advice_random: std::sync::atomic::AtomicBool::new(starts_random),
             retired_forms: RetireList::new(),
             retired_snaps: RetireList::new(),
@@ -45221,9 +45008,9 @@ impl Db {
     }
 
     /// The writer's settles over the store's life: settles run, keys
-    /// settled, blocks those keys grouped into, and blocks dropped for a
-    /// rebuild by the backlog's density (`Reader::settle_density`).
-    pub fn settle_density(&self) -> [u64; 4] {
+    /// settled, and blocks those keys grouped into
+    /// (`Reader::settle_density`).
+    pub fn settle_density(&self) -> [u64; 3] {
         self.take_back_upkeep();
         self.r.fs().settle_density.get()
     }
@@ -45262,8 +45049,7 @@ impl Db {
     }
 
     /// The times the fills' room went and nothing was shed, the commit's
-    /// fill standing to build the forms again
-    /// (`Options::forms_settle_sheds_unbound`).
+    /// fill standing to build the forms again.
     #[doc(hidden)]
     pub fn settle_sheds_declined(&self) -> u64 {
         self.shared
@@ -55403,10 +55189,6 @@ impl Maint {
         self.shared
             .raw_ahead
             .store(raw_ahead_on(data_bytes), AtomicOrdering::Relaxed);
-        self.shared.settle_write.store(
-            settle_write_on(&self.opts, data_bytes),
-            AtomicOrdering::Relaxed,
-        );
         let segs_tombs = segs.iter().any(|s| s.tombs);
         loop {
             let cur_p = self.shared.state.load(AtomicOrdering::Acquire);
