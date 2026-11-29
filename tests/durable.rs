@@ -15581,6 +15581,7 @@ fn a_pause_asked_inside_a_landing_returns_after_it() {
 
 /// What a store opened at the end of `forty_batches` holds: the keys of
 /// the first `n` batches, and none after.
+#[cfg(target_os = "linux")]
 fn holds_the_first(db: &Db, n: u32, what: &str) {
     for i in 0..40u32 {
         let k = format!("k{i:04}");
