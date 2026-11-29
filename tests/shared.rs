@@ -1118,3 +1118,48 @@ fn a_handle_writes_only_where_the_store_shares_its_table() {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A store whose log holds committed frames no seal covered, written by
+/// the one writer, reopened with every table shared: the replay lays the
+/// frames into the open's table, and each key reads back its value.
+#[test]
+fn a_log_written_by_one_writer_replays_into_a_store_opened_shared() {
+    let d = scratch("replayshared");
+    {
+        // The defaults: each commit a frame of the log, synced by the
+        // policy, and nothing sealed before the crash.
+        let mut db = Db::create(&d, common::options()).unwrap();
+        for i in 0..100 {
+            db.put(&own_key(0, i), format!("v{i}").as_bytes());
+        }
+        db.commit().unwrap();
+        assert_eq!(db.segments(), 0, "the premise: nothing sealed");
+        db.crash();
+    }
+    let db = Db::open(&d, options(64 << 20)).unwrap();
+    for i in 0..100 {
+        assert_eq!(
+            values(&db, &own_key(0, i)),
+            vec![format!("v{i}").into_bytes()],
+            "key {i}"
+        );
+    }
+    // The live table is the shared one: a handle's write lands, and masks
+    // the replayed value under it.
+    let r = db.reader().unwrap();
+    assert!(
+        r.put(&own_key(0, 7), b"w7").unwrap(),
+        "a handle's put found no shared table"
+    );
+    assert_eq!(values(&db, &own_key(0, 7)), vec![b"w7".to_vec()]);
+    drop(r);
+    drop(db);
+    let db = Db::open(&d, options(64 << 20)).unwrap();
+    assert_eq!(
+        values(&db, &own_key(0, 8)),
+        vec![b"v8".to_vec()],
+        "after a second open"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}

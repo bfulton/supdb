@@ -40,7 +40,7 @@ use std::sync::Mutex;
 pub(crate) const MAP_FROM: usize = 128 << 10;
 
 /// Every block's alignment, mapped or not: a cache line.
-const ALIGN: usize = 64;
+pub(crate) const ALIGN: usize = 64;
 
 static MAPPED: AtomicUsize = AtomicUsize::new(0);
 

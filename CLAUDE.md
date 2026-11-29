@@ -62,8 +62,8 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
   every test again with a form file serving the store.
 - Outside the default set: `cost` (`deps.sh profile`; in CI by hand,
   `.github/workflows/cost.yml`), `enc` (`deps.sh openssl`), `cross-arm`,
-  `machine` and `fscrypt`, on the filesystem `sudo sh scripts/fscrypt.sh up
-  DIR "$(id -u):$(id -g)"` makes.
+  `tsan` (a nightly with `rust-src`), `machine` and `fscrypt`, on the
+  filesystem `sudo sh scripts/fscrypt.sh up DIR "$(id -u):$(id -g)"` makes.
 - `lists` holds `tests/data`'s lists, which only go down, and `cost` counts
   a store in the clear by function, both against `scripts/base.sh`'s base;
   a raise is declared in `scripts/raises.txt`. A new toolchain or

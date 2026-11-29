@@ -9037,7 +9037,8 @@ fn check_stride<I: Images, W: StrideWalked>(
     if len < ZTRAILER as u64 || !had(len - ZTRAILER as u64, ZTRAILER) {
         return Ok(refused);
     }
-    // SAFETY: the trailer, asked for above where the build's mapping asks.
+    // SAFETY: the trailer, asked for above where the build's mapping asks,
+    // and the build's own output (`AskedRange::span`'s last case).
     let Ok((trailer, layout)) = (unsafe { StrideBody::open(bytes) }) else {
         return Ok(refused);
     };
@@ -9045,7 +9046,7 @@ fn check_stride<I: Images, W: StrideWalked>(
     if !had(layout.res_off, res_bytes) {
         return Ok(refused);
     }
-    // SAFETY: the resident part, asked for above.
+    // SAFETY: the resident part, asked for above, of the build's own output.
     let Ok(body) = (unsafe { StrideBody::with_row(bytes, trailer, layout) }) else {
         return Ok(refused);
     };
@@ -9085,14 +9086,17 @@ fn check_stride<I: Images, W: StrideWalked>(
             let i = p as usize;
             if !verified[i] {
                 // SAFETY: page `p`, asked for by `had` first where the
-                // build's mapping asks.
+                // build's mapping asks, and the build's own output, which
+                // nothing gives back before its envelope (`AskedRange::span`'s
+                // last case): the rests above give none of it back.
                 verified[i] =
                     had(u64::from(p) * ZPAGE as u64, ZPAGE) && unsafe { body.page_ok(bytes, p) };
             }
             PageOk::from(verified[i])
         };
         // SAFETY: the file the body was opened over, and `good` answers ok
-        // only for a page `had` asked for.
+        // only for a page `had` asked for, which the build's output keeps
+        // across the rests (`AskedRange::span`'s last case).
         if unsafe { body.values_at(bytes, rank, &mut good) } != StrideAt::Value(value) {
             return Ok(refused);
         }
@@ -9386,7 +9390,8 @@ impl StrideBody {
         let Ok(x) = u64::try_from(at) else {
             return Ok((n, KeyOrder::Greater));
         };
-        let (rank, found) = self.search(file, x, good)?;
+        // SAFETY: the caller's, passed on: the same range and the same page check.
+        let (rank, found) = (unsafe { self.search(file, x, good) })?;
         Ok((
             rank,
             if exact && found {
@@ -9550,7 +9555,8 @@ impl StrideBody {
         // the last number, and the last run holds it. The next run's first
         // number is the bound.
         let next = lo + len as u64;
-        if next >= n || self.number_at(file, next, good)? <= x {
+        // SAFETY: the caller's, passed on: the same range and the same page check.
+        if next >= n || (unsafe { self.number_at(file, next, good) })? <= x {
             // A run the samples sent `x` to that the numbers do not hold it
             // in: the file's two accounts of its keys disagree.
             return Err(p);
@@ -9584,7 +9590,8 @@ impl StrideBody {
         if self.trailer.sparse.is_none() {
             return Ok(x.checked_sub(c.base()).filter(|&r| r < self.keys()));
         }
-        Ok(match self.search(file, x, good)? {
+        // SAFETY: the caller's, passed on: the same range and the same page check.
+        Ok(match (unsafe { self.search(file, x, good) })? {
             (rank, true) => Some(rank),
             (_, false) => None,
         })
@@ -9612,7 +9619,8 @@ impl StrideBody {
         }
         let c = &self.trailer.codec;
         let x = if self.trailer.sparse.is_some() {
-            self.number_at(file, rank, good)?
+            // SAFETY: the caller's, passed on: the same range and the same page check.
+            (unsafe { self.number_at(file, rank, good) })?
         } else {
             c.base() + rank
         };
@@ -9650,7 +9658,8 @@ impl StrideBody {
         good: &mut dyn FnMut(u32) -> PageOk,
     ) -> std::result::Result<bool, u32> {
         if self.trailer.sparse.is_some() {
-            let x = self.number_at(file, next, good)?;
+            // SAFETY: the caller's, passed on: the same range and the same page check.
+            let x = (unsafe { self.number_at(file, next, good) })?;
             let c = &self.trailer.codec;
             // The field alone, written where it lies: the prefix is the
             // key before's, which every key of the run shares
@@ -9680,9 +9689,9 @@ impl StrideBody {
     ///
     /// # Safety
     /// `file` is the range the body was opened over, and `good` answers ok
-    /// only for a page no thread writes while the call stands
-    /// (`AskedRange::span`): asked for under the read's pin or hold, or a
-    /// mapped file's (`ZFile::stride_page`).
+    /// only for a page no thread writes while the call, and the slice it
+    /// returns, stand (`AskedRange::span`): asked for under the read's pin
+    /// or hold, or a mapped file's (`ZFile::stride_page`).
     #[inline]
     pub(super) unsafe fn values_at<'f>(
         &self,
@@ -9733,12 +9742,14 @@ impl StrideBody {
         good: &mut dyn FnMut(u32) -> PageOk,
         f: &mut dyn FnMut(&[u8]),
     ) -> StrideRead {
-        let rank = match self.rank_of(file, key, good) {
+        // SAFETY: the caller's, passed on: the same range and the same page check.
+        let rank = match unsafe { self.rank_of(file, key, good) } {
             Ok(Some(rank)) => rank,
             Ok(None) => return StrideRead::Served(0),
             Err(p) => return StrideRead::Bad(p),
         };
-        match self.values_at(file, rank, good) {
+        // SAFETY: the caller's, passed on: the same range and the same page check.
+        match unsafe { self.values_at(file, rank, good) } {
             StrideAt::Value(v) => {
                 f(v);
                 StrideRead::Served(1)
