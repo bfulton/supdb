@@ -35,17 +35,32 @@
 // rejects the fetch, so an `ensure` over a changed object throws and the
 // read after it never runs: no changed byte reaches the cache.
 //
+// ## Which object
+//
+// An envelope of version 2 is bound to a context the writer names it by and
+// does not store (`encrypt_for`): its path, its URL. Every chunk's tag covers
+// it, so a reader that names the object it expects (`{ context }`) refuses
+// another object's envelope under the same key, served whole in its place.
+// A version 1 envelope binds nothing of the kind, and is refused under a
+// context rather than read as an object it cannot say it is.
+//
 // ## The layout, in two places
 //
-// The header's layout and the nonce are written down here and in
-// `src/crypt.rs`. One stored envelope, `tests/data/crypt-v1.bin`, holds both
-// to one answer: the Rust tests require `encrypt_with_id` to write exactly
-// those bytes, and `web/crypt.test.mjs` requires this file to read them.
+// The header's layout, the nonce and what a tag covers are written down here
+// and in `src/crypt.rs`. Two stored envelopes, `tests/data/crypt-v1.bin` and
+// `crypt-v2.bin`, hold both to one answer: the Rust tests require
+// `encrypt_with_id` to write exactly version 2's bytes and the readers to read
+// both, and `web/crypt.test.mjs` requires this file to read both.
 
 const HEADER = 48;
 const DATA = 4096;
 const TAG = 16;
-const VERSION = 1;
+// The versions read: 1, whose nonce is the id's first eight bytes and whose
+// tag covers the header alone, and 2, the one written now, whose nonce is
+// the first eight bytes of the id's SHA-256 and whose tag covers the header
+// and the context.
+const OLDEST_VERSION = 1;
+const VERSION = 2;
 const MIN_CHUNK_SHIFT = 9;
 const MAX_CHUNK_SHIFT = 24;
 // The chunk the writer makes unless told otherwise. Only the size of the
@@ -61,7 +76,8 @@ function refused(msg) {
 }
 
 /// The header the first 48 bytes of a stored object hold:
-/// `{ chunkShift, chunk, per, plainLen, id, keyId, chunks, storedLen, bytes }`.
+/// `{ version, chunkShift, chunk, per, plainLen, id, keyId, chunks, storedLen,
+/// bytes }`.
 /// `chunk` is a chunk's stored bytes and `per` the plaintext in one, the
 /// chunk less its tag. `bytes` is the header as stored, which every chunk's
 /// tag covers; `keyId` is a BigInt, the caller's word for which key the
@@ -74,8 +90,10 @@ export function parseHeader(u8) {
   }
   const dv = new DataView(bytes.buffer);
   const version = dv.getUint32(8, true);
-  if (version !== VERSION) {
-    throw refused(`an encrypted object of version ${version}; this reader reads version ${VERSION}`);
+  if (version < OLDEST_VERSION || version > VERSION) {
+    throw refused(
+      `an encrypted object of version ${version}; this reader reads versions ${OLDEST_VERSION} to ${VERSION}`,
+    );
   }
   const chunkShift = dv.getUint32(12, true);
   if (chunkShift < MIN_CHUNK_SHIFT || chunkShift > MAX_CHUNK_SHIFT) {
@@ -91,6 +109,7 @@ export function parseHeader(u8) {
   const chunks = Math.max(1, Math.ceil(plainLen / per));
   if (chunks > 0x100000000) throw refused("an encrypted object with more chunks than its nonce counts");
   return {
+    version,
     chunkShift,
     chunk,
     per,
@@ -112,22 +131,47 @@ export function importKey(raw) {
 const storedOff = (h, i) => DATA + i * h.chunk;
 const chunkPlainLen = (h, i) => Math.min(h.per, h.plainLen - i * h.per);
 
+/// A context as bytes: a Uint8Array as it is, a string as its UTF-8.
+function contextBytes(context) {
+  if (context === undefined || context === null) return new Uint8Array(0);
+  if (typeof context === "string") return new TextEncoder().encode(context);
+  if (context instanceof Uint8Array) return context;
+  throw new TypeError("an envelope's context is a string or a Uint8Array");
+}
+
+/// What every chunk of the object `h` heads shares: the nonce's first eight
+/// bytes and what the tag covers beside the chunk.
+async function sealing(h, context) {
+  const ctx = contextBytes(context);
+  if (h.version === 1) {
+    if (ctx.length > 0) {
+      throw refused("an encrypted object of version 1, which binds no context: it cannot say which object it is");
+    }
+    return { prefix: h.id.subarray(0, 8), aad: h.bytes };
+  }
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", h.id));
+  const aad = new Uint8Array(HEADER + ctx.length);
+  aad.set(h.bytes);
+  aad.set(ctx, HEADER);
+  return { prefix: digest.subarray(0, 8), aad };
+}
+
 /// Verify and decrypt chunk `i` from its stored bytes, ciphertext then tag.
-async function openChunk(h, key, i, stored) {
+async function openChunk(s, key, i, stored) {
   const iv = new Uint8Array(12);
-  iv.set(h.id.subarray(0, 8));
+  iv.set(s.prefix);
   new DataView(iv.buffer).setUint32(8, i, true);
   try {
     return new Uint8Array(
       await crypto.subtle.decrypt(
-        { name: "AES-GCM", iv, additionalData: h.bytes, tagLength: 8 * TAG },
+        { name: "AES-GCM", iv, additionalData: s.aad, tagLength: 8 * TAG },
         key,
         stored,
       ),
     );
   } catch {
     throw refused(
-      `chunk ${i} of an encrypted object failed its check: the key is wrong, or the object was changed`,
+      `chunk ${i} of an encrypted object failed its check: the key is wrong, the object was changed, or it is another object than the one named`,
     );
   }
 }
@@ -137,7 +181,9 @@ async function openChunk(h, key, i, stored) {
 /// Both are `(offset, length) -> { bytes, total }`. `key` is a CryptoKey for
 /// AES-GCM, or a function from the parsed header to one (or to a promise of
 /// one), for a caller that keeps several keys or derives one per object from
-/// the header's `id`.
+/// the header's `id`. `context`, a string or bytes, is the name the writer
+/// bound the object to (`encrypt_for`): given, another object's envelope
+/// under the same key is refused at its first chunk.
 ///
 /// The first call's request starts at the object's first byte and runs
 /// through what that call wants, so the header costs no request of its own
@@ -146,7 +192,7 @@ async function openChunk(h, key, i, stored) {
 /// GET does and as the cache's own first fetch already relies on. A request
 /// to this fetcher is clamped to the plaintext the same way, and answers
 /// with the plaintext's length as `total`.
-export function decryptingFetcher(fetcher, key) {
+export function decryptingFetcher(fetcher, key, { context } = {}) {
   let opened = null;
   const open = async (len) => {
     // The header's page and the whole chunks the first `len` plaintext
@@ -164,7 +210,8 @@ export function decryptingFetcher(fetcher, key) {
     if (r.bytes.length < DATA || r.bytes.subarray(HEADER, DATA).some((b) => b !== 0)) {
       throw refused("an encrypted object with something other than zeroes after its header");
     }
-    return { h, k: typeof key === "function" ? await key(h) : key, head: r.bytes };
+    const s = await sealing(h, context);
+    return { h, s, k: typeof key === "function" ? await key(h) : key, head: r.bytes };
   };
   return async (off, len) => {
     // A failed open is not remembered: the next call asks again.
@@ -173,7 +220,7 @@ export function decryptingFetcher(fetcher, key) {
       throw e;
     });
     const o = await opened;
-    const { h, k } = o;
+    const { h, s, k } = o;
     const end = Math.min(off + len, h.plainLen);
     // Nothing asked, or nothing there: the first chunk is still verified,
     // since `total` is the header's word and a tag is what makes it true.
@@ -198,7 +245,7 @@ export function decryptingFetcher(fetcher, key) {
       Array.from({ length: last - first + 1 }, (_, n) => {
         const i = first + n;
         const lo = storedOff(h, i) - at;
-        return openChunk(h, k, i, stored.subarray(lo, lo + chunkPlainLen(h, i) + TAG));
+        return openChunk(s, k, i, stored.subarray(lo, lo + chunkPlainLen(h, i) + TAG));
       }),
     );
     if (end <= off) return { bytes: new Uint8Array(0), total: h.plainLen };
@@ -216,13 +263,14 @@ export function decryptingFetcher(fetcher, key) {
 }
 
 /// A whole stored object, already in memory, as its plaintext: for
-/// `openMemory`, and for an object downloaded whole into OPFS.
-export async function decryptObject(stored, key) {
+/// `openMemory`, and for an object downloaded whole into OPFS. `options` as
+/// `decryptingFetcher` takes them.
+export async function decryptObject(stored, key, options = {}) {
   const u8 = stored instanceof Uint8Array ? stored : new Uint8Array(stored);
   const whole = async (off, len) => ({
     bytes: u8.subarray(off, Math.min(off + len, u8.length)),
     total: u8.length,
   });
   // Asked for all of it: the header says how much that is.
-  return (await decryptingFetcher(whole, key)(0, u8.length)).bytes;
+  return (await decryptingFetcher(whole, key, options)(0, u8.length)).bytes;
 }

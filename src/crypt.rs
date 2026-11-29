@@ -41,8 +41,12 @@
 //! An object of no bytes still has one chunk, of no bytes and one tag, so
 //! that every envelope carries a tag over its header.
 //!
-//! Each chunk is encrypted on its own under nonce `id[..8] || chunk index`,
-//! with the 48-byte header as associated data. What that refuses:
+//! Each chunk is encrypted on its own under nonce `p || chunk index`, where
+//! `p` is the first eight bytes of the SHA-256 of the object's sixteen-byte
+//! id. Its associated data is the 48-byte header and then the context: the
+//! caller's name for which object this is (`encrypt_for`), a path, a URL, a
+//! kind and a number, which the envelope does not store and a reader names
+//! again to open it (`Encrypted::open_for`). What that refuses:
 //!
 //! - a changed byte anywhere, in the header or in a chunk (the zeroes after
 //!   the header are under no tag, and are checked to be zeroes);
@@ -50,23 +54,35 @@
 //! - a chunk of another object, since the object's id is in both;
 //! - an object cut short or grown, since the plaintext length is in the
 //!   header every tag covers, and the stored length must be what the header
-//!   implies.
+//!   implies;
+//! - another object's envelope under the same key, served whole in this
+//!   one's place, where the two were written under different contexts and
+//!   the reader names the one it wants.
 //!
-//! What it does not refuse is an older envelope served whole in place of a
-//! newer one. Nothing inside one object says which is the newest; a caller
-//! that needs that names the object by its version.
+//! What it does not refuse is an envelope served in place of another that
+//! was written under the same context: an older version of one object, or
+//! any object where the writer and reader named none. Nothing inside an
+//! object says which is the newest; a caller that needs that puts the
+//! version in the context, or names the object by it.
+//!
+//! An envelope of version 1, which an earlier writer made, is read as it was
+//! written: its nonce is the id's first eight bytes, and its tag covers the
+//! header alone. It binds no context, so a reader that names one refuses
+//! it. Nothing writes version 1.
 //!
 //! ## Keys and ids
 //!
-//! A nonce must never repeat under one key, and the first eight bytes of the
-//! object's id are what keep two objects' nonces apart. `encrypt` draws the
-//! id from the operating system. At random, one key stays within the usual
-//! bound for random nonces (a collision chance of two to the minus
-//! thirty-two) for some ninety thousand objects; a caller with more rotates
-//! keys, or derives a key per object from the sixteen-byte id, which
-//! `Header::read` gives before any key is needed. `key_id` is the caller's
-//! word for which key an object is under, stored in the clear and covered by
-//! every tag.
+//! A nonce must never repeat under one key. The eight bytes drawn from the
+//! id are what keep two objects' nonces apart, so two ids collide there
+//! only by chance, whatever their shape: one object's number and its
+//! version, which share their first eight bytes, are as far apart as two
+//! ids drawn at random. `encrypt` draws the id from the operating system.
+//! One key stays within the usual bound for random nonces (a collision
+//! chance of two to the minus thirty-two) for some ninety thousand objects;
+//! a caller with more rotates keys, or derives a key per object from the
+//! sixteen-byte id, which `Header::read` gives before any key is needed.
+//! `key_id` is the caller's word for which key an object is under, stored in
+//! the clear and covered by every tag.
 //!
 //! ## What a read costs
 //!
@@ -132,7 +148,11 @@ pub const DATA_START: u64 = 4096;
 const WRITE_PIECE: usize = 1 << 20;
 
 const MAGIC: [u8; 8] = *b"supdbAE\0";
-const VERSION: u32 = 1;
+/// The version written, and the oldest read. Version 1 drew a chunk's
+/// nonce from the id's first eight bytes alone and bound nothing but the
+/// header; it is read, and never written.
+const VERSION: u32 = 2;
+const OLDEST_VERSION: u32 = 1;
 
 fn refused(msg: &str) -> Error {
     Error::new(ErrorKind::InvalidData, format!("supdb: {msg}"))
@@ -166,10 +186,14 @@ impl<A: Aead + ?Sized> Aead for &A {
 /// An envelope's header: everything about it that is not ciphertext.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
+    version: u32,
     chunk_shift: u32,
     plain_len: u64,
     id: [u8; 16],
     key_id: u64,
+    /// The first eight bytes of every chunk's nonce, which the version
+    /// draws from the id (`Header::nonce`).
+    prefix: [u8; 8],
 }
 
 impl Header {
@@ -181,17 +205,34 @@ impl Header {
     /// `1 << chunk_shift`. Refuses a shift outside the bounds and a length
     /// whose chunks a thirty-two-bit index cannot count.
     pub fn new(plain_len: u64, chunk_shift: u32, id: [u8; 16], key_id: u64) -> Result<Header> {
+        Header::of_version(VERSION, plain_len, chunk_shift, id, key_id)
+    }
+
+    fn of_version(
+        version: u32,
+        plain_len: u64,
+        chunk_shift: u32,
+        id: [u8; 16],
+        key_id: u64,
+    ) -> Result<Header> {
         if !(MIN_CHUNK_SHIFT..=MAX_CHUNK_SHIFT).contains(&chunk_shift) {
             return Err(refused(&format!(
                 "an encrypted object's chunk shift is {chunk_shift}, outside \
                  {MIN_CHUNK_SHIFT}..={MAX_CHUNK_SHIFT}"
             )));
         }
+        let mut prefix = [0u8; 8];
+        match version {
+            1 => prefix.copy_from_slice(&id[..8]),
+            _ => prefix.copy_from_slice(&sha256(&id)[..8]),
+        }
         let h = Header {
+            version,
             chunk_shift,
             plain_len,
             id,
             key_id,
+            prefix,
         };
         // The index is the nonce's last four bytes, and the stored length
         // has to be a number.
@@ -222,12 +263,14 @@ impl Header {
         let u32_at = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
         let u64_at = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
         let version = u32_at(8);
-        if version != VERSION {
+        if !(OLDEST_VERSION..=VERSION).contains(&version) {
             return Err(refused(&format!(
-                "an encrypted object of version {version}; this reader reads version {VERSION}"
+                "an encrypted object of version {version}; this reader reads versions \
+                 {OLDEST_VERSION} to {VERSION}"
             )));
         }
-        Header::new(
+        Header::of_version(
+            version,
             u64_at(16),
             u32_at(12),
             b[24..40].try_into().unwrap(),
@@ -251,12 +294,36 @@ impl Header {
     pub fn encode(&self) -> [u8; Header::LEN] {
         let mut b = [0u8; Header::LEN];
         b[..8].copy_from_slice(&MAGIC);
-        b[8..12].copy_from_slice(&VERSION.to_le_bytes());
+        b[8..12].copy_from_slice(&self.version.to_le_bytes());
         b[12..16].copy_from_slice(&self.chunk_shift.to_le_bytes());
         b[16..24].copy_from_slice(&self.plain_len.to_le_bytes());
         b[24..40].copy_from_slice(&self.id);
         b[40..48].copy_from_slice(&self.key_id.to_le_bytes());
         b
+    }
+
+    /// The envelope's version: 2 for every envelope written now, 1 for one
+    /// an earlier writer made, which binds no context.
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// What every chunk's tag covers beside its bytes: the header as
+    /// stored, and from version 2 the context the caller named the object
+    /// by, which is not stored. A version 1 envelope binds no context, so
+    /// a reader that names one is refused rather than given an object it
+    /// cannot tell is the one it named.
+    pub(crate) fn aad(&self, context: &[u8]) -> Result<Vec<u8>> {
+        if self.version == 1 && !context.is_empty() {
+            return Err(refused(
+                "an encrypted object of version 1, which binds no context: it cannot say \
+                 which object it is",
+            ));
+        }
+        let mut a = Vec::with_capacity(Header::LEN + context.len());
+        a.extend_from_slice(&self.encode());
+        a.extend_from_slice(context);
+        Ok(a)
     }
 
     /// The plaintext's length.
@@ -340,14 +407,91 @@ impl Header {
         (self.plain_len - self.plain_off(chunk)).min(self.chunk_len() as u64) as usize
     }
 
-    /// A chunk's nonce: the id's first eight bytes, then the chunk's index.
+    /// A chunk's nonce: eight bytes drawn from the whole id, the first
+    /// eight of its SHA-256 (the id's own first eight in version 1), then
+    /// the chunk's index.
     pub(crate) fn nonce(&self, chunk: u64) -> [u8; NONCE] {
         let mut n = [0u8; NONCE];
-        n[..8].copy_from_slice(&self.id[..8]);
+        n[..8].copy_from_slice(&self.prefix);
         // `new` held the chunk count to what four bytes index.
         n[8..].copy_from_slice(&(chunk as u32).to_le_bytes());
         n
     }
+}
+
+/// SHA-256 (FIPS 180-4) of `data`: what a version 2 envelope draws its
+/// nonces' first eight bytes from, the id hashed whole. Here rather than a
+/// dependency, for sixteen bytes an envelope, and held to the standard's
+/// vectors (the tests) and to WebCrypto's digest (`web/crypt.mjs`, through
+/// `tests/data/crypt-v2.bin`).
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    // The message, a one bit, zeroes to 56 bytes past a block's start, and
+    // the message's length in bits.
+    let mut m = data.to_vec();
+    m.push(0x80);
+    while m.len() % 64 != 56 {
+        m.push(0);
+    }
+    m.extend_from_slice(&((data.len() as u64).wrapping_mul(8)).to_be_bytes());
+    for block in m.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (x, y) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *x = x.wrapping_add(y);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (o, x) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
+        o.copy_from_slice(&x.to_be_bytes());
+    }
+    out
 }
 
 /// How `encrypt` lays an envelope out.
@@ -370,7 +514,8 @@ impl Default for EncryptOptions {
 }
 
 /// Write `src` to `out` as an encrypted object under `aead`, with an id
-/// drawn from the operating system, and answer the header written.
+/// drawn from the operating system, and answer the header written. The
+/// object is bound to no context: `encrypt_for` with an empty one.
 ///
 /// `out` receives the envelope from its first byte to its last, in order.
 /// Publishing it is the caller's: written under a temporary name and renamed
@@ -382,23 +527,79 @@ where
     W: Write + ?Sized,
     A: Aead + ?Sized,
 {
-    use std::io::Read;
-    let mut id = [0u8; 16];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut id)?;
-    encrypt_with_id(src, out, aead, opts, id)
+    encrypt_for(src, out, aead, opts, &[])
 }
 
-/// `encrypt` with the id given: for a target with no random source of its
-/// own, and for a test that needs the same bytes twice.
+/// `encrypt`, with the object bound to `context`: the caller's name for
+/// which object this is (its path, its URL, a kind and a number), which
+/// every chunk's tag covers and the envelope does not store. A reader opens
+/// it only by naming the same context (`Encrypted::open_for`,
+/// `decrypt_for`), so another object's envelope under the same key, served
+/// whole in this one's place, fails its first tag.
+#[cfg(unix)]
+pub fn encrypt_for<S, W, A>(
+    src: &S,
+    out: &mut W,
+    aead: &A,
+    opts: &EncryptOptions,
+    context: &[u8],
+) -> Result<Header>
+where
+    S: Bytes + ?Sized,
+    W: Write + ?Sized,
+    A: Aead + ?Sized,
+{
+    let mut id = [0u8; 16];
+    random(&mut id)?;
+    encrypt_with_id(src, out, aead, opts, id, context)
+}
+
+/// Bytes from the operating system's generator: `getrandom` on Linux, which
+/// waits until the pool is seeded, and `/dev/urandom` elsewhere. The one
+/// source of every id, key and nonce prefix the crate draws.
+#[cfg(unix)]
+pub(crate) fn random(buf: &mut [u8]) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut at = 0;
+        while at < buf.len() {
+            // SAFETY: the pointer and length are of the slice's unfilled
+            // part.
+            let n = unsafe { libc::getrandom(buf[at..].as_mut_ptr().cast(), buf.len() - at, 0) };
+            if n < 0 {
+                let e = Error::last_os_error();
+                if e.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            at += n as usize;
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        use std::io::Read;
+        std::fs::File::open("/dev/urandom")?.read_exact(buf)
+    }
+}
+
+/// `encrypt_for` with the id given: for a target with no random source of
+/// its own, and for a test that needs the same bytes twice.
 ///
-/// An id must never be used for two objects under one key: the nonces are
-/// drawn from it, and a repeated nonce gives both objects away.
+/// An id must never be used for two objects under one key. Each chunk's
+/// nonce is drawn from the whole id, the first eight bytes of its SHA-256,
+/// then the chunk's index, so two distinct ids share a nonce only where
+/// those eight bytes collide, whatever the ids' shape: at random, a chance
+/// of two to the minus thirty-two over some ninety thousand objects under
+/// one key.
 pub fn encrypt_with_id<S, W, A>(
     src: &S,
     out: &mut W,
     aead: &A,
     opts: &EncryptOptions,
     id: [u8; 16],
+    context: &[u8],
 ) -> Result<Header>
 where
     S: Bytes + ?Sized,
@@ -406,13 +607,13 @@ where
     A: Aead + ?Sized,
 {
     let hdr = Header::new(src.len(), opts.chunk_shift, id, opts.key_id)?;
-    let aad = hdr.encode();
+    let aad = hdr.aad(context)?;
     // Written a megabyte at a time, each piece at a megabyte's offset in a
     // file written from its start: the page cache sizes its folios by the
     // write that makes them, and the envelope is read far more than it is
     // written.
     let mut buf = Vec::with_capacity(WRITE_PIECE + hdr.stored_chunk());
-    buf.extend_from_slice(&aad);
+    buf.extend_from_slice(&hdr.encode());
     buf.resize(DATA_START as usize, 0);
     for c in 0..hdr.chunks() {
         let (at, n) = (buf.len(), hdr.chunk_plain_len(c));
@@ -460,8 +661,8 @@ pub(crate) fn checked_header<B: Bytes + ?Sized>(src: &B) -> Result<Header> {
 /// What a chunk that fails its tag is refused with.
 fn chunk_refused(c: u64) -> Error {
     refused(&format!(
-        "chunk {c} of an encrypted object failed its check: the key is wrong, or the object was \
-         changed"
+        "chunk {c} of an encrypted object failed its check: the key is wrong, the object was \
+         changed, or it is another object than the one named"
     ))
 }
 
@@ -474,15 +675,31 @@ fn chunk_refused(c: u64) -> Error {
 /// fails ends the call with some of the chunks before it already in `out`
 /// and nothing of it or after it, so a caller that cannot use a prefix
 /// writes to a place it discards on an error.
+///
+/// The object is named by no context: `decrypt_for` with an empty one.
 pub fn decrypt<S, W, A>(src: &S, out: &mut W, aead: &A) -> Result<Header>
 where
     S: Bytes + ?Sized,
     W: Write + ?Sized,
     A: Aead + ?Sized,
 {
+    decrypt_for(src, out, aead, &[])
+}
+
+/// `decrypt` of the object the writer bound to `context`
+/// (`encrypt_for`): another object's envelope fails its first tag. A
+/// version 1 envelope binds no context, and is refused under one.
+pub fn decrypt_for<S, W, A>(src: &S, out: &mut W, aead: &A, context: &[u8]) -> Result<Header>
+where
+    S: Bytes + ?Sized,
+    W: Write + ?Sized,
+    A: Aead + ?Sized,
+{
     let hdr = checked_header(src)?;
-    let aad = hdr.encode();
-    let mut buf = Vec::with_capacity(WRITE_PIECE + hdr.stored_chunk());
+    let aad = hdr.aad(context)?;
+    // Plaintext, given back zeroed whatever the call's end.
+    let mut wiped = Wiped(Vec::with_capacity(WRITE_PIECE + hdr.stored_chunk()));
+    let buf = &mut wiped.0;
     let mut stored = Vec::new();
     for c in 0..hdr.chunks() {
         let (at, n) = (buf.len(), hdr.chunk_plain_len(c));
@@ -503,12 +720,28 @@ where
             return Err(chunk_refused(c));
         }
         if buf.len() >= WRITE_PIECE {
-            out.write_all(&buf)?;
+            out.write_all(buf)?;
             buf.clear();
         }
     }
-    out.write_all(&buf)?;
+    out.write_all(buf)?;
     Ok(hdr)
+}
+
+/// Bytes that held a key or plaintext, zeroed to the whole of their
+/// allocation where they are dropped.
+pub(crate) struct Wiped(pub(crate) Vec<u8>);
+
+impl Drop for Wiped {
+    fn drop(&mut self) {
+        let (p, cap) = (self.0.as_mut_ptr(), self.0.capacity());
+        for i in 0..cap {
+            // SAFETY: inside the allocation, which a write may touch
+            // whether or not the vector's length covers it; volatile so
+            // that it is not taken for a store the free makes dead.
+            unsafe { std::ptr::write_volatile(p.add(i), 0) };
+        }
+    }
 }
 
 /// The thread's buffers for the chunks a reader does not keep: a chunk's
@@ -795,7 +1028,7 @@ pub struct Encrypted<B: Bytes, A: Aead> {
     src: B,
     aead: A,
     hdr: Header,
-    aad: [u8; Header::LEN],
+    aad: Box<[u8]>,
     per: Per,
     id: u64,
     #[cfg(not(target_family = "wasm"))]
@@ -812,13 +1045,28 @@ impl<B: Bytes, A: Aead> Encrypted<B, A> {
     /// Open the object `src` holds. Reads the header and the first chunk
     /// (`Header::open_probe` bytes) and verifies that chunk, so a wrong key,
     /// a changed header and a length that is not the header's are refused
-    /// here and not at some later read.
+    /// here and not at some later read. The object is named by no context:
+    /// `open_for` with an empty one.
     pub fn open_with(src: B, aead: A, opts: &ReadOptions) -> Result<Encrypted<B, A>> {
+        Encrypted::open_for(src, aead, &[], opts)
+    }
+
+    /// Open the object the writer bound to `context` (`encrypt_for`): the
+    /// caller's name for which object it expects, held to every chunk's
+    /// tag, so that another object's envelope under the same key is
+    /// refused here, at the first chunk. A version 1 envelope binds no
+    /// context and is refused under one.
+    pub fn open_for(
+        src: B,
+        aead: A,
+        context: &[u8],
+        opts: &ReadOptions,
+    ) -> Result<Encrypted<B, A>> {
         let hdr = checked_header(&src)?;
         #[cfg(target_family = "wasm")]
         let _ = opts;
         let e = Encrypted {
-            aad: hdr.encode(),
+            aad: hdr.aad(context)?.into_boxed_slice(),
             per: Per::new(hdr.chunk_len() as u64),
             #[cfg(not(target_family = "wasm"))]
             kept: Kept::new(&hdr, opts),
@@ -1091,7 +1339,7 @@ impl<B: Bytes, A: Aead> Bytes for Encrypted<B, A> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bytes::SliceBytes;
+    use crate::bytes::{SliceBytes, VecBytes};
     use std::sync::atomic::AtomicU64;
 
     /// A stand-in cipher, for the envelope's own arithmetic: a keystream and
@@ -1189,7 +1437,15 @@ mod tests {
             chunk_shift: shift,
             key_id: 9,
         };
-        encrypt_with_id(&SliceBytes(p), &mut out, &Toy::new(key), &opts, [id; 16]).unwrap();
+        encrypt_with_id(
+            &SliceBytes(p),
+            &mut out,
+            &Toy::new(key),
+            &opts,
+            [id; 16],
+            &[],
+        )
+        .unwrap();
         out
     }
 
@@ -1763,8 +2019,8 @@ mod tests {
                 chunk_shift: shift,
                 key_id: 0,
             };
-            let h =
-                encrypt_with_id(&SliceBytes(&p), &mut out, &Toy::new(3), &opts, [8; 16]).unwrap();
+            let h = encrypt_with_id(&SliceBytes(&p), &mut out, &Toy::new(3), &opts, [8; 16], &[])
+                .unwrap();
             assert_eq!(out.1.len() as u64, h.stored_len());
             let (last, whole) = out.0.split_last().unwrap();
             assert!(
@@ -2138,5 +2394,109 @@ mod tests {
             out.is_empty(),
             "an object cut short is refused at its header"
         );
+    }
+
+    #[test]
+    fn sha256_is_the_standards() {
+        let hex = |b: [u8; 32]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        for (msg, want) in [
+            (
+                &b""[..],
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                b"abc",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            ),
+        ] {
+            assert_eq!(hex(sha256(msg)), want, "{:?}", String::from_utf8_lossy(msg));
+        }
+        // A message that fills a block to its last length byte, and one
+        // past it: the padding takes a block of its own.
+        let a = vec![b'a'; 1_000_000];
+        assert_eq!(
+            hex(sha256(&a)),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
+
+    /// A version 2 nonce is drawn from the whole id, a version 1 nonce
+    /// from its first eight bytes; and a version 1 envelope, which binds
+    /// no context, is refused under one and read under none.
+    #[test]
+    fn each_version_draws_its_nonce_as_it_was_written() {
+        let mut id = [0u8; 16];
+        id[15] = 1;
+        let mut other = id;
+        other[15] = 2;
+        let v2 = |id| Header::new(5000, 9, id, 0).unwrap();
+        assert_eq!(v2(id).version(), VERSION);
+        assert_ne!(
+            v2(id).nonce(0)[..8],
+            v2(other).nonce(0)[..8],
+            "ids that differ past their eighth byte"
+        );
+        assert_eq!(v2(id).nonce(0)[..8], sha256(&id)[..8]);
+        assert_eq!(v2(id).nonce(7)[8..], 7u32.to_le_bytes());
+        let mut b = v2(id).encode();
+        b[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let v1 = Header::parse(&b).unwrap();
+        assert_eq!(v1.version(), 1);
+        assert_eq!(v1.nonce(3)[..8], id[..8]);
+        assert_eq!(v1.encode(), b, "a version 1 header stored as it was read");
+        assert_eq!(v1.aad(&[]).unwrap(), b);
+        let e = v1.aad(b"which").unwrap_err().to_string();
+        assert!(e.contains("binds no context"), "{e}");
+        let mut v2aad = v2(id).encode().to_vec();
+        v2aad.extend_from_slice(b"which");
+        assert_eq!(v2(id).aad(b"which").unwrap(), v2aad);
+        for version in [0u32, 3, u32::MAX] {
+            b[8..12].copy_from_slice(&version.to_le_bytes());
+            assert!(Header::parse(&b).is_err(), "version {version}");
+        }
+    }
+
+    /// Bound to a context, an envelope opens only under that context, by
+    /// each of the readers, and a mutant that leaves the context out of
+    /// the tag would open it under any.
+    #[test]
+    fn a_context_is_held_to_every_chunk() {
+        let p = plain(3 * C + 7);
+        let opts = EncryptOptions {
+            chunk_shift: 9,
+            key_id: 0,
+        };
+        let mut out = Vec::new();
+        encrypt_with_id(
+            &SliceBytes(&p),
+            &mut out,
+            &Toy::new(5),
+            &opts,
+            [4; 16],
+            b"x-17",
+        )
+        .unwrap();
+        for keep in KEEPS {
+            let ro = ReadOptions { keep_bytes: keep };
+            let e = Encrypted::open_for(VecBytes(out.clone()), Toy::new(5), b"x-17", &ro).unwrap();
+            assert_eq!(read_whole(&e).unwrap(), p, "keep {keep}");
+            for ctx in [&b""[..], b"x-18", b"x-17\0", b"x-1"] {
+                assert!(
+                    Encrypted::open_for(VecBytes(out.clone()), Toy::new(5), ctx, &ro).is_err(),
+                    "opened under {ctx:?}, keep {keep}"
+                );
+            }
+        }
+        let mut whole = Vec::new();
+        decrypt_for(&VecBytes(out.clone()), &mut whole, &Toy::new(5), b"x-17").unwrap();
+        assert_eq!(whole, p);
+        let mut none = Vec::new();
+        assert!(decrypt_for(&VecBytes(out.clone()), &mut none, &Toy::new(5), b"x-71").is_err());
+        assert!(none.is_empty(), "nothing of another object written out");
+        assert!(decrypt(&VecBytes(out), &mut none, &Toy::new(5)).is_err());
     }
 }

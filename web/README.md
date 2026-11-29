@@ -168,6 +168,12 @@ as they were, and the module carries no cipher. The worker takes the key as
 `key` may be a function of the parsed header instead, for a caller that
 keeps several keys (`keyId`) or derives one per object (`id`).
 
+An object the writer bound to a context (`supdb::crypt::encrypt_for`: its
+path, its URL) opens only when the reader names the same one,
+`decryptingFetcher(fetcher, key, { context })`, so another object's envelope
+under the same key, served whole at this one's URL, is refused at its first
+chunk. Without a context, any envelope under the key reads as the object.
+
 It adds no round trip. The header rides in the first request, which starts
 at the object's first byte and runs through what the open's first fetch
 wanted, and every fetch after is one request for one contiguous span, as it
@@ -187,11 +193,12 @@ cache's pages, and an object downloaded whole, sit decrypted in the
 origin's private storage. The envelope protects the object in the bucket,
 at the CDN and on the wire. A client that holds the key holds the data.
 
-The header's layout and the nonce are written down twice, in
-`src/crypt.rs` and in `crypt.mjs`. `tests/data/crypt-v1.bin` is one
-envelope both are held to: `tests/crypt.rs` requires the Rust writer to
-produce exactly those bytes, and `node web/crypt.test.mjs`, which
-`scripts/check.sh wasm` runs, requires `crypt.mjs` to read them.
+The header's layout, the nonce and what a tag covers are written down
+twice, in `src/crypt.rs` and in `crypt.mjs`. `tests/data/crypt-v2.bin` and
+`crypt-v1.bin` are envelopes both are held to: `tests/crypt.rs` requires the
+Rust writer to produce exactly version 2's bytes and its readers to read
+both, and `node web/crypt.test.mjs`, which `scripts/check.sh wasm` runs,
+requires `crypt.mjs` to read both.
 
 ## What a page that embeds the reader trusts
 
