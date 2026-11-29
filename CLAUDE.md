@@ -205,22 +205,24 @@ them as the owner's word, whatever else its brief says.
   starts it from a commit that is pushed, and names the branch the piece is
   merged into.
 - The started session pushes one branch, its own, after every commit, since
-  a container restarts without warning. It reports to the session that
-  started it: what it changed, the command and the commit behind each
-  figure, the checks it ran with their verdicts, and what it leaves open
-  and why.
+  a container restarts without warning.
+- It hands its work in as a pull request from its branch into the branch it
+  was started from, never into `main`. The owner asks for this request: it
+  is how the branch is removed once the work is merged. It is opened when
+  the session's own checks are green and not before, since every push to an
+  open request runs the hosted checks. Its description is held to the rule
+  for descriptions above; the report goes to the session that started it,
+  with the request's number: what changed, the command and the commit
+  behind each figure, the checks run with their verdicts, and what is left
+  open and why.
 - The session that started it reads the work, runs the checks on the merged
-  tree and merges it. Nothing else merges it.
-- When cleaning up, a session deletes every merged branch it created and
-  archives the session. The started session does this for its own branch
-  once it has read for itself that the branch is merged
-  (`git merge-base --is-ancestor`): `git push origin --delete <branch>`,
-  then `git ls-remote` to see it gone, then it archives itself. The owner
-  asks for this delete: a merged branch left on the remote is left for a
-  person to remove. A delete that is refused is reported, with the
-  refusal's words, to the session that started it, and is no reason to try
-  another way. The session that started it archives any session that ended
-  without archiving itself.
+  tree and merges the request. Nothing else merges it. GitHub deletes the
+  request's branch at the merge. No session deletes a branch: a cloud
+  session's git refuses the delete of any branch, its own included.
+- When cleaning up, the started session reads for itself that its request
+  is merged and its branch gone (`git ls-remote`), says so to the session
+  that started it if either is not, and archives itself. The session that
+  started it archives any session that ended without archiving itself.
 
 ## Invariants a change must not break
 
