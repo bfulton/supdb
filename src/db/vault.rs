@@ -5586,31 +5586,43 @@ pub(crate) mod tests {
             let e = len(&path).unwrap_err().to_string();
             assert!(e.contains("another shape"), "{e}");
         }
-        // A header that says a sixteen-gibibyte file over a sparse one
-        // that agrees: the cache's view of it is refused at the first
-        // chunk's tag, before anything is sized by the length.
-        let huge = crypt::Header::new(1 << 34, 12, good[24..40].try_into().unwrap(), 0).unwrap();
-        let mut bad = good.clone();
-        bad[..crypt::Header::LEN].copy_from_slice(&huge.encode());
-        std::fs::write(&env, &bad).unwrap();
-        OsFile::options()
-            .write(true)
-            .open(&env)
-            .unwrap()
-            .set_len(huge.stored_len())
-            .unwrap();
-        {
+        // A header that says a file of gibibytes over a sparse one that
+        // agrees: the cache's view of it is refused at the first chunk's
+        // tag, before anything is sized by the header's length. The
+        // envelope is mapped whole first (`pager::Back::open`), at the
+        // file's length, which the header cannot make larger than the file
+        // is. Under qemu-user a shared map of a file of sixteen gibibytes
+        // or more fails (ENOMEM) where the host maps it, as it does natively
+        // where the process's address space is under the file's length
+        // (`prlimit --as`): a refusal at the map, before the tag, of a file
+        // too large to map, as a real one of its size would be. So eight
+        // gibibytes everywhere, and sixteen where the host maps the file.
+        let mut lengths = vec![1u64 << 33];
+        #[cfg(not(supdb_emulated))]
+        lengths.push(1 << 34);
+        for huge_len in lengths {
+            let huge =
+                crypt::Header::new(huge_len, 12, good[24..40].try_into().unwrap(), 0).unwrap();
+            let mut bad = good.clone();
+            bad[..crypt::Header::LEN].copy_from_slice(&huge.encode());
+            std::fs::write(&env, &bad).unwrap();
+            OsFile::options()
+                .write(true)
+                .open(&env)
+                .unwrap()
+                .set_len(huge.stored_len())
+                .unwrap();
             let (_held, path) = opened();
             assert_eq!(
                 len(&path).unwrap(),
-                1 << 34,
+                huge_len,
                 "the length agrees with the file"
             );
             let e = map(&path)
                 .err()
                 .expect("a view of a forged length")
                 .to_string();
-            assert!(e.contains("failed its check"), "{e}");
+            assert!(e.contains("failed its check"), "{huge_len}: {e}");
         }
         std::fs::write(&env, &good).unwrap();
         let (_held, path) = opened();
