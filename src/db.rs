@@ -16923,6 +16923,22 @@ struct MemTable {
     rewrite_hold: std::sync::atomic::AtomicU8,
 }
 
+/// `Reader::merge_asks`: a scan the cache did not serve asks for the
+/// store's partitioning (`Options::adaptive_shape`).
+const MERGE_ASKS_SHAPE: u8 = 1;
+/// `Reader::merge_asks`: such a scan asks the shared form's way out
+/// (`Options::shares`, `Reader::leave_idle`).
+const MERGE_ASKS_SHARE: u8 = 2;
+
+/// `Reader::merge_asks` as the options resolve it at the open.
+fn merge_asks_of(opts: &Options) -> u8 {
+    (if opts.adaptive_shape {
+        MERGE_ASKS_SHAPE
+    } else {
+        0
+    }) | (if opts.shares() { MERGE_ASKS_SHARE } else { 0 })
+}
+
 /// What a writer claims of a shared table's arena at a time
 /// (`ByteArena::reserve_shared`): the writers lay their bytes in strides of
 /// their own, so the one word of an arena they share is its end, touched a
@@ -29159,6 +29175,13 @@ pub struct Reader {
     /// maintenance regime counts; the writer's own and the builder's are
     /// the engine's and are not.
     counted: bool,
+    /// What a scan the block cache did not serve asks besides its count
+    /// (`Reader::count_unshaped`): bit 0 the partitioning it asks for
+    /// (`Options::adaptive_shape`), bit 1 the shared form's way out
+    /// (`Options::shares`, `Reader::leave_idle`). One byte of the handle's
+    /// own, so that a store that asks neither pays the one test it paid
+    /// for the first alone (`cost`).
+    merge_asks: u8,
     /// What this handle's looks for an ask to give the forms up are to do
     /// (`abandon_asked`): nothing, the understudy's, or a rest alone, the
     /// writer's in a store under a cipher.
@@ -39324,7 +39347,22 @@ impl Reader {
     /// handle's own line, as its other statistics are, and nothing at all
     /// without the option.
     fn count_unshaped(&self) {
-        if !self.opts.adaptive_shape {
+        if self.merge_asks == 0 {
+            return;
+        }
+        self.merge_asked();
+    }
+
+    /// What `count_unshaped` asks of a scan the block cache did not serve,
+    /// out of line: the shared form's way out with no commit
+    /// (`leave_idle`), asked of the scans it serves by a merge, and the
+    /// partitioning a store with pieces and no partition asks for.
+    #[inline(never)]
+    fn merge_asked(&self) {
+        if self.merge_asks & MERGE_ASKS_SHARE != 0 && self.opts.scan_block_cache && self.sharing() {
+            self.leave_idle();
+        }
+        if self.merge_asks & MERGE_ASKS_SHAPE == 0 {
             return;
         }
         match (self.counted, self.slot) {
@@ -39552,14 +39590,6 @@ impl Reader {
     }
 
     fn note_merged_scan(&self) {
-        // The shared form's way out with no commit (`leave_idle`), asked of
-        // the scans it serves by a merge. Here, in a call of the merge's
-        // own, and not in the scan: any call in the scan's body moved its
-        // registers, an instruction a scan of a store in the clear through
-        // its cache (`cost`).
-        if self.opts.scan_block_cache && self.sharing() {
-            self.leave_idle();
-        }
         if self.slot.is_some() {
             let now = (self.state().gen, self.mem().committed_log());
             if self.signalled.replace(now) == now {
@@ -47302,6 +47332,7 @@ impl Db {
         let r = Reader {
             shared,
             counted: false,
+            merge_asks: merge_asks_of(&opts),
             understudy: false,
             looks: LOOKS_NONE,
             scan_ns: std::cell::Cell::new([0; 6]),
@@ -48784,6 +48815,7 @@ impl Db {
         let r = Reader {
             shared,
             counted: false,
+            merge_asks: merge_asks_of(&opts),
             understudy: false,
             looks: LOOKS_NONE,
             scan_ns: std::cell::Cell::new([0; 6]),
@@ -53403,6 +53435,7 @@ impl Reader {
         Ok(Reader {
             shared: self.shared.clone(),
             counted: false,
+            merge_asks: merge_asks_of(&self.opts),
             understudy: false,
             looks: LOOKS_NONE,
             scan_ns: std::cell::Cell::new([0; 6]),
@@ -53460,6 +53493,7 @@ impl Reader {
             Reader {
                 shared: self.shared.clone(),
                 counted: false,
+                merge_asks: merge_asks_of(&self.opts),
                 understudy: false,
                 looks: LOOKS_NONE,
                 scan_ns: std::cell::Cell::new([0; 6]),
@@ -53538,6 +53572,7 @@ impl Reader {
         let r = Reader {
             shared: self.shared.clone(),
             counted,
+            merge_asks: merge_asks_of(&self.opts),
             understudy: false,
             looks: if rests {
                 LOOKS_READER_RESTS
@@ -57895,6 +57930,7 @@ impl Reader {
         Reader {
             shared: self.shared.clone(),
             counted: false,
+            merge_asks: merge_asks_of(&self.opts),
             understudy: true,
             looks: LOOKS_UNDERSTUDY,
             scan_ns: std::cell::Cell::new([0; 6]),
