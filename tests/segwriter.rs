@@ -9,24 +9,12 @@
 //! the scan order.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use supdb::bytes::MmapBytes;
 use supdb::SegmentWriter;
 use supdb::{Blob, SegmentOptions, SparseBlob};
 
 mod common;
 use common::{kv, vf, without_the_clock};
-
-/// `block::CHECKSUMS` is process-wide -- every writer here
-/// set it from `SegmentOptions::checksums` -- and the test harness runs tests
-/// concurrently, so a checksums-off test flips the switch under a
-/// checksums-on one and every block it reads mismatches. Each test holds
-/// this for its duration.
-static SERIAL: Mutex<()> = Mutex::new(());
-
-fn serial() -> std::sync::MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
-}
 
 fn scratch(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("supdb-segwriter-{name}"));
@@ -223,7 +211,6 @@ fn agree(a: &Blob<MmapBytes>, b: &Blob<MmapBytes>, data: &[(Vec<u8>, Vec<Vec<u8>
 
 #[test]
 fn the_two_segment_layouts_read_identically() {
-    let _serial = serial();
     let dir = scratch("varlen");
     let data = varlen(3_000, 7);
     write_bulk_with(&dir.join("blocks.sup"), &data, opts(), 0);
@@ -307,7 +294,6 @@ fn varint_len(n: usize) -> usize {
 
 #[test]
 fn the_two_segment_layouts_agree_with_checksums_off_too() {
-    let _serial = serial();
     let dir = scratch("nocrc");
     let data = varlen(1_000, 11);
     let o = SegmentOptions {
@@ -328,7 +314,6 @@ fn the_two_segment_layouts_agree_with_checksums_off_too() {
 /// 2 MB make the same bytes, so the piece is priced as a write path alone.
 #[test]
 fn the_write_piece_changes_how_a_segment_is_written_and_not_what() {
-    let _serial = serial();
     let dir = scratch("piece");
     let data = varlen(4_000, 23);
     let files: Vec<Vec<u8>> = [4096usize, 1 << 20, 2 << 20]
@@ -370,7 +355,6 @@ fn the_write_piece_changes_how_a_segment_is_written_and_not_what() {
 /// binary, whose other tests leave the option off.
 #[test]
 fn where_the_writers_arrays_live_changes_nothing_of_the_segment() {
-    let _serial = serial();
     let dir = scratch("buffers");
     let data = fixed(40_000, 8, 31);
     for (layout, inline) in [("records first", INLINE), ("blocks first", 0)] {
@@ -436,7 +420,6 @@ fn a_record_put_in_one_call_is_the_record_the_three_calls_write() {
     // build the record first. The file must not know which was used:
     // over values inline and in blocks, empty and not, with and without
     // the batch markers, the two segments are byte for byte the same.
-    let _serial = serial();
     let dir = scratch("putone");
     let mut x = 7u64;
     let data: Vec<(Vec<u8>, Vec<u8>)> = (0..3_000u32)
@@ -508,7 +491,6 @@ fn a_record_put_in_one_call_is_the_record_the_three_calls_write() {
 
 #[test]
 fn fixed_width_counts_come_from_the_extent_alone() {
-    let _serial = serial();
     let dir = scratch("fixed");
     let data = fixed(2_000, 4, 3);
     write_bulk_with(&dir.join("blocks.sup"), &data, opts(), 0);
@@ -542,7 +524,6 @@ fn fixed_width_counts_come_from_the_extent_alone() {
 
 #[test]
 fn the_checksum_recorded_is_the_one_the_reader_checks() {
-    let _serial = serial();
     let dir = scratch("crc");
     let data = varlen(200, 9);
     let path = dir.join("bulk.sup");
@@ -575,7 +556,6 @@ fn the_checksum_recorded_is_the_one_the_reader_checks() {
 
 #[test]
 fn keys_out_of_order_are_refused() {
-    let _serial = serial();
     let dir = scratch("order");
     let mut w = SegmentWriter::create(&dir.join("bulk.sup"), &opts()).expect("create");
     w.begin(b"b").unwrap();
@@ -605,7 +585,6 @@ fn a_run_of_one_width_is_stored_without_prefixes_and_reads_the_same() {
     // per-value length prefix; a mixed run keeps the prefixes. Both must
     // read identically through every path, and the fixed one must be
     // smaller by exactly the prefixes.
-    let _g = serial();
     let dir = std::env::temp_dir().join("supdb-segwriter-fixed");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -707,7 +686,6 @@ fn every_flip_in_the_key_section_fails_the_open() {
 }
 
 fn every_flip_in_the_key_section_fails_the_open_with(compact: bool) {
-    let _g = serial();
     let dir = scratch(if compact {
         "segwriter-indexsum-compact"
     } else {
@@ -797,7 +775,6 @@ fn a_head_reserve_opens_the_sparse_reader_from_the_probe_alone() {
             Ok(())
         }
     }
-    let _g = serial();
     let dir = scratch("segwriter-reserve");
     let path = dir.join("seg.sup");
     let data = fixed(1200, 4, 0x7E5);
@@ -931,7 +908,6 @@ fn postings(keys: usize, seed: u64) -> Vec<(Vec<u8>, Vec<Vec<u8>>)> {
 /// section rather than in a block.
 #[test]
 fn a_compressed_segment_agrees_with_an_uncompressed_one() {
-    let _g = serial();
     let dir = scratch("segwriter-compress");
     let data = postings(900, 0xC0FFEE);
     // 64 KiB blocks, so a block passes `block::CHUNK` and takes the chunked
@@ -1039,7 +1015,6 @@ fn the_computed_reserve_is_what_a_segment_actually_needs() {
         }
     }
 
-    let _g = serial();
     let dir = scratch("segwriter-computed-reserve");
 
     // Four shapes, because the pieces the reserve holds are sized by
@@ -1187,7 +1162,6 @@ fn the_reserve_tracks_the_segment_instead_of_a_floor() {
 /// difference between the two is the four bytes a key that copy costs.
 #[test]
 fn the_computed_reserve_is_the_smallest_one_that_works() {
-    let _g = serial();
     let dir = scratch("segwriter-reserve-minimal");
     let o = opts();
     for (name, keys, width) in [("small", 200usize, 4usize), ("bigger", 2000, 4)] {
@@ -1308,7 +1282,6 @@ fn write_sorted_matches_with(compact: bool) {
 }
 
 fn write_sorted_matches_on(data: Vec<(Vec<u8>, Vec<Vec<u8>>)>, compact: bool, name: &str) {
-    let _g = serial();
     let dir = scratch(name);
     let o = SegmentOptions {
         compact_records: compact,
@@ -1409,7 +1382,6 @@ fn compressible(keys: usize, seed: u64) -> Vec<(Vec<u8>, Vec<Vec<u8>>)> {
 /// the flag was passed, it asks the file whether it is smaller.
 #[test]
 fn write_sorted_applies_every_per_file_setting() {
-    let _g = serial();
     let dir = scratch("segwriter-batch-settings");
     let o = opts();
     let data = compressible(600, 0xC0FFEE);
@@ -1520,7 +1492,6 @@ fn write_sorted_applies_every_per_file_setting() {
 /// round trip and raises nothing.
 #[test]
 fn compression_does_not_move_the_reserve() {
-    let _g = serial();
     let dir = scratch("segwriter-reserve-compressed");
     let o = opts();
     let data = compressible(700, 0x5EED5);
@@ -1578,7 +1549,6 @@ fn compression_does_not_move_the_reserve() {
 /// called by hand: same bytes, or the constructor is not doing what it says.
 #[test]
 fn create_with_applies_the_settings_and_the_reserve() {
-    let _g = serial();
     let dir = scratch("segwriter-create-with");
     let o = opts();
     let data = compressible(500, 0xC0DE);
@@ -1689,7 +1659,6 @@ fn create_with_applies_the_settings_and_the_reserve() {
 /// and prove nothing.
 #[test]
 fn a_segment_can_be_written_without_holding_its_records() {
-    let _g = serial();
     let dir = scratch("segwriter-streaming");
     let o = opts();
     let n = 20_000usize;

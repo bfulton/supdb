@@ -17691,10 +17691,17 @@ fn a_commit_that_freezes_leaves_the_carry_to_the_upkeep_thread() {
 #[test]
 fn a_pending_manifest_is_the_store_only_once_its_segment_reads_back_whole() {
     // Torn or whole, with block checksums; and whole without them, which
-    // the open cannot tell from torn and so falls back from.
-    for (torn, checksums) in [(true, true), (false, true), (false, false)] {
-        let d = dir(&format!("manifest-pending-{torn}-{checksums}"));
-        let opts = Options {
+    // the open cannot tell from torn and so falls back from, whether it is
+    // opened without them or with them: the segment says its blocks carry
+    // none, so an open with checksums on can verify no more of it.
+    for (torn, checksums, reopened) in [
+        (true, true, true),
+        (false, true, true),
+        (false, false, false),
+        (false, false, true),
+    ] {
+        let d = dir(&format!("manifest-pending-{torn}-{checksums}-{reopened}"));
+        let with = |checksums| Options {
             seal_bytes: 1 << 20,
             manifest_pending: true,
             segment: supdb::SegmentOptions {
@@ -17704,6 +17711,7 @@ fn a_pending_manifest_is_the_store_only_once_its_segment_reads_back_whole() {
             // A store in one file keeps no pending name.
             ..common::files(common::options())
         };
+        let opts = with(checksums);
         let mut db = Db::create(&d, opts.clone()).unwrap();
         let mut m = ScanModel::default();
         // Written high to low, so the seal is the memtable's and the WAL
@@ -17738,10 +17746,13 @@ fn a_pending_manifest_is_the_store_only_once_its_segment_reads_back_whole() {
             let f = std::fs::OpenOptions::new().write(true).open(&seg).unwrap();
             f.write_all_at(&[0u8; 4096], 8192).unwrap();
         }
-        let db = Db::open(&d, opts).unwrap();
+        let db = Db::open(&d, with(reopened)).unwrap();
         m.check(
             &db,
-            &format!("torn {torn} checksums {checksums}: every key, from the piece or the WAL"),
+            &format!(
+                "torn {torn} checksums {checksums} reopened with {reopened}: every key, \
+                 from the piece or the WAL"
+            ),
         );
         if torn || !checksums {
             assert_eq!(

@@ -9115,6 +9115,11 @@ pub struct SegmentWriter {
     /// block; one that does not shrink is written verbatim. Inline runs live
     /// in the key section and are untouched either way.
     compress: bool,
+    /// Whether this writer's blocks carry checksums
+    /// (`SegmentOptions::checksums`): this writer's alone, and recorded in
+    /// the superblock's flags at the finish (`format::SB_NO_BLOCK_SUMS`), so
+    /// a reader of the file knows it whatever options it was opened with.
+    checksums: bool,
     /// Per-chunk checksums for the blocks written verbatim, one row per
     /// block in the block table. Without them a run read fetches the whole
     /// block, which is what `blob::chunk_span` plans by.
@@ -9334,10 +9339,6 @@ impl SegmentWriter {
     /// spill a key of the seal probe's.
     #[inline(never)]
     pub fn create(path: &Path, opts: &SegmentOptions) -> Result<SegmentWriter> {
-        // The checksum switch is process-wide and `Store::create` sets it
-        // from the same option; a writer that recorded none while readers
-        // expected them would fail every block it wrote.
-        block::CHECKSUMS.store(opts.checksums, std::sync::atomic::Ordering::Relaxed);
         // Read as well as write: `finish` reads the streamed records back to
         // compute the key section's checksum row.
         let file = vault::create_rw(path)?;
@@ -9389,6 +9390,7 @@ impl SegmentWriter {
             mark_crc: 0,
             mark_start: 0,
             compress: false,
+            checksums: opts.checksums,
             chunk_rows: Vec::new(),
             head_reserve: 0,
             compact_records: opts.compact_records,
@@ -9984,7 +9986,6 @@ impl SegmentWriter {
         if run.is_empty() {
             return Err(err("segment writer: a run with no record is not resumed"));
         }
-        block::CHECKSUMS.store(opts.checksums, std::sync::atomic::Ordering::Relaxed);
         let mut file = vault::open_rw(path)?;
         // What stands past the last good marker is a batch nobody was
         // told was durable, or the index an earlier finish wrote here
@@ -10578,7 +10579,7 @@ impl SegmentWriter {
         let uncompressed = payload.len() as u32;
         let chunked = self.compress && payload.len() > block::CHUNK;
         let stored: Option<Vec<u8>> = if chunked {
-            let c = block::write_chunked_sz(&payload, block::CHUNK);
+            let c = block::write_chunked_sz(&payload, block::CHUNK, self.checksums);
             if c.len() < payload.len() {
                 Some(c)
             } else {
@@ -10592,16 +10593,12 @@ impl SegmentWriter {
         let chunked = chunked && stored.is_some();
         let bytes = stored.unwrap_or(payload);
         let len = bytes.len() as u32;
-        let row = if block::checksums_on() && len == uncompressed {
+        let row = if self.checksums && len == uncompressed {
             block::chunk_crcs(&bytes)
         } else {
             None
         };
-        let crc = if block::checksums_on() {
-            crc32(&bytes)
-        } else {
-            0
-        };
+        let crc = if self.checksums { crc32(&bytes) } else { 0 };
         self.blocks.push(BlockLoc {
             off: self.pos,
             stored: len,
@@ -11081,8 +11078,14 @@ impl SegmentWriter {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         // generation, history_from, timestamp, key section (off, stored,
-        // uncompressed), block table (same three), reuse log (none),
-        // high_water, redo log (none), index_gen.
+        // uncompressed), block table (same three), the flags, the rest of
+        // the old reuse log (none), high_water, redo log (none), index_gen.
+        const _: () = assert!(crate::format::SB_FLAGS == 9);
+        let flags = if self.checksums {
+            0
+        } else {
+            crate::format::SB_NO_BLOCK_SUMS
+        };
         let fields: [u64; 16] = [
             generation,
             generation,
@@ -11093,7 +11096,7 @@ impl SegmentWriter {
             blk_off,
             table.len() as u64,
             table.len() as u64,
-            0,
+            flags,
             0,
             0,
             self.pos,
@@ -11186,6 +11189,13 @@ pub struct SegmentOptions {
     /// honestly -- both arms in one process, interleaved -- rather than by
     /// comparing two runs taken hours apart, which measures the machine as
     /// much as the code.
+    ///
+    /// Each writer's own: a segment written with it off says so in its
+    /// superblock, and every reader then reads that file's blocks unverified
+    /// whatever it was opened with, while every other file, in this store or
+    /// another in the process, is written and verified by its own setting.
+    /// Off in a store's options, its reads and its merges' inputs are also
+    /// read unverified.
     pub checksums: bool,
     /// Sort and encode the key index across threads rather than on one.
     ///
@@ -11861,11 +11871,9 @@ impl Seg {
     /// already in. Passing the option here instead is silent -- reads stay
     /// correct and only the advice goes stale -- which is why `advice_random`
     /// is there to be checked against the mappings rather than trusted.
-    /// `verify` is the store's own checksum option. It has to be passed
-    /// because the switch the writer used is process-wide and a reader
-    /// process need never have written a segment: read it off a global and
-    /// a store written with checksums off is refused by the engine that
-    /// wrote it, on every run whose values reached a block.
+    /// `verify` is the store's own checksum option; a file written without
+    /// block checksums says so and is read unverified whatever it says
+    /// (`Blob::block_checksums`).
     /// `verify` reads the block checksums as blocks are read and
     /// `verify_index` the key index's checksum row here, once: off only
     /// where the same file's open has just read it, or this process has
@@ -40446,6 +40454,11 @@ impl Db {
             let Ok(seg) = Seg::open(dir, name, false, false, true, true) else {
                 return false;
             };
+            // Nor a segment that says its blocks carry none, which a store
+            // opened with checksums on finds where it was written off.
+            if !seg.raw().block_checksums() {
+                return false;
+            }
             // The walk reads every value through its block's checksum; the
             // limit is a bound the walk never reaches, well under the
             // sum a rank is added to. By the piece under a cipher, whose
