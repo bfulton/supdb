@@ -5226,6 +5226,11 @@ struct MixKinds {
     /// names.
     scan_first: [f64; 4],
     scan_max: f64,
+    /// The same of its gets: the first, and the longest, in seconds, since
+    /// the first operation of a mix is the first the writer makes after the
+    /// pass before it, and pays for what that pass left.
+    get_first: f64,
+    get_max: f64,
     irq0: [u64; 2],
     /// The engine's seals and the milliseconds its commits spent freezing
     /// at the mix's start (`seals`, `freeze_ms`; zeros for an engine that
@@ -5251,6 +5256,8 @@ impl MixKinds {
             commits: (0, 0.0),
             scan_first: [0.0; 4],
             scan_max: 0.0,
+            get_first: 0.0,
+            get_max: 0.0,
             irq0: if on { irq_counts() } else { [0; 2] },
             seals0: if on { seal_counts(e) } else { [0.0; 2] },
         }
@@ -5264,6 +5271,20 @@ impl MixKinds {
         if let Some(t0) = t0 {
             slot.0 += 1;
             slot.1 += t0.elapsed().as_secs_f64();
+        }
+    }
+
+    /// A get's time, into the gets' sum and beside it the first and the
+    /// longest.
+    fn add_get(&mut self, t0: Option<Instant>) {
+        if let Some(t0) = t0 {
+            let d = t0.elapsed().as_secs_f64();
+            if self.gets.0 == 0 {
+                self.get_first = d;
+            }
+            self.get_max = self.get_max.max(d);
+            self.gets.0 += 1;
+            self.gets.1 += d;
         }
     }
 
@@ -5286,7 +5307,7 @@ impl MixKinds {
             let irq = irq_counts();
             let seals = seal_counts(e);
             eprintln!(
-                "mixkinds {arm} {mix} size {size} ops {ops} gets {} {:.3} scans {} {:.3} first_us {:.1} {:.1} {:.1} {:.1} max_us {:.1} commits {} {:.3} total {:.3} tlb {} cal {} seals {} freeze {:.3}",
+                "mixkinds {arm} {mix} size {size} ops {ops} gets {} {:.3} scans {} {:.3} first_us {:.1} {:.1} {:.1} {:.1} max_us {:.1} commits {} {:.3} total {:.3} tlb {} cal {} seals {} freeze {:.3} get_first_us {:.1} get_max_us {:.1}",
                 self.gets.0,
                 self.gets.1 * 1e3,
                 self.scans.0,
@@ -5302,7 +5323,9 @@ impl MixKinds {
                 irq[0] - self.irq0[0],
                 irq[1] - self.irq0[1],
                 seals[0] - self.seals0[0],
-                seals[1] - self.seals0[1]
+                seals[1] - self.seals0[1],
+                self.get_first * 1e6,
+                self.get_max * 1e6
             );
         }
     }
@@ -5462,7 +5485,7 @@ fn ycsb(
             km.key_into(existing(&mut keys, committed), &mut kb);
             let t0 = kinds.start();
             e.get(&kb)?;
-            MixKinds::add(&mut kinds.gets, t0);
+            kinds.add_get(t0);
         } else if roll < pread + pupd {
             km.key_into(existing(&mut keys, committed), &mut kb);
             wbuf.push(&kb, payload.get(&mut vrng));
@@ -5481,7 +5504,7 @@ fn ycsb(
             km.key_into(existing(&mut keys, committed), &mut kb);
             let t0 = kinds.start();
             e.get(&kb)?;
-            MixKinds::add(&mut kinds.gets, t0);
+            kinds.add_get(t0);
             wbuf.push(&kb, payload.get(&mut vrng));
             wbuf_is_insert = false;
         }

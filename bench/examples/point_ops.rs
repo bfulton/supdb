@@ -47,6 +47,13 @@
 //!                        the run's rates are not read
 //!   POINT_OPS_ROUNDS=1   `reads-dirty` timed a round at a time, for a
 //!                        cost its first round pays once
+//!   POINT_OPS_SCAN_THREADS=N  with several arms, after `read-pass`, the
+//!                        suite's threaded scan pass on N threads, each
+//!                        through a handle of its own, for the store and
+//!                        the process that pass leaves the mixes
+//!   POINT_OPS_CHURN_MB=N  with several arms, before the clean reads,
+//!                        three threads walking N megabytes each of no
+//!                        store's, ten times: the control for that pass
 //!   POINT_OPS_DIRTY_ROUNDS=N  `reads-dirty` over its keys N times where the
 //!                        other read phase takes `ROUNDS`, for a profile of
 //!                        one of the two
@@ -230,6 +237,61 @@ fn by_turns(arms: &[String], size: u64, dist: KeyDist, rounds: usize) {
     let vals: Vec<Vec<u8>> = (0..ops).map(|_| payload.get(&mut vrng).to_vec()).collect();
     for e in es.iter_mut() {
         phase_read_pass(e.as_mut(), &k0);
+    }
+    // The suite's threaded scan pass after the read pass, on request
+    // (`POINT_OPS_SCAN_THREADS=N`): N threads, each through a handle of
+    // its own (`Engine::thread_reader`), each making a store's worth of
+    // scans of a hundred entries from uniform starts, as `scan-threaded`
+    // does before the mixes. An arm with no scan skips it.
+    let scan_threads: usize = std::env::var("POINT_OPS_SCAN_THREADS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    for e in es.iter_mut().filter(|_| scan_threads > 0) {
+        let openers: Vec<_> = (0..scan_threads)
+            .map(|_| e.thread_reader().unwrap())
+            .collect();
+        std::thread::scope(|s| {
+            for (i, open) in openers.into_iter().enumerate() {
+                let starts = keys(KeyDist::Uniform, size, 0x5C00 + i as u64, size as usize);
+                s.spawn(move || {
+                    let mut r = open().unwrap();
+                    let mut n = 0usize;
+                    for k in &starts {
+                        match r.range(k, 100) {
+                            Ok(b) => n += b,
+                            Err(_) => break,
+                        }
+                    }
+                    std::hint::black_box(n);
+                });
+            }
+        });
+    }
+    // The control for that pass's churn, on request
+    // (`POINT_OPS_CHURN_MB=N`): three threads each walking a buffer of N
+    // megabytes of no store's ten times, a line at a time, the last thing
+    // before the clean reads, for every arm alike.
+    let churn_mb: usize = std::env::var("POINT_OPS_CHURN_MB")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if churn_mb > 0 {
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(move || {
+                    let mut buf = vec![1u8; churn_mb << 20];
+                    let mut x = 0u64;
+                    for _ in 0..10 {
+                        for i in (0..buf.len()).step_by(64) {
+                            x = x.wrapping_add(buf[i] as u64);
+                            buf[i] = x as u8;
+                        }
+                    }
+                    std::hint::black_box(x);
+                });
+            }
+        });
     }
     let ns = |t: Instant, n: usize| t.elapsed().as_nanos() as f64 / n as f64;
     let n = es.len();
