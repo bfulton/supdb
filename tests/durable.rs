@@ -11080,7 +11080,12 @@ fn a_fallback_onto_a_slot_naming_files_gone(tag: &str, base: Options) {
     let opts = Options {
         direct_ingest: false,
         seal_bytes: 256 << 10,
-        ..base
+        // A store of files: the slot fallen back to names files the merge
+        // unlinked. In one file that slot's own table still names their
+        // bytes in the data file, the merge having started only once the
+        // slot was on the device (`Maint::inputs_named_durable`), and the
+        // open takes it with every key.
+        ..common::files(base)
     };
     let k12 = |k: u32| format!("key-{k:012}").into_bytes();
     let val = |k: u32, round: u32| format!("{round:04}-{k:0>96}").into_bytes();
