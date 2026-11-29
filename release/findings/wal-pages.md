@@ -375,7 +375,44 @@ bytes a commit within a few tenths of a percent at each size, with 27,
 within each binary, so they resolve nothing. Its stores never rotate, so
 the bug above did not reach it.
 
-The header raised at each append is priced in the engine next.
+### The two designs paired, in the engine
+
+One binary at `949d94bd` in three modes, rotated round by round over two
+sittings of three rounds, the rotation reversed in the second: the pages
+taken away (U, `SUPDB_WAL_UNPAGED=1`), one header a page begun (P), and
+the header raised at each append (R, `SUPDB_WAL_RAISED=1`), each run
+
+    [mode] bench ab --arms supdb,supdb --size 1000000 \
+      --passes load,read,mixes --reps 2
+
+P and R each laid 40,607 page headers a run, U none; under `strace -f -y`
+over the load at 300,000 keys, R wrote 1,200 page headers of 16 bytes
+again, one beside each of the log's 1,200 fdatasyncs, and P none, both
+making the same 1,212 writes. Over U, the median of the rounds:
+
+| cell | P, sitting 1 | P, sitting 2 | R, sitting 1 | R, sitting 2 |
+|---|---|---|---|---|
+| the ordered load | 0.990 | 1.039 | 0.996 | 1.062 |
+| the shuffled load | 1.009 | 1.030 | 1.037 | 1.039 |
+| point reads (the control) | 1.034 | 0.975 | 1.059 | 0.982 |
+| ycsb-A | 0.964 | 1.007 | 0.906 | 1.026 |
+| ycsb-F | 0.936 | 1.040 | 0.982 | 0.997 |
+| device bytes a byte stored, the load | 1.000 | 1.000 | 1.000 | 1.000 |
+
+No cell moves past the control's lean in both sittings, for either design:
+neither is resolved here, and R is not resolved from P. The single-commit
+probe in each mode (`probe DIR vda V 1 N`, V of 128, 16,384 and 131,072)
+reads the device's bytes a commit within a tenth of a percent across the
+three modes at each size, and its latencies, which move by a tenth within
+a mode, resolve nothing.
+
+What the designs leave, from the damage test above (`damage_matrix`, plain,
+38,783 bytes, one bit of each changed): one header a page begun refuses
+34,967 and reads 3,656 short, the commit that began the last page and
+those after it; raised at each append, it refuses 38,278 and reads 345
+short, the last commit's alone, headers naming to 1,407 of 1,420 where
+the other names to 1,286. The cut matrix opens every state under both.
+The choice is Bright's.
 
 ### The tests that hold it
 
