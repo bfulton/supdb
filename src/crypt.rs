@@ -65,10 +65,8 @@
 //! object says which is the newest; a caller that needs that puts the
 //! version in the context, or names the object by it.
 //!
-//! An envelope of version 1, which an earlier writer made, is read as it was
-//! written: its nonce is the id's first eight bytes, and its tag covers the
-//! header alone. It binds no context, so a reader that names one refuses
-//! it. Nothing writes version 1.
+//! The header names the layout's version, and an envelope of any other is
+//! refused by it.
 //!
 //! ## Keys and ids
 //!
@@ -87,9 +85,7 @@
 //! "By chance" is of ids nobody chose to collide: eight bytes of SHA-256 are
 //! found to collide in some two to the thirty-two hashes, so a caller who
 //! takes ids from someone else draws them itself, or keys their objects
-//! apart. And an envelope of version 1 under the same key as one of version
-//! 2 shares a nonce where the first's id begins with the eight bytes the
-//! second's hashes to: a key that wrote version 1 writes nothing more.
+//! apart.
 //!
 //! ## What a read costs
 //!
@@ -155,11 +151,8 @@ pub const DATA_START: u64 = 4096;
 const WRITE_PIECE: usize = 1 << 20;
 
 const MAGIC: [u8; 8] = *b"supdbAE\0";
-/// The version written, and the oldest read. Version 1 drew a chunk's
-/// nonce from the id's first eight bytes alone and bound nothing but the
-/// header; it is read, and never written.
-pub(crate) const VERSION: u32 = 2;
-const OLDEST_VERSION: u32 = 1;
+/// The version written, and the one read.
+const VERSION: u32 = 2;
 
 fn refused(msg: &str) -> Error {
     Error::new(ErrorKind::InvalidData, format!("supdb: {msg}"))
@@ -193,13 +186,12 @@ impl<A: Aead + ?Sized> Aead for &A {
 /// An envelope's header: everything about it that is not ciphertext.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
-    version: u32,
     chunk_shift: u32,
     plain_len: u64,
     id: [u8; 16],
     key_id: u64,
-    /// The first eight bytes of every chunk's nonce, which the version
-    /// draws from the id (`Header::nonce`).
+    /// The first eight bytes of every chunk's nonce, drawn from the id
+    /// (`Header::nonce`).
     prefix: [u8; 8],
 }
 
@@ -212,16 +204,6 @@ impl Header {
     /// `1 << chunk_shift`. Refuses a shift outside the bounds and a length
     /// whose chunks a thirty-two-bit index cannot count.
     pub fn new(plain_len: u64, chunk_shift: u32, id: [u8; 16], key_id: u64) -> Result<Header> {
-        Header::of_version(VERSION, plain_len, chunk_shift, id, key_id)
-    }
-
-    fn of_version(
-        version: u32,
-        plain_len: u64,
-        chunk_shift: u32,
-        id: [u8; 16],
-        key_id: u64,
-    ) -> Result<Header> {
         if !(MIN_CHUNK_SHIFT..=MAX_CHUNK_SHIFT).contains(&chunk_shift) {
             return Err(refused(&format!(
                 "an encrypted object's chunk shift is {chunk_shift}, outside \
@@ -229,12 +211,8 @@ impl Header {
             )));
         }
         let mut prefix = [0u8; 8];
-        match version {
-            1 => prefix.copy_from_slice(&id[..8]),
-            _ => prefix.copy_from_slice(&sha256(&id)[..8]),
-        }
+        prefix.copy_from_slice(&sha256(&id)[..8]);
         let h = Header {
-            version,
             chunk_shift,
             plain_len,
             id,
@@ -270,14 +248,12 @@ impl Header {
         let u32_at = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
         let u64_at = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
         let version = u32_at(8);
-        if !(OLDEST_VERSION..=VERSION).contains(&version) {
+        if version != VERSION {
             return Err(refused(&format!(
-                "an encrypted object of version {version}; this reader reads versions \
-                 {OLDEST_VERSION} to {VERSION}"
+                "an encrypted object of version {version}; this reader reads version {VERSION}"
             )));
         }
-        Header::of_version(
-            version,
+        Header::new(
             u64_at(16),
             u32_at(12),
             b[24..40].try_into().unwrap(),
@@ -302,7 +278,7 @@ impl Header {
     pub fn encode(&self) -> [u8; Header::LEN] {
         let mut b = [0u8; Header::LEN];
         b[..8].copy_from_slice(&MAGIC);
-        b[8..12].copy_from_slice(&self.version.to_le_bytes());
+        b[8..12].copy_from_slice(&VERSION.to_le_bytes());
         b[12..16].copy_from_slice(&self.chunk_shift.to_le_bytes());
         b[16..24].copy_from_slice(&self.plain_len.to_le_bytes());
         b[24..40].copy_from_slice(&self.id);
@@ -310,28 +286,20 @@ impl Header {
         b
     }
 
-    /// The envelope's version: 2 for every envelope written now, 1 for one
-    /// an earlier writer made, which binds no context.
+    /// The envelope's version, which is the one this build writes: a header
+    /// of any other is refused where it is parsed.
     pub fn version(&self) -> u32 {
-        self.version
+        VERSION
     }
 
     /// What every chunk's tag covers beside its bytes: the header as
-    /// stored, and from version 2 the context the caller named the object
-    /// by, which is not stored. A version 1 envelope binds no context, so
-    /// a reader that names one is refused rather than given an object it
-    /// cannot tell is the one it named.
-    pub(crate) fn aad(&self, context: &[u8]) -> Result<Vec<u8>> {
-        if self.version == 1 && !context.is_empty() {
-            return Err(refused(
-                "an encrypted object of version 1, which binds no context: it cannot say \
-                 which object it is",
-            ));
-        }
+    /// stored, and the context the caller named the object by, which is
+    /// not stored.
+    pub(crate) fn aad(&self, context: &[u8]) -> Vec<u8> {
         let mut a = Vec::with_capacity(Header::LEN + context.len());
         a.extend_from_slice(&self.encode());
         a.extend_from_slice(context);
-        Ok(a)
+        a
     }
 
     /// The plaintext's length.
@@ -416,8 +384,7 @@ impl Header {
     }
 
     /// A chunk's nonce: eight bytes drawn from the whole id, the first
-    /// eight of its SHA-256 (the id's own first eight in version 1), then
-    /// the chunk's index.
+    /// eight of its SHA-256, then the chunk's index.
     pub(crate) fn nonce(&self, chunk: u64) -> [u8; NONCE] {
         let mut n = [0u8; NONCE];
         n[..8].copy_from_slice(&self.prefix);
@@ -427,8 +394,8 @@ impl Header {
     }
 }
 
-/// SHA-256 (FIPS 180-4) of `data`: what a version 2 envelope draws its
-/// nonces' first eight bytes from, the id hashed whole. Here rather than a
+/// SHA-256 (FIPS 180-4) of `data`: what an envelope draws its nonces'
+/// first eight bytes from, the id hashed whole. Here rather than a
 /// dependency, for sixteen bytes an envelope, and held to the standard's
 /// vectors (the tests) and to WebCrypto's digest (`web/crypt.mjs`, through
 /// `tests/data/crypt-v2.bin`).
@@ -616,7 +583,7 @@ where
     A: Aead + ?Sized,
 {
     let hdr = Header::new(src.len(), opts.chunk_shift, id, opts.key_id)?;
-    let aad = hdr.aad(context)?;
+    let aad = hdr.aad(context);
     // Written a megabyte at a time, each piece at a megabyte's offset in a
     // file written from its start: the page cache sizes its folios by the
     // write that makes them, and the envelope is read far more than it is
@@ -696,8 +663,7 @@ where
 }
 
 /// `decrypt` of the object the writer bound to `context`
-/// (`encrypt_for`): another object's envelope fails its first tag. A
-/// version 1 envelope binds no context, and is refused under one.
+/// (`encrypt_for`): another object's envelope fails its first tag.
 pub fn decrypt_for<S, W, A>(src: &S, out: &mut W, aead: &A, context: &[u8]) -> Result<Header>
 where
     S: Bytes + ?Sized,
@@ -705,7 +671,7 @@ where
     A: Aead + ?Sized,
 {
     let hdr = checked_header(src)?;
-    let aad = hdr.aad(context)?;
+    let aad = hdr.aad(context);
     // Plaintext, given back zeroed whatever the call's end.
     let mut wiped = Wiped(Vec::with_capacity(WRITE_PIECE + hdr.stored_chunk()));
     let buf = &mut wiped.0;
@@ -1083,8 +1049,7 @@ impl<B: Bytes, A: Aead> Encrypted<B, A> {
     /// Open the object the writer bound to `context` (`encrypt_for`): the
     /// caller's name for which object it expects, held to every chunk's
     /// tag, so that another object's envelope under the same key is
-    /// refused here, at the first chunk. A version 1 envelope binds no
-    /// context and is refused under one.
+    /// refused here, at the first chunk.
     pub fn open_for(
         src: B,
         aead: A,
@@ -1096,7 +1061,7 @@ impl<B: Bytes, A: Aead> Encrypted<B, A> {
         let _ = opts;
         #[allow(unused_mut)]
         let mut e = Encrypted {
-            aad: hdr.aad(context)?.into_boxed_slice(),
+            aad: hdr.aad(context).into_boxed_slice(),
             per: Per::new(hdr.chunk_len() as u64),
             #[cfg(not(target_family = "wasm"))]
             kept: None,
@@ -2496,39 +2461,35 @@ mod tests {
         );
     }
 
-    /// A version 2 nonce is drawn from the whole id, a version 1 nonce
-    /// from its first eight bytes; and a version 1 envelope, which binds
-    /// no context, is refused under one and read under none.
+    /// A nonce is drawn from the whole id and a tag covers the header and
+    /// the context; a header of any version but the one written is refused
+    /// by its version, the one before this among them.
     #[test]
-    fn each_version_draws_its_nonce_as_it_was_written() {
+    fn a_nonce_is_drawn_from_the_whole_id_and_another_version_is_refused() {
         let mut id = [0u8; 16];
         id[15] = 1;
         let mut other = id;
         other[15] = 2;
-        let v2 = |id| Header::new(5000, 9, id, 0).unwrap();
-        assert_eq!(v2(id).version(), VERSION);
+        let hdr = |id| Header::new(5000, 9, id, 0).unwrap();
+        assert_eq!(hdr(id).version(), VERSION);
         assert_ne!(
-            v2(id).nonce(0)[..8],
-            v2(other).nonce(0)[..8],
+            hdr(id).nonce(0)[..8],
+            hdr(other).nonce(0)[..8],
             "ids that differ past their eighth byte"
         );
-        assert_eq!(v2(id).nonce(0)[..8], sha256(&id)[..8]);
-        assert_eq!(v2(id).nonce(7)[8..], 7u32.to_le_bytes());
-        let mut b = v2(id).encode();
-        b[8..12].copy_from_slice(&1u32.to_le_bytes());
-        let v1 = Header::parse(&b).unwrap();
-        assert_eq!(v1.version(), 1);
-        assert_eq!(v1.nonce(3)[..8], id[..8]);
-        assert_eq!(v1.encode(), b, "a version 1 header stored as it was read");
-        assert_eq!(v1.aad(&[]).unwrap(), b);
-        let e = v1.aad(b"which").unwrap_err().to_string();
-        assert!(e.contains("binds no context"), "{e}");
-        let mut v2aad = v2(id).encode().to_vec();
-        v2aad.extend_from_slice(b"which");
-        assert_eq!(v2(id).aad(b"which").unwrap(), v2aad);
-        for version in [0u32, 3, u32::MAX] {
+        assert_eq!(hdr(id).nonce(0)[..8], sha256(&id)[..8]);
+        assert_eq!(hdr(id).nonce(7)[8..], 7u32.to_le_bytes());
+        let mut b = hdr(id).encode();
+        assert_eq!(Header::parse(&b).unwrap(), hdr(id));
+        assert_eq!(hdr(id).aad(&[]), b);
+        let mut bound = b.to_vec();
+        bound.extend_from_slice(b"which");
+        assert_eq!(hdr(id).aad(b"which"), bound);
+        for version in [0u32, 1, 3, u32::MAX] {
             b[8..12].copy_from_slice(&version.to_le_bytes());
-            assert!(Header::parse(&b).is_err(), "version {version}");
+            let e = Header::parse(&b).unwrap_err().to_string();
+            let words = format!("of version {version}; this reader reads version 2");
+            assert!(e.contains(&words), "{e}");
         }
     }
 

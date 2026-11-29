@@ -5,10 +5,9 @@
 //! answer through an envelope exactly as they answer without one, on a
 //! source that lends and on one that cannot; that AES-GCM fits the hook as
 //! the hook is drawn; and that the envelope `encrypt_with_id` writes is, byte
-//! for byte, the one on record in `tests/data/crypt-v2.bin`, and the one an
-//! earlier writer made, `crypt-v1.bin`, still reads: the same files
+//! for byte, the one on record in `tests/data/crypt-v2.bin`: the same file
 //! `web/crypt.test.mjs` requires the browser's reader to read. The
-//! layout is written down in Rust and in JavaScript, and those files are what
+//! layout is written down in Rust and in JavaScript, and that file is what
 //! keeps the two from drifting.
 
 use std::path::{Path, PathBuf};
@@ -319,12 +318,11 @@ fn a_changed_byte_is_an_error_and_never_another_answer() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ------------------------------------------------ the envelopes on record --
+// ------------------------------------------------- the envelope on record --
 
-/// What `tests/data/crypt-v1.bin` and `crypt-v2.bin` hold, as
-/// `web/crypt.test.mjs` also has it: 1200 bytes under AES-256-GCM, in stored
-/// chunks of 512. Version 2's is bound to `RECORD_CONTEXT`; version 1 binds
-/// none.
+/// What `tests/data/crypt-v2.bin` holds, as `web/crypt.test.mjs` also has
+/// it: 1200 bytes under AES-256-GCM, in stored chunks of 512, bound to
+/// `RECORD_CONTEXT`.
 fn on_record() -> (Vec<u8>, [u8; 32], EncryptOptions, [u8; 16]) {
     let plain = (0..1200usize).map(|i| (i * 7 + i / 251) as u8).collect();
     let key = std::array::from_fn(|i| i as u8);
@@ -404,26 +402,31 @@ fn the_envelope_written_is_the_one_on_record() {
     }
 }
 
-/// Version 1, which no writer makes now, is read as it was: under no
-/// context, and refused under one, since it binds none.
+/// The record under any other version's number is refused by the version,
+/// by each reader and under any context, before a key is used: the version
+/// before this one, which nothing reads, and one this build does not know.
 #[test]
-fn the_envelope_of_version_one_on_record_still_reads() {
-    let recorded = std::fs::read(record_path(1)).expect("tests/data/crypt-v1.bin");
-    assert_eq!(recorded.len(), 4096 + 1200 + 3 * 16);
-    assert_eq!(
-        Header::read(&VecBytes(recorded.clone())).unwrap().version(),
-        1
-    );
-    let (plain, ..) = on_record();
-    assert_eq!(read_record(&recorded, b"").unwrap(), plain);
-    let e = read_record(&recorded, RECORD_CONTEXT).expect_err("a context held to version 1");
-    assert!(e.to_string().contains("binds no context"), "{e}");
+fn the_record_under_another_versions_number_is_refused_by_it() {
+    let recorded = std::fs::read(record_path(2)).expect("tests/data/crypt-v2.bin");
+    for version in [1u32, 3] {
+        let mut other = recorded.clone();
+        other[8..12].copy_from_slice(&version.to_le_bytes());
+        let words = format!("of version {version}; this reader reads version 2");
+        let e = Header::read(&VecBytes(other.clone())).expect_err("a header of another version");
+        assert!(e.to_string().contains(&words), "{e}");
+        for context in [&b""[..], RECORD_CONTEXT] {
+            let e = read_record(&other, context).expect_err("an envelope of another version");
+            assert!(
+                e.to_string().contains(&words),
+                "{version}, {context:?}: {e}"
+            );
+        }
+    }
 }
 
 /// Writes the record of the version written now. Run by hand, once a
 /// version: `cargo test --test crypt -- --ignored`. A layout change is a new
-/// version and a new file beside the others, never one of them written
-/// again.
+/// version and a new file, never a record written again.
 #[test]
 #[ignore = "writes tests/data/crypt-v2.bin"]
 fn write_the_envelope_on_record() {

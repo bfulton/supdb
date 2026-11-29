@@ -313,7 +313,7 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   is encrypted and written once finished, since the envelope's check binds
   the file's length; a plain one reaches the device as it is built. Wanted:
   a second layout for a store's own files, the published `crypt` envelope
-  staying version 1, whose chunks do not bind the length and whose last
+  staying as it is, whose chunks do not bind the length and whose last
   chunk says it is last. Done when files the cache has no room for are
   written with no memory file, priced on the pass after the full rewrite
   against `rocksdb-tuned-enc`, 0.55-0.82x at five million keys under 640 MiB

@@ -198,11 +198,11 @@ origin's private storage. The envelope protects the object in the bucket,
 at the CDN and on the wire. A client that holds the key holds the data.
 
 The header's layout, the nonce and what a tag covers are written down
-twice, in `src/crypt.rs` and in `crypt.mjs`. `tests/data/crypt-v2.bin` and
-`crypt-v1.bin` are envelopes both are held to: `tests/crypt.rs` requires the
-Rust writer to produce exactly version 2's bytes and its readers to read
-both, and `node web/crypt.test.mjs`, which `scripts/check.sh wasm` runs,
-requires `crypt.mjs` to read both.
+twice, in `src/crypt.rs` and in `crypt.mjs`. `tests/data/crypt-v2.bin` is
+an envelope both are held to: `tests/crypt.rs` requires the Rust writer to
+produce exactly its bytes and its readers to read them, and
+`node web/crypt.test.mjs`, which `scripts/check.sh wasm` runs, requires
+`crypt.mjs` to read them.
 
 ## What a page that embeds the reader trusts
 

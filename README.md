@@ -368,7 +368,7 @@ directory made without the key does, each held by the test named
 The layout of a store under a cipher is not yet one a release promises to
 read: its marker names the layout's version, and a build refuses a store
 of a version it does not read, by name, before it touches anything. An
-envelope keeps its readers: a file an earlier release sealed is read.
+envelope names its version the same way, and is refused the same way.
 
 What is not detected is the store taken back to an earlier state of
 itself: the directory, or files of it, put back from an older copy, or the

@@ -37,29 +37,24 @@
 //
 // ## Which object
 //
-// An envelope of version 2 is bound to a context the writer names it by and
-// does not store (`encrypt_for`): its path, its URL. Every chunk's tag covers
-// it, so a reader that names the object it expects (`{ context }`) refuses
-// another object's envelope under the same key, served whole in its place.
-// A version 1 envelope binds nothing of the kind, and is refused under a
-// context rather than read as an object it cannot say it is.
+// An envelope is bound to a context the writer names it by and does not
+// store (`encrypt_for`): its path, its URL. Every chunk's tag covers it, so
+// a reader that names the object it expects (`{ context }`) refuses another
+// object's envelope under the same key, served whole in its place.
 //
 // ## The layout, in two places
 //
 // The header's layout, the nonce and what a tag covers are written down here
-// and in `src/crypt.rs`. Two stored envelopes, `tests/data/crypt-v1.bin` and
-// `crypt-v2.bin`, hold both to one answer: the Rust tests require
-// `encrypt_with_id` to write exactly version 2's bytes and the readers to read
-// both, and `web/crypt.test.mjs` requires this file to read both.
+// and in `src/crypt.rs`. A stored envelope, `tests/data/crypt-v2.bin`, holds
+// both to one answer: the Rust tests require `encrypt_with_id` to write
+// exactly its bytes and the readers to read them, and `web/crypt.test.mjs`
+// requires this file to read them.
 
 const HEADER = 48;
 const DATA = 4096;
 const TAG = 16;
-// The versions read: 1, whose nonce is the id's first eight bytes and whose
-// tag covers the header alone, and 2, the one written now, whose nonce is
-// the first eight bytes of the id's SHA-256 and whose tag covers the header
-// and the context.
-const OLDEST_VERSION = 1;
+// The version read, which is the one written: its nonce is the first eight
+// bytes of the id's SHA-256 and its tag covers the header and the context.
 const VERSION = 2;
 const MIN_CHUNK_SHIFT = 9;
 const MAX_CHUNK_SHIFT = 24;
@@ -93,10 +88,8 @@ export function parseHeader(u8) {
   }
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const version = dv.getUint32(8, true);
-  if (version < OLDEST_VERSION || version > VERSION) {
-    throw refused(
-      `an encrypted object of version ${version}; this reader reads versions ${OLDEST_VERSION} to ${VERSION}`,
-    );
+  if (version !== VERSION) {
+    throw refused(`an encrypted object of version ${version}; this reader reads version ${VERSION}`);
   }
   const chunkShift = dv.getUint32(12, true);
   if (chunkShift < MIN_CHUNK_SHIFT || chunkShift > MAX_CHUNK_SHIFT) {
@@ -146,12 +139,6 @@ function contextBytes(context) {
 /// bytes and what the tag covers beside the chunk.
 async function sealing(h, context) {
   const ctx = contextBytes(context);
-  if (h.version === 1) {
-    if (ctx.length > 0) {
-      throw refused("an encrypted object of version 1, which binds no context: it cannot say which object it is");
-    }
-    return { prefix: h.id.subarray(0, 8), aad: h.bytes };
-  }
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", h.id));
   const aad = new Uint8Array(HEADER + ctx.length);
   aad.set(h.bytes);
