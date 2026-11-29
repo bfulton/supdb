@@ -4759,50 +4759,48 @@ pub(crate) mod tests {
         let held = Vault::create(&real, &cipher(4).cache_bytes(1 << 20)).unwrap();
         let d = held.dir();
         let v = held.vault();
-        let forms = |real: &Path| {
-            on_disk(real)
-                .into_iter()
-                .filter(|(n, _)| n.ends_with(".z"))
-                .count()
-        };
-        put(&d.join("par-1-a-.sup"), &b"a segment ".repeat(100));
-        v.persist(&pair("par-1-a-.sup", None), false).unwrap();
-        // The promotion, the form's build under way.
-        rename(d.join("par-1-a-.sup"), d.join("par-1-a-b.sup")).unwrap();
-        let form = b"a form of the segment, ".repeat(2000);
-        put(&d.join("zpg-1.zpg"), &form);
-        // Mapped, as the store maps a form it serves: the plaintext is the
+        // Names of no kind the store knows, since the vault gives a file its
+        // kind by the call that persists it: `p1` before its promotion and
+        // `p1b` after it, `z1` its compact coding, and `z2` one whose
+        // file the store never held.
+        let (p1, p1b, z1) = ("p1", "p1b", "z1");
+        let (p2, z2) = ("p2", "z2");
+        put(&d.join(p1), &b"p1's records ".repeat(100));
+        v.persist(&pair(p1, None), false).unwrap();
+        // The promotion, the coding's build under way.
+        rename(d.join(p1), d.join(p1b)).unwrap();
+        let plain = b"z1's bytes, ".repeat(4000);
+        put(&d.join(z1), &plain);
+        // Mapped, as the store maps a coding it serves: the plaintext is the
         // cache's from here.
-        let m = map(d.join("zpg-1.zpg")).unwrap();
+        let m = map(d.join(z1)).unwrap();
         assert!(
-            v.pager().unbacked() >= form.len() as u64,
-            "the premise: the form is a memory file the cache cannot give back"
+            v.pager().unbacked() >= plain.len() as u64,
+            "the premise: z1 is a memory file the cache cannot give back"
         );
-        let same = |n: &str| n.starts_with("par-1-");
-        assert!(v
-            .persist_form("par-1-a-.sup", &same, "zpg-1.zpg", false, false)
-            .unwrap());
-        assert_eq!(forms(&real), 1, "the form's envelope beside the segment's");
+        let envelopes = on_disk(&real).len();
+        assert!(v.persist_form(p1, &|n| n == p1b, z1, false, false).unwrap());
+        assert_eq!(
+            on_disk(&real).len(),
+            envelopes + 1,
+            "z1's envelope beside p1b's"
+        );
         assert_eq!(
             v.pager().unbacked(),
             0,
             "nothing the cache cannot give back"
         );
-        assert!(read(d.join("zpg-1.zpg")).unwrap() == form);
+        assert!(read(d.join(z1)).unwrap() == plain);
         drop(m);
 
-        put(&d.join("zpg-2.zpg"), &form);
-        assert!(!v
-            .persist_form(
-                "par-2-.sup",
-                &|n| n.starts_with("par-2-"),
-                "zpg-2.zpg",
-                false,
-                false
-            )
-            .unwrap());
-        assert_eq!(forms(&real), 1, "no segment, no envelope");
-        remove_file(d.join("zpg-2.zpg")).unwrap();
+        put(&d.join(z2), &plain);
+        assert!(!v.persist_form(p2, &|n| n == p2, z2, false, false).unwrap());
+        assert_eq!(
+            on_disk(&real).len(),
+            envelopes + 1,
+            "no envelope beside nothing"
+        );
+        remove_file(d.join(z2)).unwrap();
     }
 
     /// A room gives way at once to what its store announces: the bytes
