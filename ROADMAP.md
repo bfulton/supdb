@@ -213,20 +213,15 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   merge under a cipher costs 342 ms of CPU to the plain store's 196. Done
   when it is ahead in every rep in both orders, there and at five million
   keys under 640 MiB.
-- [ ] **The shared table's copies under mixed key and value lengths.**
-  Since the sequence lock's copies became atomic on both sides
-  (`racy_copy_out`, `racy_copy_in`), a lean read of the shared table reads
-  slower than at `1701c3f` where keys and values vary in length, and not in
-  the suite's shape, whose values all lie at one alignment and length
-  (`bench/examples/shared_shapes.rs`).
-  Two mechanisms fit and neither is separated: the cut's branches on the
-  address and the length, and the caller's wide loads of a copy stored in
-  pieces, which cannot be forwarded. Wanted: the two separated on a host
-  with counters, then the copy's shape chosen by it, a byte-wise atomic
-  copy in assembly or whole aligned words where the bytes beside a value
-  are the table's own and shown to race nothing. Done when the mixed shape
-  pairs at or above `1701c3f`'s in two sittings and `sh scripts/check.sh
-  tsan` is clean.
+- [ ] **The shared table's in-place update at the suite's shape.** A
+  handle's put over a value of its length reads 4-5% slower than at
+  `1701c3f` in two sittings (`bench/examples/shared_copy.rs 100000 fixed
+  random wide 3`, the binaries alternated), and `sh scripts/cost.sh 1701c3f
+  shared_update` counts +4.00 instructions an update. The copy itself is
+  level; the rest is on `write_shared`'s lines for the reader's leave, an
+  atomic access and the chain's match (`release/findings/unsafe.md`, the
+  third round). Done when the commit that added them is named and the update
+  pairs at or above `1701c3f`'s in two sittings.
 
 ## Low priority
 

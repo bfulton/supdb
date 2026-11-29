@@ -68,6 +68,11 @@ cfgout	src/block.rs	crc32c_hw_x4	1	aarch64: the CRC instructions, four inputs at
 cfgout	src/db.rs	Reader::convert_walked	1	not debug_assertions: a binding the check below uses
 cfgout	src/db.rs	io_priority_class	1	not Linux: no I/O class
 cfgout	src/db.rs	mod heap	1	not glibc: no allocator counts
+cfgout	src/db.rs	racy_copy_in	1	not x86_64, or the tsan group (supdb_tsan): the shared table's copies by atomics the sanitizer sees, where x86_64 copies in assembly (copy_bytewise)
+cfgout	src/db.rs	racy_copy_in_seen	1	not x86_64, or the tsan group (supdb_tsan): the shared table's copies by atomics the sanitizer sees, where x86_64 copies in assembly (copy_bytewise)
+cfgout	src/db.rs	racy_copy_out	1	not x86_64, or the tsan group (supdb_tsan): the shared table's copies by atomics the sanitizer sees, where x86_64 copies in assembly (copy_bytewise)
+cfgout	src/db.rs	racy_copy_out_seen	1	not x86_64, or the tsan group (supdb_tsan): the shared table's copies by atomics the sanitizer sees, where x86_64 copies in assembly (copy_bytewise)
+cfgout	src/db.rs	racy_cut	1	not x86_64, or the tsan group (supdb_tsan): the shared table's copies by atomics the sanitizer sees, where x86_64 copies in assembly (copy_bytewise)
 cfgout	src/db.rs	prefetch_lines	1	not x86_64: no prefetch
 cfgout	src/db/zfile.rs	<file>	2	not Linux: drop_behind and ask_ahead do nothing
 cfgout	src/db/zfile.rs	ask_file	1	not Linux: nothing asked
