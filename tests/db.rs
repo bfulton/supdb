@@ -19428,14 +19428,20 @@ fn a_syncing_commits_burst_batches_are_paced_behind_the_thread() {
                 );
             }
         }
-        let after = db.upkeep_counts();
-        let (passes, holds) = (after[0] - before[0], after[4] - before[4]);
+        // The thread filed what it was lent. A commit that held has
+        // waited for its passes; one that lent and held for nothing has
+        // waited for none, and a thread off its core through the burst
+        // has not made one yet: its pass is waited for, by its count.
+        wait_for("the thread's pass over the lent batches", || {
+            db.upkeep_counts()[0] > before[0]
+        });
+        let holds = db.upkeep_counts()[4] - before[4];
         db.zgate_set(0);
         db.settle().unwrap();
         check(&db, &want, "after the burst");
         let h = db.reader().unwrap();
         check(&h, &want, "through a handle after the burst");
-        (passes, holds)
+        holds
     };
     for (name, bp, gate, want_holds) in [
         ("paced-sync-burst", 1000, 0u8, 8u64),
@@ -19443,11 +19449,7 @@ fn a_syncing_commits_burst_batches_are_paced_behind_the_thread() {
         ("paced-sync-burst-compact", 1000, 2, 0),
         ("unpaced-sync-burst", 0, 0, 0),
     ] {
-        let (passes, holds) = run(name, bp, gate);
-        assert!(
-            passes >= 1,
-            "{name}: the thread filed the lent batches: {passes} passes"
-        );
+        let holds = run(name, bp, gate);
         assert_eq!(
             holds, want_holds,
             "{name}: gate {gate}: the commits that held for the thread"
