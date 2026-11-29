@@ -1800,60 +1800,7 @@ fn a_failed_sync_of_the_log_directory_at_a_rotation_is_made_by_a_guard() {
 /// the run alive, and each reaches the writes these tests fail.
 fn run_arms() -> Vec<(&'static str, Options)> {
     let d = Options::default;
-    vec![
-        ("default", d()),
-        (
-            "copyvals",
-            Options {
-                direct_stream: false,
-                ..d()
-            },
-        ),
-        (
-            "threecalls",
-            Options {
-                direct_stream: false,
-                direct_put_one: false,
-                ..d()
-            },
-        ),
-        (
-            "refvals",
-            Options {
-                direct_stream: false,
-                direct_table_refs: true,
-                ..d()
-            },
-        ),
-        (
-            "norecycle",
-            Options {
-                direct_recycle: false,
-                ..d()
-            },
-        ),
-        (
-            "keysarena",
-            Options {
-                direct_keys_in_stream: false,
-                ..d()
-            },
-        ),
-        (
-            "keycopies",
-            Options {
-                direct_derive_keys: false,
-                ..d()
-            },
-        ),
-        (
-            "fatentries",
-            Options {
-                direct_slim_entries: false,
-                ..d()
-            },
-        ),
-    ]
+    vec![("default", d())]
 }
 
 /// The open run's temp file in `d`: the run's own log until it closes.
@@ -3053,7 +3000,7 @@ fn a_run_written_again_restarts_the_policys_count() {
 /// rest.
 #[test]
 fn a_buffered_runs_failed_first_write_is_tried_again_before_its_sync() {
-    for (tag, o) in run_arms().into_iter().filter(|(_, o)| o.direct_stream) {
+    for (tag, o) in run_arms() {
         let d = dir(&format!("dur-runhead-buf-{tag}"));
         let crash = dir(&format!("dur-runhead-buf-{tag}-crash"));
         let opts = Options {
@@ -3101,7 +3048,7 @@ fn a_buffered_runs_failed_first_write_is_tried_again_before_its_sync() {
 /// batches back.
 #[test]
 fn a_run_write_failure_after_one_answered_is_answered_in_its_own_words() {
-    for (tag, o) in run_arms().into_iter().filter(|(_, o)| o.direct_stream) {
+    for (tag, o) in run_arms() {
         let d = dir(&format!("dur-runhead-again-{tag}"));
         let crash = dir(&format!("dur-runhead-again-{tag}-crash"));
         let opts = Options {
@@ -5237,16 +5184,8 @@ fn a_sync_with_a_run_open_makes_the_logs_unsynced_frames_survive_a_power_cut() {
 #[test]
 fn a_sync_that_hands_an_open_run_to_a_seal_has_put_its_commits_on_the_file() {
     let mut failures = Vec::new();
-    for (arm, base) in [
-        ("default", Options::default()),
-        (
-            "copyvals",
-            Options {
-                direct_stream: false,
-                ..Options::default()
-            },
-        ),
-    ] {
+    {
+        let (arm, base) = ("default", Options::default());
         for held in [RunHeld::Small, RunHeld::Large] {
             let tag = format!("{arm}-{held:?}");
             let opts = Options {

@@ -3270,136 +3270,6 @@ fn readers_on_threads_keep_answering_through_the_ordered_index() {
     );
 }
 
-/// Under `Options::direct_table_refs`, a direct run's table holds its
-/// committed values as references into the run's segment, read through a
-/// mapping of it, and its values as copies until the writer's buffer has
-/// carried their records there. A handle on another thread reads the
-/// committed keys while the writer stages, commits and finally leaves the
-/// run; the writer's own reads see the staged keys too; and a table whose
-/// mapping starts far too small is grown under the readers.
-#[test]
-fn a_direct_runs_table_reads_its_values_through_the_runs_segment() {
-    let d = dir("direct-refs");
-    let opts = Options {
-        direct_table_refs: true,
-        direct_stream: false,
-        // Far below the run's size, so the mapping has to grow, under a
-        // handle that reads through it meanwhile; and the writer's pieces
-        // small, so the file takes the records within a commit or two and
-        // the heads turn into references while the run is still open --
-        // at the shipping piece of a megabyte this run would stay in the
-        // arena to its close.
-        direct_map_bytes: 16 << 10,
-        segment: supdb::SegmentOptions {
-            write_piece: 4096,
-            ..Default::default()
-        },
-        ..common::options()
-    };
-    let mut db = Db::create(&d, opts.clone()).unwrap();
-    let key = |k: u32| format!("key-{k:06}").into_bytes();
-    let val = |k: u32| format!("value-{k}-{}", "x".repeat(60)).into_bytes();
-    // Three committed batches.
-    for b in 0u32..3 {
-        for k in b * 1000..(b + 1) * 1000 {
-            db.append(&key(k), &val(k));
-        }
-        db.commit().unwrap();
-    }
-    assert!(db.run_remaps() >= 1, "the mapping grew with the file");
-    // Staged, uncommitted: the writer sees them, a handle does not.
-    for k in 3000u32..3500 {
-        db.append(&key(k), &val(k));
-    }
-    assert_eq!(read_vec(&db, &key(3100)), vec![val(3100)]);
-    assert_eq!(read_vec(&db, &key(2999)), vec![val(2999)]);
-    let r = db.reader().unwrap();
-    assert!(
-        read_vec(&r, &key(3100)).is_empty(),
-        "a handle reads nothing staged"
-    );
-    assert_eq!(read_vec(&r, &key(2999)), vec![val(2999)]);
-    // The handle reads every committed key on its own thread while the
-    // writer commits and stages more, until it sees the last key land;
-    // each read answers the value or, for a key not yet committed when
-    // the handle looked, nothing. No bet on who is faster: the reader
-    // runs until the writer's last commit is visible to it.
-    std::thread::scope(|s| {
-        let reader = s.spawn(move || {
-            let mut rounds = 0usize;
-            loop {
-                rounds += 1;
-                let mut last = false;
-                for k in (0u32..6000).step_by(7).chain(std::iter::once(5999)) {
-                    let got = read_vec(&r, &key(k));
-                    if k < 3000 {
-                        assert_eq!(got, vec![val(k)], "committed key {k} in round {rounds}");
-                    } else if !got.is_empty() {
-                        assert_eq!(got, vec![val(k)], "key {k} read with another's value");
-                        last |= k == 5999;
-                    }
-                }
-                if last {
-                    return rounds;
-                }
-                assert!(rounds < 1_000_000, "the last commit never became visible");
-            }
-        });
-        db.commit().unwrap();
-        for b in 7u32..12 {
-            for k in b * 500..(b + 1) * 500 {
-                db.append(&key(k), &val(k));
-            }
-            db.commit().unwrap();
-        }
-        let rounds = reader.join().unwrap();
-        assert!(rounds >= 1);
-    });
-    // A scan through a fresh handle walks the run in order.
-    let r = db.reader().unwrap();
-    let mut n = 0u32;
-    r.scan(
-        b"",
-        usize::MAX,
-        kv(&mut |k, v| {
-            assert_eq!(k, key(n).as_slice());
-            assert_eq!(v, val(n).as_slice());
-            n += 1;
-        }),
-    )
-    .unwrap();
-    assert_eq!(n, 6000);
-    // A staged tail and then a key below the run's greatest: the run
-    // closes, the tail goes through the WAL, and nothing is lost.
-    for k in 6000u32..6300 {
-        db.append(&key(k), &val(k));
-    }
-    db.append(b"aaa", b"below");
-    db.commit().unwrap();
-    assert_eq!(read_vec(&db, &key(6150)), vec![val(6150)]);
-    assert_eq!(read_vec(&db, b"aaa"), vec![b"below".to_vec()]);
-    let r = db.reader().unwrap();
-    assert_eq!(read_vec(&r, &key(6299)), vec![val(6299)]);
-    assert_eq!(read_vec(&r, &key(100)), vec![val(100)]);
-    db.close().unwrap();
-
-    let db = Db::open(&d, opts).unwrap();
-    let mut n = 0u32;
-    db.scan(
-        &key(0),
-        usize::MAX,
-        kv(&mut |k, v| {
-            assert_eq!(k, key(n).as_slice());
-            assert_eq!(v, val(n).as_slice());
-            n += 1;
-        }),
-    )
-    .unwrap();
-    assert_eq!(n, 6300);
-    assert_eq!(read_vec(&db, b"aaa"), vec![b"below".to_vec()]);
-    db.close().unwrap();
-}
-
 /// A streamed run whose arena's blocks are recycled once the file holds
 /// them (`Options::direct_recycle`): a handle reads every committed key
 /// through the run's mapping where its block is gone and through the
@@ -3411,7 +3281,6 @@ fn a_direct_runs_table_reads_its_values_through_the_runs_segment() {
 fn a_streamed_runs_recycled_blocks_read_through_the_runs_segment() {
     let d = dir("direct-recycle");
     let opts = Options {
-        direct_recycle: true,
         direct_map_bytes: 16 << 10,
         seal_bytes: 64 << 20,
         segment: supdb::SegmentOptions {
@@ -4504,7 +4373,7 @@ fn a_syncing_store_pre_writes_its_wal_ahead_of_the_tail_and_not_whole() {
     // the live file pre-written a reach past a commit's end and no further
     // than the rotation's size and a reach, the frames after a reopen
     // landing at the tail and not past the zeros, and a store whose commits
-    // do not sync pre-writing nothing. `wal_ahead_small_runs`: a commit of
+    // do not sync pre-writing nothing. Only a run of small commits: a commit of
     // at most thirty-two kibibytes counts toward a run, and one that does
     // not fit what is pre-written pre-writes a reach once the run has
     // written a reach itself, so the run's first commits append; a commit
@@ -4531,7 +4400,6 @@ fn a_syncing_store_pre_writes_its_wal_ahead_of_the_tail_and_not_whole() {
         ..common::options()
     };
     assert!(opts.recycle_wal && matches!(opts.sync, supdb::SyncPolicy::Always));
-    assert!(opts.wal_ahead_small_runs);
     let d = dir("wal-ahead");
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let (live, _, _) = db.wal_durable();
@@ -4684,34 +4552,6 @@ fn a_syncing_store_pre_writes_its_wal_ahead_of_the_tail_and_not_whole() {
     );
     drop(db);
 
-    // Without the runs, the whole reach from a file's first write, kept
-    // at least half ahead of every commit, a large one too.
-    let d = dir("wal-ahead-flat");
-    let flat = Options {
-        wal_ahead_bytes: ahead as usize,
-        wal_ahead_small_runs: false,
-        ..common::options()
-    };
-    let mut db = Db::create(&d, flat).unwrap();
-    write(&mut db, 0, &mut HashMap::new());
-    let (live, _, written) = db.wal_durable();
-    let len = std::fs::metadata(&live).unwrap().len();
-    assert_eq!(
-        len,
-        page(written + ahead),
-        "flat: the whole reach at the first commit"
-    );
-    for round in 0u32..8 {
-        big(&mut db, round, &mut HashMap::new());
-        let (live, _, written) = db.wal_durable();
-        let len = std::fs::metadata(&live).unwrap().len();
-        assert!(
-            len >= written + ahead / 2 && len <= written + ahead + 4096,
-            "flat: {len} bytes for a tail at {written} after a large commit"
-        );
-    }
-    drop(db);
-
     let d = dir("wal-ahead-buffered");
     let opts = Options {
         sync: supdb::SyncPolicy::EveryN(u32::MAX),
@@ -4729,257 +4569,6 @@ fn a_syncing_store_pre_writes_its_wal_ahead_of_the_tail_and_not_whole() {
         "a store whose commits do not sync pre-writes nothing"
     );
     assert_eq!(spares(&d), 0);
-}
-
-/// The log's pre-write made beside the commit that buys it
-/// (`Options::wal_ahead_beside`): the buying commit's file holds its frames
-/// and no reach when it returns, the reach is the file's once the helper is
-/// joined, and the next commit lands in it; a crash with a helper's reach
-/// written past the tail reopens to every commit; and a helper's failure
-/// is the next commit's error, never swallowed.
-#[test]
-fn a_syncing_stores_pre_write_is_made_beside_the_commit_that_buys_it() {
-    let page = |n: u64| (n + 4095) & !4095;
-    let ahead = 256u64 << 10;
-    let opts = Options {
-        wal_ahead_bytes: ahead as usize,
-        wal_ahead_beside: true,
-        ..common::options()
-    };
-    assert!(opts.wal_ahead_small_runs);
-    let d = dir("wal-beside");
-    let mut db = Db::create(&d, opts.clone()).unwrap();
-    let mut model: HashMap<Vec<u8>, Vec<Vec<u8>>> = HashMap::new();
-    let write = |db: &mut Db, round: u32, model: &mut HashMap<Vec<u8>, Vec<Vec<u8>>>| {
-        for i in 0u32..60 {
-            let k = format!("k{:04}", (i * 13 + round) % 400).into_bytes();
-            let v = format!("r{round}i{i}").repeat(8).into_bytes();
-            db.append(&k, &v);
-            model.entry(k).or_default().push(v);
-        }
-        db.commit().unwrap();
-    };
-    // Small commits until one buys a reach: the run has written a reach
-    // and the commit runs past the file's end.
-    let mut round = 0u32;
-    let bought = loop {
-        assert!(round < 2000, "a reach bought in two thousand small commits");
-        let (writes, _) = db.wal_ahead_counts();
-        write(&mut db, round, &mut model);
-        round += 1;
-        if db.wal_ahead_counts().0 > writes {
-            break db.wal_durable().2;
-        }
-    };
-    let (live, synced, written) = db.wal_durable();
-    assert_eq!(
-        (synced, written),
-        (bought, bought),
-        "the buying commit synced its frames"
-    );
-    let len = db.wal_join_ahead().unwrap();
-    assert_eq!(
-        len,
-        page(bought + ahead),
-        "the reach is the file's once the helper is joined"
-    );
-    // The next commit lands inside the reach and buys nothing.
-    let (writes, _) = db.wal_ahead_counts();
-    write(&mut db, round, &mut model);
-    round += 1;
-    let (_, _, written) = db.wal_durable();
-    assert!(written < len, "the next commit lands in the reach");
-    assert_eq!(db.wal_ahead_counts().0, writes, "and buys none");
-    assert_eq!(std::fs::metadata(&live).unwrap().len(), len);
-    // Commits until the next reach is bought, then a crash with the reach
-    // past the tail: every commit is there after the reopen.
-    loop {
-        let (w, _) = db.wal_ahead_counts();
-        write(&mut db, round, &mut model);
-        round += 1;
-        if db.wal_ahead_counts().0 > w {
-            break;
-        }
-    }
-    db.crash();
-    let mut db = Db::open(&d, opts.clone()).unwrap();
-    for (k, want) in &model {
-        assert_eq!(&read_vec(&db, k), want, "after the crash");
-    }
-    // A helper that fails: the commit that bought the reach is answered,
-    // and the next write answers the helper's error.
-    db.fail_next_wal_zeroing();
-    let mut failed = None;
-    for _ in 0..2000 {
-        for i in 0u32..60 {
-            let k = format!("k{:04}", (i * 13 + round) % 400).into_bytes();
-            db.append(&k, b"after");
-        }
-        round += 1;
-        if let Err(e) = db.commit() {
-            failed = Some(e);
-            break;
-        }
-    }
-    let e = failed.expect("the helper's failure reached a commit");
-    assert!(
-        e.to_string()
-            .contains("injected failure of the log's pre-write"),
-        "the helper's own error: {e}"
-    );
-    db.crash();
-    let _ = std::fs::remove_dir_all(&d);
-
-    // A commit that reaches the rotation's size buys no reach, since the
-    // log rotates behind it: with the reach as long as the rotation's
-    // size, a fresh store's run has written one only at the commit that
-    // rotates, and the fresh file's first commit is the first to buy.
-    let d = dir("wal-beside-rotate");
-    let size = 256u64 << 10;
-    let rot = Options {
-        wal_ahead_bytes: size as usize,
-        seal_bytes: size as usize,
-        wal_ahead_beside: true,
-        ..common::options()
-    };
-    let mut db = Db::create(&d, rot).unwrap();
-    let first = db.wal_durable().0;
-    let mut rotated = false;
-    for round in 0u32..400 {
-        write(&mut db, round, &mut HashMap::new());
-        if db.wal_durable().0 != first {
-            rotated = true;
-            break;
-        }
-    }
-    assert!(
-        rotated,
-        "four hundred small commits rotate a log of 256 KiB"
-    );
-    assert_eq!(
-        db.wal_ahead_counts().0,
-        0,
-        "the commit that rotates buys nothing"
-    );
-    write(&mut db, 1000, &mut HashMap::new());
-    let (_, _, written) = db.wal_durable();
-    assert_eq!(
-        db.wal_ahead_counts().0,
-        1,
-        "the fresh file's first commit buys"
-    );
-    assert_eq!(db.wal_join_ahead().unwrap(), page(written + size));
-    drop(db);
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-/// A reach a commit bought and never handed over, since its sync failed,
-/// is not the next commit's to write: the failure is a directory
-/// barrier's, the rotation's, whose guards fail as well, so it is kept
-/// (`Db::lost`),
-/// so every commit after it answers the failure, the large one that would
-/// end the run included, and none hands a reach to a helper that would
-/// write zeros over frames the failed commits left in the file
-/// (`Options::wal_ahead_beside`). The acknowledged commits read back after
-/// a crash.
-#[test]
-fn a_reach_a_failed_commit_bought_is_not_written_over_the_next_commit() {
-    let small = 64u64 << 10;
-    let opts = Options {
-        wal_ahead_bytes: small as usize,
-        seal_bytes: 256 << 10,
-        wal_ahead_beside: true,
-        ..common::options()
-    };
-    assert!(opts.wal_ahead_small_runs);
-    let d = dir("wal-beside-failed");
-    let mut db = Db::create(&d, opts.clone()).unwrap();
-    let mut model: HashMap<Vec<u8>, Vec<Vec<u8>>> = HashMap::new();
-    let small_batch = |db: &mut Db, round: u32| {
-        for i in 0u32..60 {
-            let k = format!("k{:04}", (i * 13 + round) % 400).into_bytes();
-            let v = format!("r{round}i{i}").repeat(8).into_bytes();
-            db.append(&k, &v);
-        }
-    };
-    let keep = |round: u32, model: &mut HashMap<Vec<u8>, Vec<Vec<u8>>>| {
-        for i in 0u32..60 {
-            let k = format!("k{:04}", (i * 13 + round) % 400).into_bytes();
-            let v = format!("r{round}i{i}").repeat(8).into_bytes();
-            model.entry(k).or_default().push(v);
-        }
-    };
-    // Past the first commits, where a run of ordered ingest may take a
-    // barrier of its own, before the injection.
-    let mut round = 0u32;
-    while round < 20 {
-        small_batch(&mut db, round);
-        db.commit().unwrap();
-        keep(round, &mut model);
-        round += 1;
-    }
-    // The rotation's barrier fails, and the commit after it answers so
-    // with nothing written: its records go out with the next.
-    let first = db.wal_durable().0;
-    db.fail_next_dir_barrier();
-    db.fail_next_dir_guard(true);
-    loop {
-        assert!(
-            round < 400,
-            "four hundred small commits rotate a log of 256 KiB"
-        );
-        small_batch(&mut db, round);
-        db.commit().unwrap();
-        keep(round, &mut model);
-        round += 1;
-        if db.wal_durable().0 != first {
-            break;
-        }
-    }
-    let failed = |db: &mut Db, tag: &str| {
-        for i in 0u32..60 {
-            let k = format!("f{tag}{i:02}").into_bytes();
-            db.append(&k, b"failed");
-        }
-        db.commit()
-            .expect_err("the commit answers the injected barrier")
-    };
-    let e = failed(&mut db, "a");
-    assert!(
-        e.to_string().contains("injected"),
-        "the rotation's barrier: {e}"
-    );
-    // Kept: the next commit answers the same failure, hands no reach to a
-    // helper, and leaves nothing past its frames.
-    let (writes, _) = db.wal_ahead_counts();
-    let e = failed(&mut db, "b");
-    assert!(e.to_string().contains("injected"), "the kept barrier: {e}");
-    assert_eq!(db.wal_ahead_counts().0, writes, "no reach handed over");
-    let (live, _, bought) = db.wal_durable();
-    assert!(
-        std::fs::metadata(&live).unwrap().len() <= bought,
-        "nothing past the frames"
-    );
-    // A large commit, which would end the run, answers it too.
-    for i in 0u32..60 {
-        let k = format!("big{i:02}").into_bytes();
-        let v = format!("big{i:02}").repeat(150).into_bytes();
-        db.append(&k, &v);
-    }
-    let e = db.commit().expect_err("the kept barrier");
-    assert!(e.to_string().contains("injected"), "the kept barrier: {e}");
-    assert_eq!(
-        db.wal_ahead_counts().0,
-        writes,
-        "the large commit buys nothing"
-    );
-    db.crash();
-    let db = Db::open(&d, opts.clone()).unwrap();
-    for (k, want) in &model {
-        assert_eq!(&read_vec(&db, k), want, "after the crash");
-    }
-    drop(db);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -7443,22 +7032,21 @@ fn the_store_is_short_of_memory_while_its_raw_form_exceeds_the_budget() {
     }
 }
 
-/// The WAL's synced frames leave the page cache a stride at a time
-/// (`wal_drop_bytes`), and the page that holds the log's tail stays for
-/// the next append; without the option every page of the log stays
-/// cached. Writes go through the log (`direct_ingest` off), each commit
+/// The WAL's synced frames leave the page cache a megabyte at a time,
+/// and the page that holds the log's tail stays for the next append.
+/// Writes go through the log (`direct_ingest` off), each commit
 /// synced, and no seal comes near.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_wal_drops_its_synced_frames_from_the_page_cache() {
-    let stride = 256usize << 10;
-    for on in [true, false] {
-        let d = dir(if on { "wal-drop" } else { "wal-keep" });
+    // The drop's stride (`WAL_DROP_BYTES`).
+    let stride = 1usize << 20;
+    {
+        let d = dir("wal-drop");
         let opts = Options {
             sync: supdb::SyncPolicy::Always,
             direct_ingest: false,
             seal_bytes: 256 << 20,
-            wal_drop_bytes: if on { stride } else { 0 },
             ..common::options()
         };
         let mut db = Db::create(&d, opts).unwrap();
@@ -7489,16 +7077,8 @@ fn the_wal_drops_its_synced_frames_from_the_page_cache() {
         let below = len - stride - 4096;
         let cached = cached_pages(&wal, 0, below);
         let tail = cached_pages(&wal, len - 1, 1);
-        if on {
-            assert_eq!(cached, 0, "{cached} synced pages left cached");
-        } else {
-            assert_eq!(
-                cached,
-                below.div_ceil(4096),
-                "pages dropped without the option"
-            );
-        }
-        assert_eq!(tail, 1, "on={on}: the tail's page dropped");
+        assert_eq!(cached, 0, "{cached} synced pages left cached");
+        assert_eq!(tail, 1, "the tail's page dropped");
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -9342,227 +8922,6 @@ fn an_ordered_load_goes_straight_into_segments() {
         let db = Db::open(&d, opts).unwrap();
         m.check(&db, "reopened after close");
     }
-}
-
-/// With `Options::direct_stream` a direct run's table holds the run's
-/// records themselves, laid out as the file takes them, and a commit
-/// writes the batch from the table and copies nothing. The two shapes must
-/// leave the same segment bytes and answer every read the same: forty
-/// thousand keys in batches of a thousand -- past a four-megabyte arena
-/// block, so a record and a value run across one -- with values empty, of
-/// one byte and of a few hundred; a handle reading mid-run beside staged
-/// writes; a smaller key that leaves the run with staged entries behind it
-/// and a second run after it; and the crash windows a dropped store
-/// leaves, recovered from the stream's markers as the copies' are.
-#[test]
-fn a_direct_run_streamed_from_its_table_is_the_run_the_copies_write() {
-    let key = |k: u32| format!("key-{k:06}");
-    let val = |k: u32| -> String {
-        match k % 5 {
-            0 => String::new(),
-            1 => "x".to_string(),
-            2 => "a".repeat(50),
-            3 => "c".repeat(200),
-            _ => "b".repeat(100),
-        }
-    };
-    let opts = |stream: bool| Options {
-        seal_bytes: 64 << 20,
-        partition_bytes: Some(1 << 20),
-        direct_stream: stream,
-        ..common::files(common::options())
-    };
-    let drive = |d: &std::path::Path, stream: bool| -> (Db, ScanModel) {
-        let mut db = Db::create(d, opts(stream)).unwrap();
-        let mut m = ScanModel::default();
-        for batch in 0..40u32 {
-            for k in batch * 1000..(batch + 1) * 1000 {
-                m.append(&mut db, &key(k), &val(k));
-            }
-            db.commit().unwrap();
-        }
-        m.check(&db, &format!("stream {stream}: forty batches"));
-        // Staged, uncommitted: the writer reads them, a handle does not.
-        for k in 40_000..40_300u32 {
-            m.append(&mut db, &key(k), &val(k));
-        }
-        assert_eq!(
-            read_vec(&db, key(40_100).as_bytes()),
-            vec![val(40_100).into_bytes()],
-            "stream {stream}: the writer reads a staged key"
-        );
-        let r = db.reader().unwrap();
-        assert!(
-            read_vec(&r, key(40_100).as_bytes()).is_empty(),
-            "stream {stream}: a handle reads nothing staged"
-        );
-        assert_eq!(
-            read_vec(&r, key(39_999).as_bytes()),
-            vec![val(39_999).into_bytes()],
-            "stream {stream}: a handle reads the last committed key"
-        );
-        drop(r);
-        // A smaller key leaves the run: the staged entries go with it to
-        // the hashed table and the WAL, and the stream is cut back to its
-        // last marker.
-        m.append(&mut db, "aaa", "left");
-        db.commit().unwrap();
-        m.check(&db, &format!("stream {stream}: the run left"));
-        // Keys above everything open a second run.
-        for k in 40_300..42_000u32 {
-            m.append(&mut db, &key(k), &val(k));
-        }
-        db.commit().unwrap();
-        m.check(&db, &format!("stream {stream}: a second run"));
-        db.flush().unwrap();
-        db.settle().unwrap();
-        m.flushed();
-        m.check(&db, &format!("stream {stream}: flushed"));
-        (db, m)
-    };
-    let da = dir("stream-copies");
-    let db_ = dir("stream-stream");
-    let (a, _) = drive(&da, false);
-    let (b, _) = drive(&db_, true);
-    drop(a);
-    drop(b);
-    // The segments the two left, byte for byte past the superblock region.
-    let segs = |d: &std::path::Path| -> Vec<(String, Vec<u8>)> {
-        let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(d)
-            .unwrap()
-            .map(|e| e.unwrap())
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".sup"))
-            .map(|e| {
-                (
-                    e.file_name().to_string_lossy().into_owned(),
-                    std::fs::read(e.path()).unwrap(),
-                )
-            })
-            .collect();
-        v.sort();
-        v
-    };
-    let (sa, sb) = (segs(&da), segs(&db_));
-    assert!(!sa.is_empty(), "the stores left segments");
-    assert_eq!(
-        sa.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
-        sb.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
-        "the same segments by name"
-    );
-    for ((n, x), (_, y)) in sa.iter().zip(&sb) {
-        assert_eq!(x.len(), y.len(), "{n}: the same length");
-        let first = x[4096..].iter().zip(&y[4096..]).position(|(p, q)| p != q);
-        assert!(
-            first.is_none(),
-            "{n}: the stream wrote different bytes, first at {:?}",
-            first.map(|i| i + 4096)
-        );
-    }
-    // The crash windows, on a streamed run: a batch after the last marker
-    // is lost whole, and a marker torn in half loses its batch.
-    let load = |d: &std::path::Path| -> (Db, ScanModel) {
-        let mut db = Db::create(d, opts(true)).unwrap();
-        let mut m = ScanModel::default();
-        for batch in 0..3u32 {
-            for k in batch * 100..(batch + 1) * 100 {
-                m.append(&mut db, &key(k), &val(k));
-            }
-            db.commit().unwrap();
-        }
-        (db, m)
-    };
-    let tmp_of = |d: &std::path::Path| d.join("direct-00000000.tmp");
-    {
-        let d = dir("stream-torn-tail");
-        let (db, m) = load(&d);
-        db.crash();
-        let tmp = tmp_of(&d);
-        assert!(tmp.exists(), "the open run's temp file");
-        let mut f = std::fs::OpenOptions::new().append(true).open(&tmp).unwrap();
-        std::io::Write::write_all(&mut f, &[0x2a; 777]).unwrap();
-        drop(f);
-        let db = Db::open(&d, opts(true)).unwrap();
-        assert!(!tmp.exists(), "recovered and removed");
-        m.check(
-            &db,
-            "stream: three batches, the garbage after the marker ignored",
-        );
-    }
-    {
-        let d = dir("stream-torn-marker");
-        let (db, mut m) = load(&d);
-        db.crash();
-        let tmp = tmp_of(&d);
-        let len = std::fs::metadata(&tmp).unwrap().len();
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&tmp)
-            .unwrap()
-            .set_len(len - 8)
-            .unwrap();
-        for k in 200..300u32 {
-            m.vals.remove(key(k).as_bytes());
-            m.touched.remove(key(k).as_bytes());
-        }
-        let db = Db::open(&d, opts(true)).unwrap();
-        m.check(&db, "stream: two batches, the third's marker torn");
-        for k in 200..300u32 {
-            assert!(
-                read_vec(&db, key(k).as_bytes()).is_empty(),
-                "key {k} lost whole"
-            );
-        }
-    }
-    // Buffered, no sync at the commits: every commit writes its batch to
-    // the file all the same, records and marker, from the stream's arena
-    // as from the copies path's buffer, so the file a crash leaves is the
-    // copies path's byte for byte and holds every batch. The tail waited
-    // for a whole write piece once, in the table as in the buffer, and a
-    // crash left the whole pieces alone: up to a megabyte of acknowledged
-    // batches gone with the process.
-    let buffered = |d: &std::path::Path, stream: bool| {
-        let o = Options {
-            sync: supdb::SyncPolicy::EveryN(u32::MAX),
-            ..opts(stream)
-        };
-        let mut db = Db::create(d, o).unwrap();
-        let v = "b".repeat(100);
-        for batch in 0..12u32 {
-            for k in batch * 1000..(batch + 1) * 1000 {
-                // `append`: a `put` is a replace, which no run takes.
-                db.append(key(k).as_bytes(), v.as_bytes());
-            }
-            db.commit().unwrap();
-        }
-        db.crash();
-    };
-    let (dc, ds) = (dir("stream-buffered-copies"), dir("stream-buffered-stream"));
-    buffered(&dc, false);
-    buffered(&ds, true);
-    let (fc, fs) = (
-        std::fs::read(tmp_of(&dc)).unwrap(),
-        std::fs::read(tmp_of(&ds)).unwrap(),
-    );
-    assert!(
-        fc.len() > 12_000 * 100,
-        "every batch is on the file: {} bytes",
-        fc.len()
-    );
-    assert_eq!(
-        fc.len(),
-        fs.len(),
-        "the crash-left files are the same length"
-    );
-    assert!(fc == fs, "the crash-left files of the two shapes differ");
-    let recovered = |d: &std::path::Path, stream: bool| -> usize {
-        let db = Db::open(d, opts(stream)).unwrap();
-        (0..12_000u32)
-            .filter(|k| !read_vec(&db, key(*k).as_bytes()).is_empty())
-            .count()
-    };
-    let (rc, rs) = (recovered(&dc, false), recovered(&ds, true));
-    assert_eq!(rc, rs, "the same keys recovered from the two shapes");
-    assert_eq!(rc, 12_000, "every batch committed is recovered");
 }
 
 /// A direct segment's crash windows, emulated on the file a dropped store
@@ -18919,107 +18278,6 @@ fn a_store_from_before_the_pending_flags_opens_with_both_slots_rewritten() {
     );
 }
 
-/// With `Options::direct_derive_keys` a streamed run's writer keeps no copy
-/// of its keys: the close composes the key section, the ordered index and
-/// the landing's Bloom from the table, whose stream holds every record and
-/// whose entries hold every key. The two shapes must leave the same bytes
-/// -- every segment past the superblock region and every ordered index
-/// whole -- and answer every read the same, over forty thousand keys in
-/// batches of a thousand, past a four-megabyte arena block so a record
-/// straddles one and its offset is found from the record before it, with
-/// values empty, of one byte and of a few hundred, a run left by a smaller
-/// key and a second run after it.
-#[test]
-fn a_run_whose_keys_the_table_keeps_leaves_the_segment_the_copies_leave() {
-    let key = |k: u32| format!("key-{k:06}");
-    let val = |k: u32| -> String {
-        match k % 5 {
-            0 => String::new(),
-            1 => "x".to_string(),
-            2 => "a".repeat(50),
-            3 => "c".repeat(200),
-            _ => "b".repeat(100),
-        }
-    };
-    let opts = |derive: bool, in_stream: bool| Options {
-        seal_bytes: 64 << 20,
-        partition_bytes: Some(1 << 20),
-        direct_derive_keys: derive,
-        direct_keys_in_stream: in_stream,
-        ..common::files(common::options())
-    };
-    let drive = |d: &std::path::Path, derive: bool, in_stream: bool| {
-        let mut db = Db::create(d, opts(derive, in_stream)).unwrap();
-        let mut m = ScanModel::default();
-        for batch in 0..40u32 {
-            for k in batch * 1000..(batch + 1) * 1000 {
-                m.append(&mut db, &key(k), &val(k));
-            }
-            db.commit().unwrap();
-        }
-        m.check(&db, &format!("derive {derive}: forty batches"));
-        m.append(&mut db, "aaa", "left");
-        db.commit().unwrap();
-        m.check(&db, &format!("derive {derive}: the run left"));
-        for k in 40_300..42_000u32 {
-            m.append(&mut db, &key(k), &val(k));
-        }
-        db.commit().unwrap();
-        m.check(&db, &format!("derive {derive}: a second run"));
-        db.flush().unwrap();
-        db.settle().unwrap();
-        m.flushed();
-        m.check(&db, &format!("derive {derive}: flushed"));
-        drop(db);
-        let db = Db::open(d, opts(derive, in_stream)).unwrap();
-        m.check(&db, &format!("derive {derive}: reopened"));
-    };
-    let da = dir("derive-copies");
-    let db_ = dir("derive-table");
-    let dc = dir("derive-table-keys-in-stream");
-    drive(&da, false, false);
-    drive(&db_, true, false);
-    drive(&dc, true, true);
-    let files = |d: &std::path::Path, suffix: &str| -> Vec<(String, Vec<u8>)> {
-        let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(d)
-            .unwrap()
-            .map(|e| e.unwrap())
-            .filter(|e| e.file_name().to_string_lossy().ends_with(suffix))
-            .map(|e| {
-                (
-                    e.file_name().to_string_lossy().into_owned(),
-                    std::fs::read(e.path()).unwrap(),
-                )
-            })
-            .collect();
-        v.sort();
-        v
-    };
-    for (suffix, skip, other) in [
-        (".sup", 4096usize, &db_),
-        (".oidx", 0, &db_),
-        (".sup", 4096, &dc),
-        (".oidx", 0, &dc),
-    ] {
-        let (sa, sb) = (files(&da, suffix), files(other, suffix));
-        assert!(!sa.is_empty(), "the stores left {suffix} files");
-        assert_eq!(
-            sa.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
-            sb.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
-            "the same {suffix} files by name"
-        );
-        for ((n, x), (_, y)) in sa.iter().zip(&sb) {
-            assert_eq!(x.len(), y.len(), "{n}: the same length");
-            let first = x[skip..].iter().zip(&y[skip..]).position(|(p, q)| p != q);
-            assert!(
-                first.is_none(),
-                "{n}: the derived keys wrote different bytes, first at {:?}",
-                first.map(|i| i + skip)
-            );
-        }
-    }
-}
-
 /// The records' sync a close issues on the writer's thread while the
 /// seal thread composes the trailer (`Options::close_presync`) reports
 /// its failure as the flush's answer. The first version discarded the
@@ -19077,9 +18335,8 @@ fn a_failed_presync_is_the_flushs_answer() {
     assert_eq!(read_vec(&db, b"k9999"), vec![b"z".to_vec()]);
 }
 
-/// A direct run's lean append (`Options::direct_lean_append`) and its close
-/// on the writer (`Options::close_readable_inline`) write the files the walk
-/// and the seal thread wrote, byte for byte but the second each segment was
+/// A direct run's close on the writer (`Options::close_readable_inline`)
+/// writes the files the seal thread wrote, byte for byte but the second each segment was
 /// finished in: keys of every length either side of the records' four-byte
 /// pad, values empty, short, of every length either side of it, and over
 /// the sixty-four kilobytes a slim entry holds, so fat entries among slim
@@ -19104,15 +18361,14 @@ fn the_lean_direct_run_writes_the_walks_bytes() {
         supdb::SyncPolicy::Always,
         supdb::SyncPolicy::EveryN(u32::MAX),
     ] {
-        let shapes = [(true, true), (false, true), (true, false), (false, false)];
+        let shapes = [true, false];
         let mut files: Vec<Vec<(String, Vec<u8>)>> = Vec::new();
-        for (lean, inline) in shapes {
-            let d = dir(&format!("leanbytes-{sync:?}-{lean}-{inline}"));
+        for inline in shapes {
+            let d = dir(&format!("leanbytes-{sync:?}-{inline}"));
             // Every value inline, so every key is the one run's, the
             // sixty-four-kilobyte ones among them.
             let opts = Options {
                 sync,
-                direct_lean_append: lean,
                 close_readable_inline: inline,
                 inline_bytes: 128 << 10,
                 ..common::options()
@@ -19126,20 +18382,16 @@ fn the_lean_direct_run_writes_the_walks_bytes() {
                     c += 1;
                     assert!(
                         db.runs_unsynced().0.is_some(),
-                        "lean {lean} inline {inline}: key {i} in the one run"
+                        "inline {inline}: key {i} in the one run"
                     );
                 }
             }
             db.commit().unwrap();
             db.flush().unwrap();
             db.settle().unwrap();
-            assert_eq!(db.segments(), 1, "lean {lean} inline {inline}");
+            assert_eq!(db.segments(), 1, "inline {inline}");
             for (k, v) in &keys {
-                assert_eq!(
-                    read_vec(&db, k),
-                    vec![v.clone()],
-                    "lean {lean} inline {inline}"
-                );
+                assert_eq!(read_vec(&db, k), vec![v.clone()], "inline {inline}");
             }
             drop(db);
             let mut f: Vec<(String, Vec<u8>)> = std::fs::read_dir(&d)
@@ -19274,14 +18526,6 @@ fn a_seal_named_the_first_partition_ahead_composes_no_bloom() {
                 "seal-thread",
                 Options {
                     close_readable_inline: false,
-                    ..common::options()
-                },
-                1,
-            ),
-            (
-                "key-copies",
-                Options {
-                    direct_derive_keys: false,
                     ..common::options()
                 },
                 1,

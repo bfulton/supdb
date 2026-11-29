@@ -392,11 +392,8 @@ that seals nothing is all of them; of an ordered load none, a run's
 records going to the run's own file at each commit under every policy.
 
 `supdb-held1m` and `supdb-held8m` pin the bytes the held log spills at
-(`Options::wal_hold_bytes`) where the arm takes the engine's, and
-`supdb-heldmarch` has the held log leave the bytes it dropped where they
-lay whenever much is held behind them, so its frames go on into fresh
-pages where the default's write over the dropped ones
-(`Options::wal_hold_reuses`); all three are in no roster.
+(`Options::wal_hold_bytes`) where the arm takes the engine's; both are in
+no roster.
 
 The store is not a crate. `scripts/faster.sh` fetches its sources at the
 commit `vendor/faster/PIN` names and installs the libraries they link, and
@@ -855,10 +852,6 @@ or more converted (`Options::forms_convert_from`), and
 `DENSEFROM`, with the reads a form takes first from `CONVREADS` and the
 walk's crossing from `CONVWALK` (`Options::forms_convert_reads`,
 `forms_convert_at_walk`);
-`supdb-walaheadbeside` writes the log's pre-write on a helper once the
-buying commit has synced, where the default writes it ahead of the
-commit's frames on the writer's path (`Options::wal_ahead_beside`,
-refuted);
 `supdb-zhotfillquiet` is `supdb` with
 the hot-raw fill's quiet looks taking the growth share into their room
 (`Options::zpages_hot_fill_quiet`);

@@ -506,15 +506,15 @@ step_K() {
 same_as_head K
 # K. A step of every key in a helper of its own, on no line, in the
 # ordered load's append to its run, the one step of every key a run's
-# lean commit leaves (`Options::direct_lean_append`): a probe with no
-# toggle holds every function of the engine, and a new one most of all.
+# lean commit leaves: a probe with no toggle holds every function of the
+# engine, and a new one most of all.
 copy "$R/h"
 edit "$R/h/src/db.rs" \
-    '                if self.opts.direct_lean_append {
-                    mem.append_ordered(key, value);' \
-    '                if self.opts.direct_lean_append {
-                    cost_red_step(key.len());
-                    mem.append_ordered(key, value);'
+    '                let mem = self.mem();
+                mem.append_ordered(key, value);' \
+    '                let mem = self.mem();
+                cost_red_step(key.len());
+                mem.append_ordered(key, value);'
 printf '\n/// cost-red step K: a step of every key, out of line.\n#[inline(never)]\nfn cost_red_step(i: usize) {\n    std::hint::black_box(i);\n}\n' >>"$R/h/src/db.rs"
 st=$(job "$R/h" K load_durable)
 if anchored; then echo "cost-red: K's edits apply"; rm -rf "$R/h"; return 0; fi

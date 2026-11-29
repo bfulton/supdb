@@ -2281,7 +2281,9 @@ pub struct Options {
     /// file's sequence into the next, refuses a gap where
     /// the file before was synced when the next began, and ends the log
     /// at one where it was not. A closed file retires at the landing of
-    /// the next seal, which covers every record in it.
+    /// the next seal, which covers every record in it. A seam for the
+    /// tests that build a retired log file.
+    #[doc(hidden)]
     pub seal_rotates_wal: bool,
     /// EXPERIMENT: a commit under the seal threshold seals anyway when no
     /// seal is writing a table -- the frozen list empty and no table
@@ -2354,23 +2356,10 @@ pub struct Options {
     /// and LMDB's commit is an overwrite. The write mixes' commits are where
     /// it pays, and the loads, whose commits are few and large, are where it
     /// was first priced and read a tie (`docs/engine.md`, the open items).
-    /// Off is the log grown by its appends and a retired file removed,
-    /// `supdb-walappend`.
+    /// Off is the log grown by its appends and a retired file removed: a
+    /// seam for the tests that build a log that is not recycled.
+    #[doc(hidden)]
     pub recycle_wal: bool,
-    /// Under `recycle_wal`, a pre-written or recycled WAL's pages dropped
-    /// from the page cache once written, and every write into it padded in
-    /// zeros to its last page's end: a recycled file is overwritten in
-    /// place, and a commit's last page, written in part into a page the
-    /// cache does not hold, is read from the device first, on the commit's
-    /// path; padded, every page a write lands in is written whole but the
-    /// tail page, which the write before left in the cache, and the device
-    /// writes those pages whole either way. Kept resident instead, the pair
-    /// the store pre-writes, the live file and its spare, was 64 MiB of page
-    /// cache the store's reads could not use under a bound, and a window of
-    /// it kept ahead by `POSIX_FADV_WILLNEED` read each recycled file back
-    /// from the device, which the burst of syncing commits beside it paid
-    /// for. Off keeps the whole file resident, the shape first priced.
-    pub wal_recycle_pads: bool,
     /// Under `recycle_wal`, where every commit syncs
     /// (`SyncPolicy::Always`), how far past a commit's end a file not yet
     /// written through is pre-written at once, and never further than
@@ -2385,62 +2374,6 @@ pub struct Options {
     /// little it holds. Under any other policy only the retired files are
     /// recycled, whose blocks their last life wrote.
     pub wal_ahead_bytes: usize,
-    /// The log is pre-written ahead only of a run of small commits, and
-    /// only once the run has written as much as the pre-write is long. A
-    /// mebibyte of zeros costs this device what a mebibyte of frames
-    /// does, written and flushed, and a quarter to a half of a
-    /// millisecond besides, and buys each commit that lands in it an
-    /// fdatasync with no journal commit behind it: up to two fifths of
-    /// the syncs' time where a mebibyte holds sixty commits, and less
-    /// than nothing where it holds eight, whose appends sync for less
-    /// than the same bytes laid over page-sized zeros
-    /// (`WAL_AHEAD_COMMIT`). So a commit over `WAL_AHEAD_COMMIT` appends,
-    /// pre-writes nothing and ends the run; a commit within it counts
-    /// toward the run, and where it does not fit what is pre-written --
-    /// it grows the file, and pays the journal commit either way -- it
-    /// pre-writes `wal_ahead_bytes` past its end once the run's commits
-    /// have written that much themselves. A run that long has paid in
-    /// journal commits about twice what the zeros cost, and is the
-    /// evidence that there is a run to buy them for: a store of a few
-    /// dozen commits never pays for a megabyte it will not write into,
-    /// and a pass of a few commits never reads the purchase. A run goes
-    /// on across a rotation into a file with nothing pre-written.
-    ///
-    /// Off is the shape first shipped, the whole of `wal_ahead_bytes`
-    /// past every commit that comes within half of it of the pre-written
-    /// end, whatever the commit's size and from a file's first: a
-    /// mebibyte of zeros written and flushed by whichever commit came
-    /// first, three milliseconds of it, and two megabytes of log written
-    /// for every one a load or a burst appends. At ten thousand keys the
-    /// suite's ycsb-B, one commit in a pass of a millisecond and a half,
-    /// read 0.32-0.40x of the log grown by its appends in every pair,
-    /// the shuffled load 0.73-0.83x and the full rewrite's burst
-    /// 0.76-0.86x, and the load still 0.91x at three hundred thousand --
-    /// a window priced on the write mixes at three and ten million keys
-    /// and never on the smallest write set, nor on the commits of a
-    /// thousand writes (`CLAUDE.md`). `supdb-walaheadflat` is that shape.
-    #[doc(hidden)]
-    pub wal_ahead_small_runs: bool,
-    /// The log's pre-write made beside the commit that buys it, on a
-    /// helper thread, and not ahead of the commit's frames on the writer's
-    /// path (`wal_ahead_bytes`): the commit appends its frames and syncs
-    /// them, and only then is the reach handed to a helper, which writes it
-    /// in zeros and syncs them. The log's next write joins the helper
-    /// before it writes, so the two never write the file at once and the
-    /// reach counts as pre-written only once its zeros are synced; an
-    /// error the helper's sync met is that write's, since the helper's
-    /// handle shares the file's description and the error is reported
-    /// once to it. Refuted, and off: the helper's zeros and its own
-    /// fdatasync take about three milliseconds a mebibyte here, a write
-    /// mix commits every few hundred microseconds, and the next commit
-    /// waits out the whole of it at the join, where inline the zeros ride
-    /// the buying commit's one flush -- the writer's wait for the reaches
-    /// read 18 ms against 3 at a hundred thousand keys and 3.2 against 0.55
-    /// at thirty, the same reaches bought in both, in both orders
-    /// (`docs/engine.md`, the log's pre-write). `supdb-walaheadbeside` is
-    /// the arm.
-    #[doc(hidden)]
-    pub wal_ahead_beside: bool,
     /// PROTOTYPE, on by default: keep merged copies of the partition
     /// blocks that scans read over unsealed keys, so a scan over them
     /// walks one sorted copy instead of merging. `false` is the merge on
@@ -3506,29 +3439,6 @@ pub struct Options {
     /// a drain behind its slot.
     #[doc(hidden)]
     pub drain_syncs_beside: bool,
-    /// A direct run's writer path without the work its records need no
-    /// longer: an ordered table's append takes no memtable hash for a key
-    /// whose entry is a slim word, which carries none -- the hash is
-    /// taken only for the fat entry that does -- and the commit accounts
-    /// for its batch's records in the segment writer in one call
-    /// (`SegmentWriter::put_encoded_run`), from the batch's first and last
-    /// entries and the stream's own byte counts, where it walked every
-    /// entry, rebuilt its record's shape and handed each key over for an
-    /// order check and a copy the table had made already. The file is the
-    /// same byte for byte: what the writer counts of a batch is the sum
-    /// of what it counted of each record, held to it entry by entry in a
-    /// checked build. And a record's pads are laid by one word each
-    /// (`flatindex::record_into_lean`), where a fill of each pad was a
-    /// call into the C library whatever its length, two a record of the
-    /// suite's shape with no pad at all. The commits' path counted 930
-    /// instructions a record at ten thousand keys and counts 496, the
-    /// writer's CPU over the commits a quarter lower, and the ordered load
-    /// reads 1.04-1.14x of the walk in both orders at ten and three
-    /// hundred thousand keys, buffered and durable, but for one sitting of
-    /// the durable load at ten thousand, level. On; off,
-    /// `supdb-directfull` and `supdb-ingestdirectfull`, the walk.
-    #[doc(hidden)]
-    pub direct_lean_append: bool,
     /// A drain's close of a direct run whose every commit is synced runs
     /// on the writer up to the segment being readable -- the trailer, the
     /// ordered index, the link, the readable signal -- with the seal's
@@ -3748,115 +3658,6 @@ pub struct Options {
     /// On, the fsync, kept for pricing as `supdb-oidxsync` and
     /// `supdb-ingestoidxsync`.
     pub ord_durable: bool,
-    /// EXPERIMENT: whether an ordered table -- the memtable a direct run
-    /// keeps for the reads a run in progress serves -- holds its committed
-    /// values as references into the run's own segment, read through a
-    /// mapping of it, rather than as copies. The direct run writes every
-    /// record to its segment at the commit already, and the copy was the
-    /// table's value arena: a third of the writer's fresh pages over a
-    /// load of three hundred thousand keys, the first touch of each a
-    /// fault the host prices. A value stays a copy, in one of two staging
-    /// arenas, until the writer's buffer has carried its record to the
-    /// file, and an arena is reused once no head names a chunk in it and
-    /// the readers pinned before have gone. Measured, it takes two fifths
-    /// of the writer's faults and a twentieth of its CPU over that load
-    /// and moves the load 4% in twelve pairs, short of significance and of
-    /// the tenth it was to move; the entries, the keys and the staging copy
-    /// are the rest of the table's cost, and at ten thousand keys the
-    /// mapping's pages cost what the copy's did, the commits 7% slower
-    /// with more faults in twelve pairs of the load's phases. Off, the
-    /// default, the copies; on, the arm `supdb-refvals` and
-    /// `supdb-ingestrefvals`.
-    pub direct_table_refs: bool,
-    /// Whether a direct run's commit writes each entry's record in one
-    /// call (`SegmentWriter::put_one`), the value streamed from the
-    /// table's arena into the batch, rather than through `begin`, `value`
-    /// and `end`, which stage the value, encode the run and build the
-    /// record in three buffers of their own before the batch: three
-    /// copies of every value an ordered load wrote, of six between the
-    /// caller's slice and the file. The bytes written are the same. Off,
-    /// the three calls, kept for pricing as `supdb-recordsteps` and
-    /// `supdb-ingestrecordsteps`.
-    pub direct_put_one: bool,
-    /// A direct run's table lays its values out as the segment's records,
-    /// in the file's own layout, so a commit writes the batch to the file
-    /// from the table's arena and copies nothing: the record is encoded
-    /// once, at the append, where the table copied the value in and the
-    /// commit encoded the record into the batch and the piece buffer
-    /// before the kernel's copy. The stream reaches the file as the buffer
-    /// path's pieces did -- a whole write piece at a time, one `writev`
-    /// each whatever arena blocks it spans, and the tail with the index
-    /// at the close -- because the kernel sizes the page cache's folios by
-    /// the write that makes them and every read over the segment trailed
-    /// while the stream's writes were a commit's batch at the offset it
-    /// fell on, over a file byte for byte the same. A reader of the run
-    /// reads the value inside its record. The buffered ordered load's
-    /// commits read a fifth lower by their phase column at ten thousand
-    /// keys with the writer's faults down by the staged copy's pages, and
-    /// the load 1.06-1.12x in five sittings, four at p < .05; every read,
-    /// scan and mix cell level once the folios matched. Off, the copies,
-    /// kept as the arm `supdb-copyvals` and `supdb-ingestcopyvals`. Not
-    /// with `direct_table_refs`, which is another shape of the same table.
-    pub direct_stream: bool,
-    /// A streamed direct run's segment writer keeps no copy of the keys:
-    /// the table's record stream holds every key with its record and the
-    /// table its entries, so the close composes the key section, the
-    /// ordered index and the landing's Bloom from the table, in one pass
-    /// over keys it reads in place. What the copies cost was sixty-four
-    /// bytes of fresh memory a key -- the writer's key, span, offset and
-    /// hash and the index builder's key and start -- a quarter of the
-    /// first-touched pages of an ordered load, each priced by the host
-    /// (`docs/engine.md`, the pages a load touches). Off, the copies, as
-    /// the arm `supdb-keycopies` and `supdb-ingestkeycopies`. Nothing
-    /// without `direct_stream`, whose records the offsets are read from.
-    pub direct_derive_keys: bool,
-    /// A streamed direct run's record stream runs in a ring: its arena's
-    /// blocks are a megabyte, the writer's piece, and a block the file
-    /// holds whole is given up at the commit that wrote it, under the
-    /// readers' epoch, and its pages taken again for the next block once
-    /// every reader pinned when it went has left; a record in a block
-    /// given up is read through the run's mapping, as a reference-holding
-    /// table reads every committed record. A load of three hundred thousand
-    /// keys first-touched thirteen thousand pages of anonymous memory, two
-    /// thirds of them the stream's thirty-five megabytes, and each first
-    /// touch costs this host from a fraction of a microsecond to tens of
-    /// them by the sitting (`docs/engine.md`, the pages a load touches);
-    /// the ring holds a few megabytes whatever the run grows to. Off, the
-    /// stream kept whole in blocks of four megabytes, the arm
-    /// `supdb-norecycle` and `supdb-ingestnorecycle`. Nothing without
-    /// `direct_stream`. A run addresses four gigabytes of stream under it.
-    pub direct_recycle: bool,
-    /// A streamed direct run's table keeps no copy of its keys: each entry
-    /// names the key where its record holds it, in the stream, and the
-    /// lookups, the scan snapshot and the close read it there -- through
-    /// the arena while the block is live and through the run's mapping
-    /// once the block is recycled. The copy was sixteen bytes a key of
-    /// fresh memory, a quarter of what a load first-touched after the
-    /// stream ran in a ring. A key that would run across two of the
-    /// arena's blocks, one in a megabyte, is copied as before and read
-    /// from the copy, as is every key past two gigabytes of one run. Off,
-    /// the copies, the arm `supdb-keysarena` and `supdb-ingestkeysarena`.
-    /// Nothing without `direct_stream`.
-    pub direct_keys_in_stream: bool,
-    /// An ordered table's write log is the range of its entries
-    /// (`MemTable::log_len`, `log_at`): every write to one makes a new
-    /// entry, each above the last, so write `i` is entry `i`, and the
-    /// log a hash table keeps -- a word a write, a fresh page every
-    /// thousand -- says nothing the entry count does not. Off, the arm
-    /// `supdb-ordlog` and `supdb-ingestordlog`: the ordered table keeps
-    /// the log as a hash table does.
-    pub direct_log_range: bool,
-    /// An ordered table's entry is one word (`MemTable::slim`): the record's
-    /// offset in the stream, the key's length and the value's, from which
-    /// the key's place and the head are arithmetic and the key and value
-    /// are read in the record, where a lookup reads them anyway. The
-    /// twenty-four byte entry stays for a record that straddles a block of
-    /// the stream, a key copied past the bias or a value over sixty-four
-    /// kilobytes, behind a flag bit in the word. A load first-touches each
-    /// entry once, and the entries were half of a load's fresh pages at
-    /// three hundred thousand keys. Off, the arm `supdb-fatentries` and
-    /// `supdb-ingestfatentries`: every entry twenty-four bytes.
-    pub direct_slim_entries: bool,
     /// Bytes the mapping of a direct run's segment starts with; zero, the
     /// default, twice `seal_bytes`. The mapping grows when the run's file
     /// outgrows it. For a test of the growth.
@@ -4092,20 +3893,6 @@ pub struct Options {
     /// `forms_to_fit` or a bound budget; `supdb-nofitshort` is that shape,
     /// and `supdb-nozpagesnofitshort` beside `supdb-nozpages`.
     pub forms_fit_when_short: bool,
-    /// The WAL's frames dropped from the page cache once a sync has
-    /// covered them, this many bytes at a time (0: never). A
-    /// frame is read again only by a replay at the open, and a synced
-    /// page is clean, so the drop costs no write; under a bound the log's
-    /// pages are page cache the store's reads cannot use, 99-102 MiB of
-    /// it beside a form 0-64 MiB short of whole in E at ten million keys
-    /// under 1.25 GiB. The page that holds the log's tail is never
-    /// dropped, since the next append writes into it and a partial page
-    /// the cache no longer holds is read back first. A drop costs about
-    /// 0.13 ms a megabyte of log. Under 1.25 GiB at ten million keys it
-    /// took E's major faults to none and E 1.53x and 1.22x in two
-    /// sittings, with the write mixes' commits 2-3% slower in both
-    /// (`docs/engine.md`). Off is `supdb-walkeep`.
-    pub wal_drop_bytes: usize,
     /// Under `SyncPolicy::Explicit`, the most bytes of committed frames
     /// the log keeps in the process before it writes them to its file,
     /// unsynced: the bound on the memory a store that never calls `sync`
@@ -4115,24 +3902,6 @@ pub struct Options {
     /// up with its writes reaches the cap in a burst alone. Nothing under
     /// the other policies.
     pub wal_hold_bytes: usize,
-    /// A holding log closes the gap its dropped batches leave whenever the
-    /// gap is at least as large as what it still holds behind it, and the
-    /// commits after write over pages already touched (`Wal::drop_covered`,
-    /// `SyncPolicy::Explicit`). Off, it closes the gap only where less
-    /// than `HOLD_COMPACT` is held behind it, and otherwise leaves the
-    /// dropped bytes where they lay until the buffer empties, so new
-    /// frames go on into the buffer's untouched reservation. A seal's
-    /// landing leaves held behind it what was committed while the seal
-    /// ran, which at a hundred thousand keys and up is more than that,
-    /// and the buffer went through fresh pages for the whole of a run: a
-    /// page every two dozen updates of the suite's, half of the held
-    /// arm's writer faults in the write mixes, and half of an update's
-    /// time, the kernel's fault path, by samples of the update phase
-    /// (`docs/engine.md`, a log held in the process). Moving a byte costs
-    /// a tenth of a nanosecond, a fresh page's byte here four tenths, and
-    /// a frame is moved about once in its life, since a seal's landing
-    /// comes about once a frame's. Off: `supdb-heldmarch`.
-    pub wal_hold_reuses: bool,
     /// Under `SyncPolicy::Explicit`, whether a commit builds the frames the
     /// log holds. Off, it builds none: the records take their sequence
     /// numbers as they would, a `sync` is a `flush`, and what no drain has
@@ -5008,10 +4777,7 @@ impl Default for Options {
             seal_rotates_wal: false,
             seal_idle: false,
             recycle_wal: true,
-            wal_recycle_pads: true,
             wal_ahead_bytes: 1 << 20,
-            wal_ahead_small_runs: true,
-            wal_ahead_beside: false,
             read_advice: ReadAdvice::default(),
             scan_readahead_bytes: 256 << 10,
             scan_block_cache: true,
@@ -5078,7 +4844,6 @@ impl Default for Options {
             manifest_pending: false,
             drain_answers_readable: true,
             drain_syncs_beside: true,
-            direct_lean_append: true,
             close_readable_inline: true,
             run_spare: true,
             seal_snapshot_far: false,
@@ -5091,14 +4856,6 @@ impl Default for Options {
             bounds_by_heads: true,
             land_bounds_read: true,
             ord_durable: false,
-            direct_table_refs: false,
-            direct_put_one: true,
-            direct_stream: true,
-            direct_derive_keys: true,
-            direct_recycle: true,
-            direct_keys_in_stream: true,
-            direct_log_range: true,
-            direct_slim_entries: true,
             direct_map_bytes: 0,
             forms_settle_recent_pct: 0,
             forms_settle_far: false,
@@ -5109,9 +4866,7 @@ impl Default for Options {
             forms_fit_sweep: true,
             forms_trim_bytes: 32 << 20,
             forms_fit_when_short: true,
-            wal_drop_bytes: 1 << 20,
             wal_hold_bytes: 64 << 20,
-            wal_hold_reuses: true,
             held_frames: true,
             zpages_ahead_builders: 2,
             zpages_cover_resident: true,
@@ -5240,9 +4995,6 @@ struct Wal {
     /// them out (`Options::wal_hold_bytes`); none under a policy that
     /// writes every commit.
     hold: Option<usize>,
-    /// Whether a drop closes its gap whenever the gap is the larger
-    /// (`Options::wal_hold_reuses`).
-    hold_reuses: bool,
     /// Whether the log builds no frames (`Options::held_frames` off): a
     /// record and a commit take their sequence numbers and write nothing.
     frameless: bool,
@@ -5276,7 +5028,7 @@ struct Wal {
     /// loose before the file's first frame rewrites nothing.
     after_run: bool,
     /// How far from the file's start its pages have been dropped from
-    /// the page cache (`Options::wal_drop_bytes`), a page boundary.
+    /// the page cache (`WAL_DROP_BYTES`), a page boundary.
     dropped: u64,
     /// The file's header length: `WAL_MAGIC`'s, or under a cipher that and
     /// the file's wrapped key.
@@ -5310,23 +5062,10 @@ struct Wal {
     /// the length the pre-write stops at (`Options::wal_ahead_bytes`);
     /// zero for none.
     ahead: u64,
-    /// Whether only a run of small writes pre-writes, once it has written
-    /// `ahead` itself (`Options::wal_ahead_small_runs`), and what the run
-    /// in progress has written; without it every write that comes within
-    /// half of `ahead` of `extent` pre-writes.
-    ahead_runs: bool,
+    /// What the run of small writes in progress has written: only a run
+    /// of small writes pre-writes, once it has written `ahead` itself.
     ahead_run: u64,
     cap: u64,
-    /// The pre-write made on a helper after the commit's sync
-    /// (`Options::wal_ahead_beside`): the reach a write found due, handed
-    /// to the helper at the sync after it, and the helper in flight, which
-    /// answers the end it pre-wrote and is joined before the file is
-    /// written or synced again.
-    beside: bool,
-    zero_due: Option<(u64, u64)>,
-    zeroing: Option<std::thread::JoinHandle<std::io::Result<u64>>>,
-    /// A test's failure for the next helper (`Db::fail_next_wal_zeroing`).
-    zero_fail: bool,
     /// The pre-writes this file made, and the time the writer spent on
     /// them: writing the zeros inline, or waiting at a join beside.
     ahead_writes: u64,
@@ -5338,7 +5077,7 @@ struct Wal {
 /// syncs every commit (`Options::wal_ahead_bytes`); none otherwise. The
 /// stop is a pre-write's reach past the rotation's size, since the commit
 /// that crosses it writes its batch before the log rotates.
-fn wal_ahead(opts: &Options) -> Option<(u64, bool, u64)> {
+fn wal_ahead(opts: &Options) -> Option<(u64, u64)> {
     if !opts.recycle_wal || opts.wal_ahead_bytes == 0 || !matches!(opts.sync, SyncPolicy::Always) {
         return None;
     }
@@ -5347,12 +5086,15 @@ fn wal_ahead(opts: &Options) -> Option<(u64, bool, u64)> {
     let ahead = (opts.wal_ahead_bytes as u64)
         .min(opts.seal_bytes as u64)
         .max(zselect::PAGE);
-    Some((
-        ahead,
-        opts.wal_ahead_small_runs,
-        opts.seal_bytes as u64 + ahead,
-    ))
+    Some((ahead, opts.seal_bytes as u64 + ahead))
 }
+
+/// The WAL's frames a sync has covered dropped from the page cache this
+/// many bytes at a time (`Wal::drop_synced`). A frame is read again only
+/// by a replay at the open, and a synced page is clean, so the drop costs
+/// no write; under a bound the log's pages are page cache the store's
+/// reads cannot use. A drop costs about 0.13 ms a megabyte of log.
+const WAL_DROP_BYTES: u64 = 1 << 20;
 
 /// The most a holding log reserves for its buffer at once, whatever its
 /// cap (`Wal::set_hold`), and the room past the cap for the batch that
@@ -5373,12 +5115,8 @@ const HOLD_COMPACT: usize = 64 << 10;
 /// the policy is to hold them (`SyncPolicy::Explicit`,
 /// `Options::wal_hold_bytes`); none under a policy that writes every
 /// commit.
-fn wal_hold(opts: &Options) -> Option<(usize, bool, bool)> {
-    matches!(opts.sync, SyncPolicy::Explicit).then_some((
-        opts.wal_hold_bytes,
-        opts.wal_hold_reuses,
-        opts.held_frames,
-    ))
+fn wal_hold(opts: &Options) -> Option<(usize, bool)> {
+    matches!(opts.sync, SyncPolicy::Explicit).then_some((opts.wal_hold_bytes, opts.held_frames))
 }
 
 /// The largest commit that pre-writes, and that counts toward a run
@@ -5679,12 +5417,7 @@ fn wal_record(pending: &mut Vec<u8>, seq: u64, kind: u8, key: &[u8], value: &[u8
     }
 }
 
-/// A helper still writing the reach joined at the file's close, since a
-/// closed file is a spare to recycle, and a helper still writing zeros into
-/// a recycled file would write them over its next life's frames
-/// (`Options::wal_ahead_beside`).
-///
-/// And what the log holds in the process goes to its file first
+/// What the log holds in the process goes to its file first
 /// (`SyncPolicy::Explicit`), unsynced: a store dropped without its close
 /// is left as a process that ended is under the policies that write every
 /// commit, its commits in the file and none of them promised. A store
@@ -5693,9 +5426,6 @@ fn wal_record(pending: &mut Vec<u8>, seq: u64, kind: u8, key: &[u8], value: &[u8
 impl Drop for Wal {
     fn drop(&mut self) {
         let _ = self.spill();
-        if let Some(h) = self.zeroing.take() {
-            let _ = h.join();
-        }
     }
 }
 
@@ -5714,7 +5444,6 @@ impl Wal {
             touched: 0,
             marks: std::collections::VecDeque::new(),
             hold: None,
-            hold_reuses: false,
             frameless: false,
             unframed_staged: false,
             held_dropped: 0,
@@ -5735,13 +5464,8 @@ impl Wal {
             extent: 0,
             pads: false,
             ahead: 0,
-            ahead_runs: false,
             ahead_run: 0,
             cap: 0,
-            beside: false,
-            zero_due: None,
-            zeroing: None,
-            zero_fail: false,
             ahead_writes: 0,
             ahead_wait_ns: 0,
         })
@@ -5805,7 +5529,7 @@ impl Wal {
     /// Under a cipher the zeros follow the sealed header, and read as a
     /// record of no bytes whose tag is zeroes, which the tag refuses
     /// (`vault::LogCipher::open_records`).
-    fn prefill(&mut self, bytes: u64, pads: bool) -> Result<()> {
+    fn prefill(&mut self, bytes: u64) -> Result<()> {
         let zeros = vec![0u8; 4096];
         let mut at = self.written;
         while at < bytes {
@@ -5816,8 +5540,8 @@ impl Wal {
         self.file.sync_all()?;
         self.file.seek(SeekFrom::Start(self.written))?;
         self.extent = bytes.max(self.written);
-        self.pads = pads;
-        if pads && self.extent > zselect::PAGE {
+        self.pads = true;
+        if self.extent > zselect::PAGE {
             self.file
                 .drop_range(zselect::PAGE, self.extent - zselect::PAGE);
         }
@@ -5839,7 +5563,7 @@ impl Wal {
     /// key wrapped for another file, which a store that recycles reads as
     /// a log with nothing in it (`replay`), as a plain log's old header
     /// reads.
-    fn recycle(spare: &Path, path: &Path, id: u64, kind: u8, pads: bool) -> Result<Wal> {
+    fn recycle(spare: &Path, path: &Path, id: u64, kind: u8) -> Result<Wal> {
         if let (Some(enc), head) = Wal::begin(path, id, kind)? {
             let mut file = vault::open_write(spare)?;
             file.seek(SeekFrom::Start(0))?;
@@ -5855,7 +5579,6 @@ impl Wal {
                 touched: 0,
                 marks: std::collections::VecDeque::new(),
                 hold: None,
-                hold_reuses: false,
                 frameless: false,
                 unframed_staged: false,
                 held_dropped: 0,
@@ -5876,13 +5599,8 @@ impl Wal {
                 extent: 0,
                 pads: false,
                 ahead: 0,
-                ahead_runs: false,
                 ahead_run: 0,
                 cap: 0,
-                beside: false,
-                zero_due: None,
-                zeroing: None,
-                zero_fail: false,
                 ahead_writes: 0,
                 ahead_wait_ns: 0,
             });
@@ -5902,7 +5620,6 @@ impl Wal {
             touched: 0,
             marks: std::collections::VecDeque::new(),
             hold: None,
-            hold_reuses: false,
             frameless: false,
             unframed_staged: false,
             held_dropped: 0,
@@ -5915,15 +5632,10 @@ impl Wal {
             after_run: kind == WAL_LOOSE_RUN,
             dropped: 0,
             extent,
-            pads,
+            pads: true,
             ahead: 0,
-            ahead_runs: false,
             ahead_run: 0,
             cap: 0,
-            beside: false,
-            zero_due: None,
-            zeroing: None,
-            zero_fail: false,
             ahead_writes: 0,
             ahead_wait_ns: 0,
             head: WAL_MAGIC.len() as u64,
@@ -5942,12 +5654,10 @@ impl Wal {
     /// once its run of small writes has written `ahead`
     /// (`Options::wal_ahead_small_runs`); without, whenever a write comes
     /// within half of `ahead` of what is pre-written.
-    fn set_ahead(&mut self, ahead: u64, runs: bool, cap: u64, pads: bool, beside: bool) {
+    fn set_ahead(&mut self, ahead: u64, cap: u64) {
         self.ahead = ahead;
-        self.ahead_runs = runs;
-        self.beside = beside;
         self.cap = cap;
-        self.pads = pads;
+        self.pads = true;
         self.extent = self.extent.max(self.written);
     }
 
@@ -6041,7 +5751,6 @@ impl Wal {
             touched: 0,
             marks: std::collections::VecDeque::new(),
             hold: None,
-            hold_reuses: false,
             frameless: false,
             unframed_staged: false,
             held_dropped: 0,
@@ -6062,13 +5771,8 @@ impl Wal {
             extent: 0,
             pads: false,
             ahead: 0,
-            ahead_runs: false,
             ahead_run: 0,
             cap: 0,
-            beside: false,
-            zero_due: None,
-            zeroing: None,
-            zero_fail: false,
             ahead_writes: 0,
             ahead_wait_ns: 0,
         })
@@ -6149,9 +5853,8 @@ impl Wal {
     /// buffer left to grow copied everything it held each time it
     /// doubled, fourteen megabytes inside one mix of the suite's, whose
     /// commits ran a third longer for it than with the log written.
-    fn set_hold(&mut self, cap: usize, reuses: bool, frames: bool) {
+    fn set_hold(&mut self, cap: usize, frames: bool) {
         self.hold = Some(cap);
-        self.hold_reuses = reuses;
         self.frameless = !frames;
         if frames {
             self.pending.reserve(cap.min(HOLD_RESERVE_MAX) + HOLD_ROOM);
@@ -6237,12 +5940,12 @@ impl Wal {
         self.held_from = cut;
         self.held_dropped += dropped as u64;
         // What is left behind the dropped batches goes to the buffer's
-        // head where it is little, or no more than the gap
-        // (`Options::wal_hold_reuses`), and the commits to come write over
+        // head where it is little, or no more than the gap, and the
+        // commits to come write over
         // pages already touched; where it is much, it stays, and the
         // dropped bytes with it (`HOLD_COMPACT`).
         let behind = self.pending.len() - cut;
-        if behind <= HOLD_COMPACT || (self.hold_reuses && behind <= cut) {
+        if behind <= HOLD_COMPACT || behind <= cut {
             self.pending.drain(..cut);
             for m in &mut self.marks {
                 m.1 -= cut;
@@ -6263,23 +5966,15 @@ impl Wal {
             return Ok(());
         }
         // Whatever fails below fails before `written` moves, and is put
-        // back (`put_back`): the pre-write's helper joined, the reach
-        // written, the frames written.
-        if let Err(e) = self.join_zeroing() {
-            return Err(self.put_back(e));
-        }
+        // back (`put_back`): the reach written, the frames written.
         if self.enc.is_some() {
             return self.write_sealed(from);
         }
         let end = self.written + (self.pending.len() - from) as u64;
         let grow = if self.ahead == 0 {
             false
-        } else if !self.ahead_runs {
-            // The whole reach, kept at least half ahead of every write.
-            end + self.ahead / 2 > self.extent
         } else if (self.pending.len() - from) as u64 > WAL_AHEAD_COMMIT {
-            // A large write appends, pre-writes nothing and ends the run
-            // (`Options::wal_ahead_small_runs`).
+            // A large write appends, pre-writes nothing and ends the run.
             self.ahead_run = 0;
             false
         } else {
@@ -6289,27 +5984,14 @@ impl Wal {
             self.ahead_run += (self.pending.len() - from) as u64;
             end > self.extent && self.ahead_run >= self.ahead
         };
-        let mut due = None;
         if grow && self.extent < self.cap {
             let to = ((end + self.ahead).min(self.cap) + zselect::PAGE - 1) & !(zselect::PAGE - 1);
-            if self.beside {
-                // Handed to a helper once this write's frames are synced;
-                // none for a write that reaches the rotation's size (the
-                // stop less a reach, `wal_ahead`), since the log rotates
-                // behind it, the reach would serve no frame, and the
-                // file's close would wait for the helper on the commit's
-                // path.
-                if end + self.ahead < self.cap {
-                    due = Some((end, to));
-                }
-            } else {
-                let t = std::time::Instant::now();
-                if let Err(e) = self.extend_to(end, to) {
-                    return Err(self.put_back(e));
-                }
-                self.ahead_writes += 1;
-                self.ahead_wait_ns += t.elapsed().as_nanos() as u64;
+            let t = std::time::Instant::now();
+            if let Err(e) = self.extend_to(end, to) {
+                return Err(self.put_back(e));
             }
+            self.ahead_writes += 1;
+            self.ahead_wait_ns += t.elapsed().as_nanos() as u64;
         }
         // Inside a pre-written or recycled file, the write runs to its last
         // page's end in zeros, so that page is written whole and never read
@@ -6347,12 +6029,6 @@ impl Wal {
         }
         self.written = end;
         self.pending.clear();
-        // A reach bought by an earlier write and not yet handed over is
-        // this write's to buy again or to leave, so a reach handed over is
-        // always the last write's and starts at the tail: a large write
-        // that ends the run leaves it, as it would have found it
-        // pre-written inline and bought nothing (`Options::wal_ahead_beside`).
-        self.zero_due = due;
         Ok(())
     }
 
@@ -6485,92 +6161,19 @@ impl Wal {
         // What the log holds is written first: a sync acknowledges every
         // commit before it, wherever the commit left its frames.
         self.spill()?;
-        self.join_zeroing()?;
         self.file.plain().sync_data()?;
         self.synced = self.written;
-        if let Some((end, to)) = self.zero_due.take() {
-            self.launch_zeroing(end, to);
-        }
-        Ok(())
-    }
-
-    /// The reach a write found due written in zeros and synced on a helper
-    /// (`Options::wal_ahead_beside`), from what is pre-written or the page
-    /// after `end` out to `to`, in page-sized writes as `extend_to` writes
-    /// them, at their offsets: the helper's handle shares the file's
-    /// description and its cursor, which a positioned write leaves where
-    /// the writer put it. A handle or a thread that cannot be had leaves
-    /// the reach unwritten, as a pre-write is only ever a saving.
-    fn launch_zeroing(&mut self, end: u64, to: u64) {
-        // The reach is the last write's, since every write takes back what
-        // an earlier one bought (`Wal::write`), so it starts at the tail as
-        // the sync finds it; and from the tail all the same, since zeros
-        // laid from an earlier write's end would lie over the frames
-        // written since.
-        debug_assert_eq!(end, self.written, "a reach handed over is the last write's");
-        let end = end.max(self.written);
-        let page_end = (end + zselect::PAGE - 1) & !(zselect::PAGE - 1);
-        let from = self.extent.max(page_end);
-        if from >= to {
-            return;
-        }
-        let Ok(file) = self.file.try_clone() else {
-            return;
-        };
-        let fail = std::mem::take(&mut self.zero_fail);
-        let spawned = std::thread::Builder::new()
-            .name("supdb-walzero".into())
-            .spawn(move || -> std::io::Result<u64> {
-                let zeros = [0u8; 4096];
-                let mut at = from;
-                while at < to {
-                    let n = (zeros.len() as u64).min(to - at) as usize;
-                    file.write_all_at(&zeros[..n], at)?;
-                    at += n as u64;
-                }
-                if fail {
-                    return Err(std::io::Error::other(
-                        "an injected failure of the log's pre-write",
-                    ));
-                }
-                file.sync_data()?;
-                Ok(to)
-            });
-        if let Ok(h) = spawned {
-            self.zeroing = Some(h);
-            self.ahead_writes += 1;
-        }
-    }
-
-    /// The helper in flight joined, the reach it pre-wrote counted as
-    /// pre-written, and its error, which its sync took from the file's
-    /// description, answered as the caller's (`Options::wal_ahead_beside`).
-    fn join_zeroing(&mut self) -> Result<()> {
-        let Some(h) = self.zeroing.take() else {
-            return Ok(());
-        };
-        let t = std::time::Instant::now();
-        let joined = h.join();
-        self.ahead_wait_ns += t.elapsed().as_nanos() as u64;
-        let to = match joined {
-            Ok(r) => r?,
-            Err(_) => return Err(std::io::Error::other("the log's pre-write panicked")),
-        };
-        self.extent = self.extent.max(to);
         Ok(())
     }
 
     /// The pages of the frames a sync has covered dropped from the page
     /// cache once `stride` bytes of them have gathered, up to the page that
-    /// holds the tail (`Options::wal_drop_bytes`): that page takes the next
+    /// holds the tail (`WAL_DROP_BYTES`): that page takes the next
     /// append, and a partial page the cache no longer holds is read from
     /// the device before the write lands in it.
-    fn drop_synced(&mut self, stride: u64) {
-        if stride == 0 {
-            return;
-        }
+    fn drop_synced(&mut self) {
         let floor = self.synced & !(zselect::PAGE - 1);
-        if floor >= self.dropped.saturating_add(stride) {
+        if floor >= self.dropped.saturating_add(WAL_DROP_BYTES) {
             self.file.drop_range(self.dropped, floor - self.dropped);
             self.dropped = floor;
         }
@@ -6967,11 +6570,6 @@ struct Direct {
     tmp: PathBuf,
     id: u64,
     committed: usize,
-    /// Committed entries whose value still waits in a staging arena for
-    /// the writer's buffer to carry its record to the file: each with its
-    /// value's place in the file, converted to a reference once the file
-    /// holds it (`Options::direct_table_refs`).
-    pending: std::collections::VecDeque<(usize, u64, u32)>,
     /// With `Options::direct_stream`, where the table's record stream is
     /// written to from here: its end at the last commit, marker included.
     stream_from: usize,
@@ -10422,13 +10020,6 @@ impl SegmentWriter {
         Ok(())
     }
 
-    /// Everything written so far made durable: a direct segment's commit.
-    /// Where the last record's one inline value lies in the file, and its
-    /// length; zero for a record whose values went to a block.
-    pub(crate) fn last_value_at(&self) -> (u64, u32) {
-        self.last_value
-    }
-
     /// The bytes the file holds: what the writer's buffer has carried to
     /// it, a piece at a time or at a sync; the rest of what was written
     /// waits in the buffer.
@@ -12232,10 +11823,6 @@ impl PieceWriter {
         self.0.value(v)
     }
 
-    fn last_value_at(&self) -> (u64, u32) {
-        self.0.last_value_at()
-    }
-
     fn file_written(&self) -> u64 {
         self.0.file_written()
     }
@@ -12315,10 +11902,6 @@ impl PieceWriter {
 
     fn set_run_start(&mut self, seq: u64, chained: bool) -> Result<()> {
         self.0.set_run_start(seq, chained)
-    }
-
-    fn mark(&mut self) -> Result<()> {
-        self.0.mark()
     }
 
     fn sync(&mut self) -> Result<()> {
@@ -13102,21 +12685,11 @@ struct MemTable {
     /// Entry numbers by hash, or null when `ordered`.
     index: AtomicPtr<Index>,
     ordered: bool,
-    /// An ordered table whose committed values are references into the
-    /// run's segment (`Options::direct_table_refs`): a head is then
-    /// `REF_STAGED | arena offset` for a value the writer has not
-    /// committed, in `vals` as any chunk is, and `file offset << REF_LEN_BITS
-    /// | len` for a committed one, read through `run`. Every staged head
-    /// is above every committed one and above any commit's watermark, so
-    /// the watermark rule reads unchanged. The commit rewrites the heads
-    /// of the batch it writes and resets the arena, which nothing but
-    /// staged heads point into.
-    refs: bool,
     /// What a commit of the run does after its batch is in the run's file
-    /// (`Db::commit_direct`): `RUN_REFS`, as `refs`, and `RUN_LOGGED` for
-    /// a store under a cipher, whose run is a memory file and whose
-    /// commits are made durable by the log. One byte for both, so that a
-    /// commit of a run that does neither makes the one test it made.
+    /// (`Db::commit_direct`): `RUN_LOGGED` for a store under a cipher,
+    /// whose run is a memory file and whose commits are made durable by
+    /// the log. One byte, so that a commit of a run that does nothing
+    /// after makes the one test it made.
     after: u8,
     /// The table's values are the segment's records themselves
     /// (`Options::direct_stream`): `vals` is the run's record stream, laid
@@ -13129,9 +12702,6 @@ struct MemTable {
     stream: bool,
     /// `SegmentOptions::compact_records` of the run the stream is for.
     stream_compact: bool,
-    /// `stream` with `Options::direct_lean_append`: a record laid in the
-    /// stream by `flatindex::record_into_lean`, the same bytes.
-    stream_lean: bool,
     /// The stream's end at the last commit, past its marker: where a
     /// truncation of the uncommitted tail rewinds the stream to.
     stream_committed: AtomicUsize,
@@ -13180,9 +12750,6 @@ struct MemTable {
     /// retired (`upkeep_staging`). A head says which arena with
     /// `REF_ARENA2`.
     vals2: ByteArena,
-    /// Writer-only: which arena takes the next chunk, the chunks each
-    /// holds that a head still names, and the epoch each was drained at.
-    staging: UnsafeCell<Staging>,
     keys: ByteArena,
     vals: ByteArena,
     /// Tombstone chunks pushed so far. Non-zero is what tells a read that
@@ -14316,20 +13883,6 @@ impl ByteArena {
         t.at = to;
     }
 
-    /// Writer: the tail back to the first block's start, when the arena
-    /// holds one block or none, so the next reservations reuse the pages
-    /// the last ones touched; with more blocks it stays as it is, since a
-    /// block past the first would be allocated again rather than reused.
-    /// The caller owns the knowledge that nothing reads the bytes.
-    fn reset_if_single_block(&self) {
-        // SAFETY: writer-only.
-        let t = unsafe { &mut *self.tail.get() };
-        if t.next_block <= 1 {
-            t.at = 0;
-            t.block_end = self.caps[0].load(AtomicOrdering::Relaxed);
-        }
-    }
-
     /// Writer: the tail, where the next reservation starts.
     fn tail(&self) -> usize {
         // SAFETY: writer-only.
@@ -15379,11 +14932,9 @@ impl MemTable {
                 src().populated(index_populated).huge(huge),
             )))),
             ordered: false,
-            refs: false,
             after: 0,
             stream: false,
             stream_compact: false,
-            stream_lean: false,
             stream_committed: AtomicUsize::new(0),
             stream_payload: AtomicU64::new(0),
             stream_payload_committed: AtomicU64::new(0),
@@ -15402,7 +14953,6 @@ impl MemTable {
             rewrite_hold: std::sync::atomic::AtomicU8::new(0),
             slim: Slab::new(src()),
             vals2: ByteArena::new(src()),
-            staging: UnsafeCell::new(Staging::default()),
             keys: ByteArena::new(src()),
             vals: ByteArena::new(src().huge(huge)),
             tombs: AtomicUsize::new(0),
@@ -15597,15 +15147,7 @@ impl MemTable {
         self
     }
 
-    fn new_ordered(
-        refs: bool,
-        shape: BlockShape,
-        stream: Option<bool>,
-        recycle: bool,
-        keys_in_stream: bool,
-        log_range: bool,
-        slim_entries: bool,
-    ) -> MemTable {
+    fn new_ordered(shape: BlockShape, compact: bool) -> MemTable {
         // An ordered table keeps no hash index, the one block a shape's
         // population and its hash are for.
         let BlockShape {
@@ -15614,37 +15156,29 @@ impl MemTable {
             pool,
         } = shape;
         let src = || blocks::Source::new(true, pool.clone());
-        debug_assert!(!(refs && stream.is_some()), "two shapes of one table");
         MemTable {
             fold_hash: false,
             entries: Slab::new(src()),
             index: AtomicPtr::new(std::ptr::null_mut()),
             ordered: true,
-            refs,
-            after: if refs { RUN_REFS } else { 0 },
-            stream: stream.is_some(),
-            stream_compact: stream.unwrap_or(false),
-            stream_lean: false,
+            after: 0,
+            stream: true,
+            stream_compact: compact,
             stream_committed: AtomicUsize::new(0),
             stream_payload: AtomicU64::new(0),
             stream_payload_committed: AtomicU64::new(0),
             run: AtomicPtr::new(std::ptr::null_mut()),
             run_flushed: AtomicU64::new(0),
             retired_runs: UnsafeCell::new(Vec::new()),
-            recycle: stream.is_some() && recycle,
+            recycle: true,
             stream_base: AtomicU64::new(0),
-            keys_in_stream: stream.is_some() && keys_in_stream,
-            log_range,
-            slim_entries: stream.is_some() && keys_in_stream && slim_entries,
+            keys_in_stream: true,
+            log_range: true,
+            slim_entries: true,
             slim: Slab::new(src()),
             vals2: ByteArena::new(src()),
-            staging: UnsafeCell::new(Staging::default()),
             keys: ByteArena::new(src()),
-            vals: if stream.is_some() && recycle {
-                ByteArena::with_shift(STREAM_SHIFT, src())
-            } else {
-                ByteArena::new(src())
-            },
+            vals: ByteArena::with_shift(STREAM_SHIFT, src()),
             tombs: AtomicUsize::new(0),
             marks: Default::default(),
             mark: AtomicU64::new(0),
@@ -15658,15 +15192,6 @@ impl MemTable {
             settled: std::sync::atomic::AtomicBool::new(false),
             rewrite_hold: std::sync::atomic::AtomicU8::new(0),
         }
-    }
-
-    /// The table with a stream's records laid by
-    /// `flatindex::record_into_lean` where `on`
-    /// (`Options::direct_lean_append`): the same bytes. Before the table
-    /// is shared.
-    fn with_lean_records(mut self, on: bool) -> MemTable {
-        self.stream_lean = self.stream && on;
-        self
     }
 
     /// The writes so far, for a handle's `log_at`: the entry count where
@@ -15853,22 +15378,6 @@ impl MemTable {
             }
             return;
         }
-        if self.refs {
-            // A staged chunk is in the arena under its tag; a committed
-            // reference is in the run's file, whose lines the hint can
-            // name once the mapping is published.
-            if off & REF_STAGED != 0 {
-                let (a, at) = self.arena_of(off);
-                a.prefetch(at, bytes);
-            } else if let Some(run) = self.run() {
-                let at = (off >> REF_LEN_BITS) as usize;
-                let len = ((off & REF_LEN_MASK) as usize).min(bytes);
-                if at + len <= self.run_flushed.load(AtomicOrdering::Acquire) as usize {
-                    prefetch_lines(run.map[at..].as_ptr(), len);
-                }
-            }
-            return;
-        }
         self.vals.prefetch(off as usize, bytes);
     }
 
@@ -15890,7 +15399,7 @@ impl MemTable {
     }
 
     /// Writer: the entries from `n` on forgotten; see `Slab::truncate`.
-    fn truncate_entries(&self, n: usize, rd: &Readers) {
+    fn truncate_entries(&self, n: usize) {
         if self.stream {
             // The uncommitted records go with their entries: the stream
             // back to the last commit's marker.
@@ -15900,14 +15409,6 @@ impl MemTable {
                 self.stream_payload_committed.load(AtomicOrdering::Relaxed),
                 AtomicOrdering::Relaxed,
             );
-        }
-        if self.refs {
-            for i in n..self.len() {
-                let h = MemTable::head(self.entry(i));
-                if h & REF_STAGED != 0 {
-                    self.chunk_gone(h, rd);
-                }
-            }
         }
         if self.slim_entries {
             // The fat entries the truncated words point at go with them.
@@ -15937,7 +15438,7 @@ impl MemTable {
         // in the file, none of them one order, and an entry has the one
         // chunk it was appended with: what hides a staged entry from a
         // handle is the count, and nothing a watermark could add.
-        let wm = if self.refs || self.stream {
+        let wm = if self.stream {
             u64::MAX
         } else {
             self.vals.tail() as u64
@@ -16228,7 +15729,7 @@ impl MemTable {
     /// side by side wherever a block's end does not part them.
     fn new_put_entry(&self, hash: u64, key: &[u8], value: &[u8]) -> usize {
         debug_assert!(
-            !self.ordered && !self.stream && !self.refs && !self.slim_entries,
+            !self.ordered && !self.stream && !self.slim_entries,
             "a put's entry is a hashed table's"
         );
         debug_assert!(
@@ -16344,18 +15845,6 @@ impl MemTable {
     }
 
     fn push_chunk(&self, prev: u64, value: &[u8]) -> u64 {
-        if self.refs {
-            // SAFETY: writer-only.
-            let st = unsafe { &mut *self.staging.get() };
-            let sel = st.sel;
-            st.in_arena[sel] += 1;
-            let a = if sel == 1 { &self.vals2 } else { &self.vals };
-            let off = a.reserve(CHUNK_HDR + value.len());
-            a.write(off, &prev.to_le_bytes());
-            a.write(off + 8, &(value.len() as u32).to_le_bytes());
-            a.write(off + CHUNK_HDR, value);
-            return off as u64 | REF_STAGED | if sel == 1 { REF_ARENA2 } else { 0 };
-        }
         // One lookup of the block for the header and the value, where a
         // `write` each was three.
         let len = CHUNK_HDR + value.len();
@@ -16423,15 +15912,9 @@ impl MemTable {
             at
         } else {
             let compact = self.stream_compact;
-            if self.stream_lean {
-                self.vals.write_with(off, rec_len, |rec| {
-                    flatindex::record_into_lean(rec, key, &[ext], tail, compact)
-                })
-            } else {
-                self.vals.write_with(off, rec_len, |rec| {
-                    flatindex::record_into(rec, key, &[ext], tail, compact)
-                })
-            }
+            self.vals.write_with(off, rec_len, |rec| {
+                flatindex::record_into_lean(rec, key, &[ext], tail, compact)
+            })
         };
         let voff = off + tail_at;
         if value.is_empty() {
@@ -16691,7 +16174,7 @@ impl MemTable {
     /// then `push_chunk` lay down, except that the two are never parted
     /// by a block's end.
     fn push_tomb_chunk(&self, prev: u64, value: &[u8]) -> u64 {
-        debug_assert!(!self.refs && !self.stream, "a hashed table's chunks");
+        debug_assert!(!self.stream, "a hashed table's chunks");
         let len = 2 * CHUNK_HDR + value.len();
         let off = self.vals.reserve(len);
         let chunk = (off + CHUNK_HDR) as u64;
@@ -16706,30 +16189,10 @@ impl MemTable {
         chunk
     }
 
-    /// A tagged head's arena and the offset in it (`refs` only).
-    fn arena_of(&self, off: u64) -> (&ByteArena, usize) {
-        debug_assert!(off & REF_STAGED != 0);
-        let a = if off & REF_ARENA2 != 0 {
-            &self.vals2
-        } else {
-            &self.vals
-        };
-        (a, (off & !REF_TAGS) as usize)
-    }
-
     fn chunk_prev(&self, off: u64) -> u64 {
         if self.stream {
             // One value a key, in its record: no chain.
             return NO_CHUNK;
-        }
-        if self.refs {
-            // One value a key, so a committed reference has no chain; a
-            // staged chunk is in an arena, under its tags.
-            if off & REF_STAGED == 0 {
-                return NO_CHUNK;
-            }
-            let (a, at) = self.arena_of(off);
-            return u64::from_le_bytes(a.slice(at, 8).try_into().expect("eight bytes"));
         }
         u64::from_le_bytes(
             self.vals
@@ -16742,13 +16205,6 @@ impl MemTable {
     fn chunk_len(&self, off: u64) -> u32 {
         if self.stream {
             return (off & REF_LEN_MASK) as u32;
-        }
-        if self.refs {
-            if off & REF_STAGED == 0 {
-                return (off & REF_LEN_MASK) as u32;
-            }
-            let (a, at) = self.arena_of(off);
-            return u32::from_le_bytes(a.slice(at + 8, 4).try_into().expect("four bytes"));
         }
         u32::from_le_bytes(
             self.vals
@@ -16787,59 +16243,6 @@ impl MemTable {
     /// Writer: the file length every committed reference stays below.
     fn set_run_flushed(&self, len: u64) {
         self.run_flushed.store(len, AtomicOrdering::Release);
-    }
-
-    /// Writer: entry `id`'s head, a committed reference into the run in
-    /// place of the chunk it named, which its arena is then one chunk
-    /// closer to being rid of; the arena drained of its last is stamped
-    /// with the epoch, past which the readers that could have loaded the
-    /// head before are gone.
-    fn set_ref(&self, id: usize, off: u64, len: u32, rd: &Readers) {
-        debug_assert!(self.refs);
-        let e = self.fat(id);
-        let old = e.chain_head();
-        e.head
-            .store(ref_pack(off, len) + 1, AtomicOrdering::Release);
-        if old & REF_STAGED != 0 {
-            self.chunk_gone(old, rd);
-        }
-    }
-
-    /// Writer: one fewer head names a chunk in the arena `old` is in.
-    fn chunk_gone(&self, old: u64, rd: &Readers) {
-        let x = usize::from(old & REF_ARENA2 != 0);
-        // SAFETY: writer-only.
-        let st = unsafe { &mut *self.staging.get() };
-        st.in_arena[x] -= 1;
-        if st.in_arena[x] == 0 {
-            st.drained_at[x] = Some(rd.bump());
-        }
-    }
-
-    /// Writer, once a commit: an arena no head names, drained before every
-    /// reader now pinned arrived, has its pages given back for reuse; and
-    /// the arena the chunks go into, once it holds about a piece, is left
-    /// to drain while the other takes them. An arena turned to before its
-    /// reset is appended to as it stands, which overwrites nothing.
-    fn upkeep_staging(&self, rd: &Readers) {
-        debug_assert!(self.refs);
-        // SAFETY: writer-only.
-        let st = unsafe { &mut *self.staging.get() };
-        let arena = |x: usize| if x == 1 { &self.vals2 } else { &self.vals };
-        let oldest = rd.oldest_pinned();
-        for x in 0..2 {
-            if st.in_arena[x] == 0 {
-                if let Some(t) = st.drained_at[x] {
-                    if t <= oldest {
-                        arena(x).reset_if_single_block();
-                        st.drained_at[x] = None;
-                    }
-                }
-            }
-        }
-        if arena(st.sel).tail() >= STAGING_ROTATE {
-            st.sel ^= 1;
-        }
     }
 
     fn is_tomb(&self, off: u64) -> bool {
@@ -17007,7 +16410,7 @@ impl MemTable {
         buf: &mut [std::mem::MaybeUninit<&'t [u8]>; LIVE_SMALL],
     ) -> Option<(usize, bool)> {
         debug_assert!(
-            !self.ordered && !self.stream && !self.refs,
+            !self.ordered && !self.stream,
             "a hashed table's chunks are in its arena, under plain offsets"
         );
         let mut at = MemTable::head(e);
@@ -17055,24 +16458,6 @@ impl MemTable {
                 return self.vals2.slice(at, len as usize);
             }
             return self.stream_bytes(at, len as usize);
-        }
-        if self.refs {
-            let off = off as u64;
-            if off & REF_STAGED != 0 {
-                let (a, at) = self.arena_of(off);
-                return a.slice(at + CHUNK_HDR, len as usize);
-            }
-            let at = off >> REF_LEN_BITS;
-            let end = at + u64::from(len);
-            // Not a debug assertion: past the pushed length the mapping
-            // may hold no page, and the kernel's answer to that is a
-            // signal, not an error.
-            assert!(
-                end <= self.run_flushed.load(AtomicOrdering::Acquire),
-                "a committed reference names bytes the run has not pushed"
-            );
-            let run = self.run().expect("a committed reference has a run to read");
-            return &run.map[at as usize..end as usize];
         }
         self.vals.slice(off + CHUNK_HDR, len as usize)
     }
@@ -18229,21 +17614,6 @@ impl RunMap {
     }
 }
 
-/// Which staging arena the writer appends into, how many chunks each
-/// holds that some head still names, and the epoch each was drained at
-/// (`MemTable::upkeep_staging`).
-#[derive(Default)]
-struct Staging {
-    sel: usize,
-    in_arena: [usize; 2],
-    drained_at: [Option<u64>; 2],
-}
-
-/// Chunk bytes a staging arena takes before the writer turns to the other:
-/// about one piece of the segment writer's buffer, since a chunk waits in
-/// the arena until the piece its record is in reaches the file.
-const STAGING_ROTATE: usize = 1 << 20;
-
 /// A staged value's head in a table with `refs`: the arena offset with
 /// this bit, and `REF_ARENA2` for the second arena.
 const REF_STAGED: u64 = 1 << 62;
@@ -18267,10 +17637,8 @@ fn ref_pack(off: u64, len: u32) -> u64 {
     (off << REF_LEN_BITS) | u64::from(len)
 }
 
-/// `MemTable::after`: the committed values read through the run's file
-/// from here on (`Options::direct_table_refs`), and the batch sealed into
-/// the log as well (a store under a cipher).
-const RUN_REFS: u8 = 1;
+/// `MemTable::after`: the batch sealed into the log as well (a store
+/// under a cipher).
 const RUN_LOGGED: u8 = 2;
 
 /// The compact form's controller under a cipher, left out where the store
@@ -18294,11 +17662,6 @@ fn check_options(opts: &Options) -> Result<()> {
     if !opts.held_frames && !matches!(opts.sync, SyncPolicy::Explicit) {
         return Err(err(
             "held_frames off is a held log's shape: only SyncPolicy::Explicit keeps no frames",
-        ));
-    }
-    if opts.direct_stream && opts.direct_table_refs {
-        return Err(err(
-            "direct_stream and direct_table_refs are two shapes of one table",
         ));
     }
     if opts.put_in_place
@@ -39544,7 +38907,7 @@ impl Db {
         if let Some(t) = &mut self.wal_trace {
             t.push((vault::real(&self.wal.path), Some(self.wal.synced)));
         }
-        self.wal.drop_synced(self.opts.wal_drop_bytes as u64);
+        self.wal.drop_synced();
         self.unsynced = 0;
         Ok(())
     }
@@ -39826,8 +39189,8 @@ impl Db {
     /// which a create would truncate and a retirement would delete.
     fn next_wal(&mut self, id: u64, kind: u8) -> Result<Wal> {
         let mut wal = self.next_wal_file(id, kind)?;
-        if let Some((cap, reuses, frames)) = wal_hold(&self.opts) {
-            wal.set_hold(cap, reuses, frames);
+        if let Some((cap, frames)) = wal_hold(&self.opts) {
+            wal.set_hold(cap, frames);
         }
         Ok(wal)
     }
@@ -39840,34 +39203,21 @@ impl Db {
         if self.opts.recycle_wal {
             let ahead = wal_ahead(&self.opts);
             if let Some(spare) = self.shared.take_spare() {
-                let mut wal = Wal::recycle(&spare, &path, id, kind, self.opts.wal_recycle_pads)?;
-                if let Some((ahead, runs, cap)) = ahead {
-                    wal.set_ahead(
-                        ahead,
-                        runs,
-                        cap,
-                        self.opts.wal_recycle_pads,
-                        self.opts.wal_ahead_beside,
-                    );
+                let mut wal = Wal::recycle(&spare, &path, id, kind)?;
+                if let Some((ahead, cap)) = ahead {
+                    wal.set_ahead(ahead, cap);
                 }
                 return Ok(wal);
             }
             let mut wal = Wal::create(&path, id, kind)?;
             match ahead {
-                Some((ahead, runs, cap)) => {
-                    wal.set_ahead(
-                        ahead,
-                        runs,
-                        cap,
-                        self.opts.wal_recycle_pads,
-                        self.opts.wal_ahead_beside,
-                    );
-                    // A run of small commits goes on across the rotation
-                    // (`Options::wal_ahead_small_runs`).
+                Some((ahead, cap)) => {
+                    wal.set_ahead(ahead, cap);
+                    // A run of small commits goes on across the rotation.
                     wal.ahead_run = self.wal.ahead_run;
                 }
                 None if self.opts.wal_ahead_bytes == 0 => {
-                    wal.prefill(self.opts.seal_bytes as u64, self.opts.wal_recycle_pads)?;
+                    wal.prefill(self.opts.seal_bytes as u64)?;
                     if let Some(t) = &mut self.wal_trace {
                         t.push((vault::real(&path), vault::len(&path).ok()));
                     }
@@ -40071,8 +39421,8 @@ impl Db {
         let decoy = held.as_ref().map(vault::Held::dir);
         let dir = decoy.as_deref().unwrap_or(dir);
         let mut wal = Wal::create(&Db::wal_path(dir, 0), 0, WAL_CHAINED)?;
-        if let Some((cap, reuses, frames)) = wal_hold(&opts) {
-            wal.set_hold(cap, reuses, frames);
+        if let Some((cap, frames)) = wal_hold(&opts) {
+            wal.set_hold(cap, frames);
         }
         let mut spare_wal: *mut PathBuf = std::ptr::null_mut();
         let mut next_seg = 0u64;
@@ -40088,24 +39438,17 @@ impl Db {
             spare_run = RunSpare::Ready(next_seg);
             next_seg += 1;
         }
-        if let Some((ahead, runs, cap)) = wal_ahead(&opts) {
+        if let Some((ahead, cap)) = wal_ahead(&opts) {
             // Pre-written as the commits reach it, and no spare until a
             // retired file is one.
-            wal.set_ahead(
-                ahead,
-                runs,
-                cap,
-                opts.wal_recycle_pads,
-                opts.wal_ahead_beside,
-            );
+            wal.set_ahead(ahead, cap);
         } else if opts.recycle_wal && opts.wal_ahead_bytes == 0 {
             // The live file and one spare, both written through, so the
             // first rotation recycles too and no rotation ever pays the
             // pre-write on the commit path.
-            wal.prefill(opts.seal_bytes as u64, opts.wal_recycle_pads)?;
+            wal.prefill(opts.seal_bytes as u64)?;
             let spare = Db::spare_path(dir, 0);
-            Wal::create(&spare, 0, WAL_CHAINED)?
-                .prefill(opts.seal_bytes as u64, opts.wal_recycle_pads)?;
+            Wal::create(&spare, 0, WAL_CHAINED)?.prefill(opts.seal_bytes as u64)?;
             spare_wal = Box::into_raw(Box::new(spare));
             vault::sync_dir(dir)?;
         }
@@ -41480,17 +40823,11 @@ impl Db {
         };
         let settled = cut || !applied.get(live_wal).copied().unwrap_or(false);
         let mut wal = Wal::open_append(&wal_path, wal_id, from, kind, settled)?;
-        if let Some((cap, reuses, frames)) = wal_hold(&opts) {
-            wal.set_hold(cap, reuses, frames);
+        if let Some((cap, frames)) = wal_hold(&opts) {
+            wal.set_hold(cap, frames);
         }
-        if let Some((ahead, runs, cap)) = wal_ahead(&opts) {
-            wal.set_ahead(
-                ahead,
-                runs,
-                cap,
-                opts.wal_recycle_pads,
-                opts.wal_ahead_beside,
-            );
+        if let Some((ahead, cap)) = wal_ahead(&opts) {
+            wal.set_ahead(ahead, cap);
         }
         let mut next_seg = seg_ids
             .iter()
@@ -41944,17 +41281,9 @@ impl Db {
                 if !self.mem().ordered {
                     let old = self.mem().clone();
                     let table = MemTable::new_ordered(
-                        self.opts.direct_table_refs,
                         self.opts.block_shape(&self.shared.block_pool),
-                        self.opts
-                            .direct_stream
-                            .then_some(self.opts.segment.compact_records),
-                        self.opts.direct_recycle,
-                        self.opts.direct_keys_in_stream,
-                        self.opts.direct_log_range,
-                        self.opts.direct_slim_entries,
-                    )
-                    .with_lean_records(self.opts.direct_lean_append);
+                        self.opts.segment.compact_records,
+                    );
                     // Under a cipher the run's file is a memory file, and
                     // what makes a commit of it durable is the log.
                     let table = if self.vault.is_some() {
@@ -41968,11 +41297,7 @@ impl Db {
                 self.max_key.clear();
                 self.max_key.extend_from_slice(key);
                 let mem = self.mem();
-                if self.opts.direct_lean_append {
-                    mem.append_ordered(key, value);
-                } else {
-                    mem.append(mem.hash(key), key, value, &self.shared.readers);
-                }
+                mem.append_ordered(key, value);
                 self.mem_bytes += key.len() + value.len();
                 return;
             }
@@ -42625,7 +41950,7 @@ impl Db {
                 )
             })
             .collect();
-        self.mem().truncate_entries(committed, &self.shared.readers);
+        self.mem().truncate_entries(committed);
         // The run is handed whatever the close answers, so a failure of it
         // -- the next log file not marked as following a run left loose
         // (`close_run`) -- is the store's lost durability, which every
@@ -43149,17 +42474,9 @@ impl Db {
             // refuses a gap before a run that says so (`RUN_NOTE_CHAINED`).
             let chained = !self.owes_sync();
             w.set_run_start(self.wal.seq, chained)?;
-            if self.r.mem().stream && self.opts.direct_derive_keys {
-                // The table keeps the keys; the writer counts them and
-                // the close reads them from there.
-                w.set_deferred_keys()?;
-            } else {
-                // Sized for the run the seal threshold allows, at a key and
-                // value of sixty-four bytes together: address space until
-                // touched, and the doublings the batches met otherwise.
-                let hint = (self.seal_threshold() / 64).max(1 << 10);
-                w.reserve_keys(hint, hint * 16);
-            }
+            // The table keeps the keys; the writer counts them and the
+            // close reads them from there.
+            w.set_deferred_keys()?;
             w.set_marks(true);
             w.0.out.fault |= std::mem::take(&mut self.run_fault_open);
             self.direct = Some(Direct {
@@ -43167,7 +42484,6 @@ impl Db {
                 tmp,
                 id,
                 committed: 0,
-                pending: std::collections::VecDeque::new(),
                 stream_from: 0,
                 logged: 0,
                 payload_from: 0,
@@ -43187,19 +42503,16 @@ impl Db {
             n => n,
         };
         let shared: &Shared = &self.r.shared;
-        let put_one = self.opts.direct_put_one;
-        let lean = self.opts.direct_lean_append;
         let d = self.direct.as_mut().expect("opened above");
         let after = mem.after;
-        let refs = after & RUN_REFS != 0;
-        if (refs || mem.recycle) && mem.run().is_none() {
-            // The table reads its committed values through the run's
-            // file from here on -- every one with `refs`, those in blocks
-            // given up with `recycle`; the mapping starts at twice the
-            // run's allowance and grows with the file.
+        if mem.recycle && mem.run().is_none() {
+            // The table reads its committed values in blocks given up
+            // through the run's file from here on; the mapping starts at
+            // twice the run's allowance and grows with the file.
             mem.set_run(RunMap::open(&d.tmp, map_bytes)?, &shared.readers);
         }
-        if mem.stream {
+        debug_assert!(mem.stream, "a direct run's table is its stream");
+        {
             // The records are in the table's stream already, laid out as
             // the file takes them: the writer accounts for each and the
             // batch goes to the file from the arena, its marker behind it.
@@ -43207,10 +42520,10 @@ impl Db {
                 d.w.set_stream_source(self.r.mem().clone());
                 d.payload_from = 0;
             }
-            if lean && d.w.3 {
+            if d.w.3 {
                 // The batch at once: its records lie one after another in
                 // the stream from where the last commit's marker ended,
-                // each key above the last (`Options::direct_lean_append`).
+                // each key above the last.
                 let (a, b) = (d.committed, mem.len());
                 let to = mem.stream_tail();
                 let payload = mem.stream_payload() - d.payload_from;
@@ -43273,26 +42586,6 @@ impl Db {
                         .fetch_add(n as u64, AtomicOrdering::Relaxed);
                 }
             }
-        } else {
-            for i in d.committed..mem.len() {
-                let e = mem.entry(i);
-                debug_assert_eq!(
-                    e.count, 1,
-                    "an ordered entry has the one value it was appended with"
-                );
-                if put_one {
-                    d.w.put_one(mem.key_of(e), mem.value_at(MemTable::head(e) as usize))?;
-                } else {
-                    d.w.begin(mem.key_of(e))?;
-                    d.w.value(mem.value_at(MemTable::head(e) as usize));
-                    d.w.end_with(false)?;
-                }
-                if refs {
-                    let (at, len) = d.w.last_value_at();
-                    d.pending.push_back((i, at, len));
-                }
-            }
-            d.w.mark()?;
         }
         // The batch's records take their sequence numbers: one a key, as
         // a WAL record takes one, so that what is written after the run
@@ -43343,8 +42636,6 @@ impl Db {
             self.unsynced = 0;
         }
         // Borrowed again: the syncs above take the store whole.
-        let mem: &MemTable = self.r.mem();
-        let shared: &Shared = &self.r.shared;
         let d = self.direct.as_mut().expect("opened above");
         if !due {
             // Written, under every policy: a commit that returned is on
@@ -43361,26 +42652,6 @@ impl Db {
         // commit may owe are behind it.
         if after == 0 {
             return Ok(());
-        }
-        if refs {
-            // What the file holds -- the writer's buffer carries records
-            // to it a piece at a time, or the sync just did -- the table
-            // reads through its mapping from now on, each such entry's
-            // head a reference in place of its copy; the rest wait in the
-            // arena for the next piece. The mapping is grown past the
-            // file's end first where it would fall short, and the length
-            // published before any reference that needs it.
-            let written = d.w.file_written();
-            grow_run_map(mem, &d.tmp, written, shared)?;
-            mem.set_run_flushed(written);
-            while let Some(&(i, at, len)) = d.pending.front() {
-                if at + u64::from(len) > written {
-                    break;
-                }
-                mem.set_ref(i, at, len, &shared.readers);
-                d.pending.pop_front();
-            }
-            mem.upkeep_staging(&shared.readers);
         }
         if after & RUN_LOGGED != 0 {
             let mem = self.r.mem().clone();
@@ -47984,22 +47255,6 @@ impl Db {
         }
     }
 
-    /// A test's: the log's pre-write in flight joined, and the length of
-    /// the live file after it (`Options::wal_ahead_beside`).
-    #[doc(hidden)]
-    pub fn wal_join_ahead(&mut self) -> Result<u64> {
-        self.wal.join_zeroing()?;
-        self.wal.file.len()
-    }
-
-    /// A test's: the log's next pre-write beside fails after its zeros are
-    /// written and before its sync, as a sync that met an error would
-    /// (`Options::wal_ahead_beside`).
-    #[doc(hidden)]
-    pub fn fail_next_wal_zeroing(&mut self) {
-        self.wal.zero_fail = true;
-    }
-
     /// A test's: whether the run of ordered ingest in progress holds
     /// commits no sync has covered, none where no run is open; and the
     /// count of runs that closed so and that no sync by policy has
@@ -48086,14 +47341,7 @@ impl Db {
     /// ends.
     #[doc(hidden)]
     pub fn crash(self) {
-        let mut me = std::mem::ManuallyDrop::new(self);
-        // A dead process's threads write nothing after it, and a helper
-        // still writing the log's reach would write over what a reopen
-        // appends; joined, it leaves zeros past the tail, which a crash
-        // inside its writes leaves too (`Options::wal_ahead_beside`).
-        if let Some(h) = me.wal.zeroing.take() {
-            let _ = h.join();
-        }
+        let me = std::mem::ManuallyDrop::new(self);
         // A dead process's record of the guards it made goes with it: the
         // open after finds them on disk.
         vault::forget_guards(&me.dir);
@@ -63099,22 +62347,16 @@ mod streaming_writes {
     /// the head where the key is the copy.
     #[test]
     fn a_streamed_tables_keys_read_in_place_and_across_a_seam() {
-        for (compact, lean) in [(false, false), (true, false), (false, true), (true, true)] {
+        for compact in [false, true] {
             let rd = Readers::new(false);
             let mem = MemTable::new_ordered(
-                false,
                 BlockShape {
                     index_populated: true,
                     fold_hash: false,
                     pool: None,
                 },
-                Some(compact),
-                true,
-                true,
-                true,
-                true,
-            )
-            .with_lean_records(lean);
+                compact,
+            );
             let block = mem.vals.block_len();
             let value = vec![b'v'; 10];
             let (ext, tail) = MemTable::stream_ext(value.len());
@@ -66532,7 +65774,7 @@ mod wal_frames {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("wal-00000007");
         let mut w = Wal::create(&path, 7, WAL_CHAINED).unwrap();
-        w.set_hold(16 << 20, true, true);
+        w.set_hold(16 << 20, true);
         (path, w)
     }
 
@@ -66650,7 +65892,7 @@ mod wal_frames {
     fn a_holding_log_spills_at_its_cap_and_at_its_drop() {
         let (path, mut w) = held_log("wal-cap");
         let header = WAL_MAGIC.len() as u64;
-        w.set_hold(64, true, true);
+        w.set_hold(64, true);
         w.append(b"a", b"1");
         w.mark_commit();
         w.write().unwrap();
@@ -66682,7 +65924,7 @@ mod wal_frames {
             "the drop wrote what was held"
         );
         let mut w = Wal::open_append(&path, 7, seq, WAL_CHAINED, false).unwrap();
-        w.set_hold(16 << 20, true, true);
+        w.set_hold(16 << 20, true);
         w.append(b"d", b"4");
         w.mark_commit();
         w.write().unwrap();
@@ -66695,85 +65937,10 @@ mod wal_frames {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
-    /// Under the rule before `Options::wal_hold_reuses`: a batch dropped
-    /// with much still held behind it is left where it lay and nothing is
-    /// moved: the held batches begin past it, a second drop counts from
-    /// the first, a spill writes from where they begin and no byte of what
-    /// was dropped, and the buffer starts over at its head once it is
-    /// empty, in the memory it reserved at the start, which it never
-    /// outgrew.
-    #[test]
-    fn a_holding_log_leaves_a_large_drop_where_it_lay() {
-        let (path, mut w) = held_log("wal-dead");
-        w.hold_reuses = false;
-        let header = WAL_MAGIC.len() as u64;
-        let (at, cap) = (w.pending.as_ptr(), w.pending.capacity());
-        assert!(cap >= 16 << 20, "the buffer is reserved at its cap");
-        // Each batch more than the log moves to close a gap.
-        let big = vec![b'v'; HOLD_COMPACT];
-        let mut ends = Vec::new();
-        for k in [b"a", b"b", b"c"] {
-            w.append(k, &big);
-            w.mark_commit();
-            w.write().unwrap();
-            ends.push((w.seq, w.batch_at));
-        }
-        let (held, len) = (w.batch_at, w.pending.len());
-        let (one, two) = (ends[0].1, ends[1].1);
-        assert_eq!(w.drop_covered(ends[0].0), one);
-        assert_eq!(
-            (w.held_from, w.batch_at, w.pending.len()),
-            (one, held, len),
-            "the batches behind a large drop were moved"
-        );
-        assert!(w.frames_unsynced() && !w.holds_no_frame());
-        assert_eq!(
-            w.drop_covered(ends[1].0),
-            two - one,
-            "counted from the drop before"
-        );
-        assert_eq!((w.held_from, w.held_dropped), (two, two as u64));
-        // A batch staged behind them, and the spill: the third batch
-        // alone reaches the file.
-        w.append(b"d", &big);
-        let staged = w.pending.len() - len;
-        w.spill().unwrap();
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().len(),
-            header + (held - two) as u64,
-            "a spill wrote what the log had dropped"
-        );
-        assert_eq!((w.held_from, w.batch_at), (0, 0));
-        assert!(
-            w.staged() && w.pending.len() == staged,
-            "the staged batch is at the head"
-        );
-        assert_eq!(replayed(&path, ends[1].0).unwrap().len(), 1);
-        // Committed, covered and dropped with nothing behind it: the
-        // buffer is empty and starts over.
-        w.mark_commit();
-        w.write().unwrap();
-        assert!(w.drop_covered(w.seq) > 0);
-        assert_eq!((w.held_from, w.batch_at, w.pending.len()), (0, 0, 0));
-        assert!(!w.staged() && w.marks.is_empty());
-        assert_eq!(
-            (w.pending.as_ptr(), w.pending.capacity()),
-            (at, cap),
-            "the buffer was allocated again"
-        );
-        assert!(
-            w.touched >= held,
-            "what the buffer was written into is counted"
-        );
-        drop(w);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
     /// A drop that leaves no more held behind it than it dropped moves
-    /// what is held to the buffer's head, whatever its size
-    /// (`Options::wal_hold_reuses`), so the commits after it write over
+    /// what is held to the buffer's head, whatever its size, so the commits after it write over
     /// pages the dropped batches touched; one that leaves more holds it
-    /// where it lay, as the rule before did. The marks, the batch and the
+    /// where it lay. The marks, the batch and the
     /// counts follow the move, the spill writes exactly the held batches,
     /// and a replay reads them, the buffer never reallocated.
     #[test]
