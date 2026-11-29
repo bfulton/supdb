@@ -51156,9 +51156,10 @@ impl Db {
         }
         // A closed live table is replaced whatever it holds: nothing writes
         // into it again, and a write it refused waits on this seal for the
-        // next table (`Db::write_shared_own`).
-        let closed = self.mem().shared.is_some() && self.mem().closed.load(AtomicOrdering::Acquire);
-        if self.mem().is_empty() && !force && !closed {
+        // next table (`Db::write_shared_own`). Asked only of an empty one,
+        // the one case it changes, so a seal of a store in the clear pays
+        // nothing for it (`cost`).
+        if self.mem().is_empty() && !force && !self.mem().closed.load(AtomicOrdering::Acquire) {
             return Ok(());
         }
         self.land_seal()?;
