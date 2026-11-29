@@ -59557,7 +59557,17 @@ impl Maint {
                     .z
                     .build_io_class
                     .store(io_priority_class(), AtomicOrdering::Relaxed);
-                idle_cpu_priority();
+                // Not for a segment read through the cache of a store
+                // under a cipher, which the build holds from its first read
+                // to its last (`pager::Hold`): the idle class runs only when
+                // nothing else wants the core, and the cache gives nothing
+                // back while a hold stands, so a builder off its core
+                // beside four busy threads held the evictor 120 to 400 ms
+                // while the segment work took a merge's outputs in whole,
+                // and the cache held five to nine times its budget.
+                if matches!(file, zfile::SegSrc::File(_)) {
+                    idle_cpu_priority();
+                }
                 let r = if zbuild_hold_wait(&hold, ZHOLD_START, Some(&io_ev.life)) {
                     Ok(zfile::Outcome::Cancelled)
                 } else if fail {

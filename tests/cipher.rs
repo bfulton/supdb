@@ -706,15 +706,42 @@ fn the_block_caches_builders_build_through_a_cache_the_store_does_not_fit() {
 /// plain store's looks are sixty-four blocks apart, since sixty-four of
 /// these blocks built between two rests are eight megabytes the cache
 /// could not give back, four times this one.
+///
+/// The cache is held to the line the store's own work waits at (its
+/// budget and four units, `crowded_past`) and one unit more. A builder
+/// looks at the line at each rest and reads its next block where the
+/// cache is under it, so the cache passes the line by the block in
+/// flight: the most one rest to the next read was 38 chunks, 155,040
+/// bytes. Held to the line and sixteen kilobytes, as it was, the test
+/// failed six runs of six with the evictor held from the burst's first
+/// excess to the builder's first wait, each past the line by 48 to 100
+/// kilobytes.
 #[test]
 fn the_builders_rest_at_every_block_of_a_store_of_wide_values() {
+    let cache: u64 = 2 << 20;
     builders_build_through_a_small_cache(
         Upkeep::default(),
         "builders-wide",
         12_000,
         2_000,
-        4 << 20,
+        crowded_past(cache) + cache_unit(),
     );
+}
+
+/// The plaintext the cache gives back at a time, bytes: a unit of 256
+/// chunks of 4080 bytes on four-kilobyte pages, and as many chunks more
+/// as a page holds more (`pager::unit_chunks`).
+fn cache_unit() -> u64 {
+    // SAFETY: a call with no pointer that only reads.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+    256 * (page / 4096) * 4080
+}
+
+/// How far past its budget a cache with a budget of `cache` bytes holds
+/// before the store's own work waits (`Pager::crowded`): a sixteenth of
+/// the budget, or four units where that is more.
+fn crowded_past(cache: u64) -> u64 {
+    (cache / 16).max(4 * cache_unit())
 }
 
 /// The same burst filed by the writer itself (`Upkeep::Inline`): the
@@ -776,6 +803,15 @@ fn builders_build_through_a_small_cache(
     assert!(
         size > 4 * cache,
         "the store is {size} bytes, not several times its cache of {cache}"
+    );
+    // A builder reads a block between two rests, and the cache is held to
+    // a line and a slack: a block, as the store's bytes over its blocks
+    // say, is under a quarter of the unit the slack is counted in.
+    assert!(
+        size / u64::from(n / 64) * 4 < cache_unit(),
+        "a block of {} bytes against a unit of {}",
+        size / u64::from(n / 64),
+        cache_unit()
     );
     // Opened again with a memtable the burst stays in: the store's files
     // are a quarter megabyte each, small beside the cache, and none is
