@@ -11076,16 +11076,26 @@ fn an_open_that_recycles_no_log_removes_the_spare_it_finds() {
 /// removes anything -- not at a segment it fails to find once it has
 /// swept the newest slot's partition away.
 fn a_fallback_onto_a_slot_naming_files_gone(tag: &str, base: Options) {
+    a_fallback_past_a_merges_landing(tag, common::files(base));
+}
+
+/// The same store and the same damage, as a store of files or in one
+/// file, by `base`. A store of files (`common::files`) has unlinked what
+/// the slot fallen back to names and refuses. A store in one file opens
+/// with every key: the merge started only once the slot naming its inputs
+/// was on the device (`Maint::inputs_named_durable`), so that slot covers
+/// what the newest does, and its own table names the inputs' bytes in the
+/// data file, which nothing has written over -- room is given away only
+/// behind a slot on the device that no longer lists it, and nothing was
+/// written after the landing's. Room since written over is refused
+/// (`tests/onefile.rs`, `a_slot_that_names_room_since_written_over_is_refused`).
+fn a_fallback_past_a_merges_landing(tag: &str, base: Options) {
+    let one = base.one_file;
     let d = dir(&format!("oo-gone-{tag}"));
     let opts = Options {
         direct_ingest: false,
         seal_bytes: 256 << 10,
-        // A store of files: the slot fallen back to names files the merge
-        // unlinked. In one file that slot's own table still names their
-        // bytes in the data file, the merge having started only once the
-        // slot was on the device (`Maint::inputs_named_durable`), and the
-        // open takes it with every key.
-        ..common::files(base)
+        ..base
     };
     let k12 = |k: u32| format!("key-{k:012}").into_bytes();
     let val = |k: u32, round: u32| format!("{round:04}-{k:0>96}").into_bytes();
@@ -11113,6 +11123,32 @@ fn a_fallback_onto_a_slot_naming_files_gone(tag: &str, base: Options) {
     }
     db.close().unwrap();
     let [newest, older] = oo_by_age(&d);
+    if one {
+        // The premise: the slot fallen back to is the one synced before the
+        // merge started, covering what the landing's covers and naming the
+        // merge's inputs, which the newest does not name.
+        let (covered, now) = oo_names(&std::fs::read(&newest).unwrap());
+        let (covered_before, then) = oo_names(&std::fs::read(&older).unwrap());
+        assert_eq!(
+            covered_before, covered,
+            "premise: the slot before the landing covers what the landing's does"
+        );
+        assert!(
+            then.len() > 1 && then.iter().all(|n| !now.contains(n)),
+            "premise: the older slot names the merge's inputs: {then:?} against {now:?}"
+        );
+        assert!(
+            then.iter().all(|(n, _)| !d.join(n).exists()),
+            "premise: no segment is a file of the directory"
+        );
+        oo_damage(&newest);
+        let db = Db::open(&d, opts)
+            .unwrap_or_else(|e| panic!("{tag}: the fall back in one file opens: {e}"));
+        oo_holds(&db, &model, &format!("{tag}, fallen back"));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+        return;
+    }
     if tag == "plain" {
         let gone: Vec<String> = oo_names(&std::fs::read(&older).unwrap())
             .1
@@ -11130,6 +11166,19 @@ fn a_fallback_onto_a_slot_naming_files_gone(tag: &str, base: Options) {
     oo_holds(&db, &model, &format!("{tag}, repaired"));
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// In one file the same fall back opens with every key
+/// (`a_fallback_past_a_merges_landing`).
+#[test]
+fn a_fallback_past_a_merges_landing_opens_a_store_in_one_file_with_every_key() {
+    a_fallback_past_a_merges_landing(
+        "onefile",
+        Options {
+            one_file: true,
+            ..Options::default()
+        },
+    );
 }
 
 #[test]

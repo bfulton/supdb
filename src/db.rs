@@ -18592,7 +18592,17 @@ impl SlotChoice {
         tear: bool,
     ) -> Result<usize> {
         let slot = self.next();
-        manifest_write_slot(dir, slot, seq, covered_seq, needs_log, clean, names, &[], tear)?;
+        manifest_write_slot(
+            dir,
+            slot,
+            seq,
+            covered_seq,
+            needs_log,
+            clean,
+            names,
+            &[],
+            tear,
+        )?;
         self.landed(slot);
         // On the device: what no manifest from this one on lists is
         // room a store in one file may write over. A plain store's
@@ -40921,8 +40931,14 @@ impl Db {
         // same writes.
         if !had_manifest {
             mseq += 1;
-            let to =
-                slot.write_shape(dir, mseq, sealed, (needs_log, clean), &live, take(&mut tear))?;
+            let to = slot.write_shape(
+                dir,
+                mseq,
+                sealed,
+                (needs_log, clean),
+                &live,
+                take(&mut tear),
+            )?;
             synced[to] = mseq;
         } else if had_pending || upgrade {
             // Every name durable now, in a slot of this version; and the
@@ -40943,8 +40959,14 @@ impl Db {
                 open_synced.push(".".into());
             }
             mseq += 1;
-            let to =
-                slot.write_shape(dir, mseq, sealed, (needs_log, clean), &live, take(&mut tear))?;
+            let to = slot.write_shape(
+                dir,
+                mseq,
+                sealed,
+                (needs_log, clean),
+                &live,
+                take(&mut tear),
+            )?;
             open_synced.push(MANIFEST_SLOTS[to].into());
             synced[to] = mseq;
             if upgrade {

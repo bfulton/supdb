@@ -5097,7 +5097,11 @@ pub(crate) mod tests {
             "the premise: z1 is a memory file the cache cannot give back"
         );
         let envelopes = on_disk(&real).len();
-        assert!(v.persist_form(p1, &|n| n == p1b, z1, false, None).unwrap().0);
+        assert!(
+            v.persist_form(p1, &|n| n == p1b, z1, false, None)
+                .unwrap()
+                .0
+        );
         assert_eq!(
             on_disk(&real).len(),
             envelopes + 1,
