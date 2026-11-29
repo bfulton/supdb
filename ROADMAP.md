@@ -206,7 +206,9 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   crate, `aws-lc-rs` for its speed (it builds C, and not for a browser,
   which has its own). An envelope's stays AES-GCM, which is what a browser
   has; a store's is read by no browser and could be one with a wider
-  nonce. Open, for an outside review: which cipher a store takes; and
+  nonce, at no price to a cell: the cipher is chosen by the suite's cells
+  under it against the comparators', as any default is. Open, for an
+  outside review: which cipher a store takes; and
   whether `supdb::crypt` asks its caller for the hash as it asks for the
   cipher, the feature giving both. Done when a store is
   made and opened under the feature with a key and nothing else, the suite
@@ -252,14 +254,18 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   the store's key and a wide random value kept beside what it seals,
   so that a nonce has only to be unique within one open, which its count
   makes it. That answers the opens and not the copies, which hold one
-  open's key and one count between them: for those, a generation the
-  platform gives where there is one, such as vmgenid, or a cipher that a
-  nonce used twice does not break (AES-GCM-SIV, which `aws-lc-rs` has: a
-  repeat then says only that two records were the same), as the store's
-  own under the feature that supplies one. Open, for an outside review:
-  the derivation and what is kept beside it, and which of the two the
-  copies get. Done when neither two opens nor two such copies can share a
-  nonce to any harm, and a test resumes one state twice.
+  open's key and one count between them. For those, first what costs a
+  write nothing: a generation the platform gives, such as vmgenid, at
+  which the store draws its prefix again as it does after a fork. A cipher
+  that a nonce used twice does not break (AES-GCM-SIV, which `aws-lc-rs`
+  has) seals in two passes: it is for what no commit and no read waits on,
+  a key's wrap and a manifest's slot, and for a log's records or a file's
+  chunks only where the suite's cells under a cipher read it level with
+  the comparators' in two sittings. Open, for an outside review: the
+  derivation and what is kept beside it, and what a platform with no such
+  generation is told. Done when neither two opens nor two such copies can
+  share a nonce to any harm, a test resumes one state twice, and no cell
+  under a cipher reads slower for it.
 - [ ] **A form builder under a cipher out of the foreground's cores.**
   Under a cipher the form builder runs in the normal scheduling class: it
   holds the cache from its first read to its last, and a thread of the
