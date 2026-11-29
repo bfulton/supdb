@@ -224,13 +224,20 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   an epoch an open draws and the sealed slot carries). Done when the case
   is refused in a store test, every crash window of a rotation still opens,
   and the README's sentence on it goes.
-- [ ] **Nonces under a cipher across copies of a process the process
-  cannot see.** A fork draws a fresh prefix; a virtual machine's snapshot
-  resumed twice, or a process restored from a checkpoint, goes on from
-  one count in both copies. Done when a store's nonces are drawn so that
-  two such copies cannot share one (a per-open subkey wrapped under the
-  store's key, or a generation the platform gives, such as vmgenid), and
-  a test resumes one state twice.
+- [ ] **Nonces under a cipher, over a store's life and across copies of a
+  process the process cannot see.** A store's key never changes, and each
+  open draws eight random bytes as its nonces' prefix: two opens share one
+  by chance, one chance in 2^32 by about ninety-two thousand opens, and a
+  finished file's key over as many objects has the same count by the hash
+  of each object's id. A fork draws a fresh prefix; a virtual machine's
+  snapshot resumed twice, or a process restored from a checkpoint, goes on
+  from one count in both copies. Wanted: a key of each open's own, derived
+  from the store's key and a wide random value kept beside what it seals,
+  so that a nonce has only to be unique within one open, which its count
+  makes it; and a generation the platform gives, such as vmgenid, where
+  there is one. Open, for an outside review: the derivation and what is
+  kept beside it. Done when neither two opens nor two such copies can
+  share a nonce, and a test resumes one state twice.
 - [ ] **A form builder under a cipher out of the foreground's cores.**
   Under a cipher the form builder runs in the normal scheduling class: it
   holds the cache from its first read to its last, and a thread of the
