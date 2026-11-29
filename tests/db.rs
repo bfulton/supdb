@@ -4318,7 +4318,7 @@ fn a_wal_header_torn_by_power_loss_opens_and_is_rewritten() {
         let live = newest_wal(&d);
         assert_eq!(
             std::fs::metadata(&live).unwrap().len(),
-            8,
+            8 + 16,
             "a rotated WAL holds only its header"
         );
         std::fs::OpenOptions::new()
@@ -4722,7 +4722,9 @@ fn a_flipped_byte_anywhere_in_a_batch_loses_that_batch_and_the_ones_after() {
     let full = std::fs::read(&wal).unwrap();
     let tail = *ends.last().unwrap();
     assert!(full.len() >= tail && full[tail..].iter().all(|&b| b == 0));
-    for off in 8..tail {
+    // Past the file's header and page 0's: the batches, all in that page.
+    assert!(tail < 4096, "premise: the three batches in the log's first page");
+    for off in 8 + 16..tail {
         let dd = dir(&format!("flip-{off}"));
         for e in std::fs::read_dir(&d).unwrap() {
             let e = e.unwrap();
@@ -8853,7 +8855,7 @@ fn an_ordered_load_goes_straight_into_segments() {
         // Nothing but the WAL's eight-byte header.
         let (_, _, written) = db.wal_durable();
         assert!(
-            written <= 8,
+            written <= 8 + 16,
             "the WAL took {written} bytes under an ordered load"
         );
         // The segments closed at the seal threshold, and joined as a
@@ -8871,7 +8873,7 @@ fn an_ordered_load_goes_straight_into_segments() {
             m.append(&mut db, &key(k), &val(k));
         }
         db.commit().unwrap();
-        assert!(db.wal_durable().2 <= 8);
+        assert!(db.wal_durable().2 <= 8 + 16);
         let (parts, l0) = db.levels();
         // Not in order: inserts past the end, then an update of a loaded
         // key. The inserts went into the run; at the update the run's
@@ -9110,10 +9112,10 @@ fn a_value_the_record_cannot_hold_sends_its_batch_through_the_wal() {
         // (`Options::run_spare`).
         let began = std::fs::metadata(d.join("direct-00000000.tmp")).is_ok_and(|m| m.len() > 0);
         if big {
-            assert!(written > 8, "{name}: through the WAL");
+            assert!(written > 8 + 16, "{name}: through the WAL");
             assert!(!began, "{name}: no segment opened");
         } else {
-            assert!(written <= 8, "{name}: the WAL untouched");
+            assert!(written <= 8 + 16, "{name}: the WAL untouched");
             assert!(began, "{name}: a segment open");
         }
         db.crash();
@@ -18985,12 +18987,12 @@ fn a_loose_rotation_syncs_nothing_and_a_gap_at_its_boundary_ends_the_log() {
     drop(db);
     assert_eq!(
         std::fs::read(d.join("wal-00000000")).unwrap()[7],
-        4,
+        0x14,
         "the first file heads the chain"
     );
     assert_eq!(
         std::fs::read(d.join("wal-00000001")).unwrap()[7],
-        5,
+        0x15,
         "the new file says the one before it was left loose"
     );
     // The power loss: the closed file's last batch torn, the new file whole.
@@ -19021,7 +19023,7 @@ fn a_loose_rotation_syncs_nothing_and_a_gap_at_its_boundary_ends_the_log() {
     }
     assert_eq!(
         std::fs::metadata(dd.join("wal-00000001")).unwrap().len(),
-        8,
+        8 + 16,
         "the live file is cut to its header"
     );
     db.append(b"after", b"A");
@@ -19035,7 +19037,7 @@ fn a_loose_rotation_syncs_nothing_and_a_gap_at_its_boundary_ends_the_log() {
     let dd = crashed("loose-rotation-chained");
     let p = dd.join("wal-00000001");
     let mut file = std::fs::read(&p).unwrap();
-    file[7] = 4;
+    file[7] = 0x14;
     std::fs::write(&p, &file).unwrap();
     let e = Db::open(&dd, buffered.clone())
         .err()
@@ -19059,7 +19061,7 @@ fn a_loose_rotation_syncs_nothing_and_a_gap_at_its_boundary_ends_the_log() {
     }
     db.commit().unwrap();
     drop(db);
-    assert_eq!(std::fs::read(d2.join("wal-00000001")).unwrap()[7], 4);
+    assert_eq!(std::fs::read(d2.join("wal-00000001")).unwrap()[7], 0x14);
     tear(&d2.join("wal-00000000"));
     let e = Db::open(&d2, durable)
         .err()
@@ -19121,7 +19123,7 @@ fn the_first_sync_by_policy_after_a_loose_rotation_syncs_the_closed_file_and_cha
     let w = db.seal_waits();
     assert!(w.rotated_unsynced > 0 && w.loose_synced == 0, "{w:?}");
     let header = |d: &std::path::Path| std::fs::read(d.join("wal-00000001")).unwrap()[7];
-    assert_eq!(header(&d), 5, "left loose");
+    assert_eq!(header(&d), 0x15, "left loose");
     // The next commit is the policy's first sync.
     for _ in 0..8 {
         db.append(&key(n), &val);
@@ -19133,7 +19135,7 @@ fn the_first_sync_by_policy_after_a_loose_rotation_syncs_the_closed_file_and_cha
         w.loose_synced, 1,
         "the sync by policy synced the file the rotation left loose: {w:?}"
     );
-    assert_eq!(header(&d), 4, "and chained the live file's header");
+    assert_eq!(header(&d), 0x14, "and chained the live file's header");
     drop(db);
     let db = Db::open(&d, policy.clone()).unwrap();
     for i in 0..n {
@@ -19155,11 +19157,11 @@ fn the_first_sync_by_policy_after_a_loose_rotation_syncs_the_closed_file_and_cha
     let d2 = dir("loose-synced");
     let mut db = Db::create(&d2, shape).unwrap();
     rotate_once(&mut db, &mut 0);
-    assert_eq!(header(&d2), 5);
+    assert_eq!(header(&d2), 0x15);
     db.sync().unwrap();
     let w = db.seal_waits();
     assert_eq!(w.loose_synced, 1, "{w:?}");
-    assert_eq!(header(&d2), 4, "chained by the caller's sync");
+    assert_eq!(header(&d2), 0x14, "chained by the caller's sync");
     drop(db);
 }
 
