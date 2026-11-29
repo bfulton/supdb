@@ -86,6 +86,7 @@ Rounds run on the merged tree (`release/tools/round.sh`):
 | b10 | `539851a` (the zpages flakes' second round) | all green | against `28ad85a`: green | green |
 | b11 | `dd5f991` (the zpages flakes' third round, tests alone) | all green | not counted: no engine line moved since `539851a` | green |
 | b12 | `ebc4d0c8` (four test fixes taken from the parallel branch `claude/jolly-maxwell-g6h8hh`: the settle-asks test, the cover-resident test, the copies' tests' looks) | all green | not counted: no engine line moved since `539851a` | green |
+| b13 | `e8b74405` (the unsafe pass's third round by pull request #40, `5a5fa103`; the landing-first tests' wait) | all green | `2a3e49ea` against `539851a`, with the four shared-table probes: green. A shared table's read 43.0 an op down at the suite's shape and 53.3 mixed, its in-place update 42.0 and 56.7 down, every other probe level. A first count, made by a kept copy of the script older than those probes, read red by `Readers::oldest_walk` on `merge`: 26 calls against 24 at one cost a call, the walk's run-to-run bound having stayed on `oldest_for` when the spill pass split it (`c91a939b`) | green |
 
 ## Branches still to merge
 
