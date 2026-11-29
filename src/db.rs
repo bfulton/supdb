@@ -17079,6 +17079,11 @@ struct SharedTable {
     /// table may hold -- a handle's that wrote and the writer's -- passes
     /// before the table is settled (`Reader::settle_idle`).
     idle_tag: AtomicU64,
+    /// The handles' writes (`Shared::handle_writes`) the scan that closed
+    /// the table found, written before its close is visible: a seal of
+    /// the closed table keeps the next one shared only for a handle that
+    /// has written since (`Db::seal_live`).
+    idle_seen: AtomicU64,
 }
 
 /// A writer's strides of one shared table's arenas, and the ranges of its
@@ -18725,6 +18730,13 @@ struct Slot {
     /// by the accessors, which sum the slots.
     scans: AtomicU64,
     blockpath: AtomicU64,
+    /// The writes this slot's handle has asked of a shared live table
+    /// since it joined `Shared::writer_slots`, refused ones and its claim
+    /// (`Db::writer`) among them: written by the handle alone, a plain
+    /// load and store on this line, and summed under the list's lock
+    /// where the store asks whether a handle has written
+    /// (`Shared::handle_writes`).
+    shared_writes: AtomicU64,
     /// Reads and scans this handle made over a store with pieces and no
     /// partition (`Options::adaptive_shape`).
     unshaped: AtomicU64,
@@ -18863,6 +18875,7 @@ impl Slot {
             page: AtomicU64::new(0),
             scans: AtomicU64::new(0),
             blockpath: AtomicU64::new(0),
+            shared_writes: AtomicU64::new(0),
             unshaped: AtomicU64::new(0),
             lag: AtomicU64::new(0),
             takes: AtomicU64::new(0),
@@ -19348,6 +19361,7 @@ impl MemTable {
                     head_ahead: false,
                     lazy_len: false,
                     idle_tag: AtomicU64::new(0),
+                    idle_seen: AtomicU64::new(0),
                 })
             }),
         }
@@ -28011,13 +28025,10 @@ struct Shared {
     /// The reader slots of the handles that have written a shared table,
     /// which a freeze waits out (`Db::close_shared`).
     writer_slots: std::sync::Mutex<Vec<usize>>,
-    /// `writer_slots`' length, kept under its lock, for the scans that ask
-    /// whether a handle writes without taking it (`Reader::leave_idle`).
-    writers_live: AtomicUsize,
-    /// The times `writer_slots` has gone empty, kept under its lock: a
-    /// scan's rent toward a close starts over when this moves
-    /// (`Reader::leave_idle`).
-    writers_quiet: AtomicU64,
+    /// The writes of the handles that have left `writer_slots`, added
+    /// under its lock as each leaves, so that what `handle_writes` sums
+    /// never goes down.
+    writes_departed: AtomicU64,
     /// The writer's own reader slot, which it pins for each of its
     /// operations under `Options::writer_pins` and a close begun by a scan
     /// waits out (`Reader::settle_idle`); `usize::MAX` until the open has
@@ -29063,14 +29074,29 @@ impl Drop for Shared {
 }
 
 impl Shared {
-    /// `writer_slots`, `w`, as its lock holds it, counted for the scans
-    /// that read it without the lock (`writers_live`), and a list gone
-    /// empty counted as the handles going quiet (`writers_quiet`).
-    fn writers_counted(&self, w: &[usize]) {
-        if w.is_empty() {
-            self.writers_quiet.fetch_add(1, AtomicOrdering::Release);
-        }
-        self.writers_live.store(w.len(), AtomicOrdering::Release);
+    /// The writes every handle has asked of a shared live table, those
+    /// that left the list with theirs, and whether a handle that has
+    /// written is still alive (`writer_slots`): the store asks whether a
+    /// handle has written since it last looked by whether the first has
+    /// moved, so that a handle alive and idle -- a pool's connection that
+    /// wrote once and now reads -- counts as writing no longer than it
+    /// writes (`Reader::leave_idle`, `Db::share_look`).
+    fn handle_writes(&self) -> (u64, bool) {
+        let w = self.writer_slots.lock().unwrap_or_else(|e| e.into_inner());
+        let listed: u64 = w
+            .iter()
+            .map(|&s| {
+                self.readers.slots[s]
+                    .shared_writes
+                    .load(AtomicOrdering::Acquire)
+            })
+            .sum();
+        (
+            self.writes_departed
+                .load(AtomicOrdering::Relaxed)
+                .wrapping_add(listed),
+            !w.is_empty(),
+        )
     }
 
     /// Whether a job that starts now has its large arrays mapped
@@ -30283,6 +30309,12 @@ pub struct Db {
     /// table's entries before the writer pays a seal to leave it.
     share_own: u64,
     share_rent: u64,
+    /// The writes the handles had asked of a shared table at the writer's
+    /// last look (`Shared::handle_writes`, `share_look`), and whether that
+    /// look found a handle that had written since the one before: what a
+    /// seal in the same commit chooses the next table by (`seal_live`).
+    share_seen: u64,
+    share_wrote: bool,
     /// A shared table has been frozen since `max_key` was last brought up
     /// to the store (`refresh_max_key`): a handle's write, and the
     /// writer's own into a shared table, moves no `max_key`, so the keys
@@ -30687,8 +30719,13 @@ impl Drop for Reader {
                     .writer_slots
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
+                let mine = self.shared.readers.slots[slot]
+                    .shared_writes
+                    .load(AtomicOrdering::Relaxed);
+                self.shared
+                    .writes_departed
+                    .fetch_add(mine, AtomicOrdering::Relaxed);
                 w.retain(|&s| s != slot);
-                self.shared.writers_counted(&w);
             }
             if self.counted {
                 // A release: a writer that overwrites in place once the
@@ -31234,15 +31271,22 @@ impl Reader {
                 "a handle holding a snapshot does not write: a freeze would wait for it",
             ));
         }
+        let writes = &self.shared.readers.slots[slot].shared_writes;
         if !self.wrote_shared.replace(true) {
             let mut w = self
                 .shared
                 .writer_slots
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            // A slot another handle held keeps that handle's count, which
+            // left with it (`writes_departed`).
+            writes.store(0, AtomicOrdering::Relaxed);
             w.push(slot);
-            self.shared.writers_counted(&w);
         }
+        writes.store(
+            writes.load(AtomicOrdering::Relaxed).wrapping_add(1),
+            AtomicOrdering::Release,
+        );
         Ok(())
     }
 
@@ -33687,21 +33731,18 @@ impl Reader {
         let asked = self.share_scanned.take();
         self.share_passed
             .set(self.share_passed.get().saturating_add(asked));
-        let [uid, quiet, rent] = self.idle_rent.get();
-        if self.shared.writers_live.load(AtomicOrdering::Acquire) != 0 {
-            self.idle_rent.set([uid, quiet, 0]);
-            return;
-        }
-        // The first scan to find none, of this table and since the handles
-        // last went quiet: what came before may have been asked beside a
-        // handle that wrote, so the rent starts here, at nothing.
-        let now = self.shared.writers_quiet.load(AtomicOrdering::Acquire);
-        if (uid, quiet) != (st.uid, now) {
+        // The first scan of this table to find no handle has written since
+        // the scan before: what came before may have been asked beside a
+        // handle that wrote, so the rent starts here, at nothing. A handle
+        // alive and idle stops the rent no more than a gone one does.
+        let [uid, seen, rent] = self.idle_rent.get();
+        let (now, _) = self.shared.handle_writes();
+        if (uid, seen) != (st.uid, now) {
             self.idle_rent.set([st.uid, now, 0]);
             return;
         }
         let rent = rent.saturating_add(asked);
-        self.idle_rent.set([uid, quiet, rent]);
+        self.idle_rent.set([uid, seen, rent]);
         if rent < mem.len() as u64 {
             return;
         }
@@ -33712,6 +33753,7 @@ impl Reader {
         {
             return;
         }
+        st.idle_seen.store(now, AtomicOrdering::Relaxed);
         // As the writer's freeze closes a table (`Db::close_shared`): a
         // write reads `closed` after it has pinned, so one that read it
         // open pinned below the epoch bumped here, and one pinned at or
@@ -47289,8 +47331,7 @@ impl Db {
             live_handles: AtomicUsize::new(0),
             shared_cap: AtomicUsize::new(opts.shared_cap(opts.seal_bytes)),
             writer_slots: std::sync::Mutex::new(Vec::new()),
-            writers_live: AtomicUsize::new(0),
-            writers_quiet: AtomicU64::new(0),
+            writes_departed: AtomicU64::new(0),
             writer_pin: AtomicUsize::new(usize::MAX),
             share_idle: Default::default(),
             shares: opts.shares(),
@@ -47488,6 +47529,8 @@ impl Db {
             share_next: false,
             share_own: 0,
             share_rent: 0,
+            share_seen: 0,
+            share_wrote: false,
             max_key_stale: false,
             share_quiet: false,
             share_flip: std::cell::Cell::new(false),
@@ -48772,8 +48815,7 @@ impl Db {
             live_handles: AtomicUsize::new(0),
             shared_cap: AtomicUsize::new(opts.shared_cap(opts.seal_bytes)),
             writer_slots: std::sync::Mutex::new(Vec::new()),
-            writers_live: AtomicUsize::new(0),
-            writers_quiet: AtomicU64::new(0),
+            writes_departed: AtomicU64::new(0),
             writer_pin: AtomicUsize::new(usize::MAX),
             share_idle: Default::default(),
             shares: opts.shares(),
@@ -48971,6 +49013,8 @@ impl Db {
             share_next: false,
             share_own: 0,
             share_rent: 0,
+            share_seen: 0,
+            share_wrote: false,
             max_key_stale: false,
             share_quiet: false,
             share_flip: std::cell::Cell::new(false),
@@ -51278,7 +51322,7 @@ impl Db {
         // Sharing on demand: a seal makes the next table, so it is where
         // leaving the shared form costs nothing, and with no handle that
         // writes the next table is the one writer's.
-        if self.share_next && !self.writers_any() {
+        if self.share_next && !self.handle_wrote() {
             self.share_next = false;
             self.shared.share_counts[2].fetch_add(1, AtomicOrdering::Relaxed);
         }
@@ -51346,16 +51390,39 @@ impl Db {
         self.seal_table(frozen)
     }
 
+    /// Whether a handle alive has written since the store last found the
+    /// handles quiet, for a seal choosing its next table (`seal_live`):
+    /// over a live table a scan closed, since that scan's count
+    /// (`SharedTable::idle_seen`), since the close says they were quiet
+    /// across the scans before it; otherwise since the writer's last look
+    /// (`share_look`), or at that look.
+    fn handle_wrote(&self) -> bool {
+        let (total, alive) = self.shared.handle_writes();
+        if !alive {
+            return false;
+        }
+        let mem = self.mem();
+        if let Some(st) = mem.shared.as_deref() {
+            if mem.closed.load(AtomicOrdering::Acquire)
+                && st.idle_tag.load(AtomicOrdering::Acquire) != 0
+            {
+                return total != st.idle_seen.load(AtomicOrdering::Relaxed);
+            }
+        }
+        self.share_wrote || total != self.share_seen
+    }
+
     /// Sharing on demand (`Options::share_on_write`), looked at where a
     /// commit begins, the one place the writer changes the kind of its
     /// live table for want of one.
     ///
-    /// Over the one writer's table: a handle that writes is alive
-    /// (`writers_any`), which is a handle whose write the table refused or
-    /// is about to, since the writer leaves the shared form only where
-    /// none is, and a shared table is installed for it. Over a shared
-    /// table: with a handle that writes, nothing, and the rent starts
-    /// over. With none, the writer's
+    /// A handle writes when it is alive and has asked a write of a shared
+    /// table since the look before (`Shared::handle_writes`): one alive
+    /// and idle, which wrote once and now only reads, does not. Over the
+    /// one writer's table such a handle is one whose write the table
+    /// refused, and a shared table is installed for it. Over a shared
+    /// table: with a handle that has written since the look before, alive
+    /// or gone, nothing, and the rent starts over. With none, the writer's
     /// own writes into the table and the entries its own scans asked for
     /// since its last look are added to the rent, from the first look that
     /// found none, and once the rent has come to the table's entries the
@@ -51373,20 +51440,32 @@ impl Db {
         let work = std::mem::take(&mut self.share_own)
             .saturating_add(self.r.share_scanned.take())
             .saturating_add(self.r.share_passed.take());
+        // A handle that writes: one alive that has written since the last
+        // look, a write it was refused or its claim among them -- not one
+        // that is alive and idle. Kept for the seal this commit may make,
+        // which chooses the next table by it (`seal_live`). A handle that
+        // wrote since and is gone asks for no table, but the work since
+        // was done beside it.
+        let (total, alive) = self.shared.handle_writes();
+        let moved = total != std::mem::replace(&mut self.share_seen, total);
+        let wrote = moved && alive;
+        self.share_wrote = wrote;
         if self.mem().shared.is_none() {
             self.share_quiet = false;
-            if self.writers_any() {
+            if wrote {
                 self.share()?;
             }
             return Ok(());
         }
-        if self.writers_any() {
+        if moved {
             self.share_quiet = false;
             // A table a scan closed while no handle wrote
             // (`Reader::leave_idle`) refuses the handle that has come since,
             // as the one writer's table does: it is replaced by a fresh
-            // shared one, as that is.
-            if self.mem().closed.load(AtomicOrdering::Acquire) {
+            // shared one, as that is. A write since the look before that
+            // the close found already made is in the closed table, and asks
+            // for nothing (`handle_wrote`).
+            if wrote && self.mem().closed.load(AtomicOrdering::Acquire) && self.handle_wrote() {
                 self.share()?;
             }
             return Ok(());
@@ -51403,18 +51482,6 @@ impl Db {
             self.unshare()?;
         }
         Ok(())
-    }
-
-    /// Whether a handle that has written a shared table is alive
-    /// (`Shared::writer_slots`): a handle joins the list before its first
-    /// write pins, shared table or not, and leaves it at its drop.
-    fn writers_any(&self) -> bool {
-        !self
-            .shared
-            .writer_slots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
     }
 
     /// The live table made a shared one for the handles that asked

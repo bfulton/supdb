@@ -1824,6 +1824,15 @@ threaded read on three threads read 9.0M to 12.4M a second across its five
 reps: in a roster the two arms run minutes apart, and the cell is the
 host's speed at each.
 
+A handle writes while it is alive and has asked a write of the shared
+table since the store last looked, a write refused included; one alive
+and idle -- a pool's connection that wrote once and now only reads -- does
+not. Each handle counts the writes it asks in a word on its own slot's
+line, which no other thread writes, and the store sums the words of the
+handles on the writers' list, with those of the handles gone, where it
+asks (`Shared::handle_writes`): a sum that has moved since the last look
+says a handle wrote between them.
+
 The way back is the writer's. A seal makes the next table, so a seal that
 finds no handle that writes makes the one writer's, at no cost of its own.
 A commit that finds none counts the writer's own writes into the table and
@@ -1835,7 +1844,9 @@ table's entries and a merge of its piece, so the store has done about that
 much work in the form that suits its work less before it pays to leave, and
 handles that come and go cost a leave only after as much work without
 them. The freeze settles the table, and the store reads with its block
-cache from there, the table on its way to a segment.
+cache from there, the table on its way to a segment. Work since a look at
+which a handle had written, whether it is alive or gone at the next,
+counts for nothing.
 
 A writer that only reads never commits, and a store whose handles had
 stopped writing scanned by merging until it did: at a hundred thousand
@@ -1845,8 +1856,9 @@ entries a second, where the arm whose threads take the one writer read
 258 to 710 thousand through its cache (`share_left
 supdb-heldnoframes,supdb-heldnoshare 100000 2 2 5`, below, with the
 engine at `ac33a8c`). So the scans leave too (`Reader::leave_idle`). With no
-handle that writes, a scan's entries count toward the same rent, its
-handle's own from the first scan to find none, and the scan that brings
+handle that has written since the scan before, alive or gone, a scan's
+entries count toward the same rent, its handle's own from the first scan
+to find none, and the scan that brings
 them to the table's entries closes the table: the epoch bumped and the
 pins synced, as a freeze's close does, and nothing waited for, since a
 scan may be the writer's own or on the thread that holds the writer's
@@ -1861,6 +1873,10 @@ closes. The closed table is left by the paths a full one is: the writer's
 next write seals it for the one writer's table, an empty one included
 (`Db::seal_live`), and a handle that writes is refused and asks, and the
 writer's commit installs a fresh shared table for it (`Db::share_look`).
+Over a closed table both ask whether a handle has written since the scan
+that closed it (`SharedTable::idle_seen`, `Db::handle_wrote`): a write
+the close found already made is in the closed table and asks for
+nothing.
 
 Measured as the item asked, the store scanned with no commit after its
 handles' writes (`share_left supdb-heldnoframes,supdb-heldnoshare SIZE 4 2
