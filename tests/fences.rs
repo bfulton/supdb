@@ -478,7 +478,8 @@ fn a_merge_writes_an_empty_partition_for_a_fence_no_input_key_lies_in() {
 /// heads where a head is a whole key, and off the records otherwise: a
 /// store whose keys are of one length reads every input's keys off its
 /// heads, and a store whose keys are of two reads every input's off the
-/// records.
+/// records; either way the merge writes every key with its values in
+/// order, which a scan and a reopen read back against the model.
 #[test]
 fn a_merges_first_pass_over_the_heads_writes_what_the_records_write() {
     for mixed in [false, true] {
@@ -502,8 +503,11 @@ fn a_merges_first_pass_over_the_heads_writes_what_the_records_write() {
                 format!("key-{k:05}").into_bytes()
             }
         };
+        let mut model: std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>> =
+            std::collections::BTreeMap::new();
         for k in 0..3000u32 {
             db.append(&key(k), b"0");
+            model.entry(key(k)).or_default().push(b"0".to_vec());
         }
         db.commit().unwrap();
         db.flush().unwrap();
@@ -513,14 +517,31 @@ fn a_merges_first_pass_over_the_heads_writes_what_the_records_write() {
         for round in 0..2u32 {
             for k in (round..3000u32).step_by(7) {
                 db.append(&key(k), b"n");
+                model.entry(key(k)).or_default().push(b"n".to_vec());
             }
             for k in 0..300u32 {
                 db.append(&key(90000 + k * 10 + round), b"m");
+                model
+                    .entry(key(90000 + k * 10 + round))
+                    .or_default()
+                    .push(b"m".to_vec());
             }
             db.commit().unwrap();
             db.seal().unwrap();
         }
         db.settle().unwrap();
+        let read_back = |db: &Db, when: &str| {
+            let mut got: std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>> =
+                std::collections::BTreeMap::new();
+            db.scan(
+                b"",
+                usize::MAX,
+                kv(&mut |k, v| got.entry(k.to_vec()).or_default().push(v.to_vec())),
+            )
+            .unwrap();
+            assert!(got == model, "mixed {mixed}: the merge's answers {when}");
+        };
+        read_back(&db, "after the merge");
         let (by_heads, by_records) = db.merge_key_sources();
         assert!(by_heads + by_records > 0, "a merge ran");
         if mixed {
@@ -535,6 +556,9 @@ fn a_merges_first_pass_over_the_heads_writes_what_the_records_write() {
             );
         }
         db.close().unwrap();
+        let db = Db::open(&d, common::options()).unwrap();
+        read_back(&db, "after a reopen");
+        drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

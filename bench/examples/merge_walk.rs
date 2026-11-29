@@ -1,11 +1,13 @@
 //! One merge of a partition and the pieces over it, priced by its own
 //! account (`SUPDB_MERGE_TRACE`'s `mergejob` line: the job's wall, its
-//! thread's CPU and its major faults by pass), in core, once a round.
+//! thread's CPU and its major faults by pass), in core, twice a round: the
+//! count `scripts/cost.sh` divides by, and every bound `scripts/cost-hot.txt`
+//! holds the probe's functions to, are of two merges a round.
 //!
 //! The store is built once: `KEYS` keys of the suite's shape into one
 //! partition, then `PIECES` seals, each rewriting a shuffled `1/PIECES` of
 //! the keys -- the full rewrite's shape, every key in the partition and in
-//! one piece. Each round copies it, opens the copy with the merge trigger
+//! one piece. Each trial copies it, opens the copy with the merge trigger
 //! at the pieces' count, seals one more piece so its landing plans the
 //! merge, and settles.
 //!
@@ -88,7 +90,7 @@ fn main() {
         // Dropped, not closed: a close's flush would merge the pieces.
         drop(db);
     }
-    for round in 0..rounds {
+    for (round, trial_n) in (0..rounds).flat_map(|r| [(r, 0), (r, 1)]) {
         copy_dir(&base, &trial);
         let mut db = Db::open(&trial, opts(pieces)).unwrap();
         let before = db.levels();
@@ -100,7 +102,7 @@ fn main() {
         db.seal().unwrap();
         db.settle().unwrap();
         println!(
-            "round {round} levels {before:?} -> {:?} seal+settle_ms {:.1}",
+            "round {round} trial {trial_n} levels {before:?} -> {:?} seal+settle_ms {:.1}",
             db.levels(),
             t.elapsed().as_secs_f64() * 1e3
         );

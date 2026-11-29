@@ -2565,8 +2565,9 @@ pub struct Options {
     /// under 640 MiB its scans read 1.01-1.04x while F read 0.88-0.96x and
     /// D 0.93-0.95x in both sittings, the thread re-reading entries the
     /// writer is rewriting. With `forms_settle_builds` it is the shape that
-    /// pays, and the two ship on together; `supdb-settlelate` leaves a
-    /// commit's batch to the backlog bound and the first scans after it.
+    /// pays, and the two ship on together; off, a commit's batch is left
+    /// to the backlog bound and the first scans after it, a shape the
+    /// tests set.
     #[doc(hidden)]
     pub forms_settle_every: bool,
     /// The commit's fill builds a form for every block its
@@ -2598,8 +2599,7 @@ pub struct Options {
     /// 1.05-1.29x, where the scrambled A mix, whose commits do the filing,
     /// read 0.81-0.86x and the one-percent burst after a pass of scans at
     /// ten million keys 0.68x -- cells the comparators trail by three
-    /// times and more (`docs/engine.md`). `supdb-settlelate` is the shape
-    /// without the two.
+    /// times and more (`docs/engine.md`).
     #[doc(hidden)]
     pub forms_settle_builds: bool,
     /// EXPERIMENT: a commit that files the first batch after a scan on the
@@ -44339,12 +44339,11 @@ impl Db {
     /// key space.
     /// The layout of `segs` (`State::layout`) as a publish over `cur`
     /// makes it: a partition keeps its predecessor's -- the one at the
-    /// same fences -- when it is that partition, or, where `rebase`, one
-    /// a merge rewrote over the same blocks; any other takes its own.
+    /// same fences -- when it is that partition, or one a merge rewrote
+    /// over the same blocks; any other takes its own.
     fn layout_of(
         cur: &State,
         segs: &[std::sync::Arc<Seg>],
-        rebase: bool,
         asked: &[AtomicU64; 2],
         rd: Option<&Reader>,
     ) -> Vec<u64> {
@@ -44356,9 +44355,7 @@ impl Db {
                 let was = parts.iter().position(|q| q.lo == seg.lo && q.hi == seg.hi);
                 match was {
                     Some(q) if std::sync::Arc::ptr_eq(&parts[q], seg) => cur.layout[q],
-                    Some(q) if rebase && Db::same_blocks(&parts[q], seg, asked, rd) => {
-                        cur.layout[q]
-                    }
+                    Some(q) if Db::same_blocks(&parts[q], seg, asked, rd) => cur.layout[q],
                     _ => seg.blob.id(),
                 }
             })
@@ -54050,13 +54047,7 @@ impl Maint {
             // SAFETY: this handle is pinned for its operation, and a state
             // is freed only past every pinned slot.
             let cur = unsafe { &*cur_p };
-            let layout = Db::layout_of(
-                cur,
-                &segs,
-                true,
-                &self.shared.same_blocks_asked,
-                Some(&self.r),
-            );
+            let layout = Db::layout_of(cur, &segs, &self.shared.same_blocks_asked, Some(&self.r));
             let from = Db::replaced_from(&self.opts, &self.shared);
             let mut swapped_live = false;
             let mut retired_table = false;

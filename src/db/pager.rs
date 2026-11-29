@@ -775,7 +775,8 @@ impl Pager {
 
     /// A test's: whether an ask of several chunks leaves each chunk's
     /// ciphertext to its own fault, the shape before the ask together.
-    #[cfg(test)]
+    /// Its one caller is a Linux test's, as its neighbours' are.
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn keep_apart(&self, apart: bool) {
         self.apart.store(apart, Ordering::Relaxed);
     }

@@ -1111,7 +1111,7 @@ fn the_fills_room_is_closed_by_pressure_and_not_by_a_refault() {
         refused[2], 0,
         "commits refused for want of room: {refused:?}"
     );
-    // Past the line: nothing more under either.
+    // Past the line: nothing more.
     inject.set_refault_rate(300.0);
     stretch(&mut db, &mut want, 900);
     assert_eq!(db.settle_built(), built, "past the line, no build");
