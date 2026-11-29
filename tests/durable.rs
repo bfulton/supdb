@@ -10035,18 +10035,20 @@ fn an_open_finds_no_merge_in_the_crash_window_past_its_slot() {
     db.hold_owed_slot(true);
     db.hold_merge_landing(true);
     db.flush().unwrap();
-    assert_eq!(
-        db.owed_slots_held(),
-        0,
-        "the slot naming the merge's run is on the device before the merge starts"
-    );
+    // Read, and the hold let go before anything is asserted of it: a slot
+    // left owed parks the segment work at the hold.
+    let owed = db.owed_slots_held();
+    db.hold_owed_slot(false);
     wait_for("the merge's outputs written, its landing held", || {
         db.merge_waits_at_landing()
     });
     copy_live(&db, &d, &c);
     db.hold_merge_landing(false);
-    db.hold_owed_slot(false);
     db.close().unwrap();
+    assert_eq!(
+        owed, 0,
+        "the slot naming the merge's run is on the device before the merge starts"
+    );
     let ends = oo_merge_ends(&c);
     assert!(
         !ends.is_empty(),
@@ -10064,6 +10066,71 @@ fn an_open_finds_no_merge_in_the_crash_window_past_its_slot() {
     );
     let db = Db::open(&c, opts).expect("the merge's crash window opens");
     oo_holds(&db, &model, "merge's crash window");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&c);
+}
+
+/// The same window under the arm whose seal's slot names its segments
+/// pending (`Options::manifest_pending`), in a store without block
+/// checksums, whose open trusts no pending name and takes the slot before.
+/// A seal's piece lands pending and the merge of the unpartitioned store
+/// starts over it: the names in doubt are published durable first, so the
+/// slot the open takes names the piece and covers the merge's output, and
+/// the open takes the store whole. Over the pending slot the output stood
+/// past the slot before, its last key the piece's alone, and the open
+/// would refuse a store a crash left.
+#[test]
+fn an_open_finds_no_merge_past_its_slot_beside_a_pending_name() {
+    let d = dir("oo-merge-pending");
+    let c = dir("oo-merge-pending-kill");
+    let opts = Options {
+        seal_bytes: 1 << 20,
+        manifest_pending: true,
+        promote: false,
+        l0_trigger: 1,
+        segment: SegmentOptions {
+            checksums: false,
+            ..Default::default()
+        },
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let mut model = BTreeMap::new();
+    // Written high to low, so the seal is the memtable's and the log holds
+    // the writes.
+    for k in (0..3000u32).rev() {
+        db.put(key(k).as_bytes(), b"v");
+        model.insert(key(k).into_bytes(), vec![b"v".to_vec()]);
+    }
+    db.commit().unwrap();
+    db.hold_merge_landing(true);
+    db.seal().unwrap();
+    wait_for("the merge's outputs written, its landing held", || {
+        db.merge_waits_at_landing()
+    });
+    copy_live(&db, &d, &c);
+    db.hold_merge_landing(false);
+    db.close().unwrap();
+    let ends = oo_merge_ends(&c);
+    assert!(
+        !ends.is_empty(),
+        "premise: the copy holds the merge's outputs"
+    );
+    let [newest, older] = oo_by_age(&c);
+    let (_, names) = oo_names(&std::fs::read(&newest).unwrap());
+    let taken = if names.iter().any(|(_, p)| *p) {
+        older
+    } else {
+        newest
+    };
+    let (covered, _) = oo_names(&std::fs::read(&taken).unwrap());
+    assert!(
+        ends.iter().all(|(_, e)| *e <= covered),
+        "no merge's output stands past the slot the open takes, covering {covered}: {ends:?}"
+    );
+    let db = Db::open(&c, opts).expect("the merge's crash window beside a pending name opens");
+    oo_holds(&db, &model, "merge beside a pending name");
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
     let _ = std::fs::remove_dir_all(&c);
