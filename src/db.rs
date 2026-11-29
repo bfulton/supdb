@@ -13795,16 +13795,71 @@ impl<'a> ArenaChunk<'a> {
     }
 }
 
+/// The cut of `len` bytes at address `a` into the accesses a racy copy
+/// makes (`racy_copy_out`, `racy_copy_in`), each handed to `step` as its
+/// offset and its size, a size's alignment at `a` plus the offset: under
+/// eight bytes, a byte at a time; otherwise a byte, a half and a word up to
+/// eight-byte alignment, eight-byte words four a turn, and the tail of
+/// under eight down by a word, a half and a byte. Decided by `a` and `len`
+/// alone, so a copy out and a copy in of one range make the same accesses
+/// and each byte is read at the size it is written.
+#[inline(always)]
+fn racy_cut(a: usize, len: usize, mut step: impl FnMut(usize, usize)) {
+    if len < 8 {
+        for i in 0..len {
+            step(i, 1);
+        }
+        return;
+    }
+    let mut i = 0;
+    if a & 1 != 0 {
+        step(i, 1);
+        i += 1;
+    }
+    if (a + i) & 2 != 0 {
+        step(i, 2);
+        i += 2;
+    }
+    if (a + i) & 4 != 0 {
+        step(i, 4);
+        i += 4;
+    }
+    // Eight-aligned, with at least a byte left: `len` is eight or more
+    // and the steps above at most seven.
+    let words = (len - i) / 8;
+    let fours = i + (words & !3) * 8;
+    while i < fours {
+        step(i, 8);
+        step(i + 8, 8);
+        step(i + 16, 8);
+        step(i + 24, 8);
+        i += 32;
+    }
+    for _ in 0..words & 3 {
+        step(i, 8);
+        i += 8;
+    }
+    let rest = len - i;
+    if rest & 4 != 0 {
+        step(i, 4);
+        i += 4;
+    }
+    if rest & 2 != 0 {
+        step(i, 2);
+        i += 2;
+    }
+    if rest & 1 != 0 {
+        step(i, 1);
+    }
+}
+
 /// `len` bytes at `src`, which other threads may be writing (a value a
 /// shared table overwrites in place under its record's sequence lock),
-/// copied to `dst` by relaxed atomic loads: a byte, a half and a word up to
-/// `src`'s eight-byte alignment, eight-byte words, then the tail the same
-/// way down. Each is a plain load's instruction; as plain loads they would
-/// race the writer's stores, which the memory model makes undefined
-/// however the lock's fences order them and whatever copy is kept.
-/// `racy_copy_in` cuts a range into the same accesses, so each byte is
-/// read at the size it is written. Whether the copy is whole is the lock's
-/// to say.
+/// copied to `dst` by relaxed atomic loads cut as `racy_cut` cuts them:
+/// each a plain load's instruction. As plain loads they would race the
+/// writer's stores, which the memory model makes undefined however the
+/// lock's fences order them and whatever copy is kept. Whether the copy is
+/// whole is the lock's to say.
 ///
 /// # Safety
 /// `src..src + len` lies in one live allocation, and every access to it
@@ -13813,65 +13868,31 @@ impl<'a> ArenaChunk<'a> {
 #[inline(always)]
 unsafe fn racy_copy_out(src: *const u8, dst: *mut u8, len: usize) {
     use std::sync::atomic::{AtomicU16, AtomicU8};
-    let mut i = 0;
-    // SAFETY: each access is inside both ranges, at its own size's
-    // alignment in `src` as the tests on the address hold; the caller's.
-    unsafe {
-        let a = src as usize;
-        if a & 1 != 0 && i < len {
-            *dst.add(i) = AtomicU8::from_ptr(src.add(i) as *mut u8).load(AtomicOrdering::Relaxed);
-            i += 1;
-        }
-        if (a + i) & 2 != 0 && i + 2 <= len {
-            let v = AtomicU16::from_ptr(src.add(i) as *mut u16).load(AtomicOrdering::Relaxed);
-            (dst.add(i) as *mut u16).write_unaligned(v);
-            i += 2;
-        }
-        if (a + i) & 4 != 0 && i + 4 <= len {
-            let v = AtomicU32::from_ptr(src.add(i) as *mut u32).load(AtomicOrdering::Relaxed);
-            (dst.add(i) as *mut u32).write_unaligned(v);
-            i += 4;
-        }
-        if (a + i) & 7 == 0 {
-            let word = |i: usize| {
-                let v = AtomicU64::from_ptr(src.add(i) as *mut u64).load(AtomicOrdering::Relaxed);
-                (dst.add(i) as *mut u64).write_unaligned(v);
-            };
-            // Four words a turn: the loop's own add, compare and branch
-            // were most of a word's price at the suite's hundred bytes.
-            while i + 32 <= len {
-                word(i);
-                word(i + 8);
-                word(i + 16);
-                word(i + 24);
-                i += 32;
-            }
-            while i + 8 <= len {
-                word(i);
-                i += 8;
+    racy_cut(src as usize, len, |i, n| {
+        // SAFETY: inside both ranges, at `n`'s alignment in `src`
+        // (`racy_cut`); the caller's.
+        unsafe {
+            let (s, d) = (src.add(i), dst.add(i));
+            match n {
+                1 => *d = AtomicU8::from_ptr(s as *mut u8).load(AtomicOrdering::Relaxed),
+                2 => (d as *mut u16).write_unaligned(
+                    AtomicU16::from_ptr(s as *mut u16).load(AtomicOrdering::Relaxed),
+                ),
+                4 => (d as *mut u32).write_unaligned(
+                    AtomicU32::from_ptr(s as *mut u32).load(AtomicOrdering::Relaxed),
+                ),
+                _ => (d as *mut u64).write_unaligned(
+                    AtomicU64::from_ptr(s as *mut u64).load(AtomicOrdering::Relaxed),
+                ),
             }
         }
-        if (a + i) & 3 == 0 && i + 4 <= len {
-            let v = AtomicU32::from_ptr(src.add(i) as *mut u32).load(AtomicOrdering::Relaxed);
-            (dst.add(i) as *mut u32).write_unaligned(v);
-            i += 4;
-        }
-        if (a + i) & 1 == 0 && i + 2 <= len {
-            let v = AtomicU16::from_ptr(src.add(i) as *mut u16).load(AtomicOrdering::Relaxed);
-            (dst.add(i) as *mut u16).write_unaligned(v);
-            i += 2;
-        }
-        while i < len {
-            *dst.add(i) = AtomicU8::from_ptr(src.add(i) as *mut u8).load(AtomicOrdering::Relaxed);
-            i += 1;
-        }
-    }
+    })
 }
 
 /// `len` bytes from `src`, which no other thread writes, stored over
 /// `dst`, which other threads may be reading (`racy_copy_out`), by relaxed
-/// atomic stores cut as `racy_copy_out` cuts its loads. The lock's fences
-/// order them around the lock word.
+/// atomic stores cut as `racy_cut` cuts them. The lock's fences order them
+/// around the lock word.
 ///
 /// # Safety
 /// `dst..dst + len` lies in one live allocation, this thread is the one
@@ -13880,57 +13901,22 @@ unsafe fn racy_copy_out(src: *const u8, dst: *mut u8, len: usize) {
 #[inline(always)]
 unsafe fn racy_copy_in(src: *const u8, dst: *mut u8, len: usize) {
     use std::sync::atomic::{AtomicU16, AtomicU8};
-    let mut i = 0;
-    // SAFETY: as `racy_copy_out`'s, with the ranges' roles swapped.
-    unsafe {
-        let a = dst as usize;
-        if a & 1 != 0 && i < len {
-            AtomicU8::from_ptr(dst.add(i)).store(*src.add(i), AtomicOrdering::Relaxed);
-            i += 1;
-        }
-        if (a + i) & 2 != 0 && i + 2 <= len {
-            let v = (src.add(i) as *const u16).read_unaligned();
-            AtomicU16::from_ptr(dst.add(i) as *mut u16).store(v, AtomicOrdering::Relaxed);
-            i += 2;
-        }
-        if (a + i) & 4 != 0 && i + 4 <= len {
-            let v = (src.add(i) as *const u32).read_unaligned();
-            AtomicU32::from_ptr(dst.add(i) as *mut u32).store(v, AtomicOrdering::Relaxed);
-            i += 4;
-        }
-        if (a + i) & 7 == 0 {
-            let word = |i: usize| {
-                let v = (src.add(i) as *const u64).read_unaligned();
-                AtomicU64::from_ptr(dst.add(i) as *mut u64).store(v, AtomicOrdering::Relaxed);
-            };
-            // Four words a turn, as `racy_copy_out`'s.
-            while i + 32 <= len {
-                word(i);
-                word(i + 8);
-                word(i + 16);
-                word(i + 24);
-                i += 32;
-            }
-            while i + 8 <= len {
-                word(i);
-                i += 8;
+    racy_cut(dst as usize, len, |i, n| {
+        // SAFETY: inside both ranges, at `n`'s alignment in `dst`
+        // (`racy_cut`); the caller's.
+        unsafe {
+            let (s, d) = (src.add(i), dst.add(i));
+            match n {
+                1 => AtomicU8::from_ptr(d).store(*s, AtomicOrdering::Relaxed),
+                2 => AtomicU16::from_ptr(d as *mut u16)
+                    .store((s as *const u16).read_unaligned(), AtomicOrdering::Relaxed),
+                4 => AtomicU32::from_ptr(d as *mut u32)
+                    .store((s as *const u32).read_unaligned(), AtomicOrdering::Relaxed),
+                _ => AtomicU64::from_ptr(d as *mut u64)
+                    .store((s as *const u64).read_unaligned(), AtomicOrdering::Relaxed),
             }
         }
-        if (a + i) & 3 == 0 && i + 4 <= len {
-            let v = (src.add(i) as *const u32).read_unaligned();
-            AtomicU32::from_ptr(dst.add(i) as *mut u32).store(v, AtomicOrdering::Relaxed);
-            i += 4;
-        }
-        if (a + i) & 1 == 0 && i + 2 <= len {
-            let v = (src.add(i) as *const u16).read_unaligned();
-            AtomicU16::from_ptr(dst.add(i) as *mut u16).store(v, AtomicOrdering::Relaxed);
-            i += 2;
-        }
-        while i < len {
-            AtomicU8::from_ptr(dst.add(i)).store(*src.add(i), AtomicOrdering::Relaxed);
-            i += 1;
-        }
-    }
+    })
 }
 
 impl Drop for ByteArena {
@@ -14974,6 +14960,7 @@ impl MemTable {
 
     /// Shared records: the atomic word of eight bytes at `at` in the value
     /// arena, a record's chain head.
+    #[inline]
     fn rec_word64(&self, at: usize) -> &AtomicU64 {
         let (p, w) = self.vals.block(at, 8);
         // SAFETY: inside the block, as `block` checked.
@@ -14992,6 +14979,7 @@ impl MemTable {
 
     /// Shared records: the atomic word of four bytes at `at`, a record's
     /// count or lock.
+    #[inline]
     fn rec_word32(&self, at: usize) -> &AtomicU32 {
         let (p, w) = self.vals.block(at, 4);
         // SAFETY: inside the block, as `block` checked.
@@ -63449,6 +63437,25 @@ mod shared_table {
             );
             assert_eq!(lean(&m, &a), ("absent", vec![]));
             idx.slots[i].store(0, Relaxed);
+        }
+    }
+
+    /// The racy copies' cut (`racy_cut`) covers every byte of the range
+    /// once, in order, each access at its size's alignment, at every
+    /// address modulo eight and every length to past ten words.
+    #[test]
+    fn the_racy_cut_covers_the_range_in_aligned_steps() {
+        for a in 64..72usize {
+            for len in 0..=80 {
+                let mut at = 0;
+                super::racy_cut(a, len, |i, n| {
+                    assert_eq!(i, at, "addr {a} len {len}: a step out of order");
+                    assert!(matches!(n, 1 | 2 | 4 | 8), "a step of {n}");
+                    assert_eq!((a + i) % n, 0, "addr {a} len {len}: {n} at {i} unaligned");
+                    at += n;
+                });
+                assert_eq!(at, len, "addr {a} len {len}: the steps cover {at}");
+            }
         }
     }
 
