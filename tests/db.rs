@@ -18479,6 +18479,7 @@ fn a_load_nobody_reads_files_no_forms() {
     db.settle().unwrap();
     assert!(db.levels().0 > 0, "the load left partitions");
     let built0 = db.blocks_built().1;
+    let far0 = db.settle_refusals()[1];
     // Random-order updates over the whole key space, committed in
     // batches of a thousand, with nothing reading between them.
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
@@ -18508,6 +18509,13 @@ fn a_load_nobody_reads_files_no_forms() {
         db.settle_refusals(),
         db.upkeep_abandon_state(),
         db.upkeep_outran()
+    );
+    // The premise: the commits' maintenance was asked over the stretch
+    // and refused it as far from every scan, so that nothing built is
+    // the clause's and not a stretch no maintenance looked at.
+    assert!(
+        db.settle_refusals()[1] > far0,
+        "the commits' maintenance refused nothing as far: {did}"
     );
     assert_eq!(
         built, 0,
