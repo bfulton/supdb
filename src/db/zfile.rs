@@ -9686,9 +9686,9 @@ impl StrideBody {
     ///
     /// # Safety
     /// `file` is the range the body was opened over, and `good` answers ok
-    /// only for a page no thread writes while the call stands
-    /// (`AskedRange::span`): asked for under the read's pin or hold, or a
-    /// mapped file's (`ZFile::stride_page`).
+    /// only for a page no thread writes while the call, and the slice it
+    /// returns, stand (`AskedRange::span`): asked for under the read's pin
+    /// or hold, or a mapped file's (`ZFile::stride_page`).
     #[inline]
     pub(super) unsafe fn values_at<'f>(
         &self,

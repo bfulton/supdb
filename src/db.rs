@@ -12497,6 +12497,18 @@ const REC_LOCK: usize = 12;
 const REC_ID: usize = 16;
 const REC_KLEN: usize = 20;
 const REC_HDR: usize = 24;
+// A record's offset in its arena is a multiple of eight
+// (`reserve_shared_aligned`, `Index::word`'s slot), and so is a block's
+// length, and a block's start is aligned to `blocks::ALIGN`: so a word at a
+// record's offset plus one of these is aligned for its width wherever the
+// offset is a multiple of eight, which `rec_word*` and `lean_words` assert
+// on the offset, where the compiler often sees it, and not on the address.
+const _: () = assert!(
+    blocks::ALIGN >= 8
+        && REC_HEAD.is_multiple_of(8)
+        && REC_COUNT.is_multiple_of(4)
+        && REC_LOCK.is_multiple_of(4)
+);
 
 /// The bytes a shared table's index is sized for an entry at: an entry with
 /// a key of sixteen bytes and no value lays down about this much.
@@ -15016,13 +15028,11 @@ impl MemTable {
     /// arena, a record's chain head.
     #[inline]
     fn rec_word64(&self, at: usize) -> &AtomicU64 {
+        // Aligned as the block is, which is at least eight (above).
+        assert!(at.is_multiple_of(8), "a record's word is eight-aligned");
         let (p, w) = self.vals.block(at, 8);
         // SAFETY: inside the block, as `block` checked.
         let p = unsafe { p.add(w) };
-        assert!(
-            p.cast::<u64>().is_aligned(),
-            "a record's word is eight-aligned"
-        );
         // SAFETY: eight aligned bytes of a block that lives as long as the
         // table, written as this atomic by every writer once the record is
         // published and by its maker alone before; reached from the
@@ -15035,13 +15045,11 @@ impl MemTable {
     /// count or lock.
     #[inline]
     fn rec_word32(&self, at: usize) -> &AtomicU32 {
+        // Aligned as the block is, which is at least eight (above).
+        assert!(at.is_multiple_of(4), "a record's word is four-aligned");
         let (p, w) = self.vals.block(at, 4);
         // SAFETY: inside the block, as `block` checked.
         let p = unsafe { p.add(w) };
-        assert!(
-            p.cast::<u32>().is_aligned(),
-            "a record's word is four-aligned"
-        );
         // SAFETY: as `rec_word64`.
         unsafe { AtomicU32::from_ptr(p as *mut u32) }
     }
@@ -17003,16 +17011,21 @@ impl MemTable {
         LeanChain::One(c.value, len, t.prev == NO_CHUNK)
     }
 
-    /// Shared records, lean: the lock and the head of the record at `p`, an
-    /// address `lean_find` gave.
+    /// Shared records, lean: the lock and the head of the record at `p`,
+    /// at offset `r` of the value arena, an address and an offset
+    /// `lean_find` gave.
     #[inline(always)]
-    fn lean_words(&self, p: *const u8) -> (&AtomicU32, &AtomicU64) {
-        // SAFETY: a record's header, eight-aligned (`reserve_shared_aligned`),
-        // in a block that lives as long as the table.
+    fn lean_words(&self, r: usize, p: *const u8) -> (&AtomicU32, &AtomicU64) {
+        // On the offset, which `lean_find` made a multiple of eight, so the
+        // compiler drops it; the address is the block's, aligned at least
+        // as much (`REC_HDR`'s assertion).
+        assert!(r.is_multiple_of(8), "a record is eight-aligned");
+        // SAFETY: a record's header, aligned as asserted, in a block that
+        // lives as long as the table.
         unsafe {
             (
-                &*(p.add(REC_LOCK) as *const AtomicU32),
-                &*(p.add(REC_HEAD) as *const AtomicU64),
+                AtomicU32::from_ptr(p.add(REC_LOCK) as *mut u32),
+                AtomicU64::from_ptr(p.add(REC_HEAD) as *mut u64),
             )
         }
     }
@@ -17028,12 +17041,12 @@ impl MemTable {
     /// longer than the frame's copy, which the layered read takes.
     #[inline(always)]
     fn lean_read<F: FnMut(&[u8])>(&self, hash: u64, key: &[u8], f: &mut F) -> LeanRead {
-        let p = match self.lean_find(hash, key, false) {
-            Ok(Some((_, p))) => p,
+        let (r, p) = match self.lean_find(hash, key, false) {
+            Ok(Some(rp)) => rp,
             Ok(None) => return LeanRead::Absent,
             Err(()) => return LeanRead::General,
         };
-        let (lock, head) = self.lean_words(p);
+        let (lock, head) = self.lean_words(r, p);
         let head_at = || match head.load(AtomicOrdering::Acquire) {
             0 => NO_CHUNK,
             h => h - 1,
@@ -17104,12 +17117,12 @@ impl MemTable {
         if !self.rewrites {
             return LeanWrite::Other;
         }
-        let p = match self.lean_find(hash, key, true) {
-            Ok(Some((_, p))) => p,
+        let (r, p) = match self.lean_find(hash, key, true) {
+            Ok(Some(rp)) => rp,
             Ok(None) => return LeanWrite::Absent,
             Err(()) => return LeanWrite::Other,
         };
-        let (lock, head) = self.lean_words(p);
+        let (lock, head) = self.lean_words(r, p);
         let v = shared_lock(lock);
         // Read after the lock is taken, as `rewrite_in_place` reads it.
         if self.closed.load(AtomicOrdering::SeqCst) {
@@ -63374,8 +63387,8 @@ mod shared_table {
 
     /// The lock word of `k`'s record.
     fn lock_of(m: &MemTable, k: &[u8]) -> u32 {
-        let (_, p) = m.lean_find(m.hash(k), k, false).unwrap().unwrap();
-        m.lean_words(p).0.load(Acquire)
+        let (r, p) = m.lean_find(m.hash(k), k, false).unwrap().unwrap();
+        m.lean_words(r, p).0.load(Acquire)
     }
 
     /// The lean read ends a key's read where the live table's chain is one
