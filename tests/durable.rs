@@ -2053,6 +2053,34 @@ fn a_failed_sync_of_a_loose_log_file_is_kept() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The second review's item 7: two errors between a commit's write and its
+/// sync were given back and not kept -- the open of a loose log file for
+/// its sync, and the chaining of the live header -- so the store went on
+/// with the commit's batch written and unsynced, and the next commit
+/// wrote behind it. Each is kept, and answered to every sync and commit
+/// after it.
+#[test]
+fn a_failed_open_of_a_loose_log_file_or_chain_of_its_header_is_kept() {
+    for (tag, fail) in [
+        ("open", Db::fail_next_loose_wal_open as fn(&mut Db)),
+        ("chain", Db::fail_next_wal_chain as fn(&mut Db)),
+    ] {
+        let (d, mut db) = rotated_loose(&format!("keep-{tag}"));
+        fail(&mut db);
+        assert!(
+            db.sync().is_err(),
+            "{tag}: the injected failure was reached"
+        );
+        kept(db.sync(), &format!("{tag}: the sync after"));
+        kept(
+            put_commit(&mut db, "z", "Z"),
+            &format!("{tag}: a commit after"),
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A failed fsync of the directory a rotation owes its new log file, where
 /// the sync by policy owes it, is never retried: the live log file and the
 /// files rotations closed loose are given guards (`Db::dir_guards`) and the
@@ -5270,7 +5298,22 @@ fn the_logs_header_says_how_its_frames_were_synced_and_the_open_keeps_it_true() 
         sync: SyncPolicy::EveryN(u32::MAX),
         ..opts.clone()
     };
+    Db::trace_dir_io(&d, true);
     let db = Db::open(&d, every.clone()).unwrap();
+    let synced = Db::traced_log_syncs(&d);
+    Db::trace_dir_io(&d, false);
+    // The strip reaches the device before a frame is written: the open's
+    // one fdatasync of the file, recorded where it was issued (the second
+    // review's nit: the byte alone was read, and a strip left unsynced
+    // passed).
+    assert_eq!(
+        synced
+            .iter()
+            .filter(|(p, _)| p.file_name().is_some_and(|n| n == wal.as_str()))
+            .count(),
+        1,
+        "the strip synced: {synced:?}"
+    );
     assert_eq!(
         kind(&d),
         WAL_CHAINED_KIND | WAL_SALTED_BIT,

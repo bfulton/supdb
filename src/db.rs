@@ -5231,7 +5231,7 @@ fn wal_keep_logs(
     for &id in ids {
         let path = Db::wal_path(dir, id);
         let mut bytes = Vec::new();
-        aside_step(ASIDE_READ_LOG)
+        open_step(ASIDE_READ_LOG)
             .and_then(|()| vault::open(&path))
             .and_then(|mut f| f.read_to_end(&mut bytes))
             .map_err(|e| kept_nothing(id, e))?;
@@ -5250,7 +5250,7 @@ fn wal_keep_logs(
                 format!("wal-{id:08}-{n}.aside")
             };
             let mut held = Vec::new();
-            match aside_step(ASIDE_READ_COPY)
+            match open_step(ASIDE_READ_COPY)
                 .and_then(|()| vault::open(dir.join(&name)))
                 .and_then(|mut f| f.read_to_end(&mut held))
             {
@@ -5263,16 +5263,16 @@ fn wal_keep_logs(
         if free {
             let part = dir.join(format!("wal-{id:08}.part.aside"));
             (|| -> Result<()> {
-                aside_step(ASIDE_CREATE)?;
+                open_step(ASIDE_CREATE)?;
                 let mut f = vault::create(&part)?;
                 made.push(part.clone());
                 f.write_all(&bytes)?;
                 f.sync_all()?;
-                aside_step(ASIDE_RENAME)?;
+                open_step(ASIDE_RENAME)?;
                 vault::rename(&part, dir.join(&name))?;
                 made.pop();
                 made.push(dir.join(&name));
-                aside_step(ASIDE_SYNC_DIR)?;
+                open_step(ASIDE_SYNC_DIR)?;
                 vault::sync_dir(dir)
             })()
             .map_err(|e| kept_nothing(id, e))?;
@@ -5282,7 +5282,7 @@ fn wal_keep_logs(
             // between its rename and its directory's sync, so both are
             // synced before the cut is made on its word.
             (|| -> Result<()> {
-                aside_step(ASIDE_SYNC_STANDING)?;
+                open_step(ASIDE_SYNC_STANDING)?;
                 vault::open(dir.join(&name))?.sync_all()?;
                 vault::sync_dir(dir)
             })()
@@ -5296,26 +5296,27 @@ fn wal_keep_logs(
     Ok(out)
 }
 
-/// The steps of `wal_set_aside` a unit test fails, one at a time
-/// (`aside_step`).
+/// The steps of an open a unit test fails, one at a time (`open_step`):
+/// `wal_set_aside`'s, and the sync of a header's strip (`Wal::settle_each`).
 const ASIDE_READ_LOG: u8 = 1;
 const ASIDE_READ_COPY: u8 = 2;
 const ASIDE_CREATE: u8 = 3;
 const ASIDE_RENAME: u8 = 4;
 const ASIDE_SYNC_DIR: u8 = 5;
 const ASIDE_SYNC_STANDING: u8 = 6;
+const SETTLE_SYNC: u8 = 7;
 
 #[cfg(test)]
 thread_local! {
-    /// The step of `wal_set_aside` this thread's next call fails at.
-    static ASIDE_FAILS: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    /// The step of an open this thread fails at.
+    static OPEN_FAILS: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
 }
 
-/// A test's failure of `wal_set_aside` at `step`; nothing outside tests.
+/// A test's failure of an open at `step`; nothing outside tests.
 #[inline(always)]
-fn aside_step(step: u8) -> Result<()> {
+fn open_step(step: u8) -> Result<()> {
     #[cfg(test)]
-    if ASIDE_FAILS.with(|c| c.get()) == Some(step) {
+    if OPEN_FAILS.with(|c| c.get()) == Some(step) {
         return Err(std::io::Error::other(format!("injected: step {step}")));
     }
     let _ = step;
@@ -5399,6 +5400,10 @@ const GUARD_FAIL_SYNC: u8 = 2;
 const FAIL_SYNC_LIVE: u8 = 1;
 const FAIL_SYNC_LOOSE: u8 = 2;
 const FAIL_SYNC_DIR: u8 = 4;
+/// The open of a loose log file for its sync, and the live header's
+/// chaining, fail next.
+const FAIL_OPEN_LOOSE: u8 = 8;
+const FAIL_CHAIN: u8 = 16;
 
 /// What every commit, sync and flush answers once the store has kept an
 /// error it cannot take back (`Db::lost`): the kept error, in words that
@@ -6450,7 +6455,10 @@ impl Wal {
             };
             self.each = false;
             let wrote = f.write_all(&self.kind_head(kind));
-            if let Err(e) = wrote.and_then(|()| f.sync_data()) {
+            let synced = wrote
+                .and_then(|()| open_step(SETTLE_SYNC))
+                .and_then(|()| f.sync_data_at(&self.path));
+            if let Err(e) = synced {
                 // The page cache may now say what the device does not:
                 // the bit is put back, so that the next open reads what
                 // the device may hold, and settles it again.
@@ -39229,7 +39237,15 @@ impl Db {
         );
         self.loose_runs.clear();
         while let Some(p) = self.loose_wals.first().cloned() {
-            match vault::open(&p) {
+            let opened = if self.fail_log_sync & FAIL_OPEN_LOOSE != 0 {
+                self.fail_log_sync &= !FAIL_OPEN_LOOSE;
+                Err(std::io::Error::other(
+                    "injected: a loose log file's open for its sync failed",
+                ))
+            } else {
+                vault::open(&p)
+            };
+            match opened {
                 Ok(f) => {
                     let r = if self.fail_log_sync & FAIL_SYNC_LOOSE != 0 {
                         self.fail_log_sync &= !FAIL_SYNC_LOOSE;
@@ -39248,11 +39264,24 @@ impl Db {
                     SealCounts::add(&self.shared.seal_counts.loose_synced, 1);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
+                // Kept, as a failed sync is: the commit this sync is for
+                // stands written and unsynced, and a commit after an error
+                // given back would be written behind it.
+                Err(e) => return Err(self.keep_lost(e)),
             }
             self.loose_wals.remove(0);
         }
-        self.wal.chain(&mut self.wal_trace)?;
+        let chained = if self.fail_log_sync & FAIL_CHAIN != 0 {
+            self.fail_log_sync &= !FAIL_CHAIN;
+            Err(std::io::Error::other(
+                "injected: the live log's header could not be chained",
+            ))
+        } else {
+            self.wal.chain(&mut self.wal_trace)
+        };
+        if let Err(e) = chained {
+            return Err(self.keep_lost(e));
+        }
         // What the log holds written first (`SyncPolicy::Explicit`), less
         // what a durable segment covers, which the commit every caller has
         // just made dropped (`log_commit`): a write that fails is put back,
@@ -47131,6 +47160,20 @@ impl Db {
     #[doc(hidden)]
     pub fn fail_next_wal_dir_sync(&mut self) {
         self.fail_log_sync |= FAIL_SYNC_DIR;
+    }
+
+    /// A test's: the next open of a log file a loose rotation closed, for
+    /// its sync, fails (`Db::sync_wal`).
+    #[doc(hidden)]
+    pub fn fail_next_loose_wal_open(&mut self) {
+        self.fail_log_sync |= FAIL_OPEN_LOOSE;
+    }
+
+    /// A test's: the next chaining of the live log's header, at a sync by
+    /// policy, fails (`Db::sync_wal`).
+    #[doc(hidden)]
+    pub fn fail_next_wal_chain(&mut self) {
+        self.fail_log_sync |= FAIL_CHAIN;
     }
 
     /// A test's: the next guarding of the names a failed directory barrier
@@ -66460,6 +66503,40 @@ mod wal_frames {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A header's strip whose sync fails (the second review's item 8): the
+    /// page cache said "no bit" while the device may still hold the bit,
+    /// and the next open read the header back without it and synced
+    /// nothing. The bit is put back where the sync fails, and the file
+    /// still says each frame was synced; settled again, it is stripped.
+    #[test]
+    fn a_strip_whose_sync_fails_puts_the_bit_back() {
+        let dir = std::env::temp_dir().join(format!("supdb-next-wal-strip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wal-00000007");
+        let mut w = Wal::create(&path, 7, WAL_CHAINED | WAL_SYNCED_EACH).unwrap();
+        let kind = |p: &Path| std::fs::read(p).unwrap()[WAL_HEAD.len()];
+        assert!(
+            w.each && kind(&path) & WAL_SYNCED_EACH != 0,
+            "premise: the bit"
+        );
+        OPEN_FAILS.with(|c| c.set(Some(SETTLE_SYNC)));
+        let r = w.settle_each(false);
+        OPEN_FAILS.with(|c| c.set(None));
+        r.expect_err("the strip's sync failed");
+        assert!(w.each, "the file still says each frame was synced");
+        assert!(
+            kind(&path) & WAL_SYNCED_EACH != 0,
+            "the bit back where a read sees it"
+        );
+        let mut head = std::fs::read(&path).unwrap();
+        head.truncate(WAL_SALTED_LEN);
+        assert!(!wal_head_damaged(&head), "the header whole under its CRC");
+        assert!(w.settle_each(false).unwrap(), "settled again");
+        assert_eq!(kind(&path), WAL_CHAINED | WAL_SALTED, "stripped");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The copy an open keeps of a log it read short, failed at each of its
     /// steps in turn (the second review's item 9): the log's read, the read
     /// of a copy standing under the name, the temp name's create, its
@@ -66502,9 +66579,9 @@ mod wal_frames {
                 std::fs::write(dir.join("wal-00000007.aside"), &bytes).unwrap();
             }
             let found = names(&dir);
-            ASIDE_FAILS.with(|c| c.set(Some(step)));
+            OPEN_FAILS.with(|c| c.set(Some(step)));
             let r = wal_set_aside(&dir, &[7], &[7], &[]);
-            ASIDE_FAILS.with(|c| c.set(None));
+            OPEN_FAILS.with(|c| c.set(None));
             let e = r.expect_err(&format!(
                 "step {step}: the copy failed and the open went on"
             ));
