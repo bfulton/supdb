@@ -181,6 +181,20 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   Done when a store rotated opens under the new keys alone, the old marker
   with the old caller key unwraps nothing a slot names, and each step's
   crash window is tested.
+- [ ] **An envelope that commits to its key.** AES-GCM's tag does not say
+  which key sealed a chunk, and a reader picks its key by the id in the
+  envelope's header (the browser's `key(h)`), so whoever holds two keys can
+  make one file that opens under each, to different bytes. Wanted (the
+  owner, 2026-11-29): one key opens the file, by a check that cannot pass
+  under two, a keyed hash of the header under the caller's key, and the key
+  the chunks are sealed under is what the header then gives, so the chunks
+  open as fast as they do now. A new envelope version beside the two a
+  release reads. Open, for an outside review: which keyed hash and what it
+  covers, and whether the store's own wraps (its key under the caller's, a
+  file's under the store's) want the same. Done when a file built to open
+  under two keys is refused under each, by a test that builds one; the
+  layout is on record for both readers (`tests/data`); and `crypt_cost`
+  prices the open.
 - [ ] **An export and an import in a standard format.** A store under a
   cipher keeps no reader of an earlier layout (`README.md`), so the way
   across a release that moves the layout is the caller's own scan and load.
