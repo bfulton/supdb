@@ -16881,10 +16881,6 @@ impl MemTable {
         chunk
     }
 
-    // Inline: the seal's walk of a table's chains called it at every
-    // record once the lay stood beside that walk, twenty-six instructions
-    // a record by `scripts/cost.sh`'s `merge`.
-    #[inline]
     fn chunk_prev(&self, off: u64) -> u64 {
         if self.stream {
             // One value a key, in its record: no chain.
