@@ -162,3 +162,21 @@ Each fix's test fails on `1701c3f` and passes at its commit; the harness rows be
 The browser reader's side of `format.md` F13 is fixed at `7c5359b` (`format.md`).
 
 The gate on `760c549`, each group on its own with a `TMPDIR` of its own (`sh scripts/check.sh GROUP`): build, test, stride, onefile, lint, wasm, bench and lists all passed. Past the gate's ranges, `sh release/findings/hostile-input/fuzz-long.sh cipher 24 1024 50 3` and `... onefile 24 1024 50 3`: 20 blocks ok of 20 each, 57,705 chunks decrypted summed over the cipher's blocks.
+
+### HM-1 after the review of `1701c3f..e42cd881`
+
+The review found that the lost-sector rule refused two states a power cut leaves (a recycled log whose first sector kept the last life's bytes; under a cipher a record length cut by a sector's edge), and four holes. The rule is replaced (`47c0891`): a plain log's header kind takes a bit (`WAL_SYNCED_EACH`, kinds 0x14 to 0x16) where the file was begun under `SyncPolicy::Always`, and only there is a whole batch behind bytes that do not read refused as damage; elsewhere, and in every sealed log, the open reads to the batch before, keeps the file's bytes (plain), and says so (`Db::log_read_short`, `160400b`). The open keeps the bit true before it writes (`Wal::settle_each`). The look past the walk's end checks the batch after the commit frame it stopped at, walks zeros, is held to a work budget, and under a cipher walks on past records below the sequence and past records that fail (`76b80b9`, `305851e`). The copy is written under a temp name and renamed, a second event takes a name of its own, and an open that cannot keep it refuses with nothing cut (`160400b`).
+
+Harness at `305851e` (release build, `HOSTILE_WHY=1`; "said" is an earlier-state open whose store's `log_read_short` named the file):
+
+| run | earlier-state opens | truncations (a tear) | said | not said |
+|---|---|---|---|---|
+| `walhead 0 512`, `walhead-onefile 0 512` | 0 (511 refused, 1 whole) | | | |
+| `walhead-cipher 0 512` | 504 | 0 | 440 | 64: bytes 8..71, the sealed header's wrapped key and the first record's length, with no record before it to name a nonce |
+| `store 0 3000 wal` | 104 | 103 | 0 | 1: damage in the last batch, nothing behind |
+| `onefile 0 3000 wal` | 104 | 104 | 0 | 0 |
+| `cipher 0 3000 wal` | 899 | 157 | 727 | 15: 5 in the sealed header's wrapped key, 4 in the last record, 6 that took a record's whole head (its length and its nonce's prefix), which no look short of a blind one past every recycled tail can pass |
+| `store 0 3000`, `onefile 0 3000` | 22, 30 | 22, 29 | 0 | 0, 1 (the last batch) |
+| `cipher 0 3000` | 160 | 21 | 136 | 3: 1 header, 1 last record, 1 record head |
+
+Classified against the pristine log's record boundaries, read in the clear from their length words (`HOSTILE_KEEP`). `pristine`: shape 1 0 errors; shape 4's 178 remain (HL-4).
