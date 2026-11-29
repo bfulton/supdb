@@ -7891,8 +7891,10 @@ scans, an arena whose first block is the table's bytes rounded up to a
 power of two (`Snapshot::from_frozen`). Five tables stood, three of them
 copied.
 
-The tables' trace says how (`SUPDB_TABLES_TRACE`: each seal, freeze, copy,
-landing, ask and abandon, stamped as the marks are). A table freezes at
+The tables' trace said how (`SUPDB_TABLES_TRACE` at `d682bb7`: each seal,
+freeze, copy, landing, ask and abandon, stamped as the marks are; an
+instrument on the seal's and the landing's path, which the cost gate
+counts, and out of the tree since). A table freezes at
 131 MB here and is counted at twice that against the frozen tables' bound
 of 160 MB, so that bound keeps its floor of one; every seal of the burst's
 start reads reads as near, the sweep's scans having just run
@@ -7909,7 +7911,7 @@ cache left and the engine's blocks at 918 MB of 1,255 anonymous, four
 copies (313 MB resident), 105 arena blocks (398) and 47 slabs (64)
 (`SUPDB_TABLES_TRACE=1 SUPDB_BLOCKS_WATCH=10 SUPDB_LAG_MARK=1 bench run
 --scale ooc --bound 1342177280 --arms supdb-heldpartapplydeaf --bottom
-10000000 --reps 8`). Each thread's stack sampled at the limit (`stallwatch.py
+10000000 --reps 8`, at `d682bb7`). Each thread's stack sampled at the limit (`stallwatch.py
 OUT --within 600 --after 0.3 --dumps 4`, beside the same run at `ab0d0f8`,
 `--reps 3`, killed in its first) put the upkeep thread in its settle's
 apply in the first dumps of both passes it took: a block's conversion to a copy

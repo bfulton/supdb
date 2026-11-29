@@ -8353,10 +8353,10 @@ impl Options {
         }
         let limit = zfile::read_budget().map_or(u64::MAX, |b| b.limit);
         let cap = (self.blocks_pool_bytes as u64).min(limit / 64) as usize;
-        Some(std::sync::Arc::new(blocks::BlockPool::new(
+        Some(blocks::BlockPool::joined(
             cap,
             self.zpages != ZPages::Always,
-        )))
+        ))
     }
 }
 
@@ -27301,6 +27301,12 @@ struct State {
     /// does: a scan takes the merge paths while one stands, which count the
     /// keys they hand over where a partition's walks count its ranks.
     segs_bare: bool,
+    /// Whether a scan may walk the partitions by their blocks: the first
+    /// segment a partition, and none bare (`segs_bare`). Taken once where
+    /// the segments are published, as `segs_bare` is, where a scan asked
+    /// both of every call (`Reader::scan_body`), a read of the segments'
+    /// first and of the flag beside the question it already made.
+    parts_scan: bool,
     /// Per partition, the id of the blob whose block boundaries it
     /// shares: its own for a partition that met none to share them with,
     /// its predecessor's for one a publish kept or rewrote over the same
@@ -37209,7 +37215,11 @@ impl Reader {
         // and at thirty million keys ycsb-E made 2,500 of them over two
         // million unsealed keys. The cache wants partitions to hang blocks
         // on: before the first partitioning it stands aside.
-        let partitioned = self.segs().first().is_some_and(|s| s.level > 0);
+        // A partition an older release promoted with a record of no value
+        // in it is walked by none of the paths that count its ranks
+        // (`State::segs_bare`): the merges count the keys they hand over,
+        // and `parts_scan` is false while one stands.
+        let partitioned = self.state().parts_scan;
         let cache_on = self.cache_on();
         if !cache_on && self.opts.scan_block_cache {
             // A scan the shared form serves by a merge (`sharing`), toward
@@ -37217,12 +37227,8 @@ impl Reader {
             self.share_scanned
                 .set(self.share_scanned.get().saturating_add(limit as u64));
         }
-        // A partition an older release promoted with a record of no value
-        // in it is walked by none of the paths that count its ranks
-        // (`State::segs_bare`): the merges count the keys they hand over.
-        let bare = self.state().segs_bare;
-        let forms_off = cache_on && partitioned && !bare && self.forms_off_scan(from);
-        let use_cache = cache_on && partitioned && !forms_off && !bare;
+        let forms_off = cache_on && partitioned && self.forms_off_scan(from);
+        let use_cache = cache_on && partitioned && !forms_off;
         if forms_off {
             self.signal_scan();
             self.shared
@@ -37348,7 +37354,7 @@ impl Reader {
         // routed flush this is the shape the store is in. An earlier
         // version had this path, a refactor dropped it, and the scan axis
         // paid for it.
-        if !bare && !self.segs().iter().any(|s| s.level == 0) {
+        if !self.state().segs_bare && !self.segs().iter().any(|s| s.level == 0) {
             return self.scan_partitions(from, limit, mc, unsealed, f);
         }
 
@@ -38261,6 +38267,25 @@ impl Reader {
             && self.shared.upkeep.state.load(AtomicOrdering::Acquire) & LEND_WANT != 0
     }
 
+    /// The settle's look between the blocks it applies
+    /// (`Reader::settle_each`): the test's hold where this is the thread's
+    /// pass (`Shared::upkeep_held`), and whether the writer has asked the
+    /// pass to give its forms up, counted, for the apply to stop there.
+    #[cold]
+    #[inline(never)]
+    fn apply_heard(&self) -> bool {
+        if self.understudy {
+            Reader::upkeep_held(&self.shared, 4);
+        }
+        if self.opts.settle_apply_looks && self.abandon_asked() {
+            self.shared
+                .apply_abandons
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            return true;
+        }
+        false
+    }
+
     ///
     /// In a store under a cipher every look is a rest as well
     /// (`abandon_slow`), and neither of the two tests a plain store's look
@@ -38483,18 +38508,6 @@ impl Reader {
         );
         self.shared.outran_at.store(at, AtomicOrdering::Release);
         self.shared.abandons.fetch_add(1, AtomicOrdering::Relaxed);
-        tables_trace(|| {
-            format!(
-                "abandon pinned {} landed {} unit_mb {} keep_mb {}",
-                self.fs().abandon_pinned.get(),
-                self.shared
-                    .tables_landed
-                    .load(AtomicOrdering::Acquire)
-                    .saturating_sub(self.fs().pass_landed.get()),
-                self.fs().pass_unit.get() >> 20,
-                self.shared.keep_bytes >> 20
-            )
-        });
         if self.fs().abandon_pinned.replace(false) {
             self.shared
                 .abandons_pinned
@@ -39737,6 +39750,22 @@ impl Reader {
             Cached::Clean => self.fs().clean.clone(),
             form => std::sync::Arc::new(form),
         }
+    }
+
+    /// A cut window's resume key, just above its last key, kept in the
+    /// forms state's buffer for the `Walk::Resume` its turn returns
+    /// (`Reader::scan_blocks`); false where the window holds no key.
+    #[cold]
+    #[inline(never)]
+    fn note_cut(&self, ov: &Overlay) -> bool {
+        let Some(o) = ov.over.last() else {
+            return false;
+        };
+        let mut k = self.fs().resume_key.borrow_mut();
+        k.clear();
+        k.extend_from_slice(o.key);
+        k.push(0);
+        true
     }
 
     /// `Walk::Resume` from `seen` entries at `key`, the key kept in the
@@ -41933,6 +41962,7 @@ impl Reader {
         let mut density = self.fs().settle_density.get();
         density[0] += 1;
         let mut group_end = 0usize;
+        let mut next_look = 0usize;
         let mut rebuild = false;
         let mut ahead: Option<(u32, u32, bool)> = None;
         let far = self.opts.settle_form_ahead;
@@ -41945,29 +41975,34 @@ impl Reader {
         let mut asked = 0u64;
         let mut ahead_asks = [0u64; 2];
         for (i, &(at, b, cut, off, len, new, slot)) in resolved.iter().enumerate() {
-            // An apply out of core reads the partition's records too -- a
-            // conversion's walk of its block, a patch's run -- each a major
-            // fault, which at a bound waits on the group's reclaim: the ask
-            // to give up is heard between them as between the resolves,
-            // and what the batch has applied so far goes with the forms.
-            // Heard only after the batch, the upkeep's pass of a full
-            // rewrite at ten million keys under 1.25 GiB held its pin for
-            // seconds past the writer's ask, every table landed behind it
-            // with its copy, until the group was killed.
-            if i % 64 == 63 {
-                if self.understudy {
-                    Reader::upkeep_held(&self.shared, 4);
-                }
-                if self.opts.settle_apply_looks && self.abandon_asked() {
-                    // What was applied is counted as applied.
-                    self.fs().settle_density.set(density);
-                    self.shared
-                        .apply_abandons
-                        .fetch_add(1, AtomicOrdering::Relaxed);
-                    return Ok(());
-                }
-            }
             if i == group_end {
+                // An apply out of core reads the partition's records too --
+                // a conversion's walk of its block, a patch's run -- each a
+                // major fault, which at a bound waits on the group's
+                // reclaim: the ask to give up is heard between the blocks,
+                // as between the resolves, and what the batch has applied
+                // so far goes with the forms. Heard only after the batch,
+                // the upkeep's pass of a full rewrite at ten million keys
+                // under 1.25 GiB held its pin for seconds past the writer's
+                // ask, every table landed behind it with its copy, until
+                // the group was killed. At a block's first key, the test
+                // the loop makes for the block's group: asked at every
+                // sixty-fourth key, it was a test of every key, which the
+                // landing's count paid (`scripts/cost.sh`).
+                // The look out of line (`Reader::apply_heard`), and at the
+                // first block a sixty-fourth key or more past the last look:
+                // its arm inside the loop moved the loop's own code by a
+                // dozen instructions a landing, and a look at every block
+                // was a call at nearly every key where the blocks' groups
+                // are a key or two (`scripts/cost.sh`).
+                if i >= next_look {
+                    next_look = i + 64;
+                    if (self.understudy || self.opts.settle_apply_looks) && self.apply_heard() {
+                        // What was applied is counted as applied.
+                        self.fs().settle_density.set(density);
+                        return Ok(());
+                    }
+                }
                 group_end = resolved[i..]
                     .iter()
                     .position(|r| (r.0, r.1) != (at, b))
@@ -43735,15 +43770,14 @@ impl Reader {
                     1,
                 );
                 let took_from = seen;
-                // Where the scan resumes when a window this block's walk
-                // took was cut short of its sources (`Overlay::cut`): just
-                // above the window's last key.
-                let mut resume: Option<Vec<u8>> = None;
-                let resume_of = |ov: &Overlay, seen: usize| {
-                    (ov.cut && seen < limit)
-                        .then(|| ov.over.last().map(|o| [o.key, &[0]].concat()))
-                        .flatten()
-                };
+                // Whether a window this block's walk took was cut short of
+                // its sources (`Overlay::cut`) with the limit not reached:
+                // the scan resumes just above the window's last key, kept in
+                // the handle's buffer where the cut is found
+                // (`Reader::note_cut`). A word the turn carries, where a key
+                // of its own was a vector each block made, tested and
+                // dropped (`scripts/cost.sh`).
+                let mut resumed = false;
                 // The first block this turn walks: the clean run below may
                 // take several, and the promotion after the walk credits
                 // each with what the run took from it.
@@ -43847,7 +43881,7 @@ impl Reader {
                             )?,
                         };
                         if let Some(ov) = &mem_ov {
-                            resume = resume_of(ov, seen);
+                            resumed = ov.cut && seen < limit && self.note_cut(ov);
                         }
                     }
                     Cached::Clean if mem_ov.is_some() => {
@@ -43855,7 +43889,7 @@ impl Reader {
                         seen += ctx
                             .walk_block(src, pr, start..hi, ov, limit - seen, |_k| {}, &mut *f)?
                             .0;
-                        resume = resume_of(ov, seen);
+                        resumed = ov.cut && seen < limit && self.note_cut(ov);
                     }
                     Cached::Clean => {
                         // Every clean block built after this one joins the
@@ -43935,7 +43969,7 @@ impl Reader {
                         let ov = mem_ov.as_ref().expect("checked");
                         seen +=
                             ctx.walk_copy_over(src, blk, ov, from_key, limit - seen, &mut *f)?;
-                        resume = resume_of(ov, seen);
+                        resumed = ov.cut && seen < limit && self.note_cut(ov);
                     }
                     Cached::Block(blk) => {
                         // The seek's rank is the entry when the copy's
@@ -44017,7 +44051,7 @@ impl Reader {
                         seen += ctx
                             .walk_block(src, pr, start..hi, &ov, limit - seen, |_k| {}, &mut *f)?
                             .0;
-                        resume = resume_of(&ov, seen);
+                        resumed = ov.cut && seen < limit && self.note_cut(&ov);
                         let fs = self.fs();
                         fs.wide_walks.set(fs.wide_walks.get() + 1);
                         if priced {
@@ -44163,10 +44197,10 @@ impl Reader {
                 // A cut window walked to its last key short of the limit:
                 // the rest of the scan from just above it, in a walk of its
                 // own (`scan_body`).
-                if let Some(k) = resume {
+                if resumed {
                     self.count_takes(takes);
                     self.fs().window_resumes.add(0, 1);
-                    return Ok(self.resume_at(seen, &k));
+                    return Ok(Walk::Resume { seen });
                 }
                 b += 1;
                 first = false;
@@ -46786,6 +46820,7 @@ impl Db {
         let l0_aligned = false;
         let segs_tombs = false;
         let segs_bare = false;
+        let parts_scan = false;
         let (parts, piece_runs, fence_words) = State::placing(&segs, l0_aligned);
         let layout = segs
             .iter()
@@ -46816,6 +46851,7 @@ impl Db {
             fence_words,
             segs_tombs,
             segs_bare,
+            parts_scan,
             layout,
         };
         let shared = std::sync::Arc::new(Shared {
@@ -48254,6 +48290,7 @@ impl Db {
         let data_bytes = Db::data_bytes_of(&segs);
         let segs_tombs = segs.iter().any(|s| s.tombs);
         let segs_bare = segs.iter().any(|s| s.level > 0 && s.bare);
+        let parts_scan = !segs_bare && segs.first().is_some_and(|s| s.level > 0);
         let max_key = Db::max_seg_key(&segs).max(replay_max);
         debug_assert_eq!(
             max_key,
@@ -48290,6 +48327,7 @@ impl Db {
             fence_words,
             segs_tombs,
             segs_bare,
+            parts_scan,
             layout,
         };
         let shared = std::sync::Arc::new(Shared {
@@ -51071,6 +51109,7 @@ impl Db {
             fence_words: cur.fence_words.clone(),
             segs_tombs: cur.segs_tombs,
             segs_bare: cur.segs_bare,
+            parts_scan: cur.parts_scan,
             layout: cur.layout.clone(),
         });
         self.published(old);
@@ -51214,14 +51253,6 @@ impl Db {
         } else {
             near || self.opts.seal_snapshot_far
         };
-        tables_trace(|| {
-            format!(
-                "seal scans {scans} outran {} copy {build_copy} since_scan {} keys {keys} table_mb {}",
-                self.shared.outran(),
-                self.seal_since_scan,
-                table.kept_bytes() >> 21
-            )
-        });
         let put_one = self.opts.seal_put_one;
         let bloom_pieces_only = self.opts.bloom_pieces_only;
         // As the seal's writer has them (`Shared::job_buffers`, above).
@@ -51308,12 +51339,6 @@ impl Db {
                     None if !build_copy => return None,
                     None => {
                         let mut built = Snapshot::from_frozen(&mem, &order)?;
-                        tables_trace(|| {
-                            format!(
-                                "copy mb {}",
-                                (mem.key_bytes() + mem.value_bytes() + 8 * order.len()) >> 20
-                            )
-                        });
                         if let Some(h) = &have {
                             built.bounds = h.bounds.clone();
                         }
@@ -51851,7 +51876,6 @@ impl Db {
                 SealCounts::add(&c.frozen_byte_waits, 1);
                 SealCounts::add(&c.frozen_byte_wait_ns, ns);
             }
-            tables_trace(|| format!("wait ms {} by_bytes {by_bytes}", ns / 1_000_000));
         }
         Ok(())
     }
@@ -52192,7 +52216,6 @@ impl Db {
             self.drop_blocks_for(5);
         }
         self.published(old);
-        self.trace_freeze(table);
         true
     }
 
@@ -52216,25 +52239,7 @@ impl Db {
         };
         self.published_away(old);
         Db::ask_abandon(&self.opts, &self.shared, self.state(), from);
-        self.trace_freeze(table);
         true
-    }
-
-    /// A freeze's line under `SUPDB_TABLES_TRACE`: the table frozen, at
-    /// what keeping it costs, and the tables the state now stands on --
-    /// frozen and kept for the upkeep's look.
-    fn trace_freeze(&self, table: &MemTable) {
-        tables_trace(|| {
-            let st = self.state();
-            format!(
-                "freeze table_mb {} frozen {} held_mb {} of {} kept {}",
-                table.kept_bytes() >> 21,
-                st.frozen.len(),
-                Db::frozen_held(st) >> 20,
-                self.shared.frozen_bytes >> 20,
-                st.replaced().len()
-            )
-        });
     }
 
     /// Shared: the live `table` closed to its handles' writes before its
@@ -52375,6 +52380,7 @@ impl Db {
             fence_words: cur.fence_words.clone(),
             segs_tombs: cur.segs_tombs,
             segs_bare: cur.segs_bare,
+            parts_scan: cur.parts_scan,
             layout: cur.layout.clone(),
         }
     }
@@ -52500,7 +52506,6 @@ impl Db {
             shared
                 .abandon_at
                 .store(shared.scans_all(), AtomicOrdering::Release);
-            tables_trace(|| format!("ask kept {}", st.replaced().len()));
         }
     }
 
@@ -52668,6 +52673,7 @@ impl Db {
                 fence_words: cur.fence_words.clone(),
                 segs_tombs: cur.segs_tombs,
                 segs_bare: cur.segs_bare,
+                parts_scan: cur.parts_scan,
                 layout: cur.layout.clone(),
             };
             if carry {
@@ -53811,7 +53817,6 @@ impl Db {
                 SealCounts::add(&c.frozen_byte_waits, 1);
                 SealCounts::add(&c.frozen_byte_wait_ns, ns);
             }
-            tables_trace(|| format!("wait ms {} by_bytes {by_bytes}", ns / 1_000_000));
         }
         self.rehold();
         Ok(())
@@ -56553,41 +56558,6 @@ fn idle_cpu_priority() {
 /// The calling thread's time on a core so far, in nanoseconds, for the
 /// gap between a pass's wall time and its time running: zero where the
 /// clock is not had.
-/// `SUPDB_TABLES_TRACE`: the writer's tables through a stretch of writes,
-/// a line on stderr at each event that moves which tables stand -- a seal
-/// handed with whether its table is copied for scans, a freeze, a seal's
-/// copy built, a landing, the writer's ask that the upkeep give its forms
-/// up, the upkeep's giving them up, and a wait of the writer's for room
-/// among the frozen tables -- stamped on the monotonic clock as the suite
-/// stamps its passes (`SUPDB_LAG_MARK`) and the engine's mapped blocks
-/// (`SUPDB_BLOCKS_WATCH`), so that a reading of a pass's memory says which
-/// tables stood at a moment and why. Off, a load of a flag at each such
-/// event, a few a second at most, and the line's words are never made.
-fn tables_trace(what: impl FnOnce() -> String) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("SUPDB_TABLES_TRACE").is_some()) {
-        return;
-    }
-    eprintln!("tables {} {}", mono_stamp(), what());
-}
-
-/// The monotonic clock in seconds, to the nanosecond, as the suite stamps
-/// its marks; zero where the platform has no such clock to read.
-fn mono_stamp() -> String {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        let mut t = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: a valid out-pointer for the clock's one write.
-        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) } == 0 {
-            return format!("{}.{:09}", t.tv_sec, t.tv_nsec);
-        }
-    }
-    String::from("0.000000000")
-}
-
 fn thread_cpu_ns() -> u64 {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
@@ -64496,6 +64466,7 @@ impl Maint {
         );
         let segs_tombs = segs.iter().any(|s| s.tombs);
         let segs_bare = segs.iter().any(|s| s.level > 0 && s.bare);
+        let parts_scan = !segs_bare && segs.first().is_some_and(|s| s.level > 0);
         loop {
             let cur_p = self.shared.state.load(AtomicOrdering::Acquire);
             // SAFETY: this handle is pinned for its operation, and a state
@@ -64575,6 +64546,7 @@ impl Maint {
                 fence_words: fence_words.clone(),
                 segs_tombs,
                 segs_bare,
+                parts_scan,
             };
             let rebases = if swapped_live {
                 0
@@ -64599,20 +64571,9 @@ impl Maint {
                 .forms_rebased
                 .fetch_add(rebases, AtomicOrdering::Relaxed);
             if retired_table {
-                let n = self
-                    .shared
+                self.shared
                     .tables_landed
-                    .fetch_add(1, AtomicOrdering::Release)
-                    + 1;
-                tables_trace(|| {
-                    // SAFETY: just published, and this operation is pinned.
-                    let st = unsafe { &*p };
-                    format!(
-                        "landed {n} frozen {} kept {}",
-                        st.frozen.len(),
-                        st.replaced().len()
-                    )
-                });
+                    .fetch_add(1, AtomicOrdering::Release);
             }
             if swapped_live {
                 SealCounts::add(&self.shared.seal_counts.tail_by_landing, 1);
