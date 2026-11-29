@@ -103,11 +103,12 @@ supdb::db::zlz4::
 ~merge: supdb::db::Readers::oldest_for 6
 ~merge: supdb::db::WriterOp::drop 1.2
 # The merge probe's own `main`, the engine's appends inlined into it, moves
-# with nothing changed: one build counted against itself read -50,000 over
-# the run's 200,000 operations in one sitting and 0 in the next
-# (`COST_HEAD=<worktree of d5c462d> sh scripts/cost.sh d5c462d merge land`),
-# and pairs of the engine's functions level read 0 to +99,994 in other
-# sessions' sittings. Three times the one build's largest move.
+# with nothing changed, the merge's threads interleaving as they will: one
+# tree counted against itself read -16,384 over the run's 200,000
+# operations in one sitting and 0 in the next, the probes' store paths of
+# one length on both sides (`COST_HEAD=<worktree of 89e45e3> sh
+# scripts/cost.sh 89e45e3 land merge`), and -50,000 and 0 before the paths
+# were (`... d5c462d merge land`). Three times the largest.
 ~merge: merge_walk::main 0.75
 # Under a toggle: the seal's wait in `land` (join_seal +332 over the run,
 # its clock +64) and the segment writer's look at its helper thread in the
@@ -127,15 +128,6 @@ supdb::db::zlz4::
 # (-2,184), `land` -1.4 an op in all (`scripts/cost.sh 25952c4 land`).
 ~land: supdb::db::Maint::seal_dir_sync 0.005
 ~land: std::fs::File::sync_data 0.003
-# A file opened, its length read and a name removed inside the landing's
-# window in some sittings and not others: the same build counted against
-# itself read _open -190, metadata -150 and remove_file -100 over the run's
-# 100,000 operations in one sitting and none of the three in the next (the
-# command above), as other sittings read +190, +150 and +100 beside the
-# engine's functions level. Three times that.
-~land: std::fs::OpenOptions::_open 0.006
-~land: std::sys::fs::metadata 0.0045
-~land: std::sys::fs::remove_file 0.003
 ~commit_durable,commit_buffered: supdb::db::AlignedWriter::landed 0.002
 # The writer's watch on a run's file, its own description opened as the
 # file is made so that a sync of a run that closed loose hears of a failed
