@@ -4729,6 +4729,11 @@ const CI_SETUP: &[(&str, &str)] = &[
         "the pinned toolchain and the target the cross-arm group builds for",
     ),
     (
+        "sh scripts/tsan.sh --install",
+        "installs the dated nightly scripts/tsan.sh names, with its sources, for the tsan group; \
+         checks nothing and writes nothing to the job's environment",
+    ),
+    (
         "sh bench/scripts/libclang.sh",
         "installs libclang for bindgen and names it to the build",
     ),
@@ -4870,16 +4875,10 @@ const CI_ON: &[(&str, &str, &str)] = &[
 ];
 
 /// Groups of scripts/check.sh no CI job runs, each with why.
-const CI_NOT_RUN: &[(&str, &str)] = &[
-    (
-        "cost",
-        "most of an hour under valgrind, and red by function against a line the branch has grown apart from: run by hand, cost.yml",
-    ),
-    (
-        "tsan",
-        "a nightly toolchain, which no workflow pins, and the standard library built twice under the sanitizer: run by hand where a change reaches the shared table's copies",
-    ),
-];
+const CI_NOT_RUN: &[(&str, &str)] = &[(
+    "cost",
+    "most of an hour under valgrind, and red by function against a line the branch has grown apart from: run by hand, cost.yml",
+)];
 
 /// The groups scripts/check.sh's loop knows, by its case's labels (`a)` or
 /// `a | b)`, at the first label's indent, a case inside a group read past
