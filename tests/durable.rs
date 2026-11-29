@@ -99,6 +99,45 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// Every thread of this process as the kernel has it -- its id, name and
+/// state, where it sleeps, and the syscall it is in with its arguments, a
+/// timed wait's among them -- for a test that gives up on a state it waits
+/// for: a stall is named by who waits on whom. Linux's `/proc`, and
+/// nothing where there is none.
+fn thread_states() -> String {
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+        return String::new();
+    };
+    let mut out: Vec<String> = tasks
+        .flatten()
+        .map(|t| {
+            let p = t.path();
+            let r = |f: &str| {
+                std::fs::read_to_string(p.join(f))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+            };
+            let stat = r("stat");
+            let state = stat
+                .rsplit(") ")
+                .next()
+                .and_then(|s| s.split(' ').next())
+                .unwrap_or("?")
+                .to_string();
+            format!(
+                "{} {:?} {state} wchan {} syscall {}",
+                t.file_name().to_string_lossy(),
+                r("comm"),
+                r("wchan"),
+                r("syscall")
+            )
+        })
+        .collect();
+    out.sort();
+    out.join("\n")
+}
+
 fn open_run(d: &Path) -> bool {
     std::fs::read_dir(d).unwrap().any(|e| {
         let n = e.unwrap().file_name().to_string_lossy().into_owned();
@@ -8128,6 +8167,35 @@ fn os_round(db: &mut Db, model: &mut BTreeMap<Vec<u8>, Vec<u8>>, tag: &str, from
     db.commit().unwrap();
 }
 
+/// `count` puts of keys above every key `os_round` writes and every key an
+/// earlier tail wrote, from `from` up, high to low so that the log and not
+/// a run takes them, committed every 500. A drain's piece of them lies
+/// above the store's last partition's last key, so the drain promotes it
+/// by link and merges nothing: the publish after a drain's owed slot that
+/// a merge's start no longer makes, since it syncs the slot first
+/// (`Maint::inputs_named_durable`).
+fn os_tail_round(
+    db: &mut Db,
+    model: &mut BTreeMap<Vec<u8>, Vec<u8>>,
+    tag: &str,
+    from: u32,
+    count: u32,
+) {
+    for (n, i) in (from..from + count).rev().enumerate() {
+        let k = format!("tail-{i:010}").into_bytes();
+        let v = format!("{tag}-{i:08}-{}", "x".repeat(80)).into_bytes();
+        db.put(&k, &v);
+        model.insert(k, v);
+        if n % 500 == 499 {
+            db.commit().unwrap();
+        }
+    }
+    db.commit().unwrap();
+}
+
+/// A round of puts: `os_round` or `os_tail_round`.
+type OsRound = fn(&mut Db, &mut BTreeMap<Vec<u8>, Vec<u8>>, &str, u32, u32);
+
 /// Every crash state opened, and every acknowledged key read back with its
 /// last acknowledged value. The failures, not the first.
 fn os_check_all(
@@ -8200,29 +8268,36 @@ fn os_check_built(
     (built.len(), os_check_all(&built, model, opts))
 }
 
-/// A flush's seal writes its slot with the fdatasync owed, and a merge or
-/// a promotion in the same drain publishes the next slot before that sync:
-/// a power cut during that write must leave a store that opens with every
-/// acknowledged commit. Four drains, each after the last one's owed sync,
-/// so a slot a sync made durable is the one each next drain must keep.
+/// A flush's seal writes its slot with the fdatasync owed, and a promotion
+/// in the same drain publishes the next slot before that sync -- a merge
+/// syncs the owed slot before it starts -- so each round's keys are a tail
+/// the drain promotes (`os_tail_round`): a power cut during that write
+/// must leave a store that opens with every acknowledged commit. Four
+/// drains, each after the last one's owed sync, so a slot a sync made
+/// durable is the one each next drain must keep.
 fn a_publish_after_an_owed_slot(tag: &str, base: Options) {
-    a_publish_after_a_slot(tag, base, OS_KEYS / 4, |t| t.reached(false));
+    a_publish_after_a_slot(tag, base, OS_KEYS / 4, os_tail_round, |t| t.reached(false));
 }
 
 /// Drains, each after a round of `count` puts and each a seal's slot and
 /// whatever the drain publishes after it, every slot write's crash states
 /// built and opened; `reached` says the window the arm is for was met.
-fn a_publish_after_a_slot(tag: &str, base: Options, count: u32, reached: fn(&OsTracker) -> bool) {
+fn a_publish_after_a_slot(
+    tag: &str,
+    base: Options,
+    count: u32,
+    round: OsRound,
+    reached: fn(&OsTracker) -> bool,
+) {
     let opts = os_opts(&base);
     let (d, mut db, mut model, t) = os_start(&format!("os-merge-{tag}"), &opts);
     let (mut states, mut failures) = (0, Vec::new());
     for r in 1..=4u32 {
-        // Under the default a quarter of the keys rewritten, spread over
-        // every partition and under `seal_bytes`, so nothing seals before
-        // the flush: the drain's one seal defers its slot, and the piece
-        // it leaves is merged or promoted in the same drain
-        // (`partition_on_flush`).
-        os_round(&mut db, &mut model, &format!("r{r}"), r * OS_KEYS, count);
+        // Under the default a quarter of the keys, under `seal_bytes`, so
+        // nothing seals before the flush: the drain's one seal defers its
+        // slot, and the piece it leaves is merged, or promoted where the
+        // round is a tail, in the same drain (`partition_on_flush`).
+        round(&mut db, &mut model, &format!("r{r}"), r * OS_KEYS, count);
         OsTracker::arm(&t, true);
         db.flush().unwrap();
         OsTracker::arm(&t, false);
@@ -8279,6 +8354,7 @@ fn every_arm_that_writes_a_slot_keeps_the_last_durable_one() {
             ..Options::default()
         },
         OS_KEYS / 4,
+        os_round,
         |t| t.writes.iter().any(|w| w.armed && !w.deferred),
     );
     a_publish_after_a_slot(
@@ -8288,6 +8364,7 @@ fn every_arm_that_writes_a_slot_keeps_the_last_durable_one() {
             ..Options::default()
         },
         OS_KEYS,
+        os_round,
         OsTracker::reached_pending,
     );
     if cfg!(target_os = "linux") {
@@ -8298,6 +8375,7 @@ fn every_arm_that_writes_a_slot_keeps_the_last_durable_one() {
                 ..under_cipher()
             },
             OS_KEYS,
+            os_round,
             OsTracker::reached_pending,
         );
     }
@@ -8308,6 +8386,7 @@ fn every_arm_that_writes_a_slot_keeps_the_last_durable_one() {
             ..Options::default()
         },
         OS_KEYS / 4,
+        os_tail_round,
         |t| t.reached(false),
     );
     a_publish_after_a_slot(
@@ -8317,6 +8396,7 @@ fn every_arm_that_writes_a_slot_keeps_the_last_durable_one() {
             ..Options::default()
         },
         OS_KEYS / 4,
+        os_tail_round,
         |t| t.reached(false),
     );
 }
@@ -8779,6 +8859,7 @@ fn drains_after_an_owed_sync(tag: &str, base: Options) {
             ..base
         },
         OS_KEYS / 4,
+        os_round,
         |t| {
             t.writes.windows(2).any(|w| {
                 let (a, b) = (w[0], w[1]);
@@ -8800,8 +8881,9 @@ fn a_drain_after_an_owed_slot_was_synced_keeps_that_slot_under_a_cipher() {
 }
 
 /// A drain's slot is written with its fdatasync owed, and the publish
-/// after it in the same drain -- a merge's or a promotion's, or a second
-/// seal's -- writes the same slot file, since the slot the last durable
+/// after it in the same drain -- a promotion's or a second seal's, each
+/// round's keys a tail the drain promotes (`os_tail_round`), since a merge
+/// syncs the owed slot before it starts -- writes the same slot file, since the slot the last durable
 /// publish did not write is the one the owed slot is in. That write fails
 /// part way (`Db::tear_next_slot_write`: half the image, then an error, as
 /// a device out of space would). The owed fdatasync, run after it, would
@@ -8832,7 +8914,7 @@ fn a_torn_write_over_an_owed_slot(tag: &str, base: Options) {
     db.watch_slot_writes(Some(os_watcher(seen.clone())));
     for r in 1..=6u32 {
         db.tear_next_slot_write();
-        os_round(
+        os_tail_round(
             &mut db,
             &mut model,
             &format!("r{r}"),
@@ -9054,6 +9136,20 @@ fn an_open_whose_slot_sync_fails_in(tag: &str, base: Options, rename: bool) {
     }
     db.settle().unwrap();
     drop(db);
+    if under {
+        // A seal's envelope finished and never published, as a crash
+        // leaves one: the kill state's envelope neither slot names. The
+        // merge's publish over a drain's owed slot left one -- the drain's
+        // piece -- until a merge synced the owed slot before it started
+        // (`Maint::inputs_named_durable`), and no publish a drain makes
+        // now does; the copy of a segment's envelope, `x-` and its token,
+        // under a token no slot names stands in for it.
+        let src = os_files(&k)
+            .into_keys()
+            .find(|n| n.len() == 34 && n.starts_with("x-"))
+            .expect("a segment's envelope in the kill state");
+        std::fs::copy(k.join(&src), k.join(format!("x-{}", "f".repeat(32)))).unwrap();
+    }
     let found = os_files(&k);
     // The files the slot before the publish names: what a store opened
     // from that slot alone leaves of the kill state.
@@ -9971,6 +10067,348 @@ fn a_run_below_the_slots_ids_is_not_lost_when_the_newest_slot_is_damaged() {
     oo_holds(&db, &model, "run below, repaired");
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&c);
+}
+
+/// A store whose ordered load goes into a run and whose flush's drain,
+/// with nothing to promote by link (`Options::promote` off), merges the
+/// run's piece into the store's partitions, and the slots that drain
+/// leaves: the slot the drain left owed its fdatasync synced before the
+/// merge starts, so the slot before the merge's landing names the run's
+/// piece, and the merge's landing retires its temp name.
+/// What `oo_merged_run` leaves: the closed store's copy, its options, the
+/// bytes of the slot it was born with, and every key it acknowledged.
+struct OoMerged {
+    c: PathBuf,
+    opts: Options,
+    birth: Vec<u8>,
+    model: BTreeMap<Vec<u8>, Vec<Vec<u8>>>,
+}
+
+fn oo_merged_run(tag: &str) -> OoMerged {
+    let d = dir(&format!("oo-merge-run-{tag}"));
+    let c = dir(&format!("oo-merge-run-{tag}-kill"));
+    let opts = Options {
+        promote: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let [birth, _] = oo_by_age(&d);
+    let birth = std::fs::read(birth).unwrap();
+    let mut model = BTreeMap::new();
+    for k in 0..2000u32 {
+        db.append(key(k).as_bytes(), b"acked");
+        model.insert(key(k).into_bytes(), vec![b"acked".to_vec()]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.close().unwrap();
+    copy_closed(&d, &c);
+    let _ = std::fs::remove_dir_all(&d);
+    assert!(!open_run(&c), "premise: the run's temp name retired");
+    let segs = seg_names(&c);
+    assert!(
+        !segs.is_empty()
+            && segs
+                .iter()
+                .all(|n| SegmentWriter::merge_end_of(&c.join(n)).unwrap().is_some()),
+        "premise: every segment is a merge's output: {segs:?}"
+    );
+    OoMerged {
+        c,
+        opts,
+        birth,
+        model,
+    }
+}
+
+/// The sequence each merge's output in `d` says it covers, by name.
+fn oo_merge_ends(d: &Path) -> Vec<(String, u64)> {
+    seg_names(d)
+        .into_iter()
+        .filter_map(|n| {
+            SegmentWriter::merge_end_of(&d.join(&n))
+                .unwrap()
+                .map(|e| (n, e))
+        })
+        .collect()
+}
+
+/// A merge starts only over segments a slot on the device names durable,
+/// so no merge's output stands past what the slot before its landing
+/// covers. The flush's merge here folds a run's piece that only the slot
+/// the drain left owed its fdatasync named; the merge's landing wrote over
+/// that slot and retired the run's temp name behind its own, and with
+/// that slot damaged the slot before -- the birth slot -- named nothing,
+/// the merge's output, the only copy of the run's records, stood past it,
+/// and the open swept it as a seal's and answered `Ok` over an empty
+/// store. The drain's slot is synced before the merge now: the slot before
+/// covers the output's sequence and names the run's piece, which the merge
+/// removed, and the open refuses by that name.
+#[test]
+fn a_merge_over_a_run_starts_only_once_a_slot_on_the_device_names_the_run() {
+    let OoMerged { c, opts, model, .. } = oo_merged_run("named");
+    let [newest, older] = oo_by_age(&c);
+    let (covered, names) = oo_names(&std::fs::read(&older).unwrap());
+    let ends = oo_merge_ends(&c);
+    assert!(
+        ends.iter().all(|(_, e)| *e <= covered),
+        "no merge's output stands past the slot before its landing, covering {covered}: {ends:?}"
+    );
+    assert!(
+        names.iter().any(|(n, _)| !c.join(n).exists()),
+        "the slot before names the run's piece, which the merge removed: {names:?}"
+    );
+    let saved = std::fs::read(&newest).unwrap();
+    oo_damage(&newest);
+    oo_refused(&c, &opts, OO_GONE, "merge over a run");
+    std::fs::write(&newest, &saved).unwrap();
+    let db = Db::open(&c, opts).expect("the store with its slot put back opens");
+    oo_holds(&db, &model, "merge over a run, repaired");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&c);
+}
+
+/// The drain's owed slot, synced at the merge's start, fails its
+/// fdatasync: the flush answers it, and the merge does not start. The slot
+/// was never known durable, so the next merge's start writes it again,
+/// whole, and syncs it before the merge takes the run's piece -- not the
+/// merge starting over a piece only a slot of failed sync names, whose
+/// landing would write that slot's place and leave the birth slot before
+/// it. With the merge's landing slot damaged the open falls back to a slot
+/// that names the run's piece, which the merge removed, and refuses by
+/// that name.
+#[test]
+fn a_merge_after_a_failed_owed_slot_sync_starts_once_a_slot_is_on_the_device() {
+    let d = dir("oo-merge-failsync");
+    let c = dir("oo-merge-failsync-kill");
+    let opts = Options {
+        promote: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let mut model = BTreeMap::new();
+    for k in 0..2000u32 {
+        db.append(key(k).as_bytes(), b"acked");
+        model.insert(key(k).into_bytes(), vec![b"acked".to_vec()]);
+    }
+    db.commit().unwrap();
+    db.fail_next_slot_sync();
+    let failed = db.flush();
+    assert!(
+        failed.as_ref().is_err_and(|e| e
+            .to_string()
+            .contains("a test failed this manifest slot's fdatasync")),
+        "premise: the owed slot's sync failed at the merge's start: {failed:?}"
+    );
+    assert!(
+        oo_merge_ends(&d).is_empty(),
+        "premise: no merge started over the failed slot: {:?}",
+        seg_names(&d)
+    );
+    db.flush().unwrap();
+    db.close().unwrap();
+    copy_closed(&d, &c);
+    let ends = oo_merge_ends(&c);
+    assert!(!ends.is_empty(), "premise: the second flush merged the run");
+    let [newest, older] = oo_by_age(&c);
+    let (covered, names) = oo_names(&std::fs::read(&older).unwrap());
+    assert!(
+        ends.iter().all(|(_, e)| *e <= covered),
+        "no merge's output stands past the slot before its landing, covering {covered}: {ends:?}"
+    );
+    assert!(
+        names.iter().any(|(n, _)| !c.join(n).exists()),
+        "the slot before names the run's piece, which the merge removed: {names:?}"
+    );
+    let saved = std::fs::read(&newest).unwrap();
+    oo_damage(&newest);
+    oo_refused(&c, &opts, OO_GONE, "merge after a failed owed sync");
+    std::fs::write(&newest, &saved).unwrap();
+    let db = Db::open(&c, opts).expect("the store with its slot put back opens");
+    oo_holds(&db, &model, "merge after a failed owed sync, repaired");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&c);
+}
+
+/// The crash window of a merge over a run: the flush's drain leaves its
+/// merge to the background (`Options::partition_on_flush` off), the
+/// merge's outputs are written and renamed into place and its landing
+/// held, and the store is copied there. The drain's slot, which alone
+/// names the run's piece, is synced before the merge starts and not left
+/// owed for after the answer, the test's hold of an owed slot counting
+/// none; so the slot on the device covers every merge output the copy
+/// holds, no output stands past it, and the open takes the run whole.
+#[test]
+fn an_open_finds_no_merge_in_the_crash_window_past_its_slot() {
+    let d = dir("oo-merge-window");
+    let c = dir("oo-merge-window-kill");
+    let opts = Options {
+        promote: false,
+        partition_on_flush: false,
+        flush_schedules: true,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let mut model = BTreeMap::new();
+    for k in 0..2000u32 {
+        db.append(key(k).as_bytes(), b"acked");
+        model.insert(key(k).into_bytes(), vec![b"acked".to_vec()]);
+    }
+    db.commit().unwrap();
+    db.hold_owed_slot(true);
+    db.hold_merge_landing(true);
+    db.flush().unwrap();
+    // Read, and the hold let go before anything is asserted of it: a slot
+    // left owed parks the segment work at the hold.
+    let owed = db.owed_slots_held();
+    db.hold_owed_slot(false);
+    wait_for("the merge's outputs written, its landing held", || {
+        db.merge_waits_at_landing()
+    });
+    copy_live(&db, &d, &c);
+    db.hold_merge_landing(false);
+    db.close().unwrap();
+    assert_eq!(
+        owed, 0,
+        "the slot naming the merge's run is on the device before the merge starts"
+    );
+    let ends = oo_merge_ends(&c);
+    assert!(
+        !ends.is_empty(),
+        "premise: the copy holds the merge's outputs"
+    );
+    let [newest, _] = oo_by_age(&c);
+    let (covered, names) = oo_names(&std::fs::read(&newest).unwrap());
+    assert!(
+        ends.iter().all(|(n, _)| !names.iter().any(|(m, _)| m == n)),
+        "premise: no slot names the unlanded merge's outputs: {names:?}"
+    );
+    assert!(
+        ends.iter().all(|(_, e)| *e <= covered),
+        "no merge's output stands past the slot, covering {covered}: {ends:?}"
+    );
+    let db = Db::open(&c, opts).expect("the merge's crash window opens");
+    oo_holds(&db, &model, "merge's crash window");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&c);
+}
+
+/// The same window under the arm whose seal's slot names its segments
+/// pending (`Options::manifest_pending`), in a store without block
+/// checksums, whose open trusts no pending name and takes the slot before.
+/// A seal's piece lands pending and the merge of the unpartitioned store
+/// starts over it: the names in doubt are published durable first, so the
+/// slot the open takes names the piece and covers the merge's output, and
+/// the open takes the store whole. Over the pending slot the output stood
+/// past the slot before, its last key the piece's alone, and the open
+/// would refuse a store a crash left.
+#[test]
+fn an_open_finds_no_merge_past_its_slot_beside_a_pending_name() {
+    let d = dir("oo-merge-pending");
+    let c = dir("oo-merge-pending-kill");
+    let opts = Options {
+        seal_bytes: 1 << 20,
+        manifest_pending: true,
+        promote: false,
+        l0_trigger: 1,
+        segment: SegmentOptions {
+            checksums: false,
+            ..Default::default()
+        },
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let mut model = BTreeMap::new();
+    // Written high to low, so the seal is the memtable's and the log holds
+    // the writes.
+    for k in (0..3000u32).rev() {
+        db.put(key(k).as_bytes(), b"v");
+        model.insert(key(k).into_bytes(), vec![b"v".to_vec()]);
+    }
+    db.commit().unwrap();
+    db.hold_merge_landing(true);
+    db.seal().unwrap();
+    wait_for("the merge's outputs written, its landing held", || {
+        db.merge_waits_at_landing()
+    });
+    copy_live(&db, &d, &c);
+    db.hold_merge_landing(false);
+    db.close().unwrap();
+    let ends = oo_merge_ends(&c);
+    assert!(
+        !ends.is_empty(),
+        "premise: the copy holds the merge's outputs"
+    );
+    let [newest, older] = oo_by_age(&c);
+    let (_, names) = oo_names(&std::fs::read(&newest).unwrap());
+    let taken = if names.iter().any(|(_, p)| *p) {
+        older
+    } else {
+        newest
+    };
+    let (covered, _) = oo_names(&std::fs::read(&taken).unwrap());
+    assert!(
+        ends.iter().all(|(_, e)| *e <= covered),
+        "no merge's output stands past the slot the open takes, covering {covered}: {ends:?}"
+    );
+    let db = Db::open(&c, opts).expect("the merge's crash window beside a pending name opens");
+    oo_holds(&db, &model, "merge beside a pending name");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&c);
+}
+
+/// The open holds a merge's output past the slot it takes to the output's
+/// last key, as it holds a run's piece, where a seal's is swept: no crash
+/// leaves one there, so the slot fell back past the one that named it.
+/// The state the engine left before a merge waited for its inputs to be
+/// named durable, built by hand: the merge over a run above, the slot
+/// before its landing as it stood at the store's birth, naming nothing,
+/// and the newest slot damaged. The open refuses by the output's keys. The
+/// note is what it reads: the same outputs with their notes taken out --
+/// a merge's output an engine from before the note wrote -- are swept as a
+/// seal's are, and the open answers over a store without the run.
+#[test]
+fn a_merge_output_past_the_slot_is_held_by_its_last_key() {
+    let OoMerged {
+        c,
+        opts,
+        birth,
+        model,
+    } = oo_merged_run("past");
+    let [newest, older] = oo_by_age(&c);
+    std::fs::write(&older, &birth).unwrap();
+    let (covered, _) = oo_names(&birth);
+    let ends = oo_merge_ends(&c);
+    assert!(
+        ends.iter().all(|(_, e)| *e > covered),
+        "premise: every merge's output stands past the birth slot's {covered}: {ends:?}"
+    );
+    let saved = std::fs::read(&newest).unwrap();
+    oo_damage(&newest);
+    oo_refused(&c, &opts, OO_KEYS, "merge output past the slot");
+    // The control: the notes out, each output a seal's to the open.
+    let k = dir("oo-merge-run-past-nonote");
+    copy_closed(&c, &k);
+    for (n, _) in &ends {
+        let mut b = std::fs::read(k.join(n)).unwrap();
+        b[2048..2048 + 24].fill(0);
+        std::fs::write(k.join(n), &b).unwrap();
+    }
+    let db = Db::open(&k, opts.clone()).expect("outputs without the note are swept as seals'");
+    assert!(
+        read_vec(&db, key(0).as_bytes()).is_empty(),
+        "the control: the swept outputs' keys are gone"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&k);
+    std::fs::write(&newest, &saved).unwrap();
+    let db = Db::open(&c, opts).expect("the store with its slot put back opens");
+    oo_holds(&db, &model, "merge output past the slot, repaired");
+    drop(db);
     let _ = std::fs::remove_dir_all(&c);
 }
 
@@ -11909,7 +12347,10 @@ fn a_kill_between_the_rename_and_its_dir_sync(tag: &str, base: Options, reopen: 
 }
 
 /// Rounds of a store under the slots until its newest manifest is in
-/// `manifest.alt` where `alt` says so, and in `manifest` where it does not.
+/// `manifest.alt` where `alt` says so, and in `manifest` where it does not:
+/// each a tail the drain promotes over its owed slot, one slot written net,
+/// where a drain that merges writes two, its owed slot synced before the
+/// merge's landing writes the other (`os_tail_round`).
 fn ra_slots_life_ends_in(
     tag: &str,
     d: &Path,
@@ -11928,7 +12369,7 @@ fn ra_slots_life_ends_in(
             i < 8,
             "{tag}: premise: the slots life's newest manifest in the slot asked"
         );
-        os_round(
+        os_tail_round(
             db,
             model,
             &format!("b{i}"),
@@ -12883,7 +13324,9 @@ fn an_open_under_the_rename_shape_refuses_by_the_manifest_file_it_read() {
     let mut db = Db::create(&d, slots.clone()).unwrap();
     let mut r = 0u32;
     loop {
-        os_round(
+        // A tail, promoted over the drain's owed slot: one slot written
+        // net, so the newest moves between the two (`os_tail_round`).
+        os_tail_round(
             &mut db,
             &mut model,
             &format!("m{r}"),
@@ -13981,9 +14424,19 @@ fn a_runs_commits_its_close_synced_before_a_due_one_outlive_older_log_frames() {
                     e.file_name() != tmp && e.metadata().map(|m| m.ino()).ok() == Some(ino)
                 })
             };
-            wait_for("the closed run's link", || {
-                linked(&dd) || flush_done.load(std::sync::atomic::Ordering::Acquire)
-            });
+            // Given up on, the threads say who waits on whom: the writer
+            // in its flush, the segment work, the seals' threads.
+            let t = std::time::Instant::now();
+            while !(linked(&dd) || flush_done.load(std::sync::atomic::Ordering::Acquire)) {
+                assert!(
+                    t.elapsed() < std::time::Duration::from_secs(120),
+                    "the closed run's link: the case was not reached; the levels {:?}; \
+                     the threads:\n{}",
+                    h.levels(),
+                    thread_states()
+                );
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
             assert!(
                 linked(&dd),
                 "the flush answered with the closed run's file linked under no name: {:?}",

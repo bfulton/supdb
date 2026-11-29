@@ -1651,6 +1651,57 @@ scan after writes. Its wins are the handles' writes, which only the
 threaded mixes make, and the bursts' commits, which file nothing into a
 cache.
 
+The one writer's own get, under the held log with no frames, is the
+other half. C reads its gets over the store as loaded and F its gets over
+the store A and F's own read-modify-writes leave, and a pairing of the
+roster's arm against FASTER at a hundred thousand keys read C at
+1.09-1.23x FASTER's and F's gets, timed by kind, at 1.45-1.55x. C's was
+the suite's, not the get's: FASTER skips the scan passes, so its mixes
+followed its threaded reads and ours the threaded scans, which push the
+partition's slot table out of the last-level cache, and with every arm's
+store read through before each family (`bench/DESIGN.md`, the pass an arm
+skips) C reads 1.05-1.10x ours in four sittings of both orders. The probe
+that reads arms by turns in one process (`bench/examples/point_ops.rs`,
+several arms, `POINT_OPS_CLASSES=1 POINT_OPS_LAND=1`) says what a get over
+a written store costs by where it is answered, warm, round by round over
+FASTER's in the same round, and the instructions under callgrind:
+
+| answered by | over FASTER's time | instructions | FASTER's |
+|---|---|---|---|
+| the live table | 1.56-1.60x | 752 | 373 |
+| a piece | 1.75-1.77x | 909 | 374 |
+| the partition, under both | 1.49-1.64x | 899 | 372 |
+
+Warm, the time follows the instructions, and a read that asked the live
+table once at its top and read the sources below it in one pass with
+none of the placed read's frames took 474, 807 and 803, and read the
+live class at 1.14-1.17x. In the suite's own shape it read level
+(`SUPDB_MIX_KINDS=1 bench ab --arms supdb-heldnoframes,supdb-heldlivefirst
+--size 100000 --reps 60`, at `55a6359`: F's gets 0.984x of the shape
+before, slower in 29 of 60), and on the in-place store level again, so it
+was taken back out. A mix's gets wait: cut to F's windows on the writer's
+thread, the profile puts the get's samples on three loads, the live
+table's index slot, the entry's head in the slab and the chunk's header,
+each the address of the next, where FASTER's get loads its bucket and its
+record. The same count in a probe of gets and puts by turns under
+callgrind with the cache simulated at the host's L2 has the two engines'
+gets missing it alike, 1.86 to FASTER's 1.76 a get, and missing the first
+level 5.1 times to its 3.4.
+
+What F's gets are made of, in the suite's shape with the read-through,
+each arm against FASTER and against each other by kind, thirty reps
+(`SUPDB_MIX_KINDS=1 bench ab --arms X,Y --size 100000 --reps 30 --passes
+load,read,read-threaded,scan,scan-threaded,mixes`, at `cdf0f3c`): the
+roster's arm 1.44x FASTER's; `supdb-heldinplace`, which files nothing
+beside its commits and writes its puts where they lie, so that the table
+seals no piece in the mix, 1.13x; and `supdb-heldsharedbig`, whose table
+is the shared one -- nothing filed beside a commit, and a value two
+dependent loads from the key, the slot and the record -- level, 0.98x
+(FASTER slower in 16 of 30), 0.94x of the in-place arm's. So about seven
+tenths of F's gap is the forms kept current beside the commits and the
+appends that seal the table under the mix, and the rest is the one
+writer's three loads to a value against the shared table's two.
+
 #### A live table that follows who writes it
 
 `Options::share_on_write` makes the two arms one store, and it is the
@@ -6168,7 +6219,21 @@ after the answer, retiring the WAL and the temp names behind that sync
 a torn or absent newest slot, which the open ignores for the slot
 before it and recovers the run from its temp name, as it does for any
 publish torn between write and sync; a newer publish supersedes the owed
-slot; `settle` and the close sync it first. Priced against the waiting
+slot; `settle` and the close sync it first, and so does a merge's start.
+A merge's landing writes over the owed slot and retires what held the
+segments it folded -- a run's temp name, a seal's log -- behind its own
+slot alone, so a merge started over a segment only the owed slot named
+left its output past what the slot before covered, and with the
+landing's slot damaged the open took that slot and swept the output as a
+seal's: a flushed run, merged, was lost. A merge starts only once a slot
+on the device names its inputs: the owed slot synced, a slot whose sync
+failed written again whole, and the names a pending slot leaves in doubt
+published (`Maint::inputs_named_durable`). No crash then leaves a merge's
+output past its slot, and its output says it is one in its superblock
+page, where a run's says it is a run's: an open that finds one past the
+slot it takes has fallen back past the slot that named it, and holds it
+by its last key, as it holds a run's piece, refusing where nothing the
+slot names holds it (`tests/durable.rs`, the open-order section). Priced against the waiting
 shape in one process over three sittings of twenty-four pairs at ten
 thousand keys, the publish step fell from 391 µs to 22, the drain column
 by 0.13, 0.52 and 0.39 ms, and the load read 1.06x, 1.15x and 1.08x

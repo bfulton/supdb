@@ -333,6 +333,10 @@ Durability
   by every write that reaches either, a delete's included.
 - A step that can be refused is asked before anything it consumes is
   taken, and a call that fails part way puts back what it changed.
+- A job that folds segments starts only over inputs a manifest on the
+  device names: its landing retires what held them, so an input only an
+  unsynced slot named leaves its output past every slot a fall back can
+  take, where the open cannot tell it from a crash's.
 - Under a cipher a file being written is a memory file, whose fsync makes
   nothing durable: durability comes from the log, the manifest and an
   envelope written before a manifest names it.
