@@ -23764,10 +23764,26 @@ fn compact_job(plan: MergePlan) -> Result<MergeOut> {
     // Which of the two a merge is, is asked here once, and the merge is
     // compiled for each (`MergeRest`): asked at each step of its walks,
     // it was a count and a test a key of every plain store's merge.
+    //
+    // The merge's own description of the directory is held here, before
+    // its first output is made, for the fsync that names them
+    // (`vault::HeldDir`), and lent to the walk: a local with a drop across
+    // the walk's loop cost the plain store's merge 44 instructions a key in
+    // code the loop compiled to around it, with nothing of it run.
+    let mut dir_held = vault::hold_dir(&plan.dir)?;
     match vault::hold(&plan.dir) {
-        Some(held) => compact_run(plan, &held),
-        None => compact_run(plan, NoRest),
+        Some(held) => compact_run(plan, &held, &mut dir_held),
+        None => compact_run(plan, NoRest, &mut dir_held),
     }
+}
+
+/// A merge's fsync of the directory that names its outputs, through its
+/// own description, behind a test's hold (`merge_sync_hold`): one call out
+/// of the walk's function, which pays nothing for either.
+#[inline(never)]
+fn merge_dir_sync(counts: Option<&Shared>, dir_held: &mut vault::HeldDir) -> Result<()> {
+    merge_sync_hold(counts);
+    dir_held.sync()
 }
 
 /// What a merge's walk does at each of its steps about the cache its
@@ -24576,7 +24592,11 @@ struct MergeOut {
     kept_keys: Vec<String>,
 }
 
-fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
+fn compact_run<R: MergeRest>(
+    plan: MergePlan,
+    rest: R,
+    dir_held: &mut vault::HeldDir,
+) -> Result<MergeOut> {
     let MergePlan {
         dir,
         inputs,
@@ -24602,9 +24622,6 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
         verify_inputs,
         zfinish,
     } = plan;
-    // The merge's own description of the directory, held before its first
-    // output is made, for the fsync that names them (`vault::HeldDir`).
-    let mut dir_held = vault::hold_dir(&dir)?;
     let mut steps = MergeSteps::new();
     if background_io == BackgroundIo::Idle {
         idle_io_priority();
@@ -24875,8 +24892,7 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
     // its outputs replace its inputs: refused here, before they are named.
     vault::check(&dir)?;
     vault::persist(&dir, || Db::with_ords(&out.names))?;
-    merge_sync_hold(counts.as_deref());
-    dir_held.sync()?;
+    merge_dir_sync(counts.as_deref(), dir_held)?;
     steps.step("finish");
     if steps.on {
         let bytes: u64 = inputs
@@ -24978,13 +24994,18 @@ fn merge_open_inputs<R: MergeRest>(
 /// writes for a deleted key.
 fn tier_run(plan: TierPlan) -> Result<Vec<String>> {
     // As `compact_job` holds the store's cache for a partition merge.
+    let mut dir_held = vault::hold_dir(&plan.dir)?;
     match vault::hold(&plan.dir) {
-        Some(held) => tier_walk(plan, &held),
-        None => tier_walk(plan, NoRest),
+        Some(held) => tier_walk(plan, &held, &mut dir_held),
+        None => tier_walk(plan, NoRest, &mut dir_held),
     }
 }
 
-fn tier_walk<R: MergeRest>(plan: TierPlan, rest: R) -> Result<Vec<String>> {
+fn tier_walk<R: MergeRest>(
+    plan: TierPlan,
+    rest: R,
+    dir_held: &mut vault::HeldDir,
+) -> Result<Vec<String>> {
     let TierPlan {
         dir,
         inputs,
@@ -25004,8 +25025,6 @@ fn tier_walk<R: MergeRest>(plan: TierPlan, rest: R) -> Result<Vec<String>> {
         counts,
         zfinish,
     } = plan;
-    // As `compact_run` holds its own.
-    let mut dir_held = vault::hold_dir(&dir)?;
     if background_io == BackgroundIo::Idle {
         idle_io_priority();
     }
@@ -25102,8 +25121,7 @@ fn tier_walk<R: MergeRest>(plan: TierPlan, rest: R) -> Result<Vec<String>> {
     // read.
     vault::check(&dir)?;
     vault::persist(&dir, || Db::with_ords(&out))?;
-    merge_sync_hold(counts.as_deref());
-    dir_held.sync()?;
+    merge_dir_sync(counts.as_deref(), dir_held)?;
     Ok(out)
 }
 
