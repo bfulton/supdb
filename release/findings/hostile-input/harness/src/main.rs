@@ -930,6 +930,8 @@ fn read_store(dir: &Path, kind: Kind, h: &History) -> Outcome {
         }
     });
     drop(rd);
+    // What the open said it read short of its log (`Db::log_read_short`).
+    let short = db.log_read_short().len();
     let _ = db.close();
     match wrong {
         Some(w) => Outcome::Misread(w),
@@ -938,7 +940,7 @@ fn read_store(dir: &Path, kind: Kind, h: &History) -> Outcome {
             if earlier {
                 EARLIER.fetch_add(1, Ordering::Relaxed);
                 if std::env::var_os("HOSTILE_WHY").is_some() {
-                    eprintln!("EARLIER {}", CASE.lock().unwrap());
+                    eprintln!("EARLIER said={short} {}", CASE.lock().unwrap());
                 }
             }
             Outcome::Opened
@@ -967,6 +969,11 @@ fn t_store(kind: Kind, from: u64, to: u64, only: Option<&str>) -> Tally {
         .collect();
     files.sort();
     eprintln!("{label}: files {files:?}");
+    // `HOSTILE_KEEP=DIR` keeps the pristine store's files there, to read a
+    // case against.
+    if let Some(keep) = std::env::var_os("HOSTILE_KEEP") {
+        copy_dir(&pristine, Path::new(&keep));
+    }
     // The pristine copy after its crash must read as its last state.
     let work = base.join("work");
     copy_dir(&pristine, &work);

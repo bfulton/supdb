@@ -2706,13 +2706,13 @@ impl LogCipher {
     /// Past the record `open_records` ended at, the records of this file's
     /// behind it, each decrypted and handed to `found` until it answers
     /// that the record holds what it looks for: whether one did. The first
-    /// is the one the failed record's length says follows it, or, where
-    /// that one does not open and the failed record bears the nonce that
-    /// follows the one of the record before it -- a record this open of
-    /// the file wrote, whose length may be what failed -- the record
-    /// further on that bears the nonce after that, looked for to the
-    /// file's end; then each the one before's length names, to the first
-    /// that does not open. A record that opens is this file's, at its
+    /// is the first that opens along the chain of lengths from the failed
+    /// record (`open_on`), or, where none does and the failed record bears
+    /// the nonce that follows the one of the record before it -- a record
+    /// this open of the file wrote, whose length may be what failed -- the
+    /// record further on that bears the nonce after that, looked for to the
+    /// file's end; then each along the chain from there, past any that
+    /// fails, to the file's end. A record that opens is this file's, at its
     /// place, under its key. Every byte decrypted, a trial's included, is
     /// `spend`'s, which refuses once the work is past what a file's own
     /// tail could ask (`Wal::replay`).
@@ -2732,15 +2732,33 @@ impl LogCipher {
                 return Ok(true);
             }
             plain.clear();
-            let Some(next) = record_end(file, end) else {
-                return Ok(false);
-            };
-            spend(next - end)?;
-            if self.open_record(file, end, &mut plain).is_none() {
-                return Ok(false);
+            match self.open_on(file, end, spend, &mut plain)? {
+                Some(e) => end = e,
+                None => return Ok(false),
             }
-            end = next;
         }
+    }
+
+    /// The first record at `p` or past it, along the chain the lengths
+    /// from `p` name, that opens, into `plain`, and where it ends: a record
+    /// that fails its tag is passed by its length, unverified, and the one
+    /// that opens where the chain lands verifies the chain. None where a
+    /// length runs past the file.
+    fn open_on(
+        &self,
+        file: &[u8],
+        mut p: usize,
+        spend: &mut dyn FnMut(usize) -> Result<()>,
+        plain: &mut Vec<u8>,
+    ) -> Result<Option<usize>> {
+        while let Some(e) = record_end(file, p) {
+            spend(e - p)?;
+            if self.open_record(file, p, plain).is_some() {
+                return Ok(Some(e));
+            }
+            p = e;
+        }
+        Ok(None)
     }
 
     /// `records_behind`'s first record, into `plain`, and where it ends.
@@ -2752,21 +2770,21 @@ impl LogCipher {
         plain: &mut Vec<u8>,
     ) -> Result<Option<usize>> {
         let p = o.stop;
-        let Some(failed_end) = record_end(file, p) else {
-            return self.by_nonce(file, o, spend, plain);
-        };
-        if let Some(e) = record_end(file, failed_end) {
-            spend(e - failed_end)?;
-            if self.open_record(file, failed_end, plain).is_some() {
+        if let Some(failed_end) = record_end(file, p) {
+            if let Some(e) = self.open_on(file, failed_end, spend, plain)? {
                 return Ok(Some(e));
             }
         }
         self.by_nonce(file, o, spend, plain)
     }
 
-    /// The record past the failed one at `o.stop` that bears the nonce two
-    /// after the last record that opened, where the failed one bears the
-    /// one after it.
+    /// The first record past the failed one at `o.stop` that bears a nonce
+    /// of this open of the file -- the prefix of the last record that
+    /// opened, and a count past its -- and opens, where the failed record
+    /// bears that prefix too: a record this open wrote, whose length may be
+    /// what failed, and the records after it as damaged as it. A record
+    /// that fails at the walk's end in an honest file is the last life's,
+    /// under a prefix of its own, and no look is made.
     fn by_nonce(
         &self,
         file: &[u8],
@@ -2780,25 +2798,16 @@ impl LogCipher {
         if file.len() - p < RECORD_HEAD + TAG {
             return Ok(None);
         }
-        let after = |n: &[u8]| -> Option<[u8; NONCE]> {
-            let count = u32::from_le_bytes(n[8..].try_into().unwrap()).checked_add(1)?;
-            let mut a = [0u8; NONCE];
-            a[..8].copy_from_slice(&n[..8]);
-            a[8..].copy_from_slice(&count.to_le_bytes());
-            Some(a)
-        };
-        let Some(failed) = after(&file[last + 4..last + RECORD_HEAD]) else {
-            return Ok(None);
-        };
-        if file[p + 4..p + RECORD_HEAD] != failed {
+        let prefix = &file[last + 4..last + 12];
+        let count =
+            |q: usize| u32::from_le_bytes(file[q + 12..q + RECORD_HEAD].try_into().unwrap());
+        if &file[p + 4..p + 12] != prefix {
             return Ok(None);
         }
-        let Some(want) = after(&failed) else {
-            return Ok(None);
-        };
+        let after = count(last);
         let mut q = p + 1;
         while q + RECORD_HEAD + TAG <= file.len() {
-            if file[q + 4..q + RECORD_HEAD] == want {
+            if &file[q + 4..q + 12] == prefix && count(q) > after {
                 if let Some(e) = record_end(file, q) {
                     spend(e - q)?;
                     if self.open_record(file, q, plain).is_some() {
@@ -5292,9 +5301,9 @@ pub(crate) mod tests {
     }
 
     /// Past the record a log's walk stopped at, the records behind it: the
-    /// one its length names, or, its length changed, the one bearing the
-    /// next nonce; then each by the one before's length, walked on past
-    /// those `found` passes over, to the first that does not open. And a
+    /// first that opens along the chain its length names, or, its length
+    /// changed, the one bearing the next nonce; then each along the chain,
+    /// walked on past those `found` passes over and those that fail. And a
     /// file forged so that every sixteen bytes bear the nonce looked for,
     /// each behind a length that runs to the file's end, is refused once
     /// the work spent passes the budget, where each trial decrypted the
@@ -5330,6 +5339,19 @@ pub(crate) mod tests {
         bad[starts[3] - 1] ^= 1;
         let (n, r) = walk(&bad, free);
         assert_eq!((n, r.unwrap()), (2, (true, vec![3, 4, 5, 6])));
+        // Records 2 and 3 changed: 3 passed by its length, 4 found.
+        let mut bad = file.clone();
+        bad[starts[3] - 1] ^= 1;
+        bad[starts[4] - 1] ^= 1;
+        let (n, r) = walk(&bad, free);
+        assert_eq!((n, r.unwrap()), (2, (true, vec![4, 5, 6])));
+        // Record 2's tag and record 3's head changed, its length and its
+        // nonce: 4 found by a nonce of this open's past the last's.
+        let mut bad = file.clone();
+        bad[starts[3] - 1] ^= 1;
+        bad[starts[3]..starts[3] + RECORD_HEAD].fill(0);
+        let (n, r) = walk(&bad, free);
+        assert_eq!((n, r.unwrap()), (2, (true, vec![4, 5, 6])));
         // Record 2's length changed: 3 found by its nonce.
         let mut bad = file.clone();
         bad[starts[2]] ^= 1;
