@@ -13833,9 +13833,21 @@ unsafe fn racy_copy_out(src: *const u8, dst: *mut u8, len: usize) {
             i += 4;
         }
         if (a + i) & 7 == 0 {
-            while i + 8 <= len {
+            let word = |i: usize| {
                 let v = AtomicU64::from_ptr(src.add(i) as *mut u64).load(AtomicOrdering::Relaxed);
                 (dst.add(i) as *mut u64).write_unaligned(v);
+            };
+            // Four words a turn: the loop's own add, compare and branch
+            // were most of a word's price at the suite's hundred bytes.
+            while i + 32 <= len {
+                word(i);
+                word(i + 8);
+                word(i + 16);
+                word(i + 24);
+                i += 32;
+            }
+            while i + 8 <= len {
+                word(i);
                 i += 8;
             }
         }
@@ -13887,9 +13899,20 @@ unsafe fn racy_copy_in(src: *const u8, dst: *mut u8, len: usize) {
             i += 4;
         }
         if (a + i) & 7 == 0 {
-            while i + 8 <= len {
+            let word = |i: usize| {
                 let v = (src.add(i) as *const u64).read_unaligned();
                 AtomicU64::from_ptr(dst.add(i) as *mut u64).store(v, AtomicOrdering::Relaxed);
+            };
+            // Four words a turn, as `racy_copy_out`'s.
+            while i + 32 <= len {
+                word(i);
+                word(i + 8);
+                word(i + 16);
+                word(i + 24);
+                i += 32;
+            }
+            while i + 8 <= len {
+                word(i);
                 i += 8;
             }
         }
