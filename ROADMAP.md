@@ -25,10 +25,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   and F's gets read level or ahead in both orders of a pairing at a hundred
   thousand keys. Design: `docs/engine.md`, "Past FASTER: what an operation
   costs".
-- [ ] **The threaded mixes at three hundred thousand keys.** `threads-A` on
-  one thread reads 0.85x of FASTER in the quick row at `33bc663`; the cells
-  at ten thousand keys that trailed before read ahead there. Done when a
-  pairing in the row's order reads every threaded cell level or ahead.
 - [ ] **The held log's small bursts.** The one-percent burst at ten
   thousand keys reads 0.85x of FASTER and the full rewrite at a hundred
   thousand 0.96x in the quick row at `33bc663`. Done when both read level
