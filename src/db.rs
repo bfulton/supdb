@@ -56974,7 +56974,11 @@ impl Maint {
         // once its outputs are partitions: a store doubled by a merge's
         // pieces had every output built raw-tailed at its finish, and no
         // build's plan came after the landing to take the pick back.
-        if generation != self.z_handed_gen {
+        // Asked only where there is a raw-tail pick to take back: the
+        // repick takes the finish builds' records in first, which nothing
+        // else at a tick does.
+        if generation != self.z_handed_gen && self.z_coding_pick == Some(zselect::Coding::RawTails)
+        {
             self.z_repick();
         }
         // A reading the selector would drop at this generation -- one just
