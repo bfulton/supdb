@@ -8112,6 +8112,35 @@ fn os_round(db: &mut Db, model: &mut BTreeMap<Vec<u8>, Vec<u8>>, tag: &str, from
     db.commit().unwrap();
 }
 
+/// `count` puts of keys above every key `os_round` writes and every key an
+/// earlier tail wrote, from `from` up, high to low so that the log and not
+/// a run takes them, committed every 500. A drain's piece of them lies
+/// above the store's last partition's last key, so the drain promotes it
+/// by link and merges nothing: the publish after a drain's owed slot that
+/// a merge's start no longer makes, since it syncs the slot first
+/// (`Maint::inputs_named_durable`).
+fn os_tail_round(
+    db: &mut Db,
+    model: &mut BTreeMap<Vec<u8>, Vec<u8>>,
+    tag: &str,
+    from: u32,
+    count: u32,
+) {
+    for (n, i) in (from..from + count).rev().enumerate() {
+        let k = format!("tail-{i:010}").into_bytes();
+        let v = format!("{tag}-{i:08}-{}", "x".repeat(80)).into_bytes();
+        db.put(&k, &v);
+        model.insert(k, v);
+        if n % 500 == 499 {
+            db.commit().unwrap();
+        }
+    }
+    db.commit().unwrap();
+}
+
+/// A round of puts: `os_round` or `os_tail_round`.
+type OsRound = fn(&mut Db, &mut BTreeMap<Vec<u8>, Vec<u8>>, &str, u32, u32);
+
 /// Every crash state opened, and every acknowledged key read back with its
 /// last acknowledged value. The failures, not the first.
 fn os_check_all(
@@ -8184,29 +8213,36 @@ fn os_check_built(
     (built.len(), os_check_all(&built, model, opts))
 }
 
-/// A flush's seal writes its slot with the fdatasync owed, and a merge or
-/// a promotion in the same drain publishes the next slot before that sync:
-/// a power cut during that write must leave a store that opens with every
-/// acknowledged commit. Four drains, each after the last one's owed sync,
-/// so a slot a sync made durable is the one each next drain must keep.
+/// A flush's seal writes its slot with the fdatasync owed, and a promotion
+/// in the same drain publishes the next slot before that sync -- a merge
+/// syncs the owed slot before it starts -- so each round's keys are a tail
+/// the drain promotes (`os_tail_round`): a power cut during that write
+/// must leave a store that opens with every acknowledged commit. Four
+/// drains, each after the last one's owed sync, so a slot a sync made
+/// durable is the one each next drain must keep.
 fn a_publish_after_an_owed_slot(tag: &str, base: Options) {
-    a_publish_after_a_slot(tag, base, OS_KEYS / 4, |t| t.reached(false));
+    a_publish_after_a_slot(tag, base, OS_KEYS / 4, os_tail_round, |t| t.reached(false));
 }
 
 /// Drains, each after a round of `count` puts and each a seal's slot and
 /// whatever the drain publishes after it, every slot write's crash states
 /// built and opened; `reached` says the window the arm is for was met.
-fn a_publish_after_a_slot(tag: &str, base: Options, count: u32, reached: fn(&OsTracker) -> bool) {
+fn a_publish_after_a_slot(
+    tag: &str,
+    base: Options,
+    count: u32,
+    round: OsRound,
+    reached: fn(&OsTracker) -> bool,
+) {
     let opts = os_opts(&base);
     let (d, mut db, mut model, t) = os_start(&format!("os-merge-{tag}"), &opts);
     let (mut states, mut failures) = (0, Vec::new());
     for r in 1..=4u32 {
-        // Under the default a quarter of the keys rewritten, spread over
-        // every partition and under `seal_bytes`, so nothing seals before
-        // the flush: the drain's one seal defers its slot, and the piece
-        // it leaves is merged or promoted in the same drain
-        // (`partition_on_flush`).
-        os_round(&mut db, &mut model, &format!("r{r}"), r * OS_KEYS, count);
+        // Under the default a quarter of the keys, under `seal_bytes`, so
+        // nothing seals before the flush: the drain's one seal defers its
+        // slot, and the piece it leaves is merged, or promoted where the
+        // round is a tail, in the same drain (`partition_on_flush`).
+        round(&mut db, &mut model, &format!("r{r}"), r * OS_KEYS, count);
         OsTracker::arm(&t, true);
         db.flush().unwrap();
         OsTracker::arm(&t, false);
@@ -8263,6 +8299,7 @@ fn every_arm_that_writes_a_slot_keeps_the_last_durable_one() {
             ..Options::default()
         },
         OS_KEYS / 4,
+        os_round,
         |t| t.writes.iter().any(|w| w.armed && !w.deferred),
     );
     a_publish_after_a_slot(
@@ -8272,6 +8309,7 @@ fn every_arm_that_writes_a_slot_keeps_the_last_durable_one() {
             ..Options::default()
         },
         OS_KEYS,
+        os_round,
         OsTracker::reached_pending,
     );
     if cfg!(target_os = "linux") {
@@ -8282,6 +8320,7 @@ fn every_arm_that_writes_a_slot_keeps_the_last_durable_one() {
                 ..under_cipher()
             },
             OS_KEYS,
+            os_round,
             OsTracker::reached_pending,
         );
     }
@@ -8292,6 +8331,7 @@ fn every_arm_that_writes_a_slot_keeps_the_last_durable_one() {
             ..Options::default()
         },
         OS_KEYS / 4,
+        os_tail_round,
         |t| t.reached(false),
     );
     a_publish_after_a_slot(
@@ -8301,6 +8341,7 @@ fn every_arm_that_writes_a_slot_keeps_the_last_durable_one() {
             ..Options::default()
         },
         OS_KEYS / 4,
+        os_tail_round,
         |t| t.reached(false),
     );
 }
@@ -8727,6 +8768,7 @@ fn drains_after_an_owed_sync(tag: &str, base: Options) {
             ..base
         },
         OS_KEYS / 4,
+        os_round,
         |t| {
             t.writes.windows(2).any(|w| {
                 let (a, b) = (w[0], w[1]);
@@ -8748,8 +8790,9 @@ fn a_drain_after_an_owed_slot_was_synced_keeps_that_slot_under_a_cipher() {
 }
 
 /// A drain's slot is written with its fdatasync owed, and the publish
-/// after it in the same drain -- a merge's or a promotion's, or a second
-/// seal's -- writes the same slot file, since the slot the last durable
+/// after it in the same drain -- a promotion's or a second seal's, each
+/// round's keys a tail the drain promotes (`os_tail_round`), since a merge
+/// syncs the owed slot before it starts -- writes the same slot file, since the slot the last durable
 /// publish did not write is the one the owed slot is in. That write fails
 /// part way (`Db::tear_next_slot_write`: half the image, then an error, as
 /// a device out of space would). The owed fdatasync, run after it, would
@@ -8780,7 +8823,7 @@ fn a_torn_write_over_an_owed_slot(tag: &str, base: Options) {
     db.watch_slot_writes(Some(os_watcher(seen.clone())));
     for r in 1..=6u32 {
         db.tear_next_slot_write();
-        os_round(
+        os_tail_round(
             &mut db,
             &mut model,
             &format!("r{r}"),
@@ -9002,6 +9045,20 @@ fn an_open_whose_slot_sync_fails_in(tag: &str, base: Options, rename: bool) {
     }
     db.settle().unwrap();
     drop(db);
+    if under {
+        // A seal's envelope finished and never published, as a crash
+        // leaves one: the kill state's envelope neither slot names. The
+        // merge's publish over a drain's owed slot left one -- the drain's
+        // piece -- until a merge synced the owed slot before it started
+        // (`Maint::inputs_named_durable`), and no publish a drain makes
+        // now does; the copy of a segment's envelope, `x-` and its token,
+        // under a token no slot names stands in for it.
+        let src = os_files(&k)
+            .into_keys()
+            .find(|n| n.len() == 34 && n.starts_with("x-"))
+            .expect("a segment's envelope in the kill state");
+        std::fs::copy(k.join(&src), k.join(format!("x-{}", "f".repeat(32)))).unwrap();
+    }
     let found = os_files(&k);
     // The files the slot before the publish names: what a store opened
     // from that slot alone leaves of the kill state.
@@ -12179,7 +12236,10 @@ fn a_kill_between_the_rename_and_its_dir_sync(tag: &str, base: Options, reopen: 
 }
 
 /// Rounds of a store under the slots until its newest manifest is in
-/// `manifest.alt` where `alt` says so, and in `manifest` where it does not.
+/// `manifest.alt` where `alt` says so, and in `manifest` where it does not:
+/// each a tail the drain promotes over its owed slot, one slot written net,
+/// where a drain that merges writes two, its owed slot synced before the
+/// merge's landing writes the other (`os_tail_round`).
 fn ra_slots_life_ends_in(
     tag: &str,
     d: &Path,
@@ -12198,7 +12258,7 @@ fn ra_slots_life_ends_in(
             i < 8,
             "{tag}: premise: the slots life's newest manifest in the slot asked"
         );
-        os_round(
+        os_tail_round(
             db,
             model,
             &format!("b{i}"),
@@ -13153,7 +13213,9 @@ fn an_open_under_the_rename_shape_refuses_by_the_manifest_file_it_read() {
     let mut db = Db::create(&d, slots.clone()).unwrap();
     let mut r = 0u32;
     loop {
-        os_round(
+        // A tail, promoted over the drain's owed slot: one slot written
+        // net, so the newest moves between the two (`os_tail_round`).
+        os_tail_round(
             &mut db,
             &mut model,
             &format!("m{r}"),
