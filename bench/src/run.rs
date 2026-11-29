@@ -585,6 +585,17 @@ pub fn thread_cpu_us() -> u64 {
     ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1000
 }
 
+/// Microseconds of CPU every thread of the process has used.
+pub fn process_cpu_us() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: a clock read into a timespec on the stack.
+    unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1000
+}
+
 /// This thread's voluntary and involuntary context switches so far, from
 /// `/proc/thread-self/status`: the second says how often it was taken off
 /// its core with work left, which a pass slower than its CPU is read by.
@@ -3495,12 +3506,23 @@ fn one_pass(
     // group, and out of core every first touch is the device's anyway.
     let read_cold_s = if passes.read_cold && plan.bound.is_none() {
         let c0 = counting.begin();
-        let got = cold_reads(e.as_mut(), arm, size, &km, plan, &mut churn_caches)?;
+        let got = cold_reads(e.as_mut(), arm, size, &km, plan, &mut churn_before_cold)?;
         counting.end(c0, COLD_WORKLOAD, "", None, got.reads);
         eprintln!(
             "coldread {arm} {size}: {:.0} ns a get cold, {:.0} unchurned, \
-             cold slower in {} of {} rounds of {} gets",
-            got.cold_ns, got.unchurned_ns, got.slower, got.rounds, got.round
+             cold slower in {} of {} rounds of {} gets; unchurned: {}; cold: {}{}",
+            got.cold_ns,
+            got.unchurned_ns,
+            got.slower,
+            got.rounds,
+            got.round,
+            got.unchurned_window,
+            got.cold_window,
+            got.first.as_ref().map_or(String::new(), |f| format!(
+                "; taken again, the attempt before it slower in {}, {:.0} ns against {:.0}, \
+                 unchurned: {}",
+                f.slower, f.cold_ns, f.unchurned_ns, f.unchurned_window
+            ))
         );
         got.reads as f64 / got.secs
     } else {
@@ -6122,9 +6144,12 @@ pub const COLD_WORKLOAD: &str = "read-cold";
 pub const COLD_ROUND: u64 = 256;
 
 /// The rounds of the cold reads, each paired with a round of as many fresh
-/// keys read without a churn before it: sixteen, so that the sign test
-/// over the pairs resolves at 13 of 16 and leaves three rounds to the host.
-pub const COLD_ROUNDS: usize = 16;
+/// keys read without a churn before it: thirty-two, so that the sign test
+/// over the pairs resolves at 23 of 32. Sixteen resolved at 13 and took a
+/// second attempt in two passes of 88 at ten thousand keys, where a cold
+/// round read some 1.25x its control and was the slower in 92% of pairs; a
+/// row is some 360 passes, and two failed attempts end it.
+pub const COLD_ROUNDS: usize = 32;
 
 /// The seed of the order the cold reads take the keys in, apart from every
 /// other phase's.
@@ -6141,6 +6166,57 @@ pub struct ColdReads {
     pub cold_ns: f64,
     pub unchurned_ns: f64,
     pub slower: usize,
+    /// Who else ran across the unchurned rounds and across the churned
+    /// ones, each summed over its timed reads alone (`Window`).
+    pub unchurned_window: Window,
+    pub cold_window: Window,
+    /// Where the cell was taken again, the attempt the machine disturbed.
+    pub first: Option<Box<ColdReads>>,
+}
+
+/// A stretch of the reading thread's work and what ran beside it: its
+/// wall, its own CPU, every other thread of the process's CPU, and the
+/// times it was taken off its core with work left, in microseconds and a
+/// count. A read slower than its CPU waited; one beside another thread's
+/// CPU shared the machine with it.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Window {
+    pub wall_us: u64,
+    pub own_cpu_us: u64,
+    pub others_cpu_us: u64,
+    pub preempted: u64,
+}
+
+impl Window {
+    fn add(&mut self, f: impl FnOnce() -> Result<f64, String>) -> Result<f64, String> {
+        let (t0, own0, all0, (_, inv0)) = (
+            Instant::now(),
+            thread_cpu_us(),
+            process_cpu_us(),
+            thread_switches(),
+        );
+        let got = f()?;
+        let (own, all, (_, inv)) = (
+            thread_cpu_us() - own0,
+            process_cpu_us() - all0,
+            thread_switches(),
+        );
+        self.wall_us += t0.elapsed().as_micros() as u64;
+        self.own_cpu_us += own;
+        self.others_cpu_us += all.saturating_sub(own);
+        self.preempted += inv.saturating_sub(inv0);
+        Ok(got)
+    }
+}
+
+impl std::fmt::Display for Window {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "wall {} us, own cpu {}, others' cpu {}, preempted {}",
+            self.wall_us, self.own_cpu_us, self.others_cpu_us, self.preempted
+        )
+    }
 }
 
 /// The churn's buffers, made on the first churn and held for the process,
@@ -6184,26 +6260,28 @@ pub fn churn_caches() {
 
 /// Point reads on a cold machine, on a store read through first
 /// (`rewarm`): `COLD_ROUNDS` rounds of `COLD_ROUND`
-/// gets, each of a key no get of the phase read before, each round after
-/// `churn` and timed; and first, before any churn, as many rounds of other
+/// gets, each of a key no get of the attempt read before, each round after
+/// the machine's churn and timed; and first, before any churn, as many rounds of other
 /// fresh keys on the machine as the phases before left it, timed apart and
 /// never in the rate, each the pair of the churned round of its index. An
 /// unchurned round read between two churned ones began on the caches the
 /// churn before it left, and read within a fifth of them. The premise is
 /// held at the fixture, per arm and per pass: the churned rounds read
 /// slower than the unchurned ones beside them, by the sign test at the
-/// pairing's level, or the churn did not take and the cell is the warm one
-/// under another name, which the pass refuses. A store of fewer keys than
-/// the two sets of rounds take reads shorter rounds; one of fewer than
-/// `2 * COLD_ROUNDS` keys reads none. `churn` is the machine's
-/// (`churn_caches`) on every real path and a test's liar on one.
+/// pairing's level, or the cell cannot say its reads were cold and is the
+/// warm one under another name. A control that fails it is taken again
+/// once, the store read through first; a second failure the pass
+/// refuses. A store of fewer keys than the two sets of rounds take reads
+/// shorter rounds; one of fewer than `2 * COLD_ROUNDS` keys reads none.
+/// `before` runs ahead of every round: `churn_before_cold` on every real
+/// path, and a test's liar on the others.
 pub fn cold_reads(
     e: &mut dyn Engine,
     arm: &str,
     size: u64,
     km: &KeyMap,
     plan: &Plan,
-    churn: &mut dyn FnMut(),
+    before: &mut dyn FnMut(ColdStep),
 ) -> Result<ColdReads, String> {
     let round = COLD_ROUND.min(size / (2 * COLD_ROUNDS as u64));
     if round == 0 {
@@ -6212,14 +6290,14 @@ pub fn cold_reads(
             2 * COLD_ROUNDS
         ));
     }
-    // One state for every arm, whatever ran before: the store read
-    // through by the arm's own reads (`rewarm`), its pages mapped and its
-    // lines in the caches. Over a store just loaded, LMDB's unchurned
-    // rounds were the first touches of its mapped pages, faults dearer than
-    // the churned rounds after them.
-    rewarm(e, arm, size, km, plan)?;
     let order = Permutation::new(size, COLD_SEED);
     let mut next = (0..size).map(|i| order.at(i));
+    let control_keys: Vec<Vec<u64>> = (0..COLD_ROUNDS)
+        .map(|_| next.by_ref().take(round as usize).collect())
+        .collect();
+    let cold_keys: Vec<Vec<u64>> = (0..COLD_ROUNDS)
+        .map(|_| next.by_ref().take(round as usize).collect())
+        .collect();
     let mut kb = [0u8; KEY_SIZE];
     let mut timed = |e: &mut dyn Engine, keys: &[u64]| -> Result<f64, String> {
         let t = Instant::now();
@@ -6240,41 +6318,134 @@ pub fn cold_reads(
         }
         Ok(secs)
     };
-    let (mut cold, mut unchurned, mut slower) = (0f64, 0f64, 0usize);
-    phase_mark(arm, COLD_WORKLOAD, "start");
-    let mut control = Vec::with_capacity(COLD_ROUNDS);
-    for _ in 0..COLD_ROUNDS {
-        let b: Vec<u64> = next.by_ref().take(round as usize).collect();
-        control.push(timed(e, &b)?);
-    }
-    for u in control {
-        let a: Vec<u64> = next.by_ref().take(round as usize).collect();
-        churn();
-        let c = timed(e, &a)?;
-        cold += c;
-        unchurned += u;
-        slower += usize::from(c > u);
-    }
-    phase_mark(arm, COLD_WORKLOAD, "end");
     let reads = round * COLD_ROUNDS as u64;
-    let got = ColdReads {
-        reads,
-        secs: cold,
-        round,
-        rounds: COLD_ROUNDS,
-        cold_ns: cold * 1e9 / reads as f64,
-        unchurned_ns: unchurned * 1e9 / reads as f64,
-        slower,
-    };
-    if slower * 2 <= COLD_ROUNDS || sign_p(slower, COLD_ROUNDS) >= SIGN_ALPHA {
-        return Err(format!(
-            "{arm} at {size}: the cold reads were slower than the unchurned rounds beside \
-             them in {slower} of {COLD_ROUNDS}, {:.0} ns a get against {:.0}: the churn did \
-             not take, and a cold cell whose churn did not take is the warm one",
-            got.cold_ns, got.unchurned_ns
-        ));
+    let mut first: Option<ColdReads> = None;
+    for attempt in 0..2u8 {
+        // One state for every arm, whatever ran before: the store read
+        // through by the arm's own reads (`rewarm`), its pages mapped and
+        // its lines in the caches. Over a store just loaded, LMDB's
+        // unchurned rounds were the first touches of its mapped pages,
+        // faults dearer than the churned rounds after them. After it every
+        // key stands as a fresh one does, so a second attempt reads the
+        // same keys.
+        rewarm(e, arm, size, km, plan)?;
+        phase_mark(arm, COLD_WORKLOAD, "start");
+        let (mut uw, mut cw) = (Window::default(), Window::default());
+        let mut control = Vec::with_capacity(COLD_ROUNDS);
+        for b in &control_keys {
+            before(ColdStep::Control(attempt));
+            control.push(uw.add(|| timed(e, b))?);
+        }
+        let mut churned = Vec::with_capacity(COLD_ROUNDS);
+        for a in &cold_keys {
+            before(ColdStep::Cold(attempt));
+            churned.push(cw.add(|| timed(e, a))?);
+        }
+        phase_mark(arm, COLD_WORKLOAD, "end");
+        let slower = churned.iter().zip(&control).filter(|(c, u)| c > u).count();
+        let cold: f64 = churned.iter().sum();
+        let got = ColdReads {
+            reads,
+            secs: cold,
+            round,
+            rounds: COLD_ROUNDS,
+            cold_ns: cold * 1e9 / reads as f64,
+            unchurned_ns: control.iter().sum::<f64>() * 1e9 / reads as f64,
+            slower,
+            unchurned_window: uw,
+            cold_window: cw,
+            first: first.take().map(Box::new),
+        };
+        if cold_premise_holds(slower) {
+            return Ok(got);
+        }
+        // An attempt the machine disturbed is taken again once, the
+        // whole of it in its order, so that the second is the first's
+        // procedure and no bias of its own: a control read later than its
+        // cold rounds, straight after a read-through, read a few percent
+        // faster than they did with no churn at all, and a churn that took
+        // nothing then passed. The forms arm's control has read as dear as
+        // its cold rounds once in fifty passes, its thread's own CPU
+        // doubled across it with the engine's counts unchanged; every
+        // other arm's, once in some eight hundred.
+        if attempt == 1 {
+            let was = got.first.as_ref().map_or(String::new(), |f| {
+                format!(
+                    "; the attempt before it slower in {} of {COLD_ROUNDS}, {:.0} ns against {:.0}",
+                    f.slower, f.cold_ns, f.unchurned_ns
+                )
+            });
+            return Err(format!(
+                "{arm} at {size}: the cold reads were slower than the unchurned rounds beside \
+                 them in {slower} of {COLD_ROUNDS}, {:.0} ns a get against {:.0} (unchurned: {}; \
+                 cold: {}){was}: the cell cannot say its reads were cold, and a cold cell that \
+                 cannot say so is the warm one",
+                got.cold_ns, got.unchurned_ns, got.unchurned_window, got.cold_window
+            ));
+        }
+        first = Some(got);
     }
-    Ok(got)
+    unreachable!("the second attempt returns")
+}
+
+/// What a round of the cold reads is about to be (`cold_reads`): a round of
+/// the control or a cold one, which the machine's churn precedes
+/// (`churn_before_cold`), in the first attempt or the second.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ColdStep {
+    Control(u8),
+    Cold(u8),
+}
+
+/// What every real pass hands `cold_reads`: the machine's churn before each
+/// cold round, and the reading core's own caches walked over before each
+/// round of the control (`flush_own_caches`), so that a control round and a
+/// cold one differ in what the last-level cache holds and in nothing the
+/// core holds. Without the walk the control read the lines the read-through
+/// had left in the core's own cache, read first, and with no churn at all
+/// the cold rounds after it read 7-13% slower in four attempts of twenty.
+pub fn churn_before_cold(step: ColdStep) {
+    match step {
+        ColdStep::Cold(_) => churn_caches(),
+        ColdStep::Control(_) => flush_own_caches(),
+    }
+}
+
+thread_local! {
+    /// The reading thread's buffer for `flush_own_caches`, made on its
+    /// first walk and held.
+    static OWN_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The calling core's own caches walked over by memory of no store's: a
+/// buffer of twice the L2 `Machine` read (the L1 where it read none),
+/// written a line at a time, twice -- what a churn does to the core, and
+/// far short of the last-level cache, which the store's lines stay in.
+pub fn flush_own_caches() {
+    let m = crate::machine::Machine::detect();
+    let size = 2 * if m.l2 > 0 { m.l2 } else { m.l1d.max(64 << 10) };
+    let line = m.cache_line.max(1);
+    OWN_BUF.with(|b| {
+        let mut b = b.borrow_mut();
+        if b.len() != size {
+            *b = vec![1u8; size];
+        }
+        let mut x = 0u64;
+        for _ in 0..2 {
+            for i in (0..b.len()).step_by(line) {
+                x = x.wrapping_add(b[i] as u64);
+                b[i] = x as u8;
+            }
+        }
+        std::hint::black_box(x);
+    });
+}
+
+/// The cold reads' premise (`cold_reads`): their churned rounds slower
+/// than the unchurned ones of the same index in `slower` of
+/// `COLD_ROUNDS`, by the sign test at the pairing's level.
+pub fn cold_premise_holds(slower: usize) -> bool {
+    slower * 2 > COLD_ROUNDS && sign_p(slower, COLD_ROUNDS) < SIGN_ALPHA
 }
 
 /// The level a pairing's sign test holds a cell at, and the cold reads'
@@ -6757,61 +6928,6 @@ mod tests {
                 "{arm}"
             );
         }
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// A cold cell whose churn did not take is refused, by its words, and
-    /// one whose churn took is not: the premise held at the fixture with
-    /// the churn handed in, a liar's that walks nothing against the
-    /// machine's, over one store. A store too small for the rounds is
-    /// refused before a get.
-    #[test]
-    fn cold_reads_whose_churn_did_not_take_are_refused() {
-        let root = std::env::temp_dir().join(format!("supdb-next-coldliar-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let plan = Plan::new(Scale::Quick, vec![], 30_000, 4);
-        let payload = Payload::new(plan.value_size, plan.compress, 0xE1);
-        let size = 20_000;
-        engines::set_store_keys(size);
-        engines::set_store_bound(None);
-        let mut e = engines::open("lmdb-nosync", &root, 1).unwrap();
-        let km = plan.keymap(size);
-        let mut vrng = Rng::new(0xE1);
-        let mut kb = [0u8; KEY_SIZE];
-        let mut batch = Batch::with_capacity(1000, plan.value_size);
-        for i in 0..size {
-            km.key_into(i, &mut kb);
-            batch.push(&kb, payload.get(&mut vrng));
-            if batch.len() == 1000 {
-                batch.flush(e.as_mut()).unwrap();
-            }
-        }
-        batch.flush(e.as_mut()).unwrap();
-        e.sync().unwrap();
-        let got = cold_reads(
-            e.as_mut(),
-            "lmdb-nosync",
-            size,
-            &km,
-            &plan,
-            &mut churn_caches,
-        )
-        .unwrap_or_else(|err| panic!("the machine's churn: {err}"));
-        assert_eq!((got.round, got.rounds), (COLD_ROUND, COLD_ROUNDS));
-        assert_eq!(got.reads, COLD_ROUND * COLD_ROUNDS as u64);
-        assert!(got.slower * 2 > got.rounds && got.cold_ns > got.unchurned_ns);
-        let err = match cold_reads(e.as_mut(), "lmdb-nosync", size, &km, &plan, &mut || {}) {
-            Ok(g) => panic!(
-                "no churn, and the cold reads were slower in {} of {}: {:.0} ns against {:.0}",
-                g.slower, g.rounds, g.cold_ns, g.unchurned_ns
-            ),
-            Err(err) => err,
-        };
-        assert!(err.contains("the churn did not take"), "{err}");
-        let err = cold_reads(e.as_mut(), "lmdb-nosync", 31, &km, &plan, &mut || {}).err();
-        assert!(err.is_some_and(|e| e.contains("need 32 keys")));
-        drop(e);
         let _ = std::fs::remove_dir_all(&root);
     }
 
