@@ -303,6 +303,11 @@ a revocation: the store's own key does not change, so whoever holds the old
 key and an earlier copy of the marker (a backup, a snapshot) can still read
 the store, what it writes later included.
 
+The layout of a store under a cipher can change from one release to the
+next and keeps no reader of the one before: `open` refuses a store of
+another layout by its version and leaves the directory as it found it. An
+envelope keeps its readers: a file an earlier release sealed is read.
+
 The cipher is in your process, so the kernel's page cache cannot hold the
 store's plaintext, and the store keeps a cache of its own: a chunk of a
 file is decrypted where it is first read, borrowed from in place as a
