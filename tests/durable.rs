@@ -9922,6 +9922,199 @@ fn a_run_below_the_slots_ids_is_not_lost_when_the_newest_slot_is_damaged() {
     let _ = std::fs::remove_dir_all(&c);
 }
 
+/// A store whose ordered load goes into a run and whose flush's drain,
+/// with nothing to promote by link (`Options::promote` off), merges the
+/// run's piece into the store's partitions, and the slots that drain
+/// leaves: the slot the drain left owed its fdatasync synced before the
+/// merge starts, so the slot before the merge's landing names the run's
+/// piece, and the merge's landing retires its temp name.
+fn oo_merged_run(tag: &str) -> (PathBuf, Options, Vec<u8>, BTreeMap<Vec<u8>, Vec<Vec<u8>>>) {
+    let d = dir(&format!("oo-merge-run-{tag}"));
+    let c = dir(&format!("oo-merge-run-{tag}-kill"));
+    let opts = Options {
+        promote: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let [birth, _] = oo_by_age(&d);
+    let birth = std::fs::read(birth).unwrap();
+    let mut model = BTreeMap::new();
+    for k in 0..2000u32 {
+        db.append(key(k).as_bytes(), b"acked");
+        model.insert(key(k).into_bytes(), vec![b"acked".to_vec()]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.close().unwrap();
+    copy_closed(&d, &c);
+    let _ = std::fs::remove_dir_all(&d);
+    assert!(!open_run(&c), "premise: the run's temp name retired");
+    let segs = seg_names(&c);
+    assert!(
+        !segs.is_empty()
+            && segs
+                .iter()
+                .all(|n| SegmentWriter::merge_end_of(&c.join(n)).unwrap().is_some()),
+        "premise: every segment is a merge's output: {segs:?}"
+    );
+    (c, opts, birth, model)
+}
+
+/// The sequence each merge's output in `d` says it covers, by name.
+fn oo_merge_ends(d: &Path) -> Vec<(String, u64)> {
+    seg_names(d)
+        .into_iter()
+        .filter_map(|n| {
+            SegmentWriter::merge_end_of(&d.join(&n))
+                .unwrap()
+                .map(|e| (n, e))
+        })
+        .collect()
+}
+
+/// A merge starts only over segments a slot on the device names durable,
+/// so no merge's output stands past what the slot before its landing
+/// covers. The flush's merge here folds a run's piece that only the slot
+/// the drain left owed its fdatasync named; the merge's landing wrote over
+/// that slot and retired the run's temp name behind its own, and with
+/// that slot damaged the slot before -- the birth slot -- named nothing,
+/// the merge's output, the only copy of the run's records, stood past it,
+/// and the open swept it as a seal's and answered `Ok` over an empty
+/// store. The drain's slot is synced before the merge now: the slot before
+/// covers the output's sequence and names the run's piece, which the merge
+/// removed, and the open refuses by that name.
+#[test]
+fn a_merge_over_a_run_starts_only_once_a_slot_on_the_device_names_the_run() {
+    let (c, opts, _, model) = oo_merged_run("named");
+    let [newest, older] = oo_by_age(&c);
+    let (covered, names) = oo_names(&std::fs::read(&older).unwrap());
+    let ends = oo_merge_ends(&c);
+    assert!(
+        ends.iter().all(|(_, e)| *e <= covered),
+        "no merge's output stands past the slot before its landing, covering {covered}: {ends:?}"
+    );
+    assert!(
+        names.iter().any(|(n, _)| !c.join(n).exists()),
+        "the slot before names the run's piece, which the merge removed: {names:?}"
+    );
+    let saved = std::fs::read(&newest).unwrap();
+    oo_damage(&newest);
+    oo_refused(&c, &opts, OO_GONE, "merge over a run");
+    std::fs::write(&newest, &saved).unwrap();
+    let db = Db::open(&c, opts).expect("the store with its slot put back opens");
+    oo_holds(&db, &model, "merge over a run, repaired");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&c);
+}
+
+/// The crash window of a merge over a run: the flush's drain leaves its
+/// merge to the background (`Options::partition_on_flush` off), the
+/// merge's outputs are written and renamed into place and its landing
+/// held, and the store is copied there. The drain's slot, which alone
+/// names the run's piece, is synced before the merge starts and not left
+/// owed for after the answer, the test's hold of an owed slot counting
+/// none; so the slot on the device covers every merge output the copy
+/// holds, no output stands past it, and the open takes the run whole.
+#[test]
+fn an_open_finds_no_merge_in_the_crash_window_past_its_slot() {
+    let d = dir("oo-merge-window");
+    let c = dir("oo-merge-window-kill");
+    let opts = Options {
+        promote: false,
+        partition_on_flush: false,
+        flush_schedules: true,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let mut model = BTreeMap::new();
+    for k in 0..2000u32 {
+        db.append(key(k).as_bytes(), b"acked");
+        model.insert(key(k).into_bytes(), vec![b"acked".to_vec()]);
+    }
+    db.commit().unwrap();
+    db.hold_owed_slot(true);
+    db.hold_merge_landing(true);
+    db.flush().unwrap();
+    assert_eq!(
+        db.owed_slots_held(),
+        0,
+        "the slot naming the merge's run is on the device before the merge starts"
+    );
+    wait_for("the merge's outputs written, its landing held", || {
+        db.merge_waits_at_landing()
+    });
+    copy_live(&db, &d, &c);
+    db.hold_merge_landing(false);
+    db.hold_owed_slot(false);
+    db.close().unwrap();
+    let ends = oo_merge_ends(&c);
+    assert!(
+        !ends.is_empty(),
+        "premise: the copy holds the merge's outputs"
+    );
+    let [newest, _] = oo_by_age(&c);
+    let (covered, names) = oo_names(&std::fs::read(&newest).unwrap());
+    assert!(
+        ends.iter().all(|(n, _)| !names.iter().any(|(m, _)| m == n)),
+        "premise: no slot names the unlanded merge's outputs: {names:?}"
+    );
+    assert!(
+        ends.iter().all(|(_, e)| *e <= covered),
+        "no merge's output stands past the slot, covering {covered}: {ends:?}"
+    );
+    let db = Db::open(&c, opts).expect("the merge's crash window opens");
+    oo_holds(&db, &model, "merge's crash window");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&c);
+}
+
+/// The open holds a merge's output past the slot it takes to the output's
+/// last key, as it holds a run's piece, where a seal's is swept: no crash
+/// leaves one there, so the slot fell back past the one that named it.
+/// The state the engine left before a merge waited for its inputs to be
+/// named durable, built by hand: the merge over a run above, the slot
+/// before its landing as it stood at the store's birth, naming nothing,
+/// and the newest slot damaged. The open refuses by the output's keys. The
+/// note is what it reads: the same outputs with their notes taken out --
+/// a merge's output an engine from before the note wrote -- are swept as a
+/// seal's are, and the open answers over a store without the run.
+#[test]
+fn a_merge_output_past_the_slot_is_held_by_its_last_key() {
+    let (c, opts, birth, model) = oo_merged_run("past");
+    let [newest, older] = oo_by_age(&c);
+    std::fs::write(&older, &birth).unwrap();
+    let (covered, _) = oo_names(&birth);
+    let ends = oo_merge_ends(&c);
+    assert!(
+        ends.iter().all(|(_, e)| *e > covered),
+        "premise: every merge's output stands past the birth slot's {covered}: {ends:?}"
+    );
+    let saved = std::fs::read(&newest).unwrap();
+    oo_damage(&newest);
+    oo_refused(&c, &opts, OO_KEYS, "merge output past the slot");
+    // The control: the notes out, each output a seal's to the open.
+    let k = dir("oo-merge-run-past-nonote");
+    copy_closed(&c, &k);
+    for (n, _) in &ends {
+        let mut b = std::fs::read(k.join(n)).unwrap();
+        b[2048..2048 + 24].fill(0);
+        std::fs::write(k.join(n), &b).unwrap();
+    }
+    let db = Db::open(&k, opts.clone()).expect("outputs without the note are swept as seals'");
+    assert!(
+        read_vec(&db, key(0).as_bytes()).is_empty(),
+        "the control: the swept outputs' keys are gone"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&k);
+    std::fs::write(&newest, &saved).unwrap();
+    let db = Db::open(&c, opts).expect("the store with its slot put back opens");
+    oo_holds(&db, &model, "merge output past the slot, repaired");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&c);
+}
+
 fn a_damaged_slot_over_a_flushed_run(again: Option<u32>, below: bool, n: u32) {
     let d = dir(&format!("oo-run-{again:?}-{below}-{n}"));
     let c = dir(&format!("oo-run-{again:?}-{below}-{n}-kill"));
