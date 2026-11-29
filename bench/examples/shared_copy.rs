@@ -27,6 +27,13 @@
 //! and written through a handle; one thread. One line a rep and phase:
 //! `phase SHAPE ORDER CONSUMER REP NS_AN_OP`, the first operation of a
 //! phase timed apart and left out.
+//!
+//! Each phase is a function of its own, out of line (`updates`, `reads`,
+//! `rmws`), run once for the first operation and once for the rest, so
+//! that callgrind's toggle on its exact name counts the phase's operations
+//! and nothing else: `scripts/cost.sh`'s `shared_update`, `shared_read` and
+//! their `_mixed` twins (`--toggle-collect=shared_copy::reads`, a phase's
+//! instructions over KEYS, up to 200,000, operations).
 
 use std::time::Instant;
 use supdb::{Db, Options, SyncPolicy, Upkeep};
@@ -89,6 +96,78 @@ fn put(db: &mut Db, r: &supdb::Reader, k: &[u8], v: &[u8]) {
     }
 }
 
+/// What a read does with the value it is handed: `wide` copies it into a
+/// buffer as the suite's harness does, `words` sums it by eight-byte loads.
+struct Sink {
+    buf: [u8; 256],
+    sum: u64,
+    words: bool,
+}
+
+impl Sink {
+    #[inline(always)]
+    fn take(&mut self, v: &[u8]) {
+        if self.words {
+            let mut a = 0u64;
+            let mut c = v.chunks_exact(8);
+            for w in &mut c {
+                a = a.wrapping_add(u64::from_le_bytes(w.try_into().unwrap()));
+            }
+            for &b in c.remainder() {
+                a = a.wrapping_add(u64::from(b));
+            }
+            self.sum = self.sum.wrapping_add(a);
+        } else {
+            self.buf[..v.len()].copy_from_slice(v);
+            self.sum = self.sum.wrapping_add(u64::from(self.buf[0]));
+        }
+    }
+}
+
+/// The updates of operations `at`: each a put of a key's value over the
+/// value it has, of its length, which the shared table makes in place.
+#[inline(never)]
+fn updates(
+    db: &mut Db,
+    r: &supdb::Reader,
+    keys: &[Vec<u8>],
+    vals: &[Vec<u8>],
+    at: std::ops::Range<usize>,
+) {
+    for j in at {
+        put(db, r, &keys[j], &vals[j]);
+    }
+}
+
+/// The reads of operations `at`, each value handed to `sink`; the values
+/// read.
+#[inline(never)]
+fn reads(r: &supdb::Reader, keys: &[Vec<u8>], sink: &mut Sink, at: std::ops::Range<usize>) -> u64 {
+    let mut n = 0;
+    for j in at {
+        n += r.read_all(&keys[j], |v: &[u8]| sink.take(v)).unwrap();
+    }
+    n
+}
+
+/// The read-modify-writes of operations `at`, each old value handed to
+/// `sink`.
+#[inline(never)]
+fn rmws(
+    r: &supdb::Reader,
+    keys: &[Vec<u8>],
+    vals: &[Vec<u8>],
+    sink: &mut Sink,
+    at: std::ops::Range<usize>,
+) {
+    for j in at {
+        assert!(
+            r.rmw(&keys[j], &vals[j], |v: &[u8]| sink.take(v)).unwrap(),
+            "an rmw refused"
+        );
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let size: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(100_000);
@@ -142,46 +221,24 @@ fn main() {
             .enumerate()
             .map(|(n, &i)| vec![(n % 251) as u8 + 1; vlen(i, mixed)])
             .collect();
-        let mut buf = [0u8; 256];
-        let mut sink = 0u64;
-        let mut consume = |v: &[u8]| {
-            if words {
-                let mut a = 0u64;
-                let mut c = v.chunks_exact(8);
-                for w in &mut c {
-                    a = a.wrapping_add(u64::from_le_bytes(w.try_into().unwrap()));
-                }
-                for &b in c.remainder() {
-                    a = a.wrapping_add(u64::from(b));
-                }
-                sink = sink.wrapping_add(a);
-            } else {
-                buf[..v.len()].copy_from_slice(v);
-                sink = sink.wrapping_add(u64::from(buf[0]));
-            }
+        let mut sink = Sink {
+            buf: [0; 256],
+            sum: 0,
+            words,
         };
-        let mut timed = |name: &str, f: &mut dyn FnMut(usize)| {
-            f(0);
+        let timed = |name: &str, f: &mut dyn FnMut(std::ops::Range<usize>)| {
+            f(0..1);
             let t = Instant::now();
-            for j in 1..ops {
-                f(j);
-            }
+            f(1..ops);
             let ns = t.elapsed().as_nanos() as f64 / (ops - 1) as f64;
             println!("{name} {tag} {rep} {ns:.1}");
         };
-        timed("update", &mut |j| put(&mut db, &r, &keys[j], &vals[j]));
+        timed("update", &mut |at| updates(&mut db, &r, &keys, &vals, at));
         let mut n = 0u64;
-        timed("read", &mut |j| {
-            n += r.read_all(&keys[j], &mut consume).unwrap();
-        });
+        timed("read", &mut |at| n += reads(&r, &keys, &mut sink, at));
         assert_eq!(n, ops as u64, "every read found its key");
-        timed("rmw", &mut |j| {
-            assert!(
-                r.rmw(&keys[j], &vals[j], &mut consume).unwrap(),
-                "an rmw refused"
-            );
-        });
-        std::hint::black_box(sink);
+        timed("rmw", &mut |at| rmws(&r, &keys, &vals, &mut sink, at));
+        std::hint::black_box(sink.sum);
         drop(r);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

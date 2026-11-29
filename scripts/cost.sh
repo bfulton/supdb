@@ -95,7 +95,7 @@ if [ -n "${COST_TARGET:-}${COST_BASE_TARGET:-}${COST_HEAD_TARGET:-}" ]; then
     echo "cost: COST_TARGET, COST_BASE_TARGET and COST_HEAD_TARGET are gone: both sides build in $T, at a fixed path, since a target's path is in the binaries; nothing built"
     exit 2
 fi
-PROBES=${*:-read read_z read_s scan scan_long scan_z scan_long_z scan_s scan_long_s load_durable load_buffered commit_durable commit_buffered work merge land seal scan_at}
+PROBES=${*:-read read_z read_s scan scan_long scan_z scan_long_z scan_s scan_long_s load_durable load_buffered commit_durable commit_buffered work merge land seal scan_at shared_read shared_read_mixed shared_update shared_update_mixed}
 WHOLE=0
 [ $# -ne 0 ] || WHOLE=1
 GET='<supdb_bench::engines::Supdb as supdb_bench::engines::Engine>::get'
@@ -121,6 +121,17 @@ probe() { # name -> "ops|toggle|binary|args"; the toggle one argument, spaces an
     land) echo "100000|land_probe::rounds|land_probe|50000 8 4" ;;
     seal) echo "100000|seal_probe::seal|seal_probe|25000 4" ;;
     scan_at) echo "1000|scan_at_probe::scans|scan_at_probe|100000 1000 100" ;;
+    # A shared table's point read, which copies the value out under the
+    # record's lock, and a handle's put over a value of its length, which
+    # overwrites it in place under the lock (bench/examples/shared_copy.rs):
+    # the suite's shape, sixteen-byte keys and hundred-byte values, and the
+    # mixed one, values of 1 to 256 bytes at every alignment. A phase a
+    # probe, each under the toggle on its own function, so that what the
+    # two share (the pin, the hash, the record's search) is read in each.
+    shared_read) echo "20000|shared_copy::reads|shared_copy|20000 fixed random wide 1" ;;
+    shared_read_mixed) echo "20000|shared_copy::reads|shared_copy|20000 mixed random wide 1" ;;
+    shared_update) echo "20000|shared_copy::updates|shared_copy|20000 fixed random wide 1" ;;
+    shared_update_mixed) echo "20000|shared_copy::updates|shared_copy|20000 mixed random wide 1" ;;
     *) echo "cost: no probe $1" >&2; return 2 ;;
     esac
 }
