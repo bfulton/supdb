@@ -3662,7 +3662,9 @@ fn run_range() {
         );
         // Asked to share, a range whose stores never went to the shared
         // table and back tested nothing of it.
-        if sharing_seeds > 0 && (share[0] == 0 || share[1] + share[2] == 0 || share[3..].contains(&0)) {
+        if sharing_seeds > 0
+            && (share[0] == 0 || share[1] + share[2] == 0 || share[3..].contains(&0))
+        {
             bad.push(format!(
                 "ZFUZZ_SHARE reached no flip in {sharing_seeds} sharing seeds: {share:?}"
             ));

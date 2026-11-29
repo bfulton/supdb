@@ -1758,8 +1758,29 @@ fn scan_until(r: &supdb::Reader, model: &Model, mut done: impl FnMut() -> bool) 
 /// at each step, and after a flush and a reopen.
 #[test]
 fn a_store_whose_handles_stopped_writing_scans_through_its_cache_with_no_commit() {
+    idle_leave("idle-leave", options());
+}
+
+/// The same with a builder started ahead for a store of any size
+/// (`Options::scan_cache_ahead_min_blocks`), which a scan of the settled
+/// table starts over it: its snapshot counts the table's entries by the
+/// mark of a commit, which a shared table's had none of.
+#[test]
+fn a_builder_ahead_builds_over_a_live_table_a_scan_settled() {
+    idle_leave(
+        "idle-leave-ahead",
+        Options {
+            scan_cache_ahead_min_blocks: 0,
+            ..options()
+        },
+    );
+}
+
+fn idle_leave(name: &str, o: Options) {
     let _w = Watchdog::arm("the idle leave's test waited a minute");
-    let (d, mut db, mut model) = loaded("idle-leave", options());
+    let ahead =
+        o.scan_cache_ahead && o.scan_cache_ahead_min_blocks == 0 && !common::stride_switch();
+    let (d, mut db, mut model) = loaded(name, o.clone());
     let w = db.writer().unwrap();
     assert!(db.live_shared(), "the claim installs the table");
     for i in 0..600 {
@@ -1775,7 +1796,11 @@ fn a_store_whose_handles_stopped_writing_scans_through_its_cache_with_no_commit(
     // Beside a handle that writes, no scan closes anything.
     assert!(scan_until(&r, &model, || true));
     assert!(scan_until(&r, &model, || true));
-    assert_eq!(r.share_idle_counts(), [0, 0], "a scan beside a handle that writes closed the table");
+    assert_eq!(
+        r.share_idle_counts(),
+        [0, 0],
+        "a scan beside a handle that writes closed the table"
+    );
     assert!(db.sharing());
     let installs = db.share_counts();
     drop(w);
@@ -1806,8 +1831,13 @@ fn a_store_whose_handles_stopped_writing_scans_through_its_cache_with_no_commit(
     );
     assert!(db.live_shared(), "the table left live by its close");
     assert!(!db.sharing(), "a settled table still stands the cache down");
-    assert_eq!(db.share_counts(), installs, "the close was a commit's leave");
+    assert_eq!(
+        db.share_counts(),
+        installs,
+        "the close was a commit's leave"
+    );
     let (scans, blocks) = db.reader_scans();
+    let started = db.forms_events()[2];
     assert!(scan_until(&r, &model, || true));
     let (scans2, blocks2) = db.reader_scans();
     assert!(scans2 > scans);
@@ -1815,12 +1845,26 @@ fn a_store_whose_handles_stopped_writing_scans_through_its_cache_with_no_commit(
         blocks2 > blocks,
         "no scan of the handle's went through the cache once the table had settled"
     );
+    for i in 0..20 {
+        db.scan(&key(i * 300), 50, kv(&mut |_, _| {})).unwrap();
+    }
     hold(&db, &model, "settled, nothing committed");
+    // Joined, so that a builder that panicked is raised here.
+    db.settle().unwrap();
+    if ahead {
+        assert!(
+            db.forms_events()[2] > started,
+            "no builder started over the settled table: the variant has nothing to see"
+        );
+    }
 
     // A handle that writes now is refused by the closed table and asks, and
     // the writer's commit gives it a fresh shared one.
     let w = db.writer().unwrap();
-    assert!(db.live_shared() && db.sharing(), "the claim installs a fresh table");
+    assert!(
+        db.live_shared() && db.sharing(),
+        "the claim installs a fresh table"
+    );
     assert_eq!(db.share_counts()[0], installs[0] + 1);
     let (k, v) = (key(7), b"after-the-close".to_vec());
     write(&mut db, || w.put(&k, &v));
@@ -1836,14 +1880,17 @@ fn a_store_whose_handles_stopped_writing_scans_through_its_cache_with_no_commit(
     db.put(&k, &v);
     model.insert(k, v);
     db.commit().unwrap();
-    assert!(!db.live_shared(), "the writer's write took the closed table for its own");
+    assert!(
+        !db.live_shared(),
+        "the writer's write took the closed table for its own"
+    );
     hold(&db, &model, "the writer's again");
     drop(r);
     db.flush().unwrap();
     db.settle().unwrap();
     hold(&db, &model, "flushed");
     drop(db);
-    let db = Db::open(&d, options()).unwrap();
+    let db = Db::open(&d, o).unwrap();
     hold(&db, &model, "reopened");
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
@@ -1970,7 +2017,10 @@ fn a_conditional_write_meets_a_closed_table_as_a_full_one() {
     assert!(db.put_if(&held, Some(&expect), b"the-writers").unwrap());
     model.insert(held.clone(), b"the-writers".to_vec());
     db.commit().unwrap();
-    assert!(!db.live_shared(), "the writer's conditional write took the closed table for its own");
+    assert!(
+        !db.live_shared(),
+        "the writer's conditional write took the closed table for its own"
+    );
     hold(&db, &model, "the writer's conditional write");
     drop(r);
     drop(db);

@@ -19813,8 +19813,15 @@ impl MemTable {
         // and not yet written -- as a lookup's bound it hid a writer's own
         // put from its next read for as long as another writer held an
         // entry below it open.
+        // Settled, every entry claimed is written and none is claimed again
+        // (`Db::close_shared`, `Reader::settle_idle`), so the length bounds
+        // a lookup as the one writer's count does, and what counts the
+        // entries -- a snapshot's extension, a builder's commit -- is given
+        // one: read first, so that the length after it is the whole table.
         if self.shared.is_some() {
-            return (self.len(), usize::MAX, SEE_ALL);
+            let settled = self.settled.load(AtomicOrdering::Acquire);
+            let len = self.len();
+            return (len, if settled { len } else { usize::MAX }, SEE_ALL);
         }
         loop {
             let n = self.mark.load(AtomicOrdering::Acquire);
@@ -38901,7 +38908,7 @@ impl Reader {
             drop(since);
             a.done.set(true);
             if let Some(h) = a.handle.take() {
-                let _ = h.join();
+                join_builder(h);
             }
         }
         Ok(())
@@ -53904,7 +53911,7 @@ impl Reader {
                 if !h.is_finished() {
                     self.shared.forms_events[2].fetch_add(1, AtomicOrdering::Relaxed);
                 }
-                let _ = h.join();
+                join_builder(h);
             }
         }
     }
@@ -53915,8 +53922,22 @@ impl Reader {
     fn join_ahead(&self) {
         if let Some(a) = self.fs().ahead.borrow_mut().as_mut() {
             if let Some(h) = a.handle.take() {
-                let _ = h.join();
+                join_builder(h);
             }
+        }
+    }
+}
+
+/// The builder ahead's thread joined, and a panic of its raised on the
+/// thread that joins it, as the upkeep thread's is (`Lend::take_back`):
+/// joined and dropped, a builder that panicked -- a debug assertion in the
+/// checked profile, an overflow -- left a test green beside it with no
+/// forms installed. Not while that thread is already unwinding, where a
+/// second panic aborts.
+fn join_builder(h: std::thread::JoinHandle<()>) {
+    if let Err(p) = h.join() {
+        if !std::thread::panicking() {
+            std::panic::resume_unwind(p);
         }
     }
 }
