@@ -84,6 +84,13 @@
 //! `key_id` is the caller's word for which key an object is under, stored in
 //! the clear and covered by every tag.
 //!
+//! "By chance" is of ids nobody chose to collide: eight bytes of SHA-256 are
+//! found to collide in some two to the thirty-two hashes, so a caller who
+//! takes ids from someone else draws them itself, or keys their objects
+//! apart. And an envelope of version 1 under the same key as one of version
+//! 2 shares a nonce where the first's id begins with the eight bytes the
+//! second's hashes to: a key that wrote version 1 writes nothing more.
+//!
 //! ## What a read costs
 //!
 //! By default a reader keeps what it decrypts. A chunk is decrypted at the
@@ -151,7 +158,7 @@ const MAGIC: [u8; 8] = *b"supdbAE\0";
 /// The version written, and the oldest read. Version 1 drew a chunk's
 /// nonce from the id's first eight bytes alone and bound nothing but the
 /// header; it is read, and never written.
-const VERSION: u32 = 2;
+pub(crate) const VERSION: u32 = 2;
 const OLDEST_VERSION: u32 = 1;
 
 fn refused(msg: &str) -> Error {
@@ -591,7 +598,8 @@ pub(crate) fn random(buf: &mut [u8]) -> Result<()> {
 /// An id must never be used for two objects under one key. Each chunk's
 /// nonce is drawn from the whole id, the first eight bytes of its SHA-256,
 /// then the chunk's index, so two distinct ids share a nonce only where
-/// those eight bytes collide, whatever the ids' shape: at random, a chance
+/// those eight bytes collide, whatever the ids' shape where nobody chose
+/// them to collide (the module's docs): at random, a chance
 /// of two to the minus thirty-two over some ninety thousand objects under
 /// one key.
 pub fn encrypt_with_id<S, W, A>(
@@ -792,6 +800,12 @@ thread_local! {
     };
 }
 
+// For the tests: the kept plaintexts this thread has begun to make.
+#[cfg(all(test, not(target_family = "wasm")))]
+thread_local! {
+    static KEPT_MADE: Cell<u64> = const { Cell::new(0) };
+}
+
 /// Reader ids, one per open.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -880,6 +894,8 @@ struct Kept {
 #[cfg(not(target_family = "wasm"))]
 impl Kept {
     fn new(hdr: &Header, opts: &ReadOptions) -> Option<Kept> {
+        #[cfg(test)]
+        KEPT_MADE.with(|m| m.set(m.get() + 1));
         let (limit, len) = (opts.keep_bytes, usize::try_from(hdr.plain_len).ok()?);
         if limit == 0 || len == 0 {
             return None;
@@ -887,7 +903,8 @@ impl Kept {
         // A mapping the kernel will not make, an object past what it will
         // promise, is a reader that keeps nothing and not one that fails.
         let map: memmap2::MmapRaw = memmap2::MmapOptions::new().len(len).map_anon().ok()?.into();
-        // Plaintext, which a core file is not to hold.
+        // Plaintext, which a core file is not to hold: asked, and not
+        // checked, as the pager's views are.
         #[cfg(target_os = "linux")]
         // SAFETY: advice over the whole of the mapping just made.
         unsafe {
@@ -1077,19 +1094,34 @@ impl<B: Bytes, A: Aead> Encrypted<B, A> {
         let hdr = checked_header(&src)?;
         #[cfg(target_family = "wasm")]
         let _ = opts;
-        let e = Encrypted {
+        #[allow(unused_mut)]
+        let mut e = Encrypted {
             aad: hdr.aad(context)?.into_boxed_slice(),
             per: Per::new(hdr.chunk_len() as u64),
             #[cfg(not(target_family = "wasm"))]
-            kept: Kept::new(&hdr, opts),
+            kept: None,
             src,
             aead,
             hdr,
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         };
-        if !e.keep(0)? {
-            e.with_chunk(0, |_| ())?;
+        // The first chunk's tag before anything is sized by the header's
+        // length: the kept plaintext is a mapping that length and a byte a
+        // chunk, and the length was checked only against the source's,
+        // which for a remote object is the server's word. A reader that
+        // keeps takes the chunk verified into its place, decrypted once.
+        #[cfg(not(target_family = "wasm"))]
+        if opts.keep_bytes > 0 {
+            let mut first = Wiped(vec![0u8; hdr.chunk_plain_len(0)]);
+            e.open_chunk(0, &mut first.0)?;
+            e.kept = Kept::new(&hdr, opts);
+            e.keep_with(0, |dst| {
+                dst.copy_from_slice(&first.0);
+                Ok(())
+            })?;
+            return Ok(e);
         }
+        e.with_chunk(0, |_| ())?;
         Ok(e)
     }
 
@@ -1177,6 +1209,13 @@ impl<B: Bytes, A: Aead> Encrypted<B, A> {
     /// chunk the caller reads the other way.
     #[cfg(not(target_family = "wasm"))]
     fn keep(&self, c: u64) -> Result<bool> {
+        self.keep_with(c, |dst| self.open_chunk(c, dst))
+    }
+
+    /// `keep`, with the chunk's place filled by `fill`: its decryption, or
+    /// at the open a copy of the first chunk the open verified.
+    #[cfg(not(target_family = "wasm"))]
+    fn keep_with(&self, c: u64, fill: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<bool> {
         let Some(k) = &self.kept else {
             return Ok(false);
         };
@@ -1220,7 +1259,7 @@ impl<B: Bytes, A: Aead> Encrypted<B, A> {
                             n,
                         )
                     };
-                    self.open_chunk(c, dst)?;
+                    fill(dst)?;
                     std::mem::forget(filling);
                     state.store(READY, Ordering::Release);
                     // `AcqRel`: each count takes the one before it, so whoever
@@ -2556,5 +2595,45 @@ mod tests {
         assert!(held(id) > 0, "the control: the reader's chunks remembered");
         drop(e);
         assert_eq!(held(id), 0, "plaintext remembered past the reader");
+    }
+
+    /// An envelope whose header says more than the writer wrote, the
+    /// source agreeing with it, is refused at its first chunk's tag, and
+    /// nothing is sized by its length before: no kept plaintext is begun.
+    #[test]
+    fn a_header_is_held_to_its_tag_before_its_length_sizes_anything() {
+        let p = plain(3 * C);
+        /// A source of `len` bytes that holds `head` and zeroes after it,
+        /// as a sparse file or a server's answer does.
+        struct Sparse(Vec<u8>, u64);
+        impl Bytes for Sparse {
+            fn len(&self) -> u64 {
+                self.1
+            }
+            fn read_at(&self, off: u64, dst: &mut [u8]) -> Result<()> {
+                for (i, b) in dst.iter_mut().enumerate() {
+                    *b = usize::try_from(off + i as u64)
+                        .ok()
+                        .and_then(|at| self.0.get(at))
+                        .copied()
+                        .unwrap_or(0);
+                }
+                Ok(())
+            }
+        }
+        let mut head = envelope(&p, 9, 2, 4);
+        let forged = Header::new(1 << 40, 9, [2; 16], 9).unwrap();
+        head[..Header::LEN].copy_from_slice(&forged.encode());
+        let made = || KEPT_MADE.with(Cell::get);
+        let before = made();
+        let e = open(Sparse(head, forged.stored_len()), 4, u64::MAX)
+            .err()
+            .expect("a forged length opened");
+        assert!(e.to_string().contains("failed its check"), "{e}");
+        assert_eq!(made(), before, "a kept plaintext begun before the tag");
+        // The control: an envelope that is what it says begins one.
+        let good = envelope(&p, 9, 2, 4);
+        assert!(open(VecBytes(good), 4, u64::MAX).is_ok());
+        assert_eq!(made(), before + 1);
     }
 }

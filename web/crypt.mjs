@@ -84,11 +84,14 @@ function refused(msg) {
 /// object is under.
 export function parseHeader(u8) {
   if (u8.length < HEADER) throw refused("too short to be an encrypted object");
-  const bytes = u8.slice(0, HEADER);
+  // A copy, whatever `u8` is: a Node Buffer's `slice` is a view into the
+  // buffer it came from, and a DataView over a view's `buffer` reads from
+  // that buffer's start.
+  const bytes = Uint8Array.prototype.slice.call(u8, 0, HEADER);
   if (MAGIC.some((b, i) => bytes[i] !== b)) {
     throw refused("not an encrypted object: the magic does not match");
   }
-  const dv = new DataView(bytes.buffer);
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const version = dv.getUint32(8, true);
   if (version < OLDEST_VERSION || version > VERSION) {
     throw refused(

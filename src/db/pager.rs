@@ -117,7 +117,7 @@ const FREEING: u8 = 2;
 
 /// The stored chunk a store's envelopes are written in, and the plaintext
 /// in one: `crypt`'s default, which is what `Vault::write_envelope` writes.
-const CHUNK_SHIFT: u32 = crypt::DEFAULT_CHUNK_SHIFT;
+pub(crate) const CHUNK_SHIFT: u32 = crypt::DEFAULT_CHUNK_SHIFT;
 pub(crate) const CHUNK: usize = (1 << CHUNK_SHIFT) - TAG;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1251,18 +1251,18 @@ impl Back {
         aead: Box<DynAead>,
         context: &[u8],
     ) -> Result<Back> {
-        // No tag is read here: an open decrypts nothing. The header is held
-        // to the mapping's length first, so the plaintext length it says,
-        // which sizes the file's view, describes bytes that are there: what
-        // a view of it allocates is a few bytes a chunk of an envelope on
-        // the device (`Paged::make`), and the rest is address space. Every
-        // chunk's tag covers the length, so the first read refuses a
-        // header that was changed.
+        // The header is held to the mapping's length, and then the first
+        // chunk to its tag, which covers the header: the plaintext length
+        // that sizes the file's view (`Paged::make`, a few bytes a chunk
+        // and address space) is the writer's before anything is sized by
+        // it. Without the tag, a sparse file of terabytes under a header
+        // that agrees with it had the view allocate gigabytes, an abort and
+        // not a refusal. The price is a chunk decrypted a file, at its open.
         let hdr = crypt::checked_header(&crate::bytes::SliceBytes(&map))?;
-        if hdr.chunk_shift() != CHUNK_SHIFT {
+        if hdr.chunk_shift() != CHUNK_SHIFT || hdr.version() != crypt::VERSION {
             return Err(Error::new(
                 ErrorKind::InvalidData,
-                "an envelope of another chunk size than a store's files are written in",
+                "an envelope of another shape than a store's files are written in",
             ));
         }
         // A read is of one chunk and then, as likely as not, of one far
@@ -1277,6 +1277,16 @@ impl Back {
             at,
             named: None,
             _room: room,
+        })
+        .and_then(|b| {
+            let n = b.hdr.plain_len().min(b.hdr.chunk_len() as u64) as usize;
+            let mut first = crypt::Wiped(vec![0u8; n]);
+            let label = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            b.open_chunk(0, b.stored(0, n, &label)?, &mut first.0, &label)?;
+            Ok(b)
         })
     }
 
@@ -2559,13 +2569,6 @@ impl Stream {
             if p == libc::MAP_FAILED {
                 return Err(Error::last_os_error());
             }
-            // What a stream lends from here is plaintext, which a core
-            // file is not to hold.
-            #[cfg(target_os = "linux")]
-            // SAFETY: advice over the whole of the mapping just made.
-            unsafe {
-                libc::madvise(p, mapped, libc::MADV_DONTDUMP);
-            }
             p.cast()
         };
         Ok(Arc::new(Stream {
@@ -2946,7 +2949,8 @@ fn map_shared(mem: &File, len: usize) -> Result<*mut u8> {
     // of which one chunk is present would be two megabytes held for four
     // kilobytes wanted, and the count of what the cache holds would be of
     // nothing. And the file is plaintext, which a core file is not to
-    // hold.
+    // hold: asked, and not checked, since a kernel without the advice
+    // reads as no worse than one that was not asked.
     unsafe {
         libc::madvise(p, len, libc::MADV_NOHUGEPAGE);
         libc::madvise(p, len, libc::MADV_DONTDUMP);

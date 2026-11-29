@@ -290,6 +290,19 @@ async function suite(version, stored, o) {
 await suite(1, record(1), {});
 await suite(2, record(2), { context: CONTEXT });
 
+// A header handed as a view into a larger buffer -- a Node Buffer's slice,
+// a subarray -- reads as the bytes it shows, not as the buffer's start.
+{
+  const v2 = record(2);
+  const big = new Uint8Array(v2.length + 100);
+  big.set(v2, 100);
+  const view = Buffer.from(big.buffer, 100, v2.length);
+  const h = parseHeader(view);
+  check(h.version === 2 && h.plainLen === 1200 && h.chunkShift === 9, `a header in a view at an offset: ${h.version} ${h.plainLen}`);
+  check(same(h.bytes, v2.subarray(0, 48)), "its bytes, the header's");
+  check(same(await decryptObject(view, key, { context: CONTEXT }), plain), "and the object through the view");
+}
+
 // Version 2 is read under its context and no other, given as a string or as
 // bytes; version 1 binds none, and is refused under one.
 {

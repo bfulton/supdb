@@ -4831,10 +4831,13 @@ const WAL_AHEAD_COMMIT: u64 = 32 << 10;
 /// it does a loose file's.
 const WAL_HEAD: &[u8; 7] = b"SUPDBWL";
 /// The name of a log under a cipher, with the kind byte after it as after
-/// the plain name and the file's wrapped key after that: a log of either
-/// sort is refused by name where the other is expected.
+/// the plain name, then in the clear the id of the file the header was
+/// written for, and the file's key wrapped as of that id and that kind: a
+/// log of either sort is refused by name where the other is expected.
 const WAL_HEAD_SEALED: &[u8; 7] = b"SUPDBWE";
-const WAL_SEALED_LEN: usize = WAL_MAGIC.len() + vault::WRAPPED;
+/// Where a sealed header's id lies, and its wrapped key after it.
+const WAL_SEALED_ID: usize = WAL_MAGIC.len();
+const WAL_SEALED_LEN: usize = WAL_SEALED_ID + 8 + vault::WRAPPED;
 const WAL_CHAINED: u8 = 4;
 const WAL_LOOSE: u8 = 5;
 const WAL_LOOSE_RUN: u8 = 6;
@@ -4965,9 +4968,8 @@ enum Sealed<C> {
     Torn,
     /// The file's cipher and its kind.
     Open(C, u8),
-    /// A sealed log's name and kind over a key that is not this file's as
-    /// of any kind: another file's header, which an open reads as a log
-    /// with nothing in it.
+    /// The header of another file of the store's, which an open reads as
+    /// a log with nothing in it.
     Another,
 }
 
@@ -5162,36 +5164,36 @@ impl Wal {
     }
 
     /// The header a file begun now takes, and under a cipher the file's
-    /// own: the plain header, or the sealed name, the kind, and a key drawn
-    /// for this file and wrapped under the store's.
+    /// own: the plain header, or the sealed name, the kind, the file's id,
+    /// and a key drawn for this file and wrapped under the store's.
     fn begin(path: &Path, id: u64, kind: u8) -> Result<(Option<vault::LogCipher>, Vec<u8>)> {
         let Some(v) = path.parent().and_then(vault::under) else {
             return Ok((None, wal_header(kind).to_vec()));
         };
-        let (enc, wrapped) = v.log_begin(id, kind)?;
+        let (enc, wrapped) = v.log_begin(id, kind, WAL_CHAINED)?;
         let mut head = Vec::with_capacity(WAL_SEALED_LEN);
         head.extend_from_slice(WAL_HEAD_SEALED);
         head.push(kind);
+        head.extend_from_slice(&id.to_le_bytes());
         head.extend_from_slice(&wrapped);
         Ok((Some(enc), head))
     }
 
-    /// What the sealed log whose whole bytes, or whose header, `buf` is
-    /// holds, for a store under a cipher, which reads no other sort: a
-    /// header a power loss tore before its first barrier, the file's key
-    /// and its kind, or a key that is not this file's under any kind
-    /// (another file's: the last life's header a crash at a rotation
-    /// leaves under the next life's name). An error for bytes that are not
-    /// a sealed log's, and for a header whose kind was changed.
+    /// What the sealed log of id `id` whose whole bytes, or whose header,
+    /// `buf` is holds, for a store under a cipher, which reads no other
+    /// sort: a header a power loss tore before its first barrier, the
+    /// file's key and its kind, or a header written for another file (the
+    /// last life's header a crash at a rotation leaves under the next
+    /// life's name, `recycle`). An error for anything else: bytes that are
+    /// not a sealed log's, and a header that does not open as what it says.
     ///
-    /// The key is wrapped as of the kind the header was written with. A
-    /// header that says another kind, where the key unwraps as of one, was
-    /// changed, and is refused: read as what it says, a gap at the file's
-    /// start would mean what it does not, and read as another file's, the
-    /// file's acknowledged commits would be dropped. The one change taken
-    /// is to chained, which `chain` writes in place over a loose kind, one
-    /// byte, and which says more than any other: a gap at the file's start
-    /// is a record lost.
+    /// The header says the id it was written for, and its key is wrapped
+    /// as of that id and the header's kind, so a byte changed anywhere in
+    /// it is a header that does not open, and is refused: read as the kind
+    /// it says, a gap at the file's start would mean what it does not, and
+    /// read as nobody's, the file's acknowledged commits would be dropped.
+    /// A header of another id is another file's only where it opens as
+    /// that file's: the store wrote it, for a file it retired.
     fn sealed(v: &vault::Vault, id: u64, buf: &[u8]) -> Result<Sealed<vault::LogCipher>> {
         if buf.len() < WAL_SEALED_LEN {
             let n = buf.len().min(WAL_HEAD_SEALED.len());
@@ -5201,18 +5203,15 @@ impl Wal {
             return Err(not_this_log());
         }
         let kind = wal_kind_named(WAL_HEAD_SEALED, buf).ok_or_else(not_this_log)?;
-        let wrapped = &buf[WAL_MAGIC.len()..WAL_SEALED_LEN];
-        let taken: &[u8] = match kind {
-            WAL_CHAINED => &[WAL_CHAINED, WAL_LOOSE, WAL_LOOSE_RUN],
-            _ => &[kind],
-        };
-        match v.log_resume(id, &[WAL_CHAINED, WAL_LOOSE, WAL_LOOSE_RUN], wrapped)? {
-            Some((enc, was)) if taken.contains(&was) => Ok(Sealed::Open(enc, kind)),
-            Some((_, was)) => Err(err(&format!(
-                "a sealed log whose header says kind {kind} where its key was wrapped as of \
-                 kind {was}: the header was changed; nothing was removed"
-            ))),
-            None => Ok(Sealed::Another),
+        let of = u64::from_le_bytes(buf[WAL_SEALED_ID..WAL_SEALED_ID + 8].try_into().unwrap());
+        let wrapped = &buf[WAL_SEALED_ID + 8..WAL_SEALED_LEN];
+        match v.log_resume(of, kind, WAL_CHAINED, wrapped)? {
+            Some(enc) if of == id => Ok(Sealed::Open(enc, kind)),
+            Some(_) => Ok(Sealed::Another),
+            None => Err(err(
+                "a sealed log whose header does not open under the store's key as what it \
+                 says: the header was changed; nothing was removed",
+            )),
         }
     }
 
@@ -5915,13 +5914,28 @@ impl Wal {
     /// it (`Db::sync_wal`).
     ///
     /// `trace` is a test's (`Db::trace_wal_syncs`), told of the rewrite.
+    ///
+    /// Under a cipher the key is wrapped as of the kind, and the header is
+    /// written whole from the kind on, in one write inside its first
+    /// sector: a power loss before the sync leaves the loose header or the
+    /// chained one, each opening as itself (`Wal::sealed`).
     fn chain(&mut self, trace: &mut Option<Vec<(PathBuf, Option<u64>)>>) -> Result<()> {
         if !self.loose {
             return Ok(());
         }
+        let mut head = [0u8; WAL_SEALED_LEN - WAL_HEAD.len()];
+        head[0] = WAL_CHAINED;
+        let n = match &self.enc {
+            None => 1,
+            Some(enc) => {
+                head[1..9].copy_from_slice(&enc.id().to_le_bytes());
+                head[9..].copy_from_slice(enc.chained());
+                head.len()
+            }
+        };
         let mut f = vault::open_write(&self.path)?;
         f.seek(SeekFrom::Start(WAL_HEAD.len() as u64))?;
-        f.write_all(&[WAL_CHAINED])?;
+        f.write_all(&head[..n])?;
         self.loose = false;
         self.after_run = false;
         if let Some(t) = trace {
@@ -19645,7 +19659,7 @@ fn merge_open_inputs<R: MergeRest>(
                 ..Default::default()
             },
         )
-        .map_err(|e| err(&format!("{what} input {name}: {e}")))?;
+        .map_err(|e| err(&format!("{what} input {}: {e}", vault::shown(dir, name))))?;
         if let Some(c) = counts {
             let (asks, bytes) = b.open_ahead();
             c.merge_ahead_asks.fetch_add(asks, AtomicOrdering::Relaxed);
@@ -39477,6 +39491,20 @@ impl Db {
                 },
                 &mut run_held,
             )?;
+            // Under a cipher, a file older than the oldest the slot needs
+            // was retired behind a slot that covered it, and holds nothing
+            // past what the slot covers; one that does is from another
+            // history -- a copy taken before the store ran on from a cut
+            // of it -- whose tail and the live log's would be spliced
+            // into a state the store never held. A file a crash left in
+            // place after its retirement holds nothing past it, and opens.
+            if held.is_some() && id < needs_log && next > from {
+                return Err(err(&format!(
+                    "refused: the log file wal-{id:08}, which the manifest slot no longer \
+                     needs, holds records from sequence {from} on, which the slot does not \
+                     cover: it is from another history of the store; nothing was removed"
+                )));
+            }
             // A file the log ended at answers no frame of its own applied
             // (`replay_frames`), and the sequence the fill reached.
             applied.push(next != from && !ended);

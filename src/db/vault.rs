@@ -127,12 +127,20 @@
 //! passed over for the other slot, as a torn one is, and the store opens
 //! as the state that slot names or is refused where the log no longer
 //! reaches back to it. A log record that fails is where the log ends, as
-//! a torn tail is, and a log file whose header fails reads as one with
+//! a torn tail is. A log file's header that does not open as what it says
+//! is refused; one the store wrote for another file reads as a log with
 //! nothing in it, as the last life's header a crash at a rotation leaves.
 //! So what a changed byte can do is what a crash can do or the log cut at
 //! a record's end, or make the store refuse to be read, and no more: the
 //! store answers as a state it once acknowledged, or does not answer. A
 //! file put under another's name fails its first tag, whatever its kind.
+//!
+//! A whole file put back is another matter. A log file the store retired,
+//! put back holding records the slot does not cover, is from another
+//! history and is refused. One the store still needs, replaced by its copy
+//! from a history the store left behind after a cut, is not told apart: its
+//! records are this store's, under this file's key, and the store can open
+//! as a mix of the two histories (`ROADMAP.md`).
 //!
 //! What is not refused is the store taken back to an earlier state of
 //! itself on purpose: an old copy of the whole directory, or the log cut at
@@ -142,11 +150,13 @@
 //! key.
 //!
 //! The plaintext the cache holds is in memory, and memory can be written
-//! to swap. The cache's mappings are kept out of a core file
-//! (`MADV_DONTDUMP`), but the plaintext a reader copies out, the
-//! memtables and the keys' schedules in the caller's ciphers are not: a
-//! host where that matters encrypts its swap and keeps its core files
-//! where it keeps its keys.
+//! to swap. The cache's views of its files are asked to be kept out of a
+//! core file (`MADV_DONTDUMP`, on Linux, best effort). Not covered: a
+//! stream's buffers, a writer's mapping of the file it is writing, the
+//! log's plaintext as an open replays it, what a reader copies out, the
+//! memtables, a remembered chunk's buffer that grew and was moved, and the
+//! keys' schedules in the caller's ciphers. A host where that matters
+//! encrypts its swap and keeps its core files where it keeps its keys.
 //!
 //! # A file beside a segment, written again
 //!
@@ -357,20 +367,29 @@ impl std::fmt::Debug for StoreCipher {
     }
 }
 
-/// A key the store drew, zeroed where it is dropped.
-struct Key([u8; KEY]);
+/// A key the store drew, zeroed where it is dropped. In a box of its own,
+/// so that a move of the key, or of whatever holds it, moves a pointer and
+/// leaves no copy of the key behind: the one place it lies is the place
+/// the drop zeroes. What the caller's cipher makes of it (a key schedule)
+/// is the cipher's to wipe.
+struct Key(Box<[u8; KEY]>);
 
 impl Key {
+    /// A key of zeroes, to be filled where it lies.
+    fn zeroed() -> Key {
+        Key(Box::new([0u8; KEY]))
+    }
+
     fn draw() -> Result<Key> {
-        let mut k = Key([0u8; KEY]);
-        random(&mut k.0)?;
+        let mut k = Key::zeroed();
+        random(&mut k.0[..])?;
         Ok(k)
     }
 }
 
 impl Drop for Key {
     fn drop(&mut self) {
-        for b in &mut self.0 {
+        for b in self.0.iter_mut() {
             // SAFETY: a write through a live reference; volatile so that it
             // is not taken for a dead store.
             unsafe { std::ptr::write_volatile(b, 0) };
@@ -411,23 +430,30 @@ extern "C" fn forked() {
     FORKS.fetch_add(1, Ordering::Relaxed);
 }
 
-/// `FORKS`, with the count's raise asked for in every child from now on.
-fn forks() -> u64 {
-    static ASKED: std::sync::Once = std::sync::Once::new();
-    ASKED.call_once(|| {
-        // SAFETY: a handler that only adds to an atomic, which is what a
-        // child of a fork may do before it execs. A failure to register
-        // (no memory) leaves children unseen, as before.
-        unsafe {
-            libc::pthread_atfork(None, None, Some(forked));
-        }
-    });
-    FORKS.load(Ordering::Relaxed)
+/// `FORKS`, with the count's raise asked for in every child from now on;
+/// an error where the platform would not register the handler, since
+/// nonces drawn then are a child's for the taking.
+///
+/// A child the C library makes runs the handler (`fork`, the Python
+/// `multiprocessing` default). One made by the `clone` system call
+/// directly, past the library, does not, and goes on from its parent's
+/// count, as a copy of the process the process cannot see does.
+fn forks() -> Result<u64> {
+    static ASKED: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    // SAFETY: a handler that only adds to an atomic, which is what a child
+    // of a fork may do before it execs.
+    let asked = *ASKED.get_or_init(|| unsafe { libc::pthread_atfork(None, None, Some(forked)) });
+    if asked != 0 {
+        return Err(Error::other(format!(
+            "a store under a cipher could not watch for a fork (pthread_atfork: {asked})"
+        )));
+    }
+    Ok(FORKS.load(Ordering::Relaxed))
 }
 
 impl Nonces {
     fn new() -> Result<Nonces> {
-        let forks = forks();
+        let forks = forks()?;
         let mut prefix = [0u8; 8];
         random(&mut prefix)?;
         Ok(Nonces {
@@ -487,7 +513,12 @@ fn unseal(aead: &DynAead, aad: &[u8], sealed: &[u8]) -> Option<crypt::Wiped> {
 /// bytes zeroed.
 fn unseal_key(aead: &DynAead, aad: &[u8], sealed: &[u8]) -> Option<Key> {
     let plain = unseal(aead, aad, sealed)?;
-    Some(Key(plain.0.as_slice().try_into().ok()?))
+    if plain.0.len() != KEY {
+        return None;
+    }
+    let mut key = Key::zeroed();
+    key.0.copy_from_slice(&plain.0);
+    Some(key)
 }
 
 // ---------------------------------------------------------------- marker --
@@ -594,7 +625,7 @@ fn write_marker(dir: &Path, cipher: &StoreCipher, store_id: &[u8; 16], key: &Key
     let mut nonce = [0u8; NONCE];
     random(&mut nonce)?;
     let mut bytes = head.to_vec();
-    bytes.extend_from_slice(&seal(&*cipher.master, nonce, &head, &key.0));
+    bytes.extend_from_slice(&seal(&*cipher.master, nonce, &head, &key.0[..]));
     let tmp = dir.join(format!("{MARKER}.tmp"));
     {
         let mut f = OsFile::create(&tmp)?;
@@ -1549,7 +1580,7 @@ impl Vault {
 
     /// A key wrapped under the store's, bound to what it is the key of.
     fn wrap(&self, of: &[u8], key: &Key) -> Result<[u8; WRAPPED]> {
-        Ok(seal(&*self.store, self.nonce()?, of, &key.0)
+        Ok(seal(&*self.store, self.nonce()?, of, &key.0[..])
             .as_slice()
             .try_into()
             .unwrap())
@@ -1699,6 +1730,14 @@ impl Vault {
         if env.len()? != hdr.stored_len() {
             return Err(refused(&format!(
                 "{}: an envelope whose header describes another length than it has",
+                label(name, Some(&disk))
+            )));
+        }
+        // And to the shape the store writes, as the cache's open of it
+        // holds it (`pager::Back::over`).
+        if hdr.chunk_shift() != pager::CHUNK_SHIFT || hdr.version() != crypt::VERSION {
+            return Err(refused(&format!(
+                "{}: an envelope of another shape than a store's files are written in",
                 label(name, Some(&disk))
             )));
         }
@@ -2074,7 +2113,10 @@ impl Vault {
                 if named {
                     return Err(Error::new(
                         ErrorKind::NotFound,
-                        format!("a manifest names {seg}, which the store does not hold"),
+                        format!(
+                            "a manifest names a file the store does not hold ({})",
+                            label(seg, None)
+                        ),
                     ));
                 }
                 continue;
@@ -2631,30 +2673,40 @@ impl Vault {
 
     /// The cipher of a log file begun now as of `kind`, and the header
     /// bytes that hold its key: a key drawn for the file and wrapped under
-    /// the store's, bound to the file's id and its kind.
-    pub(crate) fn log_begin(&self, id: u64, kind: u8) -> Result<(LogCipher, [u8; WRAPPED])> {
+    /// the store's, bound to the file's id and its kind. The cipher keeps
+    /// the key wrapped as of `chained` too, for the header to be written
+    /// whole as of that kind (`LogCipher::chained`).
+    pub(crate) fn log_begin(
+        &self,
+        id: u64,
+        kind: u8,
+        chained: u8,
+    ) -> Result<(LogCipher, [u8; WRAPPED])> {
         let key = Key::draw()?;
         let wrapped = self.wrap(&log_aad(id, kind), &key)?;
-        Ok((LogCipher::new((self.data)(&key.0), id)?, wrapped))
+        let as_chained = self.wrap(&log_aad(id, chained), &key)?;
+        Ok((
+            LogCipher::new((self.data)(&key.0), id, as_chained)?,
+            wrapped,
+        ))
     }
 
-    /// The cipher of a log file from the wrapped key in its header, and the
-    /// kind it unwrapped as, where it is this store's key for this file
-    /// wrapped as of one of `kinds`; nothing where it is not. An error is
-    /// the cipher's own (no nonce prefix could be drawn), never the key's.
+    /// The cipher of the log file `id` from the wrapped key in its header,
+    /// where it is this store's key for that file wrapped as of `kind`;
+    /// nothing where it is not. An error is the cipher's own (no nonce
+    /// prefix could be drawn), never the key's.
     pub(crate) fn log_resume(
         &self,
         id: u64,
-        kinds: &[u8],
+        kind: u8,
+        chained: u8,
         wrapped: &[u8],
-    ) -> Result<Option<(LogCipher, u8)>> {
-        let Some((key, kind)) = kinds.iter().find_map(|&kind| {
-            self.unwrap(&log_aad(id, kind), wrapped)
-                .map(|key| (key, kind))
-        }) else {
+    ) -> Result<Option<LogCipher>> {
+        let Some(key) = self.unwrap(&log_aad(id, kind), wrapped) else {
             return Ok(None);
         };
-        Ok(Some((LogCipher::new((self.data)(&key.0), id)?, kind)))
+        let as_chained = self.wrap(&log_aad(id, chained), &key)?;
+        Ok(Some(LogCipher::new((self.data)(&key.0), id, as_chained)?))
     }
 }
 
@@ -2743,15 +2795,29 @@ pub(crate) struct LogCipher {
     aead: Box<DynAead>,
     id: u64,
     nonces: Nonces,
+    /// The file's key wrapped as of the chained kind, which the header is
+    /// written with where a loose file is chained (`Wal::chain`).
+    chained: [u8; WRAPPED],
 }
 
 impl LogCipher {
-    fn new(aead: Box<DynAead>, id: u64) -> Result<LogCipher> {
+    fn new(aead: Box<DynAead>, id: u64, chained: [u8; WRAPPED]) -> Result<LogCipher> {
         Ok(LogCipher {
             aead,
             id,
             nonces: Nonces::new()?,
+            chained,
         })
+    }
+
+    /// The id of the file the cipher is of.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The file's key wrapped as of the chained kind.
+    pub(crate) fn chained(&self) -> &[u8; WRAPPED] {
+        &self.chained
     }
 
     /// What a record's tag covers beside its bytes: the file, where in it
@@ -5303,6 +5369,43 @@ pub(crate) mod tests {
             assert!(e.contains("another length than it has"), "{more}: {e}");
             assert!(read(&path).is_err(), "{more}");
         }
+        // A header of another shape, its length agreeing with it.
+        let other = crypt::Header::new(10_000, 9, good[24..40].try_into().unwrap(), 0).unwrap();
+        let mut bad = good.clone();
+        bad[..crypt::Header::LEN].copy_from_slice(&other.encode());
+        bad.resize(other.stored_len() as usize, 0);
+        std::fs::write(&env, &bad).unwrap();
+        {
+            let (_held, path) = opened();
+            let e = len(&path).unwrap_err().to_string();
+            assert!(e.contains("another shape"), "{e}");
+        }
+        // A header that says a sixteen-gibibyte file over a sparse one
+        // that agrees: the cache's view of it is refused at the first
+        // chunk's tag, before anything is sized by the length.
+        let huge = crypt::Header::new(1 << 34, 12, good[24..40].try_into().unwrap(), 0).unwrap();
+        let mut bad = good.clone();
+        bad[..crypt::Header::LEN].copy_from_slice(&huge.encode());
+        std::fs::write(&env, &bad).unwrap();
+        OsFile::options()
+            .write(true)
+            .open(&env)
+            .unwrap()
+            .set_len(huge.stored_len())
+            .unwrap();
+        {
+            let (_held, path) = opened();
+            assert_eq!(
+                len(&path).unwrap(),
+                1 << 34,
+                "the length agrees with the file"
+            );
+            let e = map(&path)
+                .err()
+                .expect("a view of a forged length")
+                .to_string();
+            assert!(e.contains("failed its check"), "{e}");
+        }
         std::fs::write(&env, &good).unwrap();
         let (_held, path) = opened();
         assert_eq!(read(&path).unwrap(), [7u8; 10_000]);
@@ -5380,7 +5483,7 @@ pub(crate) mod tests {
         let real = dir("log");
         let held = Vault::create(&real, &cipher(1)).unwrap();
         let v = held.vault();
-        let (mut log, wrapped) = v.log_begin(4, 4).unwrap();
+        let (mut log, wrapped) = v.log_begin(4, 5, 4).unwrap();
         let batches: [&[u8]; 3] = [b"first batch", b"the second, longer batch", b"3"];
         let mut file = vec![0u8; 68];
         let mut rec = Vec::new();
@@ -5391,8 +5494,14 @@ pub(crate) mod tests {
             ends.push(file.len() as u64);
         }
         assert!(!holds(&file, b"second"));
-        let (log, kind) = v.log_resume(4, &[5, 4], &wrapped).unwrap().unwrap();
-        assert_eq!(kind, 4, "the kind it was wrapped as");
+        let log = v.log_resume(4, 5, 4, &wrapped).unwrap().unwrap();
+        assert_eq!(
+            v.log_resume(4, 4, 4, log.chained())
+                .unwrap()
+                .map(|l| l.id()),
+            Some(4),
+            "the key wrapped as of the chained kind"
+        );
         let mut plain = b"HEAD".to_vec();
         let got = log.open_records(&file, 68, &mut plain);
         assert_eq!(plain, b"HEADfirst batchthe second, longer batch3");
@@ -5423,12 +5532,12 @@ pub(crate) mod tests {
         moved.extend_from_slice(&file[ends[0] as usize..ends[1] as usize]);
         assert!(log.open_records(&moved, 68, &mut Vec::new()).is_empty());
         // Another file's cipher, and another file's wrapped key.
-        assert!(v.log_resume(5, &[4], &wrapped).unwrap().is_none());
+        assert!(v.log_resume(5, 5, 4, &wrapped).unwrap().is_none());
         assert!(
-            v.log_resume(4, &[5, 6], &wrapped).unwrap().is_none(),
+            v.log_resume(4, 4, 4, &wrapped).unwrap().is_none(),
             "another kind"
         );
-        let (other, _) = v.log_begin(4, 4).unwrap();
+        let (other, _) = v.log_begin(4, 5, 4).unwrap();
         assert!(other.open_records(&file, 68, &mut Vec::new()).is_empty());
         // Zeroes, as a file's unwritten tail reads, are not a record.
         let mut zeros = file.clone();

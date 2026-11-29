@@ -332,9 +332,9 @@ directory made without the key does, each held by the test named
   changed in a form file takes that form out of service and the store reads
   the segment instead (`a_changed_byte_is_refused_or_is_where_the_log_ends`,
   `a_changed_byte_in_a_form_file_takes_the_form_out_of_service_and_not_the_store`);
-- a segment's ordered index put under the segment's name, the segment
-  under its index's, or another segment's envelope under this one's: its
-  first chunk fails its check
+- a segment's ordered index, or another segment's envelope, put under a
+  segment's name: its first chunk fails its check; a segment put under its
+  index's name fails there, and the index is made again from the segment
   (`a_file_in_another_kinds_place_fails_its_check`);
 - a byte changed in the newer manifest slot: the `open` takes the older
   slot, as after a torn write, and opens as the state it names, or is
@@ -343,13 +343,14 @@ directory made without the key does, each held by the test named
 - a byte changed in a log record: the log ends before that record, as at a
   torn write, and the store opens as a state it acknowledged
   (`a_changed_byte_is_refused_or_is_where_the_log_ends`);
-- a byte changed in a log file's header: in its name, or its kind changed
-  to another kind or to none, the `open` is refused, the directory as
-  found, but for a loose kind changed to chained, which the store itself
-  writes there and which is taken; in its wrapped key, the file reads as
-  holding nothing, and the store opens without that file's commits
-  (`a_changed_byte_in_a_logs_header_is_refused_or_reads_as_nobodys`,
-  `a_loose_logs_kind_changed_to_chained_is_taken`).
+- a byte changed in a log file's header: the `open` is refused, the
+  directory as found; a header the store wrote for another file, which a
+  crash at a rotation leaves, reads as a log with nothing in it
+  (`a_changed_byte_in_a_logs_header_is_refused`,
+  `a_loose_log_chained_in_place_opens_either_side_of_the_write`);
+- a log file the store had retired put back, holding records the manifest
+  does not cover: the `open` is refused, the directory as found
+  (`a_retired_log_put_back_from_another_history_is_refused`).
 
 The layout of a store under a cipher is not yet one a release promises to
 read: its marker names the layout's version, and a build refuses a store
@@ -358,7 +359,9 @@ of a version it does not read, by name, before it touches anything.
 What is not detected is the store taken back to an earlier state of
 itself: the directory, or files of it, put back from an older copy, or the
 log cut at a record's end. Nothing in a directory can say that a newer one
-existed.
+existed. Nor is a log file the store still needs replaced by its copy from
+a history the store left behind, after such a cut: the store can open as a
+mix of the two histories.
 
 What it costs beside the cipher: an ordered load is written to the log as
 well as to its segment, and it is Linux only. Every option a store in the

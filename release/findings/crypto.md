@@ -42,7 +42,7 @@ An attacker who can write the directory but has no key can make the store open, 
   - damage the newest slot, so the open falls back to the older one. That open is refused where the older slot needs a retired log (`needs_log`) or names a removed file; otherwise it opens, and envelopes only the newer slot named are swept.
 - **Any earlier state whose files they kept**, by putting back a whole directory, or an older slot with its envelopes, from a copy.
 
-No state outside the store's history is reachable. The tags and the sequence checks prevent it: a gap at the first applied frame ends the log or is refused; it is never skipped. `tests/cipher.rs` asserts that every outcome lies in the history.
+No state outside the store's history is reachable by a changed byte. The tags and the sequence checks prevent it: a gap at the first applied frame ends the log or is refused; it is never skipped. `tests/cipher.rs` asserts that every outcome lies in the history. A whole file put back is another matter (the crypto pass, below): a retired log file put back from a history the store left after a cut is refused on the crypto pass's branch; a log file the slot still needs, replaced by its copy from such a history, can open as a splice of the two, and is in `ROADMAP.md`.
 
 **Under `crypt`:** any envelope under the reader's key, of any object.
 
@@ -99,15 +99,45 @@ No state outside the store's history is reachable. The tags and the sequence che
 
 ## For an outside cryptographic review
 
-1. **The 64-bit random nonce prefix.** Are its bounds acceptable for the deployment? They apply to finished-file keys used for more than about 90k objects, and to the store key over more than about 90k opens. Alternatives are per-object or per-open subkeys, or a nonce-misuse-resistant AEAD (AES-GCM-SIV) for finished files.
-2. **Key commitment.** AES-GCM does not commit to its key. Where a reader picks among several keys by the unauthenticated `key_id` or id (both documented patterns), someone who knows one of the keys can craft a chunk that is valid under two keys. Decide whether a commitment (for example a MAC of the header under a derived key) is wanted.
-3. **The read-path obligation.** "A key absent" and "bytes that did not read" look alike to the readers. Integrity therefore rests on every read path asking `Pager::check` at its end, and on form-file failures falling back to the raw form rather than answering "absent". This is a convention, not a type. I did not audit every read path.
-4. **Freshness.** The design concedes rollback and silent log truncation. Does the deployment need an external monotonic counter (the slot `seq`, or the log's high sequence, anchored outside the directory)?
-5. **Side channels.** The pager's cache timing, and access patterns leaking through background work: form-file builds, conversions, hot-raw releases, merge timing. Also what the one-file layout shows across device snapshots.
-6. **Fork and VM-snapshot safety** of the in-memory counter state in `Nonces`.
-7. **Adapter correctness.** The `ring`, OpenSSL and WebCrypto adapters: in-place behaviour on failure, constant-time tag compare, the 32-byte key constructor.
+The second review of the crypto pass (`1701c3f..14cd0009`) found the
+envelope's version 2 sound: the nonce and its bound, the AAD and context,
+no downgrade in either direction, Rust and JS in parity, the kind and token
+binding, the fork guard for a libc fork, the one generator. What it and the
+audit leave for an outside review:
+
+1. **Key commitment.** AES-GCM does not commit to its key, and in the
+   browser a key is chosen by the unauthenticated header (`key(h)`,
+   `keyId`): someone who knows one of several keys can make a chunk valid
+   under two.
+2. **The 64-bit nonce prefix** under a store key that never rotates (the
+   birthday bound over every open of a store) and under a finished-file key
+   over many objects. Per-object or per-open subkeys, or AES-GCM-SIV.
+3. **Freshness, and the in-chain splice.** Rollback and the log cut at a
+   record's end are conceded; a log file the slot still needs, replaced by
+   its copy from a history the store left, splices two histories
+   (`ROADMAP.md`). Whether a deployment needs an anchor outside the
+   directory.
+4. **Fork, VM-snapshot and raw-clone safety** of the nonce counters: a libc
+   fork is seen, a raw `clone` and a resumed snapshot are not.
+5. **The adapters and the `Aead` contract**: in-place behaviour on failure,
+   constant-time tag compare, the 32-byte key constructor, and the
+   requirements the trait does not write down.
+6. **The in-crate SHA-256** that version 2's nonce rests on.
+7. **A sunset for version 1 reads**, whose nonce is the id's first eight
+   bytes, and the cross-version collision (a v1 id beginning with a v2 id's
+   hash).
+8. **Zeroization** across moves (the store's keys are boxed; the callers'
+   key schedules are theirs), swap, and what is still not kept out of a core
+   file (below).
+9. **Kernel mode, metadata and side channels**: XTS's determinism and
+   rollback per sector, what the directory and the cache's timing show, the
+   one-file layout across device snapshots.
+10. **The read-path obligation**: integrity rests on every read path asking
+    `Pager::check` at its end.
 
 ## State at the crypto pass (`claude/supdb-pretag-crypto`)
+
+Where the two review sections at the end say otherwise, they are the state; the rows here are as first fixed.
 
 Each finding at the pass's head, by commit, with the test that holds the
 fix and the red it was held to (the test failing at `1701c3f`, or the fix's
@@ -177,3 +207,17 @@ here; the coordinator counts.
 | 7. tests | F14's premise asserted, and a commit and reopen under `recycle_wal: false`; the fork test closes its write end and checks the child's status; the marker's version and reserved word refused by `Db::open`, the directory byte for byte (`a_marker_of_another_layout_is_refused_by_the_open`). |
 | 8. nits | `log_resume` returns a failed draw as an error; an envelope names itself in a failed chunk's message (`Back::named`); `Header::encode`'s doc; the empty-log header shapes, chunk 0 at `Back::over` and copies a process cannot see are in `ROADMAP.md`. |
 | 9. the wall | Against `1701c3f` the pass adds `vault::shown` (4), `Seg::refused`'s `vault::check` (1), three counts in the vault's length test (its stored name bound once) and one log-record count; `Wal::resume`'s four lines are `Wal::sealed`'s, as many. Declared in `scripts/raises.txt`, for Bright to confirm. |
+
+### The cryptographic review of `1701c3f..14cd0009`, fixed
+
+| item | state |
+|---|---|
+| F1, a retired log file put back splices two histories | Real (`a_retired_log_put_back_from_another_history_is_refused`, red at `a764ab9d`: opened with key 0 at batch C's value and key 20 at B's, from the abandoned history). Under a cipher a log file older than the oldest the slot needs, holding records from the slot's covered sequence on, is refused, the directory as found; one a crash left in place, all of it covered, opens (the same test). The in-chain case, a file the slot still needs replaced by its copy from another history, is in `ROADMAP.md`, and the README and the vault's docs say what is true until then. |
+| F2, the kind byte in full | The sealed header carries in the clear the id it was written for, and its key wrapped as of that id and its kind; the three-kind rule is gone. `chain` writes the header whole from the kind on, the key wrapped as of chained (kept wrapped in `LogCipher` from the begin or resume, so the key itself is not kept). A header that does not open as what it says is refused, whatever the option; one the store wrote for another file is the rotation's crash state and reads as empty. Crash windows of `chain`: the write is one write of 69 bytes inside the first sector, before the sync; the device holds the loose header or the chained one, each opening as itself (`a_loose_log_chained_in_place_opens_either_side_of_the_write`, which opens the file under each, and refuses the kind byte alone changed; mutant: the byte alone written, red). A write torn inside a sector is outside the model, as it is for the header `begin` writes. Every byte of a header refused: `a_changed_byte_in_a_logs_header_is_refused`. |
+| F3, copies of a key across moves | `Key` is a box: a move moves a pointer, and the drop zeroes the one place; the log key is no longer kept at all. |
+| F4, lengths before any tag | `Vault::len` requires the store's chunk shift and version 2. `Back::over` verifies chunk 0 before a view is sized (a sixteen-gibibyte sparse envelope under an agreeing header refused at the map, `vault::tests::a_length_read_before_any_tag_is_held_to_the_envelope`; mutant red); the price is one chunk decrypted a file at its open. `Encrypted::open_for` verifies chunk 0 before it begins its kept plaintext, and a reader that keeps takes that chunk into its place, decrypted once (`crypt::tests::a_header_is_held_to_its_tag_before_its_length_sizes_anything`; mutant red). A segment under its index's name now fails at the index's open, and the index is made again from the segment (`a_file_in_another_kinds_place_fails_its_check`). |
+| F5, core files | The stream's view's advice is gone (the view is `PROT_NONE`); the advice is best effort, unchecked, and the docs say so. Not covered: a stream's ring buffers (heap), a writer's mapping of its memory file, the log's plaintext during replay, a remembered chunk's buffer moved by a resize, what a reader copies out, the memtables, the callers' key schedules. |
+| F6, names with fences | A merge's input and the persist's refusal named by label. |
+| F7, F8 | The crate docs say "by chance" is of ids nobody chose to collide, and name the v1/v2 collision. `pthread_atfork`'s return is checked (a store that cannot watch for a fork draws no nonce), and a raw `clone` is named as unseen. |
+| F9 | `log_resume` returns a failed draw as an error (with item 8 above). |
+| `parseHeader` over a view | Real: a Node `Buffer` view at an offset read as version 0 (`web/crypt.test.mjs`, red). It copies the header and reads it by its own offset. |
