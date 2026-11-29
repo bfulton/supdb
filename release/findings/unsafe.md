@@ -43,6 +43,78 @@ The hostile-input harness (`hostile-input.md`) agrees. Across more than 100,000 
 | US-8 | low | **Invariants checked only by `debug_assert!`, so release builds check nothing:**<br>- `Slab::get` (an id past what was pushed gives `&T` to memory not yet written);<br>- `Slab::push`;<br>- `Lend::lend`;<br>- `Reader::state` (a `&State` tied to `&self`, not to the pin);<br>- the pin before a paged lend (`Paged::ensure`, `PINS > 0`);<br>- `Stream`'s `Sync` and its ring;<br>- `ordindex.rs:985`; `flatindex.rs:221`; `blocks.rs` `regrow`'s preconditions.<br>The tests run them all under `--profile checked`. | `src/db.rs:18156`, `18185`, `31760`, `55761`; `src/db/pager.rs:2077`, `2392`, `2531`; the rest as listed | Where a check is one compare off the hot path, make it `assert!`. Otherwise leave it, and say in the SAFETY comment that the checked profile is what holds it. |
 | US-9 | low | **The store's own threads outlive the test that made them.** ThreadSanitizer reports 4 thread leaks: the `go_away` thread (`db.rs:52145`, from `Db::create`) and the upkeep thread (`db.rs:56268`, from `hand_over_upkeep`), in `tests/share.rs` and `tests/jobs_mapped.rs`. This is not memory unsafety. It means a `Db` dropped at a test's end leaves threads that were not joined. | `src/db.rs:52145`, `56268` | Check that `close` and `Drop` join both. If they are detached by design, say so where they are spawned. |
 
+## State of the mediums (branch `claude/supdb-pretag-unsafe`, off `1701c3f`)
+
+| id | state | commits | held by |
+|---|---|---|---|
+| US-1 | fixed | `ad49547` (the copies), `e77f8ae` and `c61dbe2` (their shape and price) | ThreadSanitizer: the races before, none after; a test of the copies and one of their cut |
+| US-2 | fixed | `d6db7c3` | a test of the fallback against every CPU's widest ISA, red under a mutant; the loops are `unsafe fn` |
+| US-3 | fixed, all four sites | `aff4be0` (`peek_shared`, `rec_word*`, the writer's key), `ae67a47` (`lend_asked_map`), `c61dbe2` (`rec_word*` inline again) | types: each old misuse no longer compiles; a test that the key and its proof are neither `Clone` nor `Copy`, which fails to compile under either derive |
+
+### US-1
+
+Four sites, not three. Beside `lean_overwrite` and `rewrite_in_place` against `lean_read`, the reader's copy of a whole chain (`MemTable::copy_chain`, the layered read's and the scans' copy of a rewriting table, `extend_from_slice`) raced the same writers: the baseline's reports name it in `db::shared_table` and `tests/share.rs`. Each of the four now copies by relaxed atomic accesses (`racy_copy_out`, `racy_copy_in`), cut by one function (`racy_cut`): a range under eight bytes a byte at a time, otherwise up to three steps to eight-byte alignment, the words four a turn, and the tail by what remains. The cut depends on the address and the length alone, so both sides make the same accesses and each byte is read at the size it is written. The lock word and its fences are as they were.
+
+ThreadSanitizer, `sh release/findings/unsafe/tsan.sh build` and then `run lib db::shared_table`, `run share`, `run shared` (nightly `rustc 1.102.0-nightly`, 2026-11-27):
+
+| target | at `1701c3f` | at `ad49547` |
+|---|---|---|
+| lib `db::shared_table` | 36 passed, 2 data races (`rewrite_in_place` against `copy_chain`, `lean_overwrite` against `lean_read`) | 37 passed, no report, exit 0 |
+| `share` | 21 passed, 3 data races (`lean_overwrite` via `Reader::write_shared` against `lean_read` via `read_live_lean`, and against `copy_chain` via `emit_unsealed` and `scan_merged`), 2 thread leaks | 21 passed, no data race; the 2 thread leaks (US-9, `go_away` and the upkeep thread), exit 101 |
+| `shared` | 14 passed, 3 data races (the same pair) | 14 passed, no report, exit 0 |
+
+At `cd93448b`, after the copies' last change, the three targets again report no data race: lib `db::shared_table` 38 passed, no report; `share` 21 passed, the 2 thread leaks alone; `shared` no report in three runs of three. A fourth `shared` run, made while qemu's `cross-arm` ran beside it, failed one test's premise and no check of a value: `handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole` asks that more than half of its 180,000 puts overwrite in place, and that run made 89,223. Natively, ten runs at `1701c3f` made 164,473 to 178,000 and ten at the head 165,065 to 178,000, a temporary print beside the assert: the same distribution, and the bound a slowed host can reach.
+
+
+**Priced.** The functions the count is expected to move are the four copies' callers: `Reader::read_shared_records` (where `MemTable::lean_read` inlines, `read_live_lean`), `MemTable::lean_overwrite` (inlined into `Reader::write_shared` and the suite's `rmw`), `MemTable::rewrite_in_place`, `MemTable::copy_chain`, and the C library's `memcpy`, which each of them called and none does now. A store with no shared table takes none of these copies: the plain table's reads lend its values where they lie.
+
+Counted by callgrind, `valgrind --tool=callgrind --collect-atstart=no --toggle-collect='point_ops::PHASE' target/release/examples/point_ops supdb-heldsharedbig 100000 1 zipf 1` at `1701c3f` and at `c61dbe2`, and the threaded mixes of `supdb-heldnoframes` at 300,000 keys toggled on `<supdb_bench::engines::SupdbSharedWriter as supdb_bench::engines::ThreadWriter>::rmw`:
+- `phase_reads_dirty` (12,848 copies by `lean_read` in 16,666 reads): +15.1 instructions a read, about twenty a copy over the C library's;
+- `phase_reads_clean`, which copies nothing (its reads end in segments): +2.0 a read, `Reader::read_shared_records`' layout;
+- `phase_updates` (8,533 in-place rewrites in 16,666 updates): +16.3 an update;
+- the threaded read-modify-write: +45.8 an operation (7.2 million).
+
+A hundred-byte value is thirteen loads and thirteen stores of words where the C library makes four vector moves, and no atomic copy is vectorised; what is left above that floor is the cut's control, about thirty instructions a copy. Two shapes before it were dearer: a word a turn with the room tested at every step cost +29.9 an update (`ad49547`), and four words a turn with the same tests +21.8 an update and +59.6 an `rmw`.
+
+Timed, base `1701c3f` against `c61dbe2`, alternated, two sittings with the order swapped, the machine to itself (06:53 to 06:59 UTC, 2026-11-29), `sh release/findings/unsafe/pair-shared.sh BASE_BENCH HEAD_BENCH OUT` then `python3 -I release/findings/unsafe/read-pair.py OUT` (Mops/s, each binary's median of 30 reps a sitting; the last column the runs head won of 20; `read-pair.py OUT reps` prints every rep). Both binaries take the lean path alike, checked first (`SUPDB_THREADED_COUNTERS=1`, `lean=133868` at one thread of `threads-A` and `288401` of `threads-RMW` in each):
+
+```
+cell (Mops/s)                 base1    head1    h/b      base2    head2    h/b   wins head (runs, both)
+threads-A 1t                  2.440    2.491  1.021      2.387    2.486  1.042   11/20
+threads-A 2t                  4.527    4.696  1.037      4.788    4.749  0.992   11/20
+threads-A 3t                  7.357    6.932  0.942      7.503    7.244  0.965   8/20
+threads-A-uniform 1t          2.406    2.463  1.024      2.497    2.493  0.998   10/20
+threads-A-uniform 2t          4.848    4.712  0.972      5.037    4.967  0.986   6/20
+threads-A-uniform 3t          7.921    8.739  1.103      8.568    8.744  1.021   13/20
+threads-RMW 1t                2.804    3.113  1.110      2.996    2.986  0.997   12/20
+threads-RMW 2t                5.472    5.231  0.956      5.643    5.419  0.960   9/20
+threads-RMW 3t                8.635    7.976  0.924      8.607    8.608  1.000   8/20
+threads-RMW-uniform 1t        2.802    2.768  0.988      2.753    2.771  1.007   10/20
+threads-RMW-uniform 2t        5.794    5.901  1.018      5.897    5.886  0.998   10/20
+threads-RMW-uniform 3t       10.247   10.453  1.020     10.456   10.401  0.995   9/20
+```
+
+No cell is resolved. A rep's spread within one binary is about a fifth (`threads-A 3t` from 5.6 to 8.8 Mops/s), an arm paired against itself read 0.76x to 1.18x on these cells, and the two cells that lean the same way in both sittings (`threads-RMW 2t` 0.956 and 0.960, head ahead in 9 runs of 20; `threads-A 3t` 0.942 and 0.965, 8 of 20) sit inside the tenth CLAUDE.md says one pairing does not resolve, beside cells that lean the other way (`threads-A-uniform 3t` 1.103 and 1.021, 13 of 20). The counts are the deterministic quantity. Two earlier shapes were paired the same way. `ad49547` resolved no cell. `e77f8ae` read `threads-A-uniform` 2t and 3t low in both sittings (0.946 and 0.890, 0.947 and 0.868, head ahead in 4 and 6 runs of 20), which `c61dbe2`'s pairing does not repeat (0.972 and 0.986, 1.103 and 1.021): `e77f8ae` also carried `rec_word*` out of line on the shared write path, which `c61dbe2` inlines again.
+
+### US-2
+
+`decompress_in_flat_on` and `decompress_more_flat_on` narrow the caller's ISA to the widest this CPU runs (`runnable_isa(isa, flat_isa())`), once a call and outside the decode loop: the same bytes and the same refusals under every ISA. The loops behind them (`decompress_in_with`, `decompress_more_with`) are `unsafe fn` whose condition is the CPU's. The engine's own decoders (`decompress_in_flat`, `decompress_more_flat`) pass `flat_isa()`'s answer as they did and reach the loops with no second check, so nothing on the engine's decode path moves. `bench/examples/zdecode.rs` keeps its calls: on a CPU without AVX-512 its `Avx512` rows decode with the widest the CPU has. `db::zlz4::tests::a_flat_loop_the_cpu_lacks_falls_back_to_the_widest_it_has` holds the fallback for each ISA against each CPU's widest (the function takes the CPU's answer as an argument, so a test can hand it a CPU without AVX), and the `_on` decoders to every case's bytes under each ISA. With `runnable_isa` returning the caller's choice, the test fails. This machine has AVX-512, so no run here met a CPU without it.
+
+### US-3
+
+- `Slab::peek_shared` is `Slab<MemEntry>::peek_shared_head`, which lends the entry's head alone, reached by a raw place projection; its one caller (`MemTable::advance_shared`, a shared writer's) read only that. No read path.
+- `rec_word64` and `rec_word32` take the word from the block's pointer (`ByteArena::block`) with no slice made over the bytes around it, and the alignment is an `assert!` in every build. Their callers on read paths: `MemTable::copy_chain` and `MemTable::rec_entry` (the layered read and the scans of a shared table). The assert made them too large to inline, and the shared table's write path paid a call each (`c61dbe2` marks them `#[inline]`).
+- `MemTable`'s writer-only cells (the arenas' tail, retired and free lists, as one `WriterOnly<ArenaTail>`; the retired indexes; the retired run maps) are `WriterOnly`, reached only with a `Writing`, lent by the store's one `WriterKey`, which the `Db` holds (`create`, `open`, the open's replay). `Slab::push` and `Slab::truncate` take it too. A `Reader`, or a shared table's writer on another thread, has no key, and the compiler refuses the call. A cell's borrow cannot be taken again inside its own: the proof moves into the call. The key and the proof are zero-sized. Write paths only: `MemTable::{write, put, append, delete, append_ordered, new_entry_by, new_put_entry, index_insert, index_insert_at, rebuild_index, reclaim, set_run, commit, truncate_entries, recycle_stream, stream_tail, log_write, copy_key, push_chunk, push_record, push_tomb, push_tomb_chunk}`, `ByteArena::{reserve, reserve_contig, rewind, recycle_below, tail}`, `Db::{append_pinned, put_pinned, delete, commit, commit_staged, commit_direct, leave_direct, seal_live}`, `grow_run_map`, `SegmentWriter::mark_stream`.
+- `MmapBytes::lend_asked_map` lends an `AskedRange`, an address and a length that make no reference. A reader takes a slice of the bytes it reads with `AskedRange::span`, an `unsafe fn` whose condition is that no thread writes those bytes while the slice stands. `StrideBody`'s readers are `unsafe fn` with that condition stated, and each caller says why it holds. The read paths it touches are the stride form's: `ZFile::stride_read_all`, `stride_page_check`, `stride_page_asked`, the stride cursor's seek, walk, step and value reads (`ZCursor` over `ZFile::stride_bytes`), the attach (`attach_stride`) and the build's check. The span's check is the slice index's, so the count is expected not to move there. None was counted here (the coordinator counts).
+
+### The gate at `cd93448b`
+
+`sh scripts/check.sh GROUP`, each group on its own with a `TMPDIR` of its own, 07:44 to 08:17 UTC, 2026-11-29: build, test, stride, onefile, lint, wasm, bench and lists each `all checks passed`. The fuzz past the gate's ranges (`ZFUZZ_FROM=24 ZFUZZ_TO=524 cargo test --profile checked --test fuzz fuzz_range -- --exact`) passed under `ZFUZZ_CIPHER=1` (203 s) and under `ZFUZZ_ONEFILE=1` (141 s).
+
+Two red inputs held the code's text and were red on the head before it: `scripts/seal-red.sh` named `lend_asked_map`'s old return type (`21277b7`), and `scripts/cost-red.sh`'s step K anchored on the ordered append's old lines (`cd93448`). Each names the new text, and its checks are as they were.
+
+`cross-arm` (`libc6-dev-arm64-cross` was fetched from a second Ubuntu mirror, the first answering 503, and held to the signed lists' SHA256 before `scripts/apt.sh` installed it): of four whole runs at `cd93448b`, three passed every test (628) and one failed `db::cipher_looks::a_close_that_joins_a_merge_holds_nothing_of_the_cache` ("the cache stayed over its budget before the drop": 2,109,440 bytes held against 2,097,152). That run had TSan running beside it on the host. Three whole runs at `1701c3f`, alternated with three of the head's, all passed (624), and the test alone passed ten of ten at each. It is the open close test of `release/findings/flakes.md` ("reproduces under qemu"), in the cipher cache, which this branch does not change. Its cause is not named here, and one failure at the head against none at the base is not a verdict either way.
+
 ## Evidence
 
 ### ThreadSanitizer
