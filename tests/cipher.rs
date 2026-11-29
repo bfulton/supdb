@@ -716,6 +716,18 @@ fn the_block_caches_builders_build_through_a_cache_the_store_does_not_fit() {
 /// failed six runs of six with the evictor held from the burst's first
 /// excess to the builder's first wait, each past the line by 48 to 100
 /// kilobytes.
+///
+/// A unit, and not the builders' blocks in flight: nothing the test can
+/// read says how much one rest to the next reads (the store's bytes over
+/// its blocks are a block's mean, short of the most, which takes in the
+/// chunks a block straddles and its index's pieces), nor how many
+/// threads build, nor how many breaths ran out with the cache still
+/// crowded (`Pager::breathe_unless`), each of which lets a builder read a
+/// block more. The unit holds about six of these blocks, and a builder
+/// that rests only every sixty-four reads eight units past the line, so
+/// the slack tells the two shapes apart with room for a run whose
+/// evictor missed a few breaths; a bound in blocks would need those three
+/// counts of the engine, kept for this test alone.
 #[test]
 fn the_builders_rest_at_every_block_of_a_store_of_wide_values() {
     let cache: u64 = 2 << 20;
