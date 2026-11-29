@@ -11304,7 +11304,7 @@ fn a_form_file_built_ahead_in_the_coding_the_pick_refuses_is_built_again() {
         db.zpage_counts()
     );
     assert!(
-        tick_until(&db, 400, |c| all_served(c)),
+        tick_until(&db, 400, all_served),
         "every partition attached: {:?}",
         db.zpage_counts()
     );
@@ -11424,7 +11424,7 @@ fn an_attach_of_form_files_built_ahead_is_bought_on_the_prediction() {
             assert!(bought, "{what}: installed with no read: {c:?}");
             assert_eq!(c.census_reads, 0, "{what}: nothing read: {c:?}");
             assert!(
-                tick_until(&db, 400, |c| all_served(c)),
+                tick_until(&db, 400, all_served),
                 "{what}: every partition attached: {:?}",
                 db.zpage_counts()
             );
@@ -11524,7 +11524,7 @@ fn a_buy_before_the_crossing_makes_the_crossing() {
             db.zpage_counts()
         );
         assert!(
-            tick_until(&db, 400, |c| all_served(c)),
+            tick_until(&db, 400, all_served),
             "{what}: every partition attached: {:?}",
             db.zpage_counts()
         );
@@ -11641,7 +11641,7 @@ fn the_reading_at_the_crossing_comes_from_the_files_on_disk() {
             c.sel_steps - before.sel_steps
         );
         assert!(
-            tick_until(&db, 400, |c| all_served(c)),
+            tick_until(&db, 400, all_served),
             "{what}: every partition attached: {:?}",
             db.zpage_counts()
         );
@@ -17855,7 +17855,7 @@ fn a_run_with_gaps_waits_for_a_reader_and_is_converted_at_no_rent_where_it_fits(
             );
         }
         assert!(
-            tick_until(&db, 400, |c| all_served(c)),
+            tick_until(&db, 400, all_served),
             "{what}: every file attached: {:?}",
             db.zpage_counts()
         );
@@ -19872,7 +19872,7 @@ fn a_stride_file_built_ahead_is_not_given_back_when_the_pick_moves() {
         db.zpage_counts()
     );
     assert!(
-        tick_until(&db, 400, |c| all_served(c)),
+        tick_until(&db, 400, all_served),
         "{what}: every partition attached: {:?}",
         db.zpage_counts()
     );
