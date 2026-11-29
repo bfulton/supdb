@@ -16558,3 +16558,84 @@ fn a_log_from_before_the_salt_opens_and_its_damage_is_never_refused() {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The second review's item 5: a run of ordered ingest past where a log
+/// read short ended was removed, and the directory synced, before the
+/// open's verdict -- a run a sync after it had acknowledged, deleted with
+/// no copy and no word. Under `EveryN`: batches through the log, a seal of
+/// them held before it is durable, so that no manifest covers them, a run
+/// on the table the seal left empty, and a sync, the store's files taken
+/// as a crash there leaves them; a changed byte in a log batch with whole
+/// batches behind it reads the log short, to the batch before, and the run
+/// that starts past it is kept under `<name>.aside`, its bytes whole, and
+/// said beside the log; the next open leaves it be.
+#[test]
+fn a_run_past_a_log_read_short_is_kept_and_said() {
+    let d = dir("dur-run-past-short");
+    let crash = dir("dur-run-past-short-crash");
+    let opts = Options {
+        sync: SyncPolicy::EveryN(u32::MAX),
+        seal_rotates_wal: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    // High to low, so through the log and not a run.
+    for i in (0..20u32).rev() {
+        put_commit(&mut db, &format!("l{i:02}"), &"w".repeat(100)).unwrap();
+    }
+    db.hold_seal_durable(true);
+    db.seal().unwrap();
+    wait_for("the seal's publish", || db.levels().1 == 1);
+    // In order, above every key, on an empty table, appends alone: a run.
+    for i in 0..50u32 {
+        db.append(format!("z{i:04}").as_bytes(), b"run");
+        db.commit().unwrap();
+    }
+    db.sync().unwrap();
+    let wal = live_wal_name(&db);
+    copy_live(&db, &d, &crash);
+    db.hold_seal_durable(false);
+    drop(db);
+    let runs: Vec<String> = std::fs::read_dir(&crash)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("direct-") && n.ends_with(".tmp"))
+        .filter(|n| std::fs::metadata(crash.join(n)).unwrap().len() > 0)
+        .collect();
+    assert_eq!(runs.len(), 1, "premise: one run's temp name: {runs:?}");
+    let run = runs[0].clone();
+    let run_bytes = std::fs::read(crash.join(&run)).unwrap();
+    let log = crash.join(&wal);
+    let mut bytes = std::fs::read(&log).unwrap();
+    let at = bytes
+        .windows(3)
+        .position(|w| w == b"l10")
+        .expect("premise: the log holds l10");
+    bytes[at + 10] ^= 1;
+    std::fs::write(&log, &bytes).unwrap();
+    let db = Db::open(&crash, opts.clone()).expect("a log read short opens");
+    let told = said(&db);
+    assert!(
+        told.contains(&(run.clone(), Some(format!("{run}.aside")))),
+        "the run said, kept: {told:?}"
+    );
+    assert!(
+        told.iter().any(|(f, k)| f == &wal && k.is_some()),
+        "the log said, kept: {told:?}"
+    );
+    drop(db);
+    assert_eq!(
+        std::fs::read(crash.join(format!("{run}.aside"))).unwrap(),
+        run_bytes,
+        "the run's bytes, whole"
+    );
+    let db = Db::open(&crash, opts).expect("an open beside the kept run");
+    assert!(
+        !said(&db).iter().any(|(f, _)| f == &run),
+        "the kept run is no run"
+    );
+    drop(db);
+    assert!(crash.join(format!("{run}.aside")).exists());
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&crash);
+}

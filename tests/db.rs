@@ -19050,7 +19050,28 @@ fn a_loose_rotation_syncs_nothing_and_a_gap_at_its_boundary_ends_the_log() {
     };
     // Loose: the log ends at the tear, and the store goes on from there.
     let dd = crashed("loose-rotation-loose");
+    let new_file = std::fs::read(dd.join("wal-00000001")).unwrap();
     let mut db = Db::open(&dd, buffered.clone()).unwrap();
+    // The file the log ended at holds frames the open cuts: kept first, and
+    // said (the second review's item 5).
+    let said: Vec<_> = db
+        .log_read_short()
+        .iter()
+        .map(|s| (s.file.clone(), s.kept.clone()))
+        .collect();
+    assert_eq!(
+        said,
+        [(
+            "wal-00000001".to_string(),
+            Some("wal-00000001.aside".to_string())
+        )],
+        "the frames past the end, kept and said"
+    );
+    assert_eq!(
+        std::fs::read(dd.join("wal-00000001.aside")).unwrap(),
+        new_file,
+        "the file's bytes as the open found them"
+    );
     for i in 0..closed - 8 {
         assert_eq!(
             read_vec(&db, &key(i)),

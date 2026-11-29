@@ -5131,8 +5131,50 @@ pub struct LogReadShort {
     pub kept: Option<String>,
 }
 
+/// Whether a log file's bytes hold anything past their header that is not
+/// zero: frames, or what may be.
+fn wal_frames_in(bytes: &[u8]) -> bool {
+    let head = if bytes.starts_with(WAL_HEAD_SEALED) {
+        WAL_SEALED_LEN
+    } else {
+        wal_head_len(bytes)
+    };
+    bytes.iter().skip(head).any(|&b| b != 0)
+}
+
+/// `wal_frames_in` of the log file at `path`, none for no file.
+fn wal_holds_frames(path: &Path) -> Result<bool> {
+    let mut bytes = Vec::new();
+    match vault::open(path).and_then(|mut f| f.read_to_end(&mut bytes)) {
+        Ok(_) => Ok(wal_frames_in(&bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// A run of ordered ingest the open would remove, past where a log it read
+/// short ended (`Db::open`): renamed to `<name>.aside` instead -- a name no
+/// open takes for a run -- and said, since a sync after the run may have
+/// acknowledged what it holds. The store never reads or removes it.
+fn wal_keep_run(tmp: &Path) -> Result<LogReadShort> {
+    let name = tmp
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| err("a run's temp name is not one the store writes"))?
+        .to_string();
+    let kept = format!("{name}.aside");
+    vault::rename(tmp, tmp.with_file_name(&kept))?;
+    Ok(LogReadShort {
+        file: name,
+        kept: Some(kept),
+    })
+}
+
 /// The log files of `ids` in `dir` with a byte that is not zero behind a
-/// lost first sector (`wal_bytes_behind_lost_head`), and those of `behind`, whose replay found
+/// lost first sector (`wal_bytes_behind_lost_head`), those of `later` --
+/// the file the log ended at a loose boundary in, cut to its header once
+/// the open goes on, and the files after it, removed -- that hold anything
+/// past their header (`wal_frames_in`), and those of `behind`, whose replay found
 /// a whole batch behind the end of its walk in a file that cannot say
 /// whether a power cut or damage left it (`Wal::replay`), each copied to a
 /// name of its own (`LogReadShort::kept`) and synced before the replay
@@ -5149,7 +5191,33 @@ pub struct LogReadShort {
 /// as they stand, and stands in the store's real directory, where the
 /// vault passes every name of the log's (`vault::passes`): ciphertext, as
 /// the log is.
-fn wal_set_aside(dir: &Path, ids: &[u64], behind: &[u64]) -> Result<Vec<LogReadShort>> {
+fn wal_set_aside(
+    dir: &Path,
+    ids: &[u64],
+    behind: &[u64],
+    later: &[u64],
+) -> Result<Vec<LogReadShort>> {
+    // What this call made, taken back where a later step fails, so that a
+    // refused open leaves the directory as it found it.
+    let mut made: Vec<PathBuf> = Vec::new();
+    let r = wal_keep_logs(dir, ids, behind, later, &mut made);
+    if r.is_err() {
+        for p in made.iter().rev() {
+            let _ = vault::remove_file(p);
+        }
+    }
+    r
+}
+
+/// `wal_set_aside`'s copies, each name it made pushed to `made` as it is
+/// made.
+fn wal_keep_logs(
+    dir: &Path,
+    ids: &[u64],
+    behind: &[u64],
+    later: &[u64],
+    made: &mut Vec<PathBuf>,
+) -> Result<Vec<LogReadShort>> {
     let kept_nothing = |id: u64, e: std::io::Error| {
         std::io::Error::new(
             e.kind(),
@@ -5163,12 +5231,14 @@ fn wal_set_aside(dir: &Path, ids: &[u64], behind: &[u64]) -> Result<Vec<LogReadS
     for &id in ids {
         let path = Db::wal_path(dir, id);
         let mut bytes = Vec::new();
-        vault::open(&path)
+        aside_step(ASIDE_READ_LOG)
+            .and_then(|()| vault::open(&path))
             .and_then(|mut f| f.read_to_end(&mut bytes))
             .map_err(|e| kept_nothing(id, e))?;
         if bytes.is_empty()
             || !(behind.contains(&id)
-                || wal_head_lost(&bytes) && wal_bytes_behind_lost_head(&bytes))
+                || wal_head_lost(&bytes) && wal_bytes_behind_lost_head(&bytes)
+                || later.contains(&id) && wal_frames_in(&bytes))
         {
             continue;
         }
@@ -5180,7 +5250,10 @@ fn wal_set_aside(dir: &Path, ids: &[u64], behind: &[u64]) -> Result<Vec<LogReadS
                 format!("wal-{id:08}-{n}.aside")
             };
             let mut held = Vec::new();
-            match vault::open(dir.join(&name)).and_then(|mut f| f.read_to_end(&mut held)) {
+            match aside_step(ASIDE_READ_COPY)
+                .and_then(|()| vault::open(dir.join(&name)))
+                .and_then(|mut f| f.read_to_end(&mut held))
+            {
                 Ok(_) if held == bytes => break (name, false),
                 Ok(_) => n += 1,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => break (name, true),
@@ -5190,10 +5263,27 @@ fn wal_set_aside(dir: &Path, ids: &[u64], behind: &[u64]) -> Result<Vec<LogReadS
         if free {
             let part = dir.join(format!("wal-{id:08}.part.aside"));
             (|| -> Result<()> {
+                aside_step(ASIDE_CREATE)?;
                 let mut f = vault::create(&part)?;
+                made.push(part.clone());
                 f.write_all(&bytes)?;
                 f.sync_all()?;
+                aside_step(ASIDE_RENAME)?;
                 vault::rename(&part, dir.join(&name))?;
+                made.pop();
+                made.push(dir.join(&name));
+                aside_step(ASIDE_SYNC_DIR)?;
+                vault::sync_dir(dir)
+            })()
+            .map_err(|e| kept_nothing(id, e))?;
+        } else {
+            // A copy an earlier open made, standing with these bytes: it
+            // and its name may be in the page cache alone, that open killed
+            // between its rename and its directory's sync, so both are
+            // synced before the cut is made on its word.
+            (|| -> Result<()> {
+                aside_step(ASIDE_SYNC_STANDING)?;
+                vault::open(dir.join(&name))?.sync_all()?;
                 vault::sync_dir(dir)
             })()
             .map_err(|e| kept_nothing(id, e))?;
@@ -5204,6 +5294,32 @@ fn wal_set_aside(dir: &Path, ids: &[u64], behind: &[u64]) -> Result<Vec<LogReadS
         });
     }
     Ok(out)
+}
+
+/// The steps of `wal_set_aside` a unit test fails, one at a time
+/// (`aside_step`).
+const ASIDE_READ_LOG: u8 = 1;
+const ASIDE_READ_COPY: u8 = 2;
+const ASIDE_CREATE: u8 = 3;
+const ASIDE_RENAME: u8 = 4;
+const ASIDE_SYNC_DIR: u8 = 5;
+const ASIDE_SYNC_STANDING: u8 = 6;
+
+#[cfg(test)]
+thread_local! {
+    /// The step of `wal_set_aside` this thread's next call fails at.
+    static ASIDE_FAILS: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// A test's failure of `wal_set_aside` at `step`; nothing outside tests.
+#[inline(always)]
+fn aside_step(step: u8) -> Result<()> {
+    #[cfg(test)]
+    if ASIDE_FAILS.with(|c| c.get()) == Some(step) {
+        return Err(std::io::Error::other(format!("injected: step {step}")));
+    }
+    let _ = step;
+    Ok(())
 }
 
 /// Whether a log file's bytes begin with a sector of zeroes, or are zeroes
@@ -40625,6 +40741,9 @@ impl Db {
                 }
             }
         }
+        // Runs of ordered ingest the open would remove past where a log
+        // that read short ended, kept instead and said (`wal_keep_run`).
+        let mut runs_kept: Vec<LogReadShort> = Vec::new();
         if !runs.is_empty() {
             let mut chain: Vec<u64> = Vec::new();
             for name in &listed {
@@ -40644,6 +40763,10 @@ impl Db {
             vault::sync_dir(dir)?;
             let mut at = sealed;
             let mut ended = false;
+            // Whether the log was read short: a file of it answered a whole
+            // batch behind where its walk ended, or it ended at a loose
+            // boundary with frames in a file after it.
+            let mut short = false;
             {
                 let mut fill = |next: u64, upto: u64| {
                     Db::fill_runs(
@@ -40662,7 +40785,7 @@ impl Db {
                     )
                 };
                 for (i, &id) in chain.iter().enumerate() {
-                    let (next, _, e, _) = Wal::replay(
+                    let (next, _, e, behind) = Wal::replay(
                         &Db::wal_path(dir, id),
                         id,
                         at,
@@ -40672,8 +40795,14 @@ impl Db {
                         &mut fill,
                     )?;
                     at = next;
+                    short |= behind;
                     if e {
                         ended = true;
+                        // The file the log ended at, cut to its header, and
+                        // the files after it, removed.
+                        for &later in &chain[i..] {
+                            short |= wal_holds_frames(&Db::wal_path(dir, later))?;
+                        }
                         break;
                     }
                 }
@@ -40709,7 +40838,16 @@ impl Db {
             }
             let cut = !runs.is_empty();
             for (_, (_, tmp, _)) in std::mem::take(&mut runs) {
-                vault::remove_file(&tmp)?;
+                // Past a log read short, a run may hold what a later sync
+                // acknowledged: kept under a name of its own and said.
+                // Under a cipher every run is logged (`Db::close_run`),
+                // its records in the log whose bytes are kept, and the
+                // vault holds a name it does not class in memory alone.
+                if short && vault::under(dir).is_none() {
+                    runs_kept.push(wal_keep_run(&tmp)?);
+                } else {
+                    vault::remove_file(&tmp)?;
+                }
             }
             if cut {
                 vault::sync_dir(dir)?;
@@ -40723,6 +40861,8 @@ impl Db {
         // it reads, with everything else it removes.
         let mut spare_extra: Vec<PathBuf> = Vec::new();
         let mut wal_later: Vec<u64> = Vec::new();
+        // The file the log ended at a loose boundary in, cut to its header.
+        let mut wal_ended_at: Option<u64> = None;
         for name in &listed {
             if let Some(id) = name.strip_prefix("wal-").filter(|r| !r.ends_with(".aside")) {
                 wal_ids.push(id.parse().map_err(|_| err("wal file name is malformed"))?);
@@ -40825,6 +40965,7 @@ impl Db {
             if ended {
                 live_wal = i;
                 wal_later.extend_from_slice(&wal_ids[i + 1..]);
+                wal_ended_at = Some(id);
                 log_ended = true;
                 break;
             }
@@ -40836,7 +40977,12 @@ impl Db {
         // After the replay, whose refusals leave every file as found, and
         // before anything below cuts a file or removes one: every log file
         // listed, the ones past where the log ended included.
-        let log_short = wal_set_aside(dir, &wal_ids, &wal_behind)?;
+        let past_end: Vec<u64> = wal_ended_at
+            .into_iter()
+            .chain(wal_later.iter().copied())
+            .collect();
+        let mut log_short = wal_set_aside(dir, &wal_ids, &wal_behind, &past_end)?;
+        log_short.append(&mut runs_kept);
         let set_aside = log_short.iter().filter(|r| r.kept.is_some()).count() as u64;
         wal_ids.truncate(live_wal + 1);
         // The older files whose frames replay applied are loose, as a
@@ -66269,6 +66415,79 @@ mod wal_frames {
                 open(&path),
                 ["b"],
                 "{salt:?}: no write of the value's applied"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The copy an open keeps of a log it read short, failed at each of its
+    /// steps in turn (the second review's item 9): the log's read, the read
+    /// of a copy standing under the name, the temp name's create, its
+    /// rename, the directory's sync, and the sync of a copy found standing
+    /// with the same bytes, which an open killed between its rename and its
+    /// directory's sync may have left in the page cache alone. Each is
+    /// refused, in words, with the directory as found -- the temp name and
+    /// a renamed copy taken back -- and nothing cut, since the caller cuts
+    /// only once the copy stands.
+    #[test]
+    fn a_copy_that_fails_at_any_step_refuses_and_leaves_the_directory() {
+        let dir = std::env::temp_dir().join(format!("supdb-next-wal-aside-{}", std::process::id()));
+        let names = |d: &Path| {
+            let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(d)
+                .unwrap()
+                .map(|e| {
+                    let e = e.unwrap();
+                    (
+                        e.file_name().to_string_lossy().into_owned(),
+                        std::fs::read(e.path()).unwrap(),
+                    )
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        let bytes = b"SUPDBWL\x24 the log's bytes".to_vec();
+        for (step, standing) in [
+            (ASIDE_READ_LOG, false),
+            (ASIDE_READ_COPY, false),
+            (ASIDE_CREATE, false),
+            (ASIDE_RENAME, false),
+            (ASIDE_SYNC_DIR, false),
+            (ASIDE_SYNC_STANDING, true),
+        ] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("wal-00000007"), &bytes).unwrap();
+            if standing {
+                std::fs::write(dir.join("wal-00000007.aside"), &bytes).unwrap();
+            }
+            let found = names(&dir);
+            ASIDE_FAILS.with(|c| c.set(Some(step)));
+            let r = wal_set_aside(&dir, &[7], &[7], &[]);
+            ASIDE_FAILS.with(|c| c.set(None));
+            let e = r.expect_err(&format!(
+                "step {step}: the copy failed and the open went on"
+            ));
+            let words = e.to_string();
+            assert!(
+                words.contains("could not keep the bytes of wal-00000007")
+                    && words.contains("cut nothing")
+                    && words.contains(&format!("injected: step {step}")),
+                "step {step}: {words}"
+            );
+            assert_eq!(names(&dir), found, "step {step}: the directory as found");
+            let kept = wal_set_aside(&dir, &[7], &[7], &[]).unwrap();
+            assert_eq!(
+                kept,
+                [LogReadShort {
+                    file: "wal-00000007".into(),
+                    kept: Some("wal-00000007.aside".into())
+                }],
+                "step {step}: kept once nothing fails"
+            );
+            assert_eq!(
+                std::fs::read(dir.join("wal-00000007.aside")).unwrap(),
+                bytes
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
