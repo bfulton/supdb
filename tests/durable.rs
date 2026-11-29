@@ -6738,27 +6738,55 @@ fn ss_run_close_fails(tag: &str, by_flush: bool, inline: bool, strict: bool) {
     db.hold_seal_durable(true);
     let cause = "a test failed this seal's fsync";
     if by_flush {
+        // The seal's fsync is let go once its segment is published, and
+        // where the drain is answered early, once the flush has answered
+        // too: let go at the publish alone, the fsync could fail before
+        // the flush's last look for the segment work's error, and the
+        // flush answered the failure that the commit after it is to.
+        // Should an early flush not answer within the bound, the fsync is
+        // let go all the same and the case fails at the drain's count
+        // rather than hanging.
         let h = db.reader().unwrap();
+        let flushed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let answered = flushed.clone();
         let lifter = std::thread::spawn(move || {
             let t = std::time::Instant::now();
-            while h.levels() == (0, 0) {
-                assert!(
-                    t.elapsed() < std::time::Duration::from_secs(20),
-                    "the run's segment was never published"
-                );
+            let mut bounded = false;
+            while h.levels() == (0, 0)
+                || (!strict && !answered.load(std::sync::atomic::Ordering::Acquire))
+            {
+                if h.levels() == (0, 0) {
+                    assert!(
+                        t.elapsed() < std::time::Duration::from_secs(20),
+                        "the run's segment was never published"
+                    );
+                } else if t.elapsed() > std::time::Duration::from_secs(60) {
+                    bounded = true;
+                    break;
+                }
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             h.hold_seal_durable_from_handle(false);
+            bounded
         });
-        match db.flush() {
+        let r = db.flush();
+        flushed.store(true, std::sync::atomic::Ordering::Release);
+        match r {
             Ok(()) if !strict => {}
             Ok(()) => panic!("{tag}: the flush answered Ok over its seal's failure"),
-            Err(e) => assert!(
+            Err(e) if strict => assert!(
                 e.to_string().contains(cause),
                 "{tag}: the flush answers its seal's failure: {e}"
             ),
+            Err(e) => panic!(
+                "{tag}: the flush answered with its seal's fsync held, which fails only \
+                 after the flush has answered: {e}"
+            ),
         }
-        lifter.join().unwrap();
+        assert!(
+            !lifter.join().unwrap(),
+            "{tag}: the flush waited on the seal's held fsync"
+        );
         if !strict {
             assert_eq!(
                 db.seal_waits().drains_early,
