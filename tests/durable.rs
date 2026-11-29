@@ -7714,7 +7714,9 @@ fn sy_run(step: SyRun) {
         }
     }
     let ino = run_ino(&db, &d);
-    let upto = std::fs::metadata(d.join(run_tmp_name(&db, &d))).unwrap().len();
+    let upto = std::fs::metadata(d.join(run_tmp_name(&db, &d)))
+        .unwrap()
+        .len();
     assert!(
         upto >= 16 * 4096,
         "{tag}: premise: the run's records are on its file"
