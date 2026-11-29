@@ -23765,16 +23765,22 @@ fn compact_job(plan: MergePlan) -> Result<MergeOut> {
     // compiled for each (`MergeRest`): asked at each step of its walks,
     // it was a count and a test a key of every plain store's merge.
     //
+    //
     // The merge's own description of the directory is held here, before
-    // its first output is made, for the fsync that names them
-    // (`vault::HeldDir`), and lent to the walk: a local with a drop across
-    // the walk's loop cost the plain store's merge 44 instructions a key in
-    // code the loop compiled to around it, with nothing of it run.
+    // its first output is made, and the fsync that names the outputs made
+    // through it once the walk has returned them (`vault::HeldDir`): held
+    // in the walk's function, the description moved the code its loop
+    // compiled to, 44 instructions a key of the plain store's merge with a
+    // local and its drop there and 7 with it lent, none of it run
+    // (`scripts/cost.sh BASE merge`).
     let mut dir_held = vault::hold_dir(&plan.dir)?;
-    match vault::hold(&plan.dir) {
-        Some(held) => compact_run(plan, &held, &mut dir_held),
-        None => compact_run(plan, NoRest, &mut dir_held),
-    }
+    let counts = plan.counts.clone();
+    let out = match vault::hold(&plan.dir) {
+        Some(held) => compact_run(plan, &held),
+        None => compact_run(plan, NoRest),
+    }?;
+    merge_dir_sync(counts.as_deref(), &mut dir_held)?;
+    Ok(out)
 }
 
 /// A merge's fsync of the directory that names its outputs, through its
@@ -24592,11 +24598,7 @@ struct MergeOut {
     kept_keys: Vec<String>,
 }
 
-fn compact_run<R: MergeRest>(
-    plan: MergePlan,
-    rest: R,
-    dir_held: &mut vault::HeldDir,
-) -> Result<MergeOut> {
+fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
     let MergePlan {
         dir,
         inputs,
@@ -24892,7 +24894,8 @@ fn compact_run<R: MergeRest>(
     // its outputs replace its inputs: refused here, before they are named.
     vault::check(&dir)?;
     vault::persist(&dir, || Db::with_ords(&out.names))?;
-    merge_dir_sync(counts.as_deref(), dir_held)?;
+    // The directory's fsync that names the outputs is the caller's, after
+    // this returns (`compact_job`), outside the step timed here.
     steps.step("finish");
     if steps.on {
         let bytes: u64 = inputs
@@ -24995,17 +24998,16 @@ fn merge_open_inputs<R: MergeRest>(
 fn tier_run(plan: TierPlan) -> Result<Vec<String>> {
     // As `compact_job` holds the store's cache for a partition merge.
     let mut dir_held = vault::hold_dir(&plan.dir)?;
-    match vault::hold(&plan.dir) {
-        Some(held) => tier_walk(plan, &held, &mut dir_held),
-        None => tier_walk(plan, NoRest, &mut dir_held),
-    }
+    let counts = plan.counts.clone();
+    let out = match vault::hold(&plan.dir) {
+        Some(held) => tier_walk(plan, &held),
+        None => tier_walk(plan, NoRest),
+    }?;
+    merge_dir_sync(counts.as_deref(), &mut dir_held)?;
+    Ok(out)
 }
 
-fn tier_walk<R: MergeRest>(
-    plan: TierPlan,
-    rest: R,
-    dir_held: &mut vault::HeldDir,
-) -> Result<Vec<String>> {
+fn tier_walk<R: MergeRest>(plan: TierPlan, rest: R) -> Result<Vec<String>> {
     let TierPlan {
         dir,
         inputs,
@@ -25121,7 +25123,7 @@ fn tier_walk<R: MergeRest>(
     // read.
     vault::check(&dir)?;
     vault::persist(&dir, || Db::with_ords(&out))?;
-    merge_dir_sync(counts.as_deref(), dir_held)?;
+    // The directory's fsync that names it is the caller's (`tier_run`).
     Ok(out)
 }
 
