@@ -1452,8 +1452,10 @@ pub struct Options {
     /// turns into partitions -- a lone tombstone-free piece that fits one,
     /// or pieces that tile the space -- at once, since promotion rewrites
     /// nothing and is not the second pass the option defers, and the rest
-    /// by a merge started in the background, which the writer publishes
-    /// at its first commit after the merge finishes. Without it the
+    /// by a merge started in the background, which the segment work lands
+    /// once it finishes where it has a thread of its own
+    /// (`publish_in_background`), and the writer at its first commit after
+    /// it finishes where it has none. Without it the
     /// background never got there: before the first partitioning a merge
     /// waits for `l0_trigger` pieces, so a store of fewer seals stayed
     /// pieces for good, its every scan took the merge path, and the block
