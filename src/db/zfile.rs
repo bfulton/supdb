@@ -9034,7 +9034,8 @@ fn check_stride<I: Images, W: StrideWalked>(
     if len < ZTRAILER as u64 || !had(len - ZTRAILER as u64, ZTRAILER) {
         return Ok(refused);
     }
-    // SAFETY: the trailer, asked for above where the build's mapping asks.
+    // SAFETY: the trailer, asked for above where the build's mapping asks,
+    // and the build's own output (`AskedRange::span`'s last case).
     let Ok((trailer, layout)) = (unsafe { StrideBody::open(bytes) }) else {
         return Ok(refused);
     };
@@ -9042,7 +9043,7 @@ fn check_stride<I: Images, W: StrideWalked>(
     if !had(layout.res_off, res_bytes) {
         return Ok(refused);
     }
-    // SAFETY: the resident part, asked for above.
+    // SAFETY: the resident part, asked for above, of the build's own output.
     let Ok(body) = (unsafe { StrideBody::with_row(bytes, trailer, layout) }) else {
         return Ok(refused);
     };
@@ -9082,14 +9083,17 @@ fn check_stride<I: Images, W: StrideWalked>(
             let i = p as usize;
             if !verified[i] {
                 // SAFETY: page `p`, asked for by `had` first where the
-                // build's mapping asks.
+                // build's mapping asks, and the build's own output, which
+                // nothing gives back before its envelope (`AskedRange::span`'s
+                // last case): the rests above give none of it back.
                 verified[i] =
                     had(u64::from(p) * ZPAGE as u64, ZPAGE) && unsafe { body.page_ok(bytes, p) };
             }
             PageOk::from(verified[i])
         };
         // SAFETY: the file the body was opened over, and `good` answers ok
-        // only for a page `had` asked for.
+        // only for a page `had` asked for, which the build's output keeps
+        // across the rests (`AskedRange::span`'s last case).
         if unsafe { body.values_at(bytes, rank, &mut good) } != StrideAt::Value(value) {
             return Ok(refused);
         }
