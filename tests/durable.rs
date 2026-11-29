@@ -9985,7 +9985,16 @@ fn a_run_below_the_slots_ids_is_not_lost_when_the_newest_slot_is_damaged() {
 /// leaves: the slot the drain left owed its fdatasync synced before the
 /// merge starts, so the slot before the merge's landing names the run's
 /// piece, and the merge's landing retires its temp name.
-fn oo_merged_run(tag: &str) -> (PathBuf, Options, Vec<u8>, BTreeMap<Vec<u8>, Vec<Vec<u8>>>) {
+/// What `oo_merged_run` leaves: the closed store's copy, its options, the
+/// bytes of the slot it was born with, and every key it acknowledged.
+struct OoMerged {
+    c: PathBuf,
+    opts: Options,
+    birth: Vec<u8>,
+    model: BTreeMap<Vec<u8>, Vec<Vec<u8>>>,
+}
+
+fn oo_merged_run(tag: &str) -> OoMerged {
     let d = dir(&format!("oo-merge-run-{tag}"));
     let c = dir(&format!("oo-merge-run-{tag}-kill"));
     let opts = Options {
@@ -10014,7 +10023,12 @@ fn oo_merged_run(tag: &str) -> (PathBuf, Options, Vec<u8>, BTreeMap<Vec<u8>, Vec
                 .all(|n| SegmentWriter::merge_end_of(&c.join(n)).unwrap().is_some()),
         "premise: every segment is a merge's output: {segs:?}"
     );
-    (c, opts, birth, model)
+    OoMerged {
+        c,
+        opts,
+        birth,
+        model,
+    }
 }
 
 /// The sequence each merge's output in `d` says it covers, by name.
@@ -10042,7 +10056,7 @@ fn oo_merge_ends(d: &Path) -> Vec<(String, u64)> {
 /// removed, and the open refuses by that name.
 #[test]
 fn a_merge_over_a_run_starts_only_once_a_slot_on_the_device_names_the_run() {
-    let (c, opts, _, model) = oo_merged_run("named");
+    let OoMerged { c, opts, model, .. } = oo_merged_run("named");
     let [newest, older] = oo_by_age(&c);
     let (covered, names) = oo_names(&std::fs::read(&older).unwrap());
     let ends = oo_merge_ends(&c);
@@ -10268,7 +10282,12 @@ fn an_open_finds_no_merge_past_its_slot_beside_a_pending_name() {
 /// seal's are, and the open answers over a store without the run.
 #[test]
 fn a_merge_output_past_the_slot_is_held_by_its_last_key() {
-    let (c, opts, birth, model) = oo_merged_run("past");
+    let OoMerged {
+        c,
+        opts,
+        birth,
+        model,
+    } = oo_merged_run("past");
     let [newest, older] = oo_by_age(&c);
     std::fs::write(&older, &birth).unwrap();
     let (covered, _) = oo_names(&birth);
