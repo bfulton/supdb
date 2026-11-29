@@ -395,6 +395,12 @@ pub trait Engine {
         Vec::new()
     }
 
+    /// PROBE: writes lent to the engine's upkeep thread and not yet filed,
+    /// by its last report, read without taking anything back from it.
+    fn trail(&self) -> Option<u64> {
+        None
+    }
+
     /// What the engine holds in memory, by owner and by capacity: the
     /// bytes behind each structure that a bound on the process is spent
     /// in, which `counters` cannot say since it counts what the structures
@@ -15316,6 +15322,9 @@ impl Engine for Supdb {
     fn range(&mut self, from: &[u8], n: usize) -> Res<usize> {
         let db = self.db.as_ref().ok_or("db closed")?;
         supdb_range(db, from, n)
+    }
+    fn trail(&self) -> Option<u64> {
+        self.db.as_ref().map(|db| db.upkeep_behind_writes())
     }
     fn counters(&self) -> Vec<(&'static str, f64)> {
         let Some(db) = self.db.as_ref() else {
