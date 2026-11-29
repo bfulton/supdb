@@ -499,7 +499,7 @@ Sites 29, sound 27, early 2, fixed 2 (and all 29 on the one helper):
 | 11307 | `a_form_file_built_ahead_in_the_coding_the_pick_refuses_is_built_again` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
 | 11427 | `an_attach_of_form_files_built_ahead_is_bought_on_the_prediction` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
 | 11527 | `a_buy_before_the_crossing_makes_the_crossing` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
-| 11644 | `the_reading_at_the_crossing_comes_from_the_files_on_disk` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
+| 11644 | `the_reading_at_the_crossing_comes_from_the_files_on_disk` | sound: after a close and an open, whose counts begin at the open, and nothing retired after it |
 | 12341 | `the_controller_serves_the_hottest_partition_raw_within_the_budget` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
 | 12609 | `scans_after_a_quiet_stretch_have_the_cold_form_files_asked_for` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
 | 13143 | `a_rewarm_due_beside_a_merge_in_flight_waits_for_its_landing` | sound: the first install after the fixture's load, nothing attached before it to retire or release |
