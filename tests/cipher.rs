@@ -338,6 +338,54 @@ fn a_store_under_a_cipher_opens_under_no_other() {
     holds(&Db::open(&plain, small()).unwrap(), n);
 }
 
+/// A sealed manifest slot of a layout past this release's, its version
+/// byte moved (`SUPDBMAE` and the byte), is a newer release's and is
+/// refused as one, in words, with the directory as found, in either slot:
+/// taken for a torn write, as it was, the slot beside it -- the state
+/// before that release's publish -- opened as the store, a misread.
+#[test]
+fn a_sealed_manifest_of_a_newer_layout_is_refused_and_not_taken_for_torn() {
+    let n = 2_000;
+    let dir = scratch("sealed-slot-newer");
+    {
+        let mut db = Db::create(&dir, under(1)).unwrap();
+        fill(&mut db, n);
+    }
+    let slots: Vec<String> = dir_names(&dir)
+        .into_iter()
+        .filter(|name| {
+            std::fs::read(dir.join(name))
+                .unwrap()
+                .starts_with(b"SUPDBMAE\x01")
+        })
+        .collect();
+    assert_eq!(slots.len(), 2, "premise: two sealed slots, {slots:?}");
+    let found = snapshot(&dir);
+    for slot in &slots {
+        let mut bytes = std::fs::read(dir.join(slot)).unwrap();
+        bytes[8] = 2;
+        std::fs::write(dir.join(slot), &bytes).unwrap();
+        let newer = snapshot(&dir);
+        let e = Db::open(&dir, under(1))
+            .err()
+            .unwrap_or_else(|| panic!("{slot}: opened"));
+        assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{slot}: {e}");
+        assert!(
+            e.to_string().contains(
+                "sealed manifest version 2 is a newer release's; this release reads up to 1"
+            ),
+            "{slot}: in words: {e}"
+        );
+        assert_eq!(
+            snapshot(&dir),
+            newer,
+            "{slot}: a refused open changed the directory"
+        );
+        restore(&dir, &found);
+    }
+    holds(&Db::open(&dir, under(1)).unwrap(), n);
+}
+
 /// The evictor of a store's cache ends with the store, at its close and
 /// at a test's crash (`Db::crash`), as a dead process's does. Left running
 /// at a crash, each crashed store's evictor read the room every twenty

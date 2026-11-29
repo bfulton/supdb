@@ -2476,6 +2476,25 @@ impl Vault {
     /// one: a slot torn, changed, or sealed under another store's key.
     pub(crate) fn open_manifest(&self, slot: &[u8]) -> Result<(Vec<u8>, Vec<FileKey>)> {
         if slot.len() < SLOT_HEAD || &slot[..SLOT_MAGIC.len()] != SLOT_MAGIC {
+            // A sealed slot of a later layout, its version byte past this
+            // one's, is a newer release's and not a torn write: refused
+            // as one, as a plain slot's is (`manifest_parse`), so the
+            // slot beside it, the state before that release's publish,
+            // is not taken for the store.
+            let head = &SLOT_MAGIC[..SLOT_MAGIC.len() - 1];
+            if slot.len() >= SLOT_MAGIC.len()
+                && &slot[..head.len()] == head
+                && slot[head.len()] > SLOT_MAGIC[head.len()]
+            {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    format!(
+                        "sealed manifest version {} is a newer release's; this release reads up to {}",
+                        slot[head.len()],
+                        SLOT_MAGIC[head.len()]
+                    ),
+                ));
+            }
             return Err(refused("manifest magic is wrong"));
         }
         let seq = u64::from_le_bytes(slot[9..17].try_into().unwrap());
