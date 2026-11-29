@@ -4951,10 +4951,25 @@ fn a_recycled_log(tag: &str, sync: SyncPolicy) {
         i += 1;
         assert!(i < 100_000, "{tag}: the log never rotated");
     }
-    let start = i;
-    for _ in 0..20 {
+    // On until the live file is a recycled one with its last life's bytes
+    // behind twenty commits of its own: when a retired file is a spare
+    // turns on the segment work's landings.
+    let made = d.with_extension("made");
+    let mut start = i;
+    loop {
         put_commit(&mut db, &format!("r{i:07}"), &"x".repeat(200)).unwrap();
         i += 1;
+        let (live, _, written) = db.wal_durable();
+        if written <= WAL_HEAD + 300 {
+            start = i;
+        }
+        let file = std::fs::read(made.join(live.file_name().unwrap())).unwrap_or_default();
+        let stale =
+            file.len() as u64 > written + 4096 && file[written as usize..].iter().any(|&b| b != 0);
+        if i - start >= 20 && stale {
+            break;
+        }
+        assert!(i < 200_000, "{tag}: the live file never was a recycled one");
     }
     let wal = live_wal_name(&db);
     let (_, _, written) = db.wal_durable();
