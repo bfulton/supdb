@@ -952,7 +952,16 @@ fn a_store_whose_read_met_a_changed_byte_answers_every_operation_after_it() {
     let mut found = None;
     'walk: for (name, bytes) in &pristine {
         let stride = (bytes.len() / 24).max(1);
-        for at in (0..bytes.len()).step_by(stride) {
+        let mut ats: Vec<usize> = (0..bytes.len()).step_by(stride).collect();
+        if name == "store.one" {
+            // The data file of a store kept in one: its envelopes behind a
+            // head of a megabyte, walked at steps of their own, as the
+            // tamper walk above walks them.
+            let head = 1usize << 20;
+            let fine = (bytes.len().saturating_sub(head) / 120).max(1);
+            ats.extend((head..bytes.len()).step_by(fine));
+        }
+        for at in ats {
             restore(&dir, &pristine);
             let mut bad = bytes.clone();
             bad[at] ^= 1;
