@@ -242,3 +242,14 @@ raises.txt's lines, `write_envelope_at` bound to its file with the
 guarantees pass's poison check, and `LogCipher` holding both the chained
 wrap and the cache whose failure `seal_into` answers). The wall's
 measured counts are its listed ones on the merged tree.
+
+On the merged head `bdf1e7e4`, one run of the gate, each group on its own
+under a TMPDIR of its own, each by its own last line: build, test,
+stride, onefile, lint, wasm (10,843 checks), bench, lists and enc, all
+passed. The run before it was red in test by
+`tests/durable.rs` `a_failed_seal_drops_no_held_batch_it_would_have_covered`,
+a store in the clear under the held log, which fails 2 of 20 runs alone
+on the coordination branch at `6f276d70` too: not this pass's, and the
+coordinator's to place. The fuzz past the ranges,
+`sh release/findings/hostile-input/fuzz-long.sh MODE 24 1024 50 3`:
+`cipher` 20 blocks ok, 57,518 chunks decrypted; `onefile` 20 blocks ok.
