@@ -284,14 +284,14 @@ fn get_uvarint(buf: &[u8], p: &mut usize) -> Option<u64> {
 /// second however they are issued -- sharding cannot scale past 1.6x --
 /// so on a barrier-bound device the lever is fewer barriers per record.
 ///
-/// Frames an open replays count as unsynced under either policy, since a
+/// Frames an open replays count as unsynced under every policy, since a
 /// process kill leaves them in the page cache alone: the next sync the
 /// policy makes of the log, a `sync`, a `flush`, the durable landing of
 /// the seal they go to, or the first sync the policy makes of an ordered
 /// run's file, which syncs the log first, makes them durable.
 ///
-/// Under either policy a write of the log the device refuses fails the
-/// commit that made it, and the batch stays staged: the next commit writes
+/// Under `Always` and `EveryN` a write of the log the device refuses
+/// fails the commit that made it, and the batch stays staged: the next commit writes
 /// it again with its own, from that commit on both are visible together,
 /// and they reach the device together, as durable as that commit's policy
 /// makes it -- synced by it under `Always`, by the next sync `EveryN`
@@ -419,6 +419,29 @@ pub enum SyncPolicy {
     /// end writes its log to no file at all. A run of ordered ingest
     /// writes each commit to its own file as it does under `EveryN`,
     /// unsynced, and stands or falls with the frames before it.
+    ///
+    /// Its failures are the other policies' wherever the log is written.
+    /// A write of the held batches the device refuses is put back: every
+    /// batch held before it stays held, and the next write of the log
+    /// writes them again. At the cap, the commit that crossed it answers
+    /// the error and its own batch is not held: it stays staged, seen by
+    /// no handle, and the next commit closes it with its own as one batch,
+    /// visible and held from that commit on, as a failed commit's batch is
+    /// under `Always`; a store dropped before that commit takes it with
+    /// it. At a `sync` the sync answers the error and has promised
+    /// nothing; the next `sync` writes the batches again and promises
+    /// them. At a rotation the log stays on the file the batches committed
+    /// under, and the next commit, `sync` or `flush` answers the error. A
+    /// failed fdatasync of the log at a `sync`, after the held batches were
+    /// written, is kept as under the other policies: every commit, `sync`
+    /// and `flush` after it answers it until the store is reopened, and the
+    /// open finds a prefix of what a `sync` acknowledged and whatever the
+    /// device kept of the rest; so is a failed write whose bytes cannot be
+    /// cut back off the log. A seal that fails drops no held batch: only a
+    /// manifest on the device covers one, and none names the failed seal's
+    /// segments, so its batches stay held for a `sync` to write and to
+    /// promise, which it does whatever the seal's failure, as a `sync`
+    /// answers nothing of it.
     Explicit,
 }
 
@@ -5538,11 +5561,20 @@ impl Wal {
     /// (`SyncPolicy::Explicit`), its end noted so that a batch a manifest
     /// on the device comes to cover is dropped unwritten (`drop_covered`),
     /// and the held batches written out once they pass the cap (`spill`).
+    ///
+    /// A spill at the cap that fails leaves the batches held before this
+    /// one held, as a failed spill leaves them, and this one staged again,
+    /// its commit frame taken back as `put_back` takes it under the other
+    /// policies: the commit answers the error, its batch is in no mark a
+    /// drop or a spill would write, and the next commit closes it with its
+    /// own as one batch.
     fn write(&mut self) -> Result<()> {
         let Some(cap) = self.hold else {
             return self.put_out(0);
         };
-        if self.staged() {
+        let before = self.batch_at;
+        let took = self.staged();
+        if took {
             self.batch_at = self.pending.len();
             self.touched = self.touched.max(self.batch_at);
             self.marks.push_back((self.seq, self.batch_at));
@@ -5550,9 +5582,29 @@ impl Wal {
         // The cap is of the buffer, the dropped batches left in it among
         // them: what the process holds for its log.
         if self.batch_at > cap {
-            self.spill()?;
+            if let Err(e) = self.spill() {
+                if took {
+                    self.marks.pop_back();
+                    self.batch_at = before;
+                    self.unframe_commit();
+                }
+                return Err(e);
+            }
         }
         Ok(())
+    }
+
+    /// The commit frame `mark_commit` closed the pending batch with, taken
+    /// back off it, and its sequence number with it: the batch staged
+    /// again, for the next commit's frame to close with its own.
+    fn unframe_commit(&mut self) {
+        // Every write follows a `mark_commit`, so what is pending ends in
+        // the commit frame: header, sequence, kind and the batch's CRC.
+        const COMMIT_FRAME: usize = FRAME_HEADER + 8 + 1 + 4;
+        let at = self.pending.len() - COMMIT_FRAME;
+        debug_assert_eq!(self.pending[at + FRAME_HEADER + 8], WAL_COMMIT);
+        self.pending.truncate(at);
+        self.seq -= 1;
     }
 
     /// The batches the log holds written to its file, unsynced, in the
@@ -5724,14 +5776,8 @@ impl Wal {
     #[cold]
     #[inline(never)]
     fn put_back(&mut self, e: std::io::Error) -> std::io::Error {
-        // Every write follows a `mark_commit`, so what is pending ends in
-        // the commit frame: header, sequence, kind and the batch's CRC.
-        const COMMIT_FRAME: usize = FRAME_HEADER + 8 + 1 + 4;
         if self.hold.is_none() {
-            let at = self.pending.len() - COMMIT_FRAME;
-            debug_assert_eq!(self.pending[at + FRAME_HEADER + 8], WAL_COMMIT);
-            self.pending.truncate(at);
-            self.seq -= 1;
+            self.unframe_commit();
         }
         let cut = if std::mem::take(&mut self.fail_cut) {
             Err(std::io::Error::other("injected: the log's cut back failed"))
@@ -37630,7 +37676,9 @@ impl Db {
         // refuse a batch of this one's, and its header is to say what
         // this file was left with (`SyncPolicy::Explicit`).
         self.log_trim();
-        self.wal.spill()?;
+        if let Err(e) = self.wal.spill() {
+            return Err(self.wal_write_failed(e));
+        }
         let unsynced = self.log_unsynced();
         let loose = unsynced || after_run;
         let kind = if after_run {
@@ -37745,11 +37793,19 @@ impl Db {
             self.loose_wals.remove(0);
         }
         self.wal.chain(&mut self.wal_trace)?;
-        // With what the log holds (`Wal::sync`, `SyncPolicy::Explicit`),
-        // less what a durable segment covers, which the commit every
-        // caller has just made dropped (`log_commit`).
+        // What the log holds written first (`SyncPolicy::Explicit`), less
+        // what a durable segment covers, which the commit every caller has
+        // just made dropped (`log_commit`): a write that fails is put back,
+        // every batch held as it was, and is this call's answer and the
+        // next sync's to make again, as a failed write of the log is under
+        // the other policies; only one that cannot be put back is kept.
+        if let Err(e) = self.wal.spill() {
+            return Err(self.wal_write_failed(e));
+        }
         let r = if self.fail_log_sync & FAIL_SYNC_LIVE != 0 {
             self.fail_log_sync &= !FAIL_SYNC_LIVE;
+            // What a failed fdatasync leaves: the frames written, the held
+            // ones just now among them, and not on the device.
             self.wal.lose_unsynced()?;
             Err(std::io::Error::new(
                 std::io::ErrorKind::StorageFull,

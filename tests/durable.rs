@@ -1539,6 +1539,421 @@ fn a_failed_log_sync_is_kept_until_the_store_is_reopened() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+// The held log's failures (`SyncPolicy::Explicit`): the seams above, at
+// the writes and the sync a log that holds its commits makes -- a `sync`,
+// the cap, a rotation -- and a seal that fails with batches held.
+
+/// A store whose log holds its commits, under a cap a commit of one
+/// `HELD_VALUE` stays under and a commit of two crosses.
+fn held_opts() -> Options {
+    Options {
+        sync: SyncPolicy::Explicit,
+        wal_hold_bytes: 1000,
+        ..Options::default()
+    }
+}
+
+fn held_value(k: &str) -> String {
+    format!("{k}-{}", "h".repeat(600))
+}
+
+fn held_commit(db: &mut Db, k: &str) -> std::io::Result<()> {
+    put_commit(db, k, &held_value(k))
+}
+
+fn held_reads(db: &Reader, k: &str, what: &str) {
+    reads(db, k, &held_value(k), what);
+}
+
+/// An answer that is an error and not the kept one: a write put back,
+/// which the next write of the log makes again.
+fn put_back(r: std::io::Result<()>, what: &str) {
+    match r {
+        Ok(()) => panic!("{what}: answered Ok over the injected write failure"),
+        Err(e) => assert!(
+            !e.to_string().contains(KEPT),
+            "{what}: a write that was put back is kept: {e}"
+        ),
+    }
+}
+
+/// The commit whose batch crosses the cap, and whose spill of every held
+/// batch fails after `after` bytes: it answers the error, the batch held
+/// before it stays held, and its own batch is staged again, seen by no
+/// handle and in no held mark. With `then`, a commit after it closes the
+/// failed batch with its own and both are visible, written and, after a
+/// `sync`, on a copy of the files; without, the store is dropped, which
+/// writes what it holds, and the open finds the batch held before and not
+/// the one whose commit failed.
+fn a_failed_spill_at_the_cap(tag: &str, after: usize, then: bool) {
+    let d = dir(&format!("dur-held-cap-{tag}"));
+    let crash = dir(&format!("dur-held-cap-{tag}-crash"));
+    let opts = held_opts();
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    held_commit(&mut db, "k0").unwrap();
+    let h0 = db.wal_held();
+    assert!(h0.held > 0 && h0.spills == 0, "{tag}: k0 is held: {h0:?}");
+    db.fail_next_wal_write(after);
+    put_back(
+        held_commit(&mut db, "k1"),
+        &format!("{tag}: the commit at the cap"),
+    );
+    let h1 = db.wal_held();
+    assert_eq!(
+        (h1.held, h1.spills),
+        (h0.held, 0),
+        "{tag}: the batch held before stays held, and the failed one is not: {h1:?}"
+    );
+    let h = db.reader().unwrap();
+    assert!(
+        read_vec(&h, b"k1").is_empty(),
+        "{tag}: a batch whose commit failed is not visible to a handle"
+    );
+    held_reads(&h, "k0", &format!("{tag}: committed before"));
+    if then {
+        held_commit(&mut db, "k2").unwrap();
+        assert_eq!(db.wal_held().spills, 1, "{tag}: the next commit spilled");
+        for (r, what) in [(&*db, "the writer"), (&h, "a handle")] {
+            for k in ["k0", "k1", "k2"] {
+                held_reads(r, k, &format!("{tag}, live through {what}"));
+            }
+        }
+        drop(h);
+        db.sync().unwrap();
+        copy_live(&db, &d, &crash);
+        drop(db);
+        let db = Db::open(&crash, opts).unwrap();
+        for k in ["k0", "k1", "k2"] {
+            held_reads(&db, k, &format!("{tag}: synced after the failure"));
+        }
+        drop(db);
+    } else {
+        drop(h);
+        drop(db);
+        let db = Db::open(&d, opts).unwrap();
+        held_reads(&db, "k0", &format!("{tag}: held, and written by the drop"));
+        assert!(
+            read_vec(&db, b"k1").is_empty(),
+            "{tag}: the batch whose commit failed, committed by nothing after, is in the log"
+        );
+        drop(db);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&crash);
+}
+
+#[test]
+fn a_held_commit_whose_spill_at_the_cap_fails_is_staged_again() {
+    for after in [0usize, 5, 700] {
+        a_failed_spill_at_the_cap(&format!("then-{after}"), after, true);
+        a_failed_spill_at_the_cap(&format!("dropped-{after}"), after, false);
+    }
+}
+
+/// A `sync` whose write of the held batches fails after `after` bytes
+/// answers the error and promises nothing; the batches stay held, the
+/// commits after it are answered, and the next `sync` writes them and
+/// promises every commit before it. A copy taken between the two is a
+/// prefix of the commits.
+#[test]
+fn a_sync_whose_write_of_the_held_log_fails_is_answered_and_made_by_the_next() {
+    for after in [0usize, 5, 700] {
+        let tag = format!("sync-{after}");
+        let d = dir(&format!("dur-held-{tag}"));
+        let crash = dir(&format!("dur-held-{tag}-crash"));
+        let opts = Options {
+            wal_hold_bytes: 64 << 10,
+            ..held_opts()
+        };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        held_commit(&mut db, "k0").unwrap();
+        held_commit(&mut db, "k1").unwrap();
+        let held = db.wal_held().held;
+        db.fail_next_wal_write(after);
+        put_back(db.sync(), &format!("{tag}: the sync"));
+        assert_eq!(db.wal_held().held, held, "{tag}: every batch still held");
+        held_commit(&mut db, "k2").unwrap();
+        held_reads(&db, "k1", &tag);
+        copy_live(&db, &d, &crash);
+        {
+            let db = Db::open(&crash, opts.clone()).unwrap();
+            let got: Vec<bool> = ["k0", "k1", "k2"]
+                .iter()
+                .map(|k| !read_vec(&db, k.as_bytes()).is_empty())
+                .collect();
+            assert!(
+                got.windows(2).all(|w| w[0] || !w[1]),
+                "{tag}: the copy after a failed sync is a prefix: {got:?}"
+            );
+        }
+        db.sync().unwrap();
+        assert_eq!(db.wal_held().held, 0, "{tag}: the sync wrote what was held");
+        copy_live(&db, &d, &crash);
+        held_commit(&mut db, "k3").expect("a commit after the sync");
+        drop(db);
+        let db = Db::open(&crash, opts).unwrap();
+        for k in ["k0", "k1", "k2"] {
+            held_reads(&db, k, &format!("{tag}: promised by the second sync"));
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&crash);
+    }
+}
+
+/// A write of the held batches whose bytes cannot be cut back off the log,
+/// at a `sync`, at the cap and at a rotation: kept, and answered by every
+/// commit, `sync` and `flush` after it until the store is reopened, which
+/// opens at what its log holds.
+#[test]
+fn a_held_write_that_cannot_be_put_back_is_kept() {
+    for at in ["sync", "cap", "rotation"] {
+        let d = dir(&format!("dur-held-stray-{at}"));
+        let opts = if at == "rotation" {
+            held_rotating()
+        } else {
+            held_opts()
+        };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        held_commit(&mut db, "k0").unwrap();
+        db.sync().unwrap();
+        if at == "rotation" {
+            fill_past_rotation(&mut db);
+        } else {
+            held_commit(&mut db, "k1").unwrap();
+        }
+        db.fail_next_wal_write(5);
+        db.fail_next_wal_cut();
+        match at {
+            "sync" => kept(db.sync(), "the sync whose write could not be put back"),
+            "cap" => kept(
+                held_commit(&mut db, "k2"),
+                "the commit whose spill could not be put back",
+            ),
+            _ => {
+                // The rotation is after the commit's batch is held: the
+                // next call answers it.
+                held_commit(&mut db, "k2").unwrap();
+                assert_eq!(db.seal_waits().wal_rotations, 0, "the rotation failed");
+                kept(held_commit(&mut db, "k3"), "the call after the rotation");
+            }
+        }
+        kept(held_commit(&mut db, "k4"), &format!("{at}: a commit after"));
+        kept(db.sync(), &format!("{at}: a sync after"));
+        kept(db.flush(), &format!("{at}: a flush after"));
+        held_reads(&db, "k0", &format!("{at}: reads go on"));
+        kept(db.close(), &format!("{at}: the close"));
+        let db = Db::open(&d, opts).unwrap();
+        held_reads(&db, "k0", &format!("{at}: reopened, synced before"));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A store whose log holds its commits and rotates by size, at a size the
+/// held batches reach before the memtable seals.
+fn held_rotating() -> Options {
+    Options {
+        sync: SyncPolicy::Explicit,
+        seal_rotates_wal: false,
+        seal_bytes: 64 << 10,
+        seal_max_pct: 0,
+        ..Options::default()
+    }
+}
+
+/// The log's file written past `seal_bytes` by a `sync` of what it held,
+/// which rotates nothing: the next commit's batch is held, and the
+/// rotation after it spills the batch to the file it committed under.
+fn fill_past_rotation(db: &mut Db) {
+    let val = "x".repeat(100);
+    let mut i = 0u32;
+    while db.wal_durable().2 < 64 << 10 {
+        put_commit(db, &format!("b{i:07}"), &val).unwrap();
+        i += 1;
+        if i.is_multiple_of(64) {
+            db.sync().unwrap();
+        }
+        assert!(i < 10_000, "the log never reached its size");
+    }
+    assert_eq!(db.seal_waits().wal_rotations, 0, "rotated by a sync");
+    assert_eq!(db.wal_held().held, 0, "the sync wrote what was held");
+}
+
+/// The rotation's spill of the held batches fails, put back: the log stays
+/// on the file the batches committed under, the next call answers the
+/// failure, and the rotation after it writes them there; a `sync` then
+/// promises every commit acknowledged, on both files.
+#[test]
+fn a_held_rotation_whose_write_fails_stays_on_its_file_and_is_answered_by_the_next_call() {
+    let d = dir("dur-held-rot");
+    let crash = dir("dur-held-rot-crash");
+    let opts = held_rotating();
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    fill_past_rotation(&mut db);
+    let live = db.wal_durable().0;
+    db.fail_next_wal_write(5);
+    held_commit(&mut db, "r0").expect("the commit before the rotation holds its batch");
+    assert_eq!(db.seal_waits().wal_rotations, 0, "the rotation failed");
+    assert_eq!(
+        db.wal_durable().0,
+        live,
+        "on the file the batch committed under"
+    );
+    assert!(db.wal_held().held > 0, "r0 is still held");
+    put_back(
+        held_commit(&mut db, "r1"),
+        "the call after the failed rotation",
+    );
+    held_commit(&mut db, "r2").unwrap();
+    assert_eq!(db.seal_waits().wal_rotations, 1, "the rotation made again");
+    for k in ["r0", "r1", "r2"] {
+        held_reads(&db, k, "live");
+    }
+    db.sync().unwrap();
+    copy_live(&db, &d, &crash);
+    drop(db);
+    let db = Db::open(&crash, opts).unwrap();
+    for k in ["r0", "r1", "r2"] {
+        held_reads(&db, k, "synced across the rotation");
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&crash);
+}
+
+/// A failed fdatasync of the held log at a `sync`, after the sync wrote
+/// what was held: kept, and every commit, `sync`, `flush`, transaction and
+/// seal after it answers it, of its kind, while reads go on; the close
+/// answers it; and the store reopens at what a `sync` promised before the
+/// failure, the frames the failure lost gone, and commits again.
+#[test]
+fn a_failed_sync_of_the_held_log_is_kept_until_the_store_is_reopened() {
+    let d = dir("dur-held-synckept");
+    let opts = Options {
+        wal_hold_bytes: 64 << 10,
+        ..held_opts()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    held_commit(&mut db, "a").unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    held_commit(&mut db, "b").unwrap();
+    db.sync().unwrap();
+    held_commit(&mut db, "c").unwrap();
+    held_commit(&mut db, "d").unwrap();
+    assert!(db.wal_held().held > 0, "the premise: c and d are held");
+    db.fail_next_wal_sync();
+    let full = std::io::ErrorKind::StorageFull;
+    kept_as(db.sync(), full, "the sync whose fdatasync failed");
+    assert_eq!(
+        db.wal_held().held,
+        0,
+        "the failed sync wrote what was held before its fdatasync"
+    );
+    kept_as(held_commit(&mut db, "e"), full, "a commit after");
+    kept_as(db.commit(), full, "a commit of nothing after");
+    kept_as(db.sync(), full, "a sync after");
+    kept_as(db.flush(), full, "a flush after");
+    let mut t = db.begin();
+    t.append(b"f", b"F");
+    kept_as(t.commit(), full, "a transaction after");
+    kept_as(db.seal(), full, "a seal after");
+    for k in ["a", "b", "c", "d"] {
+        held_reads(&db, k, "reads go on");
+    }
+    kept(db.close(), "the close");
+    let mut db = Db::open(&d, opts).unwrap();
+    held_reads(&db, "a", "reopened: flushed");
+    held_reads(&db, "b", "reopened: synced before the failure");
+    for k in ["c", "d", "e"] {
+        assert!(
+            read_vec(&db, k.as_bytes()).is_empty(),
+            "reopened: {k}, which the failed sync lost"
+        );
+    }
+    held_commit(&mut db, "g").expect("a reopened store commits again");
+    db.sync().expect("and syncs");
+    held_reads(&db, "g", "reopened");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A seal whose data fsync fails after its publish, with batches held: its
+/// publish covers their records in the live state, but no manifest on the
+/// device names its segments, so it drops none of the batches it would
+/// have covered, however many commits look at the log meanwhile. A `sync`
+/// answers nothing of the failure and writes and promises them, and a
+/// power cut that then takes the seal's segment whole leaves every commit
+/// in the log.
+#[test]
+fn a_failed_seal_drops_no_held_batch_it_would_have_covered() {
+    let d = dir("dur-held-seal");
+    let crash = dir("dur-held-seal-crash");
+    let opts = Options {
+        wal_hold_bytes: 64 << 10,
+        ..held_opts()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let before = seg_names(&d);
+    // Written high to low, so the seal is the memtable's and the log
+    // holds the writes, not a direct run's.
+    let keys: Vec<String> = (0..20u32).rev().map(key).collect();
+    for k in &keys {
+        held_commit(&mut db, k).unwrap();
+    }
+    db.hold_seal_durable(true);
+    db.seal().unwrap();
+    wait_for("the seal's publish", || db.levels().1 == 1);
+    let piece = seg_names(&d)
+        .into_iter()
+        .find(|n| !before.contains(n))
+        .expect("the seal's piece");
+    // Commits beside the held seal: each looks at what the log may drop.
+    let after: Vec<String> = (100..110u32).map(key).collect();
+    for k in &after {
+        held_commit(&mut db, k).unwrap();
+    }
+    let held = db.wal_held();
+    assert!(held.held > 0 && held.dropped == 0, "the premise: {held:?}");
+    db.fail_next_seal_sync();
+    db.hold_seal_durable(false);
+    wait_for("the seal's end", || !db.in_flight().0);
+    assert!(
+        !db.seal_sync_fault_pending(),
+        "the seal's fsync was failed; the case was reached"
+    );
+    // The first commit after a failure the segment work met on its own
+    // answers it, its batch given to the log first (`SyncPolicy`).
+    assert!(
+        held_commit(&mut db, "z").is_err(),
+        "the commit after answers the seal's failure"
+    );
+    let h = db.wal_held();
+    assert_eq!(h.dropped, 0, "the failed seal dropped held batches: {h:?}");
+    assert!(db.flush().is_err(), "the flush answers the seal's failure");
+    db.sync()
+        .expect("a sync answers nothing of a seal's failure");
+    assert_eq!(db.wal_held().held, 0, "the sync wrote what was held");
+    copy_live(&db, &d, &crash);
+    drop(db);
+    // The power cut: the piece's data, which no fsync that succeeded
+    // covered, is lost whole.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(crash.join(&piece))
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+    let db = Db::open(&crash, opts).unwrap();
+    for k in keys.iter().chain(&after).chain([&"z".to_string()]) {
+        held_reads(&db, k, "held behind the failed seal, then synced");
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&crash);
+}
+
 /// A buffered store whose log has rotated by size with frames no sync had
 /// covered: a loose file, synced by the first sync after it, behind the
 /// directory fsync the new file's name is owed.
