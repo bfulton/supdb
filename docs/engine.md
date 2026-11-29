@@ -1909,6 +1909,48 @@ itself is the merge it was: the base's engine and this one alternated
 in the second sitting, four processes each, read its first pass at 34
 to 39 and 25 to 38 thousand.
 
+Those passes ran with the writers dropped. A handle alive and idle held
+the table shared for its life until a handle counted as writing by whether
+it had written (`Shared::handle_writes`): with the writers kept alive and
+idle through the passes, scanning through a reader of the arm's on a
+thread of its own (`SHARE_LEFT_KEEP=1 share_left
+supdb-heldnoframes,supdb-heldnoshare SIZE 2 2 6`, the probe at `bb00d3c`
+built over the engine before, at `6c0b961`, and over the engine at
+`bb00d3c`, the two alternated, and a second sitting with the arms listed
+the other way), thousands of scans a second by pass across both sittings'
+rounds:
+
+| keys | engine | pass 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|---|
+| 100,000 | before, shared | 24-39 | 45-81 | 46-82 | 45-88 | 44-89 | 45-88 |
+| | after, shared | 20-39 | 28-53 | 110-197 | 257-531 | 403-810 | 462-944 |
+| | the one writer's, both | 22-66 | 54-639 | 112-829 | 226-926 | 154-964 | 363-990 |
+| 300,000 | before, shared | 34-41 | 59-78 | 57-72 | 49-77 | 60-77 | 67-78 |
+| | after, shared | 23-38 | 41-50 | 139-175 | 300-418 | 537-647 | 688-782 |
+| | the one writer's, both | 26-54 | 73-576 | 100-680 | 89-771 | 128-804 | 183-819 |
+
+Before, no round closed its table and every pass merged; after, every
+round closed and settled it once, and from the fifth pass it read as the
+one writer's does.
+
+The count is a word each handle writes on its own slot's line at each
+write it asks, a load, an add and a store: seven instructions a write in
+`Reader::may_write_shared`, thirty before and thirty-seven after, and no
+other function's count moved, on a put of about eleven hundred
+(`valgrind --tool=callgrind --toggle-collect='share_left::puts'
+share_left ARM 20000 1 1 0`, both shared arms, `supdb-heldnoframes` and
+`supdb-heldsharedbig`, the two engines as above). Timed, the threaded
+mixes at three hundred thousand keys, the two engines' binaries
+alternated six rounds a sitting with the order turned each round, a
+shared arm against the one writer's in each (`bench ab --arms
+ARM,supdb-heldnoshare --size 300000 --passes load,mixes-threaded --reps
+4`, counters off), read the shared-on-demand arm's threaded cells at
+0.97 to 1.11 of before by their medians in one sitting and 0.98 to 1.03
+in the other, and the always-shared arm's at 0.89 to 1.05 and 0.94 to
+1.02, where that arm's own load, which writes through no handle, read
+0.95 and 0.93 and the one writer's cells beside it 0.94 to 1.05: no
+effect larger than the cells it cannot reach lean.
+
 A settled table turned up a count no path had asked of a shared table: a
 builder ahead (`Reader::start_ahead`), which a scan starts over a
 settled live table, sized its snapshot by the commit's entry count, and a
