@@ -3295,6 +3295,7 @@ fn a_cipher_runs_batch_written_again_by_a_commit_of_nothing_is_synced_in_its_log
 const WAL_HEAD: u64 = 8;
 const WAL_KIND_AT: u64 = 7;
 const WAL_LOOSE_KIND: u8 = 5;
+const WAL_CHAINED_KIND: u8 = 4;
 
 fn bkey(batch: char, i: u32) -> Vec<u8> {
     format!("{batch}{i:04}").into_bytes()
@@ -4537,13 +4538,16 @@ fn holds_the_first(db: &Db, n: u32, what: &str) {
 /// were read as a torn tail, every acknowledged commit behind them was
 /// dropped with nothing said. The same change in the last batch has
 /// nothing whole behind it, which is what a tear leaves, and the store
-/// opens without that batch.
+/// opens without that batch. A sealed log's header does not say how its
+/// frames were synced, so under a cipher the store opens at the batch
+/// before the change, as a power cut that lost that page would leave it.
 fn a_changed_byte_inside_the_log(tag: &str, base: Options) {
     let d = dir(&format!("dur-mid-damage-{tag}"));
     let opts = Options {
         direct_ingest: false,
         ..base
     };
+    let sealed = matches!(opts.encryption, supdb::Encryption::Cipher(_));
     let (wal, head, batch) = forty_batches(&d, &opts, 100);
     let log = d.join(&wal);
     let was = std::fs::read(&log).unwrap();
@@ -4555,6 +4559,22 @@ fn a_changed_byte_inside_the_log(tag: &str, base: Options) {
             std::fs::write(&log, &bytes).unwrap();
             let found = files_of(&d);
             match Db::open(&d, opts.clone()) {
+                Ok(db) if sealed => {
+                    holds_the_first(&db, 10, &format!("{tag}: byte {at} bit {bit}"));
+                    drop(db);
+                    // The directory as it was before the open cut the log.
+                    for e in std::fs::read_dir(&d).unwrap() {
+                        let p = e.unwrap().path();
+                        if p.is_file() {
+                            std::fs::remove_file(p).unwrap();
+                        }
+                    }
+                    for (n, b) in &found {
+                        std::fs::write(d.join(n), b).unwrap();
+                    }
+                    refused += 1;
+                    continue;
+                }
                 Ok(_) => panic!("{tag}: bit {bit} of byte {at} of the log changed opened"),
                 Err(e) => {
                     let words = e.to_string();
@@ -4601,25 +4621,160 @@ fn a_changed_byte_inside_the_log_is_refused_as_damage_and_not_read_as_a_tear_in_
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_changed_byte_inside_the_log_is_refused_as_damage_and_not_read_as_a_tear_under_a_cipher() {
+fn a_changed_byte_inside_a_sealed_log_reads_to_the_batch_before() {
     a_changed_byte_inside_the_log("cipher", under_cipher());
 }
 
+/// Two states a power cut leaves under a policy that does not sync every
+/// commit, each with whole batches behind bytes that do not read, which
+/// the open read as damage and refused (the pre-tag review's items 1 and
+/// 2). Under `EveryN` the file says its frames were not each synced before
+/// the next was written, and a later page can reach the device before an
+/// earlier one: the open reads such a log to the batch before, as a tear,
+/// and keeps the file's bytes before the cut.
+/// - A recycled log whose first sector was lost: it still holds the last
+///   life's bytes behind the header every life writes the same.
+/// - Under a cipher, a recycled log whose record's length word was cut by
+///   a sector's edge: the device holds the sector as it was at the sync
+///   before, its last bytes the last life's.
+fn an_unsynced_sector_lost(tag: &str, base: Options) {
+    let d = dir(&format!("dur-unsynced-sector-{tag}"));
+    let opts = Options {
+        direct_ingest: false,
+        sync: SyncPolicy::EveryN(u32::MAX),
+        ..base
+    };
+    let sealed = matches!(opts.encryption, supdb::Encryption::Cipher(_));
+    // Under a cipher, values of 101 bytes put the sixteenth record's
+    // length word across a sector's edge.
+    let (wal, head, batch) = forty_batches(&d, &opts, if sealed { 101 } else { 100 });
+    let log = d.join(&wal);
+    let mut bytes = std::fs::read(&log).unwrap();
+    let kept = if sealed {
+        // A record whose length word starts one to four bytes before a
+        // sector's end: those bytes as the last life left them.
+        let k = (0..39)
+            .find(|k| matches!((head + k * batch) % 512, 508..=511))
+            .expect("premise: a record's length across a sector's edge");
+        let at = head + k * batch;
+        bytes[at..(at + 511) & !511].fill(0x5a);
+        k as u32
+    } else {
+        bytes[8..512].fill(0x5a);
+        0
+    };
+    std::fs::write(&log, &bytes).unwrap();
+    let db = Db::open(&d, opts.clone()).expect("a power cut's state opens");
+    holds_the_first(&db, kept, &format!("{tag}: read to the batch before"));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_recycled_logs_lost_first_sector_under_a_policy_that_batches_its_syncs_opens() {
+    an_unsynced_sector_lost("plain", Options::default());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_records_length_cut_by_a_lost_sector_under_a_cipher_that_batches_its_syncs_opens() {
+    an_unsynced_sector_lost("cipher", under_cipher());
+}
+
+/// The header's word on how the frames were synced is kept true by the
+/// open (`WAL_SYNCED_EACH`, the kind byte's 0x10). A store begun under
+/// `Always` says each frame was synced before the next; killed, its last
+/// batches are in the page cache and no sync is known to cover them, so
+/// the open under `Always` syncs them before the next commit is written
+/// (the trace's first record), and the header still says so. Reopened
+/// under `EveryN` the header is rewritten without the bit, and synced,
+/// before a frame is written, so that a sector lost behind the frames that
+/// policy leaves unsynced reads as the power cut it may be.
+#[test]
+fn the_logs_header_says_how_its_frames_were_synced_and_the_open_keeps_it_true() {
+    let d = dir("dur-synced-each");
+    let opts = Options {
+        direct_ingest: false,
+        ..Options::default()
+    };
+    let (wal, head, batch) = forty_batches(&d, &opts, 100);
+    let kind = |d: &Path| std::fs::read(d.join(&wal)).unwrap()[WAL_KIND_AT as usize];
+    assert_eq!(
+        kind(&d),
+        0x14,
+        "begun under Always: chained, each frame synced"
+    );
+    let mut db = Db::open(&d, opts.clone()).unwrap();
+    let traced = {
+        db.trace_wal_syncs(true);
+        db.wal_syncs_traced()
+    };
+    let (live, _, written) = db.wal_durable();
+    assert_eq!(
+        traced,
+        vec![(live, Some(written))],
+        "the frames a kill left unsynced, synced by the open before a write"
+    );
+    holds_the_first(&db, 40, "reopened under Always");
+    drop(db);
+    assert_eq!(kind(&d), 0x14);
+    // Under `EveryN`: the bit cleared before the first frame is written.
+    let every = Options {
+        sync: SyncPolicy::EveryN(u32::MAX),
+        ..opts.clone()
+    };
+    let db = Db::open(&d, every.clone()).unwrap();
+    assert_eq!(kind(&d), WAL_CHAINED_KIND, "the bit cleared at the open");
+    drop(db);
+    // And a sector lost now reads as a tear, the file set aside.
+    let log = d.join(&wal);
+    let mut bytes = std::fs::read(&log).unwrap();
+    bytes[head + 10 * batch + 30] ^= 1;
+    std::fs::write(&log, &bytes).unwrap();
+    let db = Db::open(&d, every).expect("a header that no longer says each frame was synced");
+    holds_the_first(&db, 10, "read to the batch before");
+    assert_eq!(db.seal_waits().wal_set_aside, 1);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A sector of a batch's bytes that no longer reads, a whole batch behind
-/// it: the shape a power cut leaves where the sector was never synced and
-/// a later page was written back, which the file cannot tell from damage
-/// -- zeros, where the extent was fresh or pre-written, or bytes of the
-/// recycled file's last life. The open reads the log to the batch before,
-/// as a torn tail, and keeps the file's bytes under `wal-<id>.aside`
-/// before it cuts them, so the batches behind the sector are not cut out
-/// of existence; a sector lost in the last batch keeps nothing.
+/// it. Under a policy that batches its syncs it is the shape a power cut
+/// leaves where the sector was never synced and a later page was written
+/// back, which the file cannot tell from damage -- zeros, where the extent
+/// was fresh or pre-written, or bytes of the recycled file's last life:
+/// the open reads the log to the batch before, as a torn tail, and keeps
+/// the file's bytes under `wal-<id>.aside` before it cuts them, so the
+/// batches behind the sector are not cut out of existence; a sector lost
+/// in the last batch keeps nothing. Under `Always`, whose header says each
+/// frame was synced before the next was written, no power cut leaves it,
+/// and the same sector is refused as damage.
 #[test]
 fn a_lost_sector_inside_the_log_with_a_batch_behind_it_reads_as_a_tear_and_is_set_aside() {
     let d = dir("dur-mid-sector");
     let opts = Options {
         direct_ingest: false,
+        sync: SyncPolicy::EveryN(u32::MAX),
         ..Options::default()
     };
+    // Under `Always`: damage.
+    let always = Options {
+        sync: SyncPolicy::Always,
+        ..opts.clone()
+    };
+    let (wal, head, batch) = forty_batches(&d, &always, 2000);
+    let log = d.join(&wal);
+    let mut bytes = std::fs::read(&log).unwrap();
+    let sector = (head + 10 * batch + 511) & !511;
+    bytes[sector..sector + 512].fill(0);
+    std::fs::write(&log, &bytes).unwrap();
+    let found = files_of(&d);
+    let e = Db::open(&d, always)
+        .err()
+        .expect("a lost sector under Always opened");
+    assert!(e.to_string().contains(&format!("{wal} is damaged")), "{e}");
+    assert_eq!(files_of(&d), found, "a refused open leaves the files");
+    let _ = std::fs::remove_dir_all(&d);
     for (what, fill) in [("zeros", 0u8), ("an earlier life", 0x5a)] {
         let (wal, head, batch) = forty_batches(&d, &opts, 2000);
         assert!(batch > 2 * 512, "premise: a whole sector inside a batch");
