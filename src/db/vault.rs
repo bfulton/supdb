@@ -3205,13 +3205,6 @@ impl Plain<'_> {
         std::os::unix::fs::FileExt::write_all_at(self.0, buf, at)
     }
 
-    /// `Write::write_all`.
-    #[inline]
-    pub(crate) fn write_all(&self, buf: &[u8]) -> Result<()> {
-        let mut f = self.0;
-        f.write_all(buf)
-    }
-
     /// `File::sync_data`.
     #[inline]
     pub(crate) fn sync_data(&self) -> Result<()> {

@@ -406,6 +406,22 @@ reads the device's bytes a commit within a tenth of a percent across the
 three modes at each size, and its latencies, which move by a tenth within
 a mode, resolve nothing.
 
+What the raise costs a durable commit, counted by the coordinator at
+`949d94bd` with the single-commit probe (`probe DIR vda 128 1 3000`, one
+fdatasync a commit): under `strace -c` both designs make 3,004 writes and
+3,002 fdatasyncs, and R adds 3,000 `pwrite64` to P's 11, one 16-byte
+header a commit; under callgrind `Wal::raise` is 61,906 instructions under
+P and 586,541 under R, 175 a commit more on a commit of about 12,000. Six
+rounds of P, R and U put the median commit at 279 to 318 us under P, 277
+to 318 under R and 297 to 335 under U, R over P from 0.969 to 1.060 round
+by round: unresolved. Outside the engine
+(`release/findings/wal-pages/raise.rs`, `rustc -O raise.rs && ./raise FILE
+176 200 12`) a 16-byte write into a page the cache holds is 1.2 to 1.5 us
+of CPU a call, which reads here at 1.19 to 1.24 over five runs; the
+probe's arms, the commit alone, with the header written after it, and
+written in one write from the page's start, move by -20% to +10% of wall
+run to run against one another, and resolve nothing.
+
 What the designs leave, from the damage test above (`damage_matrix`, plain,
 38,783 bytes, one bit of each changed): one header a page begun refuses
 34,967 and reads 3,656 short, the commit that began the last page and
