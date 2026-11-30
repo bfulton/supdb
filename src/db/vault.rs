@@ -3300,20 +3300,7 @@ impl File {
         }
     }
 
-    /// A file of a store's data file, over a description opened for it:
-    /// the description hears only the marks made after this, where a test
-    /// has marked some inode (`SEAM_MARK`), as one opened after the
-    /// kernel recorded an error is never told of it.
     fn ext(f: ExtFile) -> Result<File> {
-        if IO_SEAMS.load(Ordering::Relaxed) & SEAM_MARK != 0 {
-            ext_opened(&f)?;
-        }
-        File::ext_shared(f)
-    }
-
-    /// A file of a store's data file over a description another handle
-    /// holds: what that description has heard, it has.
-    fn ext_shared(f: ExtFile) -> Result<File> {
         Ok(File {
             os: nowhere()?,
             ext: std::mem::ManuallyDrop::new(Some(Box::new(f))),
@@ -3396,7 +3383,7 @@ impl File {
     pub(crate) fn sync_data(&self) -> Result<()> {
         match self.kept() {
             Kept::Os(f) => f.sync_data(),
-            Kept::Ext(x) => ext_sync(x),
+            Kept::Ext(x) => x.sync(),
         }
     }
 
@@ -3418,7 +3405,7 @@ impl File {
     pub(crate) fn sync_all(&self) -> Result<()> {
         match self.kept() {
             Kept::Os(f) => f.sync_all(),
-            Kept::Ext(x) => ext_sync(x),
+            Kept::Ext(x) => x.sync(),
         }
     }
 
@@ -3460,7 +3447,7 @@ impl File {
     pub(crate) fn try_clone(&self) -> Result<File> {
         match self.kept() {
             Kept::Os(f) => f.try_clone().map(File::os),
-            Kept::Ext(x) => x.try_clone().and_then(File::ext_shared),
+            Kept::Ext(x) => x.try_clone().and_then(File::ext),
         }
     }
 
@@ -4808,94 +4795,18 @@ fn heard(key: (u64, u64), last: &mut u64, what: &str) -> Result<()> {
 }
 
 /// A test's: a sync of `f`'s file failed in a real one's place, marked as
-/// the kernel would have recorded it (`MARKS`), and reported to `f`'s
-/// own description, which the failure was made through.
+/// the kernel would have recorded it, and reported to `f`'s own
+/// description, which the failure was made through: by the inode
+/// (`MARKS`), and for a file of a store's data file by the data file's own
+/// count, which its files' descriptions hear (`onefile::ExtFile::mark_failed`).
 #[cold]
 pub(crate) fn mark_failed(f: &File) {
     if let Ok(key) = file_key(f) {
         mark_key(key);
-        if let Kept::Ext(x) = f.kept() {
-            x.heard().fetch_max(mark_at(key), Ordering::AcqRel);
-        }
     }
-}
-
-/// A test's: a sync of the data file through `f`, a description of it,
-/// failed in a real one's place (`onefile`'s own seam,
-/// `Db::fail_next_one_sync`), marked as `mark_failed` marks it; the
-/// handle it failed for hears it as its own failure (`ext_sync`).
-#[cold]
-pub(crate) fn mark_failed_os(f: &OsFile) {
-    if let Ok(m) = f.metadata() {
-        mark_key(inode_key(&m));
+    if let Kept::Ext(x) = f.kept() {
+        x.mark_failed();
     }
-}
-
-/// A sync of a file of a store's data file, through its handle's own
-/// description (`ExtFile::sync`), and where a test has marked some inode
-/// (`SEAM_MARK`) the marks made on the data file since the description
-/// last heard: reported once as the kernel reports a recorded error to
-/// each description open when it was recorded, and a failure of the sync
-/// itself heard with every mark before it, as the kernel's report of an
-/// error to a description clears it there.
-#[inline]
-fn ext_sync(x: &ExtFile) -> Result<()> {
-    let r = x.sync();
-    if IO_SEAMS.load(Ordering::Relaxed) & SEAM_MARK != 0 {
-        return ext_sync_marked(x, r);
-    }
-    r
-}
-
-#[cold]
-#[inline(never)]
-fn ext_sync_marked(x: &ExtFile, r: Result<()>) -> Result<()> {
-    let key = inode_key(&x.data_metadata()?);
-    let at = mark_at(key);
-    let before = x.heard().fetch_max(at, Ordering::AcqRel);
-    r?;
-    if at > before {
-        #[cfg(test)]
-        {
-            let mut h = DATA_FILE_HEARD.lock().unwrap_or_else(|e| e.into_inner());
-            match h.iter_mut().find(|(k, _)| *k == key) {
-                Some(c) => c.1 += 1,
-                None => h.push((key, 1)),
-            }
-        }
-        return Err(Error::other(
-            "a sync of this data file failed through another description (a test's mark)",
-        ));
-    }
-    Ok(())
-}
-
-/// A test's count, by the data file's inode, of the failures `ext_sync`
-/// reported to a description of it that a mark made through another had
-/// left: by the file, so that a test reads its own store's alone while
-/// others run beside it.
-#[cfg(test)]
-static DATA_FILE_HEARD: Mutex<Vec<((u64, u64), u64)>> = Mutex::new(Vec::new());
-
-/// A test's: `DATA_FILE_HEARD` for the data file `f` is a description of.
-#[cfg(test)]
-pub(crate) fn data_file_heard(f: &OsFile) -> u64 {
-    let Ok(m) = f.metadata() else {
-        return 0;
-    };
-    let key = inode_key(&m);
-    let h = DATA_FILE_HEARD.lock().unwrap_or_else(|e| e.into_inner());
-    h.iter().find(|(k, _)| *k == key).map_or(0, |c| c.1)
-}
-
-/// A fresh description of the data file (`File::ext`): the marks standing
-/// at its open are none of its hearing.
-#[cold]
-#[inline(never)]
-fn ext_opened(x: &ExtFile) -> Result<()> {
-    let at = mark_at(inode_key(&x.data_metadata()?));
-    x.heard().store(at, Ordering::Release);
-    Ok(())
 }
 
 /// A test's: a sync of the directory failed in a real one's place, marked

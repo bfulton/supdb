@@ -68503,7 +68503,8 @@ mod one_file_marks {
 
     /// The store reopened as a kill leaves it, read whole, and a seal made
     /// and landed there: a description opened after the marks made before
-    /// it hears none of them (`vault::File::ext`).
+    /// it hears none of them (`onefile::ExtFile`'s `heard`, read at its
+    /// open).
     fn reopened(
         db: Db,
         d: &Path,

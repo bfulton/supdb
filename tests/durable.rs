@@ -16845,7 +16845,6 @@ fn sy_merge() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-
 #[test]
 fn a_merge_hears_of_a_failed_barrier_made_while_its_outputs_were_named() {
     sy_merge();
@@ -16932,7 +16931,6 @@ fn a_sealed_log_with_a_covered_record_changed_reads_past_it() {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
-
 
 /// The seed a log file's CRCs are seeded with: splitmix64's finalizer of
 /// the file's id, which anyone who can guess the id can compute.
