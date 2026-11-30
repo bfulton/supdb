@@ -9747,14 +9747,22 @@ fn a_read_consults_the_pieces_over_its_range() {
     };
     let want = |tags: &[&str]| tags.iter().map(|t| val(t)).collect::<Vec<_>>();
     let probe = [0, 3, 297, 300, 303, 594, 597];
-    // Five seals reach the trigger when the sixth joins them, which starts
-    // the first partitioning; the sixth is cut with no fence to split at,
-    // so it spans every range the partitioning makes, and a read anywhere
-    // must consult it.
+    // Five seals reach the trigger, which starts the first partitioning;
+    // the sixth is cut with no fence to split at, so it spans every range
+    // the partitioning makes, and a read anywhere must consult it. The
+    // partitioning is held at its start, its plan made over the five,
+    // until the sixth seal has landed: a writer off its core before its
+    // sixth seal met the partitions made, and the seal was split at their
+    // fences into a piece a range.
+    db.hold_merge_start(true);
     for round in 0..6 {
         write(&mut db, &format!("s{round}"));
         db.seal().unwrap();
     }
+    wait_for("the sixth seal landed beside the partitioning held", || {
+        db.merges_in_flight() == 1 && !db.in_flight().0 && db.levels() == (0, 6)
+    });
+    db.hold_merge_start(false);
     db.settle().unwrap();
     let (parts, l0) = db.levels();
     assert!(

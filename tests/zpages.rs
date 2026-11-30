@@ -6036,11 +6036,16 @@ fn a_filter_of_another_layout_cannot_attach_and_never_answers_absent() {
 /// sampled pages -- are a small share of it, and the attach is held to
 /// that share: with the mapping advised random only after the sample,
 /// each of those reads pulled a readahead window in around it, half of
-/// this file and most of a small one.
+/// this file and most of a small one. Every check here that the cache kept
+/// a page is read beside the witness (`Witness`): with the page cache
+/// dropped from outside after a `sync`, every three seconds through the
+/// `test` group, the first of them failed as if the warm had read a file
+/// just built.
 #[cfg(target_os = "linux")]
 #[test]
 fn an_attached_form_file_is_warmed_once_per_process_unless_the_warm_is_off() {
     use std::os::unix::io::AsRawFd;
+    let witness = Witness::new("warm");
     let evict = |p: &Path| {
         let f = std::fs::File::open(p).unwrap();
         f.sync_all().unwrap();
@@ -6068,6 +6073,7 @@ fn an_attached_form_file_is_warmed_once_per_process_unless_the_warm_is_off() {
         "{c:?}"
     );
     // Just built: resident, and the warm after its attach skipped it.
+    witness.holds("the warm of the file just built");
     assert!(
         c.warm_skipped >= c.file_bytes * 3 / 4,
         "found resident: {c:?}"
@@ -6114,12 +6120,15 @@ fn an_attached_form_file_is_warmed_once_per_process_unless_the_warm_is_off() {
             (1, 0),
             "background {background}: {c:?}"
         );
+        // The pages the attach read, still there when the warm looked.
+        witness.holds("the warm of the pages the attach left cold");
         assert_eq!(
             c.warm_bytes,
             ((all - res) * page) as u64,
             "every page the attach left cold, and no other: {c:?}"
         );
         let (res, all) = resident(&file);
+        witness.holds("the file after its warm");
         assert_eq!(res, all, "resident after the warm");
         check(&db, &model, &keys[..300], "after the warm");
         assert_eq!(db.zpage_counts().reads, 300);
@@ -6144,11 +6153,9 @@ fn an_attached_form_file_is_warmed_once_per_process_unless_the_warm_is_off() {
         db.zpages_settle().unwrap();
         let c = db.zpage_counts();
         assert_eq!((c.form_files, c.warms, c.warm_bytes), (1, 0, 0), "{c:?}");
-        assert_eq!(
-            resident(&file),
-            before,
-            "nothing read ahead with the warm off"
-        );
+        let after = resident(&file);
+        witness.holds("the file with the warm off");
+        assert_eq!(after, before, "nothing read ahead with the warm off");
         check(&db, &model, &keys[..300], "cold");
         assert_eq!(db.zpage_counts().reads, 300);
         db.close().unwrap();
@@ -10818,6 +10825,19 @@ fn a_partition_whose_raw_records_are_resident_counts_as_covered() {
             "{what}: built ahead: {:?}",
             db.zpage_counts()
         );
+        // The turn that took the last build ahead in, ended: `tick_until`
+        // returns at the count, which that turn moves as it takes the build
+        // in (`Options::zpages_drive_at_job_end`), and the turn goes on to
+        // look for a partition to build ahead, reading the scans first and
+        // the directory after. A look caught between the two by the scan
+        // and the removal below had read no scan near and then found the
+        // removed partition without a file: it built it ahead, to the hold,
+        // and with no cover the sample waited behind that build through
+        // all three hundred stretches and priced nothing -- once in a gate,
+        // and every run with the look parked there. A tick ends only after
+        // that turn has, and no look is in flight once it has ended: no job
+        // is pending, and the clock is still.
+        wait_steps(&db, 1);
         let n = db.zpage_counts().partitions;
         assert!(
             (3..=8).contains(&n),
@@ -10832,14 +10852,11 @@ fn a_partition_whose_raw_records_are_resident_counts_as_covered() {
             .skip(1)
             .max_by_key(|f| common::store_len(f))
             .unwrap();
-        // Both holds before the file goes: `tick_until` returns at the
-        // count, which the last build ahead's thread moves before the upkeep
-        // has taken its end in, and the take-in drives the builder
-        // (`Options::zpages_drive_at_job_end`) -- the step after it builds
-        // ahead any partition without a file on disk, which with no scan
-        // yet and no hold was the removed one, once in a gate under load.
-        // A census step runs the same drive, so the removal is followed by
-        // one, and the file has to stay gone through it.
+        // The scan and the hold before the file goes: every look from here
+        // on finds the partition without a file, the scan near holds the
+        // builds ahead off it, and the hold is for the controller's own
+        // build of it. A census step runs the same look, so the removal is
+        // followed by one, and the file has to stay gone through it.
         db.scan(b"", 10, kv(&mut |_, _| {})).unwrap();
         db.hold_zpage_build(true);
         std::fs::remove_file(&largest).unwrap();

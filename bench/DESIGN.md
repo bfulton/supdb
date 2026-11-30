@@ -1487,7 +1487,7 @@ size: a bar hides the knee, and the knee is the finding.
   its own colour. There is no legend.
 - The CI is a light band behind the curve. No whiskers, no markers unless
   the points are sparse enough to need them.
-- A vertical rule where the store crosses `mem_total`, labelled *memory*.
+- A vertical rule where the store crosses `mem_total_kb`, labelled *memory*.
   A horizontal rule for the floor where one applies, labelled *mmap floor*
   or *one-barrier floor*; a floor more than three times above every curve
   would flatten them into the axis, so it is stated in a note instead.
