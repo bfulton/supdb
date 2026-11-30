@@ -9414,7 +9414,11 @@ mod tests {
                     // sixteen behind them where its kind says it is laid in
                     // pages.
                     let b = std::fs::read(e.path()).unwrap();
-                    let head = if b.get(7).is_some_and(|k| k & 0x10 != 0) { 24 } else { 8 };
+                    let head = if b.get(7).is_some_and(|k| k & 0x10 != 0) {
+                        24
+                    } else {
+                        8
+                    };
                     (b.len() as u64).saturating_sub(head)
                 })
                 .sum()
