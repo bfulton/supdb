@@ -176,6 +176,7 @@ src/db.rs	Reader::paged_bits	pager	code	1	stays	Reader read path: ATTN_PAGED, re
 src/db.rs	Reader::read_all_in	attn/rest word	code	1	stays	the handle bit (ATTN_PAGED) at a point read's start, which sends a store under a cipher to a read of its own (Reader::read_all_paged)
 src/db.rs	Reader::read_rest	pager	code	1	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
 src/db.rs	Reader::read_rest	vault/pager method	code	2	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
+src/db.rs	Reader::read_values	attn/rest word	code	1	stays	the handle bit (ATTN_PAGED) where a conditional write or a read-modify-write ends its read below a shared table, before its write: a store under a cipher answers the failure the read met (Reader::end_slow)
 src/db.rs	Reader::release	attn/rest word	code	1	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
 src/db.rs	Reader::release	pager	code	1	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
 src/db.rs	Reader::rest	pager	code	1	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
@@ -321,7 +322,7 @@ src/db/vault.rs	Vault::open_manifest	manifest	code	8	S6	a newer sealed layout re
 src/db/vault.rs	Vault::ord_envelope	kind of form file	code	1	S6	envelope naming by kind, the persist and companion cascade, the sweep rule; the index's envelope written ahead of its segment's in a store kept in one file, and behind it in a store of files
 src/db/vault.rs	Vault::ord_envelope	seg/ord/form ident	code	2	S6	envelope naming by kind, the persist and companion cascade, the sweep rule; the index's envelope written ahead of its segment's in a store kept in one file, and behind it in a store of files
 src/db/vault.rs	Vault::ord_settled	seg/ord/form ident	code	3	S6	envelope naming by kind, the persist and companion cascade, the sweep rule; the index's envelope named and handed to the cache, out of persist_with where it is called twice
-src/db/vault.rs	Vault::persist_form	kind of form file	code	2	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
+src/db/vault.rs	Vault::persist_form	kind of form file	code	1	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
 src/db/vault.rs	Vault::persist_form	seg/ord/form ident	code	6	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
 src/db/vault.rs	Vault::persist_with	kind of form file	code	1	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
 src/db/vault.rs	Vault::persist_with	manifest	code	1	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
@@ -396,6 +397,12 @@ src/db/vault.rs	the_log_and_the_manifest_pass_to_the_directory	file name prefix/
 src/db/vault.rs	the_log_and_the_manifest_pass_to_the_directory	manifest	test	12	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
 src/db/vault.rs	the_log_and_the_manifest_pass_to_the_directory	seg/ord/form ident	test	3	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
 src/db/vault.rs	unguard	passes(	code	1	S6	the log, the spare and the manifest pass to the directory by name
+src/db/vault.rs	Vault::standing_disk	form type	code	1	S6	the segment a form file's envelope goes beside, found by the identity its ordered index's name is made of where a promotion renamed it under the build (crate::db::Db::ord_name_for, as persist_one names the index)
+src/db/vault.rs	Vault::standing_disk	kind of form file	code	1	S6	the segment a form file's envelope goes beside, found by the identity its ordered index's name is made of where a promotion renamed it under the build (crate::db::Db::ord_name_for, as persist_one names the index)
+src/db/vault.rs	Vault::standing_disk	path out of the encryption modules	code	1	S6	the segment a form file's envelope goes beside, found by the identity its ordered index's name is made of where a promotion renamed it under the build (crate::db::Db::ord_name_for, as persist_one names the index)
+src/db/vault.rs	a_form_file_finds_its_segment_renamed_by_a_promotion	file name prefix/suffix	test	12	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
+src/db/vault.rs	a_form_file_finds_its_segment_renamed_by_a_promotion	kind of form file	test	1	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
+src/db/vault.rs	a_form_file_finds_its_segment_renamed_by_a_promotion	seg/ord/form ident	test	7	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
 src/db/zfile.rs	Held::<item>	held build	code	1	R4	impl Walked for Held
 src/db/zfile.rs	Held::<item>	pager	code	1	R4	impl Walked for Held
 src/db/zfile.rs	Mapped::<item>	held build	code	1	R4	impl Walked for Mapped

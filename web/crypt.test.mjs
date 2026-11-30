@@ -3,12 +3,11 @@
 //   node web/crypt.test.mjs
 //
 // `tests/data/crypt-v2.bin` is an envelope the Rust writer made, and
-// `tests/crypt.rs` requires the writer to make exactly those bytes still;
-// `crypt-v1.bin` is one an earlier writer made, which both readers still
-// read. This requires the browser's reader to read both, each checked here
-// whole: the layout is written down twice, once in each language, and the
-// files are what both are held to. It runs under Node because the reader is WebCrypto and plain modules,
-// and Node has both; `scripts/check.sh wasm` runs it.
+// `tests/crypt.rs` requires the writer to make exactly those bytes still.
+// This requires the browser's reader to read it, checked here whole: the
+// layout is written down twice, once in each language, and the file is what
+// both are held to. It runs under Node because the reader is WebCrypto and
+// plain modules, and Node has both; `scripts/check.sh wasm` runs it.
 //
 // It ends in one line, `crypt.mjs: N checks passed`, and exits non-zero on
 // the first check that fails.
@@ -52,24 +51,24 @@ function memory(bytes) {
   return { fetcher, log };
 }
 
-// What the records hold, as `tests/crypt.rs` has them.
-const record = (v) => new Uint8Array(readFileSync(new URL(`../tests/data/crypt-v${v}.bin`, import.meta.url)));
+// What the record holds, as `tests/crypt.rs` has it.
+const record = () => new Uint8Array(readFileSync(new URL("../tests/data/crypt-v2.bin", import.meta.url)));
 const plain = Uint8Array.from({ length: 1200 }, (_, i) => (i * 7 + Math.floor(i / 251)) & 0xff);
 const rawKey = Uint8Array.from({ length: 32 }, (_, i) => i);
 const key = await importKey(rawKey);
-// The records' geometry: a stored chunk, the plaintext in one, a tag, the
+// The record's geometry: a stored chunk, the plaintext in one, a tag, the
 // header, and where the chunks start.
 const [S, T, H, D] = [512, 16, 48, 4096];
 const C = S - T;
-// What version 2's record is bound to.
+// What the record is bound to.
 const CONTEXT = "supdb record v2";
 
-// The checks every record is held to, `o` the options its reader takes.
-async function suite(version, stored, o) {
+// The checks the record is held to, `o` the options its reader takes.
+async function suite(stored, o) {
 
   // The header.
   const h = parseHeader(stored);
-  check(h.version === version, "the record's version");
+  check(h.version === 2, "the record's version");
   check(h.chunkShift === 9 && h.chunk === S && h.per === C && h.plainLen === 1200, "header geometry");
   check(h.chunks === 3 && h.storedLen === stored.length, "three chunks, and the stored length");
   check(stored.length === D + 1200 + 3 * T, "the header's page, the plaintext and three tags");
@@ -85,8 +84,9 @@ async function suite(version, stored, o) {
       return b;
     };
     await throws(() => parseHeader(with_(0, 0x64707574)), "another magic", /magic/);
-    await throws(() => parseHeader(with_(8, 3)), "a later version", /version 3/);
-    await throws(() => parseHeader(with_(8, 0)), "version 0", /version 0/);
+    await throws(() => parseHeader(with_(8, 3)), "a later version", /of version 3; this reader reads version 2/);
+    await throws(() => parseHeader(with_(8, 1)), "the version before", /of version 1; this reader reads version 2/);
+    await throws(() => parseHeader(with_(8, 0)), "version 0", /of version 0; this reader reads version 2/);
     await throws(() => parseHeader(with_(12, 8)), "a chunk too small", /chunk shift is 8/);
     await throws(() => parseHeader(with_(12, 25)), "a chunk too large", /chunk shift is 25/);
     await throws(() => parseHeader(with_(20, 1 << 21)), "a length past a number", /too long/);
@@ -244,11 +244,10 @@ async function suite(version, stored, o) {
     const writing = await crypto.subtle.importKey("raw", rawKey, { name: "AES-GCM" }, false, ["encrypt"]);
     const header = stored.slice(0, H);
     new DataView(header.buffer).setUint32(16, 0, true); // plaintext length: none
-    // The nonce and what the tag covers, as each version has them, stated
-    // here a second time.
+    // The nonce and what the tag covers, stated here a second time.
     const id = header.subarray(24, 40);
     const iv = new Uint8Array(12);
-    iv.set(version === 1 ? id.subarray(0, 8) : new Uint8Array(await crypto.subtle.digest("SHA-256", id)).subarray(0, 8));
+    iv.set(new Uint8Array(await crypto.subtle.digest("SHA-256", id)).subarray(0, 8));
     const ctx = new TextEncoder().encode(o.context ?? "");
     const additionalData = new Uint8Array(H + ctx.length);
     additionalData.set(header);
@@ -287,13 +286,12 @@ async function suite(version, stored, o) {
   }
 }
 
-await suite(1, record(1), {});
-await suite(2, record(2), { context: CONTEXT });
+await suite(record(), { context: CONTEXT });
 
 // A header handed as a view into a larger buffer -- a Node Buffer's slice,
 // a subarray -- reads as the bytes it shows, not as the buffer's start.
 {
-  const v2 = record(2);
+  const v2 = record();
   const big = new Uint8Array(v2.length + 100);
   big.set(v2, 100);
   const view = Buffer.from(big.buffer, 100, v2.length);
@@ -303,20 +301,23 @@ await suite(2, record(2), { context: CONTEXT });
   check(same(await decryptObject(view, key, { context: CONTEXT }), plain), "and the object through the view");
 }
 
-// Version 2 is read under its context and no other, given as a string or as
-// bytes; version 1 binds none, and is refused under one.
+// The record is read under its context and no other, given as a string or
+// as bytes; under the number of the version before, which nothing reads, it
+// is refused by the version, whatever the context, by each reader.
 {
-  const v2 = record(2);
+  const v2 = record();
   const bytes = new TextEncoder().encode(CONTEXT);
   check(same(await decryptObject(v2, key, { context: bytes }), plain), "a context given as bytes");
   for (const other of [undefined, "", "supdb record v1", `${CONTEXT}\0`, "supdb record v"]) {
     await rejects(decryptObject(v2, key, { context: other }), `version 2 under ${JSON.stringify(other)}`, /failed its check/);
   }
-  await rejects(decryptObject(record(1), key, { context: CONTEXT }), "version 1 under a context", /binds no context/);
-  // The two records hold one plaintext under one key and one id, and share
-  // no chunk's ciphertext: the nonce moved with the version.
-  const v1 = record(1);
-  check(!same(v1.subarray(D, D + 64), v2.subarray(D, D + 64)), "the versions' keystreams differ");
+  const v1 = record();
+  new DataView(v1.buffer).setUint32(8, 1, true);
+  for (const context of [undefined, CONTEXT]) {
+    const what = `version 1 under ${JSON.stringify(context)}`;
+    await rejects(decryptObject(v1, key, { context }), what, /of version 1; this reader reads version 2/);
+    await rejects(decryptingFetcher(memory(v1).fetcher, key, { context })(0, 10), `${what}, fetched`, /of version 1; this reader reads version 2/);
+  }
 }
 
 // The worker takes the context in its open, and hands it to the decrypter:
@@ -328,7 +329,7 @@ await suite(2, record(2), { context: CONTEXT });
   globalThis.self = { postMessage: (m) => posted.push(m) };
   const served = {
     wasm: readFileSync(new URL("./supdb.wasm", import.meta.url)),
-    object: record(2),
+    object: record(),
   };
   globalThis.fetch = async (url) => {
     const b = served[url];

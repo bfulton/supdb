@@ -1287,7 +1287,7 @@ impl Back {
         // that agrees with it had the view allocate gigabytes, an abort and
         // not a refusal. The price is a chunk decrypted a file, at its open.
         let hdr = crypt::checked_header(&crate::bytes::SliceBytes(&map))?;
-        if hdr.chunk_shift() != CHUNK_SHIFT || hdr.version() != crypt::VERSION {
+        if hdr.chunk_shift() != CHUNK_SHIFT {
             return Err(Error::new(
                 ErrorKind::InvalidData,
                 "an envelope of another shape than a store's files are written in",
@@ -1297,7 +1297,7 @@ impl Back {
         // from it: the kernel's read-ahead would be pages nobody asked for.
         let _ = map.advise(memmap2::Advice::Random);
         Ok(Back {
-            aad: hdr.aad(context)?.into_boxed_slice(),
+            aad: hdr.aad(context).into_boxed_slice(),
             map,
             hdr,
             aead,
@@ -4034,7 +4034,14 @@ mod tests {
         let bytes = plain(24 * 1024 * 1024, 7);
         envelope(&dir.join("e"), &bytes, 3);
         let unit = (unit_chunks() * CHUNK) as u64;
-        let room = Arc::new(AtomicU64::new(16 * unit));
+        // A room the file passes by six units at most: what the cache
+        // holds past its budget comes off the room for a while, so read
+        // through under an evictor that never ran it settles at the room
+        // less six units and the pass's margin, ten units or more, which
+        // is more than the eight the room falls to below. At sixteen it
+        // settled at seven where the evictor was off its core for the
+        // read, and the fall had nothing to take back.
+        let room = Arc::new(AtomicU64::new(18 * unit));
         let quiet = Arc::new(AtomicBool::new(false));
         let claimed = Arc::new(AtomicU64::new(0));
         let pager = Pager::following(Box::new(TestRoom {
@@ -4042,7 +4049,7 @@ mod tests {
             quiet: quiet.clone(),
             claimed: claimed.clone(),
         }));
-        assert_eq!(pager.budget(), 16 * unit, "the room as the cache is made");
+        assert_eq!(pager.budget(), 18 * unit, "the room as the cache is made");
         let p = sparse(&pager, &dir.join("e"), 3);
         let read_through = || {
             let step = 64 * 1024;
@@ -4058,14 +4065,21 @@ mod tests {
                 off += len;
             }
         };
-        // Settled: under its budget, and whatever it overshot while it was
-        // read through forgotten, so the budget is the room.
+        // Settled: under its room, and whatever it overshot while it was
+        // read through taken off the room and forgotten again, so the
+        // budget is the room. In that order, with a reading of the room
+        // between: asked for its budget first, a cache the evictor had not
+        // looked at yet read as settled, its overshoot still to come off.
         let settled = |at: u64| {
-            until("the budget at its room", || pager.budget() == at);
             until("the cache under its room", || pager.held() <= at);
+            let read = pager.counts().rooms;
+            until("a reading of the room after it", || {
+                pager.counts().rooms > read
+            });
+            until("the budget at its room", || pager.budget() == at);
         };
         read_through();
-        settled(16 * unit);
+        settled(18 * unit);
         assert!(
             pager.held() > 8 * unit,
             "premise: more held than the room is about to be: {}",
@@ -4375,7 +4389,10 @@ mod tests {
 
     /// Threads reading at random under a budget a tenth of the file, each
     /// holding for a read: every read is the plaintext, whatever the
-    /// evictor did between.
+    /// evictor did between. Each waits first where the cache is far past
+    /// its budget, as a caller's read does: readers that never wait take
+    /// back every unit an evictor off its core for a millisecond has
+    /// marked, and the cache gives nothing back.
     #[test]
     fn threads_read_the_plaintext_while_the_cache_turns_over() {
         let dir = scratch("threads");
@@ -4395,6 +4412,7 @@ mod tests {
                         s ^= s << 17;
                         let off = (s % (bytes.len() as u64 - 9000)) as usize;
                         let len = 1 + (s >> 40) as usize % 9000;
+                        pager.breathe_swamped();
                         let _h = pager.hold();
                         let got = read(&p, off as u64, len).expect("a read");
                         assert_eq!(got, &bytes[off..off + len], "at {off}+{len}");

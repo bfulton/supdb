@@ -87,6 +87,31 @@ Rounds run on the merged tree (`release/tools/round.sh`):
 | b11 | `dd5f991` (the zpages flakes' third round, tests alone) | all green | not counted: no engine line moved since `539851a` | green |
 | b12 | `ebc4d0c8` (four test fixes taken from the parallel branch `claude/jolly-maxwell-g6h8hh`: the settle-asks test, the cover-resident test, the copies' tests' looks) | all green | not counted: no engine line moved since `539851a` | green |
 | b13 | `e8b74405` (the unsafe pass's third round by pull request #40, `5a5fa103`; the landing-first tests' wait) | all green | `2a3e49ea` against `539851a`, with the four shared-table probes: green. A shared table's read 43.0 an op down at the suite's shape and 53.3 mixed, its in-place update 42.0 and 56.7 down, every other probe level. A first count, made by a kept copy of the script older than those probes, read red by `Readers::oldest_walk` on `merge`: 26 calls against 24 at one cost a call, the walk's run-to-run bound having stayed on `oldest_for` when the spill pass split it (`c91a939b`) | green |
+| b14 | `2324c5c2` (the unsafe session's vault test by pull request #41; the wal-format session's step 0 by #42; the build's look at the cache, `abb6a336`) | all green | against `5a5fa103`: red by step 0's names, each taken back since: a read two instructions more (`Blob::read_exts`) and a scan two a key (`Blob::scan_at_in`), read by instruction as two more reloads a key in the scan's loop, HM-2's arms beside the block's lookup (the never-written block is the table's to answer now, `09cb7960`); a write one (`Db::append_pinned`, F9's bound on a direct run's inline value taken on every write; made once, `Db::direct_inline`); `batch_fits` a third of one an op (F9's value bound as an add a record; two ors a record and exact off the loads' path, `801c19f7`). `Wal::replay_frames` 7.0 a replayed record under, the floor's hoist | green |
+| b16 | `801c19f7` (step 0's cost taken back; the table's failed-sync test Linux's) | all green, on `f6b78521` (the same engine; the machine's restart cut the run on `801c19f7` in `stride`) | against `5a5fa103`: **green**, every read and scan level, the commit probe under what it was (47,407,113 against 47,451,293) | green |
+| b18 | `c87b507a` (the envelope's first version read no more, `6fafd6f8`; a handle's read-modify-write under a cipher answers the failure its read met, with the source's check of a read's end) | all green but `lists`, red by the raise's own row: `c87b507a` widened a row main already carries where the raise wanted a row of its own (`ede10e92`, on which `lists` is green) | against `5a5fa103`: **green**, every read, scan and shared-table probe level, the commit probe as b16 read it | green |
+| b19 | `ede10e92` (the raise's row; two tests' premises fixed, `83f79f31` the pager's readers and `9c9f4d83` the paced burst) | all green | not counted: no engine line moved since `c87b507a` | green |
+| b20 | `1cb4e273` (two more tests' premises fixed, `78509561`: the reader that had not started and the cache read past its room) | all green | not counted: no engine line moved since `c87b507a` | green |
+| b21 | `7fa7d3bd` (the cipher-looks session's three fixes by pull request #44, gated before the merge as the trial tree `1d220c73`, which the merge's tree is) | all green | against `5a5fa103`: green, every read, scan and shared-table probe level | green |
+| b22 | `890941f9` (the roadmap's items from the cipher-looks session; the first round in the container that replaced the coordinator's at 03:56Z on 2026-11-30, every target built cold) | running when this was written: `warm/gate/steps` in the coordinator's scratch, or run it again with `sh release/tools/gate.sh WORKTREE OUTDIR` | running with it, against `5a5fa103` | with the gate |
+
+## The coordinator's scratch, and what replaces it
+
+The coordinator's container was replaced at 03:56Z on 2026-11-30: the
+cipher-looks session, archiving itself, passed the coordinator's session
+id, and undid it at once. Nothing pushed was lost. What a fresh container
+needs before a round, in order: `git fetch --unshallow origin` (the clone
+is shallow, which `scripts/base.sh` refuses); `sh scripts/deps.sh` to its
+`all deps ready` line; a round worktree (`git worktree add --detach DIR
+COMMIT`) with `bench/vendor/faster/src` and `COMMIT` copied in from the
+main checkout, since the comparator's fetched sources are not tracked; the
+kept cost script, `sed 's|rm -rf "$SRC" "$BIN" "$BUILD"/tmp-\*|rm -rf
+"$SRC" "$BUILD"/tmp-*|' scripts/cost.sh`, run from the round worktree as
+`COST_DIR=OUT sh cost-keep.sh 5a5fa103`; and `release/tools/gate.sh
+WORKTREE OUTDIR` for the whole gate and both fuzz runs, with
+`release/tools/check3.sh OURS THEIRS WORKTREE FILE...` for a trial merge's
+three checks. A session that is to be archived is archived by the
+coordinator, by the session's own id read from `list_sessions`.
 
 ## Branches still to merge
 
@@ -161,11 +186,11 @@ request at the end, into main, is still Bright's to open and merge.
 | session | branch | what |
 |---|---|---|
 | cipher-bound | `claude/supdb-pretag-cipher-bound` | **done, merged** (`2c8a525`, `921339d`): the compact form's cache test was a priority inversion (the evictor waiting on the hold of a form builder in the idle scheduling class); under a cipher the builder stays in the normal class, and a hold refuses an idle-class thread under debug assertions. A scoped hold the evictor passes was built and did not cure it (`release/findings/flakes/cipher-scoped-hold.diff`). Its price on three cipher cells is open work in `ROADMAP.md`. The wide builders' test was its premise. Record: `release/findings/cipher-bound.md` |
-| cipher-looks | `claude/supdb-pretag-cipher-looks` | `db::cipher_looks`: the close that joins a merge, the read's rest that waits, the read's settle ahead of its walk |
+| cipher-looks | `claude/supdb-pretag-cipher-looks` | **merged, pull request #44 (`7fa7d3bd`), the branch deleted by the merge; the session archived by the coordinator.** Three causes: the close that joins a merge held a form file with no envelope, renamed out from under its build by a promotion (engine, `Vault::standing_disk`, with a test and its mutant); the read's rest that waits and the settle's writer arm were the tests' premise (the backlog's builder joined); the settle's handle arm was the cipher-bound session's inversion, already in. Its whole gate, cross-arm (641 of 641) and the fuzz in four shapes green on its side. Its two open items and its notes on the form builder are in `ROADMAP.md`. Its next piece, the form builder that shares nothing, was moved after the tag by Bright on 2026-11-29 and is the roadmap's first item. The two flakes it saw once on its machine, and the two that stopped its gates, are closed here (`83f79f31`, `9c9f4d83`, `78509561`; `release/findings/flakes.md`) |
 | zpages-flakes | `claude/supdb-pretag-zpages-flakes` | **merged at `895e8e4e`** (`d12725b`, round two `539851a`): I2; the coding taken back (engine: the tick takes the pick again); the residency test's witness; a build's drops of its own output held to the kernel's count and repeated (`vault::File::drop_held`: the cipher's cold test, forced by a skipped drop); the settle test's own evict held the same way; `ahead_recoded 0` (the test waited on attaches ever made). Round three (`dd5f991`): the same wait read at all twenty-nine sites of `tests/zpages.rs`, two early and fixed, all on one helper. **The session's list is done; archived.** **Open for the loops:** `a_build_ahead_bought_while_in_flight_is_trusted_at_once_where_its_read_back_read_the_device`, not reproduced, its fixture now saying which mechanism a failure is |
 | db-flakes | `claude/supdb-pretag-db-flakes` | **done, merged** (`e29ce15`, `ef7b425`): I4 fixed (the test's premise: the segment work lands a finished merge without a commit; the merge held at its start), H closed with its arm, "I5" reconstructed as the zpages `coding_repicks` test, the hunts' scripts and `premise.sh` committed, the `fresh_process` mutant red; found and fixed besides: the two-seams durable test at the helper's stride, and the open's slot test beside a machine-wide sync. Then (`6f276d7`, `3dedd7e`): the fold tests' seal held through their phases (the `onefile` flake of the round on `2c8a525`), an audit of all 133 sites that read a seal or merge in flight (six held nothing, fixed; the family proven once a shape, the binaries run whole under a late reading), and the open-cut tail test's two readings in the right order. **The session's list is done** |
-| wal-format | `claude/supdb-pretag-wal-format` | **Not merged; HM-1's rule is being replaced** (Bright, 2026-11-29). Three versions of a look past the first frame that fails (a lost sector's shape; a header bit for logs synced each frame; a salt in the seed, `51da5c2a`) each refused an honest store or needed one more mechanism, because nothing durable in a log says how far it reaches. Bright's design, priced at the syscall in `release/findings/wal-pages.md`: every 4096-byte page of a log starts with the number of the last commit synced when the page was laid out, never one not yet synced; an open walks to the first frame that fails, at commit R, and refuses if any page header names a commit past R; no stored byte stands where a header does. Sent to the session 2026-11-29 12:25 PM Eastern, in steps: **0**, the branch brought to everything but HM-1's rule (HM-2, F3, F9, F10's own part, F13, the cipher's 4 GiB write, the replay floor's hoist, the fixes that stand alone), gated and sent for a pull request here; **1**, the design written into `wal-pages.md` with every crash window, sync policy, rotation, recycled and written-ahead file, resume, cipher and one-file store, checkpoint and the format's case worked through; **2**, the prototype in the commit path, paired on the durable cells (ordered and shuffled, a mix that syncs each write, large values), the device's bytes a commit and replay's cost a record beside the probe's prediction; **3**, the tests and mutants, the hostile harness's rows, the gate and fuzz. Then one independent read of the result, arranged here |
-| unsafe | `claude/supdb-pretag-unsafe` | **merged at `d6e3bd4c`** (`09ad320`, tail `521f9d8`, `28ad85a`, the third round by pull request #40, `5a5fa103`): US-1 (four racing sites copy by relaxed atomics, TSan 8 races to none; held by `tests/source.rs`, a debug assertion and `sh scripts/check.sh tsan`), US-2, US-3 (the writer's key in a module of its own), `unsafe_op_in_unsafe_fn` denied, and a replay panic under `shared_writers` over a log with frames fixed. The third round (Bright, 2026-11-29: understand and fix the two tradeoffs): on x86-64 the sequence lock's copies are `copy_bytewise`, the C library's small-copy shape in assembly, every access inside the range (read here arm by arm); other targets and the `tsan` group keep the atomic cut. The session's pairing against `1701c3f`: mixed-length reads faster in two sittings, the fixed read level, the in-place update at the suite's shape 4 to 5% slower (+4 instructions outside the copy: `ROADMAP.md`). `scripts/tsan.sh` names one dated nightly and CI has a `tsan` job; four shared-table probes in `scripts/cost.sh`; the in-place test draws 31 lengths, its mutant red 20 of 20. **Open with the session, its branch to be started again from this one:** `db::vault::tests::a_length_read_before_any_tag_is_held_to_the_envelope` answers ENOMEM under `cross-arm` (the crypto pass's test of a forged 16 GiB header; the pager reserves the length's address space before it reads a tag): the failing call and why to be shown, then the test's part or the order fixed. Not archived until that is in and the pull request's `tsan` job has been read |
+| wal-format | `claude/supdb-pretag-wal-format` | **Step 0 merged** (pull request #42, `2324c5c2`): HM-2, F3, F9, F10's own part, F13, a sealed write past one record, the sealed read past a covered record, the floor asked once a batch; its cost taken back here (round b14's row). **The branch started again from `2324c5c2` for HM-1's replacement** (Bright, 2026-11-29): every 4096-byte page of a log starts with the sequence below which every commit was synced when the page was laid out, and an open refuses where a header names past where its walk ends. On the branch: the design with every case worked (`release/findings/wal-pages.md`), the prototype, the pages priced in one binary at no cell past the control's lean (a first 6% was a prototype bug, found by strace: recycled spares cut and no longer pre-written), the honest-crash matrix by model (every state opens under each policy and a cipher; the mutant that names the commit being written red), the every-bit damage test in the three kinds of store with its mutants. Still to come: its gate, the header raised at each commit priced (Bright's decision 5 waits on it), the pricing switch out, the fix of the sealed read-past across a split write, the refusal's words for a newer release's log, and whether the kinds (chained, loose) go where `chain` rewrites the live page's header (in the design, case c). Then one independent read of the whole of it, arranged here, before its pull request |
+| unsafe | `claude/supdb-pretag-unsafe` | **merged at `d6e3bd4c`** (`09ad320`, tail `521f9d8`, `28ad85a`, the third round by pull request #40, `5a5fa103`): US-1 (four racing sites copy by relaxed atomics, TSan 8 races to none; held by `tests/source.rs`, a debug assertion and `sh scripts/check.sh tsan`), US-2, US-3 (the writer's key in a module of its own), `unsafe_op_in_unsafe_fn` denied, and a replay panic under `shared_writers` over a log with frames fixed. The third round (Bright, 2026-11-29: understand and fix the two tradeoffs): on x86-64 the sequence lock's copies are `copy_bytewise`, the C library's small-copy shape in assembly, every access inside the range (read here arm by arm); other targets and the `tsan` group keep the atomic cut. The session's pairing against `1701c3f`: mixed-length reads faster in two sittings, the fixed read level, the in-place update at the suite's shape 4 to 5% slower (+4 instructions outside the copy: `ROADMAP.md`). `scripts/tsan.sh` names one dated nightly and CI has a `tsan` job; four shared-table probes in `scripts/cost.sh`; the in-place test draws 31 lengths, its mutant red 20 of 20. The vault test under `cross-arm` (pull request #41, `4e7fda4e`): the ENOMEM is the emulator's, which lays a guest's shared file map down as a charged anonymous map that a container with no swap refuses past its memory; the test holds a gibibyte to the tag on every host and names which refusal sixteen met. The runner's `tsan` job and `cross-arm` passed on #40. **Done, its branch deleted by the merge, archived** |
 | guarantees | `claude/supdb-pretag-guarantees` | **merged at `c7d97c7`** (`c4aebec`, tail `d89305c`): H1/F5, H2, M4, M5, the test lows, and the review's tail (a held log that could not be cut back writes nothing at its drop; the poison under `Explicit`; a count that the fault binary ran in one file; the oracle's floors from the fdatasyncs issued). **Open with the session:** `a_failed_seal_drops_no_held_batch_it_would_have_covered` fails 2 of 20 alone on `6f276d7` ("the commit after answers the seal's failure"): the test's wait, or a commit acknowledged between a seal's failed step and the failure kept |
 | docs | `claude/supdb-pretag-docs` | **done, merged** (`de6edf7`): the removed options and arms out of the docs, M1, M2, M3, M6 (under a cipher; the kernel key's twin needs the fscrypt set), M7, the doc lows, the public `Options` fields' rustdoc. Its findings beside the docs are in `release/findings/docs.md`: rustdoc ran in no group (now in `lint`, `8b537b6`); `SegmentWriter::last_value` written and never read, and `bench/src/run.rs`'s `hot_starts` counters that nothing emits, both still to take out |
 | crypto | `claude/supdb-pretag-crypto` | **done, merged at `8f861e6b`** (`4a97c21`), its branch holding the coordination branch as of `6f276d7` and gated there with `enc`. Envelope version 2; a sealed log's header of 76 bytes carrying its id, the key wrapped as of id and kind, written whole by `chain` (`Wal::sealed` in place of `Wal::resume`): every changed byte refused, another file's own header read as empty whatever `recycle_wal` says; a retired log put back refused by its sequences under a cipher (`Wal::overlap`); both reviews answered in `release/findings/crypto.md`, with the list left for an outside review. One hunk by hand here: `Seg::open_full`'s refusals go through `Seg::refused`, which keeps the error's kind (the guarantees' tail). **For Bright:** the marker's version 2 refuses cipher stores made before it; the couplings it raises, declared in `scripts/raises.txt`: `src/db.rs` sealed log/manifest code 15 to 16 and `vault::shown` code 0 to 5, `src/db/vault.rs` tests 180 to 182, 12 to 14 and 54 to 55 (and the guarantees' `src/db.rs` pager code 39 to 40) |
@@ -191,8 +216,8 @@ request at the end, into main, is still Bright's to open and merge.
 
 ## After phase 1
 
-- Phase 2: split `src/db.rs` (the renames file read by
-  `scripts/cost-diff.py` lands first, `release/baseline.md` 7.15).
+- Phase 2, the split of `src/db.rs`, is after the tag by Bright's word of
+  2026-11-29 and on the roadmap; nothing of it is owed before the tag.
 - Phase 3's mediums (`release/findings/hostile-input.md`, `unsafe.md`):
   mid-log WAL damage read as a torn tail; a valid segment refused under
   `inline_max` 0; the shared table's sequence lock copying with plain
@@ -201,10 +226,83 @@ request at the end, into main, is still Bright's to open and merge.
   (`release/findings/guarantees.md`, `format.md`, `crypto.md`).
 - Phase 4: the flake hunt's loops to dry on the last merged tree.
 - Phase 5: `docs/engine.md` still names removed options; the roadmap,
-  README and release files.
+  README and release files. A scan of 2026-11-29 for `Options::name`
+  where no struct has the field: `docs/zpages-design.md` names
+  `zpages_seek_ord` and `zpages_shared_counters` with their arms,
+  `docs/runs-form-design.md` four options of a form that was not built,
+  and `tests/fuzz.rs`'s comments on its seeds eight options since removed.
 - Phase 6: measure at the last code commit, C0's kept binaries paired
   beside it on the same host.
 - Phase 7: Bright tags.
+
+## Decided with Bright, 2026-11-29
+
+Each is in the tree where it says; the work it leaves before the tag is
+listed after.
+
+- **A store under a cipher of the layout before this pass is refused**
+  (the marker's version 2), and the layout may change between releases for
+  now: `README.md` says so. The way across is an export and an import in a
+  standard format, on the roadmap (JSON Lines, each column's type found by
+  default, the caller's word over it).
+- **The six rises of the wall are accepted** (`scripts/raises.txt`): the
+  label a refusal shows, a log's header rewrapped where its kind changes,
+  the vault's own tests, a settle asking the cache, the sealed read past a
+  covered record, a newer sealed slot refused. The first three are
+  expected to go with the store in one file.
+- **The store in one file does not block the tag** and is the first work
+  after it (`ROADMAP.md`, first item): a file at a path the caller names,
+  its table by kind and number, a refusal naming a place in it.
+  `README.md`'s status says the layout on disk is not settled.
+- **No outside cryptographic review is waited for.** The pass was reviewed
+  twice by sessions that did not write it, and its ten open questions were
+  taken with Bright one at a time: an envelope that commits to its key, a
+  key of each open's own, `aws-lc-rs` for a hash that touches a key and for
+  the cipher the crate is to supply (the fastest the suite reads; no cell
+  is paid for a cipher's safety), a resumed machine handled as a fork is,
+  keys and working buffers out of swap and core files, all on the roadmap;
+  rollback as documented; `README.md` says a cipher hides a store's
+  contents, not its files' names or sizes.
+- **The tag is `v0.1.0`**, on main after the one pull request; nothing is
+  published to crates.io yet; `README.md` goes on saying a prototype.
+- **A page's header is raised after each sync** (Bright, 2026-11-29, "Try
+  R"), not laid once a page. The wal-format session paired both in the
+  engine (`release/findings/wal-pages.md` on its branch, "The two designs
+  paired, in the engine"): neither moves a cell past the control's lean in
+  two sittings; raised, damage reads as a tear in the last commit alone
+  (345 of 38,783 bytes against 3,656). Its cost, counted in the engine at
+  the session's `949d94bd`: one 16-byte write a sync and nothing else
+  (`strace`), 174.9 instructions a commit in `Wal::raise` (callgrind), 1.2
+  to 1.5 us of CPU for the write here
+  (`release/findings/wal-pages/raise.rs`) on a durable commit of about
+  300 us, no pairing resolving it. The session lands it, and prices the
+  raise riding the commit's own write, which takes the second write away.
+- **`src/db.rs` is split after the tag, not before it** (Bright,
+  2026-11-29): phase 2 is off the list before the tag and on the roadmap
+  (`ROADMAP.md`, low, "`src/db.rs` in modules"), to go with the store in
+  one file. Every gate that reads names moves with a split (`cost` by
+  function, the wall by file), and two sessions still land on the file.
+
+Before the tag, from these: the pages' headers (the wal-format session).
+The form builder that shares nothing is after the tag by Bright's word of
+2026-11-29 ("Put it at the top of the roadmap, high pri, but delay to
+after the tag"): it is `ROADMAP.md`'s first item, and the first tag ships
+the builder in the normal class under a cipher, the three cells leaning
+slower as `release/findings/cipher-bound.md` read them. The cipher-looks
+session ends with the merge of its three fixes. Done:
+the envelope's first version is out of both readers (`6fafd6f8`), and the
+source is held to every read of the store's records ending in the cache's
+check (`c87b507a`, `tests/source.rs` `read_ends_check`; the type that
+makes it so is a low roadmap item). That check found one read that did
+not: a handle's read-modify-write of a key below a shared table, which
+under a cipher answered `Ok(true)` over a chunk that failed its tag,
+having read nothing, and put its value. Fixed in the same commit, held by
+`tests/cipher.rs`
+`a_handles_read_modify_write_answers_the_failure_its_read_met`. Three pointers lead into `release/`
+from outside it, and the last commit, which takes `release/` off, takes
+them with it: `ROADMAP.md`'s to `findings/cipher-bound.md` and to
+`findings/unsafe.md`, and `tests/source.rs`'s comment on the sequence
+lock's copies, to `findings/unsafe.md`.
 
 ## Bright's
 
