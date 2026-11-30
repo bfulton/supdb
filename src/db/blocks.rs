@@ -446,10 +446,13 @@ impl BlockPool {
     /// A pool `new` makes, in the census's list of pools (`by_length`).
     pub(crate) fn joined(cap: usize, on: bool) -> std::sync::Arc<BlockPool> {
         let pool = std::sync::Arc::new(BlockPool::new(cap, on));
-        POOLS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(std::sync::Arc::downgrade(&pool));
+        let mut list = POOLS.lock().unwrap_or_else(|e| e.into_inner());
+        // The pools of stores since closed leave the list here, where one
+        // is made: a process that opened stores and never took a census
+        // kept a word and an allocation for each for its life.
+        list.retain(|w| w.strong_count() > 0);
+        list.push(std::sync::Arc::downgrade(&pool));
+        drop(list);
         pool
     }
 
@@ -1341,6 +1344,23 @@ mod tests {
     /// block under `MAP_FROM` or of a source that does not map never
     /// reaches it. Its counts are its own, so they are held exactly here,
     /// where the process's mapped bytes are not (`tests/mapped.rs`).
+    /// The census's list of pools holds the pools alive and no more: ten
+    /// thousand made and dropped leave it no longer than the tests beside
+    /// this one have stores open, where each stayed for the process's life.
+    #[test]
+    fn a_pool_dropped_leaves_the_list_of_pools() {
+        for _ in 0..10_000 {
+            drop(BlockPool::joined(4, true));
+        }
+        let kept = BlockPool::joined(4, true);
+        let listed = POOLS.lock().unwrap_or_else(|e| e.into_inner()).len();
+        assert!(
+            listed < 5_000,
+            "{listed} pools listed after ten thousand were dropped"
+        );
+        drop(kept);
+    }
+
     #[test]
     fn a_pool_gives_a_block_back_to_its_length_and_keeps_its_cap() {
         const LEN: usize = 4 * MAP_FROM;
