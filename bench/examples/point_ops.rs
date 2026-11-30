@@ -54,6 +54,8 @@
 //!   POINT_OPS_CHURN_MB=N  with several arms, before the clean reads,
 //!                        three threads walking N megabytes each of no
 //!                        store's, ten times: the control for that pass
+//!   POINT_OPS_CHURN_EACH=1  with the churn, the churn again before every
+//!                        round of the clean reads, each round first touches
 //!   POINT_OPS_DIRTY_ROUNDS=N  `reads-dirty` over its keys N times where the
 //!                        other read phase takes `ROUNDS`, for a profile of
 //!                        one of the two
@@ -276,11 +278,21 @@ fn by_turns(arms: &[String], size: u64, dist: KeyDist, rounds: usize) {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    if churn_mb > 0 {
+    // Three buffers made once and held, so that a churn is the walk and not
+    // the pages' faults and zeroing as well.
+    let mut bufs: Vec<Vec<u8>> = (0..3)
+        .map(|_| {
+            if churn_mb > 0 {
+                vec![1u8; churn_mb << 20]
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    let mut churn = move || {
         std::thread::scope(|s| {
-            for _ in 0..3 {
+            for buf in bufs.iter_mut() {
                 s.spawn(move || {
-                    let mut buf = vec![1u8; churn_mb << 20];
                     let mut x = 0u64;
                     for _ in 0..10 {
                         for i in (0..buf.len()).step_by(64) {
@@ -292,14 +304,25 @@ fn by_turns(arms: &[String], size: u64, dist: KeyDist, rounds: usize) {
                 });
             }
         });
+    };
+    // The churn before every round of the clean reads as well, on request
+    // (`POINT_OPS_CHURN_EACH=1`), so that every round is of first touches
+    // on a cache that holds none of the store: what a profile of the cold
+    // gets is taken over.
+    let churn_each = churn_mb > 0 && std::env::var_os("POINT_OPS_CHURN_EACH").is_some();
+    if churn_mb > 0 {
+        churn();
     }
     let ns = |t: Instant, n: usize| t.elapsed().as_nanos() as f64 / n as f64;
     let n = es.len();
-    let turns = |es: &mut Vec<Box<dyn Engine>>, ks: &[[u8; 16]], clean: bool| {
+    let mut turns = |es: &mut Vec<Box<dyn Engine>>, ks: &[[u8; 16]], clean: bool| {
         let mut t_arm = vec![Vec::new(); n];
         for r in 0..rounds {
             for j in 0..n {
                 let i = (j + r) % n;
+                if clean && churn_each {
+                    churn();
+                }
                 let t = Instant::now();
                 let b = if clean {
                     phase_reads_clean(es[i].as_mut(), ks, 1)

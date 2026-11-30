@@ -155,27 +155,156 @@ rule they are not read through. The scanning arm's bursts read the same
 either way. The scanning arm's cells before it read 0.91-1.10x, and its
 first C 1.18-1.36x, its scrambled C 1.22-1.48x and its B and scrambled B
 1.00-1.22x with it, the rest of both families within its control. The
+effect on C resolves at thirty reps a sitting and not at ten: at this
+rung C is a pass of some 17 ms that reads two shapes by rep in both arms,
+3.4-8.4 million a second, the host's two speeds, and four pairs at ten
+reps read the scanning arm's C 0.98-1.11x of itself beside a control
+leaning 0.90-0.97 (`SUPDB_REWARM=none` against `=mixes,scrambled`,
+`bench ab --arms supdb-heldnoframes,faster --size 100000 --passes
+load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled
+--reps 10`, and `--pairs ycsb-C` for the reps), so a re-pricing at the
+row's five reps reads nothing either way. The
 threaded mixes run on a store every arm loads fresh right before them, and
 are not read through; a pairing at three hundred thousand keys still read
 the scanning arm's threaded cells a fifth higher with the scan passes left
 out, so what the scans leave reaches those cells by something other than
 the store's lines, and the step does not claim them.
 
-C on a store read through is the state FASTER's arm always ran it in, and
-the row's C is that cell. It is not the only shape C has. On a store both
-arms meet cold the order is the other way: the probe of first touches,
-one round a process with both arms' stores in it (`POINT_OPS_CHURN_MB=400
-point_ops faster,supdb-heldnoframes 100000 1 zipf-plain 1`, at `6fe2512`,
-five processes, three threads walking 400 MB each of no store's ten times
-before the reads), read FASTER's first-touch gets at 142-163 ns and the
-held arm's at 158-204 in four of five processes, where without the churn
-they read 94-128 and 78-107. Cold, the held arm's get pays more dependent
-misses than FASTER's to reach its record; which of them was not profiled
-cold, where after the threaded scans the profile put the held arm's excess
-on the slot table's load. That cold cell is one the engine loses, and
-`ROADMAP.md` says so. The first row with the read-through is a definition
-step for the mixes, banked on its controls (`bench/CLAUDE.md`, the pass an
-arm skips).
+A row carries point reads in two states, and names them apart. The warm
+cell is C (`ycsb-C`, and `ycsbs-C` in the scrambled family): a store read
+through by the arm's own reads before its family, the state FASTER's arm
+always ran it in, and what a store a process is serving looks like. The
+cold cell is `read-cold`: what a get costs when the machine's caches hold
+none of the store, a process woken after other work, the question the
+warm cell cannot answer. Every arm is brought to one state outside the
+clock and then timed, last on the store the mixes leave (`run::cold_reads`):
+
+- The store read through by the arm's own reads (`run::rewarm`), whatever
+  ran before, so that the state is the cell's own: over a store just
+  loaded, LMDB's first reads were the faults of its mapping's first
+  touches, dearer than any cache.
+- Thirty-two rounds of 256 gets (fewer where the store has fewer than
+  sixty-four times as many keys, 156 at ten thousand) of keys no get of
+  the attempt read before, each after the reading core's own caches are
+  walked over by a buffer of twice its L2 (`run::flush_own_caches`), the
+  last-level cache left as the phases before left it: the control, timed
+  and never in the rate.
+- Thirty-two rounds more of as many fresh keys, each after a churn of
+  every core's caches by memory of no store's (`run::churn_caches`): the
+  last-level cache's bytes in all as `Machine` reads them, split across a
+  thread a core, each walking its share a line at a time, writing, twice.
+  These are the cell. Where `Machine` reads no L3 the cell is left out, as
+  the device's bytes are where no device can be read, and that is its
+  definition there by a measured reason and not for want of a counter. On
+  the hosted macOS runner (three cores, one L2 of 12 MiB for the cluster,
+  no L3 named; CI runs 292 and 297 of `ci.yml`, at `8d91e36` and at a probe
+  taken out after it, `f47f680`) churns of the L2 times one to sixty-four,
+  12 to 768 MiB, held the premise in six tries of fourteen over stores of
+  2.7 and 26 MB, with no trend in the size, and the cold reads read
+  0.9-1.5x the control. The control there was as dear as a cold get,
+  789-1,728 ns: its walk of twice the core's own L2 is already past the
+  last cache the host names, so the two sides did not differ in what the
+  premise sets apart at any size of churn tried.
+
+The sizes are counts (`examples/cold_curve.rs`, the price of a get by its
+place after a churn beside the same keys again, at `33d3a8c`). A store
+does not stay cold for long under its own reads: over a round of 2,048
+fresh keys at a hundred thousand, every arm's cold get fell from its first
+128 gets to its last by a third to a half (the held arm 715 to 347 ns,
+FASTER 486 to 233, LMDB 1,370 to 867, RocksDB 3,377 to 1,751) as its upper
+levels and pages came back, and by three tenths to two fifths within the
+first 512. So a round is the first 256 gets, and the cell is many rounds,
+each churned outside the clock. The churn's size moved the cold gets less
+than the host did between readings: a quarter of the cache a core walked
+twice read the first 128 gets at 659, 430 and 1,229 ns for the held arm,
+FASTER and LMDB, and the whole cache a core walked four times at 728, 763
+and 1,482, at twelve milliseconds against 124. A walk read once over twice
+the cache did not do it (the pass an arm skips, above), and the walk here
+is twice over each line.
+
+Where the churn did not take, the cell would be the warm one under another
+name and nothing in a rate would say so, so the premise is held per arm and
+per pass: the churned rounds read slower than the control's of the same
+index by the sign test at the pairing's level (`run::SIGN_ALPHA`), 23 of 32
+or more (`run::cold_premise_holds`). The two sides differ in what the
+last-level cache holds and in nothing the core holds: without the walk of
+the core's own caches the control, read first, had the lines the
+read-through left in the core, and with no churn at all the cold rounds
+after it read 7-13% slower and passed in four attempts of twenty. An
+attempt that fails is taken again once, the whole of it in its order, and
+a second failure refuses the pass with what both read: a control the
+machine disturbs reads as dear as the cold rounds, the reading thread's own
+CPU doubled across it with the engine's counts the same, once in some fifty
+passes of the forms arm and once in some eight hundred of the others, where
+a churn that took nothing fails both attempts; a retake of the control
+alone, read after the cold rounds, read faster than they had and let a
+liar through. Sixteen rounds took a second attempt in two passes of 88 at
+ten thousand keys, where a cold round reads some 1.25x its control; thirty-
+two read 27 to 32 of 32 in 194 passes of every arm there and of the forms
+arm at a hundred thousand. The liar's test has a binary of its own
+(`tests/cold.rs`), since a test beside it that churns makes its store
+cold. The pass line prints both prices and who ran across each side
+(`coldread`: the reading thread's wall, its own CPU, the other threads'
+CPU and its preemptions). The cell runs in core alone: under a bound the
+churn's buffer would be charged to the pass's group, and out of core a
+first touch is the device's.
+
+Priced as a definition step by alternated runs with and without it, two
+sittings in opposite orders, the cells it cannot reach (every phase before
+it) as the control (`bench ab --arms supdb-heldnoframes,faster` and
+`--arms supdb,lmdb --size 100000 --reps 6 --passes
+load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag`
+against the same with `read-cold`, and `--arms supdb-heldnoframes,faster
+--reps 10 --passes load,lag` against `load,read-cold,lag`, at `4999261`):
+the cells after it, the shuffled load and the lag sweep on the second
+store, read 0.81-1.25x with it where the cells before it read 0.86-1.20x,
+and FASTER's bursts with only the load and the sweep beside the cell
+1.00-1.07x, its load 1.03x and 1.10x: it moves no other cell. That was
+not so while the churn's buffers were the process's for its life: held,
+they moved FASTER's bursts on the fresh store after the cell 1.11-1.37x
+faster in both orders, the cells before it 1.00-1.10x, and given back at
+the cell's end, as they are, 0.82-1.14x either way; why memory held
+beside it moves that cell is not known, and a cell that gives back what it
+made does not leave the question to the cells after it. It adds about half
+a second to a pass at a hundred thousand keys: the read-through, the
+buffer's pages faulted afresh, and thirty-two churns of twelve
+milliseconds.
+
+The cell's first figures, every arm of the roster against FASTER in both
+orders (`pair.sh ARM faster SIZE --passes
+load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,read-cold
+--reps 4`, at `4999261`), FASTER's rate over the arm's, the arm first and
+then FASTER first: the held arm 1.11 and 1.13 at ten thousand keys, 1.01
+and 0.96 at a hundred thousand, 0.95 and 0.94 at three hundred thousand;
+the other supdb arms 1.05-1.23, 0.93-1.02 and 0.92-1.03; LMDB and LMDB
+without sync 1.40-1.69, 1.47-1.52 and 1.58-1.81; RocksDB and RocksDB
+without sync 3.56-3.87, 4.32-4.78 and 4.95-5.15. Cold, FASTER's gets lead
+every supdb arm at ten thousand keys and none of them past it, and lead
+both comparators at every rung. Of 840 passes two took a second attempt
+and none was refused, the fewest slower rounds 23 of 32.
+
+At ten thousand keys, where the cell reads FASTER ahead, the held arm's
+cold get pays three dependent loads where FASTER's pays two, profiled in
+the cell itself, its rounds marked and the reading thread's samples cut to
+them (`SUPDB_LAG_MARK=1 perf record -e cpu-clock -c 50000 -k
+CLOCK_MONOTONIC` over `bench ab --arms supdb-heldnoframes,faster --size
+10000 --reps 30` and the row's passes with `read-cold`, at `4999261`, a
+mark at each round's edges for the profile and not kept, the cell reading
+FASTER at 1.12x under it as without): the live table's slot load (three
+quarters of its probe's samples, a quarter of the get), the record header's
+load in the partition behind it (half of that read's samples) and its slot
+before that (a fifth), where FASTER's waits on its hash bucket's entry
+(36% of its read's samples) and its record's header (46%). At this rung the
+mixes' updates make the live table a large share of the store, and every
+get asks it first. The cold point read at ten thousand keys is a loss the
+design accepts: the live table is the write buffer every read consults before the
+files, and a partition is its file as written, the slot table and the
+records two regions of it mapped and read where they lie, nothing built at
+its open and the same bytes the browser's reader reads; a store that keeps
+one index over everything in memory lays one level fewer. Past ten
+thousand keys the cell reads level or ours. The first row with the read-through is a definition step
+for the mixes, and the first with `read-cold` one for the cold cell, each
+banked on its controls (`bench/CLAUDE.md`, the pass an arm skips).
 
 A bounded row (`ooc`, below) carries two floors more, the seek floors,
 and five counts beside every timed phase of every arm. The counts are
