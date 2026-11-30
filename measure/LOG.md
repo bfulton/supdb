@@ -240,3 +240,30 @@ Boot of 2026-11-30T19:29Z, 2.10GHz class (checked before each run: same class, u
     300,000 on every durable arm and the held arm (9-12 µs against 44-99),
     comparators level (13 cells). The rest single cells.
   - Stepped and not compared: the mixes (712), device bytes (60); `read-cold` new (60).
+
+## 7. Pair 2: quick, ids
+
+- C0 first: `cd /home/user/c0 && KEYS=ids sh scripts/check.sh quick`, 19:52:22Z to
+  20:16:04Z, `all checks passed: quick`. Row `measure/c0-here/quick/20261130T195222Z-b3a043d.json`.
+- Head: `cd /home/user/h30 && KEYS=ids sh scripts/check.sh quick`, 21:23:38Z to
+  21:51:19Z (28 minutes), exit 0, `all checks passed: quick`, no kill. Row
+  `measure/rows-3001060/quick/20261130T212338Z-3001060.json`. Gate
+  (`measure/logs/h30-quick-ids-gate.txt`): class `.../kids`, 1 prior row,
+  `no band yet: fewer than 3 prior rows for every quantity (2288 quantities)`.
+- The pair (`measure/cmp/pair2-quick-ids.txt`, floor `floor-supdb-core-ids`).
+  Floors, head over C0: mem 0.96x, page 1.05x, scan 1.01x, wal 0.83x.
+  Comparators' rate cells: median 1.02x, tenth to ninetieth percentile
+  0.84x to 1.16x; 16 of 456 with every rep apart.
+  - (a) comparators ahead, every rep apart, 55 cells: the 48 of bytes on
+    disk, device bytes and the recovery opens; LMDB without sync over
+    `supdb-ingest` in `ycsbs-E` at 10,000 and 30,000 (1.33x, 1.14x); FASTER
+    over the held arm in the burst at 1% at 10,000 (1.32x),
+    `threads-A-uniform` on one thread at 100,000 (1.30x), and `ycsb-F`,
+    `ycsbs-D`, `ycsbs-F` at 300,000 (1.24x, 1.21x, 1.14x).
+  - (b) worse: none.
+  - (c) better, 35 cells (6 withheld on a comparator). Families:
+    `recover first_read_us` 0.03-0.18x C0's at 100,000 and 300,000 on every
+    durable arm (5-10 µs against 55-201), comparators level, as in pair 1;
+    `recover open_ms` at 300,000 0.64-0.79x on four arms (68-71 ms against
+    89-107); the shuffled load at 300,000 1.14-1.21x on six arms, where
+    FASTER's reads 1.42x with reps overlapping, so the rung leaned.
