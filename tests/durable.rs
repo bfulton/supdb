@@ -16130,3 +16130,284 @@ fn a_pause_asked_inside_a_landing_returns_after_it() {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// What a store opened at the end of `forty_batches` holds: the keys of
+/// the first `n` batches, and none after.
+#[cfg(target_os = "linux")]
+fn holds_the_first(db: &Db, n: u32, what: &str) {
+    for i in 0..40u32 {
+        let k = format!("k{i:04}");
+        let got = read_vec(db, k.as_bytes());
+        assert_eq!(got.len(), usize::from(i < n), "{what}: {k}");
+    }
+}
+
+/// Under a cipher, with a seal behind the first twenty batches -- the log
+/// not rotated by it, so its covered records stand before the rest -- a
+/// changed byte in a covered record ended the walk there, and the open
+/// dropped the twenty acknowledged batches after the seal. What failed held
+/// only sequences below those of the record of this file's behind it,
+/// which begins below what the seal covers: nothing the open applies, so
+/// the walk goes on past it and reads all forty. A byte changed past the
+/// seal is a record the open would apply: the walk ends there, as at a
+/// torn write.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sealed_log_with_a_covered_record_changed_reads_past_it() {
+    let d = dir("dur-sealed-covered");
+    let opts = Options {
+        direct_ingest: false,
+        seal_rotates_wal: false,
+        ..under_cipher()
+    };
+    let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+    for i in 0..40u32 {
+        put_commit(&mut db, &format!("k{i:04}"), &"v".repeat(100)).unwrap();
+        if i == 19 {
+            db.flush().unwrap();
+            db.settle().unwrap();
+        }
+    }
+    let wal = live_wal_name(&db);
+    assert_eq!(
+        wal_names(&d.with_extension("made")).len(),
+        1,
+        "premise: one log, the seal behind its frames"
+    );
+    killed(db, &d);
+    let log = d.join(&wal);
+    let pristine = std::fs::read(&log).unwrap();
+    // The sealed header, then forty records of one batch each.
+    let (head, record) = (76, 4 + 12 + 167 + 16);
+    assert_eq!(
+        pristine.len(),
+        head + 40 * record,
+        "premise: the records' size"
+    );
+    // A byte of the sixth record's ciphertext: covered by the seal.
+    let mut bytes = pristine.clone();
+    bytes[head + 5 * record + 40] ^= 1;
+    std::fs::write(&log, &bytes).unwrap();
+    let db = Db::open(&d, opts.clone()).expect("a sealed log read past a covered record");
+    holds_the_first(&db, 40, "all forty, past the changed record");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    // A byte of the thirtieth's: past the seal.
+    let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+    for i in 0..40u32 {
+        put_commit(&mut db, &format!("k{i:04}"), &"v".repeat(100)).unwrap();
+        if i == 19 {
+            db.flush().unwrap();
+            db.settle().unwrap();
+        }
+    }
+    let wal = live_wal_name(&db);
+    killed(db, &d);
+    let log = d.join(&wal);
+    let mut bytes = std::fs::read(&log).unwrap();
+    bytes[head + 29 * record + 40] ^= 1;
+    std::fs::write(&log, &bytes).unwrap();
+    let db = Db::open(&d, opts.clone()).expect("a sealed log reads to the batch before");
+    holds_the_first(&db, 29, "to the changed record");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The seed a log file's CRCs are seeded with: splitmix64's finalizer of
+/// the file's id, which anyone who can guess the id can compute.
+fn file_seed(id: u64) -> u32 {
+    let mut z = id.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (z ^ (z >> 31)) as u32
+}
+
+/// A commit frame of sequence `seq` whose own CRC verifies under `seed`,
+/// its batch CRC `batch`: length, CRC, sequence, kind 2, batch CRC.
+fn forged_commit(seq: u64, batch: u32, seed: u32) -> Vec<u8> {
+    let mut body = seq.to_le_bytes().to_vec();
+    body.push(2);
+    body.extend_from_slice(&batch.to_le_bytes());
+    let mut f = 13u32.to_le_bytes().to_vec();
+    f.extend_from_slice(&(common::crc32c_from(0, &body) ^ seed).to_le_bytes());
+    f.extend_from_slice(&body);
+    f
+}
+
+/// Forty-two bytes a caller can put in a value that read, under the seed
+/// of the file `id`, as a whole batch of that file's:
+/// a commit frame, and an empty batch closed by a second whose batch CRC
+/// is the empty input's under the seed.
+fn forged_batch(id: u64) -> Vec<u8> {
+    let seed = file_seed(id);
+    let mut b = forged_commit(1 << 62, 0, seed);
+    b.extend_from_slice(&forged_commit((1 << 62) + 1, seed, seed));
+    b
+}
+
+fn file_id(wal: &str) -> u64 {
+    wal.strip_prefix("wal-").unwrap().parse().unwrap()
+}
+
+/// A value can hold bytes that read, under the file's seed, as a whole
+/// batch of the file's own (`forged_batch`): an open never refuses a store
+/// over them. Under `Always`, a commit whose value holds them, cut short
+/// by a kill mid-write -- never acknowledged -- reads as a torn tail: the
+/// open reads the log to the three commits before (the second review of
+/// the scan past a torn tail, item 1 (a), where that scan refused it).
+#[test]
+fn a_value_that_holds_a_forged_batch_in_a_torn_commit_does_not_refuse_the_store() {
+    let d = dir("dur-forged-torn");
+    let opts = Options {
+        direct_ingest: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+    for k in ["a", "b", "c"] {
+        put_commit(&mut db, k, "small").unwrap();
+    }
+    let wal = live_wal_name(&db);
+    let forged = forged_batch(file_id(&wal));
+    let mut value = vec![b'v'; 100];
+    value.extend_from_slice(&forged);
+    value.resize(8192, b'w');
+    db.put(b"d", &value);
+    db.commit().unwrap();
+    killed(db, &d);
+    let log = d.join(&wal);
+    let mut bytes = std::fs::read(&log).unwrap();
+    let at = bytes
+        .windows(forged.len())
+        .position(|w| w == forged)
+        .expect("premise: the forged bytes in the log");
+    bytes.truncate(at + forged.len() + 100);
+    std::fs::write(&log, &bytes).unwrap();
+    let db = Db::open(&d, opts).expect("a torn commit's value refused the store");
+    for k in ["a", "b", "c"] {
+        reads(&db, k, "small", "the three before");
+    }
+    assert!(read_vec(&db, b"d").is_empty(), "the torn commit");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Under the default options (`Always`, `recycle_wal`, `seal_rotates_wal`
+/// off), a value of a recycled file's last life holding a batch forged for
+/// the id the file is recycled under stands behind the live file's tail:
+/// the store, closed cleanly, opens whole, and again (item 1 (b) of that
+/// review).
+#[test]
+fn a_last_lifes_value_that_holds_a_forged_batch_does_not_refuse_a_store_closed_cleanly() {
+    let d = dir("dur-forged-recycled");
+    let opts = Options {
+        direct_ingest: false,
+        seal_bytes: 64 << 10,
+        seal_max_pct: 0,
+        ..Options::default()
+    };
+    let mut value = Vec::new();
+    for id in 0..48 {
+        value.extend_from_slice(&forged_batch(id));
+    }
+    value.resize(2400, b'x');
+    let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+    let mut i = 0u32;
+    while db.seal_waits().wal_rotations < 6 {
+        db.put(format!("r{i:07}").as_bytes(), &value);
+        db.commit().unwrap();
+        i += 1;
+        assert!(i < 100_000, "the log never rotated");
+    }
+    // On until the live file is a recycled one with its last life's
+    // values behind its own frames.
+    let made = d.with_extension("made");
+    loop {
+        db.put(format!("r{i:07}").as_bytes(), &value);
+        db.commit().unwrap();
+        i += 1;
+        let (live, _, written) = db.wal_durable();
+        let file = std::fs::read(made.join(live.file_name().unwrap())).unwrap_or_default();
+        let id = file_id(live.file_name().unwrap().to_str().unwrap());
+        let forged = forged_batch(id);
+        if file.len() as u64 > written
+            && file[written as usize..]
+                .windows(forged.len())
+                .any(|w| w == forged)
+        {
+            break;
+        }
+        assert!(i < 6_000, "the live file never was a recycled one");
+    }
+    drop(db);
+    std::fs::rename(&made, &d).unwrap();
+    let db = Db::open(&d, opts.clone()).expect("a store closed cleanly refused");
+    assert_eq!(
+        read_vec(&db, format!("r{:07}", i - 1).as_bytes()),
+        vec![value.clone()],
+        "the last commit"
+    );
+    drop(db);
+    let db = Db::open(&d, opts).expect("and at the next open");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Forty anchors forged in a value, each a commit frame with a record frame
+/// behind it whose length runs to one common forged commit frame, in a
+/// torn last batch: the open reads the log to the commits before, under
+/// `Always` and `EveryN` alike (item 1 (c) of that review, where the scan
+/// past the tail spent its budget and refused).
+#[test]
+fn forged_anchors_in_a_torn_value_do_not_refuse_the_store() {
+    for (tag, sync) in [
+        ("always", SyncPolicy::Always),
+        ("every", SyncPolicy::EveryN(u32::MAX)),
+    ] {
+        let d = dir(&format!("dur-forged-budget-{tag}"));
+        let opts = Options {
+            direct_ingest: false,
+            sync,
+            ..Options::default()
+        };
+        let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+        for k in ["a", "b", "c"] {
+            put_commit(&mut db, k, "small").unwrap();
+        }
+        let wal = live_wal_name(&db);
+        let seed = file_seed(file_id(&wal));
+        let len = 256 << 10;
+        let common_at = len - 64;
+        let mut value = vec![b'z'; len];
+        for n in 0..40usize {
+            let a = n * 64;
+            let anchor = forged_commit((1 << 62) + n as u64, 0, seed);
+            value[a..a + 21].copy_from_slice(&anchor);
+            let r = a + 21;
+            let frame = (common_at - r - 8) as u32;
+            value[r..r + 4].copy_from_slice(&frame.to_le_bytes());
+            value[r + 4..r + 8].fill(0);
+            value[r + 16] = 0;
+        }
+        value[common_at..common_at + 21].copy_from_slice(&forged_commit(1 << 63, 0, seed));
+        db.put(b"d", &value);
+        db.commit().unwrap();
+        db.sync().unwrap();
+        killed(db, &d);
+        let log = d.join(&wal);
+        let mut bytes = std::fs::read(&log).unwrap();
+        let tail = forged_commit(1 << 63, 0, seed);
+        let at = bytes
+            .windows(tail.len())
+            .position(|w| w == tail)
+            .expect("premise: the common commit frame in the log");
+        bytes.truncate(at + tail.len() + 16);
+        std::fs::write(&log, &bytes).unwrap();
+        let db = Db::open(&d, opts).unwrap_or_else(|e| panic!("{tag}: refused: {e}"));
+        for k in ["a", "b", "c"] {
+            reads(&db, k, "small", tag);
+        }
+        assert!(read_vec(&db, b"d").is_empty(), "{tag}: the torn commit");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

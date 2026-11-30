@@ -338,6 +338,54 @@ fn a_store_under_a_cipher_opens_under_no_other() {
     holds(&Db::open(&plain, small()).unwrap(), n);
 }
 
+/// A sealed manifest slot of a layout past this release's, its version
+/// byte moved (`SUPDBMAE` and the byte), is a newer release's and is
+/// refused as one, in words, with the directory as found, in either slot:
+/// taken for a torn write, as it was, the slot beside it -- the state
+/// before that release's publish -- opened as the store, a misread.
+#[test]
+fn a_sealed_manifest_of_a_newer_layout_is_refused_and_not_taken_for_torn() {
+    let n = 2_000;
+    let dir = scratch("sealed-slot-newer");
+    {
+        let mut db = Db::create(&dir, under(1)).unwrap();
+        fill(&mut db, n);
+    }
+    let slots: Vec<String> = dir_names(&dir)
+        .into_iter()
+        .filter(|name| {
+            std::fs::read(dir.join(name))
+                .unwrap()
+                .starts_with(b"SUPDBMAE\x01")
+        })
+        .collect();
+    assert_eq!(slots.len(), 2, "premise: two sealed slots, {slots:?}");
+    let found = snapshot(&dir);
+    for slot in &slots {
+        let mut bytes = std::fs::read(dir.join(slot)).unwrap();
+        bytes[8] = 2;
+        std::fs::write(dir.join(slot), &bytes).unwrap();
+        let newer = snapshot(&dir);
+        let e = Db::open(&dir, under(1))
+            .err()
+            .unwrap_or_else(|| panic!("{slot}: opened"));
+        assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{slot}: {e}");
+        assert!(
+            e.to_string().contains(
+                "sealed manifest version 2 is a newer release's; this release reads up to 1"
+            ),
+            "{slot}: in words: {e}"
+        );
+        assert_eq!(
+            snapshot(&dir),
+            newer,
+            "{slot}: a refused open changed the directory"
+        );
+        restore(&dir, &found);
+    }
+    holds(&Db::open(&dir, under(1)).unwrap(), n);
+}
+
 /// The evictor of a store's cache ends with the store, at its close and
 /// at a test's crash (`Db::crash`), as a dead process's does. Left running
 /// at a crash, each crashed store's evictor read the room every twenty
@@ -3494,4 +3542,212 @@ fn a_checkpoint_under_a_cipher_is_refused_and_nothing_changes() {
     assert_eq!(got, [b"held".to_vec()]);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A sealed log record names its length in 32 bits, and a write past what
+/// one holds was refused at its seal, put back, and refused again at every
+/// commit after it, each of which closed it: the store took no commit
+/// until it was reopened. Such a write is sealed as several records now
+/// (`Db::log_records_at_most` stands in for 4 GiB): a batch across them
+/// reads whole after a crash, and a cut through one of them loses the
+/// batch whole and nothing before it.
+#[test]
+fn a_write_past_one_sealed_record_is_sealed_as_several() {
+    let dir = scratch("sealed-split");
+    let opts = Options {
+        direct_ingest: false,
+        ..under(1)
+    };
+    let mut db = Db::create(&dir, opts.clone()).unwrap();
+    db.put(b"a", b"before");
+    db.commit().unwrap();
+    db.log_records_at_most(1000);
+    let big: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+    db.put(b"b", &big);
+    db.put(b"c", b"beside it");
+    db.commit().expect("a write past one record");
+    db.put(b"d", b"after");
+    db.commit().expect("the commit after it");
+    let log = {
+        let (p, _, _) = db.wal_durable();
+        p.file_name().unwrap().to_string_lossy().into_owned()
+    };
+    // A kill: the files as they stand, the store closed, and the files
+    // put back.
+    let was = snapshot(&dir);
+    drop(db);
+    restore(&dir, &was);
+    let file = std::fs::read(dir.join(&log)).unwrap();
+    assert!(file.len() > 20_000, "premise: the batch in the log");
+    // The records, by their lengths behind the sealed header: the batch
+    // past what one holds is in twenty or more.
+    let (mut at, mut records) = (8 + 8 + 12 + 32 + 16, 0);
+    while at + 4 <= file.len() {
+        let len = u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+        if len == 0 || at + 4 + 12 + len + 16 > file.len() {
+            break;
+        }
+        at += 4 + 12 + len + 16;
+        records += 1;
+    }
+    assert!(records >= 22, "sealed as several records: {records}");
+    let read = |db: &Db, k: &[u8]| {
+        let mut out = Vec::new();
+        db.read_all(k, vf(&mut |v| out.push(v.to_vec()))).unwrap();
+        out
+    };
+    let db = Db::open(&dir, opts.clone()).unwrap();
+    assert_eq!(
+        read(&db, b"b"),
+        vec![big.clone()],
+        "the batch across records, whole"
+    );
+    assert_eq!(read(&db, b"c"), vec![b"beside it".to_vec()]);
+    assert_eq!(read(&db, b"d"), vec![b"after".to_vec()]);
+    drop(db);
+    // Cut inside the batch's records: the batch and what follows lost, the
+    // commit before kept.
+    restore(&dir, &was);
+    std::fs::write(dir.join(&log), &file[..file.len() / 2]).unwrap();
+    let db = Db::open(&dir, opts).unwrap();
+    assert_eq!(read(&db, b"a"), vec![b"before".to_vec()]);
+    assert!(read(&db, b"b").is_empty() && read(&db, b"c").is_empty() && read(&db, b"d").is_empty());
+}
+
+/// A write sealed as several records whose first record was changed, in a
+/// log whose records a seal covers (`seal_rotates_wal` off): the records
+/// behind it that begin no batch are the rest of that write, their first
+/// bytes no frame's, and are passed over; the first behind them that
+/// begins a batch begins it below what the seal covers, so what failed was
+/// covered, and the open reads on past it to the commit after the seal.
+/// Where the walk took the first record behind as a batch's, or stopped
+/// at it, the commit after the seal was dropped.
+#[test]
+fn a_changed_record_of_a_covered_write_sealed_as_several_is_read_past() {
+    let dir = scratch("sealed-split-covered");
+    let opts = Options {
+        direct_ingest: false,
+        seal_rotates_wal: false,
+        ..under(1)
+    };
+    let mut db = Db::create(&dir, opts.clone()).unwrap();
+    db.put(b"a", b"before");
+    db.commit().unwrap();
+    db.log_records_at_most(1000);
+    let big: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+    db.put(b"b", &big);
+    db.commit().unwrap();
+    db.put(b"c", b"covered too");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.put(b"d", b"after the seal");
+    db.commit().unwrap();
+    let log = {
+        let (p, _, _) = db.wal_durable();
+        p.file_name().unwrap().to_string_lossy().into_owned()
+    };
+    let was = snapshot(&dir);
+    drop(db);
+    restore(&dir, &was);
+    let mut file = std::fs::read(dir.join(&log)).unwrap();
+    let mut starts = Vec::new();
+    let mut at = 8 + 8 + 12 + 32 + 16;
+    while at + 4 <= file.len() {
+        let len = u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+        if len == 0 || at + 4 + 12 + len + 16 > file.len() {
+            break;
+        }
+        starts.push(at);
+        at += 4 + 12 + len + 16;
+    }
+    assert!(
+        starts.len() >= 24,
+        "premise: a, b in twenty or more, c, d: {}",
+        starts.len()
+    );
+    // A byte of the ciphertext of b's first record.
+    file[starts[1] + 4 + 12 + 5] ^= 1;
+    std::fs::write(dir.join(&log), &file).unwrap();
+    let read = |db: &Db, k: &[u8]| {
+        let mut out = Vec::new();
+        db.read_all(k, vf(&mut |v| out.push(v.to_vec()))).unwrap();
+        out
+    };
+    let db = Db::open(&dir, opts).expect("a covered record read past");
+    assert_eq!(read(&db, b"b"), vec![big], "b, from the seal");
+    assert_eq!(read(&db, b"c"), vec![b"covered too".to_vec()]);
+    assert_eq!(read(&db, b"d"), vec![b"after the seal".to_vec()]);
+}
+
+/// The second review's item 6: under `SyncPolicy::Explicit` a spill holds
+/// several batches, and split at the most a record holds the first record
+/// was whole earlier batches and the head of a large one; a later record
+/// of it torn, the open applied the earlier batches and cut the file at
+/// the end of the record before them, so they stood in the table and not
+/// in the file, and the commits after them stood past a gap. A batch that
+/// does not fit what the record being filled has room for begins a record
+/// of its own. Five small commits, one of 20 KB, a sync, a kill, the log cut
+/// inside the large batch's records; opened, committed to, synced, killed
+/// and opened again: the five and the commit after them, each read.
+#[test]
+fn a_sealed_spill_past_one_record_keeps_the_batches_before_the_one_cut() {
+    let dir = scratch("sealed-spill-split");
+    let opts = Options {
+        direct_ingest: false,
+        sync: supdb::SyncPolicy::Explicit,
+        ..under(1)
+    };
+    let mut db = Db::create(&dir, opts.clone()).unwrap();
+    db.log_records_at_most(1000);
+    for i in 0..5u8 {
+        db.put(&[b'a', i], b"small");
+        db.commit().unwrap();
+    }
+    let big: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+    db.put(b"big", &big);
+    db.commit().unwrap();
+    db.sync().unwrap();
+    let log = {
+        let (p, _, _) = db.wal_durable();
+        p.file_name().unwrap().to_string_lossy().into_owned()
+    };
+    let was = snapshot(&dir);
+    drop(db);
+    restore(&dir, &was);
+    let file = std::fs::read(dir.join(&log)).unwrap();
+    std::fs::write(dir.join(&log), &file[..file.len() - 5000]).unwrap();
+    let read = |db: &Db, k: &[u8]| {
+        let mut out = Vec::new();
+        db.read_all(k, vf(&mut |v| out.push(v.to_vec()))).unwrap();
+        out
+    };
+    let mut db = Db::open(&dir, opts.clone()).expect("a cut inside the large batch opens");
+    for i in 0..5u8 {
+        assert_eq!(
+            read(&db, &[b'a', i]),
+            vec![b"small".to_vec()],
+            "a{i}, at the open"
+        );
+    }
+    assert!(read(&db, b"big").is_empty(), "the batch cut");
+    db.put(b"after", b"it");
+    db.commit().unwrap();
+    db.sync().unwrap();
+    let was = snapshot(&dir);
+    drop(db);
+    restore(&dir, &was);
+    let db = Db::open(&dir, opts).expect("the commit after the cut opens");
+    for i in 0..5u8 {
+        assert_eq!(
+            read(&db, &[b'a', i]),
+            vec![b"small".to_vec()],
+            "a{i}, reopened"
+        );
+    }
+    assert_eq!(
+        read(&db, b"after"),
+        vec![b"it".to_vec()],
+        "the commit after"
+    );
 }

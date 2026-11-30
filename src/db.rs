@@ -156,11 +156,23 @@ fn err(msg: &str) -> std::io::Error {
 /// its key's length in a 16-bit word. Every write refuses a longer one.
 pub const MAX_KEY_LEN: usize = u16::MAX as usize;
 
-/// The longest value a store holds, in bytes: the live table names a
-/// value's length in a 32-bit word. Every write refuses a longer one.
-pub const MAX_VALUE_LEN: usize = u32::MAX as usize;
-// `batch_fits` reads each limit as the bits past it: the two are its shifts.
-const _: () = assert!(MAX_KEY_LEN as u64 == (1 << 16) - 1 && MAX_VALUE_LEN as u64 == (1 << 32) - 1);
+/// The longest value a store holds, in bytes: the log names a record's
+/// length -- its sequence, kind, key and value -- in a 32-bit word, and so
+/// does the live table a value's, keeping `u32::MAX` for a tombstone, so a
+/// value is 4 GiB less the longest key and the log's record head. Every
+/// write refuses a longer one.
+pub const MAX_VALUE_LEN: usize = u32::MAX as usize - WAL_RECORD_HEAD - MAX_KEY_LEN;
+/// A log record's bytes beside its key and value: the sequence, the kind
+/// and the key's length as a uvarint, three bytes at most.
+const WAL_RECORD_HEAD: usize = 8 + 1 + 3;
+// The longest record a write takes fits the log's 32-bit length (`wal_record`),
+// and no value's length is the live table's tombstone (`TOMB_LEN`).
+const _: () = assert!(WAL_RECORD_HEAD + MAX_KEY_LEN + MAX_VALUE_LEN == u32::MAX as usize);
+const _: () = assert!(MAX_VALUE_LEN < TOMB_LEN as usize);
+// `batch_fits` gathers a batch's key lengths by an or, which says whether
+// any is past the limit only where the limit is every bit below a power of
+// two.
+const _: () = assert!(MAX_KEY_LEN as u64 == (1 << 16) - 1);
 
 /// Whether a write of `key` and `value` is one the store can hold: the
 /// one check every write entry point makes before anything of the write
@@ -183,10 +195,102 @@ fn write_fits(key: &[u8], value: &[u8]) -> Result<()> {
 /// then cleared them before every record's call.
 #[inline(never)]
 fn batch_fits(items: &[(&[u8], &[u8])]) -> bool {
-    let past = items.iter().fold(0u64, |m, &(k, v)| {
-        m | (k.len() as u64 >> 16) | (v.len() as u64 >> 32)
+    // No length is past a limit that the lengths gathered by an or are not
+    // past, so a batch whose gathered lengths fit is one whose every record
+    // does: two ors a record, where the value's limit, which is no power
+    // of two since a log record's length bounds it, cost an add a record
+    // as the bits past it. Gathered lengths past a limit are a record past
+    // it, or values of two gibibytes and more that are past it only
+    // together, and are asked again a record at a time.
+    let (keys, values) = items.iter().fold((0usize, 0usize), |(mk, mv), &(k, v)| {
+        (mk | k.len(), mv | v.len())
     });
-    past == 0
+    if keys <= MAX_KEY_LEN && values <= MAX_VALUE_LEN {
+        return true;
+    }
+    batch_fits_each(items)
+}
+
+/// `batch_fits` a record at a time: off the loads' path, for a batch
+/// whose gathered lengths did not say.
+#[cold]
+#[inline(never)]
+fn batch_fits_each(items: &[(&[u8], &[u8])]) -> bool {
+    items
+        .iter()
+        .all(|&(k, v)| k.len() <= MAX_KEY_LEN && v.len() <= MAX_VALUE_LEN)
+}
+
+/// F9 of the format review: the longest record a write takes is the one
+/// whose log frame's 32-bit length holds it, and no value's length is the
+/// live table's tombstone word. A value of `u32::MAX` bytes -- the bound
+/// before, which every write took -- named a frame whose length wrapped,
+/// cutting the log there at the next open, and a chunk the table read as
+/// a tombstone; each is refused now at the bound, by `write_fits` and by
+/// `batch_fits` alike, and the longest value with the longest key fits.
+/// The values are views of an anonymous mapping nothing touches, so no
+/// memory backs them.
+#[cfg(all(test, target_pointer_width = "64", unix))]
+mod value_bound {
+    use super::*;
+
+    #[test]
+    fn a_value_is_refused_where_its_log_frame_would_not_hold_it() {
+        let map = memmap2::MmapOptions::new()
+            .len(u32::MAX as usize + 1)
+            .map_anon()
+            .unwrap();
+        let key = vec![7u8; MAX_KEY_LEN];
+        let at = |n: usize| &map[..n];
+        for (k, n, fits) in [
+            (&key[..], MAX_VALUE_LEN, true),
+            (&key[..], MAX_VALUE_LEN + 1, false),
+            (&b"k"[..], u32::MAX as usize, false),
+            (&b"k"[..], u32::MAX as usize - 1, false),
+            (&b""[..], 0, true),
+        ] {
+            let v = at(n);
+            assert_eq!(
+                write_fits(k, v).is_ok(),
+                fits,
+                "write_fits, {} and {n}",
+                k.len()
+            );
+            assert_eq!(
+                batch_fits(&[(b"a", b"b"), (k, v)]),
+                fits,
+                "batch_fits, {} and {n}",
+                k.len()
+            );
+            if fits {
+                let head = WAL_RECORD_HEAD - 3 + put_uvarint_len(k.len() as u64);
+                assert!(
+                    head + k.len() + n <= u32::MAX as usize,
+                    "the frame holds it"
+                );
+            }
+        }
+        assert!(write_fits(&key, at(1)).is_ok());
+        assert!(write_fits(&vec![0; MAX_KEY_LEN + 1], at(1)).is_err());
+        // Two values that fit, whose lengths gathered by an or do not: the
+        // batch is asked a record at a time, and fits; with a third that
+        // does not fit, it does not.
+        let (a, b) = (1usize << 31, (1usize << 31) - 1);
+        assert!(a <= MAX_VALUE_LEN && (a | b) > MAX_VALUE_LEN);
+        assert!(batch_fits(&[(b"a", at(a)), (b"b", at(b))]));
+        assert!(!batch_fits(&[
+            (b"a", at(a)),
+            (b"b", at(b)),
+            (b"c", at(MAX_VALUE_LEN + 1))
+        ]));
+        assert!(!batch_fits(&[(&vec![0; MAX_KEY_LEN + 1][..], at(1))]));
+    }
+
+    fn put_uvarint_len(v: u64) -> usize {
+        let mut b = Vec::new();
+        put_uvarint(&mut b, v);
+        b.len()
+    }
 }
 
 #[cold]
@@ -4721,6 +4825,9 @@ fn merge_note_end(head: &[u8]) -> Option<u64> {
 struct Wal {
     file: vault::File,
     path: PathBuf,
+    /// Under a cipher, the most plaintext one log record seals
+    /// (`write_sealed`): what its 32-bit length names, less a test's.
+    record_max: usize,
     /// Sequence of the next record to be written.
     seq: u64,
     /// The frames the file does not hold: the batch being staged, from
@@ -5081,6 +5188,9 @@ const FAIL_SYNC_DIR: u8 = 4;
 /// What every commit, sync and flush answers once the store has kept an
 /// error it cannot take back (`Db::lost`): the kept error, in words that
 /// say what the store is doing about it.
+/// The most plaintext one sealed log record holds: its length's word.
+const RECORD_MAX: usize = u32::MAX as usize;
+
 fn lost_answer(e: &std::io::Error) -> std::io::Error {
     std::io::Error::new(
         e.kind(),
@@ -5215,6 +5325,7 @@ impl Wal {
         let (enc, head) = Wal::begin(path, id, kind)?;
         file.write_all(&head)?;
         Ok(Wal {
+            record_max: RECORD_MAX,
             file,
             path: path.to_path_buf(),
             seq: 0,
@@ -5364,6 +5475,7 @@ impl Wal {
             file.write_all(&head)?;
             vault::rename(spare, path)?;
             return Ok(Wal {
+                record_max: RECORD_MAX,
                 file,
                 path: path.to_path_buf(),
                 seq: 0,
@@ -5405,6 +5517,7 @@ impl Wal {
         file.seek(SeekFrom::Start(0))?;
         file.write_all(&wal_header(kind))?;
         let wal = Wal {
+            record_max: RECORD_MAX,
             file,
             path: path.to_path_buf(),
             seq: 0,
@@ -5537,6 +5650,7 @@ impl Wal {
             written
         };
         Ok(Wal {
+            record_max: RECORD_MAX,
             file,
             path: path.to_path_buf(),
             seq,
@@ -5953,33 +6067,63 @@ impl Wal {
     /// staged split off (`spill`) -- so a record that fails its check
     /// takes whole commits with it and no part of one. Neither pre-written nor padded: a
     /// sealed log's end is the first record that fails its tag.
+    ///
+    /// A record names its length in 32 bits, and a write past what one
+    /// holds (`record_max`) is sealed as several, one after another: a
+    /// replay reads the records' plaintexts as one stream of frames, so a
+    /// batch across two is applied where its commit frame is read whole and
+    /// is lost whole where a record of it fails, as a batch is. Sealed as
+    /// one, such a write was refused at its seal, put back, and refused
+    /// again at every commit after it, every one of which closed it.
     #[cold]
     #[inline(never)]
     fn write_sealed(&mut self, from: usize) -> Result<()> {
-        let Some(enc) = &mut self.enc else {
+        if self.enc.is_none() {
             return Err(err("a sealed write of a log in the clear"));
-        };
-        // The seal's seam asked apart from the write's, so a seal
-        // that fails reaches the check below as a real one would.
-        let mut r = if self.fail_next == Some(SEAL_FAILS) {
-            self.fail_next = None;
-            Err(std::io::Error::other(
-                "injected: the log record's seal failed",
-            ))
-        } else {
-            enc.seal_into(self.written, &self.pending[from..], &mut self.sealed)
-        };
-        if r.is_ok() {
-            r = if self.fail_next.is_some() {
-                Err(self.fail_injected(from))
+        }
+        let mut at = from;
+        let mut written = self.written;
+        let mut r = Ok(());
+        // Of a batch larger than a record, the bytes still to seal.
+        let mut big_left = 0usize;
+        while r.is_ok() && at < self.pending.len() {
+            let n = if big_left > 0 {
+                big_left.min(self.record_max)
             } else {
-                self.file.write_all(&self.sealed)
+                match wal_whole_batches(&self.pending, at, self.record_max) {
+                    (fit, _) if fit > at => fit - at,
+                    (_, first) => {
+                        big_left = first - at;
+                        self.record_max
+                    }
+                }
             };
+            big_left = big_left.saturating_sub(n);
+            let enc = self.enc.as_mut().expect("a sealed log");
+            // The seal's seam asked apart from the write's, so a seal
+            // that fails reaches the check below as a real one would.
+            r = if self.fail_next == Some(SEAL_FAILS) {
+                self.fail_next = None;
+                Err(std::io::Error::other(
+                    "injected: the log record's seal failed",
+                ))
+            } else {
+                enc.seal_into(written, &self.pending[at..at + n], &mut self.sealed)
+            };
+            if r.is_ok() {
+                r = if self.fail_next.is_some() {
+                    Err(self.fail_injected(from))
+                } else {
+                    self.file.write_all(&self.sealed)
+                };
+            }
+            written += self.sealed.len() as u64;
+            at += n;
         }
         if let Err(e) = r {
             return Err(self.put_back(e));
         }
-        self.written += self.sealed.len() as u64;
+        self.written = written;
         self.pending.clear();
         Ok(())
     }
@@ -6203,10 +6347,40 @@ impl Wal {
             Sealed::Torn | Sealed::Another => return Ok((from, 0, false)),
         };
         let mut frames = wal_header(kind).to_vec();
-        let ends = enc.open_records(buf, WAL_SEALED_LEN, &mut frames);
+        let mut opened = enc.open_records(buf, WAL_SEALED_LEN, &mut frames);
+        // A record that fails its tag where the first record of this
+        // file's behind it that begins a batch begins it at `from` or
+        // below: what failed held only sequences below that one's, which
+        // this file does not apply -- the slot covers them, or they are an
+        // overlap, which the walk refuses wherever it meets one it can
+        // read (`Wal::overlap`) -- so nothing is lost by it and the walk
+        // goes on from that record, as if the ones between were not
+        // there. A record that begins no batch is the rest of a write
+        // sealed as several (`Wal::write_sealed`), whose first bytes are
+        // no frame's, and is passed over: what it held is below too. A
+        // record that opens is this file's, at its place, under its key,
+        // so no caller's bytes can stand for one. The look's work is held
+        // to what a log's own tail asks, and stops there.
+        let seed = wal_seed(id);
+        let mut budget = WalBudget::of(buf.len());
+        loop {
+            match enc.open_past(
+                buf,
+                &mut opened,
+                &mut |n| budget.spend(n),
+                &mut frames,
+                |plain| wal_batch_first(plain, seed).map(|s| s <= from),
+            ) {
+                Ok(true) => continue,
+                Ok(false) => break,
+                Err(_) if budget.spent() => break,
+                Err(e) => return Err(e),
+            }
+        }
         let (next, valid, ended) =
             Wal::replay_frames(&frames, id, from, floor, first, apply, fill)?;
-        let valid = ends
+        let valid = opened
+            .ends
             .iter()
             .rev()
             .find(|&&(plain_end, _)| plain_end as u64 <= valid)
@@ -6264,6 +6438,8 @@ impl Wal {
         // the commit frame says the whole batch is intact.
         let mut batch: Vec<(u8, u64, usize, usize, usize)> = Vec::new();
         let mut batch_start = p;
+        // A frame of the batch this release does not read, by its kind.
+        let mut odd: Option<u8> = None;
         while buf.len() - p >= FRAME_HEADER {
             let len = u32::from_le_bytes(buf[p..p + 4].try_into().unwrap()) as usize;
             let crc = u32::from_le_bytes(buf[p + 4..p + 8].try_into().unwrap());
@@ -6278,16 +6454,29 @@ impl Wal {
             let seq = u64::from_le_bytes(body[..8].try_into().unwrap());
             let kind = body[8];
             match kind {
-                WAL_COMMIT => {
+                WAL_COMMIT if body.len() == WAL_COMMIT_BODY => {
                     // The commit frame's own CRC, then the batch's. Either
                     // failing means the batch never made it whole, and the
                     // walk ends here -- what a torn tail always meant.
-                    if crc32(body) ^ seed != crc || body.len() != 13 {
+                    if crc32(body) ^ seed != crc {
                         break;
                     }
                     let want = u32::from_le_bytes(body[9..13].try_into().unwrap());
                     if crc32(&buf[batch_start..p]) ^ seed != want {
                         break;
+                    }
+                    // A batch that verifies over a frame this release cannot
+                    // read is a newer release's: refused as one, since read
+                    // without it the batch would drop what it holds.
+                    if let Some(k) = odd {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Unsupported,
+                            format!(
+                                "wal-{id:08} holds a frame of kind {k} that this release \
+                                 does not read, in a batch that verifies at sequence {seq}: \
+                                 a newer release's log"
+                            ),
+                        ));
                     }
                     // Intact. Now the sequence has to be continuous, which is
                     // a statement about durability rather than damage: a gap
@@ -6308,14 +6497,26 @@ impl Wal {
                             return Ok((next_seq, WAL_MAGIC.len() as u64, true));
                         }
                     }
+                    // A record below `from` at or above `floor`, which the
+                    // files before this one already hold (`Wal::overlap`):
+                    // asked once a batch, and only where the two differ --
+                    // under a cipher, where the open names a floor below
+                    // the file's start. In the clear `floor` is `from` and
+                    // the walk of each record asks nothing of it.
+                    if floor < from {
+                        if let Some(&(_, s, _, _, _)) = batch
+                            .iter()
+                            .find(|&&(_, s, _, _, _)| s < from && s >= floor)
+                        {
+                            return Err(Wal::overlap(s, from));
+                        }
+                    }
                     for &(_, s, _, _, _) in &batch {
                         if s >= from {
                             if s != next_seq {
                                 return Err(err("wal sequence gap: a durable record is missing"));
                             }
                             next_seq = s + 1;
-                        } else if s >= floor {
-                            return Err(Wal::overlap(s, from));
                         }
                     }
                     if seq >= from {
@@ -6330,32 +6531,41 @@ impl Wal {
                         }
                     }
                     batch.clear();
+                    odd = None;
                     committed_seq = next_seq;
                     valid_len = end as u64;
                     batch_start = end;
                 }
                 WAL_PUT | WAL_DEL => {
                     // A record frame is checked by its batch, so anything
-                    // malformed here is a batch that will not verify: end the
-                    // walk rather than report damage the commit frame would
-                    // have caught. Its `crc` word is zero by construction.
-                    if crc != 0 {
-                        break;
-                    }
+                    // malformed here is judged by the batch's commit frame:
+                    // a batch that verifies over it holds a frame this
+                    // release cannot read. Its `crc` word is zero by
+                    // construction. Each test is its own early answer:
+                    // written as one chain of options the parse cost seven
+                    // instructions a record more.
                     let mut q = 9usize;
-                    let Some(klen) = get_uvarint(body, &mut q) else {
-                        break;
-                    };
-                    let Some(kend) = q.checked_add(klen as usize).filter(|&e| e <= body.len())
-                    else {
-                        break;
-                    };
-                    if kind == WAL_DEL && kend != body.len() {
-                        break;
+                    let parsed = crc == 0
+                        && match get_uvarint(body, &mut q) {
+                            Some(klen) => match q.checked_add(klen as usize) {
+                                Some(kend)
+                                    if kend <= body.len()
+                                        && (kind == WAL_PUT || kend == body.len()) =>
+                                {
+                                    batch.push((kind, seq, body_at + q, body_at + kend, end));
+                                    true
+                                }
+                                _ => false,
+                            },
+                            None => false,
+                        };
+                    if !parsed {
+                        odd = odd.or(Some(kind));
                     }
-                    batch.push((kind, seq, body_at + q, body_at + kend, end));
                 }
-                _ => break,
+                // A frame of a kind this release does not read: walked past
+                // by its length and judged by its batch, as above.
+                _ => odd = odd.or(Some(kind)),
             }
             p = end;
         }
@@ -6363,6 +6573,112 @@ impl Wal {
         Ok((committed_seq, valid_len, false))
     }
 }
+
+/// Of the frames `pending` holds from `at`, which begin a batch, where the
+/// whole batches that fit in `room` bytes from `at` end, `at` for none;
+/// and where the first batch ends. A sealed write fills a record with
+/// whole batches while they fit (`Wal::write_sealed`), so a record that
+/// fails its tag takes no batch with it that a record before it holds,
+/// and one too large for a record begins records of its own.
+fn wal_whole_batches(pending: &[u8], at: usize, room: usize) -> (usize, usize) {
+    if pending.len() - at <= room {
+        return (pending.len(), pending.len());
+    }
+    let (mut fit, mut first) = (at, None);
+    let mut q = at;
+    while pending.len() - q >= FRAME_HEADER + 9 {
+        let len = u32::from_le_bytes(pending[q..q + 4].try_into().unwrap()) as usize;
+        let end = q + FRAME_HEADER + len;
+        if len == WAL_COMMIT_BODY && pending[q + FRAME_HEADER + 8] == WAL_COMMIT {
+            first.get_or_insert(end);
+            if end - at > room {
+                break;
+            }
+            fit = end;
+        }
+        q = end;
+    }
+    (fit, first.unwrap_or(pending.len()))
+}
+
+/// The sequence of the commit frame at `q` in `buf` where it is one whose
+/// own CRC verifies under `seed`.
+fn wal_commit_at(buf: &[u8], q: usize, seed: u32) -> Option<u64> {
+    let body = buf.get(q + FRAME_HEADER..q + FRAME_HEADER + WAL_COMMIT_BODY)?;
+    let len = u32::from_le_bytes(buf[q..q + 4].try_into().unwrap()) as usize;
+    let crc = u32::from_le_bytes(buf[q + 4..q + 8].try_into().unwrap());
+    (len == WAL_COMMIT_BODY && body[8] == WAL_COMMIT && crc32(body) ^ seed == crc)
+        .then(|| u64::from_le_bytes(body[..8].try_into().unwrap()))
+}
+
+/// Where a sealed record's frames, `plain`, begin with a whole batch under
+/// `seed` -- its frames' lengths walk to a commit frame whose own CRC and
+/// whose batch's verify -- the sequence of its first frame: the least the
+/// record holds, a file's sequences rising. None for a record that begins
+/// no batch, whose first bytes may be no frame's.
+fn wal_batch_first(plain: &[u8], seed: u32) -> Option<u64> {
+    let mut q = 0;
+    while plain.len() - q >= FRAME_HEADER {
+        let len = u32::from_le_bytes(plain[q..q + 4].try_into().unwrap()) as usize;
+        let end = (q + FRAME_HEADER).checked_add(len)?;
+        if end > plain.len() || len < 9 {
+            return None;
+        }
+        if len == WAL_COMMIT_BODY && plain[q + FRAME_HEADER + 8] == WAL_COMMIT {
+            wal_commit_at(plain, q, seed)?;
+            let want = u32::from_le_bytes(plain[q + FRAME_HEADER + 9..end].try_into().unwrap());
+            if crc32(&plain[..q]) ^ seed != want {
+                return None;
+            }
+            let s = plain.get(FRAME_HEADER..FRAME_HEADER + 8)?;
+            return Some(u64::from_le_bytes(s.try_into().unwrap()));
+        }
+        q = end;
+    }
+    None
+}
+
+/// The work a look past a sealed log's failed record may spend: bytes
+/// decrypted, a few times the file's length. An honest file spends about
+/// none, and a file made so that every offset leads to a long trial would
+/// otherwise cost the square of its length (`vault::LogCipher::open_past`).
+/// Spent, it ends the look, and the walk ends where it stands.
+pub(crate) struct WalBudget {
+    left: u64,
+    spent: bool,
+}
+
+impl WalBudget {
+    fn of(len: usize) -> WalBudget {
+        WalBudget {
+            left: 4 * len as u64 + (1 << 20),
+            spent: false,
+        }
+    }
+
+    /// Whether a spend was refused.
+    fn spent(&self) -> bool {
+        self.spent
+    }
+
+    /// `n` more bytes spent, or, once the budget is, an error that ends
+    /// the look (`spent`).
+    pub(crate) fn spend(&mut self, n: usize) -> Result<()> {
+        match self.left.checked_sub(n as u64) {
+            Some(left) if !self.spent => {
+                self.left = left;
+                Ok(())
+            }
+            _ => {
+                self.spent = true;
+                Err(err("the look past the log's failed record spent its work"))
+            }
+        }
+    }
+}
+
+/// The length of a commit frame's body: sequence, kind and the batch's CRC.
+const WAL_COMMIT_BODY: usize = 8 + 1 + 4;
 
 /// A conservative key fence, encoded into a segment's file name.
 ///
@@ -9581,7 +9897,11 @@ impl SegmentWriter {
     /// The writer over `out`, which holds the file's zeroed head and
     /// nothing else: before the first key.
     fn over(out: AlignedWriter, opts: &SegmentOptions) -> SegmentWriter {
-        let block_size = opts.block_size.max(1);
+        // A block's lengths, and an extent's offset in it, are 32-bit words
+        // (`flush_block`, `BlockBuilder::push`): a block takes at most what
+        // they name, a run past a block's size being a block by itself and
+        // cut at an extent's limit (`end_cut`).
+        let block_size = opts.block_size.clamp(1, u32::MAX as usize);
         SegmentWriter {
             out,
             pos: crate::format::SUPER,
@@ -10440,9 +10760,9 @@ impl SegmentWriter {
         Ok(())
     }
 
-    /// One value of the open key, in append order. A value longer than
-    /// [`MAX_VALUE_LEN`] bytes is refused at `end`; a key's values past it
-    /// all together are written as several extents (`end_cut`).
+    /// One value of the open key, in append order. A value of 4 GiB or
+    /// more is refused at `end`; a key's values past 4 GiB less a byte all
+    /// together are written as several extents (`end_cut`).
     pub fn value(&mut self, v: &[u8]) {
         debug_assert!(self.open_key.is_some(), "value without begin");
         // Raw bytes and a length: the encoding is chosen at `end`, when the
@@ -10881,6 +11201,10 @@ impl SegmentWriter {
             return Ok(());
         }
         let payload = self.builder.take();
+        debug_assert!(
+            payload.len() <= u32::MAX as usize,
+            "a block's length fits its word"
+        );
         // The same three cases `Store::write_block` has: chunked when the
         // payload is worth chunking and the result is smaller, compressed
         // whole when it is not chunkable, verbatim when compression does not
@@ -14029,6 +14353,12 @@ impl ByteArena {
                 "memtable arena: more bytes than it addresses"
             );
             let cap = self.block_len().max((n + 63) & !63);
+            // A block past the plain size is one value's alone: its
+            // offsets past the first plain block's end name slots that
+            // are not published (`block` looks an offset's block up by
+            // its shift), so the next reservation, however small, steps
+            // to a fresh block and never takes the room its rounding left.
+            let room = if cap > self.block_len() { n } else { cap };
             // Not zeroed: a byte is read only past a write that covered
             // it, and zeroing a fresh table's first blocks -- eleven
             // megabytes with the slabs -- cost its first write 3.7 ms,
@@ -14037,7 +14367,7 @@ impl ByteArena {
             self.caps[b].store(cap, AtomicOrdering::Release);
             self.blocks[b].store(p, AtomicOrdering::Release);
             t.at = b << self.shift;
-            t.block_end = t.at + cap;
+            t.block_end = t.at + room;
             t.next_block = b + cap.div_ceil(self.block_len());
             t.block_start = t.at;
         }
@@ -16927,10 +17257,6 @@ impl MemTable {
         chunk
     }
 
-    // Inline: the seal's walk of a table's chains called it at every
-    // record once the lay stood beside that walk, twenty-six instructions
-    // a record by `scripts/cost.sh`'s `merge`.
-    #[inline]
     fn chunk_prev(&self, off: u64) -> u64 {
         if self.stream {
             // One value a key, in its record: no chain.
@@ -25725,6 +26051,13 @@ pub struct Db {
     /// never lowered, so it is at or above every key a frame in the log
     /// names.
     max_key: Vec<u8>,
+    /// The longest run a write into a direct run may hold inline: the
+    /// store's `inline_bytes`, held to what the run's table names a value's
+    /// length in (`REF_LEN_BITS`, `ref_pack`), past which a value goes the
+    /// general way whatever the option says. Made once where the store is:
+    /// taken on every write as the lesser of the two (`goes_direct`), the
+    /// bound cost a write an instruction.
+    direct_inline: usize,
     /// A test's (`Db::emulate_unraised_deletes`): a delete above the
     /// greatest key leaves it where it is, as a writer from before deletes
     /// raised it did. Read only where the delete's key is above it.
@@ -26211,6 +26544,15 @@ impl Reader {
         expect: Option<&[u8]>,
         w: SharedWrite<'_>,
     ) -> Result<CondWrite> {
+        // Refused as `write_shared` refuses a key or a value past its
+        // limit, before anything is read.
+        write_fits(
+            key,
+            match w {
+                SharedWrite::Put(v) | SharedWrite::Append(v) => v,
+                SharedWrite::Delete => &[],
+            },
+        )?;
         self.may_write_shared()?;
         let _e = self.enter();
         let st = self.state();
@@ -26608,6 +26950,8 @@ impl Reader {
     /// made over. `false` where the live table is full, as `put` answers,
     /// nothing written, and what `f` was given then no read of the key's.
     pub fn rmw(&self, key: &[u8], value: &[u8], mut f: impl FnMut(&[u8])) -> Result<bool> {
+        // As `put` refuses a key or a value past its limit.
+        write_fits(key, value)?;
         self.may_write_shared()?;
         let _e = self.enter();
         let st = self.state();
@@ -27334,6 +27678,12 @@ struct Snapshot {
     /// hundred thousand keys.
     bounds: std::sync::Arc<SnapById>,
 }
+
+/// The bit of a block walk's count that says it stopped at the last key of
+/// a window cut short of its sources (`Overlay::cut`) and not at its limit
+/// or the store's end (`Reader::scan_blocks`): the top one, which no count
+/// of keys held in memory reaches.
+const WALK_CUT: usize = 1 << (usize::BITS - 1);
 
 /// Entries a filing may leave in `fresh` before it is folded into `side`.
 const SNAP_FRESH: usize = 256;
@@ -32412,11 +32762,14 @@ impl Reader {
         // three, for a number nothing read.
         if use_cache {
             let seen = self.scan_blocks(from, limit, unsealed, &mut f)?;
-            // A walk short of its limit stopped at the store's end, or at a
-            // window cut short of its sources, which says so
-            // (`FormsState::walk_cut`): asked only of a short walk.
-            if seen < limit && self.fs().walk_cut.get() != 0 {
-                return self.scan_blocks_resumed(limit, seen, unsealed, &mut f);
+            // A walk that stopped at a window cut short of its sources says
+            // so in its count's top bit (`WALK_CUT`), which no count of keys
+            // reaches: one test of the answer in hand, where a compare with
+            // the limit and a read of the forms' state kept the limit and
+            // the handle live across the walk, seven moves a scan
+            // (`scripts/cost.sh`, read by instruction).
+            if seen & WALK_CUT != 0 {
+                return self.scan_blocks_resumed(limit, seen & !WALK_CUT, unsealed, &mut f);
             }
             return Ok(seen);
         }
@@ -37574,8 +37927,8 @@ impl Reader {
             let walked = self.scan_blocks(&from, limit - seen, unsealed, f);
             let again = match &walked {
                 Ok(n) => {
-                    seen += n;
-                    seen < limit && self.fs().walk_cut.get() != 0
+                    seen += n & !WALK_CUT;
+                    n & WALK_CUT != 0
                 }
                 Err(_) => false,
             };
@@ -38195,7 +38548,7 @@ impl Reader {
                     self.count_takes(takes);
                     self.fs().window_resumes.add(0, 1);
                     self.fs().walk_cut.set(1 | (u8::from(canonical) << 1));
-                    return Ok(seen);
+                    return Ok(seen | WALK_CUT);
                 }
                 b += 1;
                 first = false;
@@ -41071,6 +41424,7 @@ impl Db {
         // SAFETY: the one key of the store this create makes, moved into
         // the `Db` it returns.
         let wkey = unsafe { WriterKey::new() };
+        let direct_inline = Db::direct_inline_of(&r.opts);
         let mut db = Db {
             r,
             wkey,
@@ -41088,6 +41442,7 @@ impl Db {
             mem_handed: None,
             read_mode: (0, 0, true),
             max_key: Vec::new(),
+            direct_inline,
             unraised_deletes: false,
             shared_local: TableLocal::default(),
             share_next: false,
@@ -42466,6 +42821,7 @@ impl Db {
             slot,
             needs_log,
         )));
+        let direct_inline = Db::direct_inline_of(&r.opts);
         let mut db = Db {
             r,
             wkey,
@@ -42483,6 +42839,7 @@ impl Db {
             mem_handed: None,
             read_mode: (0, 0, true),
             max_key,
+            direct_inline,
             unraised_deletes: false,
             shared_local: TableLocal::default(),
             share_next: false,
@@ -43280,6 +43637,11 @@ impl Db {
         self.opts.direct_ingest && self.mem().is_empty() && !self.wal.staged()
     }
 
+    /// `direct_inline` under `opts`.
+    fn direct_inline_of(opts: &Options) -> usize {
+        opts.inline_bytes.min(REF_LEN_MASK as usize)
+    }
+
     /// Whether a write goes into the direct run: a key above the store's
     /// greatest -- not the empty key, which is below every other and is
     /// the shape a direct segment's marker takes -- with a value the
@@ -43292,8 +43654,9 @@ impl Db {
         }
         // One value's run is the value itself (`encode_run`'s fixed form),
         // or a one-byte length for an empty value: its size, without the
-        // encoding the record's end makes again.
-        inlines(self.opts.inline_bytes, value.len().max(1))
+        // encoding the record's end makes again, against `inline_bytes`
+        // held to what the run's table names a length in (`direct_inline`).
+        inlines(self.direct_inline, value.len().max(1))
     }
 
     /// The batch has written something the run cannot take. The run's
@@ -43529,6 +43892,16 @@ impl Db {
     }
 
     fn write_if(&mut self, key: &[u8], expect: Option<&[u8]>, w: SharedWrite<'_>) -> Result<bool> {
+        // A key or a value past its limit is refused here, to the caller,
+        // with nothing read or staged: the write below is the pinned one,
+        // past the check `put` and `append` make at their door.
+        write_fits(
+            key,
+            match w {
+                SharedWrite::Put(v) | SharedWrite::Append(v) => v,
+                SharedWrite::Delete => &[],
+            },
+        )?;
         let _op = self.op();
         if self.mem().shared.is_some() {
             return self.write_shared_own_if(key, expect, w);
@@ -48421,6 +48794,14 @@ impl Db {
     #[doc(hidden)]
     pub fn fail_next_loose_wal_sync(&mut self) {
         self.fail_log_sync |= FAIL_SYNC_LOOSE;
+    }
+
+    /// A test's: the most plaintext a sealed log record of the live log
+    /// file holds (`Wal::write_sealed`), so that a write past it is sealed
+    /// as several records as one past 4 GiB is.
+    #[doc(hidden)]
+    pub fn log_records_at_most(&mut self, bytes: usize) {
+        self.wal.record_max = bytes.clamp(1, RECORD_MAX);
     }
 
     /// A test's: the next fsync of the directory a rotation owes its new
@@ -67797,6 +68178,86 @@ mod wal_frames {
             |next, _| Ok(next),
         )?;
         Ok(got)
+    }
+
+    /// A frame as a test lays it: kind, key and value.
+    type Frame<'a> = (u8, &'a [u8], &'a [u8]);
+
+    /// A log file of id 7 at `path` holding `batches`, each its frames as
+    /// `(kind, key, value)` and its commit frame, numbered from zero.
+    fn log_of(path: &Path, batches: &[&[Frame]]) -> Vec<u8> {
+        let seed = wal_seed(7);
+        let mut buf = WAL_MAGIC.to_vec();
+        let mut seq = 0;
+        for b in batches {
+            let at = buf.len();
+            for &(kind, k, v) in b.iter() {
+                wal_frame(&mut buf, at, seq, seed, kind, k, v);
+                seq += 1;
+            }
+            wal_frame(&mut buf, at, seq, seed, WAL_COMMIT, &[], &[]);
+            seq += 1;
+        }
+        std::fs::write(path, &buf).unwrap();
+        buf
+    }
+
+    /// A frame of a kind this release does not read is walked past by its
+    /// length and judged by its batch (F10 of the format review): in a
+    /// batch whose commit frame and CRC verify it is a newer release's
+    /// frame, refused as one, in words, wherever the batch stands -- read
+    /// as the log's end, the batch and every acknowledged one behind it
+    /// were dropped with nothing said. In a batch that does not verify it
+    /// is the log's end, as any byte there is.
+    #[test]
+    fn a_frame_of_a_kind_this_release_does_not_read_is_judged_by_its_batch() {
+        let dir = std::env::temp_dir().join(format!("supdb-next-wal-kind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wal-00000007");
+        let put = |k: &'static [u8]| (WAL_PUT, k, b"v".as_slice());
+        let newer: Frame = (7, b"n", b"");
+        let (a, b, e) = ([put(b"a")], [put(b"b")], [put(b"e")]);
+        for last in [false, true] {
+            let middle = [put(b"c"), newer, put(b"d")];
+            let mut batches: Vec<&[Frame]> = vec![&a, &b, &middle];
+            if !last {
+                batches.push(&e);
+            }
+            log_of(&path, &batches);
+            match replayed(&path, 0) {
+                Ok(got) => panic!("last={last}: a newer release's frame read as {got:?}"),
+                Err(e) => {
+                    assert_eq!(
+                        e.kind(),
+                        std::io::ErrorKind::Unsupported,
+                        "last={last}: {e}"
+                    );
+                    assert!(
+                        e.to_string()
+                            .contains("holds a frame of kind 7 that this release does not read"),
+                        "last={last}: in words: {e}"
+                    );
+                }
+            }
+        }
+        // The same frame in a batch that does not verify: the log's end.
+        let middle = [put(b"c"), newer, put(b"d")];
+        let mut buf = log_of(&path, &[&a, &middle, &e]);
+        // The newer frame's key: behind the header, the first batch (a
+        // put's frame of twenty bytes and its commit frame) and the put
+        // before it in its own batch, past its length, CRC word, sequence,
+        // kind and key length.
+        let key = WAL_MAGIC.len() + (20 + FRAME_HEADER + WAL_COMMIT_BODY) + 20 + 18;
+        assert_eq!(buf[key], b'n', "premise: the newer frame's key");
+        buf[key] ^= 1;
+        std::fs::write(&path, &buf).unwrap();
+        assert_eq!(
+            replayed(&path, 0).unwrap(),
+            ["a=v"],
+            "read to the batch before"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A log that holds its commits (`SyncPolicy::Explicit`) writes none of
