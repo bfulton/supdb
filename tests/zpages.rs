@@ -6033,11 +6033,16 @@ fn a_filter_of_another_layout_cannot_attach_and_never_answers_absent() {
 /// sampled pages -- are a small share of it, and the attach is held to
 /// that share: with the mapping advised random only after the sample,
 /// each of those reads pulled a readahead window in around it, half of
-/// this file and most of a small one.
+/// this file and most of a small one. Every check here that the cache kept
+/// a page is read beside the witness (`Witness`): with the page cache
+/// dropped from outside after a `sync`, every three seconds through the
+/// `test` group, the first of them failed as if the warm had read a file
+/// just built.
 #[cfg(target_os = "linux")]
 #[test]
 fn an_attached_form_file_is_warmed_once_per_process_unless_the_warm_is_off() {
     use std::os::unix::io::AsRawFd;
+    let witness = Witness::new("warm");
     let evict = |p: &Path| {
         let f = std::fs::File::open(p).unwrap();
         f.sync_all().unwrap();
@@ -6065,6 +6070,7 @@ fn an_attached_form_file_is_warmed_once_per_process_unless_the_warm_is_off() {
         "{c:?}"
     );
     // Just built: resident, and the warm after its attach skipped it.
+    witness.holds("the warm of the file just built");
     assert!(
         c.warm_skipped >= c.file_bytes * 3 / 4,
         "found resident: {c:?}"
@@ -6111,12 +6117,15 @@ fn an_attached_form_file_is_warmed_once_per_process_unless_the_warm_is_off() {
             (1, 0),
             "background {background}: {c:?}"
         );
+        // The pages the attach read, still there when the warm looked.
+        witness.holds("the warm of the pages the attach left cold");
         assert_eq!(
             c.warm_bytes,
             ((all - res) * page) as u64,
             "every page the attach left cold, and no other: {c:?}"
         );
         let (res, all) = resident(&file);
+        witness.holds("the file after its warm");
         assert_eq!(res, all, "resident after the warm");
         check(&db, &model, &keys[..300], "after the warm");
         assert_eq!(db.zpage_counts().reads, 300);
@@ -6141,11 +6150,9 @@ fn an_attached_form_file_is_warmed_once_per_process_unless_the_warm_is_off() {
         db.zpages_settle().unwrap();
         let c = db.zpage_counts();
         assert_eq!((c.form_files, c.warms, c.warm_bytes), (1, 0, 0), "{c:?}");
-        assert_eq!(
-            resident(&file),
-            before,
-            "nothing read ahead with the warm off"
-        );
+        let after = resident(&file);
+        witness.holds("the file with the warm off");
+        assert_eq!(after, before, "nothing read ahead with the warm off");
         check(&db, &model, &keys[..300], "cold");
         assert_eq!(db.zpage_counts().reads, 300);
         db.close().unwrap();
