@@ -2635,6 +2635,9 @@ fn a_form_file_is_built_through_a_cache_its_partition_does_not_fit() {
 /// page cache holds afterwards.
 #[test]
 fn a_build_drops_the_ciphertext_behind_its_walk_where_it_is_told_to() {
+    // A check below is that the page cache kept a page: a failure with the
+    // cache dropped from outside says so (`common::witness_here`).
+    common::witness_here("cipher-build-drops");
     let _quiet = one_at_a_time();
     let n = 100_000;
     let cached = |drop_behind: bool| {
