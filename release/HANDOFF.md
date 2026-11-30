@@ -93,7 +93,7 @@ Rounds run on the merged tree (`release/tools/round.sh`):
 | b19 | `ede10e92` (the raise's row; two tests' premises fixed, `83f79f31` the pager's readers and `9c9f4d83` the paced burst) | all green | not counted: no engine line moved since `c87b507a` | green |
 | b20 | `1cb4e273` (two more tests' premises fixed, `78509561`: the reader that had not started and the cache read past its room) | all green | not counted: no engine line moved since `c87b507a` | green |
 | b21 | `7fa7d3bd` (the cipher-looks session's three fixes by pull request #44, gated before the merge as the trial tree `1d220c73`, which the merge's tree is) | all green | against `5a5fa103`: green, every read, scan and shared-table probe level | green |
-| b22 | `890941f9` (the roadmap's items from the cipher-looks session; the first round in the container that replaced the coordinator's at 03:56Z on 2026-11-30, every target built cold) | running when this was written: `warm/gate/steps` in the coordinator's scratch, or run it again with `sh release/tools/gate.sh WORKTREE OUTDIR` | running with it, against `5a5fa103` | with the gate |
+| b22 | `890941f9` (the roadmap's items from the cipher-looks session; the first round in the container that replaced the coordinator's at 03:56Z on 2026-11-30, every target built cold) | all green, from a fresh clone with every target built cold (`sh release/tools/gate.sh WORKTREE OUTDIR`) | against `5a5fa103`: green | green |
 
 ## The coordinator's scratch, and what replaces it
 
