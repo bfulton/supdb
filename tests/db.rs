@@ -9386,6 +9386,82 @@ fn a_scan_resumes_past_a_window_of_keys_with_no_value() {
     }
 }
 
+/// A scan through a handle that resumes past a cut window counts as one
+/// scan in the handle's looks at the canonical forms, and takes back of the
+/// walk it made again exactly what that walk counted: with the forms'
+/// position moved to the handle's own between a walk and its take-back
+/// (`Reader::move_forms_at_resume`) -- the walk read the forms not current
+/// and counted no hit, and a take-back that read the position again would
+/// take one back from none and wrap the count -- the hits never pass the
+/// tries, and the tries are the scans made.
+#[test]
+fn a_resumed_scan_takes_back_what_its_walk_counted_and_no_more() {
+    let d = dir("window-resume-counts");
+    let opts = Options {
+        seal_bytes: 1 << 20,
+        partition_bytes: Some(2 << 10),
+        l0_trigger: 64,
+        scan_block_cache: true,
+        forms_copy_hot_wide: false,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    for k in (0..600u32).step_by(3) {
+        db.append(format!("key-{k:05}").as_bytes(), b"p");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let tail = |k: u32| format!("key-00600x{k:04}");
+    for k in 0..1280u32 {
+        db.append(tail(k).as_bytes(), b"tail");
+    }
+    for k in 100..140u32 {
+        db.delete(tail(k).as_bytes());
+    }
+    db.commit().unwrap();
+    let r = db.reader().unwrap();
+    let (tried0, hit0) = db.canonical_tries();
+    let resumes0 = r.window_resumes();
+    r.move_forms_at_resume(true);
+    let mut scans = 0u64;
+    for from in [tail(98), tail(100), tail(120)] {
+        for limit in [1usize, 3, 5] {
+            let mut keys = 0usize;
+            let mut last: Vec<u8> = Vec::new();
+            let n = r
+                .scan(
+                    from.as_bytes(),
+                    limit,
+                    kv(&mut |k, _| {
+                        if last.as_slice() != k {
+                            keys += 1;
+                            last = k.to_vec();
+                        }
+                    }),
+                )
+                .unwrap();
+            assert_eq!((n, keys), (limit, limit), "from {from} limit {limit}");
+            scans += 1;
+        }
+    }
+    r.move_forms_at_resume(false);
+    assert!(
+        r.window_resumes() > resumes0,
+        "premise: a walk through the handle stopped at a cut window and resumed"
+    );
+    let (tried, hit) = db.canonical_tries();
+    assert_eq!(tried - tried0, scans, "one look at the forms a scan");
+    assert!(
+        hit >= hit0 && hit - hit0 <= tried - tried0,
+        "the hits within the tries: {} of {}",
+        hit.wrapping_sub(hit0),
+        tried - tried0
+    );
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A block wide by its count of keys past the end is copied once its walks
 /// have paid for the copy, and the copy stands past the wide bound: the
 /// inserts after it are appended to it, a delete and an update of keys in it

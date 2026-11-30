@@ -639,9 +639,16 @@ fn handle_refuses(key: &[u8], value: &[u8]) {
     )
     .unwrap();
     let h = db.writer().unwrap();
-    let mut answers = vec![h.put(key, value), h.append(key, value)];
+    let mut answers = vec![
+        h.put(key, value),
+        h.append(key, value),
+        // The writes on a condition, and the read-modify-write.
+        h.put_if(key, None, value).map(|_| true),
+        h.rmw(key, value, common::vf(&mut |_| {})),
+    ];
     if value.len() <= supdb::MAX_VALUE_LEN {
         answers.push(h.delete(key));
+        answers.push(h.delete_if(key, None).map(|_| true));
     }
     for r in answers {
         let e = r.expect_err("a handle's write");
@@ -702,6 +709,9 @@ fn a_key_past_65535_bytes_is_refused_at_every_write() {
             refused(db.commit(), "put");
             db.delete(&long);
             refused(db.commit(), "delete");
+            // The writes on a condition answer the refusal themselves.
+            refused(db.put_if(&long, None, b"long").map(|_| ()), "put_if");
+            refused(db.delete_if(&long, None).map(|_| ()), "delete_if");
             // A batch is refused whole: its key that fits is not written.
             db.append_batch(&[(b"b-fits", b"1"), (&long, b"2")]);
             refused(db.commit(), "append_batch");
@@ -778,6 +788,61 @@ fn a_value_past_4_gib_is_refused_at_every_write() {
     db.close().unwrap();
     handle_refuses(b"k", big);
     drop(map);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A run of ordered ingest keeps a value in its record stream and names
+/// its length in 24 bits (`ref_pack`), and took any value `inline_bytes`
+/// let inline: with `inline_bytes` past 16 MiB, a value of 17 MiB went
+/// into the run with its length cut to its low 24 bits in release, and a
+/// checked build panicked. A value past what the run names goes the
+/// general way now. And the general table gave a value past its arena's
+/// block of 4 MiB a block of its own, whose rounding's room the next
+/// reservation took, at an offset whose slot was never published: a
+/// panic, in either build. Each value reads back whole, live, after a
+/// flush and after a reopen, beside the short ones either side of it.
+#[test]
+fn a_value_past_what_a_run_names_is_taken_whole() {
+    let dir = scratch("direct-long");
+    let opts = supdb::Options {
+        inline_bytes: 32 << 20,
+        ..common::options()
+    };
+    let long: Vec<u8> = (0..(17u32 << 20)).map(|i| (i % 251) as u8).collect();
+    let mut db = supdb::Db::open(&dir, opts.clone()).unwrap();
+    // Appends in key order into an empty store: the run's shape.
+    db.append(b"a", b"short");
+    db.append(b"b", &long);
+    db.append(b"c", b"after");
+    db.commit().unwrap();
+    // And a put of the long value into the general table, with a short
+    // value behind it in the same table: a value past the arena's block
+    // has a block of its own, which the next reservation stepped into.
+    db.put(b"d", &long);
+    db.put(b"e", b"behind");
+    db.commit().unwrap();
+    let check = |db: &supdb::Db, what: &str| {
+        assert_eq!(values(db, b"a"), [b"short".to_vec()], "{what}");
+        let got = values(db, b"b");
+        assert!(
+            got.len() == 1 && got[0] == long,
+            "{what}: the long value whole"
+        );
+        assert_eq!(values(db, b"c"), [b"after".to_vec()], "{what}");
+        let got = values(db, b"d");
+        assert!(
+            got.len() == 1 && got[0] == long,
+            "{what}: the long put whole"
+        );
+        assert_eq!(values(db, b"e"), [b"behind".to_vec()], "{what}");
+    };
+    check(&db, "live");
+    db.flush().unwrap();
+    check(&db, "flushed");
+    db.close().unwrap();
+    let db = supdb::Db::open(&dir, opts).unwrap();
+    check(&db, "reopened");
+    db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
