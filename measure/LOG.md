@@ -313,3 +313,12 @@ Boot of 2026-11-30T19:29Z, 2.10GHz class (checked before each run: same class, u
   `87b88c05` already (the arm's open over `supdb-cipher`'s in one row:
   0.61-0.79 in C0's row here, 0.77-0.97 at `87b88c05`, 0.90-1.05 at `3001060f`).
   `supdb-cipher`'s own opens read level with C0's in the pair.
+
+## 9. Bounded row, 1.25 GiB, numbered, at `3001060f` — stopped on the coordinator's word
+
+- Started 2026-11-30T22:35:03Z (`sh scripts/ooc.sh 1342177280 --out /home/user/base/h30rows`),
+  stopped by hand (SIGTERM) at 22:45Z in rep 2 of the 3M rung: another
+  engine commit is coming, so `3001060f` will not be the commit of record
+  and a three-hour row of it would be retaken. Not a kill under the bound.
+  Its ledger, partial output and stores were removed; the run's group was removed by `ooc.sh`.
+- The head halves of pairs 1 to 3 stay as rows of `3001060f`: they are the reading of the recovery fix.
