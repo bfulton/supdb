@@ -10815,6 +10815,19 @@ fn a_partition_whose_raw_records_are_resident_counts_as_covered() {
             "{what}: built ahead: {:?}",
             db.zpage_counts()
         );
+        // The turn that took the last build ahead in, ended: `tick_until`
+        // returns at the count, which that turn moves as it takes the build
+        // in (`Options::zpages_drive_at_job_end`), and the turn goes on to
+        // look for a partition to build ahead, reading the scans first and
+        // the directory after. A look caught between the two by the scan
+        // and the removal below had read no scan near and then found the
+        // removed partition without a file: it built it ahead, to the hold,
+        // and with no cover the sample waited behind that build through
+        // all three hundred stretches and priced nothing -- once in a gate,
+        // and every run with the look parked there. A tick ends only after
+        // that turn has, and no look is in flight once it has ended: no job
+        // is pending, and the clock is still.
+        wait_steps(&db, 1);
         let n = db.zpage_counts().partitions;
         assert!(
             (3..=8).contains(&n),
@@ -10829,14 +10842,11 @@ fn a_partition_whose_raw_records_are_resident_counts_as_covered() {
             .skip(1)
             .max_by_key(|f| common::store_len(f))
             .unwrap();
-        // Both holds before the file goes: `tick_until` returns at the
-        // count, which the last build ahead's thread moves before the upkeep
-        // has taken its end in, and the take-in drives the builder
-        // (`Options::zpages_drive_at_job_end`) -- the step after it builds
-        // ahead any partition without a file on disk, which with no scan
-        // yet and no hold was the removed one, once in a gate under load.
-        // A census step runs the same drive, so the removal is followed by
-        // one, and the file has to stay gone through it.
+        // The scan and the hold before the file goes: every look from here
+        // on finds the partition without a file, the scan near holds the
+        // builds ahead off it, and the hold is for the controller's own
+        // build of it. A census step runs the same look, so the removal is
+        // followed by one, and the file has to stay gone through it.
         db.scan(b"", 10, kv(&mut |_, _| {})).unwrap();
         db.hold_zpage_build(true);
         std::fs::remove_file(&largest).unwrap();
