@@ -1455,11 +1455,15 @@ fn a_seal_the_data_file_has_no_room_for_stops_the_queue() {
     a_data_file_with_no_room_to_grow_is_answered_in(small, "", Refused::Seal);
 }
 
-/// Under a cipher a flush writes beside its seal (an ordered index's
-/// envelope among them), and what is refused first at a flush is not the
-/// seal: every seal lands and the queue goes on, every flush answers the
-/// refusal while there is no room, and once there is the store flushes,
-/// reads as itself and reopens so.
+/// The same device met by a flush under a cipher, its seal landed while
+/// there was room: what the flush writes next is refused, the queue goes
+/// on, every flush answers the refusal while there is no room, and once
+/// there is the store flushes, reads as itself and reopens so. The seal is
+/// landed first because under a cipher it asks for room too, for its
+/// envelope: with growth alone refused, whichever of the two first found
+/// no free range that held it was refused, and the ranges free at that
+/// moment are the ones a durable manifest has given back, so in one run
+/// of forty or so it was the seal, which stops the queue.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_flush_under_a_cipher_with_no_room_answers_it_until_there_is() {
@@ -1489,8 +1493,8 @@ enum Refused {
     Seal,
     /// A merge: answered once.
     Merge,
-    /// Whatever a flush under a cipher writes first: answered by every
-    /// flush while there is no room.
+    /// What a flush under a cipher writes once its seal has landed:
+    /// answered by every flush while there is no room.
     Flush,
 }
 
@@ -1536,17 +1540,28 @@ fn a_data_file_with_no_room_to_grow_is_answered_in(
             });
         }
     }
+    if who == Refused::Flush {
+        // A piece for the flush to write over, sealed and landed while
+        // there is room: no seal is left to ask for any.
+        let pieces = db.levels().1;
+        load(&mut db, &mut model, 2000, "b");
+        db.seal().unwrap();
+        wait_for("the seal's landing, with room", || {
+            db.levels().1 > pieces && !db.in_flight().0
+        });
+    }
     let grown = db.one_counts().unwrap().growths;
     let pieces = db.levels().1;
-    // The merge led to by refusing it any room, free in the data file
-    // or not: it is the first writer to ask once it is let go.
-    if who == Refused::Merge {
-        db.refuse_one_room(true);
-    } else {
+    // The merge, and the flush, led to by refusing any room, free in the
+    // data file or not: each is the first writer to ask, the merge once it
+    // is let go and the flush with no seal beside it.
+    if who == Refused::Seal {
         db.refuse_one_growth(true);
+    } else {
+        db.refuse_one_room(true);
     }
     let e = match who {
-        Refused::Seal | Refused::Flush => {
+        Refused::Seal => {
             // Writes until a seal finds no room: the room free in the data
             // file is taken first.
             let mut failed = None;
@@ -1560,6 +1575,10 @@ fn a_data_file_with_no_room_to_grow_is_answered_in(
             }
             failed.unwrap_or_else(|| panic!("{tag}: no seal ever asked for room"))
         }
+        Refused::Flush => db
+            .flush()
+            .err()
+            .unwrap_or_else(|| panic!("{tag}: the flush found room: {:?}", db.one_counts())),
         Refused::Merge => {
             db.hold_merge_start(false);
             db.settle()
@@ -1596,6 +1615,11 @@ fn a_data_file_with_no_room_to_grow_is_answered_in(
             );
         }
         assert!(!db.in_flight().0, "{tag}: every seal landed");
+        assert_eq!(
+            db.levels().1,
+            pieces,
+            "{tag}: the piece the flush was refused over stands"
+        );
     }
     db.refuse_one_growth(false);
     db.refuse_one_room(false);

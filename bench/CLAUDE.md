@@ -503,11 +503,17 @@ run of fresh processes starts at rep one (`run::first_rep`). The row's
 cells enter it through one function, live or replayed, and a run writes
 them to a ledger as it goes (`ledger`), so a run cut by anything --
 the kill, a timeout, a hand, the disk -- is taken up from its last
-whole rep (`bench run --resume`). The rule: a pass that was made
+whole rep (`bench run --resume`). A cut rep taken again dropped its
+kills with its passes at first, so a retake the bound let through banked
+a roster it had killed beside the series; the ledger keeps a cut rep's
+kills under names of their own now (`Ledger::forget_rep`), the row
+carries them marked `retaken`, and the gate fails a row on any kill. The
+rule: a pass that was made
 independent so that it could be isolated is a checkpoint, and a run is
 what its ledger holds; a result the run discards is work the run does
-not do; and a failure a process boundary was built to contain is
-reported by the boundary, not relayed through it.
+not do; a failure a process boundary was built to contain is
+reported by the boundary, not relayed through it; and a retake drops
+what it will measure again and keeps what no retake undoes.
 
 **A run the session does not hold is the container's to end.** A roster
 of two hours was started detached, with a message scheduled for its end,
@@ -1055,6 +1061,72 @@ control the row carries, and it is read when a cell and its pairing
 disagree; and a difference between a row and a pairing of the same two
 arms is the harness's until the row's shape is reproduced in the pairing.
 
+**A pass an arm skips.** A pairing of the held arm against FASTER at a
+hundred thousand keys read C at 1.09-1.23x FASTER's with the row's passes
+and at 0.86-0.93x with `scan-threaded` left out, in eight alternated
+sittings of thirty reps, both orders, every sitting the same way (`bench ab
+--arms supdb-heldnoframes,faster --size 100000 --reps 30 --passes
+load,read,read-threaded,scan[,scan-threaded],mixes`, at `55a6359`), and the
+gets took the same instructions either way, 28,485,756 under callgrind
+toggled on the arm's `get` over a whole pairing at thirty thousand keys.
+FASTER has no ordered scan, so it skips the scan passes, E, `scan-mixed`
+and the lag sweep's scans, and every pass after one of those follows
+something else for it: its first mix its threaded reads, its scrambled
+family its D. The probe that reads its arms by turns in one process said
+what the threaded scans leave (`examples/point_ops.rs`,
+`POINT_OPS_SCAN_THREADS=3`, one round, the first touches): FASTER's first
+reads beside a store three threads had scanned went from 108-230 ns to
+152-298, its index pushed out of the last-level cache by scans that never
+read it. Cut to C's windows on the writer's thread, a profile put the whole
+excess on one instruction, the wait on the partition's slot-table load,
+2,952 samples against 1,484, the record's load beside it unchanged: the
+scans re-read the records a hundred times and never the slots. The first
+step was a sweep before each mix family of a buffer twice the cache, read a
+line at a time on a thread a CPU, and it moved FASTER's scrambled C and not
+the held arm's C, which read 5.95-5.99 million a second after the threaded
+scans and 7.06-7.34 without them with the sweep in both: read once, the
+buffer did not displace lines the reads before had reused, and the cache's
+replacement policy is not the runner's to know. What every arm's mixes
+begin on now is the store read through by the arm's own reads, the read
+pass's count, outside the clock and before each family (`run::rewarm`),
+which is what FASTER's mixes always began on; the held arm's C read
+1.25-1.33x and FASTER's 1.02-1.11x with it, alternated in both orders, the
+cells before it 0.91-1.13x (DESIGN.md, the pass an arm skips). The rule
+that places it is the skipping arm's: the step brings every arm to the
+state that arm already begins the phase in and changes nothing about how
+that arm is measured, counted by that arm's own cells with and without it.
+FASTER's mixes read 0.84-1.19x of themselves in eight pairs beside its
+control's 0.94-1.13x, and its lag bursts 1.09-1.69x, faster in all eight,
+so the families are read through and the bursts are not. The threaded
+mixes' store is loaded fresh for every arm, and a sibling's pairing still
+read our threaded cells a fifth higher without the scan passes, which the
+step does not claim. And the order the step picks is a choice of shape:
+on a store both arms meet cold FASTER's first touches led ours in the
+probe, 142-163 ns against 158-204, so the row carries that shape too, a
+cell of its own beside the warm one (`read-cold`, DESIGN.md), and C is
+named warm. The cold cell took four readings to earn its premise, each a
+count that said the last was not what it claimed: a control read between
+churned rounds began on the churn's caches; one read after a fresh load
+was LMDB's first faults; one read first after the read-through had the
+core's own lines and let a liar through four times in twenty; and a
+control retaken alone, after the cold rounds, read faster than they had
+and let one through again. And the churn's buffer, held for the process,
+moved FASTER's lag bursts after the cell by up to a third, which a buffer
+given back at the cell's end does not. The
+rules: a pass an arm cannot run makes the pass after it a different
+machine for that arm, so every timed phase whose predecessor differs by arm
+is listed and priced for the step; the step is placed by a rule stated
+before the cells are read, held to the skipping arm's own cells, never by
+which arm a cell favours; a cell whose premise is a state is held to a
+count of that state per pass, against a control that differs from it in
+the one thing the premise names, and a liar is handed to it in a binary of
+its own; a cell gives back what it made before the cell after it; a
+step that makes the machine one state is the arm's own work where the
+state is the arm's own memory, since a buffer of
+no store's leaves what the cache's policy keeps; and a cell whose two
+pass lists disagree is read by the instruction that took the difference
+before a mechanism is named for it.
+
 **One profile, two builds.** The engine's Rust and the comparators' C and
 C++ were compiled under one release profile, which was taken for one build,
 and the comparators' objects said otherwise (GCC records what it was handed
@@ -1128,6 +1200,52 @@ flag a build tool chose for its own reasons -- debug info for the profiler,
 position independence for a library -- is read for what each compiler
 infers from it, by compiling one function both ways under each, before the
 build is called one policy.
+
+**The device bytes that were the process's.** `DESIGN.md` called the
+load's `device_bytes_per_byte` the device's write counter, and it was the
+process's `write_bytes` from `/proc/self/io`: a count of pages dirtied,
+charged as a page goes from clean to dirty. Read beside the device's own
+counter (sectors written in the `stat` of the store's block device) over
+the roster's loads, the two agreed where every page is dirtied once and
+synced once -- `lmdb-nosync` 1.2076 and 1.2076 at ten thousand keys, four
+reps of four -- and parted wherever a page is dirtied again after a sync:
+durable LMDB read 2.006 by the process at three hundred thousand keys and
+1.362 by its device, the count charging the whole folio each commit
+re-dirtied where the device writes the blocks that changed. And it parts
+the other way where a page is dropped dirty: 32 MiB written and removed
+before writeback is 32 MiB to the process and 16 KB to the device
+(`tests/devbytes.rs`). The quantity is read at the device now, and the
+device's counter is the machine's: read across the load alone it took
+the writeback the pass before had left -- `lmdb-nosync` 1.27-1.30 at ten
+thousand keys where synced first it is 1.2076 in every rep, and one rep
+of `supdb` at 259 bytes a byte, the 300 MB of the scan floor's file going
+out in its window -- and it missed what the engine leaves to writeback,
+which for supdb is its ordered indexes, 2.3 MB at three hundred thousand
+keys (written unsynced on purpose, `Options::ord_durable`; a probe synced
+the store's files one at a time and read the device after each). So the
+filesystem is synced before the load's first batch and after the arm's
+`sync`, both outside the clock, and the comparators' reps then agree to
+three or four places at three hundred thousand keys and within a fortieth
+at ten thousand, where a few journal blocks are a percent of the store (`SUPDB_LOAD_BYTES=1 SUPDB_DEVBYTES_SYNC=none|after|both
+bench run --scale quick --reps 3 --passes load --out DIR`, at `fee70e8`).
+The sync ahead of the load changes the state the timed load starts in,
+and was priced by alternating runs with and without it, three of each, in
+two sittings with the order reversed (`SUPDB_DEVBYTES_SYNC=after|both
+bench run --scale quick --reps 3 --passes load --out DIR`, at `dba6b69`):
+the ordered load's ratio, median over arms, read 0.98-1.01 by rung in the
+first sitting and 0.96-1.04 in the second, the shuffled load, which no
+sync reaches, 0.98-1.01 and 1.00-1.04, and the three arms that leaned
+past a twentieth both times leaned both ways on one load path (`supdb`
+0.90 and 0.94 at ten thousand keys, `supdb-settle` 1.22 and 1.10), which
+is position. No effect resolved. Off Linux, and on a filesystem with no
+block device under it, the quantity is omitted, never taken from another
+counter. The first row read at the device is a definition step for this
+quantity, banked on its controls. The rules: a quantity named for a
+counter is read from that counter, and a counter that is the machine's is
+read across a window the work has been made to fill and nothing else to
+enter; and the process's count is still printed beside the device's
+(`SUPDB_LOAD_PHASES`), since where they part says which pages were
+written twice.
 
 ## One repository
 

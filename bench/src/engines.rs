@@ -53,6 +53,12 @@ mod enc;
 pub struct Features {
     pub durable_commit: bool,
     pub transactions: bool,
+    /// Whether a read checks what it fetches against a checksum the engine
+    /// could have been opened to leave unchecked. Matched downward, since
+    /// LMDB has none, so false for every arm of the rosters.
+    /// What no setting takes back -- a log's CRC at a replay, a segment's
+    /// row at an open, a cipher's tag at a decryption -- is not this axis;
+    /// `bench/DESIGN.md` lists it per engine (what each engine verifies).
     pub checksums: bool,
     pub reopen_for_write: bool,
     pub read_your_writes: bool,
@@ -389,6 +395,12 @@ pub trait Engine {
         Vec::new()
     }
 
+    /// PROBE: writes lent to the engine's upkeep thread and not yet filed,
+    /// by its last report, read without taking anything back from it.
+    fn trail(&self) -> Option<u64> {
+        None
+    }
+
     /// What the engine holds in memory, by owner and by capacity: the
     /// bytes behind each structure that a bound on the process is spent
     /// in, which `counters` cannot say since it counts what the structures
@@ -465,6 +477,12 @@ pub trait ThreadWriter {
     /// then makes of `get` and `update_batch` as YCSB's F does.
     fn rmw(&mut self, _key: &[u8], _value: &[u8]) -> Option<Res<usize>> {
         None
+    }
+    /// The end of this thread's share, inside the clock: what the handle
+    /// holds back committed now (`SupdbWriter::rmw`'s staged puts).
+    /// Nothing for an engine that holds nothing back.
+    fn finish(&mut self) -> Res<()> {
+        Ok(())
     }
     /// What this handle counted of its own operations, read on its thread
     /// once its share is done and outside the clock: the threaded mixes'
@@ -682,6 +700,12 @@ pub struct Supdb {
     /// since its last look (`Options::merge_plan_idle` off).
     /// `supdb-ingestnoidleplan`, and `supdb-noidleplan` durable.
     noidleplan: bool,
+    /// A seal writes its one-value records a record at a time, its keys
+    /// kept by the writer as it goes, as before they were laid a batch at
+    /// a time with the keys left in the table's copy
+    /// (`Options::seal_lays_runs` off). `supdb-ingestsealputone`, and
+    /// `supdb-sealputone` durable.
+    sealputone: bool,
     /// The scan phases timed on every scan, as before the clock reads
     /// were gated (`Options::scan_timers`). `supdb-timers`, and
     /// `supdb-ingesttimers` buffered.
@@ -835,6 +859,10 @@ pub struct Supdb {
     /// (`Options::frozen_bytes` at `usize::MAX`): `supdb-frozencount`, and
     /// `supdb-heldpartfrozencount` under the held log.
     frozencount: bool,
+    /// The settle's apply deaf to the ask to give the forms up
+    /// (`Options::settle_apply_looks` off): `supdb-applydeaf`, and
+    /// `supdb-heldpartapplydeaf` under the held log.
+    applydeaf: bool,
     /// The fills' conversion to a copy at the dense count alone, the shape
     /// before light forms converted (`Options::forms_convert_from`):
     /// `supdb-convert16` and `supdb-ingestconvert16`.
@@ -1250,6 +1278,12 @@ struct Policy {
     /// since its last look (`Options::merge_plan_idle` off).
     /// `supdb-ingestnoidleplan`, and `supdb-noidleplan` durable.
     noidleplan: bool,
+    /// A seal writes its one-value records a record at a time, its keys
+    /// kept by the writer as it goes, as before they were laid a batch at
+    /// a time with the keys left in the table's copy
+    /// (`Options::seal_lays_runs` off). `supdb-ingestsealputone`, and
+    /// `supdb-sealputone` durable.
+    sealputone: bool,
     /// The scan phases timed on every scan, as before the clock reads
     /// were gated (`Options::scan_timers`). `supdb-timers`, and
     /// `supdb-ingesttimers` buffered.
@@ -1393,6 +1427,8 @@ struct Policy {
     copythree: bool,
     /// The frozen tables bounded by their count alone: `...frozencount`.
     frozencount: bool,
+    /// The settle's apply deaf to the ask: `...applydeaf`.
+    applydeaf: bool,
     /// The writer's copy line from `DENSEFROM`: `...densefrom`.
     densefrom: usize,
     /// Conversions at the dense count alone: `...convert16`.
@@ -1630,6 +1666,7 @@ impl Default for Policy {
             zbulkaheadwithin: false,
             noland: false,
             noidleplan: false,
+            sealputone: false,
             timers: false,
             tofit: false,
             notrim: false,
@@ -1663,6 +1700,7 @@ impl Default for Policy {
             identityblob: false,
             copythree: false,
             frozencount: false,
+            applydeaf: false,
             densefrom: 0,
             convert16: false,
             settlebuildsfiled: false,
@@ -3185,6 +3223,34 @@ impl Supdb {
         )
     }
 
+    /// `supdb` whose seals write their one-value records a record at a
+    /// time, as before: against `supdb` it prices the batched lay on the
+    /// durable seals.
+    pub fn create_sealputone(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                sealputone: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-ingest` whose seals write their one-value records a record
+    /// at a time, as before: against `supdb-ingest` it prices the batched
+    /// lay on the buffered seals.
+    pub fn create_ingest_sealputone(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                partition: false,
+                durable: false,
+                sealputone: true,
+                ..Policy::default()
+            },
+        )
+    }
+
     /// `supdb` timing every scan's phases, as before the clock reads were
     /// gated: against `supdb` it prices the instrument.
     pub fn create_timers(path: &Path) -> Res<Supdb> {
@@ -4269,6 +4335,7 @@ impl Supdb {
             zbulkaheadwithin,
             noland,
             noidleplan,
+            sealputone,
             timers,
             tofit,
             notrim,
@@ -4307,6 +4374,7 @@ impl Supdb {
             identityblob,
             copythree,
             frozencount,
+            applydeaf,
             densefrom,
             convert16,
             settlebuildsfiled,
@@ -4470,6 +4538,7 @@ impl Supdb {
             zpages_bulk_ahead: !zbulknoahead,
             zpages_bulk_ahead_within: zbulkaheadwithin,
             merge_plan_idle: !noidleplan,
+            seal_lays_runs: !sealputone,
             forms_to_fit: tofit,
             forms_trim_bytes: if notrim {
                 0
@@ -4570,6 +4639,7 @@ impl Supdb {
             identity_by_keys: !identityblob,
             copy_packed: !copythree,
             frozen_bytes: if frozencount { usize::MAX } else { 0 },
+            settle_apply_looks: !applydeaf,
             forms_convert_from: if densefrom > 0 {
                 densefrom
             } else if convert16 {
@@ -4757,6 +4827,7 @@ impl Supdb {
             zbulkaheadwithin,
             noland,
             noidleplan,
+            sealputone,
             timers,
             tofit,
             notrim,
@@ -4795,6 +4866,7 @@ impl Supdb {
             identityblob,
             copythree,
             frozencount,
+            applydeaf,
             densefrom,
             convert16,
             settlebuildsfiled,
@@ -4985,26 +5057,325 @@ fn handle_counters(r: &supdb::Reader) -> Vec<(&'static str, u64)> {
 }
 
 /// A writer thread's supdb: a `Reader` of its own for the reads, and the
-/// store's one writer, shared with the other threads, for the batches.
+/// store's one writer, shared with the other threads, for the batches and
+/// the read-modify-writes' puts.
 struct SupdbWriter<'a> {
     db: std::sync::Arc<std::sync::Mutex<&'a mut supdb::Db>>,
     r: supdb::Reader,
+    /// This thread's read-modify-writes' puts not yet made (`rmw`), made
+    /// under the writer's lock a hundred at a time.
+    pending: PendingPuts,
+    /// The holds of the writer in which any thread wrote (`make_pending`,
+    /// `update_batch`), counted under the lock once the hold's commit is
+    /// made: a put read under the count that still stands met no other
+    /// thread's write between its read and its put.
+    writes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// The keys each of the last holds wrote (`WriteRing`), taken only
+    /// inside a hold of the writer.
+    wrote: std::sync::Arc<std::sync::Mutex<WriteRing>>,
+    /// The key's newest value as this thread's read found it.
+    newest: Vec<u8>,
+    /// This thread's puts whose key another thread's write had moved since
+    /// the thread's read, made over the writer's read instead
+    /// (`make_pending`).
+    refused: std::cell::Cell<u64>,
+    /// Whether the handle reads the writer's staged batch, as it does from
+    /// its first read-modify-write (`rmw`).
+    dirty: bool,
+}
+
+/// A thread's read-modify-writes' puts in the order it asked them, each a
+/// key, the value its read found the key's newest to be (none for a key it
+/// read no value of) and the value it puts, end to end in one buffer that is kept, so
+/// that a put staged costs no allocation of its own.
+#[derive(Default)]
+struct PendingPuts {
+    bytes: Vec<u8>,
+    /// Each put's key, expected value and value, as ranges of `bytes`.
+    puts: Vec<PendingPut>,
+    /// A bit for each key's hash among the puts: a key whose bit is clear
+    /// has none, which spares the walk of the list most reads would make.
+    filter: [u64; 16],
+}
+
+struct PendingPut {
+    key: std::ops::Range<usize>,
+    expect: Option<std::ops::Range<usize>>,
+    value: std::ops::Range<usize>,
+    /// The count of writing holds (`SupdbWriter::writes`) before the read
+    /// the put was asked over, or `u64::MAX` where it was asked over this
+    /// thread's own put of the key, which is made just before it in the
+    /// same hold.
+    seen: u64,
+}
+
+/// The holds of the writer a `WriteRing` keeps the keys of.
+const WRITE_RING: usize = 64;
+
+/// For each of the last `WRITE_RING` holds of the writer in which a thread
+/// wrote, by the hold's number, a bit for the hash of each key it wrote, in
+/// 4,096 bits: a put whose key no hold since its read set the bit of met no
+/// other thread's write of the key, and is made as it is
+/// (`SupdbWriter::make_pending`). A bit set by another key only checks a
+/// put that needed none.
+struct WriteRing {
+    slots: Vec<[u64; 64]>,
+}
+
+impl WriteRing {
+    fn new() -> WriteRing {
+        WriteRing {
+            slots: vec![[0; 64]; WRITE_RING],
+        }
+    }
+
+    fn bit(key: &[u8]) -> (usize, u64) {
+        let i = ((key_hash(key) >> 40) & 4095) as usize;
+        (i >> 6, 1u64 << (i & 63))
+    }
+
+    /// Hold `hold`'s keys, over what the hold `WRITE_RING` before it left.
+    fn record<'k>(&mut self, hold: u64, keys: impl Iterator<Item = &'k [u8]>) {
+        let slot = &mut self.slots[(hold % WRITE_RING as u64) as usize];
+        *slot = [0; 64];
+        for k in keys {
+            let (w, b) = WriteRing::bit(k);
+            slot[w] |= b;
+        }
+    }
+
+    /// Whether no hold after `seen` up to `now` wrote `key`: false where
+    /// one may have, and for a read older than the ring holds.
+    fn untouched(&self, key: &[u8], seen: u64, now: u64) -> bool {
+        if now - seen >= WRITE_RING as u64 {
+            return false;
+        }
+        let (w, b) = WriteRing::bit(key);
+        (seen + 1..=now).all(|h| self.slots[(h % WRITE_RING as u64) as usize][w] & b == 0)
+    }
+}
+
+/// A key's hash, for the writer's filters of keys.
+fn key_hash(key: &[u8]) -> u64 {
+    let mut h = 0x9E37_79B9_7F4A_7C15u64;
+    let (words, rest) = key.as_chunks::<8>();
+    for w in words {
+        h = (h ^ u64::from_le_bytes(*w)).wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    }
+    for &b in rest {
+        h = (h ^ u64::from(b)).wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    }
+    h
+}
+
+/// The bit of `PendingPuts::filter` a key takes.
+fn pending_bit(key: &[u8]) -> (usize, u64) {
+    let i = (key_hash(key) >> 54) as usize; // ten bits: 1,024 of them
+    (i >> 6, 1u64 << (i & 63))
+}
+
+impl PendingPuts {
+    fn len(&self) -> usize {
+        self.puts.len()
+    }
+
+    fn push(&mut self, key: &[u8], expect: Option<&[u8]>, value: &[u8], seen: u64) {
+        let (w, bit) = pending_bit(key);
+        self.filter[w] |= bit;
+        let mut span = |b: &[u8]| {
+            let at = self.bytes.len();
+            self.bytes.extend_from_slice(b);
+            at..self.bytes.len()
+        };
+        let key = span(key);
+        let expect = expect.map(&mut span);
+        let value = span(value);
+        self.puts.push(PendingPut {
+            key,
+            expect,
+            value,
+            seen,
+        });
+    }
+
+    /// The value of this thread's last put of `key` not yet made: what its
+    /// own reads take as the key's newest.
+    fn newest(&self, key: &[u8]) -> Option<&[u8]> {
+        let (w, bit) = pending_bit(key);
+        if self.filter[w] & bit == 0 {
+            return None;
+        }
+        self.puts
+            .iter()
+            .rev()
+            .find(|p| &self.bytes[p.key.clone()] == key)
+            .map(|p| &self.bytes[p.value.clone()])
+    }
+
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.puts.clear();
+        self.filter = [0; 16];
+    }
 }
 
 impl ThreadWriter for SupdbWriter<'_> {
     fn get(&mut self, key: &[u8]) -> Res<usize> {
+        // A put of this thread's not yet made is the newest it reads.
+        if let Some(v) = self.pending.newest(key) {
+            return Ok(consume(v));
+        }
         supdb_get(&self.r, key)
     }
     fn counters(&self) -> Vec<(&'static str, u64)> {
-        handle_counters(&self.r)
+        let mut c = handle_counters(&self.r);
+        c.push(("refused", self.refused.get()));
+        c
     }
     fn update_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
+        // After the read-modify-writes asked before it.
+        self.make_pending()?;
+        let mut db = self.lock()?;
+        let now = self.writes.load(std::sync::atomic::Ordering::Relaxed);
+        self.wrote
+            .lock()
+            .map_err(|_| "a writer thread panicked holding the ring".to_string())?
+            .record(now + 1, items.iter().map(|&(k, _)| k));
+        db.put_batch(items);
+        let done = db.commit().map_err(|e| e.to_string());
+        self.writes
+            .store(now + 1, std::sync::atomic::Ordering::Release);
+        done
+    }
+    /// A read-modify-write: the key read through this thread's handle,
+    /// which takes no lock, and its value put by the writer later, with the
+    /// thread's other puts, a hundred at a time in one hold of the writer's
+    /// lock, committed as `update_batch` commits a batch, and the rest at
+    /// `finish`. The reads go on while another thread's commit syncs, as
+    /// they did beside a batched put, and no update is lost: a put whose
+    /// key another thread wrote since this thread's read is made over the
+    /// writer's own read of the key, under the lock (`make_pending`). The
+    /// thread's reads of a key it has put take that put's value as the
+    /// newest, so a second read-modify-write of it is made over the first;
+    /// the handle reads the writer's staged batch (`Isolation::Dirty`), as
+    /// a shared table's handles and FASTER's sessions read every write as
+    /// it lands.
+    fn rmw(&mut self, key: &[u8], value: &[u8]) -> Option<Res<usize>> {
+        if !self.dirty {
+            self.r.set_isolation(supdb::Isolation::Dirty);
+            self.dirty = true;
+        }
+        Some((|| {
+            let n = if let Some(v) = self.pending.newest(key) {
+                let n = consume(v);
+                self.newest.clear();
+                self.newest.extend_from_slice(v);
+                let expect = std::mem::take(&mut self.newest);
+                self.pending.push(key, Some(&expect), value, u64::MAX);
+                self.newest = expect;
+                n
+            } else {
+                // Read before the read: a hold that wrote after it is one
+                // the put must be checked against.
+                let seen = self.writes.load(std::sync::atomic::Ordering::Acquire);
+                let newest = &mut self.newest;
+                let (mut n, mut read) = (0usize, false);
+                self.r
+                    .read_all(key, |v| {
+                        n += consume(v);
+                        newest.clear();
+                        newest.extend_from_slice(v);
+                        read = true;
+                    })
+                    .map_err(|e| e.to_string())?;
+                self.pending
+                    .push(key, read.then_some(self.newest.as_slice()), value, seen);
+                n
+            };
+            if self.pending.len() >= crate::run::YCSB_BATCH {
+                self.make_pending()?;
+            }
+            Ok(n)
+        })())
+    }
+    fn finish(&mut self) -> Res<()> {
+        self.make_pending()
+    }
+}
+
+impl<'a> SupdbWriter<'a> {
+    fn lock(&self) -> Res<std::sync::MutexGuard<'_, &'a mut supdb::Db>> {
+        self.db
+            .lock()
+            .map_err(|_| "a writer thread panicked holding the store".to_string())
+    }
+
+    /// This thread's read-modify-writes' puts made, in the order asked,
+    /// under one hold of the writer's lock, and committed. A put no other
+    /// thread's write of its key can have come after the read of -- asked
+    /// over this thread's own put of the key, or of a key no writing hold
+    /// since its read wrote (`WriteRing`) -- is made as it is, the runs of
+    /// such puts one batch each. Any other is made over the writer's read
+    /// of the key, under the lock, where no write can come between the read
+    /// and the put, and counted refused where that read is not the
+    /// thread's. The hold's keys are recorded and its number counted before
+    /// the lock is given back.
+    fn make_pending(&mut self) -> Res<()> {
+        if self.pending.len() == 0 {
+            return Ok(());
+        }
         let mut db = self
             .db
             .lock()
             .map_err(|_| "a writer thread panicked holding the store".to_string())?;
-        db.put_batch(items);
-        db.commit().map_err(|e| e.to_string())
+        let now = self.writes.load(std::sync::atomic::Ordering::Relaxed);
+        let mut ring = self
+            .wrote
+            .lock()
+            .map_err(|_| "a writer thread panicked holding the ring".to_string())?;
+        let PendingPuts { bytes, puts, .. } = &self.pending;
+        let mut run: Vec<(&[u8], &[u8])> = Vec::new();
+        for p in puts {
+            let (key, value) = (&bytes[p.key.clone()], &bytes[p.value.clone()]);
+            if p.seen == u64::MAX || p.seen == now || ring.untouched(key, p.seen, now) {
+                run.push((key, value));
+                continue;
+            }
+            if !run.is_empty() {
+                db.put_batch(&run);
+                run.clear();
+            }
+            // Read under the lock, where no other thread's write can come
+            // between the read and the put, and put over it: a put whose
+            // key moved since this thread's read is counted refused, and
+            // made over the writer's read.
+            let expect = p.expect.clone().map(|r| &bytes[r]);
+            let newest = &mut self.newest;
+            let mut read = false;
+            db.read_all(key, |v| {
+                consume(v);
+                newest.clear();
+                newest.extend_from_slice(v);
+                read = true;
+            })
+            .map_err(|e| e.to_string())?;
+            if read.then_some(newest.as_slice()) != expect {
+                self.refused.set(self.refused.get() + 1);
+            }
+            db.put(key, value);
+        }
+        if !run.is_empty() {
+            db.put_batch(&run);
+        }
+        drop(run);
+        ring.record(now + 1, puts.iter().map(|p| &bytes[p.key.clone()]));
+        drop(ring);
+        let done = db.commit().map_err(|e| e.to_string());
+        self.writes
+            .store(now + 1, std::sync::atomic::Ordering::Release);
+        drop(db);
+        self.pending.clear();
+        done
     }
 }
 
@@ -5032,6 +5403,7 @@ impl ThreadWriter for SupdbSharedWriter<'_> {
         let mut c = handle_counters(&self.r);
         c.push(("lean", self.r.shared_lean_ops()));
         c.push(("rmw_below", self.r.shared_rmw_below()));
+        c.push(("rmw_again", self.r.cond_again()));
         c.push(("fall_asks", self.r.shared_fall_asks()));
         c.push(("freezes", self.freezes.get()));
         c.push(("freeze_us", self.freeze_us.get()));
@@ -5047,7 +5419,9 @@ impl ThreadWriter for SupdbSharedWriter<'_> {
     }
     /// The handle's own read-modify-write (`Reader::rmw`): one probe of
     /// the live table where it holds the key's whole read, as FASTER's
-    /// `Rmw` is one operation.
+    /// `Rmw` is one operation, and a read and a put on condition that the
+    /// key's newest value is still the one read where it does not, both
+    /// again where another thread's write of the key came between.
     fn rmw(&mut self, key: &[u8], value: &[u8]) -> Option<Res<usize>> {
         Some((|| loop {
             // Counted afresh at each try: a try that read through the older
@@ -5186,6 +5560,8 @@ impl Engine for Supdb {
             if self.partition {
                 return if self.frozencount {
                     "supdb-heldpartfrozencount"
+                } else if self.applydeaf {
+                    "supdb-heldpartapplydeaf"
                 } else {
                     "supdb-heldpart"
                 };
@@ -5456,6 +5832,9 @@ impl Engine for Supdb {
         if self.frozencount {
             return "supdb-frozencount";
         }
+        if self.applydeaf {
+            return "supdb-applydeaf";
+        }
         if self.copythree {
             return if self.partition {
                 "supdb-copythree"
@@ -5563,6 +5942,13 @@ impl Engine for Supdb {
                 "supdb-noidleplan"
             } else {
                 "supdb-ingestnoidleplan"
+            };
+        }
+        if self.sealputone {
+            return if self.partition {
+                "supdb-sealputone"
+            } else {
+                "supdb-ingestsealputone"
             };
         }
         if self.timers {
@@ -5797,6 +6183,9 @@ impl Engine for Supdb {
         let db = self.db.as_ref().ok_or("db closed")?;
         supdb_range(db, from, n)
     }
+    fn trail(&self) -> Option<u64> {
+        self.db.as_ref().map(|db| db.upkeep_behind_writes())
+    }
     fn counters(&self) -> Vec<(&'static str, f64)> {
         let Some(db) = self.db.as_ref() else {
             return Vec::new();
@@ -5922,9 +6311,13 @@ impl Engine for Supdb {
             // Who sorted the frozen tables: the seals that found no order
             // on their table, and readers that sorted one alone.
             ("seal_sorts", db.seal_waits().seal_sorts as f64),
+            // The pieces the seals laid a batch of records at a time.
+            ("seal_laid", db.seal_waits().seal_laid as f64),
             ("seal_sort_ms", db.seal_waits().seal_sort_ns as f64 / 1e6),
             ("seal_snap_ms", db.seal_waits().seal_snap_ns as f64 / 1e6),
             ("frozen_sorts", db.frozen_sorts() as f64),
+            // The copies for scans the seals set on their tables.
+            ("seal_table_copies", db.seal_table_snapshots() as f64),
             // What the upkeep thread spent, and the passes it spent it in.
             ("upkeep_ms", db.upkeep_counts()[6] as f64 / 1e3),
             // The writer's holds for the thread and their time
@@ -5938,6 +6331,7 @@ impl Engine for Supdb {
             // the ones its own pin decided.
             ("upkeep_abandons", db.upkeep_abandons() as f64),
             ("upkeep_abandons_pinned", db.upkeep_abandons_pinned() as f64),
+            ("settle_apply_abandons", db.settle_apply_abandons() as f64),
             // The times the cache's own budget bound
             // (`Options::scan_cache_auto`).
             ("cache_bindings", db.cache_bindings() as f64),
@@ -5981,6 +6375,11 @@ impl Engine for Supdb {
             ),
             // The bytes of those tables made whole at their install.
             ("share_populated", db.share_populated() as f64),
+            // The live tables scans closed with no handle writing, and
+            // settled, the store's cache back with no commit
+            // (`Reader::share_idle_counts`).
+            ("share_closed", db.share_idle_counts()[0] as f64),
+            ("share_settled", db.share_idle_counts()[1] as f64),
             // What the forms' upkeep did: see `Db::forms_events`.
             ("blk_by_upkeep", ev[0] as f64),
             ("table_drops", ev[1] as f64),
@@ -6490,10 +6889,12 @@ impl Engine for Supdb {
             });
         }
         let db = std::sync::Arc::new(std::sync::Mutex::new(db));
+        let writes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let wrote = std::sync::Arc::new(std::sync::Mutex::new(WriteRing::new()));
         Ok(readers
             .into_iter()
             .map(|r| {
-                let db = db.clone();
+                let (db, writes, wrote) = (db.clone(), writes.clone(), wrote.clone());
                 Box::new(move || {
                     Ok(if shared {
                         Box::new(SupdbSharedWriter {
@@ -6503,7 +6904,16 @@ impl Engine for Supdb {
                             freeze_us: std::cell::Cell::new(0),
                         }) as Box<dyn ThreadWriter + '_>
                     } else {
-                        Box::new(SupdbWriter { db, r }) as Box<dyn ThreadWriter + '_>
+                        Box::new(SupdbWriter {
+                            db,
+                            r,
+                            pending: PendingPuts::default(),
+                            writes,
+                            wrote,
+                            newest: Vec::new(),
+                            refused: std::cell::Cell::new(0),
+                            dirty: false,
+                        }) as Box<dyn ThreadWriter + '_>
                     })
                 }) as WriterOpener<'_>
             })
@@ -6694,8 +7104,7 @@ impl Rocks {
             o.set_level_zero_file_num_compaction_trigger(8);
         }
         let db = rocksdb::DB::open(&o, path).map_err(|e| e.to_string())?;
-        let mut read = rocksdb::ReadOptions::default();
-        read.set_verify_checksums(false);
+        let read = rocks_read();
         Ok(Rocks {
             db: std::sync::Arc::new(db),
             path: path.to_path_buf(),
@@ -6707,6 +7116,20 @@ impl Rocks {
             read,
         })
     }
+}
+
+/// The read options of every RocksDB read the suite makes: its defaults
+/// with `verify_checksums` off. The checksum axis is matched downward, as
+/// LMDB has no checksum to turn on (`Features::checksums`), and off is
+/// RocksDB's setting for it: a block a read fetches from a table file goes
+/// unchecked, where a block in the block cache is checked by no read and
+/// the memtable carries nothing to check. What it still checks, and what
+/// the option reaches in the suite's shape, is `bench/DESIGN.md`'s, what
+/// each engine verifies.
+fn rocks_read() -> rocksdb::ReadOptions {
+    let mut read = rocksdb::ReadOptions::default();
+    read.set_verify_checksums(false);
+    read
 }
 
 /// One read through whichever handle: the arm's own or a thread's.
@@ -6724,9 +7147,7 @@ fn rocks_get(db: &rocksdb::DB, read: &rocksdb::ReadOptions, key: &[u8]) -> Res<u
 fn rocks_range(db: &rocksdb::DB, from: &[u8], n: usize) -> Res<usize> {
     // By value, and `ReadOptions` does not clone: one per scan, which is
     // one small allocation against a walk of `n` entries.
-    let mut ro = rocksdb::ReadOptions::default();
-    ro.set_verify_checksums(false);
-    let mut it = db.raw_iterator_opt(ro);
+    let mut it = db.raw_iterator_opt(rocks_read());
     it.seek(from);
     let mut bytes = 0usize;
     let mut seen = 0usize;
@@ -6832,8 +7253,7 @@ impl Engine for Rocks {
         // options, made where they are used.
         let db = self.db.clone();
         Ok(Box::new(move || {
-            let mut read = rocksdb::ReadOptions::default();
-            read.set_verify_checksums(false);
+            let read = rocks_read();
             Ok(Box::new(RocksReader { db, read }) as Box<dyn ThreadReader>)
         }))
     }
@@ -6845,8 +7265,7 @@ impl Engine for Rocks {
             .map(|_| {
                 let db = self.db.clone();
                 Box::new(move || {
-                    let mut read = rocksdb::ReadOptions::default();
-                    read.set_verify_checksums(false);
+                    let read = rocks_read();
                     Ok(Box::new(RocksWriter { db, read, sync }) as Box<dyn ThreadWriter>)
                 }) as WriterOpener<'_>
             })
@@ -8079,6 +8498,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-zbulkaheadwithin"
         | "supdb-noland"
         | "supdb-noidleplan"
+        | "supdb-sealputone"
         | "supdb-timers"
         | "supdb-tofit"
         | "supdb-cache256tofit"
@@ -8115,6 +8535,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-copythree"
         | "supdb-ingestcopythree"
         | "supdb-frozencount"
+        | "supdb-applydeaf"
         | "supdb-densefrom"
         | "supdb-ingestdensefrom"
         | "supdb-convert16"
@@ -8178,6 +8599,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestmmapthr"
         | "supdb-ingestnoland"
         | "supdb-ingestnoidleplan"
+        | "supdb-ingestsealputone"
         | "supdb-ingesttimers"
         | "supdb-ingestsyncbeside"
         | "supdb-ingestruncreate"
@@ -8212,6 +8634,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-held8m"
         | "supdb-heldpart"
         | "supdb-heldpartfrozencount"
+        | "supdb-heldpartapplydeaf"
         | "supdb-heldpartsettleconvertquiet"
         | "supdb-heldnfsettleconvertquiet"
         | "supdb-heldnoframes"
@@ -8747,6 +9170,32 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
             },
             dir,
         )?,
+        "supdb-applydeaf" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        applydeaf: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldpartapplydeaf" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        durable: false,
+                        held: true,
+                        applydeaf: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
         "supdb-ingestcopythree" => supdb_arm(
             |d| {
                 Supdb::with_policy(
@@ -9154,6 +9603,8 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
             },
             dir,
         )?,
+        "supdb-sealputone" => supdb_arm(Supdb::create_sealputone, dir)?,
+        "supdb-ingestsealputone" => supdb_arm(Supdb::create_ingest_sealputone, dir)?,
         "supdb-timers" => supdb_arm(Supdb::create_timers, dir)?,
         "supdb-ingesttimers" => supdb_arm(Supdb::create_ingest_timers, dir)?,
         "supdb-tofit" => supdb_arm(Supdb::create_tofit, dir)?,
@@ -9726,6 +10177,86 @@ mod tests {
             assert_eq!(ao.shared_index_slots > 0, s.big && !s.capindex, "{arm}");
             assert_eq!(ao.asym_pins, s.asym, "{arm}");
             assert_eq!(ao.shared_fall_always, s.fallalways, "{arm}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A one-writer arm's read-modify-write is a read through the thread's
+    /// handle and a put the thread makes later, a hundred at a time in one
+    /// hold of the writer (`SupdbWriter::rmw`): a thread's second one of a
+    /// key is made over its first, which its own reads see before it is
+    /// made, and where another thread's write of the key -- a batch, or
+    /// another thread's read-modify-writes -- lands between the read and
+    /// the put, the hold that wrote it has recorded the key (`WriteRing`),
+    /// and the put is made over the writer's read, one refusal counted. A
+    /// put made as it is over the other's write, a hold that recorded no
+    /// keys, or a read of either kind that missed the thread's own put,
+    /// each leaves another count or another value.
+    #[test]
+    fn a_one_writer_rmw_lands_over_a_write_that_came_between() {
+        let root =
+            std::env::temp_dir().join(format!("supdb-bench-rmwbetween-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let key = b"0000000000000007".as_slice();
+        let (was, a1, a2, b) = (vec![1u8; 100], vec![2u8; 70], vec![3u8; 40], vec![4u8; 50]);
+        // The durable arm, and the held log with its table the one writer's.
+        for arm in ["supdb", "supdb-heldnoshare"] {
+            let mut e = open(arm, &root.join(arm), 1).unwrap();
+            e.write_batch(&[(key, was.as_slice())]).unwrap();
+            e.sync().unwrap();
+            {
+                let mut openers = e.thread_writers(2).unwrap();
+                let mut wb = openers.pop().unwrap()().unwrap();
+                let mut wa = openers.pop().unwrap()().unwrap();
+                assert_eq!(wa.rmw(key, &a1).unwrap().unwrap(), 100, "{arm}: as loaded");
+                // The thread's second read-modify-write reads its first.
+                assert_eq!(wa.get(key).unwrap(), 70, "{arm}: its own put");
+                assert_eq!(
+                    wa.rmw(key, &a2).unwrap().unwrap(),
+                    70,
+                    "{arm}: over its own put"
+                );
+                // Another writer's write of the key, committed before the
+                // thread's puts are made.
+                wb.update_batch(&[(key, b.as_slice())]).unwrap();
+                wa.finish().unwrap();
+                let refused = wa
+                    .counters()
+                    .iter()
+                    .find(|(name, _)| *name == "refused")
+                    .map(|&(_, n)| n);
+                assert_eq!(
+                    refused,
+                    Some(1),
+                    "{arm}: the first put refused and made again, the second made over it"
+                );
+                // And the write between them the other thread's
+                // read-modify-write, its hold made first.
+                assert_eq!(
+                    wa.rmw(key, &was).unwrap().unwrap(),
+                    40,
+                    "{arm}: its last put"
+                );
+                assert_eq!(
+                    wb.rmw(key, &b).unwrap().unwrap(),
+                    40,
+                    "{arm}: the other's read"
+                );
+                wb.finish().unwrap();
+                wa.finish().unwrap();
+                let refused = wa
+                    .counters()
+                    .iter()
+                    .find(|(name, _)| *name == "refused")
+                    .map(|&(_, n)| n);
+                assert_eq!(refused, Some(2), "{arm}: the other's hold recorded its key");
+            }
+            assert_eq!(
+                e.get(key).unwrap(),
+                100,
+                "{arm}: the thread's last put stands"
+            );
+            drop(e);
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -11216,6 +11747,32 @@ mod tests {
                 .unwrap();
                 assert_eq!(z.name(), "supdb-heldpartfrozencount");
                 assert_eq!(z.db.as_ref().unwrap().options().frozen_bytes, usize::MAX);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("applydeaf"),
+                    Policy {
+                        applydeaf: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-applydeaf");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.settle_apply_looks && b.settle_apply_looks);
+                let z = Supdb::with_policy(
+                    &dir("heldpartapplydeaf"),
+                    Policy {
+                        durable: false,
+                        held: true,
+                        applydeaf: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-heldpartapplydeaf");
+                assert!(!z.db.as_ref().unwrap().options().settle_apply_looks);
             }
             {
                 let z = Supdb::with_policy(

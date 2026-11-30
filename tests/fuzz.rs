@@ -13,7 +13,11 @@
 //!
 //! The answers are held to the model through the writer, through fresh and
 //! claimed handles, by count, and by a raw scan of the whole store, whose
-//! keys must come in order with each key's values together. A failure
+//! keys must come in order with each key's values together; and the whole
+//! store a page at a time (`Reader::scan_page`), every page but the last
+//! handing over its limit of keys that hold a value, wherever the deletes
+//! stand -- a range whose pages never met a deleted key's record unsealed,
+//! in a piece, and in a partition under its delete fails. A failure
 //! names its seed, the step it was found at and the configuration, and one
 //! seed is rerun alone:
 //!
@@ -76,7 +80,13 @@
 //!   overwrites where it lies, a put, an append or a delete -- each
 //!   committed as it is made, asking the writer's commit wherever the
 //!   table refuses it. So the stores go to the shared table and back many
-//!   times a seed, under everything else the seed does. No snapshot is
+//!   times a seed, under everything else the seed does. Held handles go
+//!   idle and back by a generator of their own, writing nothing while
+//!   idle, and both between a drop and the next claim and beside handles
+//!   alive and idle the scans close the table no handle has written since
+//!   the scan before (`Reader::leave_idle`), a range whose seeds with the
+//!   block cache saw no close, or none beside idle handles, failing. No
+//!   snapshot is
 //!   taken over a shared live table, which isolates no read from a write.
 //!   No draw of the seed's own moves.
 //! - `ZFUZZ_SHAPES`: the key shapes a seed may draw from, as indexes from 0
@@ -1212,11 +1222,14 @@ fn note_event(what: impl Into<String>, z: &Db, r: &Db) {
     });
 }
 
-/// Both stores' shared tables installed and left, into the seed's counts
-/// (`Stats::share`).
+/// Both stores' shared tables installed and left, and closed by their
+/// scans, into the seed's counts (`Stats::share`).
 fn count_share(st: &mut Stats, z: &Db, r: &Db) {
     for d in [z, r] {
         for (a, b) in st.share.iter_mut().zip(d.share_counts()) {
+            *a += b;
+        }
+        for (a, b) in st.share[4..].iter_mut().zip(d.share_idle_counts()) {
             *a += b;
         }
     }
@@ -1239,6 +1252,269 @@ fn handle_write(d: &mut Db, h: &Reader, op: &Op) -> std::io::Result<()> {
     }
     Err(std::io::Error::other(
         "a handle's write refused past every commit",
+    ))
+}
+
+/// Under `ZFUZZ_SHARE`, one conditional write made on both stores over one
+/// key of the pool, drawn from `rng`, a generator of its own: the writer's
+/// (`Db::put_if`, `Db::delete_if`), a transaction's of one to three
+/// operations (`Txn::put_if`, `Txn::delete_if`), or, beside a handle, the
+/// handle's (`Reader::put_if`, `Reader::delete_if`) or its
+/// read-modify-write (`Reader::rmw`). The condition is drawn against the
+/// key's values as the write sees them -- the writer's the model with the
+/// staged batch over it, a transaction's that with its own operations over
+/// it, a handle's what is committed, the batch committed first as a
+/// handle's write commits it -- and each store's answer is held to the
+/// model's, a read-modify-write's values to the model's values. A write the
+/// model says applies is taken into it as the plain write is.
+// The seed's state the write reads and changes, each part as the loop
+// holds it.
+#[allow(clippy::too_many_arguments)]
+fn cond_write(
+    rng: &mut Rng,
+    pool: &[Vec<u8>],
+    step: u64,
+    big: bool,
+    (z, r): (&mut Db, &mut Db),
+    model: &mut Model,
+    staged: &mut Vec<Op>,
+    writers: Option<&(Reader, Reader)>,
+    cond: &mut [u64; 7],
+    fails: &mut Vec<String>,
+) -> Result<(), String> {
+    let handles = writers.filter(|_| rng.chance(40));
+    if let Some((wz, wr)) = handles {
+        // A handle's write is no part of a batch.
+        commit_both(z, r, model, staged)?;
+        if rng.chance(25) {
+            let k = pool[rng.below(pool.len())].clone();
+            let v = cond_value(rng, step, big);
+            let want = model.get(&k).cloned().unwrap_or_default();
+            for (name, d, h) in [("z", &mut *z, wz), ("r", &mut *r, wr)] {
+                let got = handle_rmw(d, h, &k, &v).map_err(|e| format!("{name} rmw: {e}"))?;
+                if got != want {
+                    fail(
+                        fails,
+                        format!(
+                            "{name} handle's read-modify-write of key {}: {}: read {} values, the model {}",
+                            show(&k),
+                            shape(&got, &want),
+                            got.len(),
+                            want.len()
+                        ),
+                    );
+                }
+            }
+            cond[6] += 1;
+            taken(Op::Put(k, v), z, r, model);
+            return Ok(());
+        }
+        let (op, expect) = cond_draw(rng, pool, step, big, model);
+        let want = newest(model, op_key(&op)) == expect.as_deref();
+        let got = [
+            handle_cond(z, wz, &op, expect.as_deref()).map_err(|e| format!("z handle's: {e}"))?,
+            handle_cond(r, wr, &op, expect.as_deref()).map_err(|e| format!("r handle's: {e}"))?,
+        ];
+        cond_answer("a handle's", &op, expect.as_deref(), want, got, fails);
+        cond[4 + usize::from(!want)] += 1;
+        if want {
+            taken(op, z, r, model);
+        }
+        return Ok(());
+    }
+    // The writer's and a transaction's see the staged batch.
+    let mut dirty = model.clone();
+    for op in staged.iter() {
+        apply(&mut dirty, op);
+    }
+    if rng.chance(70) {
+        let (op, expect) = cond_draw(rng, pool, step, big, &dirty);
+        let want = newest(&dirty, op_key(&op)) == expect.as_deref();
+        let mut got = [false; 2];
+        for (g, d) in got.iter_mut().zip([&mut *z, &mut *r]) {
+            *g = match &op {
+                Op::Put(k, v) => d.put_if(k, expect.as_deref(), v),
+                Op::Delete(k) => d.delete_if(k, expect.as_deref()),
+                Op::Append(..) => unreachable!("a conditional write puts or deletes"),
+            }
+            .map_err(|e| format!("the writer's conditional write: {e}"))?;
+        }
+        cond_answer("the writer's", &op, expect.as_deref(), want, got, fails);
+        cond[usize::from(!want)] += 1;
+        if want {
+            note(Rec::Write {
+                step: STEP.get(),
+                op: op.clone(),
+            });
+            staged.push(op);
+        }
+        return Ok(());
+    }
+    let (mut tz, mut tr) = (z.begin(), r.begin());
+    let mut applied = Vec::new();
+    for _ in 0..1 + rng.below(3) {
+        let (op, expect) = cond_draw(rng, pool, step, big, &dirty);
+        let want = newest(&dirty, op_key(&op)) == expect.as_deref();
+        let mut got = [false; 2];
+        for (g, t) in got.iter_mut().zip([&mut tz, &mut tr]) {
+            *g = match &op {
+                Op::Put(k, v) => t.put_if(k, expect.as_deref(), v),
+                Op::Delete(k) => t.delete_if(k, expect.as_deref()),
+                Op::Append(..) => unreachable!("a conditional write puts or deletes"),
+            }
+            .map_err(|e| format!("a transaction's conditional write: {e}"))?;
+        }
+        cond_answer("a transaction's", &op, expect.as_deref(), want, got, fails);
+        cond[2 + usize::from(!want)] += 1;
+        if want {
+            apply(&mut dirty, &op);
+            applied.push(op);
+        }
+    }
+    tz.commit()
+        .map_err(|e| format!("commit z's transaction: {e}"))?;
+    tr.commit()
+        .map_err(|e| format!("commit r's transaction: {e}"))?;
+    // The transaction's commit is the writer's: the staged batch and the
+    // transaction's operations after it.
+    for op in applied {
+        note(Rec::Write {
+            step: STEP.get(),
+            op: op.clone(),
+        });
+        staged.push(op);
+    }
+    for op in staged.drain(..) {
+        apply(model, &op);
+    }
+    note_commit("transaction", z, r);
+    Ok(())
+}
+
+/// A conditional write's key, its operation and the condition it is made
+/// on, drawn against `view`, the key's values as the write sees them: the
+/// newest of them, which the write applies on, or another, which it is
+/// refused on unless it equals the newest -- no value, the empty value, the
+/// value before the newest (the read a lost update was made over), or a
+/// fresh one.
+fn cond_draw(
+    rng: &mut Rng,
+    pool: &[Vec<u8>],
+    step: u64,
+    big: bool,
+    view: &Model,
+) -> (Op, Option<Vec<u8>>) {
+    let k = pool[rng.below(pool.len())].clone();
+    let vals = view.get(&k).map_or(&[][..], Vec::as_slice);
+    let expect = match rng.below(10) {
+        0..=5 => vals.last().cloned(),
+        6 => None,
+        7 => Some(Vec::new()),
+        8 if vals.len() >= 2 => Some(vals[vals.len() - 2].clone()),
+        _ => Some(value(rng, step, big)),
+    };
+    let op = if rng.chance(25) {
+        Op::Delete(k)
+    } else {
+        Op::Put(k, cond_value(rng, step, big))
+    };
+    (op, expect)
+}
+
+/// A conditional put's value: half of one length, so that a put meets a
+/// put's value it overwrites where it lies.
+fn cond_value(rng: &mut Rng, step: u64, big: bool) -> Vec<u8> {
+    if rng.chance(50) {
+        format!("{:08}", rng.below(100_000_000)).into_bytes()
+    } else {
+        value(rng, step, big)
+    }
+}
+
+/// The newest of `k`'s values in `m`, none where it holds none.
+fn newest<'a>(m: &'a Model, k: &[u8]) -> Option<&'a [u8]> {
+    m.get(k).and_then(|v| v.last()).map(Vec::as_slice)
+}
+
+/// A handle's write the model applied, taken into it as `handle_write`'s
+/// is: the write recorded and committed.
+fn taken(op: Op, z: &Db, r: &Db, model: &mut Model) {
+    note(Rec::Write {
+        step: STEP.get(),
+        op: op.clone(),
+    });
+    apply(model, &op);
+    note_commit("commit", z, r);
+}
+
+/// A conditional write's answers, `z`'s and `r`'s, held to the model's.
+fn cond_answer(
+    who: &str,
+    op: &Op,
+    expect: Option<&[u8]>,
+    want: bool,
+    got: [bool; 2],
+    fails: &mut Vec<String>,
+) {
+    if got == [want; 2] {
+        return;
+    }
+    let said = |a: bool| if a { "applied" } else { "refused" };
+    let kind = match op {
+        Op::Put(..) => "put",
+        Op::Delete(_) => "delete",
+        Op::Append(..) => "append",
+    };
+    fail(
+        fails,
+        format!(
+            "{who} conditional {kind} of key {} on {}: z {}, r {}, the model {}",
+            show(op_key(op)),
+            expect.map_or("no value".to_string(), |e| format!(
+                "a value of {} bytes",
+                e.len()
+            )),
+            said(got[0]),
+            said(got[1]),
+            said(want)
+        ),
+    );
+}
+
+/// A handle's conditional write, made again past the writer's commit where
+/// the live table is full, as `handle_write` makes a plain one: whether it
+/// applied.
+fn handle_cond(d: &mut Db, h: &Reader, op: &Op, expect: Option<&[u8]>) -> std::io::Result<bool> {
+    for _ in 0..16 {
+        let done = match op {
+            Op::Put(k, v) => h.put_if(k, expect, v)?,
+            Op::Delete(k) => h.delete_if(k, expect)?,
+            Op::Append(..) => unreachable!("a conditional write puts or deletes"),
+        };
+        match done {
+            supdb::CondWrite::Applied => return Ok(true),
+            supdb::CondWrite::Refused => return Ok(false),
+            supdb::CondWrite::Full => d.commit()?,
+        }
+    }
+    Err(std::io::Error::other(
+        "a handle's conditional write refused past every commit",
+    ))
+}
+
+/// A handle's read-modify-write, made again past the writer's commit where
+/// the live table is full: the values it read, the read its put was made
+/// over.
+fn handle_rmw(d: &mut Db, h: &Reader, k: &[u8], v: &[u8]) -> std::io::Result<Vec<Vec<u8>>> {
+    for _ in 0..16 {
+        let mut got = Vec::new();
+        if h.rmw(k, v, common::vf(&mut |x| got.push(x.to_vec())))? {
+            return Ok(got);
+        }
+        d.commit()?;
+    }
+    Err(std::io::Error::other(
+        "a handle's read-modify-write refused past every commit",
     ))
 }
 
@@ -1727,6 +2003,123 @@ fn scan_all(r: &Reader) -> (Model, Vec<String>) {
     (m, faults)
 }
 
+/// The whole store a page at a time (`Reader::scan_page`), `page` keys a
+/// page, as the model the pages answer together and the faults of their
+/// counts and order: every page hands over `page` keys, each holding a
+/// value, and names where the next starts, but the last, which hands over
+/// fewer and names none.
+fn page_all(r: &Reader, page: usize) -> (Model, Vec<String>) {
+    let mut m: Model = BTreeMap::new();
+    let mut faults = Vec::new();
+    let mut from: Vec<u8> = Vec::new();
+    let mut last: Option<Vec<u8>> = None;
+    for turn in 0usize.. {
+        let mut keys = 0usize;
+        let p = r
+            .scan_page(
+                &from,
+                page,
+                common::kv(&mut |k, v| {
+                    if last.as_deref() != Some(k) {
+                        if last.as_deref().is_some_and(|l| l > k) || m.contains_key(k) {
+                            faults.push(format!(
+                                "page {turn} of {page} handed over key {} out of order",
+                                show(k)
+                            ));
+                        }
+                        keys += 1;
+                        last = Some(k.to_vec());
+                    }
+                    m.entry(k.to_vec()).or_default().push(v.to_vec())
+                }),
+            )
+            .unwrap();
+        if p.keys != keys {
+            faults.push(format!(
+                "page {turn} of {page} from {} counted {} keys and handed over {keys}",
+                show(&from),
+                p.keys
+            ));
+        }
+        match p.next {
+            Some(next) if keys == page && next > from => from = next,
+            Some(next) => {
+                faults.push(format!(
+                    "page {turn} of {page} from {} handed over {keys} keys and named the next at {}",
+                    show(&from),
+                    show(&next)
+                ));
+                break;
+            }
+            None => {
+                if keys >= page {
+                    faults.push(format!(
+                        "page {turn} of {page} from {} handed over a full page and named no next",
+                        show(&from)
+                    ));
+                }
+                break;
+            }
+        }
+        if faults.len() >= 3 {
+            break;
+        }
+    }
+    faults.truncate(3);
+    (m, faults)
+}
+
+/// The paged walk of `paged_check` beside the model, for `src` named
+/// `name`: the pages' answers against the model's live keys, and where the
+/// model's deleted keys still stand -- `seen` counted for each place -- a
+/// partition holding one with nothing above it a fault, since no partition
+/// holds a record with no value and a delete above one is the only thing
+/// that would take its values away.
+fn paged_check(
+    name: &str,
+    src: &Reader,
+    model: &Model,
+    page: usize,
+    seen: &mut [u64; 4],
+    fails: &mut Vec<String>,
+) {
+    let want = live(model);
+    let (got, faults) = page_all(src, page);
+    for x in faults {
+        fail(fails, format!("{name} paged by {page}: {x}"));
+    }
+    if got != want {
+        explain_scan(&format!("{name} pages of {page}"), src, &got, &want);
+        fail(
+            fails,
+            format!(
+                "{name} paged by {page} differs from the model: {}",
+                model_diff(&got, &want)
+            ),
+        );
+    }
+    let mut met = [false; 3];
+    for (k, _) in model.iter().filter(|(_, v)| v.is_empty()) {
+        let [unsealed, piece, part] = src.holders_of(k);
+        met[0] |= unsealed;
+        met[1] |= piece;
+        met[2] |= part && (unsealed || piece);
+        if part && !unsealed && !piece {
+            fail(
+                fails,
+                format!(
+                    "{name}: a partition holds deleted key {} with nothing above it",
+                    show(k)
+                ),
+            );
+        }
+    }
+    seen[0] += 1;
+    for (n, m) in seen[1..].iter_mut().zip(met) {
+        *n += u64::from(m);
+    }
+}
+
 fn live(model: &Model) -> Model {
     model
         .iter()
@@ -1914,18 +2307,32 @@ struct Stats {
     /// carried a copy's claim across a merge and used it; then the copies
     /// packed into one stream of fixed-size records at their build and
     /// the packed copies a patch unpacked (`Options::copy_packed`).
-    point: [u64; 17],
+    point: [u64; 18],
     /// The puts the `z` store overwrote where the value lay
     /// (`Options::put_in_place`), summed over its opens as `kept` is: what
     /// says a run under `ZFUZZ_OPTVARY` reached the overwrite.
     in_place: u64,
     /// Under `ZFUZZ_SHARE`, both stores' shared tables installed, left at
     /// a commit and left at a seal (`Db::share_counts`), summed over their
-    /// opens as `kept` is, and the writes the seed made through handles:
-    /// what says a run reached the flips it is for.
-    share: [u64; 4],
+    /// opens as `kept` is, the writes the seed made through handles, and
+    /// the live tables scans closed with no handle writing and settled
+    /// (`Reader::share_idle_counts`), and of those closes the ones made
+    /// while the handles were alive and idle: what says a run reached the
+    /// flips it is for.
+    share: [u64; 7],
+    /// Under `ZFUZZ_SHARE`, the conditional writes the seed made
+    /// (`cond_write`): the writer's applied and refused, a transaction's
+    /// applied and refused, a handle's applied and refused, and a handle's
+    /// read-modify-writes.
+    cond: [u64; 7],
     /// The `z` store's stride form under `ZFUZZ_STRIDE`.
     stride: StrideStats,
+    /// The stores walked end to end a page at a time (`Reader::scan_page`),
+    /// and of those walks the ones over a key the model holds deleted
+    /// whose record a source still holds unsealed, in a piece, and in a
+    /// partition with the delete above it: what says the pages met the
+    /// deletes in each place.
+    paged: [u64; 4],
 }
 
 /// What the stride form did in a seed (`ZCounts`' stride counts), summed
@@ -2065,6 +2472,9 @@ fn count_point(st: &mut Stats, db: &Db) {
     let packs = db.copy_packs();
     st.point[15] += packs[0];
     st.point[16] += packs[1];
+    // The seals' pieces laid a batch of records at a time
+    // (`Options::seal_lays_runs`).
+    st.point[17] += db.seal_waits().seal_laid;
 }
 
 /// Under `ZFUZZ_CENSUS`, the store read as out of core: the census gate,
@@ -2260,13 +2670,15 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         zreads: 0,
         switches: 0,
         in_place: 0,
-        share: [0; 4],
+        share: [0; 7],
+        cond: [0; 7],
         recuts: 0,
         heads: [0; 2],
         held: [0; 2],
         reads: [0; 3],
-        point: [0; 17],
+        point: [0; 18],
         stride: StrideStats::default(),
+        paged: [0; 4],
     };
     let mut fails: Vec<String> = Vec::new();
     let mut absent = absent_around(&pool, &mut rng);
@@ -2283,7 +2695,17 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
     // apart from the seed's own so that none of its draws moves.
     let sharing = shares(&cfg);
     let mut share_rng = Rng::new(seed ^ 0x5AA2_E0D3_0000_0001);
+    // And the conditional writes', apart from both.
+    let mut cond_rng = Rng::new(seed ^ 0x5AA2_E0D3_0000_0002);
     let mut writers: Option<(Reader, Reader)> = None;
+    // Whether the handles are alive and idle, as a pool's that wrote and
+    // now only read: none of their writes is drawn, and the scans beside
+    // them may close the table (`Reader::leave_idle`). Drawn apart from
+    // the handles' generator, so that none of its draws moves either, and
+    // with the closes counted from where the stretch began.
+    let mut idle_rng = Rng::new(seed ^ 0x5AA2_E0D3_0000_0003);
+    let mut idle = false;
+    let mut idle_from = 0u64;
     for step in 0..cfg.ops as u64 {
         STEP.set(step as i64);
         // By the step and not by a draw: every seed's stream stays as it
@@ -2366,12 +2788,33 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                             )
                         };
                         writers = Some((wz, wr));
+                        idle = false;
                         note_event("writers claimed", &z, &r);
                     }
                 }
             }
-            // The draw only beside a handle, as the claim's is every step.
-            let write = writers.is_some() && share_rng.chance(40);
+            let closes = |z: &Db, r: &Db| z.share_idle_counts()[0] + r.share_idle_counts()[0];
+            if writers.is_some() && idle_rng.chance(10) {
+                idle = !idle;
+                idle_from = closes(&z, &r);
+                note_event(
+                    if idle {
+                        "writers idle"
+                    } else {
+                        "writers writing"
+                    },
+                    &z,
+                    &r,
+                );
+            }
+            if writers.is_some() && idle {
+                let now = closes(&z, &r);
+                st.share[6] += now.saturating_sub(idle_from);
+                idle_from = now;
+            }
+            // The draw only beside a handle, as the claim's is every step,
+            // and made while the handles are idle too.
+            let write = writers.is_some() && share_rng.chance(40) && !idle;
             if let (true, Some((wz, wr))) = (write, writers.as_ref()) {
                 let k = pool[share_rng.below(pool.len())].clone();
                 let op = match share_rng.below(10) {
@@ -2407,6 +2850,20 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     check_keys("z writer, shared", &z, &model, &sample, &mut fails);
                     check_keys("r writer, shared", &r, &model, &sample, &mut fails);
                 }
+            }
+            if cond_rng.chance(8) {
+                cond_write(
+                    &mut cond_rng,
+                    &pool,
+                    step,
+                    cfg.big,
+                    (&mut z, &mut r),
+                    &mut model,
+                    &mut staged,
+                    writers.as_ref(),
+                    &mut st.cond,
+                    &mut fails,
+                )?;
             }
         }
         // The writer's own reads see the staged batch.
@@ -2709,6 +3166,23 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     );
                 }
             }
+            // And a page at a time, the page's size moving with the
+            // check's turn and drawn from nothing, so that no seed's draws
+            // move: a scan's limit counts the keys that hold a value,
+            // wherever the deletes stand.
+            let page = 1 + (step as usize / 200) % 7;
+            paged_check("z writer", &z, &model, page, &mut st.paged, &mut fails);
+            paged_check("r writer", &r, &model, page, &mut st.paged, &mut fails);
+            if let Some(hz) = claim(&z, &cfg)? {
+                paged_check(
+                    "z fresh handle",
+                    &hz,
+                    &model,
+                    page,
+                    &mut st.paged,
+                    &mut fails,
+                );
+            }
         }
         if !fails.is_empty() {
             break;
@@ -2749,6 +3223,24 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         if let Some(sn) = claim(&z, &cfg)? {
             sn.snapshot();
             check_keys("final z snapshot", &sn, &model, &probe, &mut fails);
+        }
+        for page in [1, 3] {
+            paged_check(
+                "final z writer",
+                &z,
+                &model,
+                page,
+                &mut st.paged,
+                &mut fails,
+            );
+            paged_check(
+                "final r writer",
+                &r,
+                &model,
+                page,
+                &mut st.paged,
+                &mut fails,
+            );
         }
     }
     let mut ok = fails.is_empty();
@@ -2865,15 +3357,21 @@ fn run_range() {
     let (mut bad, mut reopens, mut abandons, mut bindings, mut beside, mut switches) =
         (Vec::new(), 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut recuts = 0u64;
-    let mut point = [0u64; 17];
+    let mut point = [0u64; 18];
     let mut heads = [0u64; 2];
     let mut held = [0u64; 2];
     let mut reads = [0u64; 3];
     let mut frameless = 0u64;
     let mut in_place = [0u64; 2];
-    let mut share = [0u64; 4];
+    let mut share = [0u64; 7];
+    let mut cond = [0u64; 7];
     let mut sharing_seeds = 0u64;
+    // Of those, the seeds with the block cache on, the one place a scan
+    // closes a shared table (`Reader::leave_idle`): a close returns the
+    // store to its cache, and with none a scan merges whatever stands.
+    let mut sharing_cached = 0u64;
     let mut stride = StrideStats::default();
+    let mut paged = [0u64; 4];
     let ran = seeds.len();
     let (mut evicted, mut fills, mut zreads) = (0u64, 0u64, 0u64);
     let mut one = 0u64;
@@ -2888,6 +3386,7 @@ fn run_range() {
         }
         if shares(&drawn) {
             sharing_seeds += 1;
+            sharing_cached += u64::from(drawn.cache);
         }
         match run_seed(seed, want_cache, verbose) {
             Ok(s) => {
@@ -2909,6 +3408,9 @@ fn run_range() {
                 for (a, b) in share.iter_mut().zip(s.share) {
                     *a += b;
                 }
+                for (a, b) in cond.iter_mut().zip(s.cond) {
+                    *a += b;
+                }
                 for (a, b) in point.iter_mut().zip(s.point) {
                     *a += b;
                 }
@@ -2919,12 +3421,15 @@ fn run_range() {
                 for (a, b) in reads.iter_mut().zip(s.reads) {
                     *a += b;
                 }
+                for (a, b) in paged.iter_mut().zip(s.paged) {
+                    *a += b;
+                }
             }
             Err(e) => bad.push(format!("seed {seed}: {e}")),
         }
     }
     eprintln!(
-        "seeds {from}..{to}: reopens {reopens}, abandons {abandons}, bindings {bindings}, merges beside {beside}, cache units given back {evicted}, chunks decrypted {fills}, reads through a form {zreads}, forms-off switches {switches}, sparse forms recut {recuts}, heads owned {} given back {}, point parts {} admits {} key hits {} walk owned {} walk parts {} stale exits {} cursor steps {} bounds by head {} landings left {} quiet merges {} key sequences kept {} rank patches {} rank starts {} copies packed {} unpacked {}, log frames dropped {} spilled {}, held logs with no frames {frameless}, overwriting puts {} overwrites {}, point reads two-source {} layered {} placed {}, FAILURES {}",
+        "seeds {from}..{to}: reopens {reopens}, abandons {abandons}, bindings {bindings}, merges beside {beside}, cache units given back {evicted}, chunks decrypted {fills}, reads through a form {zreads}, forms-off switches {switches}, sparse forms recut {recuts}, heads owned {} given back {}, point parts {} admits {} key hits {} walk owned {} walk parts {} stale exits {} cursor steps {} bounds by head {} landings left {} quiet merges {} key sequences kept {} rank patches {} rank starts {} copies packed {} unpacked {}, seal pieces laid {}, log frames dropped {} spilled {}, held logs with no frames {frameless}, overwriting puts {} overwrites {}, point reads two-source {} layered {} placed {}, FAILURES {}",
         heads[0],
         heads[1],
         point[0],
@@ -2942,6 +3447,7 @@ fn run_range() {
         point[14],
         point[15],
         point[16],
+        point[17],
         held[0],
         held[1],
         in_place[0],
@@ -2951,16 +3457,47 @@ fn run_range() {
         reads[2],
         bad.len()
     );
+    eprintln!(
+        "seeds {from}..{to}: paged walks {}, over a deleted key held unsealed {} in a piece {} in a partition under its delete {}",
+        paged[0], paged[1], paged[2], paged[3]
+    );
+    // The pages are held to the model wherever the deletes stand: a range
+    // whose walks never met a deleted key's record in one of the places a
+    // store keeps it tested nothing of that place.
+    if bad.is_empty() && paged[0] > 0 && paged[1..].contains(&0) {
+        bad.push(format!(
+            "the paged walks met no deleted key in one of the places a store holds one: {paged:?}"
+        ));
+    }
     if share_mode() > 0 {
         eprintln!(
-            "seeds {from}..{to}: {sharing_seeds} sharing, shared tables installed {} left at a commit {} left at a seal {}, writes through handles {}",
-            share[0], share[1], share[2], share[3]
+            "seeds {from}..{to}: {sharing_seeds} sharing, shared tables installed {} left at a commit {} left at a seal {}, writes through handles {}, closed by scans {} settled {}, closed beside idle handles {}",
+            share[0], share[1], share[2], share[3], share[4], share[5], share[6]
         );
         // Asked to share, a range whose stores never went to the shared
-        // table and back tested nothing of it.
-        if sharing_seeds > 0 && (share[0] == 0 || share[1] + share[2] == 0 || share[3] == 0) {
+        // table and back tested nothing of it, nor one whose seeds with
+        // the block cache never had a table closed by their scans, or none
+        // closed beside handles alive and idle.
+        if sharing_seeds > 0
+            && (share[0] == 0
+                || share[1] + share[2] == 0
+                || share[3] == 0
+                || (sharing_cached > 0 && share[4..].contains(&0)))
+        {
             bad.push(format!(
                 "ZFUZZ_SHARE reached no flip in {sharing_seeds} sharing seeds: {share:?}"
+            ));
+        }
+        eprintln!(
+            "seeds {from}..{to}: conditional writes applied and refused by the writer {} {}, in a transaction {} {}, through a handle {} {}, read-modify-writes {}",
+            cond[0], cond[1], cond[2], cond[3], cond[4], cond[5], cond[6]
+        );
+        // And a range whose conditional writes never took one of their
+        // paths, or never met a condition that applies or one that refuses
+        // on it, tested nothing of that.
+        if sharing_seeds > 0 && cond.contains(&0) {
+            bad.push(format!(
+                "ZFUZZ_SHARE made no conditional write on one of its paths in {sharing_seeds} sharing seeds: {cond:?}"
             ));
         }
     }

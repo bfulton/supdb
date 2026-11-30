@@ -6,7 +6,9 @@
 //!
 //!   point_ops ARM [SIZE] [REPS] [DIST] [ROUNDS]
 //!
-//! `ARM` is any of the suite's, or `proto`: the probe's own table of records
+//! `ARM` is any of the suite's, or several of them comma-separated, each a
+//! store of its own in this one process and the read phases run by turns
+//! (`by_turns`; `REPS` is then unused), or `proto`: the probe's own table of records
 //! written in place (`supdb_bench::proto`), driven as the arms are; or
 //! `proto-log`, the same code over FASTER's layout, an index of words over
 //! records packed at their own lengths.
@@ -45,6 +47,18 @@
 //!                        the run's rates are not read
 //!   POINT_OPS_ROUNDS=1   `reads-dirty` timed a round at a time, for a
 //!                        cost its first round pays once
+//!   POINT_OPS_SCAN_THREADS=N  with several arms, after `read-pass`, the
+//!                        suite's threaded scan pass on N threads, each
+//!                        through a handle of its own, for the store and
+//!                        the process that pass leaves the mixes
+//!   POINT_OPS_CHURN_MB=N  with several arms, before the clean reads,
+//!                        three threads walking N megabytes each of no
+//!                        store's, ten times: the control for that pass
+//!   POINT_OPS_CHURN_EACH=1  with the churn, the churn again before every
+//!                        round of the clean reads, each round first touches
+//!   POINT_OPS_DIRTY_ROUNDS=N  `reads-dirty` over its keys N times where the
+//!                        other read phase takes `ROUNDS`, for a profile of
+//!                        one of the two
 //!   POINT_OPS_BOUND=N    the store sized for a memory bound of N bytes
 //!                        and run without one (FASTER's index and log,
 //!                        `engines::faster_sizes`), for its peak memory
@@ -148,9 +162,255 @@ fn phase_half(e: &mut dyn Engine, ks: &[[u8; 16]], vals: &[Vec<u8>]) -> usize {
     n
 }
 
+/// The dirty reads' keys by where they are answered (`POINT_OPS_CLASSES`):
+/// keys the last updates of `k2` wrote, which the live table holds; keys
+/// only its first updates wrote, which the piece holds where a seal has
+/// landed (`POINT_OPS_LAND`); and keys no update wrote, the partition's,
+/// each class in a fixed shuffle.
+fn classes(k0: &[[u8; 16]], k2: &[[u8; 16]]) -> Vec<(&'static str, Vec<[u8; 16]>)> {
+    let tail = k2.len() / 8;
+    let late: std::collections::HashSet<[u8; 16]> = k2[k2.len() - tail..].iter().copied().collect();
+    let all: std::collections::HashSet<[u8; 16]> = k2.iter().copied().collect();
+    let early: std::collections::HashSet<[u8; 16]> = k2[..k2.len() / 4]
+        .iter()
+        .copied()
+        .filter(|k| !k2[k2.len() / 4..].contains(k))
+        .collect();
+    let untouched: Vec<[u8; 16]> = k0
+        .iter()
+        .copied()
+        .filter(|k| !all.contains(k))
+        .take(4096)
+        .collect();
+    let mut classes: Vec<(&str, Vec<[u8; 16]>)> = vec![
+        ("live", late.into_iter().collect()),
+        ("piece", early.into_iter().collect()),
+        ("partition", untouched),
+    ];
+    for (_, ks) in classes.iter_mut() {
+        ks.sort_unstable();
+        // A fixed shuffle, so the reads are in no key order.
+        let mut r = Rng::new(0xC1A5);
+        for i in (1..ks.len()).rev() {
+            ks.swap(i, (r.next() % (i as u64 + 1)) as usize);
+        }
+    }
+    classes
+}
+
+/// Several arms in one process (`ARM` a comma-separated list): each its
+/// own store, loaded and read through once, then the two read phases by
+/// turns, a round of each arm at a time with the order turned a place each
+/// round, the updates between them; the median and range of each arm's
+/// rounds, nanoseconds a get. On this host one process's memory reads a
+/// factor apart from the next one's, so a comparison is made inside one.
+fn by_turns(arms: &[String], size: u64, dist: KeyDist, rounds: usize) {
+    let ops = ((size / 6).max(1_000)) as usize;
+    let payload = Payload::new(100, 0.5, 0xE1);
+    let root = std::env::temp_dir().join(format!("supdb-pointops-{}", std::process::id()));
+    engines::set_store_keys(size);
+    engines::set_store_bound(None);
+    let mut es: Vec<Box<dyn Engine>> = Vec::new();
+    for (i, arm) in arms.iter().enumerate() {
+        let dir = root.join(format!("a{i}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut e = engines::open(arm, &dir, 1).unwrap();
+        let mut vrng = Rng::new(0xE1);
+        let mut kb = [0u8; 16];
+        let mut buf = engines::Batch::with_capacity(1000, payload.value_size());
+        for i in 0..size {
+            db_key_into(i, &mut kb);
+            buf.push(&kb, payload.get(&mut vrng));
+            if buf.len() == 1000 {
+                buf.flush(e.as_mut()).unwrap();
+            }
+        }
+        buf.flush(e.as_mut()).unwrap();
+        e.sync().unwrap();
+        e.settle().unwrap();
+        es.push(e);
+    }
+    let k0 = keys(KeyDist::Uniform, size, 7, size as usize);
+    let k1 = keys(dist, size, 0x11, ops);
+    let k2 = keys(dist, size, 0x22, ops);
+    let k3 = keys(dist, size, 0x33, ops);
+    let mut vrng = Rng::new(0xE2);
+    let vals: Vec<Vec<u8>> = (0..ops).map(|_| payload.get(&mut vrng).to_vec()).collect();
+    for e in es.iter_mut() {
+        phase_read_pass(e.as_mut(), &k0);
+    }
+    // The suite's threaded scan pass after the read pass, on request
+    // (`POINT_OPS_SCAN_THREADS=N`): N threads, each through a handle of
+    // its own (`Engine::thread_reader`), each making a store's worth of
+    // scans of a hundred entries from uniform starts, as `scan-threaded`
+    // does before the mixes. An arm with no scan skips it.
+    let scan_threads: usize = std::env::var("POINT_OPS_SCAN_THREADS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    for e in es.iter_mut().filter(|_| scan_threads > 0) {
+        let openers: Vec<_> = (0..scan_threads)
+            .map(|_| e.thread_reader().unwrap())
+            .collect();
+        std::thread::scope(|s| {
+            for (i, open) in openers.into_iter().enumerate() {
+                let starts = keys(KeyDist::Uniform, size, 0x5C00 + i as u64, size as usize);
+                s.spawn(move || {
+                    let mut r = open().unwrap();
+                    let mut n = 0usize;
+                    for k in &starts {
+                        match r.range(k, 100) {
+                            Ok(b) => n += b,
+                            Err(_) => break,
+                        }
+                    }
+                    std::hint::black_box(n);
+                });
+            }
+        });
+    }
+    // The control for that pass's churn, on request
+    // (`POINT_OPS_CHURN_MB=N`): three threads each walking a buffer of N
+    // megabytes of no store's ten times, a line at a time, the last thing
+    // before the clean reads, for every arm alike.
+    let churn_mb: usize = std::env::var("POINT_OPS_CHURN_MB")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    // Three buffers made once and held, so that a churn is the walk and not
+    // the pages' faults and zeroing as well.
+    let mut bufs: Vec<Vec<u8>> = (0..3)
+        .map(|_| {
+            if churn_mb > 0 {
+                vec![1u8; churn_mb << 20]
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    let mut churn = move || {
+        std::thread::scope(|s| {
+            for buf in bufs.iter_mut() {
+                s.spawn(move || {
+                    let mut x = 0u64;
+                    for _ in 0..10 {
+                        for i in (0..buf.len()).step_by(64) {
+                            x = x.wrapping_add(buf[i] as u64);
+                            buf[i] = x as u8;
+                        }
+                    }
+                    std::hint::black_box(x);
+                });
+            }
+        });
+    };
+    // The churn before every round of the clean reads as well, on request
+    // (`POINT_OPS_CHURN_EACH=1`), so that every round is of first touches
+    // on a cache that holds none of the store: what a profile of the cold
+    // gets is taken over.
+    let churn_each = churn_mb > 0 && std::env::var_os("POINT_OPS_CHURN_EACH").is_some();
+    if churn_mb > 0 {
+        churn();
+    }
+    let ns = |t: Instant, n: usize| t.elapsed().as_nanos() as f64 / n as f64;
+    let n = es.len();
+    let mut turns = |es: &mut Vec<Box<dyn Engine>>, ks: &[[u8; 16]], clean: bool| {
+        let mut t_arm = vec![Vec::new(); n];
+        for r in 0..rounds {
+            for j in 0..n {
+                let i = (j + r) % n;
+                if clean && churn_each {
+                    churn();
+                }
+                let t = Instant::now();
+                let b = if clean {
+                    phase_reads_clean(es[i].as_mut(), ks, 1)
+                } else {
+                    phase_reads_dirty(es[i].as_mut(), ks, 1)
+                };
+                t_arm[i].push(ns(t, ks.len()));
+                std::hint::black_box(b);
+            }
+        }
+        t_arm
+    };
+    let report = |name: &str, t_arm: Vec<Vec<f64>>| {
+        // Each arm over the first round by round: the host's speed moves
+        // over seconds, a round is a millisecond or two, so a ratio taken
+        // inside one round is what survives it.
+        let first = t_arm[0].clone();
+        for (arm, v) in arms.iter().zip(&t_arm).skip(1) {
+            let mut r: Vec<f64> = v.iter().zip(&first).map(|(a, b)| a / b).collect();
+            r.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!(
+                "{name} {arm} over {}: median {:.3}, {:.3}-{:.3} round by round",
+                arms[0],
+                r[r.len() / 2],
+                r[0],
+                r[r.len() - 1]
+            );
+        }
+        for (arm, mut v) in arms.iter().zip(t_arm) {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!(
+                "{name} {arm} {size}: median {:.1} ns a get, {:.1}-{:.1} over {} rounds",
+                v[v.len() / 2],
+                v[0],
+                v[v.len() - 1],
+                v.len()
+            );
+        }
+    };
+    let clean = turns(&mut es, &k1, true);
+    report("reads-clean", clean);
+    for e in es.iter_mut() {
+        phase_updates(e.as_mut(), &k2, &vals);
+        if std::env::var_os("POINT_OPS_LAND").is_some() {
+            e.settle().unwrap();
+        }
+    }
+    let dirty = turns(&mut es, &k3, false);
+    report("reads-dirty", dirty);
+    if std::env::var_os("POINT_OPS_CLASSES").is_some() {
+        for (name, ks) in classes(&k0, &k2) {
+            let reps = (200_000 / ks.len().max(1)).max(1);
+            let mut t_arm = vec![Vec::new(); n];
+            for r in 0..rounds {
+                for j in 0..n {
+                    let i = (j + r) % n;
+                    let t = Instant::now();
+                    let b = match name {
+                        "live" => phase_class_live(es[i].as_mut(), &ks, reps),
+                        "piece" => phase_class_piece(es[i].as_mut(), &ks, reps),
+                        _ => phase_class_partition(es[i].as_mut(), &ks, reps),
+                    };
+                    t_arm[i].push(ns(t, ks.len() * reps));
+                    std::hint::black_box(b);
+                }
+            }
+            report(&format!("class-{name} ({} keys)", ks.len()), t_arm);
+        }
+    }
+    drop(es);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let arm = args.get(1).cloned().unwrap_or("supdb-ingest".into());
+    if arm.contains(',') {
+        let arms: Vec<String> = arm.split(',').map(String::from).collect();
+        let size: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(100_000);
+        let dist = match args.get(4).map(String::as_str) {
+            Some("zipf") => KeyDist::Scrambled,
+            Some("zipf-plain") => KeyDist::Zipfian,
+            _ => KeyDist::Uniform,
+        };
+        let rounds: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(6);
+        by_turns(&arms, size, dist, rounds);
+        return;
+    }
     let size: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(100_000);
     let reps: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(3);
     let dist = match args.get(4).map(String::as_str) {
@@ -282,6 +542,13 @@ fn main() {
         // (`POINT_OPS_ROUNDS=1`): a phase slower than its gets is read for
         // a cost its first round pays once before its rate is the gets'.
         let by_round = std::env::var_os("POINT_OPS_ROUNDS").is_some();
+        // The dirty reads' rounds apart from the clean reads', on request
+        // (`POINT_OPS_DIRTY_ROUNDS=N`): one phase repeated for a profile of
+        // it, the other kept short.
+        let rounds = std::env::var("POINT_OPS_DIRTY_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(rounds);
         let t = Instant::now();
         let b2 = if by_round {
             let mut b = 0;
@@ -307,34 +574,7 @@ fn main() {
         // no update wrote, the partition's. Each class read over and over,
         // its time a get and how many keys it is.
         if std::env::var_os("POINT_OPS_CLASSES").is_some() {
-            let tail = k2.len() / 8;
-            let late: std::collections::HashSet<[u8; 16]> =
-                k2[k2.len() - tail..].iter().copied().collect();
-            let all: std::collections::HashSet<[u8; 16]> = k2.iter().copied().collect();
-            let early: std::collections::HashSet<[u8; 16]> = k2[..k2.len() / 4]
-                .iter()
-                .copied()
-                .filter(|k| !k2[k2.len() / 4..].contains(k))
-                .collect();
-            let untouched: Vec<[u8; 16]> = k0
-                .iter()
-                .copied()
-                .filter(|k| !all.contains(k))
-                .take(4096)
-                .collect();
-            let mut classes: Vec<(&str, Vec<[u8; 16]>)> = vec![
-                ("live", late.into_iter().collect()),
-                ("piece", early.into_iter().collect()),
-                ("partition", untouched),
-            ];
-            for (_, ks) in classes.iter_mut() {
-                ks.sort_unstable();
-                // A fixed shuffle, so the reads are in no key order.
-                let mut r = Rng::new(0xC1A5);
-                for i in (1..ks.len()).rev() {
-                    ks.swap(i, (r.next() % (i as u64 + 1)) as usize);
-                }
-            }
+            let classes = classes(&k0, &k2);
             for round in 0..3 {
                 for (name, ks) in &classes {
                     let reps = (200_000 / ks.len().max(1)).max(1);

@@ -206,9 +206,13 @@ supdb::db::zlz4::
 # lean overwrite and both copies (`racy_copy_out`, `racy_copy_in`,
 # `copy_bytewise`) are inlined into the first two lines' functions and
 # have no symbol of their own; the layered path's overwrite and copy, out
-# of line, are a value's past the lean read's 256 bytes.
+# of line, are a value's past the lean read's 256 bytes. A handle's write
+# is inlined into `Reader::put` where its other callers leave it to the
+# three entry points (the read-modify-write no longer calls it, writing on
+# its condition), so the overwrite is counted under that name there.
 supdb::db::Reader::read_shared_records
 supdb::db::Reader::write_shared
+supdb::db::Reader::put
 supdb::db::Reader::may_write_shared
 supdb::db::mem_hash
 supdb::db::MemTable::lean_read

@@ -38,7 +38,11 @@ fn main() {
     let len: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(100);
     let payload = Payload::new(100, 0.5, 0xE1);
     let mut vrng = Rng::new(0xE1);
-    let dir = std::env::temp_dir().join(format!("supdb-scanatprobe-{}", std::process::id()));
+    // The process id at a fixed width: the store's path is in strings the
+    // engine allocates and copies, and an id one digit longer moved the
+    // allocator's count by a sixth under the cost job's count of one source
+    // (scripts/cost.sh, the probes' toggles).
+    let dir = std::env::temp_dir().join(format!("supdb-scanatprobe-{:010}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("seg.sup");

@@ -105,12 +105,77 @@ pub(crate) fn big_maps() -> Vec<(&'static str, usize)> {
 }
 
 /// The mapped blocks alive, each by its address and length, for the
-/// resident count. A block comes and goes once per megabytes written, so
-/// the lock is nobody's wait.
+/// resident count and the census by length (`by_length`). A block comes
+/// and goes once per megabytes written, so the lock is nobody's wait.
 static LIVE: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 fn live() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The stores' block pools, for the census to ask which blocks they hold
+/// idle (`by_length`), each joined where it is made (`BlockPool::joined`).
+/// Asked at the census alone: a pool's give and take touch nothing of it,
+/// where marking each block idle or taken in the list above was a search
+/// of every block alive at each of them, which the landing's and the
+/// merge's counts paid (`scripts/cost.sh`).
+static POOLS: Mutex<Vec<std::sync::Weak<BlockPool>>> = Mutex::new(Vec::new());
+
+/// The blocks every pool the census knows holds idle, by address and
+/// length: each pool read under its own lock and let go before the next.
+fn idle_blocks() -> std::collections::HashSet<(usize, usize)> {
+    let pools: Vec<std::sync::Arc<BlockPool>> = {
+        let mut list = POOLS.lock().unwrap_or_else(|e| e.into_inner());
+        list.retain(|w| w.strong_count() > 0);
+        list.iter().filter_map(std::sync::Weak::upgrade).collect()
+    };
+    pools.iter().flat_map(|p| p.held().clone()).collect()
+}
+
+/// One length of the mapped blocks alive (`by_length`): the length, how
+/// many blocks have it, the bytes of them the kernel has resident, and how
+/// many a pool holds idle.
+pub(crate) type LengthCount = (usize, usize, usize, usize);
+
+/// The mapped blocks alive by length, the most bytes first: what owns the
+/// mapped bytes, since a structure's blocks are of the lengths it asks for
+/// (a table's arena blocks four megabytes each, its index a power of two,
+/// a job's arrays what they grew to). Read beside the process's anonymous
+/// mappings, which the kernel merges where two lie side by side, so that
+/// what of the process's anonymous memory is the engine's, and in which
+/// structure, can be told from what is the allocator's. Each block's
+/// resident bytes are read from the kernel (`resident_of`), every byte of
+/// it where the kernel cannot be asked.
+pub(crate) fn by_length() -> Vec<LengthCount> {
+    let idle = idle_blocks();
+    let blocks: Vec<(usize, usize)> = live().clone();
+    let mut by: std::collections::BTreeMap<usize, (usize, usize, usize)> = Default::default();
+    for (p, len) in blocks {
+        let e = by.entry(len).or_default();
+        e.0 += 1;
+        e.1 += block_resident(p, len);
+        e.2 += usize::from(idle.contains(&(p, len)));
+    }
+    let mut out: Vec<LengthCount> = by
+        .into_iter()
+        .map(|(len, (n, res, idle))| (len, n, res, idle))
+        .collect();
+    out.sort_by_key(|&(len, n, _, _)| std::cmp::Reverse(len * n));
+    out
+}
+
+/// A live block's resident bytes: the kernel's count where it can be
+/// asked, the block whole where not.
+fn block_resident(p: usize, len: usize) -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        resident_of(p as *mut u8, len)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = p;
+        len
+    }
 }
 
 /// The bytes of the blocks mapped and not yet unmapped, process-wide.
@@ -378,6 +443,16 @@ pub(crate) struct BlockPool {
 }
 
 impl BlockPool {
+    /// A pool `new` makes, in the census's list of pools (`by_length`).
+    pub(crate) fn joined(cap: usize, on: bool) -> std::sync::Arc<BlockPool> {
+        let pool = std::sync::Arc::new(BlockPool::new(cap, on));
+        POOLS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(std::sync::Arc::downgrade(&pool));
+        pool
+    }
+
     pub(crate) fn new(cap: usize, on: bool) -> BlockPool {
         BlockPool {
             held: Mutex::new(Vec::new()),
@@ -1569,6 +1644,54 @@ mod tests {
             // SAFETY: from `regrow` with this length, read no more.
             unsafe { free(q, new, mapped) };
         }
+    }
+
+    /// The census by length counts a mapped block at its length while it
+    /// lives, its touched pages as its resident bytes, and as idle while a
+    /// pool holds it, a store's block pool and the jobs' pool alike; and
+    /// not at all once it is unmapped. Lengths no other test's blocks have,
+    /// since the registry is the process's.
+    #[test]
+    fn the_census_by_length_counts_each_block_where_it_stands() {
+        let at = |len: usize| {
+            by_length()
+                .into_iter()
+                .find(|e| e.0 == len)
+                .map_or((0, 0, 0), |e| (e.1, e.2, e.3))
+        };
+        let len = MAP_FROM + 13 * 4096;
+        assert_eq!(at(len), (0, 0, 0), "no block of the length yet");
+        // Joined as a store's pool is, where the store makes it.
+        let pool = BlockPool::joined(4 * len, true);
+        let src = Source::new(true, Some(pool.clone()));
+        let a = src.alloc(len, false);
+        let b = src.alloc(len, false);
+        // SAFETY: `len` bytes just mapped, three of their pages written.
+        unsafe {
+            for i in 0..3 {
+                *a.add(i * 4096) = 1;
+            }
+        }
+        let touched = if cfg!(target_os = "linux") {
+            3 * 4096
+        } else {
+            2 * len
+        };
+        assert_eq!(at(len), (2, touched, 0), "two blocks, three pages touched");
+        // SAFETY: from this source with this length, read no more.
+        unsafe { src.free(a, len) };
+        assert_eq!(pool.counts().0, len, "the pool kept it");
+        assert_eq!(at(len), (2, touched, 1), "kept, and so idle");
+        let c = src.alloc(len, false);
+        assert_eq!(c, a, "the kept block taken again");
+        assert_eq!(at(len), (2, touched, 0), "in a table's hands again");
+        pool.set_on(false);
+        // SAFETY: from this source with this length, read no more.
+        unsafe {
+            src.free(c, len);
+            src.free(b, len);
+        }
+        assert_eq!(at(len), (0, 0, 0), "unmapped, and counted nowhere");
     }
 
     /// A mapped block's resident bytes are the pages it has touched, read
