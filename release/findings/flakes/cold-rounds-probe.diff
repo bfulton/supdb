@@ -1,0 +1,59 @@
+diff --git a/bench/src/run.rs b/bench/src/run.rs
+index 6fda775f..7b9a2aaa 100644
+--- a/bench/src/run.rs
++++ b/bench/src/run.rs
+@@ -6321,7 +6321,15 @@ pub fn cold_reads(
+         .map(|_| next.by_ref().take(round as usize).collect())
+         .collect();
+     let mut kb = [0u8; KEY_SIZE];
++    let probe = std::env::var_os("SUPDB_COLD_ROUNDS").is_some();
++    let last = std::cell::Cell::new((0u64, 0i32, 0i32));
++    let cpu_ns = || {
++        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
++        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
++        ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
++    };
+     let mut timed = |e: &mut dyn Engine, keys: &[u64]| -> Result<f64, String> {
++        let (c0, at0) = if probe { (cpu_ns(), unsafe { libc::sched_getcpu() }) } else { (0, 0) };
+         let t = Instant::now();
+         let mut bytes = 0u64;
+         for &k in keys {
+@@ -6329,6 +6337,9 @@ pub fn cold_reads(
+             bytes += e.get(&kb)? as u64;
+         }
+         let secs = t.elapsed().as_secs_f64();
++        if probe {
++            last.set((cpu_ns() - c0, at0, unsafe { libc::sched_getcpu() }));
++        }
+         let want = keys.len() as u64 * plan.value_size as u64;
+         if bytes != want {
+             return Err(format!(
+@@ -6354,14 +6365,26 @@ pub fn cold_reads(
+         phase_mark(arm, COLD_WORKLOAD, "start");
+         let (mut uw, mut cw) = (Window::default(), Window::default());
+         let mut control = Vec::with_capacity(COLD_ROUNDS);
+-        for b in &control_keys {
++        for (i, b) in control_keys.iter().enumerate() {
+             before(ColdStep::Control(attempt));
++            let sw0 = if probe { thread_switches() } else { (0, 0) };
+             control.push(uw.add(|| timed(e, b))?);
++            if probe {
++                let sw = thread_switches();
++                let (c, a0, a1) = last.get();
++                eprintln!("coldround {arm} {attempt} ctl {i} wall_ns {:.0} cpu_ns {c} vol {} invol {} cpu {a0} {a1}", control[i] * 1e9, sw.0 - sw0.0, sw.1 - sw0.1);
++            }
+         }
+         let mut churned = Vec::with_capacity(COLD_ROUNDS);
+-        for a in &cold_keys {
++        for (i, a) in cold_keys.iter().enumerate() {
+             before(ColdStep::Cold(attempt));
++            let sw0 = if probe { thread_switches() } else { (0, 0) };
+             churned.push(cw.add(|| timed(e, a))?);
++            if probe {
++                let sw = thread_switches();
++                let (c, a0, a1) = last.get();
++                eprintln!("coldround {arm} {attempt} cold {i} wall_ns {:.0} cpu_ns {c} vol {} invol {} cpu {a0} {a1}", churned[i] * 1e9, sw.0 - sw0.0, sw.1 - sw0.1);
++            }
+         }
+         phase_mark(arm, COLD_WORKLOAD, "end");
+         let slower = churned.iter().zip(&control).filter(|(c, u)| c > u).count();

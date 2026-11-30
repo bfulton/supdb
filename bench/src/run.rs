@@ -6929,57 +6929,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    fn row_has(ms: &[Measurement], workload: &str) -> bool {
-        ms.iter().any(|m| m.workload == workload)
-    }
-
-    /// The cold point reads enter a row through the one push that refuses a
-    /// quantity with no direction (`Samples::push`), for an arm that scans
-    /// and for one that does not, as a sample a pass; a pass under a bound,
-    /// or one that leaves them out, carries none, and on a machine that read
-    /// no last-level cache no pass carries one.
+    /// Where the cold point reads run, and which way they read: in core,
+    /// where asked, on a machine whose last-level cache was read, and never
+    /// under a bound or in a pass that leaves them out; a quantity the gate
+    /// reads as better the higher. That a pass's cold reads enter its row
+    /// is held by runs with nothing beside them (`tests/cold.rs`): the
+    /// cell's premise is the machine's, and a test of this binary runs
+    /// beside every other.
     #[test]
-    fn a_passes_cold_reads_enter_the_row() {
-        let root = std::env::temp_dir().join(format!("supdb-next-coldrow-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
+    fn the_cold_reads_run_in_core_where_asked_and_read_better_the_higher() {
         let mut plan = Plan::new(Scale::Quick, vec![], 30_000, 4);
-        let payload = Payload::new(plan.value_size, plan.compress, 0xE1);
-        let mut arms = vec!["supdb", "lmdb-nosync"];
-        if cfg!(faster) {
-            arms.push("faster");
-        }
-        for arm in arms {
-            plan.passes = Passes::parse("load,read-cold").unwrap();
-            let one = one_pass(arm, &root.join(arm), 5_000, 1, &plan, &payload, None).unwrap();
-            let g = engines::guarantee(arm).unwrap();
-            let ms = pass_measurements(5_000, arm, g, &one);
-            if cold_cache_bytes().is_none() {
-                assert!(
-                    !row_has(&ms, COLD_WORKLOAD),
-                    "{arm}: no cache read, no cell"
-                );
-                continue;
-            }
-            let m = ms
-                .iter()
-                .find(|m| m.workload == COLD_WORKLOAD && m.quantity == "reads_per_s")
-                .unwrap_or_else(|| panic!("{arm}: no cold reads in the row"));
-            assert_eq!(m.samples.len(), 1, "{arm}");
-            assert!(m.samples[0] > 0.0 && m.samples[0].is_finite(), "{arm}");
-            assert_eq!(crate::gate::higher_is_better(&m.quantity), Some(true));
-            assert!(
-                one.flat().iter().any(|(n, _)| n == "read-cold reads_per_s"),
-                "{arm}"
-            );
-            plan.passes = Passes::parse("load").unwrap();
-            let none = one_pass(arm, &root.join(arm), 5_000, 1, &plan, &payload, None).unwrap();
-            assert!(
-                !row_has(&pass_measurements(5_000, arm, g, &none), COLD_WORKLOAD),
-                "{arm}"
-            );
-        }
-        let _ = std::fs::remove_dir_all(&root);
+        let has = cold_cache_bytes().is_some();
+        assert_eq!(cold_reads_run(&Passes::all(), &plan), has);
+        assert_eq!(cold_reads_run(&Passes::paired(), &plan), has);
+        assert_eq!(
+            cold_reads_run(&Passes::parse("load,read-cold").unwrap(), &plan),
+            has
+        );
+        assert!(!cold_reads_run(&Passes::parse("load,read").unwrap(), &plan));
+        // A bound as a pass's spec hands it over: attached, never entered.
+        plan.bound = Some(
+            serde_json::from_str(
+                r#"{"group":"/nonexistent","parent":"/nonexistent","limit":1073741824}"#,
+            )
+            .unwrap(),
+        );
+        assert!(!cold_reads_run(&Passes::all(), &plan));
+        assert_eq!(crate::gate::higher_is_better("reads_per_s"), Some(true));
     }
 
     /// A pass is reported where the groups above its own began with less
@@ -8144,7 +8120,8 @@ mod tests {
     /// A pairing reads what a row carries: every quantity a pass puts in a
     /// row (`pass_measurements`) is in the list `ab` pairs (`OnePass::flat`)
     /// under the row's workload and quantity, where the threaded writers'
-    /// mixes had been in every row and in no pairing.
+    /// mixes had been in every row and in no pairing. The cold reads' are
+    /// held apart, by a pairing with nothing beside it (`tests/cold.rs`).
     #[test]
     fn a_pairing_carries_every_quantity_a_row_carries() {
         let root = std::env::temp_dir().join(format!("supdb-bench-flat-{}", std::process::id()));
@@ -8152,18 +8129,10 @@ mod tests {
         let mut plan = Plan::new(Scale::Quick, vec![], 30_000, 4);
         let payload = Payload::new(plan.value_size, plan.compress, 0xE1);
         plan.passes = Passes::parse(
-            "load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,read-cold,lag,mixes-threaded",
+            "load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag,mixes-threaded",
         )
         .unwrap();
         let one = one_pass("supdb", &root.join("one"), 2_000, 1, &plan, &payload, None).unwrap();
-        assert_eq!(
-            row_has(
-                &pass_measurements(2_000, "supdb", Guarantee::Durable, &one),
-                COLD_WORKLOAD
-            ),
-            cold_reads_run(&plan.passes, &plan),
-            "the pass ran the cold reads where the machine has the cell"
-        );
         let flat: std::collections::BTreeSet<String> =
             one.flat().into_iter().map(|(n, _)| n).collect();
         let row = pass_measurements(2_000, "supdb", Guarantee::Durable, &one);

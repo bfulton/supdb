@@ -6,6 +6,18 @@
 //! seams (`SUPDB_BENCH_STOP_AFTER`, `SUPDB_BENCH_KILL_AFTER`) rather than
 //! waited for. Every run gets a temp directory of its own, since a run
 //! sweeps every stale working directory under its temp directory first.
+//!
+//! The tests run one at a time (`alone`). A run here is a row's passes, the
+//! cold reads among them, and the cold reads hold a premise about the
+//! machine the run is on (`run::cold_reads`): their control rounds read
+//! faster than their churned ones. A run beside another does not have it.
+//! The other's churn walks every core, and the reader is taken off its own
+//! in the control rounds it timed. The run these tests make took a cold
+//! cell again in none of 80 alone, in 4 of 118 with four of it at once and
+//! in 16 of 152 with seven, and 9 of those 144 runs ended on the cell's
+//! refusal, the words one of these tests had failed a gate by (`bench run
+//! --scale quick --top 10000 --reps 1 --arms supdb,lmdb --fresh-process
+//! --out DIR`, its `coldread` lines that say `taken again`, at `87b88c05`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -13,6 +25,13 @@ use std::process::{Command, Output};
 
 fn bench() -> Command {
     Command::new(env!("CARGO_BIN_EXE_bench"))
+}
+
+/// One test of this binary at a time, each holding this to its end: no run
+/// of one is beside a run of another.
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ALONE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A directory of this test's own, empty.
@@ -121,6 +140,7 @@ fn ledger_in(out: &Path) -> PathBuf {
 /// gone once the row is written.
 #[test]
 fn a_run_cut_between_reps_is_taken_up_at_the_next_and_composes_the_row() {
+    let _alone = alone();
     let base = scratch("between");
     let (out, tmp) = (base.join("out"), base.join("tmp"));
     std::fs::create_dir_all(&tmp).unwrap();
@@ -217,6 +237,7 @@ fn a_run_cut_between_reps_is_taken_up_at_the_next_and_composes_the_row() {
 /// the passes it holds are kept and only the rest run.
 #[test]
 fn a_rep_cut_between_arms_is_taken_again_whole_unless_passes_are_kept() {
+    let _alone = alone();
     let base = scratch("within");
     let (out, tmp) = (base.join("out"), base.join("tmp"));
     std::fs::create_dir_all(&tmp).unwrap();
@@ -279,6 +300,7 @@ fn a_rep_cut_between_arms_is_taken_again_whole_unless_passes_are_kept() {
 /// that neither follows the other's pass in every rep.
 #[test]
 fn a_rep_runs_its_arms_in_its_own_order() {
+    let _alone = alone();
     let base = scratch("order");
     let (out, tmp) = (base.join("out"), base.join("tmp"));
     std::fs::create_dir_all(&tmp).unwrap();
@@ -303,6 +325,7 @@ fn a_rep_runs_its_arms_in_its_own_order() {
 /// A resume is held to the ledger's binary and refuses a plan of its own.
 #[test]
 fn a_resume_refuses_another_binary_and_a_plan_of_its_own() {
+    let _alone = alone();
     let base = scratch("refuse");
     let (out, tmp) = (base.join("out"), base.join("tmp"));
     std::fs::create_dir_all(&tmp).unwrap();
@@ -348,6 +371,7 @@ fn a_resume_refuses_another_binary_and_a_plan_of_its_own() {
 /// the command exits with the kill's status.
 #[test]
 fn a_killed_pass_is_a_cell_of_the_row_and_the_run_goes_on() {
+    let _alone = alone();
     let base = scratch("killed");
     let (out, tmp) = (base.join("out"), base.join("tmp"));
     std::fs::create_dir_all(&tmp).unwrap();
@@ -409,6 +433,7 @@ fn a_killed_pass_is_a_cell_of_the_row_and_the_run_goes_on() {
 /// no history to judge any cell against.
 #[test]
 fn a_kill_in_a_rep_cut_and_taken_again_stays_the_rows_and_fails_the_gate() {
+    let _alone = alone();
     let base = scratch("retaken");
     let (out, tmp) = (base.join("out"), base.join("tmp"));
     std::fs::create_dir_all(&tmp).unwrap();
@@ -502,6 +527,7 @@ fn a_kill_in_a_rep_cut_and_taken_again_stays_the_rows_and_fails_the_gate() {
 /// on, and says so with the kill's status.
 #[test]
 fn a_pairing_loses_a_killed_reps_pair_and_goes_on() {
+    let _alone = alone();
     let base = scratch("ab");
     let tmp = base.join("tmp");
     std::fs::create_dir_all(&tmp).unwrap();
