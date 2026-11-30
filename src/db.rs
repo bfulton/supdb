@@ -63347,9 +63347,10 @@ mod threading {
             pool: None,
         });
         let stop = AtomicBool::new(false);
+        // The reader's reads, counted where the writer sees them.
+        let reads = std::sync::atomic::AtomicU64::new(0);
         std::thread::scope(|s| {
             let reader = s.spawn(|| {
-                let mut reads = 0u64;
                 let mut last = 0usize;
                 while !stop.load(Relaxed) {
                     let (log, len, wm) = mem.committed_at();
@@ -63360,13 +63361,36 @@ mod threading {
                     );
                     assert!(log >= last, "the commit went backwards");
                     last = log;
-                    reads += 1;
+                    reads.fetch_add(1, Relaxed);
                 }
-                reads
             });
-            fill(&mem, Box::new(|_| {}));
+            // The writer commits beside a reader that is reading: it waits
+            // for the reader's first read before its first commit, and for
+            // one read more at every sixty-fourth after. A reader whose
+            // thread had not started when the writer was done read nothing
+            // beside it, and the test held nothing. The wait ends where the
+            // reader has, by a failure of its own, which the join answers.
+            let mut seen = 0u64;
+            let another = |seen: &mut u64| {
+                while reads.load(Relaxed) == *seen && !reader.is_finished() {
+                    std::thread::yield_now();
+                }
+                *seen = reads.load(Relaxed);
+            };
+            another(&mut seen);
+            let mut commits = 0u64;
+            fill(
+                &mem,
+                Box::new(|_| {
+                    commits += 1;
+                    if commits.is_multiple_of(64) {
+                        another(&mut seen);
+                    }
+                }),
+            );
             stop.store(true, Relaxed);
-            let reads = reader.join().unwrap();
+            reader.join().unwrap();
+            let reads = reads.load(Relaxed);
             assert!(reads > 1000, "the reader read beside the writer: {reads}");
         });
     }
