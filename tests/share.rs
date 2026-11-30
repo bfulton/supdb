@@ -3,7 +3,8 @@
 //! A store opens with the one writer's table and everything that goes
 //! with it. A handle's write asks for a shared table, the writer's next
 //! commit installs one, and the store is read as a shared one until the
-//! writer has left the table and the shared tables have landed. These
+//! table is settled: frozen by the writer as it leaves it, or closed by
+//! the scans once no handle writes it, with no commit. These
 //! tests hold the store to every write across each of those changes, and
 //! to the form on either side of them.
 
@@ -146,8 +147,9 @@ fn loaded(name: &str, o: Options) -> (PathBuf, Db, Model) {
 
 /// The whole of it on one thread. A handle's write to the one writer's
 /// table is refused and asks; the commit after it installs a shared table,
-/// and nothing before it does. The handle's writes and the writer's own
-/// land in it. With the handle gone and the writer's work come to the
+/// and nothing before it does. Scans beside the handle while it is idle
+/// close the table, and its next write shares again. The handle's writes
+/// and the writer's own land in it. With the handle gone and the writer's work come to the
 /// table's entries, a commit leaves the table, and the store reads through
 /// its block cache again once the table has landed. Every read and scan,
 /// through the writer and a handle, answers the model at each step, and
@@ -182,6 +184,14 @@ fn a_handles_write_shares_the_table_and_the_writer_takes_it_back() {
     assert!(r.put(&k, &v).unwrap(), "the shared table takes it");
     model.insert(k, v);
     hold(&db, &model, "shared, one handle's write");
+    // The handle alive and idle through the hold's scans, which asked for
+    // more than its one entry: they closed the table, and the handle's
+    // next write is refused until a commit shares again.
+    assert_eq!(
+        r.share_idle_counts(),
+        [1, 1],
+        "scans beside a handle alive and idle left the table shared"
+    );
 
     // The handle's writes and the writer's own, old keys and new.
     for i in 0..400 {
@@ -203,6 +213,10 @@ fn a_handles_write_shares_the_table_and_the_writer_takes_it_back() {
         "and the writer leaves none while it lives"
     );
     hold(&db, &model, "shared, both writing");
+    // A write after the hold's scans puts them beside a handle that writes.
+    let (k, v) = (key(3), b"after-the-hold".to_vec());
+    write(&mut db, || r.put(&k, &v));
+    model.insert(k, v);
 
     // The handle gone: the writer's work pays the table's rent first.
     drop(r);
@@ -212,7 +226,7 @@ fn a_handles_write_shares_the_table_and_the_writer_takes_it_back() {
         "a commit with no work of the writer's since leaves nothing"
     );
     assert_eq!(db.share_counts()[1], 0);
-    for i in 0..4000 {
+    for i in 0..8000 {
         let (k, v) = (key(i % 6000), format!("rent-{i}").into_bytes());
         db.put(&k, &v);
         model.insert(k, v);
@@ -305,7 +319,9 @@ fn pay_rent(db: &mut Db, model: &mut Model, tag: &str) {
 /// the upkeep thread, no table is kept for its look, and claiming a handle
 /// sorts no snapshot for it. A scan made before a handle overwrites a key
 /// and one made after both read what the key holds, which a form built by
-/// the first would not.
+/// the first would not. Once the writer has left the table, its freeze has
+/// settled it, and the store reads through its block cache over it before
+/// it has landed, every write after reaching the forms.
 #[test]
 fn nothing_is_built_lent_or_kept_while_a_shared_table_stands() {
     stood_down("stood-down", options());
@@ -474,32 +490,40 @@ fn stood_down(name: &str, o: Options) {
     hold(&db, &model, "shared");
     drop(r);
     db.commit().unwrap();
-    // The writer leaves the table, and until the table has landed the
-    // store is read as it was beside it: a frozen shared table's writes
-    // are in no log a form is kept current by.
+    // The writer leaves the table, whose freeze settles it: nothing writes
+    // a frozen table, the shared one's writes all made before any form of
+    // the store was, so the store reads through its block cache over the
+    // table while it is still on its way to a segment, and every write
+    // after reaches the forms as the one writer's do.
     let built = db.blocks_built();
+    let ahead_installed = db.forms_events()[4];
     db.hold_seal_landing(true);
     pay_rent(&mut db, &mut model, "rent");
     assert!(
-        !db.live_shared() && db.sharing(),
-        "the table left has landed under its hold"
+        !db.live_shared() && !db.sharing() && db.frozen_tables() > 0,
+        "the table left has landed under its hold, or still stands the cache down: frozen {}",
+        db.frozen_tables()
     );
     for i in 0..20 {
         db.scan(&key(i * 200), 50, kv(&mut |_, _| {})).unwrap();
     }
-    assert_eq!(
-        db.blocks_built(),
-        built,
-        "a block was built over a shared table still on its way to a segment"
+    // Built by the scans, or by a builder ahead whose forms they took.
+    assert!(
+        db.blocks_built() != built || db.forms_events()[4] != ahead_installed,
+        "no block built over a settled shared table on its way to a segment"
     );
+    hold(&db, &model, "left, landing held");
+    for i in (0..3000).step_by(13) {
+        let (k, v) = (key(i * 2), format!("after-{i}").into_bytes());
+        db.put(&k, &v);
+        model.insert(k, v);
+    }
+    db.commit().unwrap();
+    hold(&db, &model, "written after the leave, landing held");
     db.hold_seal_landing(false);
     db.settle().unwrap();
     assert!(!db.sharing());
     hold(&db, &model, "back");
-    assert!(
-        db.blocks_built() != built,
-        "no block built once the table had landed"
-    );
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -594,9 +618,18 @@ fn a_write_that_lands_as_the_writer_leaves_the_table_is_kept() {
             std::thread::yield_now();
         }
         let refused = later.put(&key(9), b"later").unwrap();
+        // Settled by the freeze and not yet published frozen: the state
+        // still stands the cache down, as it did while the table was open,
+        // for whatever reads it in the moment -- a landing that took it
+        // for a store no handle wrote walked its pieces' bounds.
+        let stood = gate.sharing_read();
         gate.release_shared_closed();
         leaving.join().unwrap();
         assert!(!refused, "a closed table took a write");
+        assert!(
+            stood,
+            "a live table the writer's freeze had settled read as left before the freeze published"
+        );
         (late, later)
     });
     db.hold_shared_writes(0);
@@ -625,7 +658,7 @@ fn a_write_that_lands_as_the_writer_leaves_the_table_is_kept() {
 
 /// A seal makes the next table, so with no handle that writes it makes
 /// the one writer's: a flush of a shared store leaves it the writer's
-/// with no rent paid.
+/// with no rent paid, beside a handle alive and idle as beside none.
 #[test]
 fn a_seal_with_no_handle_writing_makes_the_next_table_the_writers() {
     let _w = Watchdog::arm("the seal's choice waited a minute");
@@ -651,11 +684,26 @@ fn a_seal_with_no_handle_writing_makes_the_next_table_the_writers() {
         "the table after the seal took no write"
     );
     model.insert(k, v);
-    drop(r);
+    // The commit after the write finds the handle has written; the one
+    // after that finds it alive and idle, and a seal beside an idle handle
+    // makes the one writer's table as one beside none does.
+    db.commit().unwrap();
+    db.commit().unwrap();
     db.flush().unwrap();
     db.settle().unwrap();
-    assert_eq!(db.share_counts(), [1, 0, 1]);
+    assert_eq!(
+        db.share_counts(),
+        [1, 0, 1],
+        "a seal beside a handle alive and idle kept the shared form"
+    );
     assert!(!db.sharing());
+    // Nor does a commit install a table for a handle that wrote before.
+    db.commit().unwrap();
+    assert!(
+        !db.sharing(),
+        "a commit installed a table for a handle alive and idle"
+    );
+    drop(r);
     hold(&db, &model, "flushed");
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
@@ -687,11 +735,21 @@ fn a_run_of_ordered_ingest_closes_for_a_handle_that_asks() {
     assert!(r.put(b"handle", b"first").unwrap());
     model.insert(b"handle".to_vec(), b"first".to_vec());
     hold(&db, &model, "the run closed");
+    assert_eq!(
+        r.share_idle_counts()[0],
+        1,
+        "the hold's scans beside a handle idle through them left the table open"
+    );
     for i in 500..800 {
         let (k, v) = (key(i), format!("above-{i}").into_bytes());
         db.append(&k, &v);
         model.insert(k, v);
-        assert!(r.put(b"handle", format!("beside-{i}").as_bytes()).unwrap());
+        // The hold's scans beside the handle, idle through them, closed
+        // the table: its first write here is refused and a commit shares
+        // again.
+        write(&mut db, || {
+            r.put(b"handle", format!("beside-{i}").as_bytes())
+        });
         model.insert(b"handle".to_vec(), format!("beside-{i}").into_bytes());
     }
     db.commit().unwrap();
@@ -1067,6 +1125,57 @@ fn a_handle_that_asked_and_went_shares_nothing() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A write refused for its size (`write_fits`) is refused before the
+/// handle's count of the writes it asks (`Reader::may_write_shared`): it is
+/// no write the table could take, so it neither asks the one writer's
+/// table for a shared one nor holds a shared table against the scans --
+/// through `put`, `put_if` and `rmw` alike, each an error.
+#[test]
+fn a_write_refused_for_its_size_is_no_write_the_handle_asked() {
+    let _w = Watchdog::arm("the oversized write's test waited a minute");
+    let (d, mut db, mut model) = loaded("oversized", options());
+    let long = vec![b'k'; supdb::MAX_KEY_LEN + 1];
+    let r = db.reader().unwrap();
+    let refused = |r: &supdb::Reader| {
+        assert!(r.put(&long, b"v").is_err(), "an oversized put took");
+        assert!(
+            r.put_if(&long, None, b"v").is_err(),
+            "an oversized put_if took"
+        );
+        assert!(
+            r.rmw(&long, b"v", |_| {}).is_err(),
+            "an oversized read-modify-write took"
+        );
+    };
+    refused(&r);
+    db.commit().unwrap();
+    assert!(
+        !db.live_shared() && db.share_counts() == [0, 0, 0],
+        "a write refused for its size asked for a shared table"
+    );
+    // Over a shared table the handle wrote once: refused writes between
+    // every two scans hold it no more than none would.
+    let (k, v) = (key(1), b"once".to_vec());
+    write(&mut db, || r.put(&k, &v));
+    model.insert(k, v);
+    assert!(db.live_shared());
+    let s = db.reader().unwrap();
+    let mut scans = 0;
+    while s.share_idle_counts()[0] == 0 {
+        assert!(
+            scans < 50,
+            "refused writes held the table against the scans"
+        );
+        s.scan(&key(0), 50, kv(&mut |_, _| {})).unwrap();
+        refused(&r);
+        scans += 1;
+    }
+    hold(&db, &model, "after the refused writes");
+    drop((r, s));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The rent of the shared form is the writer's own work with no handle
 /// writing: its writes into the table and the entries its scans ask for,
 /// counted from the first commit to find no handle, and started over by a
@@ -1089,6 +1198,10 @@ fn the_rent_is_the_writers_work_beside_no_handle() {
             model.insert(k, v);
         }
         db.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
+        // The handle writes after the writer's work, every round.
+        let (k, v) = (key(round * 4 + 1), format!("round-{round}").into_bytes());
+        write(&mut db, || r.put(&k, &v));
+        model.insert(k, v);
         db.commit().unwrap();
     }
     assert!(
@@ -1127,6 +1240,9 @@ fn the_rent_is_the_writers_work_beside_no_handle() {
         db.put(&k, &v);
         model.insert(k, v);
     }
+    let (k, v) = (key(5), b"again-after".to_vec());
+    assert!(r.put(&k, &v).unwrap());
+    model.insert(k, v);
     drop(r);
     db.commit().unwrap();
     assert!(
@@ -1678,4 +1794,594 @@ fn a_value_over_an_arena_block_lands_whole_in_a_table_made_ahead() {
     hold(&db, &model, name);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Scans the handle `r` makes from the store's start, windows of 50 over
+/// every key the model holds, until `done` says so or a thousand rounds
+/// have passed; the windows held to `model`.
+fn scan_until(r: &supdb::Reader, model: &Model, mut done: impl FnMut() -> bool) -> bool {
+    for _ in 0..1000 {
+        for from in model.keys().step_by(50) {
+            let want: Vec<_> = model
+                .range(from.clone()..)
+                .take(50)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let mut got = Vec::new();
+            r.scan(from, 50, kv(&mut |k, v| got.push((k.to_vec(), v.to_vec()))))
+                .unwrap();
+            assert_eq!(got, want, "a window from {from:?}");
+        }
+        if done() {
+            return true;
+        }
+    }
+    false
+}
+
+/// A store whose handles stopped writing leaves the shared form with no
+/// commit of the writer's: once no handle has written since the scan
+/// before -- the handles that wrote alive and idle, as a pool's are --
+/// the scans that follow pay the rent a commit would, and the one that
+/// pays it closes the table; the table settles once no write that may
+/// have read it open is in it, and from there the store's scans go
+/// through its block cache again, the table still live and nothing
+/// committed. An idle handle that writes again is refused by the closed
+/// table and asks, and is given a fresh shared one; a write held inside
+/// a table across the scans' close keeps it unsettled until the writer's
+/// freeze waits it out, and a write in the freeze's moment is refused.
+/// The writer's next write meets a closed table as a full one and seals
+/// it for its own. Every read answers the model
+/// at each step, and after a flush and a reopen.
+#[test]
+fn a_store_whose_handles_stopped_writing_scans_through_its_cache_with_no_commit() {
+    idle_leave("idle-leave", options());
+}
+
+/// The same with a builder started ahead for a store of any size
+/// (`Options::scan_cache_ahead_min_blocks`), which a scan of the settled
+/// table starts over it: its snapshot counts the table's entries by the
+/// mark of a commit, which a shared table's had none of.
+#[test]
+fn a_builder_ahead_builds_over_a_live_table_a_scan_settled() {
+    idle_leave(
+        "idle-leave-ahead",
+        Options {
+            scan_cache_ahead_min_blocks: 0,
+            ..options()
+        },
+    );
+}
+
+fn idle_leave(name: &str, o: Options) {
+    let _w = Watchdog::arm("the idle leave's test waited a minute");
+    let ahead =
+        o.scan_cache_ahead && o.scan_cache_ahead_min_blocks == 0 && !common::stride_switch();
+    let (d, mut db, mut model) = loaded(name, o.clone());
+    let w = db.writer().unwrap();
+    assert!(db.live_shared(), "the claim installs the table");
+    let w2 = db.reader().unwrap();
+    for i in 0..600 {
+        let (k, v) = if i % 2 == 0 {
+            (key(i * 3), format!("handle-over-{i}").into_bytes())
+        } else {
+            (key(i * 2 + 1), format!("handle-new-{i}").into_bytes())
+        };
+        let h = if i % 3 == 0 { &w2 } else { &w };
+        write(&mut db, || h.put(&k, &v));
+        model.insert(k, v);
+    }
+    let r = db.reader().unwrap();
+    // Beside handles that write -- one write between every two scans,
+    // of a key the table holds with the value it holds, which adds no
+    // entry -- no scan closes anything.
+    let again = key(0);
+    for round in 0..2 {
+        for (n, from) in model.keys().step_by(50).enumerate() {
+            let want: Vec<_> = model
+                .range(from.clone()..)
+                .take(50)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let mut got = Vec::new();
+            r.scan(from, 50, kv(&mut |k, v| got.push((k.to_vec(), v.to_vec()))))
+                .unwrap();
+            assert_eq!(got, want, "a window from {from:?}");
+            let h = if (n + round) % 2 == 0 { &w } else { &w2 };
+            write(&mut db, || h.put(&again, &model[&again]));
+        }
+    }
+    assert_eq!(
+        r.share_idle_counts(),
+        [0, 0],
+        "a scan beside a handle that writes closed the table"
+    );
+    // And a scan of everything, whose count of the entries it asks for is
+    // no count at all: it saturates the handle's, and the rent after it is
+    // still the entries the scans after it ask for.
+    let mut all = 0;
+    r.scan(b"", usize::MAX, kv(&mut |_, _| all += 1)).unwrap();
+    assert_eq!(all, model.len());
+    assert!(db.sharing());
+    let installs = db.share_counts();
+    // The handles' last write. Both stay alive and idle from here, as a
+    // pool's connections that wrote and now only read: an idle handle
+    // holds the table shared no more than a gone one.
+    // A third handle writes once and is dropped halfway through the rent
+    // below: a handle that leaves has written nothing by leaving.
+    let w3 = db.reader().unwrap();
+    write(&mut db, || w3.put(&again, &model[&again]));
+    write(&mut db, || w.put(&again, &model[&again]));
+    let mut w3 = Some(w3);
+    // From here the writer commits nothing until the table has settled.
+    // Beside a shared table that may be written, no scan goes through the
+    // cache: one round, all of it before the close.
+    // The rent is the table's entries, six hundred, asked for by fifty at
+    // a time after the first scan to find no handle has written since the
+    // scan before: thirteen scans, each a merge, the last closing the
+    // table and, with the writer and every handle that wrote out of it,
+    // settling it.
+    let blocks = db.reader_scans().1;
+    let mut scans = 0;
+    while r.share_idle_counts()[0] == 0 {
+        assert!(scans < 100, "the scans never closed the table");
+        r.scan(&key(0), 50, kv(&mut |_, _| {})).unwrap();
+        scans += 1;
+        if scans == 6 {
+            drop(w3.take());
+        }
+        assert_eq!(
+            db.reader_scans().1,
+            blocks,
+            "a scan went through the cache beside a shared table no close had settled"
+        );
+    }
+    assert_eq!(scans, 13, "the rent of a table of 600 entries");
+    assert_eq!(
+        r.share_idle_counts(),
+        [1, 1],
+        "the close found a write in the table with none to be in it"
+    );
+    assert!(db.live_shared(), "the table left live by its close");
+    assert!(!db.sharing(), "a settled table still stands the cache down");
+    assert_eq!(
+        db.share_counts(),
+        installs,
+        "the close was a commit's leave"
+    );
+    let (scans, blocks) = db.reader_scans();
+    let started = db.forms_events()[2];
+    assert!(scan_until(&r, &model, || true));
+    let (scans2, blocks2) = db.reader_scans();
+    assert!(scans2 > scans);
+    assert!(
+        blocks2 > blocks,
+        "no scan of the handle's went through the cache once the table had settled"
+    );
+    for i in 0..20 {
+        db.scan(&key(i * 300), 50, kv(&mut |_, _| {})).unwrap();
+    }
+    hold(&db, &model, "settled, nothing committed");
+    // Joined, so that a builder that panicked is raised here.
+    db.settle().unwrap();
+    if ahead {
+        assert!(
+            db.forms_events()[2] > started,
+            "no builder started over the settled table: the variant has nothing to see"
+        );
+    }
+
+    // One of the idle handles writes again after the close: refused by
+    // the closed table, it asks, and the writer's commit seals the closed
+    // table and gives it a fresh shared one.
+    let (k, v) = (key(7), b"after-the-close".to_vec());
+    assert!(
+        !w.put(&k, &v).unwrap(),
+        "a table a scan closed took an idle handle's write"
+    );
+    db.commit().unwrap();
+    assert!(
+        db.live_shared() && db.sharing(),
+        "the commit after the refused write shared a fresh table"
+    );
+    assert_eq!(db.share_counts()[0], installs[0] + 1);
+    assert!(w.put(&k, &v).unwrap(), "the fresh table refused the write");
+    model.insert(k, v);
+
+    // Over the fresh table, a write in the table across the scans' close:
+    // it takes the table open and is held inside it while the scans after
+    // its count close the table, which cannot settle past its pin. Made
+    // before the close found it, it asks for nothing: the commit after it
+    // installs no table. A write of the other handle's after the close is
+    // refused and asks, and the writer's commit closes the table as a
+    // freeze does and holds, the table settled and not yet published
+    // frozen: the other handle's write is refused there again. The table
+    // is then as one the scans settled themselves, which stands the cache
+    // down no longer (`State::sharing`), the moment's state no different
+    // from the one a scan's settle leaves before the writer's next freeze.
+    // Let go, the commit installs another shared table for the write that
+    // asked.
+    let gate = db.reader().unwrap();
+    db.hold_shared_writes(2_000_000);
+    let held = gate.shared_writes_held();
+    let (k, v) = (key(11), b"across-the-close".to_vec());
+    let (w, refused, stood) = std::thread::scope(|s| {
+        let (lk, lv) = (k.clone(), v.clone());
+        let writing = s.spawn(move || {
+            assert!(w.put(&lk, &lv).unwrap(), "an open table refused a write");
+            w
+        });
+        while gate.shared_writes_held() == held {
+            assert!(!writing.is_finished(), "the write did not wait");
+            std::thread::yield_now();
+        }
+        let mut scans = 0;
+        while r.share_idle_counts()[0] == 1 {
+            assert!(scans < 100, "the scans never closed the table");
+            r.scan(&key(0), 50, kv(&mut |_, _| {})).unwrap();
+            scans += 1;
+        }
+        assert!(
+            !writing.is_finished(),
+            "the held write ended before the close: the window is not open"
+        );
+        assert_eq!(
+            r.share_idle_counts(),
+            [2, 1],
+            "a scan settled the table with a write in it"
+        );
+        // The held write ends, and the commit after it asks for nothing.
+        let w = writing.join().unwrap();
+        let installs = db.share_counts()[0];
+        db.commit().unwrap();
+        assert_eq!(
+            db.share_counts()[0],
+            installs,
+            "a write the close found made asked for a table"
+        );
+        assert!(db.live_shared(), "the closed table left with nothing asked");
+        let first = !w2.put(&key(13), b"after-the-close").unwrap();
+        assert!(first, "a table a scan closed took a write after the close");
+        db.hold_shared_closed(true);
+        let leaving = s.spawn(|| db.commit().unwrap());
+        while !gate.shared_closed_holding() {
+            assert!(!leaving.is_finished(), "the commit froze no table");
+            std::thread::yield_now();
+        }
+        let refused = !w2.put(&key(13), b"in-the-window").unwrap();
+        let stood = gate.sharing_read();
+        gate.release_shared_closed();
+        leaving.join().unwrap();
+        (w, refused, stood)
+    });
+    db.hold_shared_writes(0);
+    db.hold_shared_closed(false);
+    model.insert(k, v);
+    assert!(refused, "a closed table took a write as it froze");
+    assert!(
+        !stood,
+        "a table a scan closed, settled by the freeze, read otherwise than one the scan settled"
+    );
+    assert!(
+        db.live_shared(),
+        "the commit installed no table for the write"
+    );
+    let (k, v) = (key(13), b"in-the-window".to_vec());
+    write(&mut db, || w2.put(&k, &v));
+    model.insert(k, v);
+    hold(&db, &model, "past the close a write was in");
+    drop(gate);
+    drop(w);
+    drop(w2);
+    // The third table closed and settled by the scans; the second was
+    // settled by the freeze, which a scan's count does not hold.
+    assert!(scan_until(&r, &model, || r.share_idle_counts() == [3, 2]));
+    assert!(!db.sharing());
+
+    // The writer's own write meets the closed table as a full one: sealed,
+    // the next table the one writer's.
+    let (k, v) = (key(9), b"the-writers-own".to_vec());
+    db.put(&k, &v);
+    model.insert(k, v);
+    db.commit().unwrap();
+    assert!(
+        !db.live_shared(),
+        "the writer's write took the closed table for its own"
+    );
+    hold(&db, &model, "the writer's again");
+    drop(r);
+    db.flush().unwrap();
+    db.settle().unwrap();
+    hold(&db, &model, "flushed");
+    drop(db);
+    let db = Db::open(&d, o).unwrap();
+    hold(&db, &model, "reopened");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A table a scan closed settles only once the writer's pin has moved past
+/// the close: the writer pins for each of its operations, and a write of
+/// its own that read the table open before the close is in one. Held
+/// here by a scan of the writer's, whose callback stands inside its pin
+/// while a handle's scans on another thread close the table and look
+/// again; the table settles at the first look after the writer's scan
+/// has returned. An empty table is closed and settled as any is, and the
+/// writer's write after it seals it for its own.
+#[test]
+fn a_closed_table_settles_only_past_the_writers_pin() {
+    let _w = Watchdog::arm("the writer's pin test waited a minute");
+    let (d, mut db, mut model) = loaded("idle-pin", options());
+    let w = db.writer().unwrap();
+    for i in 0..200 {
+        let (k, v) = (key(i * 2 + 1), format!("handle-{i}").into_bytes());
+        write(&mut db, || w.put(&k, &v));
+        model.insert(k, v);
+    }
+    drop(w);
+    let r = db.reader().unwrap();
+    let inside = AtomicBool::new(false);
+    let out = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let (inside, out, model) = (&inside, &out, &model);
+        let t = s.spawn(move || {
+            while !inside.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            assert!(
+                scan_until(&r, model, || r.share_idle_counts()[0] == 1),
+                "the handle's scans never closed the table"
+            );
+            for _ in 0..50 {
+                assert!(scan_until(&r, model, || true));
+            }
+            let held = r.share_idle_counts();
+            out.store(true, Ordering::Release);
+            (r, held)
+        });
+        let mut first = true;
+        db.scan(
+            b"",
+            1,
+            kv(&mut |_, _| {
+                if std::mem::take(&mut first) {
+                    inside.store(true, Ordering::Release);
+                    while !out.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        let (r, held) = t.join().unwrap();
+        assert_eq!(
+            held,
+            [1, 0],
+            "the table settled while the writer was pinned below its close"
+        );
+        assert!(scan_until(&r, model, || r.share_idle_counts() == [1, 1]));
+        assert!(!db.sharing());
+        hold(&db, model, "settled past the writer's pin");
+    });
+
+    // An empty shared table: claimed, written by nobody, closed by the
+    // scans and replaced at the writer's first write.
+    let w = db.writer().unwrap();
+    drop(w);
+    let r = db.reader().unwrap();
+    assert!(db.live_shared() && db.sharing());
+    assert!(scan_until(&r, &model, || r.share_idle_counts() == [2, 2]));
+    let (k, v) = (key(5), b"over-the-empty".to_vec());
+    db.put(&k, &v);
+    model.insert(k, v);
+    db.commit().unwrap();
+    assert!(!db.live_shared());
+    hold(&db, &model, "over the empty table");
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A conditional write meets a table a scan closed as it meets a full
+/// one: through a handle, answered `Full` with nothing read or written,
+/// whether its key is in the table or not; through the writer, made into
+/// the one writer's table the closed one is sealed for. A write into the
+/// settled table would stand under forms made over it without it.
+#[test]
+fn a_conditional_write_meets_a_closed_table_as_a_full_one() {
+    let _w = Watchdog::arm("the closed table's conditional writes waited a minute");
+    let (d, mut db, mut model) = loaded("idle-cond", options());
+    let w = db.writer().unwrap();
+    let (held, v) = (key(1), b"in-the-table".to_vec());
+    write(&mut db, || w.put(&held, &v));
+    model.insert(held.clone(), v);
+    drop(w);
+    let r = db.reader().unwrap();
+    assert!(scan_until(&r, &model, || r.share_idle_counts() == [1, 1]));
+    assert!(db.live_shared() && !db.sharing());
+    let h = db.reader().unwrap();
+    for (k, expect) in [
+        (held.clone(), model[&held].clone()),
+        (key(2), model[&key(2)].clone()),
+    ] {
+        assert_eq!(
+            h.put_if(&k, Some(&expect), b"over-the-closed").unwrap(),
+            supdb::CondWrite::Full,
+            "a handle's conditional write of {k:?} into a closed table"
+        );
+        assert_eq!(
+            h.delete_if(&k, Some(&expect)).unwrap(),
+            supdb::CondWrite::Full,
+            "a handle's conditional delete of {k:?} in a closed table"
+        );
+    }
+    hold(&db, &model, "after the refused writes");
+    drop(h);
+    let expect = model[&held].clone();
+    assert!(db.put_if(&held, Some(&expect), b"the-writers").unwrap());
+    model.insert(held.clone(), b"the-writers".to_vec());
+    db.commit().unwrap();
+    assert!(
+        !db.live_shared(),
+        "the writer's conditional write took the closed table for its own"
+    );
+    hold(&db, &model, "the writer's conditional write");
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A shared table's seal lays its piece a batch at a time where every key
+/// of it has one value (`Options::seal_lays_runs`), as the one writer's
+/// does, and writes the files the record at a time does, byte for byte:
+/// two stores, the lay on and off, each sealing a shared table the
+/// writer's seal froze and one a scan closed and settled, sealed by the
+/// writer's next write, every key of each a handle's append of a fresh
+/// key. A handle's put is a tombstone and a value in the table, since the
+/// table cannot know what is below it, so its pieces are the record at a
+/// time's alone.
+/// Files, so that the pieces are files to read (`common::files`): what
+/// is compared is the pieces' bytes.
+#[test]
+fn a_shared_tables_seal_lays_the_record_at_a_times_bytes() {
+    let _w = Watchdog::arm("the shared table's laid seal waited a minute");
+    let mut files: Vec<BTreeMap<String, Vec<u8>>> = Vec::new();
+    let mut laid = Vec::new();
+    for lays in [true, false] {
+        let d = scratch(if lays { "lays" } else { "lays-off" });
+        let o = Options {
+            seal_lays_runs: lays,
+            // Every seal builds the copy the lay reads.
+            seal_snapshot_far: true,
+            // No merge but the ones the seals' landings plan, which the
+            // hold below keeps from their start: the segment work's idle
+            // plan could start one before the hold is set, and its output
+            // would land among the files compared.
+            merge_plan_idle: false,
+            ..common::files(options())
+        };
+        let mut db = Db::create(&d, o).unwrap();
+        let mut model = Model::new();
+        for i in 0..2000 {
+            let (k, v) = (key(i * 4), format!("loaded-{i}").into_bytes());
+            db.append(&k, &v);
+            model.insert(k, v);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let before = db.seal_waits().seal_laid;
+        // The load's own files are the drain's, whose shape is the threads'
+        // timing beside the load: only what the shared tables' seals write
+        // is compared.
+        let merges = db.seal_waits().merges;
+        let loaded: std::collections::BTreeSet<String> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_str().unwrap().to_string())
+            .collect();
+        // No merge reads a piece until the files are read: a shared
+        // table's piece is merged once it lands, and a merge's output is
+        // the threads' timing as much as the seals' (`hold_merge_start`).
+        // So the seals are asked by `seal`, whose landing is waited for
+        // by its frozen table leaving the state, where a flush would join
+        // the merge held.
+        db.hold_merge_start(true);
+        let landed = |db: &mut Db| {
+            let t = std::time::Instant::now();
+            while db.frozen_tables() > 0 {
+                assert!(t.elapsed().as_secs() < 30, "a seal never landed");
+                db.commit().unwrap();
+                std::thread::yield_now();
+            }
+        };
+        // A table the writer's seal freezes: the handle gone, the seal
+        // makes the next table the writer's.
+        let r = db.reader().unwrap();
+        for i in 0..500 {
+            let (k, v) = (key(i * 4 + 1), format!("handle-{i}").into_bytes());
+            write(&mut db, || r.append(&k, &v));
+            model.insert(k, v);
+        }
+        assert!(db.live_shared(), "lays {lays}: the handle's table");
+        drop(r);
+        db.seal().unwrap();
+        landed(&mut db);
+        assert!(!db.live_shared(), "lays {lays}: the seal left the table");
+        let frozen = db.seal_waits().seal_laid;
+        // A table a scan closes and settles, sealed by the writer's next
+        // write: the handle alive and idle through the scans.
+        let r = db.reader().unwrap();
+        for i in 0..500 {
+            let (k, v) = (key(i * 4 + 2), format!("idle-{i}").into_bytes());
+            write(&mut db, || r.append(&k, &v));
+            model.insert(k, v);
+        }
+        let s = db.reader().unwrap();
+        assert!(
+            scan_until(&s, &model, || s.share_idle_counts() == [1, 1]),
+            "lays {lays}: the scans never settled the table"
+        );
+        let (k, v) = (key(3), b"the-writers".to_vec());
+        db.put(&k, &v);
+        model.insert(k, v);
+        db.commit().unwrap();
+        assert!(!db.live_shared(), "lays {lays}: the write sealed the table");
+        landed(&mut db);
+        laid.push((before, frozen, db.seal_waits().seal_laid));
+        assert_eq!(
+            db.seal_waits().merges,
+            merges,
+            "lays {lays}: a merge landed among the pieces compared"
+        );
+        let mut m = BTreeMap::new();
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            let name = p.file_name().unwrap().to_str().unwrap().to_string();
+            if (name.ends_with(".sup") || name.ends_with(".oidx")) && !loaded.contains(&name) {
+                let bytes = std::fs::read(&p).unwrap();
+                // A piece carries the second its writer wrote it at, and
+                // two stores' seals a second apart differ there and
+                // nowhere else: a segment is compared without its clock
+                // (`common::without_the_clock`), every other byte as it is.
+                let bytes = if name.ends_with(".sup") {
+                    common::without_the_clock(&bytes)
+                } else {
+                    bytes
+                };
+                m.insert(name, bytes);
+            }
+        }
+        assert!(!m.is_empty(), "lays {lays}: the seals wrote no piece");
+        files.push(m);
+        db.hold_merge_start(false);
+        db.settle().unwrap();
+        hold(&db, &model, "sealed");
+        drop((r, s));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    let (b, f, a) = laid[0];
+    assert!(
+        f > b,
+        "the frozen shared table's piece was not laid: {laid:?}"
+    );
+    assert!(
+        a > f,
+        "the settled shared table's piece was not laid: {laid:?}"
+    );
+    assert_eq!(
+        laid[1].2, laid[1].0,
+        "a store with the lay off laid: {laid:?}"
+    );
+    assert_eq!(
+        files[0].keys().collect::<Vec<_>>(),
+        files[1].keys().collect::<Vec<_>>(),
+        "the two stores' pieces by name"
+    );
+    for (name, bytes) in &files[0] {
+        assert!(
+            *bytes == files[1][name],
+            "{name}: the laid piece's bytes differ from the record at a time's"
+        );
+    }
 }

@@ -1685,17 +1685,22 @@ writer's table and what goes with it. A handle's write to that table is
 answered `false`, as a full shared table's is; the writer's next commit
 finds a handle that writes and installs a shared table, the live table
 frozen under it, an empty one replaced, a run of ordered ingest closed
-first (`Db::share_look`, `Db::share`). While a state holds a shared table,
-live or frozen, the store is read and written as the shared arm is: no
-block form is built, kept or published, nothing is lent to the upkeep
-thread, no table is kept for its look, no builder is started, and no run
-of ordered ingest takes the live table's place (`Reader::sharing`). Each of
-those was an option `shared_writers` refuses at the open, and each is a
-hazard of a table and not of a store: a form is a copy of a block's values
-kept current from the one writer's log, and a handle's write is in no log.
-So they are stood down by the state an operation holds. Every change of
-that state is a publish, which a handle meets as a new generation and
-drops its tables at, as at any; the writer's own go at its flip.
+first (`Db::share_look`, `Db::share`). While a state holds a shared table
+that may still be written, live or frozen, the store is read and written
+as the shared arm is: no block form is built, kept or published, nothing
+is lent to the upkeep thread, no table is kept for its look, no builder is
+started, and no run of ordered ingest takes the live table's place
+(`Reader::sharing`). Each of those was an option `shared_writers` refuses
+at the open, and each is a hazard of a table and not of a store: a form is
+a copy of a block's values kept current from the one writer's log, and a
+handle's write is in no log. So they are stood down by the state an
+operation holds. The change into that state is a publish, which a handle
+meets as a new generation and drops its tables at, as at any; the
+writer's own go at its flip, and no state a shared table stands in open
+holds a form. The way out is a table's settling, below: a settled table
+is one nothing writes again, as the one writer's frozen tables are, so
+every form made once its table has settled is made over what the table
+holds for good, and the store reads with its block cache beside it.
 
 A handle that will write is claimed as one (`Db::writer`): the claim
 commits what the writer has staged, and that commit, finding the handle,
@@ -1792,6 +1797,15 @@ threaded read on three threads read 9.0M to 12.4M a second across its five
 reps: in a roster the two arms run minutes apart, and the cell is the
 host's speed at each.
 
+A handle writes while it is alive and has asked a write of the shared
+table since the store last looked, a write refused included; one alive
+and idle -- a pool's connection that wrote once and now only reads -- does
+not. Each handle counts the writes it asks in a word on its own slot's
+line, which no other thread writes, and the store sums the words of the
+handles on the writers' list, with those of the handles gone, where it
+asks (`Shared::handle_writes`): a sum that has moved since the last look
+says a handle wrote between them.
+
 The way back is the writer's. A seal makes the next table, so a seal that
 finds no handle that writes makes the one writer's, at no cost of its own.
 A commit that finds none counts the writer's own writes into the table and
@@ -1802,7 +1816,129 @@ held nothing (`Db::unshare`, `Db::unfreeze`). Leaving costs a seal of the
 table's entries and a merge of its piece, so the store has done about that
 much work in the form that suits its work less before it pays to leave, and
 handles that come and go cost a leave only after as much work without
-them. The store reads as it did once the shared tables have landed.
+them. The freeze settles the table, and the store reads with its block
+cache from there, the table on its way to a segment. Work since a look at
+which a handle had written, whether it is alive or gone at the next,
+counts for nothing.
+
+A writer that only reads never commits, and a store whose handles had
+stopped writing scanned by merging until it did: at a hundred thousand
+keys, after two threads' puts through handles and the handles dropped,
+its second to fifth passes read 46 to 72 thousand scans of a hundred
+entries a second, where the arm whose threads take the one writer read
+258 to 710 thousand through its cache (`share_left
+supdb-heldnoframes,supdb-heldnoshare 100000 2 2 5`, below, with the
+engine at `ac33a8c`). So the scans leave too (`Reader::leave_idle`). With no
+handle that has written since the scan before, alive or gone, a scan's
+entries count toward the same rent, its handle's own from the first scan
+to find none, and the scan that brings
+them to the table's entries closes the table: the epoch bumped and the
+pins synced, as a freeze's close does, and nothing waited for, since a
+scan may be the writer's own or on the thread that holds the writer's
+transaction. The scans after it settle the table once every pin a write
+of it may hold has moved past the close -- each handle's that has written,
+and the writer's, which pins for each of its operations and reads
+`closed` after the pin as a handle does (`Reader::settle_idle`) -- and
+from there the store reads through its block cache, the table live and
+nothing committed. The closed table is left by the paths a full one is: the writer's
+next write seals it for the one writer's table, an empty one included
+(`Db::seal_live`), and a handle that writes is refused and asks, and the
+writer's commit installs a fresh shared table for it (`Db::share_look`).
+Over a closed table both ask whether a handle has written since the scan
+that closed it (`SharedTable::idle_seen`, `Db::handle_wrote`): a write
+the close found already made is in the closed table and asks for
+nothing.
+
+Measured as the item asked, the store scanned with no commit after its
+handles' writes (`share_left supdb-heldnoframes,supdb-heldnoshare SIZE 4 2
+6`, `bench/examples/share_left.rs`, at `c4d9e92`), thousands of scans a
+second by pass, the first pass the rent's:
+
+| keys | | pass 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|---|
+| 100,000 | shared, left by its scans | 35-42 | 54-77 | 260-318 | 550-777 | 795-978 | 820-978 |
+| | the one writer's | 46-99 | 295-530 | 570-888 | 706-962 | 687-1,030 | 790-1,002 |
+| 300,000 | shared, left by its scans | 23-32 | 47-63 | 282-302 | 482-557 | 540-704 | 573-858 |
+| | the one writer's | 47-80 | 182-544 | 432-704 | 448-732 | 508-807 | 528-838 |
+
+A second sitting at `76db5fd`, the arms listed the other way (`share_left supdb-heldnoshare,supdb-heldnoframes SIZE 4 2
+6`):
+
+| keys | | pass 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|---|
+| 100,000 | shared, left by its scans | 24-26 | 47-51 | 229-341 | 407-535 | 554-660 | 578-645 |
+| | the one writer's | 58-254 | 255-735 | 482-824 | 476-840 | 589-933 | 500-891 |
+| 300,000 | shared, left by its scans | 29-35 | 58-68 | 304-419 | 520-687 | 705-752 | 770-824 |
+| | the one writer's | 31-112 | 302-563 | 422-673 | 483-757 | 487-813 | 524-857 |
+
+The table closed and settled once a round in every round of both
+sittings. The store pays the rent's pass at the merge's rate and builds
+its cache a pass behind the one writer's, and from the fifth pass the
+two read alike; the passes before the writes, the same code in both,
+read 270 to 440 thousand across the sittings' rounds. The rent's pass
+itself is the merge it was: the base's engine and this one alternated
+in the second sitting, four processes each, read its first pass at 34
+to 39 and 25 to 38 thousand.
+
+Those passes ran with the writers dropped. A handle alive and idle held
+the table shared for its life until a handle counted as writing by whether
+it had written (`Shared::handle_writes`): with the writers kept alive and
+idle through the passes, scanning through a reader of the arm's on a
+thread of its own (`SHARE_LEFT_KEEP=1 share_left
+supdb-heldnoframes,supdb-heldnoshare SIZE 2 2 6`, the probe at `6e5f487`
+built over the engine before, at `b535880`, and over the engine at
+`6e5f487`, the two alternated, and a second sitting with the arms listed
+the other way), thousands of scans a second by pass across both sittings'
+rounds:
+
+| keys | engine | pass 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|---|
+| 100,000 | before, shared | 37-54 | 100-119 | 102-120 | 106-120 | 104-120 | 86-122 |
+| | after, shared | 27-50 | 48-73 | 173-246 | 349-648 | 622-992 | 633-1,167 |
+| | the one writer's, both | 33-99 | 65-510 | 106-595 | 174-982 | 390-1,178 | 156-1,225 |
+| 300,000 | before, shared | 36-44 | 84-103 | 51-104 | 58-106 | 87-106 | 84-106 |
+| | after, shared | 29-45 | 47-60 | 159-204 | 330-460 | 464-697 | 557-884 |
+| | the one writer's, both | 41-96 | 64-671 | 82-791 | 124-930 | 96-966 | 230-1,015 |
+
+Before, no round closed its table and every pass merged; after, every
+round closed and settled it once, and from the fifth pass it read as the
+one writer's does.
+
+The count is a word each handle writes at each write it asks, a load, an
+add and a store, on a line of its own beside the reader slots
+(`Shared::write_counts`): in the slot it took a fifth line, and a slot of
+five lines is addressed by a multiply where four are a shift, one more
+instruction at every pin and unpin of every read. Twelve instructions a
+handle's write, all in `Reader::may_write_shared`, twenty-five before and
+thirty-seven after (the word's address, the increment, a register saved),
+and no other function's count moved, on a put of about eleven hundred
+(`valgrind --tool=callgrind --toggle-collect='share_left::puts'
+share_left ARM 20000 1 1 0`, both shared arms, `supdb-heldnoframes` and
+`supdb-heldsharedbig`, the engines at `b535880` and `6e5f487`). Timed,
+the threaded mixes at three hundred thousand keys, the engines at
+`6c0b961` and `bb00d3c` alternated six rounds a sitting with the order
+turned each round, a shared arm against the one writer's in each
+(`bench ab --arms ARM,supdb-heldnoshare --size 300000 --passes
+load,mixes-threaded --reps 4`, counters off), read the shared-on-demand
+arm's threaded cells at 0.97 to 1.11 of before by their medians in one
+sitting and 0.98 to 1.03 in the other, and the always-shared arm's at
+0.89 to 1.05 and 0.94 to 1.02, where that arm's own load, which writes
+through no handle, read 0.95 and 0.93 and the one writer's cells beside
+it 0.94 to 1.05: no effect larger than the cells it cannot reach lean.
+
+A settled table turned up a count no path had asked of a shared table: a
+builder ahead (`Reader::start_ahead`), which a scan starts over a
+settled live table, sized its snapshot by the commit's entry count, and a
+shared table's mark carried none, so the builder's allocation overflowed
+and its thread panicked. A settled table's length is its count, and the
+builder takes it (`Reader::start_ahead`): in the mark itself, which every
+operation's entry reads, the arm moved a scan's registers by two
+instructions a scan and made the mark a call the writer's entry framed
+for, counted by function (`cost`). And the panic left
+every test green, since the builder's thread was joined and its result
+dropped; it is raised on the thread that joins it now (`join_builder`), as
+the upkeep thread's is, and a test with a builder for a store of any size
+holds both (`a_builder_ahead_builds_over_a_live_table_a_scan_settled`).
 
 Three things held because every write went through one thread, and a
 shared table's writes go through none of them. None showed in the arm that

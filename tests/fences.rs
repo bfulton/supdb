@@ -949,7 +949,8 @@ fn a_burst_the_writers_forms_cover_is_not_chained_through() {
         if store == Store::PointRead {
             assert_eq!(db.count(&key(7)).unwrap(), 1);
         }
-        // The handle whose write shares the table, held to the test's end.
+        // The handle whose write shares the table, held to the test's end
+        // and writing through the burst.
         let writing = if store == Store::Shared {
             let h = db.reader().unwrap();
             // In a range the burst makes due, so that its piece is merged
@@ -959,8 +960,8 @@ fn a_burst_the_writers_forms_cover_is_not_chained_through() {
             db.commit().unwrap();
             assert!(h.put(&k, b"h").unwrap());
             assert!(db.live_shared());
-            keys.push(k);
-            Some(h)
+            keys.push(k.clone());
+            Some((h, k))
         } else {
             None
         };
@@ -981,6 +982,19 @@ fn a_burst_the_writers_forms_cover_is_not_chained_through() {
                 let k = in_range(r, round as u32, i);
                 db.append(&k, b"n");
                 keys.push(k);
+            }
+            // The handle writes in every round, in the round's range: one
+            // alive and idle would hold no table shared, and the seals
+            // would make the writer's.
+            if let Some((h, _)) = &writing {
+                let k = [fences[r].0.as_slice(), b"-handle"].concat();
+                assert!(
+                    h.put(&k, b"h").unwrap(),
+                    "round {round}: the handle's write"
+                );
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
             }
             db.commit().unwrap();
             // A scan over the first round's writes, before its seal: the

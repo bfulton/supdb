@@ -80,7 +80,13 @@
 //!   overwrites where it lies, a put, an append or a delete -- each
 //!   committed as it is made, asking the writer's commit wherever the
 //!   table refuses it. So the stores go to the shared table and back many
-//!   times a seed, under everything else the seed does. No snapshot is
+//!   times a seed, under everything else the seed does. Held handles go
+//!   idle and back by a generator of their own, writing nothing while
+//!   idle, and both between a drop and the next claim and beside handles
+//!   alive and idle the scans close the table no handle has written since
+//!   the scan before (`Reader::leave_idle`), a range whose seeds with the
+//!   block cache saw no close, or none beside idle handles, failing. No
+//!   snapshot is
 //!   taken over a shared live table, which isolates no read from a write.
 //!   No draw of the seed's own moves.
 //! - `ZFUZZ_SHAPES`: the key shapes a seed may draw from, as indexes from 0
@@ -1216,11 +1222,14 @@ fn note_event(what: impl Into<String>, z: &Db, r: &Db) {
     });
 }
 
-/// Both stores' shared tables installed and left, into the seed's counts
-/// (`Stats::share`).
+/// Both stores' shared tables installed and left, and closed by their
+/// scans, into the seed's counts (`Stats::share`).
 fn count_share(st: &mut Stats, z: &Db, r: &Db) {
     for d in [z, r] {
         for (a, b) in st.share.iter_mut().zip(d.share_counts()) {
+            *a += b;
+        }
+        for (a, b) in st.share[4..].iter_mut().zip(d.share_idle_counts()) {
             *a += b;
         }
     }
@@ -2305,9 +2314,12 @@ struct Stats {
     in_place: u64,
     /// Under `ZFUZZ_SHARE`, both stores' shared tables installed, left at
     /// a commit and left at a seal (`Db::share_counts`), summed over their
-    /// opens as `kept` is, and the writes the seed made through handles:
-    /// what says a run reached the flips it is for.
-    share: [u64; 4],
+    /// opens as `kept` is, the writes the seed made through handles, and
+    /// the live tables scans closed with no handle writing and settled
+    /// (`Reader::share_idle_counts`), and of those closes the ones made
+    /// while the handles were alive and idle: what says a run reached the
+    /// flips it is for.
+    share: [u64; 7],
     /// Under `ZFUZZ_SHARE`, the conditional writes the seed made
     /// (`cond_write`): the writer's applied and refused, a transaction's
     /// applied and refused, a handle's applied and refused, and a handle's
@@ -2658,7 +2670,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         zreads: 0,
         switches: 0,
         in_place: 0,
-        share: [0; 4],
+        share: [0; 7],
         cond: [0; 7],
         recuts: 0,
         heads: [0; 2],
@@ -2686,6 +2698,14 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
     // And the conditional writes', apart from both.
     let mut cond_rng = Rng::new(seed ^ 0x5AA2_E0D3_0000_0002);
     let mut writers: Option<(Reader, Reader)> = None;
+    // Whether the handles are alive and idle, as a pool's that wrote and
+    // now only read: none of their writes is drawn, and the scans beside
+    // them may close the table (`Reader::leave_idle`). Drawn apart from
+    // the handles' generator, so that none of its draws moves either, and
+    // with the closes counted from where the stretch began.
+    let mut idle_rng = Rng::new(seed ^ 0x5AA2_E0D3_0000_0003);
+    let mut idle = false;
+    let mut idle_from = 0u64;
     for step in 0..cfg.ops as u64 {
         STEP.set(step as i64);
         // By the step and not by a draw: every seed's stream stays as it
@@ -2768,12 +2788,33 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                             )
                         };
                         writers = Some((wz, wr));
+                        idle = false;
                         note_event("writers claimed", &z, &r);
                     }
                 }
             }
-            // The draw only beside a handle, as the claim's is every step.
-            let write = writers.is_some() && share_rng.chance(40);
+            let closes = |z: &Db, r: &Db| z.share_idle_counts()[0] + r.share_idle_counts()[0];
+            if writers.is_some() && idle_rng.chance(10) {
+                idle = !idle;
+                idle_from = closes(&z, &r);
+                note_event(
+                    if idle {
+                        "writers idle"
+                    } else {
+                        "writers writing"
+                    },
+                    &z,
+                    &r,
+                );
+            }
+            if writers.is_some() && idle {
+                let now = closes(&z, &r);
+                st.share[6] += now.saturating_sub(idle_from);
+                idle_from = now;
+            }
+            // The draw only beside a handle, as the claim's is every step,
+            // and made while the handles are idle too.
+            let write = writers.is_some() && share_rng.chance(40) && !idle;
             if let (true, Some((wz, wr))) = (write, writers.as_ref()) {
                 let k = pool[share_rng.below(pool.len())].clone();
                 let op = match share_rng.below(10) {
@@ -3322,9 +3363,13 @@ fn run_range() {
     let mut reads = [0u64; 3];
     let mut frameless = 0u64;
     let mut in_place = [0u64; 2];
-    let mut share = [0u64; 4];
+    let mut share = [0u64; 7];
     let mut cond = [0u64; 7];
     let mut sharing_seeds = 0u64;
+    // Of those, the seeds with the block cache on, the one place a scan
+    // closes a shared table (`Reader::leave_idle`): a close returns the
+    // store to its cache, and with none a scan merges whatever stands.
+    let mut sharing_cached = 0u64;
     let mut stride = StrideStats::default();
     let mut paged = [0u64; 4];
     let ran = seeds.len();
@@ -3341,6 +3386,7 @@ fn run_range() {
         }
         if shares(&drawn) {
             sharing_seeds += 1;
+            sharing_cached += u64::from(drawn.cache);
         }
         match run_seed(seed, want_cache, verbose) {
             Ok(s) => {
@@ -3425,12 +3471,19 @@ fn run_range() {
     }
     if share_mode() > 0 {
         eprintln!(
-            "seeds {from}..{to}: {sharing_seeds} sharing, shared tables installed {} left at a commit {} left at a seal {}, writes through handles {}",
-            share[0], share[1], share[2], share[3]
+            "seeds {from}..{to}: {sharing_seeds} sharing, shared tables installed {} left at a commit {} left at a seal {}, writes through handles {}, closed by scans {} settled {}, closed beside idle handles {}",
+            share[0], share[1], share[2], share[3], share[4], share[5], share[6]
         );
         // Asked to share, a range whose stores never went to the shared
-        // table and back tested nothing of it.
-        if sharing_seeds > 0 && (share[0] == 0 || share[1] + share[2] == 0 || share[3] == 0) {
+        // table and back tested nothing of it, nor one whose seeds with
+        // the block cache never had a table closed by their scans, or none
+        // closed beside handles alive and idle.
+        if sharing_seeds > 0
+            && (share[0] == 0
+                || share[1] + share[2] == 0
+                || share[3] == 0
+                || (sharing_cached > 0 && share[4..].contains(&0)))
+        {
             bad.push(format!(
                 "ZFUZZ_SHARE reached no flip in {sharing_seeds} sharing seeds: {share:?}"
             ));

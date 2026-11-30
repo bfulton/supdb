@@ -1100,15 +1100,29 @@ control's 0.94-1.13x, and its lag bursts 1.09-1.69x, faster in all eight,
 so the families are read through and the bursts are not. The threaded
 mixes' store is loaded fresh for every arm, and a sibling's pairing still
 read our threaded cells a fifth higher without the scan passes, which the
-step does not claim. And the order the step picks is a choice of shape: on
-a store both arms meet cold FASTER's first touches lead ours, 142-163 ns
-against 158-204, and the text beside the definition says so. The
+step does not claim. And the order the step picks is a choice of shape:
+on a store both arms meet cold FASTER's first touches led ours in the
+probe, 142-163 ns against 158-204, so the row carries that shape too, a
+cell of its own beside the warm one (`read-cold`, DESIGN.md), and C is
+named warm. The cold cell took four readings to earn its premise, each a
+count that said the last was not what it claimed: a control read between
+churned rounds began on the churn's caches; one read after a fresh load
+was LMDB's first faults; one read first after the read-through had the
+core's own lines and let a liar through four times in twenty; and a
+control retaken alone, after the cold rounds, read faster than they had
+and let one through again. And the churn's buffer, held for the process,
+moved FASTER's lag bursts after the cell by up to a third, which a buffer
+given back at the cell's end does not. The
 rules: a pass an arm cannot run makes the pass after it a different
 machine for that arm, so every timed phase whose predecessor differs by arm
 is listed and priced for the step; the step is placed by a rule stated
 before the cells are read, held to the skipping arm's own cells, never by
-which arm a cell favours; a step that makes the machine one state is the
-arm's own work where the state is the arm's own memory, since a buffer of
+which arm a cell favours; a cell whose premise is a state is held to a
+count of that state per pass, against a control that differs from it in
+the one thing the premise names, and a liar is handed to it in a binary of
+its own; a cell gives back what it made before the cell after it; a
+step that makes the machine one state is the arm's own work where the
+state is the arm's own memory, since a buffer of
 no store's leaves what the cache's policy keeps; and a cell whose two
 pass lists disagree is read by the instruction that took the difference
 before a mechanism is named for it.
