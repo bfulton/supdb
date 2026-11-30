@@ -3038,7 +3038,11 @@ fn damage_a_header_names_is_refused_before_a_run_standing_is_taken() {
     };
     db.crash();
     let file = std::fs::read(d.join(&live)).unwrap();
-    assert!(file.len() > 3 * 4096, "premise: the log past three pages: {}", file.len());
+    assert!(
+        file.len() > 3 * 4096,
+        "premise: the log past three pages: {}",
+        file.len()
+    );
     assert!(
         !run_files(&d).is_empty() && !begun_runs(&d).is_empty(),
         "premise: the run's file stands"
@@ -3056,7 +3060,12 @@ fn damage_a_header_names_is_refused_before_a_run_standing_is_taken() {
             .unwrap()
             .map(|e| e.unwrap())
             .filter(|e| e.file_type().unwrap().is_file())
-            .map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap()))
+            .map(|e| {
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(e.path()).unwrap(),
+                )
+            })
             .collect();
         v.sort();
         v
@@ -3064,7 +3073,8 @@ fn damage_a_header_names_is_refused_before_a_run_standing_is_taken() {
     match Db::open(&d, opts) {
         Ok(_) => panic!("damage a page header names opened, behind a run standing"),
         Err(e) => assert!(
-            e.to_string().contains("a page of the log says every commit below sequence")
+            e.to_string()
+                .contains("a page of the log says every commit below sequence")
                 && e.to_string().contains("a durable commit is missing"),
             "refused in the headers' words: {e}"
         ),
@@ -3074,7 +3084,12 @@ fn damage_a_header_names_is_refused_before_a_run_standing_is_taken() {
             .unwrap()
             .map(|e| e.unwrap())
             .filter(|e| e.file_type().unwrap().is_file())
-            .map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap()))
+            .map(|e| {
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(e.path()).unwrap(),
+                )
+            })
             .collect();
         v.sort();
         v
@@ -3082,8 +3097,14 @@ fn damage_a_header_names_is_refused_before_a_run_standing_is_taken() {
     assert!(
         after == found,
         "the refused open changed the directory: {:?} -> {:?}",
-        found.iter().map(|(n, b)| (n.as_str(), b.len())).collect::<Vec<_>>(),
-        after.iter().map(|(n, b)| (n.as_str(), b.len())).collect::<Vec<_>>()
+        found
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.len()))
+            .collect::<Vec<_>>(),
+        after
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.len()))
+            .collect::<Vec<_>>()
     );
     let _ = std::fs::remove_dir_all(&d);
 }

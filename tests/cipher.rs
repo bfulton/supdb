@@ -1256,7 +1256,10 @@ fn a_log_cut_anywhere_opens_as_the_commits_before_the_cut() {
     }
     assert_eq!(last, history.len() - 1, "the whole log is the whole store");
     assert!(states.len() > 3, "the cuts fell in {} states", states.len());
-    assert!(named > 0, "premise: a cut kept a header naming what it took");
+    assert!(
+        named > 0,
+        "premise: a cut kept a header naming what it took"
+    );
 }
 
 /// What a crash leaves in the directory beside the store: an envelope no
@@ -3452,7 +3455,9 @@ fn a_loose_log_chained_in_place_opens_either_side_of_the_write() {
     drop(paused);
     let loose: Vec<(String, Vec<u8>)> = listed
         .into_iter()
-        .filter(|(n, b)| n.starts_with("wal-") && b.starts_with(b"SUPDBWE") && b.get(7) == Some(&0x15))
+        .filter(|(n, b)| {
+            n.starts_with("wal-") && b.starts_with(b"SUPDBWE") && b.get(7) == Some(&0x15)
+        })
         .collect();
     assert!(!loose.is_empty(), "the premise, a loose sealed log");
     db.sync().unwrap();
@@ -3780,8 +3785,16 @@ fn a_changed_record_of_a_covered_write_sealed_as_several_is_read_past() {
             out
         };
         let db = Db::open(&dir, opts).expect("a covered record read past");
-        assert_eq!(read(&db, b"b"), vec![big], "record {changed}: b, from the seal");
-        assert_eq!(read(&db, b"c"), vec![b"covered too".to_vec()], "record {changed}");
+        assert_eq!(
+            read(&db, b"b"),
+            vec![big],
+            "record {changed}: b, from the seal"
+        );
+        assert_eq!(
+            read(&db, b"c"),
+            vec![b"covered too".to_vec()],
+            "record {changed}"
+        );
         assert_eq!(
             read(&db, b"d"),
             vec![b"after the seal".to_vec()],

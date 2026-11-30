@@ -4723,7 +4723,10 @@ fn a_flipped_byte_anywhere_in_a_batch_loses_that_batch_and_the_ones_after() {
     let tail = *ends.last().unwrap();
     assert!(full.len() >= tail && full[tail..].iter().all(|&b| b == 0));
     // Past the file's header and page 0's: the batches, all in that page.
-    assert!(tail < 4096, "premise: the three batches in the log's first page");
+    assert!(
+        tail < 4096,
+        "premise: the three batches in the log's first page"
+    );
     for off in 8 + 16..tail {
         let dd = dir(&format!("flip-{off}"));
         for e in std::fs::read_dir(&d).unwrap() {
@@ -4748,7 +4751,10 @@ fn a_flipped_byte_anywhere_in_a_batch_loses_that_batch_and_the_ones_after() {
             }
             Err(e) => panic!("offset {off} (batch {survive} damaged): open refused the store: {e}"),
         };
-        assert_eq!(survive, 2, "offset {off}: batch {survive}, which a header names, opened");
+        assert_eq!(
+            survive, 2,
+            "offset {off}: batch {survive}, which a header names, opened"
+        );
         for b in 0u32..3 {
             for i in 0..4u32 {
                 let key = format!("b{b}k{i}");

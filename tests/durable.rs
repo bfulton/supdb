@@ -4998,18 +4998,26 @@ fn a_lost_first_sector_over_frames_that_verify_is_set_aside_and_not_cut() {
     }
     killed(db, &d);
     let log = d.join("wal-00000000");
-    assert!(std::fs::read(&log).unwrap().len() > 4096, "premise: commits behind the first page");
+    assert!(
+        std::fs::read(&log).unwrap().len() > 4096,
+        "premise: commits behind the first page"
+    );
     zero_prefix(&log, 512);
     let found = files_of(&d);
     match Db::open(&d, opts.clone()) {
         Ok(_) => panic!("a zeroed first sector before pages that name its commits opened"),
         Err(e) => assert!(
-            e.to_string().contains("a page of the log says every commit below sequence")
+            e.to_string()
+                .contains("a page of the log says every commit below sequence")
                 && e.to_string().contains("a durable commit is missing"),
             "refused in words: {e}"
         ),
     }
-    assert_eq!(files_of(&d), found, "a refused open leaves the files, and keeps no copy");
+    assert_eq!(
+        files_of(&d),
+        found,
+        "a refused open leaves the files, and keeps no copy"
+    );
     let _ = std::fs::remove_dir_all(&d);
 
     // One page: nothing behind the sector says, and the file is set aside.
@@ -5021,7 +5029,10 @@ fn a_lost_first_sector_over_frames_that_verify_is_set_aside_and_not_cut() {
     killed(db, &d);
     let log = d.join("wal-00000000");
     let was = std::fs::read(&log).unwrap();
-    assert!(was.len() > 512 && was.len() <= 4096, "premise: commits behind the first sector, in one page");
+    assert!(
+        was.len() > 512 && was.len() <= 4096,
+        "premise: commits behind the first sector, in one page"
+    );
     zero_prefix(&log, 512);
     let damaged = std::fs::read(&log).unwrap();
     let db = Db::open(&d, opts.clone()).expect("a lost first sector opens as a log of nothing");
@@ -5109,7 +5120,8 @@ fn a_foreign_log_header_is_refused() {
             Err(e) if tag == "other-kind" => assert!(
                 e.kind() == std::io::ErrorKind::Unsupported
                     && e.to_string().contains("of kind 9")
-                    && e.to_string().contains("an older format or a newer release's"),
+                    && e.to_string()
+                        .contains("an older format or a newer release's"),
                 "{tag}: refused as a log of a kind this release does not read: {e}"
             ),
             Err(e) => assert!(
@@ -15999,7 +16011,13 @@ impl LogCut<'_> {
     /// The pages past what the sync covered, and each page's versions:
     /// the distinct contents it had in `snaps`, and zeroes.
     fn pages(&self) -> Vec<Vec<Vec<u8>>> {
-        let longest = self.snaps.iter().flatten().map(|b| b.len()).max().unwrap_or(0);
+        let longest = self
+            .snaps
+            .iter()
+            .flatten()
+            .map(|b| b.len())
+            .max()
+            .unwrap_or(0);
         let first = self.durable / CUT_PAGE;
         let last = longest.div_ceil(CUT_PAGE);
         (first..last)
@@ -16022,7 +16040,14 @@ impl LogCut<'_> {
     /// sync covered any of it and the choice keeps nothing.
     fn state(&self, pick: &[usize], tear: Option<(usize, usize, usize)>) -> Option<Vec<u8>> {
         let pages = self.pages();
-        let base = self.snaps.iter().rev().flatten().next().copied().unwrap_or(&[]);
+        let base = self
+            .snaps
+            .iter()
+            .rev()
+            .flatten()
+            .next()
+            .copied()
+            .unwrap_or(&[]);
         let mut out = base[..self.durable.min(base.len())].to_vec();
         if self.chained_after && out.len() > 7 {
             if let Some(Some(old)) = self.snaps.first() {
@@ -16052,7 +16077,15 @@ impl LogCut<'_> {
                         // The header's sixteen bytes neither the old nor the
                         // new: a sector the cut tore inside the rewrite.
                         let sealed = base.starts_with(b"SUPDBWE");
-                        let at = if p == 0 { if sealed { 76 } else { 8 } } else { 0 };
+                        let at = if p == 0 {
+                            if sealed {
+                                76
+                            } else {
+                                8
+                            }
+                        } else {
+                            0
+                        };
                         for (n, b) in page.iter_mut().skip(at).take(16).enumerate() {
                             *b ^= 0xa5 ^ n as u8;
                         }
@@ -16159,7 +16192,11 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
         }
         put_batch(&mut db, b, n);
         // `EveryN` counts the commits since the store opened.
-        let since_open = if i32_ >= resume_at { i32_ - resume_at } else { i32_ };
+        let since_open = if i32_ >= resume_at {
+            i32_ - resume_at
+        } else {
+            i32_
+        };
         match policy {
             CutPolicy::Always => ack = i + 1,
             CutPolicy::EveryN(k) if (since_open + 1).is_multiple_of(k) => ack = i + 1,
@@ -16264,11 +16301,7 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
             ));
         }
         let pages: Vec<Vec<Vec<Vec<u8>>>> = cuts.iter().map(|(_, l)| l.pages()).collect();
-        let space: f64 = pages
-            .iter()
-            .flatten()
-            .map(|v| v.len() as f64)
-            .product();
+        let space: f64 = pages.iter().flatten().map(|v| v.len() as f64).product();
         // Every choice where there are few; a draw of them otherwise, and
         // a torn page in each drawn state.
         let enumerate = space <= 64.0;
@@ -16310,7 +16343,11 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
                 } else {
                     (!enumerate && !f.is_empty()).then(|| {
                         let p = draw.below(f.len());
-                        (p, 1 + draw.below(CUT_PAGE / CUT_SECTOR - 1), draw.below(f[p].len()))
+                        (
+                            p,
+                            1 + draw.below(CUT_PAGE / CUT_SECTOR - 1),
+                            draw.below(f[p].len()),
+                        )
                     })
                 };
                 picks.push(pick);
@@ -16351,7 +16388,10 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
                             "  {name}: durable {} chained_after {} snaps {:?} pick {:?} tear {:?}",
                             cut.durable,
                             cut.chained_after,
-                            cut.snaps.iter().map(|b| b.map(|b| b.len())).collect::<Vec<_>>(),
+                            cut.snaps
+                                .iter()
+                                .map(|b| b.map(|b| b.len()))
+                                .collect::<Vec<_>>(),
                             picks[j],
                             tears[j]
                         );
@@ -16363,7 +16403,10 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
             let ack = if after { acked[c] } else { acked[c - 1] };
             every_key_of(&db, &batches[..ack], &what);
             let shown = a_prefix_of(&db, &batches[..=c], &what);
-            assert!(shown >= ack, "{what}: {shown} batches of {ack} acknowledged");
+            assert!(
+                shown >= ack,
+                "{what}: {shown} batches of {ack} acknowledged"
+            );
             drop(db);
             states += 1;
             if k >= n_states {
@@ -16403,7 +16446,12 @@ fn every_honest_power_cut_of_a_paged_log_opens_under_explicit() {
 #[test]
 fn every_honest_power_cut_of_a_paged_log_opens_under_a_cipher() {
     cut_matrix("cipher", under_cipher(), CutPolicy::Always, 0x5a6e_0005);
-    cut_matrix("cipher-explicit", under_cipher(), CutPolicy::Explicit(4), 0x5a6e_0006);
+    cut_matrix(
+        "cipher-explicit",
+        under_cipher(),
+        CutPolicy::Explicit(4),
+        0x5a6e_0006,
+    );
 }
 
 /// Every byte of a synced paged log with a bit changed, in a store of each
@@ -16441,7 +16489,10 @@ fn damage_matrix(tag: &str, base: Options) {
     drop(paused);
     drop(db);
     let file = was[&log].clone();
-    assert!(file.len() > 3 * CUT_PAGE, "{tag}: premise: a log of four pages or more");
+    assert!(
+        file.len() > 3 * CUT_PAGE,
+        "{tag}: premise: a log of four pages or more"
+    );
     // The sequence after each batch: a `put` logs a delete and an append
     // (`Db::put_pinned`), two numbers, and the commit one.
     let mut ends = vec![0u64];
@@ -16457,7 +16508,10 @@ fn damage_matrix(tag: &str, base: Options) {
         .map(|at| u64::from_le_bytes(file[at + 4..at + 12].try_into().unwrap()))
         .max()
         .unwrap();
-    assert!(named > ends[batches.len() / 2], "{tag}: premise: headers name most of the log");
+    assert!(
+        named > ends[batches.len() / 2],
+        "{tag}: premise: headers name most of the log"
+    );
     let crash = dir(&format!("dur-damage-{tag}-cut"));
     let (mut refused, mut whole, mut short) = (0u64, 0u64, 0u64);
     for b in 0..file.len() {
@@ -16493,19 +16547,34 @@ fn damage_matrix(tag: &str, base: Options) {
         file.len(),
         ends[batches.len()]
     );
-    assert!(refused > 0 && short > 0, "{tag}: premise: damage both refused and past every header");
+    assert!(
+        refused > 0 && short > 0,
+        "{tag}: premise: damage both refused and past every header"
+    );
     let _ = std::fs::remove_dir_all(&d);
     let _ = std::fs::remove_dir_all(&crash);
 }
 
 #[test]
 fn damage_to_a_paged_log_is_refused_where_a_header_names_it() {
-    damage_matrix("plain", Options { one_file: false, ..base() });
+    damage_matrix(
+        "plain",
+        Options {
+            one_file: false,
+            ..base()
+        },
+    );
 }
 
 #[test]
 fn damage_to_a_paged_log_is_refused_where_a_header_names_it_in_one_file() {
-    damage_matrix("onefile", Options { one_file: true, ..base() });
+    damage_matrix(
+        "onefile",
+        Options {
+            one_file: true,
+            ..base()
+        },
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -16552,7 +16621,10 @@ fn a_spare_from_another_life_names_nothing_in_the_log_it_becomes() {
     drop(Db::create(&d, opts.clone()).unwrap());
     let spare = d.join("spare-00000000");
     assert!(spare.exists(), "premise: the store made its spare");
-    assert!(liar.len() > 4 * CUT_PAGE && liar.starts_with(b"SUPDBWL\x14"), "premise: a paged liar");
+    assert!(
+        liar.len() > 4 * CUT_PAGE && liar.starts_with(b"SUPDBWL\x14"),
+        "premise: a paged liar"
+    );
     std::fs::write(&spare, &liar).unwrap();
     let mut db = Db::open(&d, opts.clone()).unwrap();
     let mut batches = Vec::new();
@@ -16566,7 +16638,10 @@ fn a_spare_from_another_life_names_nothing_in_the_log_it_becomes() {
         assert!(i < 2000, "premise: a rotation took the spare");
     }
     let live = std::fs::read(db.wal_durable().0).unwrap();
-    assert!(live.len() >= liar.len().min(16 << 10), "premise: the recycled log kept the liar's pages");
+    assert!(
+        live.len() >= liar.len().min(16 << 10),
+        "premise: the recycled log kept the liar's pages"
+    );
     let crash = dir("dur-liar-cut");
     copy_live(&db, &d, &crash);
     drop(db);
