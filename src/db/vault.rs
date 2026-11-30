@@ -801,6 +801,10 @@ pub(crate) struct Counts {
     /// or merge having written it where it finished the file.
     pub(crate) late: AtomicU64,
     pub(crate) expected: AtomicU64,
+    /// Form files whose segment no longer stood under the name their
+    /// build was handed when the build came to write their envelope: the
+    /// segment promoted and renamed under the build (`persist_form`).
+    pub(crate) forms_renamed: AtomicU64,
 }
 
 /// A store under a cipher: its directory, its key, and its files.
@@ -2315,11 +2319,7 @@ impl Vault {
         // priority, is not to stand in front of a seal's.
         let (sdisk, mem) = {
             let files = lock(&self.files);
-            let Some(sdisk) = files
-                .get(seg)
-                .and_then(|e| e.disk.clone())
-                .filter(|d| d.kind == Kind::Seg)
-            else {
+            let Some(sdisk) = self.standing_disk(&files, seg) else {
                 return Ok((false, Dropped::default()));
             };
             match files.get(form) {
@@ -2374,6 +2374,34 @@ impl Vault {
             self.env_remove(&name);
         }
         Ok((held, dropped))
+    }
+
+    /// The envelope of the segment `name` names, by that name or, where
+    /// the segment stands under another by now, by its identity: the id
+    /// and the covered sequence its name carries, which a promotion keeps
+    /// when it gives the segment new fences (`Db::apply_promotion`), and
+    /// which its ordered index's name is made of (`Db::ord_name_for`, as
+    /// `persist_one` names the index), as the form file's is. A form file's build is handed its segment's name
+    /// when it begins, and a promotion that gives an ordered run's last
+    /// partition its upper fence renames that partition: looked up by the
+    /// old name alone, a build that finished after the rename found no
+    /// segment and wrote no envelope, and its file stayed in memory whole
+    /// until the store closed, held by the cache and nothing it could give
+    /// back.
+    /// The vault counts each look that found the name gone
+    /// (`Counts::forms_renamed`).
+    fn standing_disk(&self, files: &HashMap<String, Entry>, name: &str) -> Option<Disk> {
+        let disk = |e: &Entry| e.disk.clone().filter(|d| d.kind == Kind::Seg);
+        if let Some(e) = files.get(name) {
+            return disk(e);
+        }
+        Counts::add(&self.counts.forms_renamed, 1);
+        let ident = |n: &str| crate::db::Db::ord_name_for(n);
+        let of = ident(name)?;
+        files
+            .iter()
+            .filter(|(n, _)| ident(n).as_ref() == Some(&of))
+            .find_map(|(_, e)| disk(e))
     }
 
     /// The form file beside `seg` known to the store as `form`, where the
@@ -5162,6 +5190,70 @@ pub(crate) mod tests {
 
     fn holds(hay: &[u8], needle: &[u8]) -> bool {
         hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// A form file's envelope is written beside its segment's where the
+    /// segment stands under another name by then: a promotion links an
+    /// ordered run's last partition under the name with its upper fence
+    /// and unlinks the one its form file's build was handed
+    /// (`Db::apply_promotion`), and the segment is found by the id and the
+    /// covered sequence its two names share. Looked up by the old name,
+    /// no envelope was written and the form file stayed a memory file,
+    /// held whole by the cache with nothing it could give back. A segment
+    /// under no name of the store, retired, still takes no form file, and
+    /// a segment with the same id and another covered sequence is not its.
+    #[test]
+    fn a_form_file_finds_its_segment_renamed_by_a_promotion() {
+        let real = dir("formrenamed");
+        let held = Vault::create(&real, &cipher(4)).unwrap();
+        let d = held.dir();
+        let v = held.vault();
+        let open = "par-00000023-0000000000185871-6b30-.sup";
+        let fenced = "par-00000023-0000000000185871-6b30-6b31.sup";
+        let other = "par-00000023-0000000000185872-6b30-6b31.sup";
+        put(&d.join(open), &b"a segment ".repeat(100));
+        put(&d.join(other), &b"another segment ".repeat(100));
+        v.persist(&pair(open, None), false).unwrap();
+        v.persist(&pair(other, None), false).unwrap();
+        let form = "zpg-00000023-0000000000185871.zpg";
+        put(&d.join(form), &b"a form file ".repeat(2000));
+        // The promotion's rename, between the form's write and its
+        // envelope.
+        hard_link(d.join(open), d.join(fenced)).unwrap();
+        remove_file(d.join(open)).unwrap();
+        {
+            let files = lock(&v.files);
+            assert!(
+                !files.contains_key(open) && files.get(fenced).is_some_and(|e| e.disk.is_some()),
+                "the premise: the segment under its new name alone, with its envelope"
+            );
+        }
+        let renamed = |v: &Vault| v.counts.forms_renamed.load(Ordering::Relaxed);
+        assert!(v.persist_form(open, form, false, None).unwrap().0);
+        assert_eq!(renamed(v), 1);
+        let e = lock(&v.files).get(form).cloned().unwrap();
+        assert!(
+            e.disk.is_some() && e.mem.is_none(),
+            "the form file has its envelope"
+        );
+        assert_eq!(v.counts().files, 0, "no memory file left");
+        // The envelope is the segment's own form file: a reopen finds it
+        // beside the segment under its new name.
+        assert!(e.disk.unwrap().same(&Disk {
+            kind: Kind::Form,
+            ..lock(&v.files).get(fenced).unwrap().disk.clone().unwrap()
+        }));
+        // Retired, under no name: nobody's, and no envelope.
+        let gone = "zpg-00000024-0000000000190000.zpg";
+        put(&d.join(gone), &b"a form file ".repeat(2000));
+        assert!(
+            !v.persist_form("par-00000024-0000000000190000-6b31-.sup", gone, false, None)
+                .unwrap()
+                .0
+        );
+        assert_eq!(renamed(v), 2);
+        assert!(lock(&v.files).get(gone).is_some_and(|e| e.disk.is_none()));
+        let _ = std::fs::remove_dir_all(&real);
     }
 
     /// A form file written again for the same segment leaves the view over
