@@ -29,7 +29,17 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   as long as it waits. Done when those three cells pair at or above
   `1701c3f`'s under a cipher in two sittings, with the compact form's cache
   test in `tests/cipher.rs` green beside four busy loops and the idle-class
-  check on a hold in place.
+  check on a hold in place. Where it shares the cache today (the cipher-looks
+  session, 2026-11-29): the builder reads its segment through the cache under
+  a `pager::Hold` from `vault::hold` to the end of its pages' writes
+  (`zfile::build_file`, `SegSrc::Kept`), resting the hold at each page; a
+  merge's stream read (`vault::stream`) still takes a hold for its rests, so
+  the builder needs a reader that decrypts into a buffer of its own under no
+  hold, or a hold the evictor never waits on. Its output touches the cache as
+  well: the temp file is a memory file the cache counts, and the read-back of
+  the stride file maps it through the cache under the build's hold, so the
+  read-back needs the same buffer; the envelope's write after it is a wait on
+  the device, not on the cache.
 - [ ] **The store in one file.** After the first tag, which ships the
   directory of files, and behind the item above (the owner, 2026-11-29).
   Segments, ordered indexes and form files can be extents of one data file
@@ -405,6 +415,23 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   (the log, the tables, the segment writer, the reader, the writer, the
   segment work), `cost` reads green by the renames with no count moved, and
   the gate passes.
+- [ ] **A form file built before its segment has an envelope.** Under a cipher
+  a form file's envelope is written beside its segment's
+  (`Vault::persist_form`), and a build whose segment has none yet is answered
+  `false`, which the build does not read (`zfile::name_built`): the form file
+  stays a memory file, counted by the cache and nothing it can give back,
+  until the store closes. A segment renamed under its build is found since
+  `Vault::standing_disk`; a seal's partition read before its persist would
+  still meet this. Never observed, and not tested. Done when a test holds a
+  segment's persist past its form file's build and the form file has its
+  envelope once the segment has, or the build acts on the refusal.
+- [ ] **The ordered indexes' tops read again before a publish, priced under a
+  cipher.** `Maint::tops_before_publish` reads each ordered index's top five
+  to ten times between two passes of the cache's evictor, heating units the
+  evictor then cools on its first visit and marks on its second. It was the
+  cause of none of the cipher's flakes, and its price has not been measured.
+  Done when a count under `supdb-cipher` says what the re-reads cost a
+  landing, and they are kept, made once, or taken out by that count.
 - [ ] **A read under a cipher that cannot answer without its check.** A
   chunk that fails its tag is remembered by the store's cache, and a read
   asks the cache as it ends (`Pager::check`) and answers the failure in
