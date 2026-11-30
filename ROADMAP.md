@@ -957,3 +957,23 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   start, a merge's own fsync of its outputs' names. Done when each seam
   goes through the common one, each comment says what the code does, and
   each step has a test that fails it.
+- [ ] **The cold reads' premise beside a busy machine.** The cell holds its
+  churned rounds to reading slower than the control rounds beside them
+  (`run::cold_reads`), and a control round follows the reader's own walk of
+  its caches where a cold round follows its wait for the churn's threads,
+  so on a machine with other work the scheduler takes the reader inside
+  the control rounds and seldom the cold ones: beside four spinning loops
+  on four cores a first attempt is refused in a tenth of cells, none in 80
+  alone (`sh release/findings/flakes/cold-count.sh B DIR 1 25`, the script
+  at `76055c7f`, `B` the suite's `bench` at `87b88c05`, beside `while :;
+  do :; done` four times; the rounds by `cold-rounds-probe.diff` beside
+  the script). The suite's own
+  tests no longer put a run beside the cell; a second gate or a build on
+  the machine still can, and a test with the real cell then fails by the
+  cell's words. It may be what the forms arm's control read as dear for
+  once in fifty passes, its thread's CPU doubled (the comment in
+  `cold_reads`). Dropping the pairs whose reader was switched out leaves a
+  control not the faster in 6 pairs of 100 where alone it is 2, so the
+  switch is not the whole of it. Done when a first attempt is refused
+  beside four spinning loops no more often than alone, the liar still
+  refused.

@@ -334,14 +334,19 @@ listed after.
   block pools' list growing a word an open (`b8c754e4`); a directory fsync
   that fails at a promotion or the spare's look while a seal is in
   flight, kept for that seal (`8b86fa62`). The rest, low, is two roadmap
-  items (`5bc73e3f`). One flake of #49's is open: `bench/tests/resume.rs`
+  items (`5bc73e3f`). One flake of #49's, closed (`76055c7f`;
+  `findings/flakes.md`, its last row): `bench/tests/resume.rs`
   `a_rep_cut_between_arms_is_taken_again_whole_unless_passes_are_kept`,
   met once by the wal-format session in `bench`, by the cold cell's own
   check ("the cold reads were slower than the unchurned rounds beside them
-  in 14 of 32"). Being counted when this was written: the resume tests
-  whole, in parallel and one at a time. The guess to test is that the
-  suite's own tests, each running bench processes, disturb one another's
-  cold cell, which reads caches every process shares.
+  in 14 of 32"). The suite's own tests ran rows' passes side by side, and
+  a run beside another takes the cell's reader off its core in the control
+  rounds and churns its caches: the cell taken again in 0 of 80 runs
+  alone, 16 of 152 with seven at once. The resume tests run one at a time
+  now and the real cell is in its own binary. What stays is the cell
+  beside a machine loaded from outside the suite, a roadmap item ("The
+  cold reads' premise beside a busy machine"). `bench` and `lint` green on
+  the fix (round b30); the suite's measured code is untouched, tests only.
 - **One session from here** (Bright, 2026-11-30), once the wal-format
   session is archived, but for the measurement, which gets a session and a
   machine of its own from the last code commit.
