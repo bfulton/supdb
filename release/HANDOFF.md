@@ -91,7 +91,7 @@ Rounds run on the merged tree (`release/tools/round.sh`):
 | b16 | `801c19f7` (step 0's cost taken back; the table's failed-sync test Linux's) | all green, on `f6b78521` (the same engine; the machine's restart cut the run on `801c19f7` in `stride`) | against `5a5fa103`: **green**, every read and scan level, the commit probe under what it was (47,407,113 against 47,451,293) | green |
 | b18 | `c87b507a` (the envelope's first version read no more, `6fafd6f8`; a handle's read-modify-write under a cipher answers the failure its read met, with the source's check of a read's end) | all green but `lists`, red by the raise's own row: `c87b507a` widened a row main already carries where the raise wanted a row of its own (`ede10e92`, on which `lists` is green) | against `5a5fa103`: **green**, every read, scan and shared-table probe level, the commit probe as b16 read it | green |
 | b19 | `ede10e92` (the raise's row; two tests' premises fixed, `83f79f31` the pager's readers and `9c9f4d83` the paced burst) | all green | not counted: no engine line moved since `c87b507a` | green |
-| b20 | `1cb4e273` (two more tests' premises fixed, `78509561`: the reader that had not started and the cache read past its room) | running when this was written: `gate-b20/steps` in the coordinator's scratch, or run it again | not counted: no engine line moved since `c87b507a` | with the gate |
+| b20 | `1cb4e273` (two more tests' premises fixed, `78509561`: the reader that had not started and the cache read past its room) | all green | not counted: no engine line moved since `c87b507a` | green |
 
 ## Branches still to merge
 
@@ -252,6 +252,13 @@ listed after.
   sittings; raised, damage reads as a tear in the last commit alone (345 of
   38,783 bytes against 3,656). Put to Bright on 2026-11-29 with the raised
   header recommended; the session builds its landing on it meanwhile.
+  Asked what the raise costs, most writes landing in one page, and
+  answered from the engine at the session's `949d94bd`: one 16-byte write
+  a sync and nothing else (`strace`), 174.9 instructions a commit in
+  `Wal::raise` (callgrind), 1.2 to 1.5 us of CPU for the write here
+  (`release/findings/wal-pages/raise.rs`) on a durable commit of about
+  300 us, no pairing resolving it. The session is to price the raise
+  riding the commit's own write, which takes the second write away.
 - **To put to Bright next:** whether `src/db.rs` is split before the tag
   (phase 2) or first after it. Every gate that reads names moves with it
   (`cost` by function, the wall by file), and two sessions still land on
