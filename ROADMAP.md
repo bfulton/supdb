@@ -63,7 +63,8 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   loose rotation until a header is next written, so the kinds go once
   `chain` rewrites the live page's header to name what the loose files' and
   runs' syncs covered, and the log's durable mark counts a closed run's
-  commits once a sync covers them (`release/findings/wal-pages.md`, case c). A
+  commits once a sync covers them (`release/findings/wal-pages.md` at
+  `1c46db23`, case c). A
   log file of the kind before the pages, which no release wrote, is read
   and appended in its own layout until the next rotation begins a paged
   file, and damage in it reads as a torn tail until then; its reading goes
@@ -115,7 +116,8 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   the mix, the rest the one writer's three dependent loads to a value
   against the shared table's two, and the shared table reads them level.
   Done when F's gets read level or ahead in both orders of a pairing at a
-  hundred thousand keys, which the item above closes with it if it stands
+  hundred thousand keys, which "The forms stood down through point
+  operations" closes with it if it stands
   the forms down onto the shared table. Design: `docs/engine.md`, "Past
   FASTER: what an operation costs".
 - [ ] **The held log's small bursts.** The one-percent burst at ten
@@ -912,3 +914,19 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   segments full throughout hold the reader of a full record that would have
   been compact. Done when the option is out, or a test reads a segment that
   holds both.
+- [ ] **Two log header shapes that still read as an empty log.** A log file
+  of one page whose first sector is zeroed reads as empty over the commits
+  it acknowledged, and is set aside: the first page's header lies in that
+  sector, and the headers that would refuse it are the later pages'
+  (`Wal::durable_named`). Under a cipher, a sealed header whose key does
+  not unwrap under its id reads as holding nothing; the pages' headers,
+  checked against the id and not the key, refuse it where one names past
+  the history's end, which leaves the file whose last synced commit is the
+  only one it holds, and no test holds that shape. Done when a test holds
+  each to a refusal, or to the words of what is lost, and a one-page file
+  is refused where the manifest or the chain says it holds records.
+- [ ] **The sealed log's write without its copy.** Under a cipher a write of
+  the log still lays its records around the page headers in a buffer
+  (`wal_lay`), where the plain log hands the file slices. Done when the
+  sealed write is slices too, priced on `supdb-cipher`'s write mixes, with
+  the cut and damage matrices green.

@@ -444,9 +444,9 @@ from around its headers (16.5) and the headers read (2.9) the most of it. No
 pairing resolves the price in time, the loads, reads and mixes alternated
 against the log without the headers and against the header written in a
 write of its own, nor in the device's bytes
-(`release/findings/wal-pages.md`). What could be taken back is the replay's
-copy: a walk of the mapped file that steps over the headers where it reads
-the frames, with no stream built.
+(`release/findings/wal-pages.md` at `1c46db23`). What could be taken back
+is the replay's copy: a walk of the mapped file that steps over the headers
+where it reads the frames, with no stream built.
 
 Neither follows from the other. Ordered ingest cut supdb's device bytes
 from 2.63 to 1.48 and left its 1.44 on disk exactly where it was, because
