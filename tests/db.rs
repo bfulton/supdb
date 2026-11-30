@@ -5921,6 +5921,101 @@ fn a_store_an_older_release_promoted_into_scans_by_the_keys_that_hold_a_value() 
     }
 }
 
+/// The flush merges such a partition out where nothing stands over it. The
+/// piece a flush sealed may be a partition by the time its drain looks,
+/// promoted by link at its landing, and the partition that holds a record
+/// with no value is due by itself. Held here in that order -- the seal
+/// handed and landed, its piece promoted, then the flush -- with the
+/// background's own plan off (`Options::merge_plan_idle`), which merges the
+/// partition at an idle turn after a scan and so before most flushes. The
+/// drain looked for what was due only where a piece stood: a store flushed,
+/// settled and closed in this order kept the partition, its slot said
+/// nothing of the partitions, and the open after walked all three -- the
+/// test above, twice in 240 runs six at a time beside four busy loops.
+/// Where the flush partitions, and where it schedules the merge and the
+/// settle joins it (`Options::partition_on_flush`).
+#[test]
+fn a_flush_merges_out_a_partition_holding_no_value_whose_piece_a_landing_promoted() {
+    let key = |k: u32| format!("key-{k:05}");
+    for (arm, partition_on_flush) in [("partitioning", true), ("scheduling", false)] {
+        let name = format!("older-promoted-landed {arm}");
+        let d = dir(&format!("older-promoted-landed-{arm}"));
+        let o = Options {
+            seal_bytes: 1 << 30,
+            direct_ingest: false,
+            merge_plan_idle: false,
+            partition_on_flush,
+            ..common::options()
+        };
+        let mut db = Db::create(&d, o.clone()).unwrap();
+        db.write_as_older_release(true);
+        let mut m = ScanModel::default();
+        for k in 0..4 {
+            m.append(&mut db, &key(k), &format!("v{k}"));
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        m.flushed();
+        for k in 4..40 {
+            m.append(&mut db, &key(k), &format!("v{k}"));
+        }
+        for k in (4..20).step_by(2) {
+            m.delete(&mut db, &key(k));
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        m.flushed();
+        assert_eq!(
+            db.levels(),
+            (2, 0),
+            "{name}: the piece that holds the deletes promoted"
+        );
+        db.close().unwrap();
+        let mut db = Db::open(&d, o.clone()).unwrap();
+        assert_eq!(
+            db.bare_walks(),
+            (2, 1),
+            "{name}: both partitions walked, one bare"
+        );
+        // The seal handed with no flush behind it, and landed: its piece,
+        // of a key above the last partition's, is a partition by link.
+        m.append(&mut db, &key(40), "after");
+        db.commit().unwrap();
+        db.seal().unwrap();
+        let since = std::time::Instant::now();
+        while db.in_flight().0 || db.levels() != (3, 0) {
+            assert!(
+                since.elapsed() < std::time::Duration::from_secs(60),
+                "{name}: the seal's piece promoted at its landing: {:?} {:?}",
+                db.in_flight(),
+                db.levels()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(
+            (db.promotions().0, db.in_flight().1),
+            (1, false),
+            "{name}: premise: the piece promoted, and no merge begun of the partition under it"
+        );
+        db.flush().unwrap();
+        m.flushed();
+        db.settle().unwrap();
+        m.check(&db, &format!("{name}, merged"));
+        db.close().unwrap();
+        let db = Db::open(&d, o.clone()).unwrap();
+        assert_eq!(
+            db.bare_walks(),
+            (0, 0),
+            "{name}: the slot says the partitions clean"
+        );
+        m.check(&db, &format!("{name}, merged and reopened"));
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A store this release wrote is walked at no open, and one an older
 /// release wrote over after it is walked at the next: a slot such a
 /// release writes says nothing of the partitions (`MANIFEST_CLEAN`), and

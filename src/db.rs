@@ -29509,6 +29509,17 @@ impl Reader {
         !self.state().segs_bare && !self.shared.as_older.load(AtomicOrdering::Relaxed)
     }
 
+    /// Whether a live partition is due a merge with nothing over it
+    /// (`merge_due`): one holds a record with no value, in a store that
+    /// writes as this release does. A flush asks it beside its pieces: the
+    /// piece it sealed may be a partition by the time its drain looks,
+    /// promoted by link at its landing, and the drain that looked for what
+    /// was due only where a piece stood left such a partition standing and
+    /// its slots saying nothing of the partitions.
+    fn bare_due(&self) -> bool {
+        self.state().segs_bare && !self.shared.as_older.load(AtomicOrdering::Relaxed)
+    }
+
     /// Whether any source can end a key's older values. False for a store
     /// nothing was ever deleted from, which lets every read skip the
     /// newest-first pass tombstones require.
@@ -57810,7 +57821,9 @@ impl Maint {
                 if self.opts.promote && self.segs().iter().all(|s| s.level == 0) {
                     self.promote_unpartitioned()?;
                 }
-                if self.segs().iter().any(|s| s.level == 0) {
+                // And where no piece is left but a partition is due by
+                // itself (`bare_due`).
+                if self.segs().iter().any(|s| s.level == 0) || self.bare_due() {
                     match self.merge_due(1) {
                         None => self.start_compact(None)?,
                         Some(due) if !due.is_empty() => {
@@ -57837,7 +57850,7 @@ impl Maint {
         // the store. Before the first partitioning everything is
         // partitioned from every key.
         let mut rounds = 0usize;
-        while self.segs().iter().any(|s| s.level == 0) {
+        while self.segs().iter().any(|s| s.level == 0) || self.bare_due() {
             match self.merge_due(1) {
                 Some(fences) if !fences.is_empty() => {
                     let fences = if self.opts.promote {
