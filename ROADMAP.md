@@ -930,3 +930,30 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   (`wal_lay`), where the plain log hands the file slices. Done when the
   sealed write is slices too, priced on `supdb-cipher`'s write mixes, with
   the cut and damage matrices green.
+- [ ] **A partition that holds a record with no value, under a slot that
+  says none does.** A partition's walks count ranks, on the slot's word
+  that no partition holds such a record (`MANIFEST_CLEAN`). The open's
+  walk of a piece asks only a record that carries the tombstone flag
+  whether it holds no value, and the writer's rule that such a record
+  carries the flag is a `debug_assert`; a forged file can hold one too.
+  Such a record in a partition is counted and not handed: a scan answers a
+  count above the keys it handed, and `Reader::scan_page` at a limit of one
+  names its first key again without end. Done when a walk that counts a
+  key it hands nothing for is an error, or every record is asked, with a
+  forged partition and a slot rewritten to say clean as the red inputs.
+- [ ] **Seams and steps of #49's that nothing holds.** A merge's test hold
+  (`merge_sync_hold`) waits by a sleep loop of its own, outside
+  `Life::held_while`, so a crash while a merge waits there is not known to
+  `Db::crash`. The open's slot write for the clean word is outside the
+  tear seam (`Options::tear_open_slot_write`), though it can be the open's
+  first. `Seg::for_each_key` answers `Ok` at the first rank that does not
+  resolve, and the merge with `cursor_merge` off then writes without the
+  keys after it. `RetireList`'s doc says nothing is left behind where a
+  sweep that finds the list in a census's hands leaves an item to the next;
+  `close_run`'s branch for a run watched late makes it an ordinary loose
+  run against its comment. No test fails: a promotion's own directory
+  fsync, a full shared table's seal behind a stopped queue
+  (`write_shared_own_if`), a second failure of the publish at a merge's
+  start, a merge's own fsync of its outputs' names. Done when each seam
+  goes through the common one, each comment says what the code does, and
+  each step has a test that fails it.
