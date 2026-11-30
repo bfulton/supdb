@@ -44940,7 +44940,8 @@ impl Db {
     /// `put` on condition: `value` put over `key` only where the key's newest
     /// value, as this writer reads it -- its staged writes with it -- is
     /// `expect` (`None` where it reads no value), and whether it was. A
-    /// refused write leaves the store and the staged batch as they were. In
+    /// refused write leaves the store and the staged batch as they were. A
+    /// store that keeps a failure answers it here, as its commits do. In
     /// a store whose handles write a shared live table
     /// (`Options::shared_writers`) the check and the write are made in one
     /// hold of the key, as a handle's `put_if` makes them.
@@ -44964,6 +44965,12 @@ impl Db {
                 SharedWrite::Delete => &[],
             },
         )?;
+        // A failure the store keeps is this call's answer as it is a
+        // commit's (`Db::lost`), with nothing read or staged: `true` said
+        // of a write the store had dropped, or would never make durable.
+        if let Some(l) = &self.lost {
+            return Err(lost_answer(l));
+        }
         let _op = self.op();
         if self.mem().shared.is_some() {
             return self.write_shared_own_if(key, expect, w);
@@ -44983,6 +44990,11 @@ impl Db {
             SharedWrite::Put(v) => self.put_pinned(key, v),
             SharedWrite::Delete => self.delete(key),
             SharedWrite::Append(v) => self.append_pinned(key, v),
+        }
+        // A write the stage dropped behind a seal queue that stopped keeps
+        // its refusal (`writes_go`, `leave_direct`), which is the answer.
+        if let Some(l) = &self.lost {
+            return Err(lost_answer(l));
         }
         Ok(true)
     }

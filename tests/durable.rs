@@ -1554,6 +1554,46 @@ fn a_sync_answered_ok_after_a_failed_one_makes_every_commit_before_it_durable() 
     let _ = std::fs::remove_dir_all(&crash);
 }
 
+/// A write on a condition answers the failure the store keeps, as the
+/// commit after it would: once a sync of the log has failed, `put_if` and
+/// `delete_if` say so, whatever the key holds, and stage nothing.
+#[test]
+fn a_write_on_a_condition_answers_the_failure_the_store_keeps() {
+    let d = dir("dur-condwrite-kept");
+    let mut db = Db::create(&d, base()).unwrap();
+    put_commit(&mut db, "a", "A").unwrap();
+    assert!(
+        db.put_if(b"b", None, b"B").unwrap(),
+        "the premise: it writes"
+    );
+    db.commit().unwrap();
+    db.fail_next_wal_sync();
+    let full = std::io::ErrorKind::StorageFull;
+    kept_as(
+        put_commit(&mut db, "c", "C"),
+        full,
+        "the commit whose sync failed",
+    );
+    kept_as(
+        db.put_if(b"d", None, b"D").map(|_| ()),
+        full,
+        "a put on a condition that holds",
+    );
+    kept_as(
+        db.put_if(b"a", Some(b"no"), b"D").map(|_| ()),
+        full,
+        "a put on a condition that does not",
+    );
+    kept_as(
+        db.delete_if(b"a", Some(b"A")).map(|_| ()),
+        full,
+        "a delete on a condition that holds",
+    );
+    reads(&db, "a", "A", "the delete staged nothing");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A failed fdatasync of the log is kept: every commit, sync, flush and
 /// transaction after it answers with it while reads go on; the close
 /// answers it too and seals nothing; and the store reopens at a prefix of
