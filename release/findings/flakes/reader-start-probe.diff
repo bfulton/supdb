@@ -1,0 +1,18 @@
+diff --git a/src/db.rs b/src/db.rs
+index 795b85ac..160c81ef 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -63349,6 +63349,13 @@ mod threading {
+         let stop = AtomicBool::new(false);
+         std::thread::scope(|s| {
+             let reader = s.spawn(|| {
++                // PROBE: the reader's thread off its core as it starts.
++                if let Some(ms) = std::env::var("SUPDB_PROBE_READER_START_MS")
++                    .ok()
++                    .and_then(|v| v.parse::<u64>().ok())
++                {
++                    std::thread::sleep(std::time::Duration::from_millis(ms));
++                }
+                 let mut reads = 0u64;
+                 let mut last = 0usize;
+                 while !stop.load(Relaxed) {
