@@ -2110,6 +2110,14 @@ impl Vault {
         dir_sync: bool,
     ) -> Result<Vec<FileKey>> {
         let _one = lock(&self.persisting);
+        // The directory held before the first envelope is made, for the
+        // fsync that names them: one opened at the fsync answers `Ok` over
+        // a failure another description reported first (`HeldDir`).
+        let mut held = if self.one().is_none() && dir_sync {
+            Some(hold_dir(&self.real)?)
+        } else {
+            None
+        };
         let mut out = Vec::with_capacity(pairs.len());
         let mut made = false;
         for (seg, ord) in pairs {
@@ -2222,8 +2230,8 @@ impl Vault {
         // segment's sync -- one an open composed again -- is covered by the
         // store's next sync of the data file and listed by the manifest
         // after it (`Maint::one_look`), as a plain store's is.
-        if self.one().is_none() && made && dir_sync {
-            OsFile::open(&self.real)?.sync_all()?;
+        if let Some(mut d) = held.take().filter(|_| made) {
+            d.sync()?;
         }
         Ok(out)
     }
@@ -4598,11 +4606,231 @@ pub(crate) fn sync_file(path: impl AsRef<Path>) -> Result<()> {
     Ok(())
 }
 
+/// A directory's fsyncs through one description of it, held by one party
+/// that makes names in the directory and syncs them -- the writer, the
+/// segment work, a merge -- from before its first name. Linux keeps a
+/// writeback error on the directory's inode and reports it once to each
+/// description that was open when it was recorded: a description opened
+/// after another party's fsync had reported it answers `Ok`, over names
+/// that failed sync was to make durable and that no fsync will write
+/// again. Measured so on this fleet's kernel, a directory of new entries
+/// on ext4 without a journal over a device that refused the writes: a
+/// held description reported `EIO` after a second one had, and one opened
+/// after answered `Ok`. So a sync of the store's directory, whoever's, is
+/// made through a description its party held before anything it is to
+/// cover, and each party hears of every failure since.
+pub(crate) struct HeldDir {
+    /// The directory as the engine names it, which `trace_io` records
+    /// under.
+    dir: PathBuf,
+    os: OsFile,
+    /// The inode, and the last of a test's marks on it this party heard
+    /// of (`mark_failed_dir`).
+    key: (u64, u64),
+    heard: u64,
+}
+
+/// `dir` held for its fsyncs (`HeldDir`), the real directory where the
+/// store is kept under a cipher.
+pub(crate) fn hold_dir(dir: impl AsRef<Path>) -> Result<HeldDir> {
+    let dir = dir.as_ref();
+    let os = match under(dir) {
+        Some(v) => OsFile::open(&v.real)?,
+        None => OsFile::open(dir)?,
+    };
+    let key = inode_key(&os.metadata()?);
+    Ok(HeldDir {
+        dir: dir.to_path_buf(),
+        os,
+        key,
+        heard: mark_at(key),
+    })
+}
+
+impl HeldDir {
+    /// The directory's entries made durable: `sync_dir`, through this
+    /// party's description.
+    #[inline]
+    pub(crate) fn sync(&mut self) -> Result<()> {
+        let seams = IO_SEAMS.load(Ordering::Relaxed);
+        if seams != 0 {
+            return self.sync_seamed(seams);
+        }
+        self.os.sync_all()
+    }
+
+    /// A test's: this party's fsync of the directory failed in a real
+    /// one's place, marked as the kernel would have recorded it
+    /// (`MARKS`) and heard by this party, which reported it.
+    #[cold]
+    pub(crate) fn failed_here(&mut self) {
+        mark_key(self.key);
+        self.heard = mark_at(self.key);
+    }
+
+    /// A second handle on this party's description, for a thread that
+    /// syncs the directory on the party's behalf and whose answer the
+    /// party waits for (`Maint`'s sync helper): one description, so a
+    /// failure is reported to whichever of the two syncs first, and the
+    /// party's wait answers it.
+    pub(crate) fn try_clone(&self) -> Result<HeldDir> {
+        Ok(HeldDir {
+            dir: self.dir.clone(),
+            os: self.os.try_clone()?,
+            key: self.key,
+            heard: self.heard,
+        })
+    }
+
+    /// `sync` with a test's seam set: the fsync recorded where `trace_io`
+    /// is on, and a failure another party's fsync was made to report since
+    /// this party last heard (`mark_failed_dir`), reported here once as the
+    /// kernel reports a recorded error to each description.
+    #[cold]
+    #[inline(never)]
+    fn sync_seamed(&mut self, seams: u8) -> Result<()> {
+        self.os.sync_all()?;
+        if seams & SEAM_TRACE != 0 {
+            io_trace("sync_dir", &self.dir);
+        }
+        heard(self.key, &mut self.heard, "directory")
+    }
+}
+
+/// A file's writeback errors heard through a description of its own, held
+/// by the party that will sync it from before anything it is to cover was
+/// written, for the reason `HeldDir` gives: a description opened after
+/// another's sync had reported an error answers `Ok` over the pages that
+/// sync failed to write, which a description held from before reports.
+/// The writer's watch on a run of ordered ingest (`Db::loose_runs`), whose
+/// file its seal syncs on another thread through the run's own writer.
+pub(crate) struct Watch {
+    f: File,
+    /// The last of a test's marks on the file this watch heard of: the
+    /// mark standing at its open, read only where a test has marked some
+    /// inode (`SEAM_MARK`), so a watch opened with none costs its open
+    /// alone and hears of every mark made after.
+    heard: u64,
+}
+
+/// A watch (`Watch`) on the file at `path`.
+#[inline(never)]
+pub(crate) fn watch(path: impl AsRef<Path>) -> Result<Watch> {
+    let f = open(path)?;
+    let heard = if IO_SEAMS.load(Ordering::Relaxed) & SEAM_MARK != 0 {
+        mark_at(file_key(&f)?)
+    } else {
+        0
+    };
+    Ok(Watch { f, heard })
+}
+
+impl Watch {
+    /// `File::sync_data`, through the watch's description.
+    #[inline]
+    pub(crate) fn sync_data(&mut self) -> Result<()> {
+        self.f.sync_data()?;
+        if IO_SEAMS.load(Ordering::Relaxed) & SEAM_MARK != 0 {
+            return heard(file_key(&self.f)?, &mut self.heard, "file");
+        }
+        Ok(())
+    }
+}
+
+/// A test's stand-in for the kernel's record of a writeback error: a sync
+/// failed in a test's place of a real one leaves on its inode what a real
+/// failure leaves, so that every `HeldDir` and `Watch` of the inode opened
+/// before it reports it once at its next sync and none opened after does.
+/// By inode, as the kernel keeps it: a run's temp name and the segment
+/// name linked to it are one file, and every file of a store kept in one
+/// file is the data file. Each mark is a number past every mark before.
+static MARKS: Mutex<Vec<((u64, u64), u64)>> = Mutex::new(Vec::new());
+static MARK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn inode_key(m: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (m.dev(), m.ino())
+}
+
+fn file_key(f: &File) -> Result<(u64, u64)> {
+    let m = match f.kept() {
+        Kept::Os(o) => o.metadata()?,
+        Kept::Ext(x) => x.data_metadata()?,
+    };
+    Ok(inode_key(&m))
+}
+
+/// The latest mark on `key`, or none.
+fn mark_at(key: (u64, u64)) -> u64 {
+    if IO_SEAMS.load(Ordering::Relaxed) & SEAM_MARK == 0 {
+        return 0;
+    }
+    let marks = MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    marks
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map_or(0, |(_, at)| *at)
+}
+
+fn mark_key(key: (u64, u64)) {
+    let at = MARK_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut marks = MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    match marks.iter_mut().find(|(k, _)| *k == key) {
+        Some(m) => m.1 = at,
+        None => marks.push((key, at)),
+    }
+    IO_SEAMS.fetch_or(SEAM_MARK, Ordering::Relaxed);
+}
+
+/// The failure of a mark on `key` this party has not heard of, once.
+fn heard(key: (u64, u64), last: &mut u64, what: &str) -> Result<()> {
+    let at = mark_at(key);
+    if at > *last {
+        *last = at;
+        return Err(Error::other(format!(
+            "a sync of this {what} failed through another description (a test's mark)"
+        )));
+    }
+    Ok(())
+}
+
+/// A test's: a sync of `f`'s file failed in a real one's place, marked as
+/// the kernel would have recorded it, and reported to `f`'s own
+/// description, which the failure was made through: by the inode
+/// (`MARKS`), and for a file of a store's data file by the data file's own
+/// count, which its files' descriptions hear (`onefile::ExtFile::mark_failed`).
+#[cold]
+pub(crate) fn mark_failed(f: &File) {
+    if let Ok(key) = file_key(f) {
+        mark_key(key);
+    }
+    if let Kept::Ext(x) = f.kept() {
+        x.mark_failed();
+    }
+}
+
+/// A test's: a sync of the directory failed in a real one's place, marked
+/// as the kernel would have recorded it (`MARKS`).
+#[cfg(all(test, target_os = "linux"))]
+#[cold]
+pub(crate) fn mark_failed_dir(dir: &Path) {
+    let real = match under(dir) {
+        Some(v) => v.real.clone(),
+        None => dir.to_path_buf(),
+    };
+    if let Ok(m) = std::fs::metadata(real) {
+        mark_key(inode_key(&m));
+    }
+}
+
 /// A test's seams, process-wide: whether directory fsyncs, the open's file
 /// fsyncs (`sync_file`, `sync_slot`) and slot opens are recorded
-/// (`SEAM_TRACE`, `trace_io`); read beside the syscall each makes.
+/// (`SEAM_TRACE`, `trace_io`), and whether a failed sync has been marked
+/// on some inode (`SEAM_MARK`, `MARKS`); read beside the syscall each
+/// makes, one load whatever is set.
 static IO_SEAMS: AtomicU8 = AtomicU8::new(0);
 const SEAM_TRACE: u8 = 1;
+const SEAM_MARK: u8 = 2;
 
 /// A test's: the directories `trace_io` records for, each with what was
 /// recorded for it in order -- the calls, and beside them the descriptors
@@ -4746,16 +4974,6 @@ pub(crate) fn real(path: impl AsRef<Path>) -> PathBuf {
         Behind::Vault(v, name) if passes(&name) => v.real.join(name),
         _ => path.to_path_buf(),
     }
-}
-
-/// A directory's own handle, for a caller that syncs it later.
-pub(crate) fn open_dir(dir: impl AsRef<Path>) -> Result<File> {
-    let dir = dir.as_ref();
-    let f = match under(dir) {
-        Some(v) => OsFile::open(&v.real),
-        None => OsFile::open(dir),
-    };
-    f.map(File::os)
 }
 
 /// The segments in `pairs`, each with its ordered index's name, made

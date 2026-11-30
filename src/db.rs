@@ -492,10 +492,20 @@ fn get_uvarint(buf: &[u8], p: &mut usize) -> Option<u64> {
 /// threshold once the frozen tables have no room; with the segment work
 /// inline, every `seal` and every commit at the seal threshold. A commit
 /// that answers it so has written its batch to the log first, as its
-/// policy makes it. A `sync` answers nothing of the failure itself, since
-/// what a `sync` promises is in the log and a run's commits closed into
-/// the seal are durable once that seal lands, which a `sync` never covers.
-/// Other commits are durable in the log as their policy makes them. Reads
+/// policy makes it. A `sync` answers a seal's failure only where it reaches
+/// what the `sync` promises (`Db::sync`): a hashed table's commits are in
+/// the log, which stays; a run closed with commits no sync covered is
+/// synced by the next sync through a handle the writer has held on its
+/// file since it was made, which hears of the seal's failed fsync or
+/// presync of the file, and that sync keeps the failure as a failed sync
+/// of the run's file is kept; and a failed fsync of the directory is heard
+/// by the writer's own handle on it at the next barrier, whose names are
+/// guarded. Every party that syncs the store's directory -- the writer,
+/// the segment work, each merge -- does so through a handle of its own
+/// held from before the names it covers, so a failure one reports is
+/// reported to each other's next fsync, and a seal whose landing hears of
+/// one fails and stops the queue. Other commits are durable in the log as
+/// their policy makes them. Reads
 /// go on. Two writes need room in the frozen tables, and are dropped
 /// where the stopped queue leaves none: a write that ends an ordered run,
 /// whose close freezes the run's table, and the first write after a
@@ -6781,6 +6791,13 @@ struct Direct {
     /// makes it so (`Db::sync_run`), since a sync of the file does not
     /// promise the entry that names it.
     named: bool,
+    /// The writer's own description of the file, opened as the file was
+    /// made, before any record of the run is on it: what the run's sync by
+    /// policy goes through once the run has closed loose (`LooseRun`),
+    /// where its seal's thread syncs the file through the run's writer and
+    /// may be the first to hear of a failed writeback. `None` for a logged
+    /// run, whose file is a memory file and never loose.
+    watch: Option<vault::Watch>,
 }
 
 /// The file made ahead for the next run of ordered ingest
@@ -6805,8 +6822,13 @@ enum RunSpare {
 /// A run of ordered ingest that closed with commits no sync had covered,
 /// handed to its seal: the temp name its segment keeps until the manifest
 /// names it, and a handle of its own on the file -- a description of its
-/// own, so a sync through it reports a failed writeback whatever the
-/// seal's handle has seen. The first sync by policy syncs it, before the
+/// own, opened as the run's file was made (`Direct::watch`), so a sync
+/// through it reports a failed writeback whatever the seal's handle or the
+/// close's presync has seen. Opened at the close, after the run was handed,
+/// it was a description that a failure the seal's fsync or the presync had
+/// already reported answers `Ok` (`vault::Watch`): a `sync` after a flush
+/// whose presync failed acknowledged the run's commits over the pages the
+/// failed sync had dropped. The first sync by policy syncs it, before the
 /// live log, since what the policy acknowledges then is everything
 /// committed so far and this run's records are before it
 /// (`Db::sync_wal`), and the directory with it where no barrier has
@@ -6814,7 +6836,7 @@ enum RunSpare {
 /// whose temp name is gone landed durable and needs nothing.
 struct LooseRun {
     tmp: PathBuf,
-    file: vault::File,
+    file: vault::Watch,
     named: bool,
 }
 
@@ -20262,10 +20284,32 @@ fn compact_job(plan: MergePlan) -> Result<MergeOut> {
     // Which of the two a merge is, is asked here once, and the merge is
     // compiled for each (`MergeRest`): asked at each step of its walks,
     // it was a count and a test a key of every plain store's merge.
-    match vault::hold(&plan.dir) {
+    //
+    //
+    // The merge's own description of the directory is held here, before
+    // its first output is made, and the fsync that names the outputs made
+    // through it once the walk has returned them (`vault::HeldDir`): held
+    // in the walk's function, the description moved the code its loop
+    // compiled to, 44 instructions a key of the plain store's merge with a
+    // local and its drop there and 7 with it lent, none of it run
+    // (`scripts/cost.sh BASE merge`).
+    let mut dir_held = vault::hold_dir(&plan.dir)?;
+    let counts = plan.counts.clone();
+    let out = match vault::hold(&plan.dir) {
         Some(held) => compact_run(plan, &held),
         None => compact_run(plan, NoRest),
-    }
+    }?;
+    merge_dir_sync(counts.as_deref(), &mut dir_held)?;
+    Ok(out)
+}
+
+/// A merge's fsync of the directory that names its outputs, through its
+/// own description, behind a test's hold (`merge_sync_hold`): one call out
+/// of the walk's function, which pays nothing for either.
+#[inline(never)]
+fn merge_dir_sync(counts: Option<&Shared>, dir_held: &mut vault::HeldDir) -> Result<()> {
+    merge_sync_hold(counts);
+    dir_held.sync()
 }
 
 /// What a merge's walk does at each of its steps about the cache its
@@ -21309,7 +21353,8 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
     // its outputs replace its inputs: refused here, before they are named.
     vault::check(&dir)?;
     vault::persist(&dir, || Db::with_ords(&out.names))?;
-    vault::sync_dir(&dir)?;
+    // The directory's fsync that names the outputs is the caller's, after
+    // this returns (`compact_job`), outside the step timed here.
     steps.step("finish");
     if steps.on {
         let bytes: u64 = inputs
@@ -26008,6 +26053,13 @@ pub struct Db {
     /// The store's segment work, driven from here or on its own thread;
     /// see `Maint`.
     maint: MaintHome,
+    /// The writer's own description of the store's directory, held from
+    /// the open for every barrier it makes (`dir_barrier`): a failed fsync
+    /// of the directory another party's description reported first is
+    /// reported to this one, where a description opened for the barrier
+    /// answered `Ok` over the names that fsync failed to make durable
+    /// (`vault::HeldDir`).
+    dir_held: vault::HeldDir,
     dir: PathBuf,
     wal: Wal,
     wal_id: u64,
@@ -26027,7 +26079,7 @@ pub struct Db {
     /// The run a drain in progress closed with a commit unsynced or its
     /// temp name unpromised: nothing's to sync if the drain succeeds, and
     /// a loose run if it fails (`flush`).
-    drain_run: Option<(PathBuf, bool)>,
+    drain_run: Option<LooseRun>,
     mem_bytes: usize,
     /// The puts that overwrote a value where it lay
     /// (`Options::put_in_place`, `Db::puts_in_place`).
@@ -40074,6 +40126,32 @@ impl Reader {
         }
     }
 
+    /// A test's: while `on`, the writer waits once it has handed a run
+    /// that closed loose to its seal and before it notes the run loose
+    /// (`Db::note_loose_run`), so the seal's thread may fail the file's
+    /// sync first: the window in which a handle on the run's file opened
+    /// at the note would hear nothing of that failure. Set and lifted from
+    /// any handle.
+    #[doc(hidden)]
+    pub fn hold_loose_note(&self, on: bool) {
+        if on {
+            self.shared
+                .seal_hold
+                .fetch_or(SEAL_HOLD_LOOSE, AtomicOrdering::AcqRel);
+        } else {
+            self.shared
+                .seal_hold
+                .fetch_and(!SEAL_HOLD_LOOSE, AtomicOrdering::AcqRel);
+        }
+    }
+
+    /// A test's: whether the seal queue has stopped (`Db::seals_wedged`),
+    /// read from a handle.
+    #[doc(hidden)]
+    pub fn seal_queue_stopped(&self) -> bool {
+        self.shared.seal_wedged.load(AtomicOrdering::Acquire)
+    }
+
     /// A test's: whether the presync's hold is armed (`hold_presync`),
     /// and whether the writer's presync is waiting at it now, so a test's
     /// thread knows the writer is held there and not merely late.
@@ -40621,8 +40699,12 @@ impl Db {
     /// (`Db::lost`): nothing is marked, reads go on, and every commit,
     /// `sync` and `flush` after answers it until the store is reopened.
     fn dir_barrier(&mut self) -> Result<()> {
+        // An injected failure leaves on the directory what a real one
+        // leaves, for every other party's description to hear
+        // (`vault::HeldDir::failed_here`).
         let r = if self.fail_log_sync & FAIL_SYNC_DIR != 0 {
             self.fail_log_sync &= !FAIL_SYNC_DIR;
+            self.dir_held.failed_here();
             Err(std::io::Error::other(
                 "injected: the log directory's fsync failed",
             ))
@@ -40631,11 +40713,12 @@ impl Db {
             .fail_dir_barrier
             .swap(false, AtomicOrdering::AcqRel)
         {
+            self.dir_held.failed_here();
             Err(std::io::Error::other(
                 "the directory's sync failed (injected)",
             ))
         } else {
-            vault::sync_dir(&self.dir)
+            self.dir_held.sync()
         };
         if let Err(e) = r {
             self.guard_names(e)?;
@@ -40696,9 +40779,10 @@ impl Db {
                 made += 1;
             }
             if fail == GUARD_FAIL_SYNC {
+                self.dir_held.failed_here();
                 return Err(err("injected: the guards' directory fsync failed"));
             }
-            vault::sync_dir(&self.dir)
+            self.dir_held.sync()
         })();
         self.shared
             .dir_guards
@@ -40716,7 +40800,7 @@ impl Db {
             if vault::under(&self.dir).is_none() {
                 let mark = self.dir.join(DIR_LOST_MARK);
                 if vault::create(&mark).is_ok() {
-                    let _ = vault::sync_dir(&self.dir);
+                    let _ = self.dir_held.sync();
                 }
             }
             return Err(self.keep_lost(kept));
@@ -41425,12 +41509,13 @@ impl Db {
             0,
             SlotChoice { durable: 0 },
             0,
-        )));
+        )?));
         // SAFETY: the one key of the store this create makes, moved into
         // the `Db` it returns.
         let wkey = unsafe { WriterKey::new() };
         let direct_inline = Db::direct_inline_of(&r.opts);
         let mut db = Db {
+            dir_held: vault::hold_dir(dir)?,
             r,
             wkey,
             maint,
@@ -42828,9 +42913,10 @@ impl Db {
             mseq,
             slot,
             needs_log,
-        )));
+        )?));
         let direct_inline = Db::direct_inline_of(&r.opts);
         let mut db = Db {
+            dir_held: vault::hold_dir(dir)?,
             r,
             wkey,
             maint,
@@ -44276,6 +44362,18 @@ impl Db {
         }
     }
 
+    /// The writer's watch on a run's file, opened as the file is made
+    /// (`Direct::watch`): none for a memory file. Once a run, out of the
+    /// commit's line.
+    #[cold]
+    #[inline(never)]
+    fn run_watch(tmp: &Path, memory_file: bool) -> Result<Option<vault::Watch>> {
+        if memory_file {
+            return Ok(None);
+        }
+        vault::watch(tmp).map(Some)
+    }
+
     /// The batch -- the ordered memtable's entries since the last commit
     /// -- written to the direct segment, opened here on the first: each
     /// key and its one value, then a commit marker, then the sync the
@@ -44345,6 +44443,10 @@ impl Db {
             let mut opts = Db::segment_opts(&self.opts);
             self.shared.job_buffers(&mut opts);
             let mut w = PieceWriter::create(&tmp, &opts, 0, self.opts.inline_bytes)?;
+            // A run whose file is a memory file until its envelope has no
+            // file to watch.
+            let memory_file = self.r.mem().after & RUN_LOGGED != 0;
+            let watch = Db::run_watch(&tmp, memory_file)?;
             // Where the run stands in the history: its records take the
             // sequence numbers from here, one each, as they commit. And
             // whether everything before it is behind a sync as it begins
@@ -44370,7 +44472,8 @@ impl Db {
                 unsynced: false,
                 // A logged run's file is a memory file until its envelope,
                 // with no name in the directory to make durable.
-                named: named || self.r.mem().after & RUN_LOGGED != 0,
+                named: named || memory_file,
+                watch,
             });
         }
         // Borrowed, the table and the store's shared half: the commit
@@ -44791,7 +44894,40 @@ impl Db {
         // which the next sync by policy covers, and its file is a memory
         // file until its envelope (`log_run`).
         let logged = table.after & RUN_LOGGED != 0;
-        let owed = (!logged && (d.unsynced || !d.named)).then(|| (d.tmp.clone(), d.named));
+        let mut d = d;
+        let watch = d.watch.take();
+        let owed = if !logged && (d.unsynced || !d.named) {
+            match watch {
+                Some(file) => Some(LooseRun {
+                    tmp: d.tmp.clone(),
+                    file,
+                    named: d.named,
+                }),
+                None => {
+                    debug_assert!(
+                        false,
+                        "a run in the clear is watched from its file's making"
+                    );
+                    // Watched late, it may answer `Ok` over a failure the
+                    // run's writer heard of, so none is taken as durable:
+                    // where even that open fails, the store's durability
+                    // is lost (`Db::lost`).
+                    match vault::watch(&d.tmp) {
+                        Ok(file) => Some(LooseRun {
+                            tmp: d.tmp.clone(),
+                            file,
+                            named: d.named,
+                        }),
+                        Err(e) => {
+                            let _ = self.keep_lost(e);
+                            None
+                        }
+                    }
+                }
+            }
+        } else {
+            None
+        };
         // Synced, for the close readable on the writer
         // (`Options::close_readable_inline`): never a logged run's, whose
         // envelope is the seal thread's to write.
@@ -44865,6 +45001,10 @@ impl Db {
                     if shared.fail_seal_sync.load(AtomicOrdering::Relaxed)
                         && shared.fail_seal_sync.swap(false, AtomicOrdering::AcqRel)
                     {
+                        // The run's file, which the writer's watch on it
+                        // hears of as it would a real failure's
+                        // (`vault::mark_failed`).
+                        vault::mark_failed(&seg);
                         return Err(err("a test failed this seal's fsync"));
                     }
                     seg.sync_all()?;
@@ -44989,6 +45129,8 @@ impl Db {
                 if shared.fail_seal_sync.load(AtomicOrdering::Relaxed)
                     && shared.fail_seal_sync.swap(false, AtomicOrdering::AcqRel)
                 {
+                    // As the inline close's job marks the run's file.
+                    vault::mark_failed(&seg);
                     return Err(err("a test failed this seal's fsync"));
                 }
                 vault::persist(&dir, || Db::with_ords(&names))?;
@@ -45042,8 +45184,9 @@ impl Db {
                 }
             }
         }
-        if let Some((tmp, named)) = loose {
-            self.note_loose_run(tmp, named)?;
+        if let Some(run) = loose {
+            seal_hold_wait(&self.shared, SEAL_HOLD_LOOSE);
+            self.note_loose_run(run)?;
         }
         Ok(())
     }
@@ -45052,14 +45195,13 @@ impl Db {
     /// temp name behind no barrier, taken into the list the next sync by
     /// policy syncs (`sync_wal`), and the log made to say that what
     /// follows stands past such a run (`wal_after_loose_run`).
-    fn note_loose_run(&mut self, tmp: PathBuf, named: bool) -> Result<()> {
+    fn note_loose_run(&mut self, run: LooseRun) -> Result<()> {
         self.loose_runs.retain(|r| vault::exists(&r.tmp));
-        match vault::open(&tmp) {
-            Ok(file) => self.loose_runs.push(LooseRun { tmp, file, named }),
+        if !vault::exists(&run.tmp) {
             // Landed and named already: durable, and nothing's to sync.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
+            return Ok(());
         }
+        self.loose_runs.push(run);
         self.wal_after_loose_run()
     }
 
@@ -46107,13 +46249,31 @@ impl Db {
     /// of an ordered run's file every `sync` answers that error until the
     /// store is reopened (`SyncPolicy`); after a failed write of the run's
     /// file a `sync` writes the batch again and syncs it, or answers the
-    /// write's error. A seal that failed to make its segments durable is
-    /// nothing a `sync` answers by itself: its writes are in the log, which
-    /// stays, or are the commits of a run closed into it, on the run's file
-    /// under its temp name, which stays and which a `sync` syncs. Once a write was dropped for want of room behind
-    /// that stopped queue -- a write that ends an ordered run, or the first
-    /// write after a `sync` handed the live table to a seal -- every `sync`
-    /// answers the failure until the store is reopened (`SyncPolicy`).
+    /// write's error.
+    ///
+    /// A seal that fails, at any step, stops the seal queue until the store
+    /// is reopened (`SyncPolicy`), and a `sync` answers the failure where
+    /// it reaches what the `sync` promises and nowhere else, so its `Ok`
+    /// stays the durability of every commit before it. A hashed table's
+    /// seal holds commits the log holds, and the log stays: the `sync`
+    /// syncs it and answers `Ok`, as the commits after the failure do. A
+    /// run of ordered ingest that closed with commits no sync had covered
+    /// is synced by the `sync` through the writer's own handle on its
+    /// file, open since the file was made, which hears of a failed sync of
+    /// the file whoever made it -- the seal's fsync, the presync of its
+    /// records -- and the failure is kept: this `sync`, and every commit,
+    /// `sync` and `flush` after it, answers it until the store is
+    /// reopened. A run every commit of which a sync had covered owes
+    /// nothing, and its seal's failure is nothing the `sync` answers. A
+    /// failed fsync of the store's directory, whoever's, is heard by the
+    /// writer's own handle on the directory at the `sync`'s barrier, and
+    /// the names the barrier is for are guarded as after a failed barrier
+    /// of the writer's own: `Ok` once the guards are durable, the kept
+    /// failure where they cannot be made. Once a write was dropped for
+    /// want of room behind the stopped queue -- a write that ends an
+    /// ordered run, or the first write after a `sync` handed the live table
+    /// to a seal -- every `sync` answers the failure until the store is
+    /// reopened. `flush` and `settle` answer every seal failure.
     pub fn sync(&mut self) -> Result<()> {
         // With no frames, nothing but a segment holds a commit: the sync's
         // promise is the drain's (`Options::held_frames`).
@@ -46351,8 +46511,8 @@ impl Db {
             // synced. Left untracked, it was a run whose unsynced end a
             // crash could take from under a run that said so.
             // The drain's own error is the answer, whatever this says.
-            if let Some((tmp, named)) = owed {
-                let _ = self.note_loose_run(tmp, named);
+            if let Some(run) = owed {
+                let _ = self.note_loose_run(run);
             }
         }
         if let Some(e) = presync {
@@ -48586,6 +48746,9 @@ impl Db {
             .failed_presync
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some((ino, upto));
+        // Left on the run's file as a real failure leaves it, for the
+        // writer's watch on it (`vault::mark_failed`).
+        vault::mark_failed(f);
         Err(std::io::Error::other("the records' sync failed (injected)"))
     }
 
@@ -49179,6 +49342,20 @@ impl Db {
     #[doc(hidden)]
     pub fn hold_merge_start(&self, on: bool) {
         Db::set_hold(&self.shared.merge_hold, MERGE_HOLD_START, on);
+    }
+
+    /// A test's: while `on`, a merge's thread -- a partition merge's or a
+    /// piece merge's -- waits once its outputs are written and named and
+    /// before its fsync of the directory that makes the names durable.
+    #[doc(hidden)]
+    pub fn hold_merge_sync(&self, on: bool) {
+        Db::set_hold(&self.shared.merge_hold, MERGE_HOLD_SYNC, on);
+    }
+
+    /// A test's: whether a merge's thread waits at `hold_merge_sync`.
+    #[doc(hidden)]
+    pub fn merge_waits_at_sync(&self) -> bool {
+        self.shared.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_AT_SYNC != 0
     }
 
     /// A test's: while `on`, a merge the planner would start beside one
@@ -55134,6 +55311,9 @@ const SEAL_HOLD_OWED_SLOT: u8 = 4;
 /// The segment work's poll landing nothing while a seal's readable phase
 /// is due (`Db::hold_readable_landing`).
 const SEAL_HOLD_READABLE: u8 = 8;
+/// The writer held between handing a loose run to its seal and noting it
+/// loose (`Reader::hold_loose_note`).
+const SEAL_HOLD_LOOSE: u8 = 32;
 /// The segment work's turn held past a landing that failed, the seal
 /// counted out and the rest of the turn to come
 /// (`Db::hold_failed_seal_collect`).
@@ -55143,12 +55323,33 @@ const SEAL_HOLD_FAILED: u8 = 16;
 /// held before it returns its outputs; a planned merge made to wait for the
 /// one running and join it before it plans; the bit the planner sets
 /// while it waits in that join, for the test to release the first against;
-/// and the merge thread held before it reads anything.
+/// the merge thread held before it reads anything; and the merge thread
+/// held before its fsync of the directory that names its outputs, with the
+/// bit it sets while it waits there.
 const MERGE_HOLD_LANDING: u8 = 1;
 const MERGE_HOLD_JOINS: u8 = 2;
 const MERGE_HOLD_JOINING: u8 = 4;
 const MERGE_HOLD_WAITING: u8 = 8;
 const MERGE_HOLD_START: u8 = 16;
+const MERGE_HOLD_SYNC: u8 = 32;
+const MERGE_HOLD_AT_SYNC: u8 = 64;
+
+/// A test's hold on a merge's thread before its fsync of the directory
+/// (`Db::hold_merge_sync`): the outputs written and named, the fsync that
+/// makes their names durable not made. One load where no test holds it.
+fn merge_sync_hold(counts: Option<&Shared>) {
+    let Some(sh) = counts else {
+        return;
+    };
+    if sh.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_SYNC == 0 {
+        return;
+    }
+    sh.merge_hold
+        .fetch_or(MERGE_HOLD_AT_SYNC, AtomicOrdering::AcqRel);
+    cond_hold_wait(&sh.merge_hold, MERGE_HOLD_SYNC);
+    sh.merge_hold
+        .fetch_and(!MERGE_HOLD_AT_SYNC, AtomicOrdering::AcqRel);
+}
 
 /// The bits of `Shared::zbuild_hold`: a test's holds on the form file
 /// builder's thread, before its first write and before its rename, and
@@ -55618,23 +55819,23 @@ fn stands_in(have: u64, of: u64) -> bool {
 /// the seal's fsync it was to overlap, where a wake takes tens of
 /// microseconds.
 struct SyncHelper {
-    jobs: Option<std::sync::mpsc::Sender<(vault::File, vault::File, bool)>>,
+    jobs: Option<std::sync::mpsc::Sender<(vault::File, vault::HeldDir, bool)>>,
     done: std::sync::mpsc::Receiver<std::io::Result<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl SyncHelper {
     fn spawn() -> std::io::Result<SyncHelper> {
-        let (jobs, rx) = std::sync::mpsc::channel::<(vault::File, vault::File, bool)>();
+        let (jobs, rx) = std::sync::mpsc::channel::<(vault::File, vault::HeldDir, bool)>();
         let (tx, done) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("supdb-manifest".into())
             .spawn(move || {
-                while let Ok((slot, dir, fail)) = rx.recv() {
+                while let Ok((slot, mut dir, fail)) = rx.recv() {
                     let r = if fail {
                         Err(err("a test failed this manifest slot's fdatasync"))
                     } else {
-                        slot.sync_data().and_then(|()| dir.sync_all())
+                        slot.sync_data().and_then(|()| dir.sync())
                     };
                     if tx.send(r).is_err() {
                         break;
@@ -55650,8 +55851,9 @@ impl SyncHelper {
 
     /// `slot` fdatasynced and `dir` fsynced, in that order, on the thread;
     /// with `fail`, a test's (`Db::fail_next_slot_sync`), neither, and the
-    /// outcome is the failure a device would answer.
-    fn start(&self, slot: vault::File, dir: vault::File, fail: bool) -> std::io::Result<()> {
+    /// outcome is the failure a device would answer. `dir` is the segment
+    /// work's own description (`Maint::dir_held`), a second handle on it.
+    fn start(&self, slot: vault::File, dir: vault::HeldDir, fail: bool) -> std::io::Result<()> {
         self.jobs
             .as_ref()
             .and_then(|j| j.send((slot, dir, fail)).ok())
@@ -55700,6 +55902,14 @@ struct Maint {
     /// holds one while a seal is between its phases
     /// (`seal_between_phases`).
     seals_stopped: bool,
+    /// The segment work's own description of the store's directory, held
+    /// from its making for every fsync of the directory it makes or hands
+    /// its sync helper: the landings' and a promotion's, and the spare run
+    /// file's (`vault::HeldDir`). A failure
+    /// another party's fsync reported first -- the writer's barrier, a
+    /// merge's -- is reported here at the next, and the seal that meets
+    /// it fails, since its segments' names may be what that fsync lost.
+    dir_held: vault::HeldDir,
     /// Inside the segment work's own turn (`collect`), whose failures reach
     /// the writer only as an error posted for its next commit.
     collecting: bool,
@@ -56702,7 +56912,8 @@ impl Maint {
         manifest_seq: u64,
         slot: SlotChoice,
         needs_log: u64,
-    ) -> Maint {
+    ) -> Result<Maint> {
+        let dir_held = vault::hold_dir(dir)?;
         r.shared
             .manifest_seq
             .store(manifest_seq, AtomicOrdering::Release);
@@ -56722,9 +56933,10 @@ impl Maint {
                 .slot_watching
                 .fetch_or(SLOT_TOLD_ONE, AtomicOrdering::AcqRel);
         }
-        Maint {
+        Ok(Maint {
             r,
             dir: dir.to_path_buf(),
+            dir_held,
             one,
             one_seen: 0,
             one_wait: None,
@@ -56825,7 +57037,7 @@ impl Maint {
             z_rewarm_quiet: None,
             z_rewarm_due: false,
             z_rewarm: None,
-        }
+        })
     }
 
     /// The merge's fences: `given` resolved to the partitions standing now
@@ -57079,9 +57291,13 @@ impl Maint {
         // landing's, the segments published and unnamed, and wedges the
         // queue as one there does.
         if dir_owed {
-            if let Err(e) = self.sync_dir_and_spare() {
+            if let Err(e) = self.seal_dir_sync() {
+                // Stopped with its cause, as every step of a seal that
+                // fails stops it (`stop_seals`): the flag alone, set here
+                // once, kept no cause, and every answer after said only
+                // that a seal had failed.
+                self.stop_seals(&e);
                 self.shared.in_seal.fetch_sub(1, AtomicOrdering::AcqRel);
-                self.shared.seal_wedged.store(true, AtomicOrdering::Release);
                 return Err(e);
             }
             SealCounts::add(&self.shared.seal_counts.dir_owed_syncs, 1);
@@ -57157,7 +57373,7 @@ impl Maint {
                 "a pending landing over a slot owed its fdatasync"
             );
             let (slot, _) = self.write_slot(to, covered, &live, names)?;
-            let dir = vault::open_dir(&self.dir)?;
+            let dir = self.dir_held.try_clone()?;
             if self.sync_helper.is_none() {
                 self.sync_helper = Some(SyncHelper::spawn()?);
             }
@@ -57239,17 +57455,36 @@ impl Maint {
             if defer_dir {
                 return Ok(true);
             }
-            if self.shared.fail_seal_dir_sync.load(AtomicOrdering::Relaxed)
-                && self
-                    .shared
-                    .fail_seal_dir_sync
-                    .swap(false, AtomicOrdering::AcqRel)
-            {
-                return Err(err("a test failed this seal's directory fsync"));
-            }
-            self.sync_dir_and_spare()?;
+            self.seal_dir_sync()?;
         }
         Ok(false)
+    }
+
+    /// The store's directory fsynced through the segment work's own
+    /// description (`dir_held`): every fsync of the directory it makes --
+    /// a seal's names, a promotion's, the spare run file's -- but the sync
+    /// helper's, which takes the description itself.
+    fn dir_sync(&mut self) -> Result<()> {
+        self.dir_held.sync()
+    }
+
+    /// The directory's fsync for a seal's names, at its
+    /// readable landing or at the durable one where the readable landing
+    /// left it owed (`dir_owed`), with the spare run file's
+    /// (`sync_dir_and_spare`). A test's failure in its place
+    /// (`Db::fail_next_seal_dir_sync`) is left on the directory as a real
+    /// one's is (`vault::HeldDir::failed_here`).
+    fn seal_dir_sync(&mut self) -> Result<()> {
+        if self.shared.fail_seal_dir_sync.load(AtomicOrdering::Relaxed)
+            && self
+                .shared
+                .fail_seal_dir_sync
+                .swap(false, AtomicOrdering::AcqRel)
+        {
+            self.dir_held.failed_here();
+            return Err(err("a test failed this seal's directory fsync"));
+        }
+        self.sync_dir_and_spare()
     }
 
     /// Whether a seal's manifest rides its fsync (`Options::manifest_pending`).
@@ -58233,7 +58468,7 @@ impl Maint {
             segs[si] = std::sync::Arc::new(seg);
             old_names.push(old);
         }
-        vault::sync_dir(&self.dir)?;
+        self.dir_sync()?;
         self.rank_before_publish(&segs)?;
         self.publish_segs(segs);
         self.publish()?;
@@ -63753,7 +63988,7 @@ impl Maint {
     /// saved the first.
     fn sync_dir_and_spare(&mut self) -> Result<()> {
         let made = self.run_spare_make();
-        vault::sync_dir(&self.dir)?;
+        self.dir_sync()?;
         // A test's hold between the sync and the slot's step
         // (`Db::hold_spare_named`): the window a run may begin in, taking
         // the file as one it made itself.
@@ -63789,11 +64024,12 @@ impl Maint {
         {
             // A test's failure of the directory's sync
             // (`Db::fail_next_spare_sync`).
+            self.dir_held.failed_here();
             Err(std::io::Error::other(
                 "the directory's sync failed (injected)",
             ))
         } else {
-            vault::sync_dir(&self.dir)
+            self.dir_sync()
         };
         if synced.is_ok() {
             self.run_spare_named(Some(id));
@@ -65311,6 +65547,109 @@ mod cipher_looks {
             from = last;
         }
         drop(r);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The fsyncs of the directory that name what a merge and a seal wrote
+    /// under a cipher -- the merge's own at its end, the seal's in its
+    /// envelope's write (`Vault::persist`) -- are made through descriptions
+    /// held from before those names were made (`vault::HeldDir`), so a
+    /// failed fsync of the directory another party's description reported
+    /// while they wrote is reported to them. Each is parked at an envelope
+    /// (`vault::tests::gate_persists`) while the directory is marked failed
+    /// as a real failure leaves it (`vault::mark_failed_dir`): the merge
+    /// fails, and its failure is the next settle's answer; the seal, whose
+    /// readable landing's fsync was made before the mark, fails at its
+    /// envelope's and stops the queue.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_merge_and_a_seal_under_a_cipher_hear_of_a_directory_fsync_failed_while_they_wrote() {
+        let heard = "a sync of this directory failed through another description";
+        let wait = |what: &str, done: &dyn Fn() -> bool| {
+            let t = std::time::Instant::now();
+            while !done() {
+                assert!(
+                    t.elapsed() < std::time::Duration::from_secs(60),
+                    "waiting for {what}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        let key = |i: u32| format!("k{i:08}").into_bytes();
+        let opts = Options {
+            encryption: Encryption::Cipher(vault::tests::cipher(6)),
+            seal_bytes: 256 << 10,
+            partition_bytes: Some(256 << 10),
+            l0_trigger: 2,
+            zpages: ZPages::Off,
+            ..Options::default()
+        };
+        // The merge.
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-cipher-merge-heard-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let n = 40_000u32;
+        let mut db = Db::create(&dir, opts.clone()).unwrap();
+        for i in 0..n {
+            db.append(&key(i), &[b'v'; 100]);
+            if i % 500 == 499 {
+                db.commit().unwrap();
+            }
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        db.hold_merge_start(true);
+        for round in 1..=2u8 {
+            for i in (0..n).step_by(41) {
+                db.put(&key(i), &[round; 100]);
+            }
+            db.commit().unwrap();
+            db.seal().unwrap();
+        }
+        wait("a merge held before it reads, every seal landed", &|| {
+            db.in_flight() == (false, true)
+        });
+        let gate = vault::tests::gate_persists(&dir);
+        db.hold_merge_start(false);
+        wait("the merge's first output at its envelope", &|| {
+            vault::tests::persist_gate_reached(&dir)
+        });
+        vault::mark_failed_dir(&dir);
+        drop(gate);
+        match db.settle() {
+            Ok(()) => panic!("the merge named its outputs over a failed fsync it never heard of"),
+            Err(e) => assert!(e.to_string().contains(heard), "the merge's failure: {e}"),
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+        // The seal.
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-cipher-seal-heard-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Db::create(&dir, opts).unwrap();
+        for i in 0..2000u32 {
+            db.append(&key(i), &[b'v'; 100]);
+        }
+        db.commit().unwrap();
+        let gate = vault::tests::gate_persists(&dir);
+        db.seal().unwrap();
+        wait(
+            "the seal's readable landing and its envelope at the gate",
+            &|| db.levels() != (0, 0) && vault::tests::persist_gate_reached(&dir),
+        );
+        vault::mark_failed_dir(&dir);
+        drop(gate);
+        wait("the seal's end", &|| !db.in_flight().0);
+        assert!(
+            db.seals_wedged(),
+            "the seal named its envelope over a failed fsync it never heard of"
+        );
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -68465,5 +68804,277 @@ mod wal_frames {
         assert_eq!(replayed(&path, ends[1].0).unwrap().len(), 1);
         assert_eq!(w.pending.as_ptr(), at, "the buffer never reallocated");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod one_file_marks {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    fn wait(what: &str, f: impl Fn() -> bool) {
+        let t = std::time::Instant::now();
+        while !f() {
+            assert!(
+                t.elapsed() < std::time::Duration::from_secs(60),
+                "{what}: never"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    fn key(k: u32) -> Vec<u8> {
+        format!("key-{k:06}").into_bytes()
+    }
+
+    /// A merge's output parked inside its sync, the sync of the data file
+    /// through the output's own description, opened when the output was
+    /// made (`One::hook_mid_sync`).
+    struct Parked {
+        go: Arc<AtomicBool>,
+        one: Arc<onefile::One>,
+    }
+
+    impl Parked {
+        fn release(&self) {
+            self.go.store(true, AtomicOrdering::Release);
+        }
+    }
+
+    impl Drop for Parked {
+        fn drop(&mut self) {
+            self.release();
+            self.one.hook_mid_sync(None);
+        }
+    }
+
+    /// A store kept in one file of one partition over 400,000 keys and two
+    /// pieces over keys it holds, whose merge is parked in the first sync of
+    /// its output; `before` runs with the merge held at its start, and
+    /// nothing else syncing a file of the store's own until it returns.
+    fn merge_parked(
+        tag: &str,
+        before: impl FnOnce(&mut Db),
+    ) -> (Db, PathBuf, Options, Parked, BTreeMap<Vec<u8>, Vec<u8>>) {
+        let d =
+            std::env::temp_dir().join(format!("supdb-next-one-marks-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let opts = Options {
+            one_file: true,
+            seal_bytes: 1 << 20,
+            partition_bytes: Some(64 << 20),
+            l0_trigger: 2,
+            ..Options::default()
+        };
+        let mut model = BTreeMap::new();
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        assert!(
+            db.one_counts().is_some(),
+            "{tag}: premise: the store is kept in one file"
+        );
+        for k in 0..400_000 {
+            db.append(&key(k), b"p");
+            model.insert(key(k), b"p".to_vec());
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        assert_eq!(db.levels(), (1, 0), "{tag}: one partition over every key");
+        db.hold_merge_start(true);
+        for base in [1000u32, 2000] {
+            for i in 0..10 {
+                db.append(&key(base + i), b"a");
+                model.insert(key(base + i), b"a".to_vec());
+            }
+            db.commit().unwrap();
+            db.seal().unwrap();
+            wait("the seal's landing", || !db.in_flight().0);
+        }
+        wait("the merge's start", || db.in_flight().1);
+        before(&mut db);
+        let one = vault::one_under(&d).expect("the store's table");
+        let armed = Arc::new(AtomicBool::new(true));
+        let parked = Arc::new(AtomicBool::new(false));
+        let go = Arc::new(AtomicBool::new(false));
+        {
+            let (armed, parked, go) = (armed.clone(), parked.clone(), go.clone());
+            one.hook_mid_sync(Some(Arc::new(move || {
+                if armed.swap(false, AtomicOrdering::AcqRel) {
+                    parked.store(true, AtomicOrdering::Release);
+                    while !go.load(AtomicOrdering::Acquire) {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+            })));
+        }
+        let p = Parked { go, one };
+        db.hold_merge_start(false);
+        wait("the merge's output at its sync", || {
+            parked.load(AtomicOrdering::Acquire)
+        });
+        (db, d, opts, p, model)
+    }
+
+    /// Every key of `model` read back, by point read.
+    fn reads(db: &Db, model: &BTreeMap<Vec<u8>, Vec<u8>>, what: &str) {
+        for (k, v) in model {
+            let mut got = Vec::new();
+            db.read_all(k, |x: &[u8]| got.push(x.to_vec())).unwrap();
+            assert_eq!(
+                got.last(),
+                Some(v),
+                "{what}: {}",
+                String::from_utf8_lossy(k)
+            );
+        }
+    }
+
+    /// The store reopened as a kill leaves it, read whole, and a seal made
+    /// and landed there: a description opened after the marks made before
+    /// it hears none of them (`onefile::ExtFile`'s `heard`, read at its
+    /// open).
+    fn reopened(
+        db: Db,
+        d: &Path,
+        opts: &Options,
+        model: &mut BTreeMap<Vec<u8>, Vec<u8>>,
+        tag: &str,
+    ) {
+        drop(db);
+        let mut db = Db::open(d, opts.clone()).expect("the store opens");
+        reads(&db, model, &format!("{tag}: reopened"));
+        for i in 0..10 {
+            db.append(&key(4000 + i), b"d");
+            model.insert(key(4000 + i), b"d".to_vec());
+        }
+        db.commit().unwrap();
+        db.flush().unwrap_or_else(|e| {
+            panic!("{tag}: a seal after the reopen heard a mark made before: {e}")
+        });
+        db.settle().unwrap();
+        reads(&db, model, &format!("{tag}: after a seal past the reopen"));
+        drop(db);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A seal whose sync of the data file fails while a merge's output,
+    /// its description opened before the failure, is inside its own sync:
+    /// the kernel reports the error to every description of the file open
+    /// when it recorded it, and so the merge's sync fails too. The failed
+    /// seal stops the queue, which holds the finished merge, landed or not,
+    /// for good (`seal_between_phases`, `join_merge` never reached): the
+    /// first commit answers the seal's failure, the sync answers `Ok` over
+    /// the log that holds the failed seal's commits, every flush and settle
+    /// answers the stop, and the store a kill leaves reopens whole, naming
+    /// neither the failed seal's segment nor the merge's output.
+    #[test]
+    fn a_merge_beside_a_seal_whose_data_file_sync_failed_hears_it_at_its_own() {
+        let mut third = BTreeMap::new();
+        let (mut db, d, opts, p, mut model) = merge_parked("seal", |db| {
+            db.hold_seal_durable(true);
+            let segs = db.segments();
+            for i in 0..10 {
+                db.append(&key(3000 + i), b"c");
+                third.insert(key(3000 + i), b"c".to_vec());
+            }
+            db.commit().unwrap();
+            db.seal().unwrap();
+            wait("the third seal's freeze", || db.segments() > segs);
+        });
+        model.extend(third);
+        let heard = p.one.heard();
+        db.fail_next_one_sync(true);
+        db.hold_seal_durable(false);
+        wait("the queue's stop", || db.seals_wedged());
+        assert!(
+            !db.one_sync_fault_pending(),
+            "premise: the seal's sync took the failure, the merge parked in its own"
+        );
+        assert_eq!(
+            p.one.heard(),
+            heard,
+            "premise: nothing heard before the merge's sync goes on"
+        );
+        p.release();
+        wait("the merge's sync hearing of the seal's failure", || {
+            p.one.heard() > heard
+        });
+        assert_eq!(
+            db.levels(),
+            (1, 3),
+            "the failed seal's piece is published and named by no manifest"
+        );
+        let e = db
+            .commit()
+            .expect_err("the first commit answers the seal's failure");
+        assert!(
+            e.to_string().contains("the data file's fdatasync failed"),
+            "the seal's failure: {e}"
+        );
+        db.commit().expect("the failure answered once by a commit");
+        db.sync()
+            .expect("the sync answers Ok over the log, which holds the failed seal's commits");
+        for (what, r) in [("a flush", db.flush()), ("a settle", db.settle())] {
+            let e = r.expect_err(what);
+            assert!(
+                e.to_string().contains("no seal lands")
+                    && e.to_string().contains("fdatasync failed"),
+                "{what} answers the stopped queue: {e}"
+            );
+        }
+        reads(&db, &model, "after the failure");
+        drop(p);
+        reopened(db, &d, &opts, &mut model, "seal");
+    }
+
+    /// A sync of the data file through another description that fails --
+    /// the table's own, which syncs the files that rode -- while a merge's
+    /// output, its description opened before, is inside its own sync: the
+    /// error is the data file's and may be any of its pages, the merge's
+    /// among them, so the merge's sync fails too and its outputs are named
+    /// by no manifest. Nothing stopped: the first commit answers the
+    /// merge's failure, and the store goes on, a merge landing at the next
+    /// settle and the store a kill leaves reopening whole.
+    #[test]
+    fn a_merge_hears_a_failed_sync_of_the_data_file_through_another_description() {
+        let (mut db, d, opts, p, mut model) = merge_parked("other", |_| {});
+        let one = vault::one_under(&d).expect("the store's table");
+        let heard = p.one.heard();
+        one.fail_next_sync(false);
+        one.sync().expect_err("premise: the table's sync failed");
+        assert_eq!(
+            p.one.heard(),
+            heard,
+            "premise: nothing heard before the merge's sync goes on"
+        );
+        p.release();
+        wait("the merge's end", || !db.in_flight().1);
+        assert!(
+            p.one.heard() > heard,
+            "the merge's sync heard the table's failure"
+        );
+        assert!(!db.seals_wedged(), "a merge's failure stops no seal");
+        let e = db
+            .commit()
+            .expect_err("the first commit answers the merge's failure");
+        assert!(
+            e.to_string().contains("compact finish"),
+            "the merge's failure: {e}"
+        );
+        assert_eq!(
+            db.levels(),
+            (1, 2),
+            "the merge's inputs stand, its outputs named by none"
+        );
+        db.commit().expect("the failure answered once by a commit");
+        db.sync().expect("a sync after it");
+        db.flush().expect("a flush after it");
+        db.settle().expect("a settle after it");
+        assert_eq!(db.levels(), (1, 0), "a merge lands after the failed one");
+        reads(&db, &model, "after the failure");
+        drop(p);
+        reopened(db, &d, &opts, &mut model, "other");
     }
 }

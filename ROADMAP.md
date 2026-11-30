@@ -90,14 +90,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   returns the memos' memory and is off, since the hot-raw policy's room is
   drawn from memory the slab moves. Done when the room is drawn from
   something else and the slab is priced again at both ten-million bounds.
-- [ ] **What `sync` answers after a seal fails.** A seal that fails at any
-  step stops the seal queue for the open's life (`Shared::seal_wedged`).
-  `flush` and `settle` answer it; `sync`, whose promise is in the log,
-  answers nothing of it until a write is dropped for want of room in the
-  frozen tables, so a caller that syncs and never flushes learns of it from
-  one commit. Every `sync` answering it, with commits still `Ok`, is the
-  other contract. Done when one is chosen, stated on `Db::sync`, and tested
-  at each step a seal can fail.
 - [ ] **A store under a cipher under a bound.** Its close and a read's
   settle, which killed it at five million keys under 640 MiB, hold nothing
   of the cache: twelve lag sweeps of twelve passed at `471ec44`, at worst
