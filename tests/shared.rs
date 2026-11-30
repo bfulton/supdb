@@ -1834,6 +1834,109 @@ fn a_handle_writes_only_where_the_store_shares_its_table() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A handle that wrote the shared table and then holds a snapshot keeps no
+/// freeze waiting: the writer's flush returns while the snapshot is held.
+#[test]
+fn a_snapshot_held_by_a_handle_that_wrote_keeps_no_freeze_waiting() {
+    let d = scratch("wrote-then-snapshot");
+    let mut db = Db::create(&d, options(256 << 10)).unwrap();
+    let r = db.reader().unwrap();
+    r.put(b"k", b"v").unwrap();
+    r.snapshot();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            db.put(b"w", b"x");
+            let flushed = db.flush();
+            let _ = tx.send(flushed.is_ok());
+        });
+        let answered = rx.recv_timeout(std::time::Duration::from_secs(20));
+        // Let the writer go whatever it was doing, so the scope ends.
+        r.release();
+        assert_eq!(
+            answered,
+            Ok(true),
+            "the writer's flush beside a snapshot held by a handle that wrote"
+        );
+    });
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Handles that take a snapshot and let it go between their writes lose no
+/// write to a freeze that passed over their snapshots' pins: two threads
+/// each put keys of their own, a snapshot held and released before every
+/// put, while a third commits without rest, under a table small enough to
+/// freeze many times; every put that answered reads back.
+#[test]
+fn writes_between_snapshots_are_lost_to_no_freeze_that_passed_them() {
+    const EACH: usize = 40_000;
+    // A hundred bytes a value, so that the table fills a dozen times.
+    let wide = |t: usize, i: usize| format!("{t}-{i}-{:f<92}", "").into_bytes();
+    let _w = Watchdog::arm("the snapshots' writers waited a minute: a freeze never let go");
+    let d = scratch("snapshots-between-writes");
+    let db = Db::create(&d, options(64 << 10)).unwrap();
+    let handles: Vec<supdb::Reader> = (0..2).map(|_| db.reader().unwrap()).collect();
+    let seals0 = db.seal_waits().joins;
+    let db = Arc::new(Mutex::new(db));
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let freezer = {
+            let (db, stop) = (&db, &stop);
+            s.spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    db.lock().unwrap().commit().unwrap();
+                }
+            })
+        };
+        let writers: Vec<_> = handles
+            .into_iter()
+            .enumerate()
+            .map(|(t, r)| {
+                let db = &db;
+                s.spawn(move || {
+                    for i in 0..EACH {
+                        r.snapshot();
+                        if i % 7 == 0 {
+                            std::thread::yield_now();
+                        }
+                        r.release();
+                        let (k, v) = (own_key(t, i), wide(t, i));
+                        write(db, || r.put(&k, &v));
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        freezer.join().unwrap();
+    });
+    let mut db = Arc::into_inner(db).unwrap().into_inner().unwrap();
+    db.flush().unwrap();
+    // The freezes' seals land on the segment work's thread: counted once
+    // they have (the threads' test above).
+    db.settle().unwrap();
+    assert!(
+        db.seal_waits().joins >= seals0 + 30,
+        "the premise: the table froze {} times beside the writes, too few",
+        db.seal_waits().joins - seals0
+    );
+    for t in 0..2 {
+        for i in 0..EACH {
+            assert_eq!(
+                values(&db, &own_key(t, i)),
+                vec![wide(t, i)],
+                "thread {t}, key {i}"
+            );
+        }
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A store whose log holds committed frames no seal covered, written by
 /// the one writer, reopened with every table shared: the replay lays the
 /// frames into the open's table, and each key reads back its value.

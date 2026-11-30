@@ -24467,8 +24467,19 @@ struct ZGate(std::sync::atomic::AtomicU8);
 /// alone, a plain load and store, on a line of its own, and summed under
 /// the writers' list's lock where the store asks whether a handle has
 /// written (`Shared::handle_writes`).
+///
+/// Beside the count, whether the slot's pin is a snapshot's, taken outside
+/// any operation of its handle. A freeze waits out the handles that have
+/// written the shared table by their pins (`Db::wait_shared_writers_out`),
+/// and a snapshot's pin stands for as long as it is held while its handle
+/// writes nothing (`Reader::may_write_shared`), so the freeze reads this in
+/// place of such a pin: a flush waited for as long as a handle that had
+/// written held a snapshot. Set after the pin and cleared before the unpin,
+/// sequentially consistent on both sides, so a write the handle makes
+/// after its release pins after the freeze closed the table, and reads it
+/// closed. Here and not in the slot, whose four lines are full.
 #[repr(align(128))]
-struct WriteCount(AtomicU64);
+struct WriteCount(AtomicU64, std::sync::atomic::AtomicBool);
 
 impl ZGate {
     fn new(zpages: ZPages) -> ZGate {
@@ -27334,6 +27345,11 @@ impl Drop for Reader {
                     .live_handles
                     .fetch_sub(1, AtomicOrdering::Release);
             }
+            // A handle dropped with its snapshot held: the slot's next
+            // handle holds none.
+            self.shared.write_counts[slot]
+                .1
+                .store(false, AtomicOrdering::SeqCst);
             self.shared.readers.release(slot);
         }
     }
@@ -30022,6 +30038,15 @@ impl Reader {
         self.len_bound.set(len);
         self.wm.set(wm);
         self.isolation.set(Isolation::Snapshot);
+        // As a freeze of a shared table is to see it (`WriteCount`): a pin
+        // of no write. Not for a snapshot taken inside an operation of
+        // this handle's, a write's callback among them, whose pin is that
+        // operation's too.
+        if self.depth.get() == 0 {
+            self.shared.write_counts[slot]
+                .1
+                .store(true, AtomicOrdering::SeqCst);
+        }
         // As the store's cache of plaintext is to see it (`Slot::page`):
         // holding nothing of any file until its next read. Not for a
         // snapshot taken inside a read, which is lent what that read is.
@@ -30070,6 +30095,10 @@ impl Reader {
             // The count the idle took back, for the unpin to take.
             pager::debug_pinned(true);
         }
+        // Before the unpin: from here the slot's pin is an operation's.
+        self.shared.write_counts[slot]
+            .1
+            .store(false, AtomicOrdering::SeqCst);
         self.shared.readers.unpin(slot);
         // After the unpin: the slot's pin says it all again.
         if snap {
@@ -42155,7 +42184,7 @@ impl Db {
             shared_cap: AtomicUsize::new(opts.shared_cap(opts.seal_bytes)),
             writer_slots: std::sync::Mutex::new(Vec::new()),
             write_counts: (0..ENGINE_SLOTS + READER_SLOTS)
-                .map(|_| WriteCount(AtomicU64::new(0)))
+                .map(|_| WriteCount(AtomicU64::new(0), std::sync::atomic::AtomicBool::new(false)))
                 .collect(),
             writes_departed: AtomicU64::new(0),
             writer_pin: AtomicUsize::new(usize::MAX),
@@ -43574,7 +43603,7 @@ impl Db {
             shared_cap: AtomicUsize::new(opts.shared_cap(opts.seal_bytes)),
             writer_slots: std::sync::Mutex::new(Vec::new()),
             write_counts: (0..ENGINE_SLOTS + READER_SLOTS)
-                .map(|_| WriteCount(AtomicU64::new(0)))
+                .map(|_| WriteCount(AtomicU64::new(0), std::sync::atomic::AtomicBool::new(false)))
                 .collect(),
             writes_departed: AtomicU64::new(0),
             writer_pin: AtomicUsize::new(usize::MAX),
@@ -47815,7 +47844,10 @@ impl Db {
             // other writers queued on.
             loop {
                 let e = rd.slots[slot].epoch.load(AtomicOrdering::SeqCst);
-                if e == 0 || e >= tag {
+                // A snapshot's pin stays below the epoch for as long as it
+                // is held, and writes nothing (`WriteCount`).
+                let snap = &self.shared.write_counts[slot].1;
+                if e == 0 || e >= tag || snap.load(AtomicOrdering::SeqCst) {
                     break;
                 }
                 spins += 1;
