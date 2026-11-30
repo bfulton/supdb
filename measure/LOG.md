@@ -111,3 +111,33 @@ and copied here under `measure/rows/` at the same relative path.
   `-D`, `-F` at 10,000 (1.75x, 2.38x, 1.32x, 1.77x); `ycsbs-A` at 30,000
   (1.84x); `ycsbs-A`, `-B`, `-C`, `-D` at 100,000 (2.14x, 2.27x, 1.98x,
   2.31x); `ycsbs-D` at 300,000 (1.19x). No rate cell of LMDB's or RocksDB's.
+
+## 3. Encrypted roster, quick row
+
+- Build: `sh scripts/deps.sh openssl` (`all deps ready: openssl`), then
+  `cd bench && cargo build --release --no-default-features --features enc --target-dir target-enc --bin bench`
+  (cargo reported 7m 31s); stamp `87b88c05…`, clean.
+- Command: `cd /home/user/m87/bench && TMPDIR=/home/user/base/tmp/enc-quick ./target-enc/release/bench run --scale quick --arms enc --out /home/user/base/rows-enc`
+- Start 2026-11-30T15:11:25Z, row written by 15:42:22Z (31 minutes), exit 0. No kill.
+  One `read-cold` pass took its second attempt; none refused. The commit and
+  push of section 2 were made in this run's first four seconds.
+- Row: `measure/rows-enc/quick/20261130T151125Z-87b88c0.json` (12 arms, to 300,000 keys, 5 reps).
+- The row has no gate (it is no part of the standing series). Read:
+  `python3 scripts/encrow.py <row>` → `measure/logs/encrow.txt`:
+  - supdb-cipher against lmdb3-enc: ahead 123, behind 17, unresolved 8
+  - supdb-cipher against rocksdb-tuned-enc: ahead 116, behind 9, unresolved 23
+  - supdb-ingestcipher against lmdb3-nosync-enc: ahead 123, behind 17, unresolved 16
+  - supdb-ingestcipher against rocksdb-tuned-nosync-enc: ahead 127, behind 9, unresolved 20
+  - supdb-cipher against supdb: ahead 1, behind 42, unresolved 105;
+    supdb-ingestcipher against supdb-ingest: ahead 2, behind 46, unresolved 108
+- (a) where the encrypted comparators lead (the reader's BEHIND cells):
+  bytes on disk and device bytes a byte stored at every rung (0.40-0.54x),
+  the recovery opens against LMDB at every rung, and four load rates:
+  `supdb-cipher` at 10,000 against lmdb3-enc (0.72x) and at 300,000
+  against rocksdb-tuned-enc (0.72x); `supdb-ingestcipher` at 100,000
+  against lmdb3-nosync-enc (0.67x) and at 30,000 against
+  rocksdb-tuned-nosync-enc (0.77x).
+- C0's encrypted row is of the 2.10GHz class
+  (`release-measure:measure/rows-enc/quick/20261127T234108Z-b3a043d.json`),
+  so no cell is compared with it. Its reading, for the record and not as a
+  verdict: 111/17/16, 114/9/21, 118/19/15, 119/8/25, 0/43/101, 2/35/115.
