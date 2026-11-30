@@ -1125,6 +1125,57 @@ fn a_handle_that_asked_and_went_shares_nothing() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A write refused for its size (`write_fits`) is refused before the
+/// handle's count of the writes it asks (`Reader::may_write_shared`): it is
+/// no write the table could take, so it neither asks the one writer's
+/// table for a shared one nor holds a shared table against the scans --
+/// through `put`, `put_if` and `rmw` alike, each an error.
+#[test]
+fn a_write_refused_for_its_size_is_no_write_the_handle_asked() {
+    let _w = Watchdog::arm("the oversized write's test waited a minute");
+    let (d, mut db, mut model) = loaded("oversized", options());
+    let long = vec![b'k'; supdb::MAX_KEY_LEN + 1];
+    let r = db.reader().unwrap();
+    let refused = |r: &supdb::Reader| {
+        assert!(r.put(&long, b"v").is_err(), "an oversized put took");
+        assert!(
+            r.put_if(&long, None, b"v").is_err(),
+            "an oversized put_if took"
+        );
+        assert!(
+            r.rmw(&long, b"v", |_| {}).is_err(),
+            "an oversized read-modify-write took"
+        );
+    };
+    refused(&r);
+    db.commit().unwrap();
+    assert!(
+        !db.live_shared() && db.share_counts() == [0, 0, 0],
+        "a write refused for its size asked for a shared table"
+    );
+    // Over a shared table the handle wrote once: refused writes between
+    // every two scans hold it no more than none would.
+    let (k, v) = (key(1), b"once".to_vec());
+    write(&mut db, || r.put(&k, &v));
+    model.insert(k, v);
+    assert!(db.live_shared());
+    let s = db.reader().unwrap();
+    let mut scans = 0;
+    while s.share_idle_counts()[0] == 0 {
+        assert!(
+            scans < 50,
+            "refused writes held the table against the scans"
+        );
+        s.scan(&key(0), 50, kv(&mut |_, _| {})).unwrap();
+        refused(&r);
+        scans += 1;
+    }
+    hold(&db, &model, "after the refused writes");
+    drop((r, s));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The rent of the shared form is the writer's own work with no handle
 /// writing: its writes into the table and the entries its scans ask for,
 /// counted from the first commit to find no handle, and started over by a
