@@ -233,10 +233,22 @@ request at the end, into main, is still Bright's to open and merge.
   ahead of it, at `07dec03b`: four copies of the checked `zpages` binary at
   once, a `TMPDIR` each, three rounds, 12 of 12 green beside a fuzz run,
   which was the roadmap's item on those tests' waits; the item is out.
-  Never run, and the scripts go with `release/`: hunt 1's loops beside two
-  and four busy loops, and the `test` group whole under hunt 2's premise
-  modes (`HUNT_OUT=DIR sh release/findings/flake-hunt-2/premise.sh drop
-  TAG`, then `mem`, then `DROP_SYNC=1 ... drop`).
+  The same under `SUPDB_TEST_STRIDE=1` and under `SUPDB_TEST_ONEFILE=1`:
+  12 of 12 each. Hunt 2's premise modes, the `test` group whole at
+  `8aa5d0f2` (`HUNT_OUT=DIR sh release/findings/flake-hunt-2/premise.sh
+  MODE TAG`): `drop` green (120 drops); `mem` green at 3 GiB, which the
+  group never reached, and at `MEM_BYTES=1073741824`, which it did (151,808
+  reclaims, no kill); `DROP_SYNC=1 ... drop` red by two `zpages` tests that
+  read the kernel's page cache, one by its witness's words, as designed,
+  and one by a bare check, which asks the witness now (its row in
+  `release/findings/flakes.md`). The same drops every second, three runs of
+  the group at `30237b0d`, found four more `zpages` tests of the kind; every
+  test of that file has a witness from its scratch directory now, and a
+  failure with the cache dropped under it says so (`aef7ee6e`,
+  `tests/common` `witness_here`; the row after). A gate is not run beside
+  a cost count or anything else that drops the page cache. Never run, and
+  the scripts go with `release/`: hunt 1's loops beside two and four busy
+  loops.
 - Phase 5: a scan of 2026-11-30 for a backticked name that is nowhere in
   the tree, over `README.md`, `ROADMAP.md`, both `CLAUDE.md`,
   `bench/DESIGN.md`, `docs/engine.md` and `web/README.md`: no

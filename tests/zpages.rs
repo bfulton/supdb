@@ -34,12 +34,16 @@ mod common;
 use common::cached_pages;
 #[cfg(target_os = "linux")]
 use common::zpg_mappings;
+#[cfg(target_os = "linux")]
+use common::Witness;
 use common::{kv, vf};
 
 fn scratch(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("supdb-next-zpages-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
+    #[cfg(target_os = "linux")]
+    common::witness_here(name);
     d
 }
 
@@ -6033,11 +6037,16 @@ fn a_filter_of_another_layout_cannot_attach_and_never_answers_absent() {
 /// sampled pages -- are a small share of it, and the attach is held to
 /// that share: with the mapping advised random only after the sample,
 /// each of those reads pulled a readahead window in around it, half of
-/// this file and most of a small one.
+/// this file and most of a small one. Every check here that the cache kept
+/// a page is read beside the witness (`Witness`): with the page cache
+/// dropped from outside after a `sync`, every three seconds through the
+/// `test` group, the first of them failed as if the warm had read a file
+/// just built.
 #[cfg(target_os = "linux")]
 #[test]
 fn an_attached_form_file_is_warmed_once_per_process_unless_the_warm_is_off() {
     use std::os::unix::io::AsRawFd;
+    let witness = Witness::new("warm");
     let evict = |p: &Path| {
         let f = std::fs::File::open(p).unwrap();
         f.sync_all().unwrap();
@@ -6065,6 +6074,7 @@ fn an_attached_form_file_is_warmed_once_per_process_unless_the_warm_is_off() {
         "{c:?}"
     );
     // Just built: resident, and the warm after its attach skipped it.
+    witness.holds("the warm of the file just built");
     assert!(
         c.warm_skipped >= c.file_bytes * 3 / 4,
         "found resident: {c:?}"
@@ -6111,12 +6121,15 @@ fn an_attached_form_file_is_warmed_once_per_process_unless_the_warm_is_off() {
             (1, 0),
             "background {background}: {c:?}"
         );
+        // The pages the attach read, still there when the warm looked.
+        witness.holds("the warm of the pages the attach left cold");
         assert_eq!(
             c.warm_bytes,
             ((all - res) * page) as u64,
             "every page the attach left cold, and no other: {c:?}"
         );
         let (res, all) = resident(&file);
+        witness.holds("the file after its warm");
         assert_eq!(res, all, "resident after the warm");
         check(&db, &model, &keys[..300], "after the warm");
         assert_eq!(db.zpage_counts().reads, 300);
@@ -6141,11 +6154,9 @@ fn an_attached_form_file_is_warmed_once_per_process_unless_the_warm_is_off() {
         db.zpages_settle().unwrap();
         let c = db.zpage_counts();
         assert_eq!((c.form_files, c.warms, c.warm_bytes), (1, 0, 0), "{c:?}");
-        assert_eq!(
-            resident(&file),
-            before,
-            "nothing read ahead with the warm off"
-        );
+        let after = resident(&file);
+        witness.holds("the file with the warm off");
+        assert_eq!(after, before, "nothing read ahead with the warm off");
         check(&db, &model, &keys[..300], "cold");
         assert_eq!(db.zpage_counts().reads, 300);
         db.close().unwrap();
@@ -10119,63 +10130,31 @@ fn builds_ahead_at_landing_read_the_records_residency_and_not_the_directorys() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The premise of a test that reads what the kernel keeps in the page
-/// cache: nothing outside it drops or reclaims the cache while it runs.
-/// A drop between a build and the residency read fails a "kept cached"
-/// check and passes a "dropped" check that then tests nothing; the cost
-/// count drops the whole cache between its runs, and a test beside it read
-/// records the builds had left cached as gone. The witness is a file of the
-/// test's own, written, synced and read whole into the cache at the
-/// fixture, so its pages are clean, as the records are: a drop or a reclaim
-/// from outside takes them, and `holds`, called beside each read of the
-/// cache, then fails the test by its premise rather than by the check.
+/// The hook that names the premise (`common::witness_here`), held to firing: a
+/// failure on a thread whose witness's pages were put out of the cache is
+/// named, and one on a thread whose witness is whole is not.
 #[cfg(target_os = "linux")]
-struct Witness {
-    path: PathBuf,
-    pages: usize,
-}
-
-#[cfg(target_os = "linux")]
-impl Witness {
-    fn new(name: &str) -> Witness {
-        use std::io::{Read, Write};
-        let pages = 64usize;
-        let path =
-            std::env::temp_dir().join(format!("supdb-next-witness-{name}-{}", std::process::id()));
-        let mut f = std::fs::File::create(&path).unwrap();
-        let bytes: Vec<u8> = (0..pages * 4096).map(|i| (i % 251) as u8).collect();
-        f.write_all(&bytes).unwrap();
-        f.sync_all().unwrap();
-        drop(f);
-        let mut back = Vec::new();
-        std::fs::File::open(&path)
-            .unwrap()
-            .read_to_end(&mut back)
-            .unwrap();
-        assert_eq!(back, bytes);
-        let w = Witness { path, pages };
-        w.holds("the witness read in at the fixture");
-        w
-    }
-
-    /// The witness's pages all still in the page cache, by the kernel's
-    /// count: else the page cache was dropped or reclaimed from outside
-    /// since the fixture, and the test's reading of it proves nothing.
-    fn holds(&self, what: &str) {
-        let n = cached_pages(&self.path, 0, self.pages * 4096);
+#[test]
+fn a_failure_with_its_witness_gone_names_the_premise() {
+    for gone in [true, false] {
+        let dir = scratch(&format!("witness-hook-{gone}"));
+        let named = common::with_witness_here(|w| {
+            if gone {
+                w.evict();
+                assert_eq!(w.cached_quietly(), Some(0), "the witness put out");
+            } else {
+                w.holds("the witness of the arm that keeps it");
+            }
+            w.named.clone()
+        });
+        let failed = std::panic::catch_unwind(|| panic!("a failure this test makes"));
+        assert!(failed.is_err());
         assert_eq!(
-            n, self.pages,
-            "{what}: the premise, that nothing outside the test drops the page cache while it runs, \
-             does not hold: {n} of the witness's {} pages are cached",
-            self.pages
+            named.load(std::sync::atomic::Ordering::Relaxed),
+            gone,
+            "gone {gone}: the premise named where the witness was gone, and only there"
         );
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for Witness {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -7050,6 +7050,9 @@ fn the_store_is_short_of_memory_while_its_raw_form_exceeds_the_budget() {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_wal_drops_its_synced_frames_from_the_page_cache() {
+    // A check below is that the page cache kept a page: a failure with the
+    // cache dropped from outside says so (`common::witness_here`).
+    common::witness_here("wal-drops");
     // The drop's stride (`WAL_DROP_BYTES`).
     let stride = 1usize << 20;
     {
