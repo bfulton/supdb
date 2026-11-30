@@ -98,7 +98,8 @@ Rounds run on the merged tree (`release/tools/round.sh`):
 | b24 | a trial merge of the wal-format session's `5fd3366a` (the plain write as slices, no laid copy) onto `8aa5d0f2`, then onto `1ed63f76` | stopped twice, never whole: the coordination head moved under it (my test commits, then #49) | `5fd3366a` against `8aa5d0f2`: red by the pages' own names and no other, as the session reported: `Wal::put_out` +2.69 on `work`, +7.06 on `land`, +2.73 on `merge`; on `merge` the replay's copy (`memcpy` +16.4), `wal_pages_durable` +2.89, `Wal::replay_frames` +1.00, `wal_unlay` +0.92; reads and scans level | not run |
 | b25 | `4774afcd`: the owner's squash of pull request #49, "Thirteen roadmap items closed" (the parallel branch `claude/jolly-maxwell-g6h8hh`, 205 commits at `refs/pull/49/head`, +14,401/-1,442), onto `1ed63f76` | `lists` green; the three test files both sides had edited hold the three checks; the gate stopped at 17 test binaries green, none red, for the round after | not counted alone | not run |
 | b27 | the tree of pull request #50's merge, `8fd28f27`: `677450a6` (the plan of a read of a key with no value) with the wal-format session's `04c07fae`, which holds #49 by merge | **all green** | against `1ed63f76`, the head before #49 and the pages: red by name. The pages' names as in b24. #49's: `Reader::scan` +7 a scan (+11 under shared tables), `scan_z` +37 and `scan_long_z` +55 a scan; `work` +24 an op (`Reader::scan` +9.9, `Reader::emit_unsealed` +7.1, the memtable's chain accessors +2.9); `merge` +45 an op (`block::crc32_x4` in for the open's verification, `compact_run` +21, `MemTable::chunk_prev` +13); `land` +4.3, `seal` +2.0; point reads level; the shared updates 10 to 13 an op lower, the overwrite counted under `Reader::put`. Each to be read by instruction in the reading against the freeze | **green, both** |
-| b28 | `b8c754e4`: pull request #50 merged (`1c46db23`, tree `8fd28f27`, the tree of b27) and the four fixes from the audits of #49 | running when this was written (`SP/b28/gate`) | not counted | running |
+| b28 | `b8c754e4`: pull request #50 merged (`1c46db23`, tree `8fd28f27`, the tree of b27) and the four fixes from the audits of #49 | **all green** | not counted | **green, both** |
+| b29 | `8b86fa62`: b28's head, the record of the day, and the directory sync that fails beside a seal in flight | **all green** | not counted: to be read whole against the freeze | **green, both** |
 
 ## The coordinator's scratch, and what replaces it
 
@@ -329,20 +330,18 @@ listed after.
   what the read of a key with no value touches (`677450a6`); a freeze
   that waited on a snapshot held by a handle that had written, which is at
   the freeze commit too (`9d62542d`); `Db::put_if` answering `Ok` on a
-  store that keeps a failure (`079523c0`); the block pools' list growing a
-  word an open (`b8c754e4`); two docs (`729b7990`). In hand, not yet
-  pushed when this was written: a directory fsync that fails at a
-  promotion or the spare's look while a seal's names stand unsynced is
-  kept for that seal (reproduced with `hold_readable_landing` and
-  `fail_next_spare_sync`: the flush after answered `Ok`). Left, low:
-  `scan_page` over a partition that holds a record with no value under a
-  slot that says clean; a record with no value and no tombstone flag
-  promoted (a `debug_assert` alone); a test hold `Db::crash` does not
-  know; comments. And one flake of #49's, met once by the wal-format
-  session in `bench`: `tests/resume.rs`
+  store that keeps a failure (`079523c0`); two docs (`729b7990`); the
+  block pools' list growing a word an open (`b8c754e4`); a directory fsync
+  that fails at a promotion or the spare's look while a seal is in
+  flight, kept for that seal (`8b86fa62`). The rest, low, is two roadmap
+  items (`5bc73e3f`). One flake of #49's is open: `bench/tests/resume.rs`
   `a_rep_cut_between_arms_is_taken_again_whole_unless_passes_are_kept`,
-  the cold cell's own check ("the cold reads were slower than the
-  unchurned rounds beside them in 14 of 32").
+  met once by the wal-format session in `bench`, by the cold cell's own
+  check ("the cold reads were slower than the unchurned rounds beside them
+  in 14 of 32"). Being counted when this was written: the resume tests
+  whole, in parallel and one at a time. The guess to test is that the
+  suite's own tests, each running bench processes, disturb one another's
+  cold cell, which reads caches every process shares.
 - **One session from here** (Bright, 2026-11-30), once the wal-format
   session is archived, but for the measurement, which gets a session and a
   machine of its own from the last code commit.
