@@ -92,3 +92,22 @@ and copied here under `measure/rows/` at the same relative path.
     two threads at 300,000 1.17x): nothing that holds across arms.
   - Stepped and not compared: 712 cells of the mixes, 60 of the load's
     device bytes; `read-cold` is new (60 cells).
+
+## 2. Quick row, ids
+
+- Command: `cd /home/user/m87 && TMPDIR=/home/user/base/tmp/quick-ids KEYS=ids sh scripts/check.sh quick`
+- Start 2026-11-30T14:43:05Z, group ended 15:11:09Z (28 minutes), exit 0,
+  verdict line `all checks passed: quick`. No kill. One `read-cold` pass
+  took its second attempt; none refused.
+- Row: `measure/rows/quick/20261130T144306Z-87b88c0.json` (15 arms, to 300,000 keys, 5 reps).
+- Gate (`measure/logs/quick-ids-gate.txt`): class `.../hypervisor/kids`, 0 prior rows:
+  `no band yet: fewer than 3 prior rows for every quantity (2288 quantities)`;
+  `ok: nothing worse than the window (0 flagged)`.
+- C0 has no quick row of ids on any class, so there is no (b) or (c).
+- (a) comparators ahead, every rep apart, 60 cells (`measure/cmp/quick-ids.txt`):
+  the same 48 as the numbered row (bytes on disk, device bytes, the
+  recovery opens, both groups, every rung), and FASTER over the held arm
+  in 12 mixes: `ycsb-B`, `-F` at 10,000 (1.31x, 1.65x); `ycsbs-A`, `-B`,
+  `-D`, `-F` at 10,000 (1.75x, 2.38x, 1.32x, 1.77x); `ycsbs-A` at 30,000
+  (1.84x); `ycsbs-A`, `-B`, `-C`, `-D` at 100,000 (2.14x, 2.27x, 1.98x,
+  2.31x); `ycsbs-D` at 300,000 (1.19x). No rate cell of LMDB's or RocksDB's.
