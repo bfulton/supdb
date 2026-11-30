@@ -9506,12 +9506,26 @@ fn pwritev_loop(
     parts: &[&[u8]],
     mut call: impl FnMut(&[std::io::IoSlice<'_>], u64) -> isize,
 ) -> std::io::Result<()> {
-    let mut iovs: Vec<std::io::IoSlice<'_>> = parts
-        .iter()
-        .filter(|p| !p.is_empty())
-        .map(|p| std::io::IoSlice::new(p))
-        .collect();
-    let mut iov: &mut [std::io::IoSlice<'_>] = &mut iovs[..];
+    // On the stack for the few parts every caller hands it, a vector past
+    // them: the vector's allocation was 133 instructions of the 714 the
+    // log's riding write took.
+    let mut held = [std::io::IoSlice::new(&[]); 4];
+    let mut iovs: Vec<std::io::IoSlice<'_>>;
+    let mut iov: &mut [std::io::IoSlice<'_>] = if parts.len() <= held.len() {
+        let mut n = 0;
+        for p in parts.iter().filter(|p| !p.is_empty()) {
+            held[n] = std::io::IoSlice::new(p);
+            n += 1;
+        }
+        &mut held[..n]
+    } else {
+        iovs = parts
+            .iter()
+            .filter(|p| !p.is_empty())
+            .map(|p| std::io::IoSlice::new(p))
+            .collect();
+        &mut iovs[..]
+    };
     while !iov.is_empty() {
         let n = call(iov, at);
         if n < 0 {

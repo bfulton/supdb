@@ -471,8 +471,10 @@ and the header begun with each page is no longer a mode: every log file a
 store begins is paged, and the header of the page a write begins in is
 raised after the write where what it names has moved (`Wal::raise`).
 
-- **A raised header torn.** The rewrite is sixteen bytes inside the page's
-  first sector, so a power cut leaves that sector as it was (the old
+- **A raised header torn.** The rewrite is the first sixteen bytes of a
+  write from the page's start whose bytes up to the file's old end are the
+  ones already there, so the only sector it changes before the old end is
+  the page's first, and a power cut leaves that sector as it was (the old
   header, naming less, every commit below which was synced), as written
   (the new one, naming the commits synced before the write), or as
   neither (bytes that fail the header's check, which name nothing). The
@@ -483,6 +485,39 @@ raised after the write where what it names has moved (`Wal::raise`).
   sector, and the open opens each with every acknowledged commit. Its
   mutant, a raised header naming what the file was handed rather than
   what a sync covered, refuses in all four runs.
+- **The raise rides the commit's own write.** Where the header names
+  less, the commit's write begins at the page's start: the header, the
+  page's bytes as the log keeps them (`Wal::tail`), and the commit's, one
+  `pwritev` (`Wal::ride`). Priced against the header's second write at
+  `99a42074` (T) with the riding write at `116fb51f` (R), two binaries
+  alternated round by round over two sittings of three rounds, the order
+  reversed in the second, each run
+
+      bench ab --arms supdb,supdb --size 1000000 --passes load,read,mixes --reps 2
+
+  R over T, the median of the rounds, sitting 1 and sitting 2: the ordered
+  load 1.020 and 0.969, the shuffled load 1.033 and 0.978, point reads
+  (the control) 1.017 and 0.984, ycsb-A 1.024 and 0.990, ycsb-B 1.005 and
+  1.066, ycsb-C 0.984 and 0.953, ycsb-D 0.985 and 0.985, ycsb-E 0.994 and
+  1.002, ycsb-F 0.984 and 1.007; device bytes a byte stored 1.000 and
+  1.000, and 40,607 page headers laid a run in both. No cell moves past
+  the control's lean in both sittings. The commit probe
+  (`probe DIR vda V 1 N`, V of 128, 16,384 and 131,072, after each round)
+  reads the device's bytes a commit the same within the spread of its
+  runs (8,430 to 8,724, 36,307 to 36,880, 139,899) and its latencies cross.
+  Under `strace -f -c` at `probe DIR vda 128 1 3000` the riding write
+  makes 3,000 `pwritev`, 11 `pwrite64` and 4 `write`, 3,015 writes, the
+  plain log's count, where the second write makes 6,015; 3,002 fdatasyncs
+  in both. Under callgrind over the same probe, `Wal::put_out` with what it
+  calls is 1,510,016 instructions under T, `Wal::raise`'s 569,558 among
+  them, and 1,652,335 under R, about 47 a commit more, of which keeping
+  the page (`Wal::keep_tail`, the commit's bytes copied) is 93 and the
+  16-byte write's 190 are gone; the program, 36,915,792 and 36,891,234.
+  The slices of a positioned write are held on the stack now
+  (`pwritev_loop`), where their vector's allocation had been 133
+  instructions a riding write. So R lands riding: one write a commit, the
+  header's rewrite inside it, as the cut matrix holds it, since its
+  bytes before the file's old end are the bytes there but the header's.
 - **The open's run pre-pass.** Where runs of ordered ingest stand, the
   open's walk takes each into a piece as it reaches it, before the replay
   that holds the headers to the log's end; so the headers are held first
