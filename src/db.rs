@@ -5120,18 +5120,31 @@ fn wal_keep_tail(
 /// stretch behind it, two a page; the pad's zeros.
 const WAL_SLICES: usize = 8;
 
-/// The slices of a write of the log (`Wal::put_out`), held on the stack up
-/// to `WAL_SLICES` and in a vector past them.
-#[derive(Default)]
+/// The slices of a write of the log (`Wal::put_out`), as the positioned
+/// write takes them, held on the stack up to `WAL_SLICES` and in a vector
+/// past them, and the bytes they hold.
 struct WalSlices<'a> {
-    held: [&'a [u8]; WAL_SLICES],
-    more: Vec<&'a [u8]>,
+    held: [std::io::IoSlice<'a>; WAL_SLICES],
+    more: Vec<std::io::IoSlice<'a>>,
     n: usize,
+    bytes: usize,
 }
 
 impl<'a> WalSlices<'a> {
     #[inline]
+    fn new() -> WalSlices<'a> {
+        WalSlices {
+            held: [std::io::IoSlice::new(&[]); WAL_SLICES],
+            more: Vec::new(),
+            n: 0,
+            bytes: 0,
+        }
+    }
+
+    #[inline]
     fn push(&mut self, part: &'a [u8]) {
+        let part = std::io::IoSlice::new(part);
+        self.bytes += part.len();
         if self.n < WAL_SLICES {
             self.held[self.n] = part;
         } else {
@@ -5144,11 +5157,11 @@ impl<'a> WalSlices<'a> {
     }
 
     #[inline]
-    fn parts(&self) -> &[&'a [u8]] {
+    fn slices(&mut self) -> &mut [std::io::IoSlice<'a>] {
         if self.n <= WAL_SLICES {
-            &self.held[..self.n]
+            &mut self.held[..self.n]
         } else {
-            &self.more
+            &mut self.more
         }
     }
 }
@@ -6258,7 +6271,7 @@ impl Wal {
         // where it begins one and the stretch of `pending` behind it, then
         // the pad's zeros. On the stack for a write across a page or two,
         // a vector past them.
-        let mut slices = WalSlices::default();
+        let mut slices = WalSlices::new();
         let mut put = |part| slices.push(part);
         if let Some((_, h)) = &ride {
             put(h);
@@ -6283,7 +6296,6 @@ impl Wal {
             }
         }
         put(&WAL_ZEROS[..pad]);
-        let parts = slices.parts();
         // Where the slices begin, and how many of their bytes are the page
         // the write rides from, before the file's end.
         let (at, before) = match &ride {
@@ -6291,7 +6303,11 @@ impl Wal {
             Some((at, _)) => (*at, self.tail.len()),
         };
         if self.fail_next.is_some() {
-            let all = parts.concat();
+            let all: Vec<u8> = slices
+                .slices()
+                .iter()
+                .flat_map(|s| s.iter().copied())
+                .collect();
             let e = self.fail_injected(at, &all, before);
             return Err(self.put_back(e));
         }
@@ -6299,9 +6315,13 @@ impl Wal {
         // keeps in its data file (`onefile::takes`): written with no look
         // at its kind, at the offset the log counts.
         let plain = self.file.plain();
-        let r = pwritev_loop(at, parts, |iov: &[std::io::IoSlice<'_>], at: u64| {
-            plain.pwritev(iov, at)
-        });
+        let left = slices.bytes;
+        let r = pwritev_slices(
+            at,
+            slices.slices(),
+            left,
+            |iov: &[std::io::IoSlice<'_>], at: u64| plain.pwritev(iov, at),
+        );
         if let Err(e) = r {
             return Err(self.put_back(e));
         }
@@ -9640,21 +9660,17 @@ fn pwritev_at(file: &vault::File, at: u64, parts: &[&[u8]]) -> std::io::Result<(
 /// write (`RUN_FAULT_SHORT`) hands it a call that is short once.
 #[inline(always)]
 fn pwritev_loop(
-    mut at: u64,
+    at: u64,
     parts: &[&[u8]],
-    mut call: impl FnMut(&[std::io::IoSlice<'_>], u64) -> isize,
+    call: impl FnMut(&[std::io::IoSlice<'_>], u64) -> isize,
 ) -> std::io::Result<()> {
-    // The whole write in one call where the kernel takes it whole, the
-    // count the only test after it; the slices on the stack for the few
-    // parts every caller hands it, a vector past them. An empty part is a
-    // slice of no bytes, which the call passes over.
-    let mut left: usize = parts.iter().map(|p| p.len()).sum();
-    if left == 0 {
-        return Ok(());
-    }
+    // The slices on the stack for the few parts every caller hands it, a
+    // vector past them. An empty part is a slice of no bytes, which the
+    // call passes over.
+    let left: usize = parts.iter().map(|p| p.len()).sum();
     let mut held = [std::io::IoSlice::new(&[]); WAL_SLICES];
     let mut iovs: Vec<std::io::IoSlice<'_>>;
-    let mut iov: &mut [std::io::IoSlice<'_>] = if parts.len() <= held.len() {
+    let iov: &mut [std::io::IoSlice<'_>] = if parts.len() <= held.len() {
         for (h, p) in held.iter_mut().zip(parts) {
             *h = std::io::IoSlice::new(p);
         }
@@ -9663,6 +9679,22 @@ fn pwritev_loop(
         iovs = parts.iter().map(|p| std::io::IoSlice::new(p)).collect();
         &mut iovs[..]
     };
+    pwritev_slices(at, iov, left, call)
+}
+
+/// `pwritev_loop` of slices made already, `left` the bytes they hold, as
+/// the log's write makes its own (`Wal::put_out`): the whole write in one
+/// call where the kernel takes it whole, the count the only test after it.
+#[inline(always)]
+fn pwritev_slices(
+    mut at: u64,
+    mut iov: &mut [std::io::IoSlice<'_>],
+    mut left: usize,
+    mut call: impl FnMut(&[std::io::IoSlice<'_>], u64) -> isize,
+) -> std::io::Result<()> {
+    if left == 0 {
+        return Ok(());
+    }
     loop {
         // No more slices to a call than the kernel takes (`IOV_MAX`): the
         // rest go in the calls after it, as a short count's do.
