@@ -172,6 +172,9 @@ let seg = Blob::open(MmapBytes::open(path)?)?;
 seg.read_all(b"term", |v| { /* zero-copy borrow into the mapping */ })?;
 ```
 
+`finish` syncs the file's bytes. The directory entry is the caller's to make
+durable, by an fsync of the directory.
+
 A segment's head reserve is what lets a reader's first probe cover the index
 without a second round trip, and it has to be sized before the first key is
 written. `supdb::reserve` computes it rather than guessing, so a small segment
@@ -348,7 +351,8 @@ directory made without the key does, each held by the test named
 - a byte changed in the marker: the `open` is refused
   (`the_marker_refuses_what_is_not_the_store`);
 - a byte changed in a segment or its ordered index: the read that first
-  wants it answers with an error, and so does every operation after it; one
+  wants it answers with an error, and so does every read and every write
+  after it; one
   changed in a form file takes that form out of service and the store reads
   the segment instead (`a_changed_byte_is_refused_or_is_where_the_log_ends`,
   `a_changed_byte_in_a_form_file_takes_the_form_out_of_service_and_not_the_store`);
@@ -431,11 +435,11 @@ sh web/build.sh                # the browser module
 
 | where | what |
 |---|---|
-| `bench/DESIGN.md` | the benchmark suite: workloads, arms, the ladder, the gate, the figures |
+| `bench/DESIGN.md` | the benchmark suite: workloads, arms, the ladder, the gate, the figures, and the quantities the design is willing to lose |
 | `docs/engine.md` | the engine's design and the measurements each decision cites |
 | `docs/index-theory.md` | the index layout, and what theory predicts that measurement does not show |
 | `web/README.md` | the browser reader |
-| `ROADMAP.md` | what the engine and the suite still need, and the losses accepted by design |
+| `ROADMAP.md` | what the engine and the suite still need |
 
 ## Status
 
