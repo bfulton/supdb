@@ -244,8 +244,17 @@ listed after.
   contents, not its files' names or sizes.
 - **The tag is `v0.1.0`**, on main after the one pull request; nothing is
   published to crates.io yet; `README.md` goes on saying a prototype.
-- **Open with Bright:** a page's header raised at each commit or laid once
-  a page (waits on the wal-format session's pairing).
+- **Open with Bright:** a page's header raised after each sync or laid once
+  a page. The wal-format session paired both in the engine
+  (`release/findings/wal-pages.md` on its branch, "The two designs paired,
+  in the engine"): neither moves a cell past the control's lean in two
+  sittings; raised, damage reads as a tear in the last commit alone (345 of
+  38,783 bytes against 3,656). Put to Bright on 2026-11-29 with the raised
+  header recommended; the session builds its landing on it meanwhile.
+- **To put to Bright next:** whether `src/db.rs` is split before the tag
+  (phase 2) or first after it. Every gate that reads names moves with it
+  (`cost` by function, the wall by file), and two sessions still land on
+  the file.
 
 Before the tag, from these: the form builder that shares nothing (the
 cipher-looks session); the pages' headers (the wal-format session). Done:
@@ -257,9 +266,11 @@ not: a handle's read-modify-write of a key below a shared table, which
 under a cipher answered `Ok(true)` over a chunk that failed its tag,
 having read nothing, and put its value. Fixed in the same commit, held by
 `tests/cipher.rs`
-`a_handles_read_modify_write_answers_the_failure_its_read_met`. `ROADMAP.md` cites two files under
-`release/` (`findings/cipher-bound.md`): the last commit, which takes
-`release/` off, takes those pointers with it.
+`a_handles_read_modify_write_answers_the_failure_its_read_met`. Three pointers lead into `release/`
+from outside it, and the last commit, which takes `release/` off, takes
+them with it: `ROADMAP.md`'s to `findings/cipher-bound.md` and to
+`findings/unsafe.md`, and `tests/source.rs`'s comment on the sequence
+lock's copies, to `findings/unsafe.md`.
 
 ## Bright's
 
