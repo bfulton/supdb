@@ -42225,15 +42225,6 @@ impl Db {
         Ok(())
     }
 
-    /// What holds the sequence numbers from `next` on, short of `upto`,
-    /// taken in order for the open's walk of the log (`Wal::replay`'s
-    /// `fill`): a range a piece is already known to hold (`covs`), or the
-    /// run that starts there (`runs`), recovered to its last commit
-    /// marker, made a piece and noted by its range. A run recovered short
-    /// of what was written after it leaves the gap open, and the walk
-    /// ends there with the run's own prefix kept; one that would reach
-    /// past the frame after it is no state a writer leaves.
-    #[allow(clippy::too_many_arguments)]
     /// Where runs of ordered ingest stand, or ranges a run's piece holds,
     /// the open takes them into pieces, writes their ranges and removes
     /// their files as it walks the log (`fill_runs`), before the replay
@@ -42331,6 +42322,15 @@ impl Db {
         Ok(())
     }
 
+    /// What holds the sequence numbers from `next` on, short of `upto`,
+    /// taken in order for the open's walk of the log (`Wal::replay`'s
+    /// `fill`): a range a piece is already known to hold (`covs`), or the
+    /// run that starts there (`runs`), recovered to its last commit
+    /// marker, made a piece and noted by its range. A run recovered short
+    /// of what was written after it leaves the gap open, and the walk
+    /// ends there with the run's own prefix kept; one that would reach
+    /// past the frame after it is no state a writer leaves.
+    #[allow(clippy::too_many_arguments)]
     fn fill_runs(
         dir: &Path,
         opts: &Options,

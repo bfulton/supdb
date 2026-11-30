@@ -13,9 +13,11 @@ from either source.
 - The log is laid in 4096-byte pages, each beginning with a header that
   names the commits a sync had made durable when it was written; the page
   a commit begins in is given a new one at each commit. Damage to a commit
-  a header names is refused at the `open`, the directory as found. Damage
-  to the last commit synced, which no header names yet, reads as the log's
-  end, as a torn write does, and so does the log cut short.
+  a header names is refused at the `open`, the directory as found, and so
+  is the log cut short of a commit a header it keeps names. Damage to the
+  last commit synced, which no header names yet, reads as the log's end, as
+  a torn write does, and so does a cut that takes the headers naming what
+  it took.
 - Data lives in immutable sealed segments behind a flat hash index. Compaction
   partitions by key range, so a read routes to one partition and the recent
   pieces over it.

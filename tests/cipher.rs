@@ -1022,8 +1022,12 @@ fn a_changed_byte_is_refused_or_is_where_the_log_ends() {
             }
         }
     }
+    // A changed byte of the log reads as an earlier state only in the last
+    // commit synced, which no page header names yet; every other is refused
+    // by the header that names it, so `earlier` may be none of the bytes
+    // changed here (the damage test in tests/durable.rs takes every byte).
     assert!(
-        refused > 0 && unread > 0 && earlier > 0 && whole > 0,
+        refused > 0 && unread > 0 && whole > 0,
         "refused {refused}, unread {unread}, earlier {earlier}, whole {whole}"
     );
     // And untouched, it opens whole.
@@ -1212,10 +1216,12 @@ fn a_handles_read_modify_write_answers_the_failure_its_read_met() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The log cut at any byte, as a power loss cuts it, opens: as the commits
-/// whose records are whole before the cut, each a state the store
-/// acknowledged, later for a later cut, and the whole store for the whole
-/// log.
+/// The log cut at any byte opens as the commits whose records are whole
+/// before the cut, each a state the store acknowledged, later for a later
+/// cut, and the whole store for the whole log -- or is refused, where the
+/// cut keeps a page header that names a commit it took: a sync had covered
+/// that commit, so no power cut takes it, and the store is not opened as
+/// one that lost it.
 #[test]
 fn a_log_cut_anywhere_opens_as_the_commits_before_the_cut() {
     let dir = scratch("cut");
@@ -1227,10 +1233,18 @@ fn a_log_cut_anywhere_opens_as_the_commits_before_the_cut() {
         .expect("a log");
     let mut last = 0;
     let mut states = std::collections::BTreeSet::new();
+    let mut named = 0;
     for cut in (0..bytes.len()).step_by(7).chain([bytes.len()]) {
         restore(&dir, &pristine);
         std::fs::write(dir.join(log), &bytes[..cut]).unwrap();
-        let db = Db::open(&dir, tiny(4)).unwrap_or_else(|e| panic!("cut at {cut}: {e}"));
+        let db = match Db::open(&dir, tiny(4)) {
+            Ok(db) => db,
+            Err(e) if e.to_string().contains("a durable commit is missing") => {
+                named += 1;
+                continue;
+            }
+            Err(e) => panic!("cut at {cut}: {e}"),
+        };
         let d = digest_of(&db);
         let at = history
             .iter()
@@ -1242,6 +1256,7 @@ fn a_log_cut_anywhere_opens_as_the_commits_before_the_cut() {
     }
     assert_eq!(last, history.len() - 1, "the whole log is the whole store");
     assert!(states.len() > 3, "the cuts fell in {} states", states.len());
+    assert!(named > 0, "premise: a cut kept a header naming what it took");
 }
 
 /// What a crash leaves in the directory beside the store: an envelope no

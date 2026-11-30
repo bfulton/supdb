@@ -4737,10 +4737,18 @@ fn a_flipped_byte_anywhere_in_a_batch_loses_that_batch_and_the_ones_after() {
         std::fs::write(dd.join("wal-00000000"), &damaged).unwrap();
         // The batch that holds this byte, and so the number that survive.
         let survive = ends.iter().position(|&e| off < e).unwrap();
+        // A batch a later commit's page header names, changed, is refused:
+        // a sync covered it. The last batch, which no header names yet,
+        // reads as the log's end.
         let db = match Db::open(&dd, common::options()) {
             Ok(db) => db,
-            Err(e) => panic!("offset {off}: open refused the store: {e}"),
+            Err(e) if survive < 2 && e.to_string().contains("a durable commit is missing") => {
+                let _ = std::fs::remove_dir_all(&dd);
+                continue;
+            }
+            Err(e) => panic!("offset {off} (batch {survive} damaged): open refused the store: {e}"),
         };
+        assert_eq!(survive, 2, "offset {off}: batch {survive}, which a header names, opened");
         for b in 0u32..3 {
             for i in 0..4u32 {
                 let key = format!("b{b}k{i}");

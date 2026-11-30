@@ -15634,8 +15634,9 @@ fn holds_the_first(db: &Db, n: u32, what: &str) {
 /// only sequences below those of the record of this file's behind it,
 /// which begins below what the seal covers: nothing the open applies, so
 /// the walk goes on past it and reads all forty. A byte changed past the
-/// seal is a record the open would apply: the walk ends there, as at a
-/// torn write.
+/// seal is a record the open would apply: refused where a raised header
+/// names it, and the log's end, as at a torn write, at the last commit,
+/// which no header names yet.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_sealed_log_with_a_covered_record_changed_reads_past_it() {
@@ -15678,7 +15679,10 @@ fn a_sealed_log_with_a_covered_record_changed_reads_past_it() {
     holds_the_first(&db, 40, "all forty, past the changed record");
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
-    // A byte of the thirtieth's: past the seal.
+    // Past the seal: the thirtieth record's byte, a commit a later
+    // commit's raised header names, is refused, the directory as found;
+    // the fortieth's, the last commit, which no header names yet, reads as
+    // the log's end -- the contract's limit.
     let mut db = Db::create(&made(&d), opts.clone()).unwrap();
     for i in 0..40u32 {
         put_commit(&mut db, &format!("k{i:04}"), &"v".repeat(100)).unwrap();
@@ -15690,19 +15694,30 @@ fn a_sealed_log_with_a_covered_record_changed_reads_past_it() {
     let wal = live_wal_name(&db);
     killed(db, &d);
     let log = d.join(&wal);
-    // In the log's last page, which no header names past it: the
-    // contract's limit, read as the log's end.
+    let pristine = files_of(&d);
     let file = std::fs::read(&log).unwrap();
-    let (mut stream, at) = common::log_stream(&file);
-    assert!(
-        at[head + 29 * record + 40] >= file.len() - file.len() % 4096,
-        "premise: the thirtieth record's byte is in the last page"
-    );
-    stream[head + 29 * record + 40] ^= 1;
-    std::fs::write(&log, common::log_unstream(&file, &stream)).unwrap();
-    let db = Db::open(&d, opts.clone()).expect("a sealed log reads to the batch before");
-    holds_the_first(&db, 29, "to the changed record");
-    drop(db);
+    let (stream, _) = common::log_stream(&file);
+    for (n, refused) in [(29usize, true), (39, false)] {
+        for (name, bytes) in &pristine {
+            std::fs::write(d.join(name), bytes).unwrap();
+        }
+        let mut bad = stream.clone();
+        bad[head + n * record + 40] ^= 1;
+        std::fs::write(&log, common::log_unstream(&file, &bad)).unwrap();
+        let found = files_of(&d);
+        match (Db::open(&d, opts.clone()), refused) {
+            (Err(e), true) => {
+                assert!(
+                    e.to_string().contains("a durable commit is missing"),
+                    "record {n}: refused in the headers' words: {e}"
+                );
+                assert_eq!(files_of(&d), found, "record {n}: the directory as found");
+            }
+            (Ok(db), false) => holds_the_first(&db, 39, "to the last record, changed"),
+            (Ok(_), true) => panic!("record {n}: a commit a header names, changed, opened"),
+            (Err(e), false) => panic!("record {n}: the last commit, changed, refused: {e}"),
+        }
+    }
     let _ = std::fs::remove_dir_all(&d);
 }
 
