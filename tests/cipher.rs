@@ -1142,6 +1142,44 @@ fn a_poisoned_store_answers_every_operation(tag: &str, sync: supdb::SyncPolicy) 
 /// call.
 #[test]
 fn a_handles_read_modify_write_answers_the_failure_its_read_met() {
+    a_write_on_a_read_answers_the_failure_its_read_met("rmw-poison", &|_, r, i| {
+        let mut read = Vec::new();
+        r.rmw(&k(i), b"put over it", vf(&mut |x| read.push(x.to_vec())))
+            .map(|done| {
+                (
+                    done && read == [v(i, 0)],
+                    format!("{done}, {} values", read.len()),
+                )
+            })
+    });
+}
+
+/// And a conditional write, which draws its condition from the same read
+/// below the table (`Reader::read_values`): a handle's, and the writer's
+/// own into the shared table. Over a chunk that failed its tag the key
+/// read as holding nothing, and a write on the value it holds was refused
+/// as if another writer had changed it, where one on its absence was made.
+#[test]
+fn a_conditional_write_answers_the_failure_its_read_met() {
+    use supdb::CondWrite;
+    a_write_on_a_read_answers_the_failure_its_read_met("putif-poison", &|_, r, i| {
+        r.put_if(&k(i), Some(&v(i, 0)), b"put over it")
+            .map(|done| (done == CondWrite::Applied, format!("{done:?}")))
+    });
+    a_write_on_a_read_answers_the_failure_its_read_met("ownputif-poison", &|db, _, i| {
+        db.put_if(&k(i), Some(&v(i, 0)), b"put over it")
+            .map(|done| (done, format!("{done}")))
+    });
+}
+
+/// `write` made of every key of a store under a cipher, its live table
+/// shared, a byte changed at each of many places in each envelope: each
+/// call answers the failure a file of the store met or `true` with what
+/// it has to say, and one at least of the changed bytes is met by a call.
+fn a_write_on_a_read_answers_the_failure_its_read_met(
+    tag: &str,
+    write: &dyn Fn(&mut Db, &supdb::Reader, u32) -> std::io::Result<(bool, String)>,
+) {
     let n = 700u32;
     let opts = || Options {
         sync: supdb::SyncPolicy::Explicit,
@@ -1149,7 +1187,7 @@ fn a_handles_read_modify_write_answers_the_failure_its_read_met() {
         share_on_write: true,
         ..tiny(7)
     };
-    let dir = scratch("rmw-poison");
+    let dir = scratch(tag);
     {
         let mut db = Db::create(&dir, opts()).unwrap();
         for i in 0..n {
@@ -1188,18 +1226,16 @@ fn a_handles_read_modify_write_answers_the_failure_its_read_met() {
                 continue;
             }
             for i in 0..n {
-                let mut read = Vec::new();
-                match r.rmw(&k(i), b"put over it", vf(&mut |x| read.push(x.to_vec()))) {
+                match write(&mut db, &r, i) {
                     Err(e) => {
                         assert!(e.to_string().contains("did not read"), "{name}, {at}: {e}");
                         met += 1;
                         break;
                     }
-                    Ok(done) => assert!(
-                        done && read == [v(i, 0)],
-                        "{name}, byte {at}: a handle's read-modify-write of key {i} answered \
-                         Ok({done}) having read {} values",
-                        read.len()
+                    Ok((as_read, said)) => assert!(
+                        as_read,
+                        "{name}, byte {at}: a write of key {i} on what it read answered \
+                         Ok({said}) over a store with a changed byte"
                     ),
                 }
             }
@@ -1207,7 +1243,7 @@ fn a_handles_read_modify_write_answers_the_failure_its_read_met() {
     }
     assert!(
         met > 0,
-        "no changed byte was met by a read-modify-write, of {opened} opens"
+        "{tag}: no changed byte was met by a write, of {opened} opens"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
