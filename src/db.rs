@@ -4851,6 +4851,10 @@ struct Wal {
     /// A test's (`Db::fail_next_wal_cut`): the next cut of a failed
     /// write's bytes back off the file fails.
     fail_cut: bool,
+    /// A test's (`Db::fail_wal_record`): under a cipher, the record of
+    /// the next sealed write at this place among its records fails to be
+    /// written, the ones before it on the file.
+    fail_record: Option<usize>,
     /// A failed write's bytes are on the file past `written` and could not
     /// be cut back off it (`put_back`): a write after them would land
     /// behind them, so the writer keeps the error (`Db::lost`).
@@ -5464,6 +5468,7 @@ impl Wal {
             sealed: Vec::new(),
             fail_next: None,
             fail_cut: false,
+            fail_record: None,
             stray: false,
             extent: 0,
             pads: false,
@@ -5653,6 +5658,7 @@ impl Wal {
                 sealed: Vec::new(),
                 fail_next: None,
                 fail_cut: false,
+                fail_record: None,
                 stray: false,
                 extent: 0,
                 pads: false,
@@ -5711,6 +5717,7 @@ impl Wal {
             sealed: Vec::new(),
             fail_next: None,
             fail_cut: false,
+            fail_record: None,
             stray: false,
         };
         Ok(wal)
@@ -5869,6 +5876,7 @@ impl Wal {
             sealed: Vec::new(),
             fail_next: None,
             fail_cut: false,
+            fail_record: None,
             stray: false,
             extent: 0,
             pads: false,
@@ -6308,6 +6316,7 @@ impl Wal {
         let mut pages = 0;
         let mut r = Ok(());
         let mut kept = false;
+        let mut record = 0usize;
         // Of a batch larger than a record, the bytes still to seal.
         let mut big_left = 0usize;
         while r.is_ok() && at < self.pending.len() {
@@ -6352,6 +6361,13 @@ impl Wal {
                 self.laid.extend_from_slice(&self.sealed);
                 written + self.sealed.len() as u64
             };
+            if r.is_ok() && self.fail_record == Some(record) {
+                self.fail_record = None;
+                r = Err(std::io::Error::other(
+                    "injected: a log record's write failed",
+                ));
+            }
+            record += 1;
             if r.is_ok() {
                 // The first record names more in its page's header where
                 // the header names less (`Wal::ride`); a record after it
@@ -47388,6 +47404,15 @@ impl Db {
     #[doc(hidden)]
     pub fn fail_next_loose_wal_sync(&mut self) {
         self.fail_log_sync |= FAIL_SYNC_LOOSE;
+    }
+
+    /// A test's: under a cipher, the record at `record` (from 0) among the
+    /// records of the live log's next sealed write fails to be written,
+    /// those before it on the file, as a write refused part way through a
+    /// commit sealed as several records would be (`log_records_at_most`).
+    #[doc(hidden)]
+    pub fn fail_wal_record(&mut self, record: usize) {
+        self.wal.fail_record = Some(record);
     }
 
     /// A test's: the most plaintext a sealed log record of the live log

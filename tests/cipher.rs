@@ -3718,6 +3718,73 @@ fn a_write_past_one_sealed_record_is_sealed_as_several() {
     assert!(read(&db, b"b").is_empty() && read(&db, b"c").is_empty() && read(&db, b"d").is_empty());
 }
 
+/// A sealed write that fails after a record of it landed is cut back to
+/// where it began, and the page of the log's end the writer keeps for the
+/// write that next rides from its page's start (`Wal::ride`) is read again
+/// from the file (`Wal::load_tail`): the record that landed had crossed into
+/// the next page, so the page kept was that one's. The batch stays staged,
+/// the commit after it writes it riding from the page's start, and every
+/// commit acknowledged opens.
+#[test]
+fn a_sealed_write_refused_after_a_record_landed_keeps_the_page_on_the_file() {
+    let dir = scratch("sealed-refused-part");
+    let opts = Options {
+        direct_ingest: false,
+        ..under(1)
+    };
+    let read = |db: &Db, k: &[u8]| {
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        db.read_all(k, vf(&mut |v| out.push(v.to_vec()))).unwrap();
+        out
+    };
+    let mut db = Db::create(&dir, opts.clone()).unwrap();
+    let fill: Vec<u8> = (0..3_700u32).map(|i| (i % 241) as u8).collect();
+    db.put(b"a", &fill);
+    db.commit().unwrap();
+    db.sync().unwrap();
+    let (_, _, before) = db.wal_durable();
+    assert!(
+        (3_500..4_096).contains(&before),
+        "premise: the log's end late in its first page: {before}"
+    );
+    db.log_records_at_most(600);
+    db.fail_wal_record(1);
+    let big: Vec<u8> = (0..3_000u32).map(|i| (i % 251) as u8).collect();
+    db.put(b"b", &big);
+    let e = db.commit().unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("injected: a log record's write failed"),
+        "{e}"
+    );
+    let (log, _, after) = db.wal_durable();
+    assert_eq!(after, before, "the failed write was cut back");
+    assert_eq!(
+        std::fs::metadata(&log).unwrap().len(),
+        before,
+        "the file cut back to where the write began"
+    );
+    db.put(b"c", b"beside it");
+    db.commit().expect("the commit after the refused write");
+    let (_, _, end) = db.wal_durable();
+    assert!(
+        end > 4_096 + 3_000,
+        "premise: the batch written past the first page: {end}"
+    );
+    db.sync().unwrap();
+    drop(db);
+    let db = Db::open(&dir, opts).unwrap();
+    assert_eq!(read(&db, b"a"), vec![fill]);
+    assert_eq!(
+        read(&db, b"b"),
+        vec![big],
+        "the batch the refused write staged"
+    );
+    assert_eq!(read(&db, b"c"), vec![b"beside it".to_vec()]);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A write sealed as several records one of which was changed, in a log
 /// whose records a seal covers (`seal_rotates_wal` off): the records
 /// behind it that begin no batch are the rest of that write, their first
