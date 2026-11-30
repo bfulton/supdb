@@ -1249,13 +1249,13 @@ fn logged(db: &Db, b: u64) -> bool {
 /// The bytes of the store's log files past their headers: the frames a
 /// file holds.
 fn log_frames(d: &Path) -> u64 {
+    // The frames are the log's stream past its header, which in a paged
+    // file is the file's bytes less its page headers (`log_stream`).
     names(d, "wal-")
         .iter()
         .map(|n| {
-            std::fs::metadata(d.join(n))
-                .unwrap()
-                .len()
-                .saturating_sub(8)
+            let (stream, _) = common::log_stream(&std::fs::read(d.join(n)).unwrap());
+            (stream.len() as u64).saturating_sub(8)
         })
         .sum()
 }
@@ -2997,4 +2997,114 @@ fn a_torn_store_is_a_prefix_of_what_was_committed() {
         "every8: {to_floor} of 4 cut to their floors, the most commits lost {lost_most}, \
          self-checks that lost {checks_lost} of 4"
     );
+}
+
+/// A store with a run of ordered ingest standing, and log frames behind
+/// it whose commits a sync covered, damaged where a page header names
+/// them: the open refuses in the headers' words, and leaves the directory
+/// byte for byte as it found it. The open takes a run standing into a
+/// piece, writes the range it holds and removes its file as its walk of
+/// the log reaches it (`Db::fill_runs`), before the replay that holds the
+/// headers to where the history ends; so the headers are held first, by
+/// the same walk made touching nothing (`Db::log_named_past_runs`). With
+/// that order put back, the run is taken, and then the store refused.
+#[test]
+fn damage_a_header_names_is_refused_before_a_run_standing_is_taken() {
+    let d = dir("named-past-run");
+    let opts = Options {
+        sync: SyncPolicy::Always,
+        seal_bytes: 1 << 20,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.hold_seal_landing(true);
+    logged_batch(&mut db, 0);
+    // The table frozen, its seal held: nothing covers the batch, and the
+    // live table is empty, so keys above every key open a run.
+    db.seal().unwrap();
+    for b in 1_001..1_004 {
+        ordered_batch(&mut db, b);
+    }
+    assert_eq!(begun_runs(&d).len(), 1, "premise: a run opened");
+    // The run closes at a key under its greatest, and the log takes the
+    // batches after it, synced, past its first pages: two of a thousand
+    // keys, under what the held seal leaves the live table room for.
+    for b in 1..3 {
+        logged_batch(&mut db, b);
+    }
+    let live = {
+        let (p, _, _) = db.wal_durable();
+        p.file_name().unwrap().to_string_lossy().into_owned()
+    };
+    db.crash();
+    let file = std::fs::read(d.join(&live)).unwrap();
+    assert!(
+        file.len() > 3 * 4096,
+        "premise: the log past three pages: {}",
+        file.len()
+    );
+    assert!(
+        !run_files(&d).is_empty() && !begun_runs(&d).is_empty(),
+        "premise: the run's file stands"
+    );
+    // A byte of a frame of the first batch behind the run -- the log holds
+    // batch 0, the run's numbers past it, then batches 1 and 2, much alike
+    // in size, so its middle is batch 1's -- which the headers of batch 2's
+    // pages name. The walk reaches the run's start, takes the run, and
+    // ends inside batch 1.
+    let mut bad = file.clone();
+    bad[file.len() / 2] ^= 1;
+    std::fs::write(d.join(&live), &bad).unwrap();
+    let found: Vec<(String, Vec<u8>)> = {
+        let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .filter(|e| e.file_type().unwrap().is_file())
+            .map(|e| {
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(e.path()).unwrap(),
+                )
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    match Db::open(&d, opts) {
+        Ok(_) => panic!("damage a page header names opened, behind a run standing"),
+        Err(e) => assert!(
+            e.to_string()
+                .contains("a page of the log says every commit below sequence")
+                && e.to_string().contains("a durable commit is missing"),
+            "refused in the headers' words: {e}"
+        ),
+    }
+    let after: Vec<(String, Vec<u8>)> = {
+        let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .filter(|e| e.file_type().unwrap().is_file())
+            .map(|e| {
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(e.path()).unwrap(),
+                )
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    assert!(
+        after == found,
+        "the refused open changed the directory: {:?} -> {:?}",
+        found
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.len()))
+            .collect::<Vec<_>>(),
+        after
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.len()))
+            .collect::<Vec<_>>()
+    );
+    let _ = std::fs::remove_dir_all(&d);
 }

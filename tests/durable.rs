@@ -3870,10 +3870,12 @@ fn a_cipher_runs_batch_written_again_by_a_commit_of_nothing_is_synced_in_its_log
 // with nothing in it and never a refusal.
 // ---------------------------------------------------------------------
 
-/// A plain log's header length; the kind byte is its last.
-const WAL_HEAD: u64 = 8;
+/// A plain log's header length: its own eight bytes, the kind byte their
+/// last, and page 0's header behind them, the log being laid in pages; and
+/// the loose kind, its paged bit set.
+const WAL_HEAD: u64 = 8 + 16;
 const WAL_KIND_AT: u64 = 7;
-const WAL_LOOSE_KIND: u8 = 5;
+const WAL_LOOSE_KIND: u8 = 0x10 | 5;
 
 fn bkey(batch: char, i: u32) -> Vec<u8> {
     format!("{batch}{i:04}").into_bytes()
@@ -5012,26 +5014,64 @@ fn frames_behind_a_lost_first_sector_are_dropped_as_unsynced() {
 
 /// A first sector of zeroes over commit frames that verify behind it: a
 /// power cut that kept a page no sync covered leaves it, and so does damage
-/// to a synced sector over acknowledged frames, and the file cannot say
-/// which. The open goes on as it did, the log read as having nothing in
-/// it, and keeps the file's bytes first under `wal-<id>.aside` and counts
-/// them, so the acknowledged frames are not cut out of existence; a sector
-/// of zeroes with nothing behind it keeps nothing.
+/// to a synced sector over acknowledged frames. Where the log runs past its
+/// first page, the headers of the pages behind the sector say which: they
+/// name the commits a sync had covered when each was laid, so a sector of
+/// zeroes before them is damage, and the open refuses, in words, before it
+/// keeps or cuts anything. Where the log is one page, nothing behind the
+/// sector can say, and the open reads the log as having nothing in it, as
+/// it did, keeping the file's bytes first under `wal-<id>.aside` and
+/// counting them, so the acknowledged frames are not cut out of existence;
+/// a sector of zeroes with nothing behind it keeps nothing.
 #[test]
 fn a_lost_first_sector_over_frames_that_verify_is_set_aside_and_not_cut() {
-    let d = dir("dur-header-aside");
     let opts = Options {
         direct_ingest: false,
         ..base()
     };
+    // Past its first page: refused, the directory as found.
+    let d = dir("dur-header-paged");
     let mut db = Db::create(&made(&d), opts.clone()).unwrap();
     for i in 0..40u32 {
         put_commit(&mut db, &format!("k{i:04}"), &"v".repeat(100)).unwrap();
     }
     killed(db, &d);
     let log = d.join("wal-00000000");
+    assert!(
+        std::fs::read(&log).unwrap().len() > 4096,
+        "premise: commits behind the first page"
+    );
+    zero_prefix(&log, 512);
+    let found = files_of(&d);
+    match Db::open(&d, opts.clone()) {
+        Ok(_) => panic!("a zeroed first sector before pages that name its commits opened"),
+        Err(e) => assert!(
+            e.to_string()
+                .contains("a page of the log says every commit below sequence")
+                && e.to_string().contains("a durable commit is missing"),
+            "refused in words: {e}"
+        ),
+    }
+    assert_eq!(
+        files_of(&d),
+        found,
+        "a refused open leaves the files, and keeps no copy"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+
+    // One page: nothing behind the sector says, and the file is set aside.
+    let d = dir("dur-header-aside");
+    let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+    for i in 0..20u32 {
+        put_commit(&mut db, &format!("k{i:04}"), &"v".repeat(100)).unwrap();
+    }
+    killed(db, &d);
+    let log = d.join("wal-00000000");
     let was = std::fs::read(&log).unwrap();
-    assert!(was.len() > 4096, "premise: commits behind the first sector");
+    assert!(
+        was.len() > 512 && was.len() <= 4096,
+        "premise: commits behind the first sector, in one page"
+    );
     zero_prefix(&log, 512);
     let damaged = std::fs::read(&log).unwrap();
     let db = Db::open(&d, opts.clone()).expect("a lost first sector opens as a log of nothing");
@@ -5091,7 +5131,9 @@ fn a_zeroed_header_over_frames_in_its_first_sector_is_refused_as_damage() {
 }
 
 /// A header that is neither a log's nor zeroes is refused, in words, with
-/// the files left as they were: a power cut leaves a page lost or whole.
+/// the files left as they were: a power cut leaves a page lost or whole. A
+/// header of a log's name and a kind this release does not read is refused
+/// as maybe a newer release's, unsupported, and not as no log.
 #[test]
 fn a_foreign_log_header_is_refused() {
     for (tag, head) in [
@@ -5114,6 +5156,13 @@ fn a_foreign_log_header_is_refused() {
         let found = files_of(&d);
         match Db::open(&d, opts) {
             Ok(_) => panic!("{tag}: a foreign log header opened"),
+            Err(e) if tag == "other-kind" => assert!(
+                e.kind() == std::io::ErrorKind::Unsupported
+                    && e.to_string().contains("of kind 9")
+                    && e.to_string()
+                        .contains("an older format or a newer release's"),
+                "{tag}: refused as a log of a kind this release does not read: {e}"
+            ),
             Err(e) => assert!(
                 e.to_string().contains("not a supdb WAL"),
                 "{tag}: refused as a log that is not one: {e}"
@@ -16868,8 +16917,9 @@ fn holds_the_first(db: &Db, n: u32, what: &str) {
 /// only sequences below those of the record of this file's behind it,
 /// which begins below what the seal covers: nothing the open applies, so
 /// the walk goes on past it and reads all forty. A byte changed past the
-/// seal is a record the open would apply: the walk ends there, as at a
-/// torn write.
+/// seal is a record the open would apply: refused where a raised header
+/// names it, and the log's end, as at a torn write, at the last commit,
+/// which no header names yet.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_sealed_log_with_a_covered_record_changed_reads_past_it() {
@@ -16896,22 +16946,26 @@ fn a_sealed_log_with_a_covered_record_changed_reads_past_it() {
     killed(db, &d);
     let log = d.join(&wal);
     let pristine = std::fs::read(&log).unwrap();
-    // The sealed header, then forty records of one batch each.
+    // The sealed header, then forty records of one batch each, in the
+    // log's stream (`log_stream`: the page headers taken out).
     let (head, record) = (76, 4 + 12 + 167 + 16);
+    let (mut stream, _) = common::log_stream(&pristine);
     assert_eq!(
-        pristine.len(),
+        stream.len(),
         head + 40 * record,
         "premise: the records' size"
     );
     // A byte of the sixth record's ciphertext: covered by the seal.
-    let mut bytes = pristine.clone();
-    bytes[head + 5 * record + 40] ^= 1;
-    std::fs::write(&log, &bytes).unwrap();
+    stream[head + 5 * record + 40] ^= 1;
+    std::fs::write(&log, common::log_unstream(&pristine, &stream)).unwrap();
     let db = Db::open(&d, opts.clone()).expect("a sealed log read past a covered record");
     holds_the_first(&db, 40, "all forty, past the changed record");
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
-    // A byte of the thirtieth's: past the seal.
+    // Past the seal: the thirtieth record's byte, a commit a later
+    // commit's raised header names, is refused, the directory as found;
+    // the fortieth's, the last commit, which no header names yet, reads as
+    // the log's end -- the contract's limit.
     let mut db = Db::create(&made(&d), opts.clone()).unwrap();
     for i in 0..40u32 {
         put_commit(&mut db, &format!("k{i:04}"), &"v".repeat(100)).unwrap();
@@ -16923,12 +16977,30 @@ fn a_sealed_log_with_a_covered_record_changed_reads_past_it() {
     let wal = live_wal_name(&db);
     killed(db, &d);
     let log = d.join(&wal);
-    let mut bytes = std::fs::read(&log).unwrap();
-    bytes[head + 29 * record + 40] ^= 1;
-    std::fs::write(&log, &bytes).unwrap();
-    let db = Db::open(&d, opts.clone()).expect("a sealed log reads to the batch before");
-    holds_the_first(&db, 29, "to the changed record");
-    drop(db);
+    let pristine = files_of(&d);
+    let file = std::fs::read(&log).unwrap();
+    let (stream, _) = common::log_stream(&file);
+    for (n, refused) in [(29usize, true), (39, false)] {
+        for (name, bytes) in &pristine {
+            std::fs::write(d.join(name), bytes).unwrap();
+        }
+        let mut bad = stream.clone();
+        bad[head + n * record + 40] ^= 1;
+        std::fs::write(&log, common::log_unstream(&file, &bad)).unwrap();
+        let found = files_of(&d);
+        match (Db::open(&d, opts.clone()), refused) {
+            (Err(e), true) => {
+                assert!(
+                    e.to_string().contains("a durable commit is missing"),
+                    "record {n}: refused in the headers' words: {e}"
+                );
+                assert_eq!(files_of(&d), found, "record {n}: the directory as found");
+            }
+            (Ok(db), false) => holds_the_first(&db, 39, "to the last record, changed"),
+            (Ok(_), true) => panic!("record {n}: a commit a header names, changed, opened"),
+            (Err(e), false) => panic!("record {n}: the last commit, changed, refused: {e}"),
+        }
+    }
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -17128,5 +17200,726 @@ fn forged_anchors_in_a_torn_value_do_not_refuse_the_store() {
         assert!(read_vec(&db, b"d").is_empty(), "{tag}: the torn commit");
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+// ---------------------------------------------------------------------
+// The paged log's honest power cuts, by model (`release/findings/
+// wal-pages.md`, the coordinator's first note): from the writes and the
+// syncs as the store issued them, every state a power cut may leave at
+// each cut point, under each policy, across seals, rotations, recycled
+// files and a resume; each opens and holds every commit a returned sync
+// covered, and of the rest a prefix in commit order.
+// ---------------------------------------------------------------------
+
+/// Every file of a running store by name with its bytes, as `files_of`, but
+/// a file removed between the listing and its read is one the store no
+/// longer had at the read: a retired log's removal is not held by a pause
+/// of the segment work.
+fn files_now(d: &Path) -> BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(d)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            match std::fs::read(e.path()) {
+                Ok(b) => Some((name, b)),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => panic!("{name}: {err}"),
+            }
+        })
+        .collect()
+}
+
+/// The page a power cut keeps or loses whole: the filesystem's block,
+/// within which the device may still tear at a sector.
+const CUT_PAGE: usize = 4096;
+const CUT_SECTOR: usize = 512;
+/// The tears besides a sector count: the first sector of an older version
+/// over the rest of the newest, and the newest with its header's bytes
+/// neither version's -- what a power cut during a header's rewrite in
+/// place leaves (`Wal::raise`).
+const TEAR_OLD_FIRST: usize = 100;
+const TEAR_HEADER_NOISE: usize = 200;
+
+/// A deterministic draw (xorshift), so a failing state is named by its seed.
+struct Draw(u64);
+impl Draw {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+/// What a cut may leave of one log file. `snaps` are the file's bytes in
+/// the page cache at each step from the step its last returned sync
+/// covered (the first) to the cut (the last), `None` where it did not
+/// exist; `durable` is the length that sync covered, every byte below
+/// which is on the device as the last snapshot holds it, but for the
+/// kind byte where the header was rewritten chained after the sync,
+/// which may still be as the first snapshot holds it. Every page past
+/// `durable` is any of its versions in `snaps`, or zeroes; `pick` names
+/// one version a page, and `tear` a page torn at a sector between two of
+/// its versions.
+struct LogCut<'a> {
+    snaps: Vec<Option<&'a [u8]>>,
+    durable: usize,
+    chained_after: bool,
+    /// The kind byte as it stood before the step's syncs, where the cut
+    /// is before them and the step's `sync_wal` rewrote it chained (after
+    /// syncing the files before it): the rewrite is not on the device
+    /// while those syncs are not.
+    kind_before: Option<Vec<u8>>,
+}
+
+impl LogCut<'_> {
+    /// The pages past what the sync covered, and each page's versions:
+    /// the distinct contents it had in `snaps`, and zeroes.
+    fn pages(&self) -> Vec<Vec<Vec<u8>>> {
+        let longest = self
+            .snaps
+            .iter()
+            .flatten()
+            .map(|b| b.len())
+            .max()
+            .unwrap_or(0);
+        let first = self.durable / CUT_PAGE;
+        let last = longest.div_ceil(CUT_PAGE);
+        (first..last)
+            .map(|p| {
+                let mut vs: Vec<Vec<u8>> = vec![Vec::new()];
+                for b in self.snaps.iter().flatten() {
+                    let lo = (p * CUT_PAGE).min(b.len());
+                    let hi = ((p + 1) * CUT_PAGE).min(b.len());
+                    let v = b[lo..hi].to_vec();
+                    if !vs.contains(&v) {
+                        vs.push(v);
+                    }
+                }
+                vs
+            })
+            .collect()
+    }
+
+    /// The file a choice of versions leaves: `None` for no file, where no
+    /// sync covered any of it and the choice keeps nothing.
+    fn state(&self, pick: &[usize], tear: Option<(usize, usize, usize)>) -> Option<Vec<u8>> {
+        let pages = self.pages();
+        let base = self
+            .snaps
+            .iter()
+            .rev()
+            .flatten()
+            .next()
+            .copied()
+            .unwrap_or(&[]);
+        let mut out = base[..self.durable.min(base.len())].to_vec();
+        if self.chained_after && out.len() > 7 {
+            if let Some(Some(old)) = self.snaps.first() {
+                if old.len() > 7 {
+                    out[7] = old[7];
+                }
+            }
+        }
+        let first = self.durable / CUT_PAGE;
+        let mut file = out;
+        for (i, versions) in pages.iter().enumerate() {
+            let p = first + i;
+            let mut page = versions[pick[i]].clone();
+            if let Some((tp, k, other)) = tear {
+                if tp == i {
+                    let o = &versions[other];
+                    if k == TEAR_OLD_FIRST {
+                        // The page's first sector as `other` holds it, the
+                        // rest as written last: a header raised in place
+                        // whose sector the cut kept as it was.
+                        let cut = CUT_SECTOR.min(page.len().max(o.len()));
+                        let mut torn: Vec<u8> = o.iter().copied().take(cut).collect();
+                        torn.resize(cut, 0);
+                        torn.extend(page.iter().copied().skip(cut));
+                        page = torn;
+                    } else if k == TEAR_HEADER_NOISE {
+                        // The header's sixteen bytes neither the old nor the
+                        // new: a sector the cut tore inside the rewrite.
+                        let sealed = base.starts_with(b"SUPDBWE");
+                        let at = if p == 0 {
+                            if sealed {
+                                76
+                            } else {
+                                8
+                            }
+                        } else {
+                            0
+                        };
+                        for (n, b) in page.iter_mut().skip(at).take(16).enumerate() {
+                            *b ^= 0xa5 ^ n as u8;
+                        }
+                    } else {
+                        let cut = (k * CUT_SECTOR).min(page.len().max(o.len()));
+                        let mut torn: Vec<u8> = page.iter().copied().take(cut).collect();
+                        torn.resize(cut, 0);
+                        torn.extend(o.iter().copied().skip(cut));
+                        page = torn;
+                    }
+                }
+            }
+            let at = p * CUT_PAGE;
+            // Below `durable` the page is the sync's, whatever is picked.
+            let keep = self.durable.saturating_sub(at);
+            if file.len() < at {
+                file.resize(at, 0);
+            }
+            let mut whole = file[at.min(file.len())..].to_vec();
+            whole.truncate(keep);
+            whole.extend(page.iter().copied().skip(keep));
+            file.truncate(at);
+            file.extend(whole);
+        }
+        // A tail of zeroes past what the sync covered is a file the device
+        // never grew there.
+        while file.len() > self.durable && file.last() == Some(&0) {
+            file.pop();
+        }
+        if file.is_empty() && self.durable == 0 && self.snaps.first() == Some(&None) {
+            return None;
+        }
+        // What `chain` rewrites: the kind byte, and under a cipher the key
+        // wrapped as of it, which follows it to the sealed header's end.
+        if let Some(k) = &self.kind_before {
+            if file.len() >= 7 + k.len()
+                && (file.starts_with(b"SUPDBWL") || file.starts_with(b"SUPDBWE"))
+            {
+                file[7..7 + k.len()].copy_from_slice(k);
+            }
+        }
+        Some(file)
+    }
+}
+
+/// The policy a run of the matrix takes, and whether its commit `i` (from
+/// zero) was acknowledged durable when it returned, or by a `sync` the
+/// run issues after it.
+#[derive(Clone, Copy, Debug)]
+enum CutPolicy {
+    Always,
+    EveryN(u32),
+    Explicit(u32),
+}
+
+fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
+    let d = dir(&format!("dur-pages-{tag}"));
+    let crash = dir(&format!("dur-pages-{tag}-cut"));
+    let opts = Options {
+        sync: match policy {
+            CutPolicy::Always => SyncPolicy::Always,
+            CutPolicy::EveryN(n) => SyncPolicy::EveryN(n),
+            CutPolicy::Explicit(_) => SyncPolicy::Explicit,
+        },
+        // Small enough to seal, rotate and recycle the log several times.
+        seal_bytes: 48 << 10,
+        recycle_wal: true,
+        ..base
+    };
+    let steps: u32 = 64;
+    let resume_at = 32;
+    // Commits of one key to 360: the largest spans three pages.
+    let size = |i: u32| [9u32, 3, 120, 21, 360, 6, 45][(i % 7) as usize];
+    let batches: Vec<(char, u32)> = (0..steps)
+        .map(|i| (char::from_u32(0x100 + i).unwrap(), size(i)))
+        .collect();
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.trace_wal_syncs(true);
+    // Per step: every file of the store, the syncs traced so far (both
+    // lives), and the commits acknowledged by then.
+    let mut snaps: Vec<BTreeMap<String, Vec<u8>>> = Vec::new();
+    let mut traces: Vec<Vec<(PathBuf, Option<u64>)>> = Vec::new();
+    let mut acked: Vec<usize> = Vec::new();
+    let mut life_before: Vec<(PathBuf, Option<u64>)> = Vec::new();
+    let mut ack = 0usize;
+    let mut pages_laid = 0u64;
+    for (i, &(b, n)) in batches.iter().enumerate() {
+        let i32_ = i as u32;
+        if i32_ == resume_at {
+            pages_laid += db.wal_held().pages;
+            life_before.extend(db.wal_syncs_traced());
+            // A kill: the files as the page cache holds them, the store
+            // dropped (a store under a cipher is one open a process), and
+            // the copy opened in its place.
+            let killed_at = d.with_extension("killed");
+            let _ = std::fs::remove_dir_all(&killed_at);
+            copy_live(&db, &d, &killed_at);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+            copy_files(&killed_at, &d);
+            let _ = std::fs::remove_dir_all(&killed_at);
+            db = Db::open(&d, opts.clone()).unwrap();
+            db.trace_wal_syncs(true);
+        }
+        put_batch(&mut db, b, n);
+        // `EveryN` counts the commits since the store opened.
+        let since_open = if i32_ >= resume_at {
+            i32_ - resume_at
+        } else {
+            i32_
+        };
+        match policy {
+            CutPolicy::Always => ack = i + 1,
+            CutPolicy::EveryN(k) if (since_open + 1).is_multiple_of(k) => ack = i + 1,
+            CutPolicy::Explicit(k) if (i32_ + 1).is_multiple_of(k) => {
+                db.sync().unwrap();
+                ack = i + 1;
+            }
+            _ => {}
+        }
+        let paused = db.pause_segment_work();
+        snaps.push(files_now(&d));
+        drop(paused);
+        let mut t = life_before.clone();
+        t.extend(db.wal_syncs_traced());
+        traces.push(t);
+        acked.push(ack);
+    }
+    pages_laid += db.wal_held().pages;
+    drop(db);
+    assert!(pages_laid > 0, "{tag}: premise: the log laid page headers");
+    let mut draw = Draw(seed | 1);
+    let (mut states, mut enumerated, mut drawn, mut tore) = (0u64, 0u64, 0u64, 0u64);
+    // Two cuts in each step `c`, its writes in the page cache (snapshot c).
+    // Before its first sync: the syncs that returned before the step
+    // (trace c - 1), and none of the files the step began, since a step
+    // begins a file only after its commit's sync (a rotation's, a seal's)
+    // and the file's header names what that sync covered. After its last
+    // sync: the step's syncs too (trace c), every file the snapshot holds.
+    for (c, after) in (1..snaps.len()).flat_map(|c| [(c, false), (c, true)]) {
+        let now = &snaps[c];
+        let synced_by = if after { &traces[c] } else { &traces[c - 1] };
+        let names: Vec<String> = now
+            .keys()
+            .chain(snaps[c - 1].keys())
+            .filter(|n| n.starts_with("wal-"))
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut cuts: Vec<(String, LogCut)> = Vec::new();
+        for name in &names {
+            let mut durable = 0u64;
+            let mut chained_after = false;
+            for (p, ev) in synced_by {
+                if p.file_name().map(|f| f.to_string_lossy() == name.as_str()) != Some(true) {
+                    continue;
+                }
+                match ev {
+                    Some(len) => {
+                        durable = durable.max(*len);
+                        chained_after = false;
+                    }
+                    None => chained_after = true,
+                }
+            }
+            // The step the sync that covered `durable` returned in: the
+            // file held no more than that then, so a page past it is any
+            // of its versions from that step to the cut, or zeroes. With
+            // no sync of it, every step's.
+            let of_name = |t: &[(PathBuf, Option<u64>)]| {
+                t.iter().any(|(p, ev)| {
+                    *ev == Some(durable)
+                        && p.file_name().map(|f| f.to_string_lossy() == name.as_str()) == Some(true)
+                })
+            };
+            let s0 = if durable == 0 {
+                0
+            } else {
+                (0..=c).find(|&s| of_name(&traces[s])).unwrap_or(0)
+            };
+            let begun_here = !after && !snaps[c - 1].contains_key(name);
+            let snaps_of: Vec<Option<&[u8]>> = if begun_here {
+                vec![None]
+            } else {
+                (s0..=c)
+                    .map(|s| snaps[s].get(name).map(|b| b.as_slice()))
+                    .collect()
+            };
+            // Before the step's syncs, a kind its `sync_wal` rewrote is as
+            // it stood: the step's own trace names the rewrite (`None`).
+            let rewritten_here = !after
+                && traces[c][traces[c - 1].len()..].iter().any(|(p, ev)| {
+                    ev.is_none()
+                        && p.file_name().map(|f| f.to_string_lossy() == name.as_str()) == Some(true)
+                });
+            let kind_before = rewritten_here
+                .then(|| {
+                    snaps[c - 1].get(name).and_then(|b| {
+                        let end = if b.starts_with(b"SUPDBWE") { 76 } else { 8 };
+                        b.get(7..end).map(<[u8]>::to_vec)
+                    })
+                })
+                .flatten();
+            cuts.push((
+                name.clone(),
+                LogCut {
+                    snaps: snaps_of,
+                    durable: durable as usize,
+                    chained_after,
+                    kind_before,
+                },
+            ));
+        }
+        let pages: Vec<Vec<Vec<Vec<u8>>>> = cuts.iter().map(|(_, l)| l.pages()).collect();
+        let space: f64 = pages.iter().flatten().map(|v| v.len() as f64).product();
+        // Every choice where there are few; a draw of them otherwise, and
+        // a torn page in each drawn state.
+        let enumerate = space <= 64.0;
+        let n_states = if enumerate { space as usize } else { 48 };
+        // And every cut's torn pages: in each file, the last page with two
+        // versions or more, its newest version torn at each sector against
+        // zeroes and against its oldest, every other page its newest.
+        let mut torn: Vec<(usize, usize, usize, usize)> = Vec::new();
+        for (j, f) in pages.iter().enumerate() {
+            if let Some(p) = (0..f.len()).rev().find(|&p| f[p].len() > 2) {
+                for k in 1..CUT_PAGE / CUT_SECTOR {
+                    for other in [0, 1] {
+                        torn.push((j, p, k, other));
+                    }
+                }
+                torn.push((j, p, TEAR_OLD_FIRST, 1));
+                torn.push((j, p, TEAR_HEADER_NOISE, 0));
+            }
+        }
+        for k in 0..n_states + torn.len() {
+            let mut picks: Vec<Vec<usize>> = Vec::new();
+            let mut tears: Vec<Option<(usize, usize, usize)>> = Vec::new();
+            let mut rest = k;
+            for (j, f) in pages.iter().enumerate() {
+                let mut pick = Vec::new();
+                for versions in f {
+                    if k >= n_states {
+                        pick.push(versions.len() - 1);
+                    } else if enumerate {
+                        pick.push(rest % versions.len());
+                        rest /= versions.len();
+                    } else {
+                        pick.push(draw.below(versions.len()));
+                    }
+                }
+                let tear = if k >= n_states {
+                    let (tj, tp, tk, other) = torn[k - n_states];
+                    (tj == j).then_some((tp, tk, other))
+                } else {
+                    (!enumerate && !f.is_empty()).then(|| {
+                        let p = draw.below(f.len());
+                        (
+                            p,
+                            1 + draw.below(CUT_PAGE / CUT_SECTOR - 1),
+                            draw.below(f[p].len()),
+                        )
+                    })
+                };
+                picks.push(pick);
+                tears.push(tear);
+            }
+            let _ = std::fs::remove_dir_all(&crash);
+            std::fs::create_dir_all(&crash).unwrap();
+            // The store's other files as they stood at the cut: before the
+            // step's syncs, as the step before left them.
+            let others = if after { now } else { &snaps[c - 1] };
+            for (name, bytes) in others.iter().filter(|(n, _)| !n.starts_with("wal-")) {
+                std::fs::write(crash.join(name), bytes).unwrap();
+            }
+            for (j, (name, cut)) in cuts.iter().enumerate() {
+                if let Some(bytes) = cut.state(&picks[j], tears[j]) {
+                    std::fs::write(crash.join(name), bytes).unwrap();
+                }
+            }
+            let what = format!(
+                "{tag}: cut {} step {c}'s syncs, state {k} ({}), seed {seed:#x}",
+                if after { "after" } else { "before" },
+                if k >= n_states {
+                    "torn"
+                } else if enumerate {
+                    "enumerated"
+                } else {
+                    "drawn"
+                }
+            );
+            let db = match Db::open(&crash, opts.clone()) {
+                Ok(db) => db,
+                Err(e) => {
+                    let kept = crash.with_extension("failed");
+                    let _ = std::fs::remove_dir_all(&kept);
+                    copy_files(&crash, &kept);
+                    for (j, (name, cut)) in cuts.iter().enumerate() {
+                        eprintln!(
+                            "  {name}: durable {} chained_after {} snaps {:?} pick {:?} tear {:?}",
+                            cut.durable,
+                            cut.chained_after,
+                            cut.snaps
+                                .iter()
+                                .map(|b| b.map(|b| b.len()))
+                                .collect::<Vec<_>>(),
+                            picks[j],
+                            tears[j]
+                        );
+                    }
+                    eprintln!("  traced to the cut: {synced_by:?}");
+                    panic!("{what}: an honest power cut refused: {e}; the state kept in {kept:?}");
+                }
+            };
+            let ack = if after { acked[c] } else { acked[c - 1] };
+            every_key_of(&db, &batches[..ack], &what);
+            let shown = a_prefix_of(&db, &batches[..=c], &what);
+            assert!(
+                shown >= ack,
+                "{what}: {shown} batches of {ack} acknowledged"
+            );
+            drop(db);
+            states += 1;
+            if k >= n_states {
+                tore += 1;
+            } else if enumerate {
+                enumerated += 1;
+            } else {
+                drawn += 1;
+            }
+        }
+    }
+    eprintln!(
+        "cutmatrix {tag}: {states} states over {} cuts, {enumerated} enumerated, {drawn} drawn \
+         (seed {seed:#x}), {tore} torn at a sector, {pages_laid} page headers laid",
+        2 * (snaps.len() - 1)
+    );
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&crash);
+}
+
+#[test]
+fn every_honest_power_cut_of_a_paged_log_opens_under_always() {
+    cut_matrix("always", base(), CutPolicy::Always, 0x5a6e_0001);
+}
+
+#[test]
+fn every_honest_power_cut_of_a_paged_log_opens_under_every_n() {
+    cut_matrix("every3", base(), CutPolicy::EveryN(3), 0x5a6e_0003);
+}
+
+#[test]
+fn every_honest_power_cut_of_a_paged_log_opens_under_explicit() {
+    cut_matrix("explicit4", base(), CutPolicy::Explicit(4), 0x5a6e_0004);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn every_honest_power_cut_of_a_paged_log_opens_under_a_cipher() {
+    cut_matrix("cipher", under_cipher(), CutPolicy::Always, 0x5a6e_0005);
+    cut_matrix(
+        "cipher-explicit",
+        under_cipher(),
+        CutPolicy::Explicit(4),
+        0x5a6e_0006,
+    );
+}
+
+/// Every byte of a synced paged log with a bit changed, in a store of each
+/// kind (plain, in one file, under a cipher): the open refuses, or reads
+/// every commit, or reads a prefix that reaches every sequence a page
+/// header names -- the contract's limit: damage to a commit no header
+/// names, the one that began the last page written and every one after
+/// it, reads as the log's end, and no damage elsewhere does. The open that
+/// takes no account of the headers reads the damage short behind a header
+/// that names more, which the assert below refuses.
+fn damage_matrix(tag: &str, base: Options) {
+    let d = dir(&format!("dur-damage-{tag}"));
+    let opts = Options {
+        sync: SyncPolicy::Always,
+        // One file, no seal: every commit is in the log the bits are
+        // changed in.
+        seal_bytes: 1 << 30,
+        recycle_wal: false,
+        ..base
+    };
+    let size = |i: u32| [9u32, 3, 40, 21, 60, 6][(i % 6) as usize];
+    let batches: Vec<(char, u32)> = (0..30)
+        .map(|i| (char::from_u32(0x200 + i).unwrap(), size(i)))
+        .collect();
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    for &(b, n) in &batches {
+        put_batch(&mut db, b, n);
+    }
+    let log = {
+        let (p, _, _) = db.wal_durable();
+        p.file_name().unwrap().to_string_lossy().into_owned()
+    };
+    let paused = db.pause_segment_work();
+    let was = files_now(&d);
+    drop(paused);
+    drop(db);
+    let file = was[&log].clone();
+    assert!(
+        file.len() > 3 * CUT_PAGE,
+        "{tag}: premise: a log of four pages or more"
+    );
+    // The sequence after each batch: a `put` logs a delete and an append
+    // (`Db::put_pinned`), two numbers, and the commit one.
+    let mut ends = vec![0u64];
+    for &(_, n) in &batches {
+        ends.push(ends.last().unwrap() + 2 * n as u64 + 1);
+    }
+    // The greatest sequence a header of the pristine file names, read off
+    // its pages by their magic.
+    let head = if file.starts_with(b"SUPDBWE") { 76 } else { 8 };
+    let named = std::iter::once(head)
+        .chain((1..file.len().div_ceil(CUT_PAGE)).map(|k| k * CUT_PAGE))
+        .filter(|&at| file.get(at..at + 4) == Some(b"SUPG".as_slice()))
+        .map(|at| u64::from_le_bytes(file[at + 4..at + 12].try_into().unwrap()))
+        .max()
+        .unwrap();
+    assert!(
+        named > ends[batches.len() / 2],
+        "{tag}: premise: headers name most of the log"
+    );
+    let crash = dir(&format!("dur-damage-{tag}-cut"));
+    let (mut refused, mut whole, mut short) = (0u64, 0u64, 0u64);
+    for b in 0..file.len() {
+        let _ = std::fs::remove_dir_all(&crash);
+        std::fs::create_dir_all(&crash).unwrap();
+        for (name, bytes) in &was {
+            std::fs::write(crash.join(name), bytes).unwrap();
+        }
+        let mut f = file.clone();
+        f[b] ^= 1 << (b % 8);
+        std::fs::write(crash.join(&log), &f).unwrap();
+        let what = format!("{tag}: byte {b} of {} changed", file.len());
+        match Db::open(&crash, opts.clone()) {
+            Err(_) => refused += 1,
+            Ok(db) => {
+                let shown = a_prefix_of(&db, &batches, &what);
+                if shown == batches.len() {
+                    whole += 1;
+                } else {
+                    short += 1;
+                    assert!(
+                        ends[shown] >= named,
+                        "{what}: read short to sequence {}, where a page header names {named}",
+                        ends[shown]
+                    );
+                }
+            }
+        }
+    }
+    eprintln!(
+        "damagematrix {tag}: {} bytes: {refused} refused, {whole} read whole, {short} read short \
+         (the commits no header names); headers name to {named} of {}",
+        file.len(),
+        ends[batches.len()]
+    );
+    assert!(
+        refused > 0 && short > 0,
+        "{tag}: premise: damage both refused and past every header"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&crash);
+}
+
+#[test]
+fn damage_to_a_paged_log_is_refused_where_a_header_names_it() {
+    damage_matrix(
+        "plain",
+        Options {
+            one_file: false,
+            ..base()
+        },
+    );
+}
+
+#[test]
+fn damage_to_a_paged_log_is_refused_where_a_header_names_it_in_one_file() {
+    damage_matrix(
+        "onefile",
+        Options {
+            one_file: true,
+            ..base()
+        },
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn damage_to_a_paged_log_is_refused_where_a_header_names_it_under_a_cipher() {
+    damage_matrix("cipher", under_cipher());
+}
+
+/// A spare whose pages are another life's -- here another store's live
+/// log, paged, written under id 0 and naming sequences far past anything
+/// this store reaches -- recycled into this store's next log: the pages
+/// this life has not reached keep that life's headers, which are checked
+/// as of their own file's id and fail as this file's, so the store opens
+/// with every commit it acknowledged. No store makes such a spare (every
+/// spare is older than the life it is recycled into, and names less), so
+/// the test builds it, as a liar; a check not tied to the file's life, or
+/// a header counted without its check, reads those pages as this file's
+/// and refuses an honest store.
+#[test]
+fn a_spare_from_another_life_names_nothing_in_the_log_it_becomes() {
+    let liar_dir = dir("dur-liar-source");
+    let mut liar_store = Db::create(
+        &liar_dir,
+        Options {
+            sync: SyncPolicy::Always,
+            seal_bytes: 1 << 30,
+            ..base()
+        },
+    )
+    .unwrap();
+    for i in 0..300 {
+        put_batch(&mut liar_store, char::from_u32(0x300 + i).unwrap(), 12);
+    }
+    let liar = std::fs::read(liar_store.wal_durable().0).unwrap();
+    drop(liar_store);
+    let d = dir("dur-liar");
+    let opts = Options {
+        sync: SyncPolicy::Always,
+        seal_bytes: 16 << 10,
+        recycle_wal: true,
+        wal_ahead_bytes: 0,
+        ..base()
+    };
+    drop(Db::create(&d, opts.clone()).unwrap());
+    let spare = d.join("spare-00000000");
+    assert!(spare.exists(), "premise: the store made its spare");
+    assert!(
+        liar.len() > 4 * CUT_PAGE && liar.starts_with(b"SUPDBWL\x14"),
+        "premise: a paged liar"
+    );
+    std::fs::write(&spare, &liar).unwrap();
+    let mut db = Db::open(&d, opts.clone()).unwrap();
+    let mut batches = Vec::new();
+    let mut i = 0;
+    // Until the spare is the live log, and a page into it.
+    while !(db.wal_durable().0.ends_with("wal-00000001") && db.wal_durable().2 > CUT_PAGE as u64) {
+        let b = (char::from_u32(0x400 + i).unwrap(), 5);
+        put_batch(&mut db, b.0, b.1);
+        batches.push(b);
+        i += 1;
+        assert!(i < 2000, "premise: a rotation took the spare");
+    }
+    let live = std::fs::read(db.wal_durable().0).unwrap();
+    assert!(
+        live.len() >= liar.len().min(16 << 10),
+        "premise: the recycled log kept the liar's pages"
+    );
+    let crash = dir("dur-liar-cut");
+    copy_live(&db, &d, &crash);
+    drop(db);
+    let db = Db::open(&crash, opts).expect("a spare's last life names nothing here");
+    every_key_of(&db, &batches, "the liar's spare");
+    drop(db);
+    for p in [&liar_dir, &d, &crash] {
+        let _ = std::fs::remove_dir_all(p);
     }
 }

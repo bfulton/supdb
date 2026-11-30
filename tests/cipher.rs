@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use supdb::{Db, Encryption, Options, StoreCipher, Upkeep};
 
 mod common;
-use common::{kv, vf, Gcm};
+use common::{kv, log_stream, log_unstream, vf, Gcm};
 
 fn cipher(n: u8) -> StoreCipher {
     StoreCipher::new(Gcm::new(&[n; 32]), Gcm::new).key_id(u64::from(n))
@@ -1022,8 +1022,12 @@ fn a_changed_byte_is_refused_or_is_where_the_log_ends() {
             }
         }
     }
+    // A changed byte of the log reads as an earlier state only in the last
+    // commit synced, which no page header names yet; every other is refused
+    // by the header that names it, so `earlier` may be none of the bytes
+    // changed here (the damage test in tests/durable.rs takes every byte).
     assert!(
-        refused > 0 && unread > 0 && earlier > 0 && whole > 0,
+        refused > 0 && unread > 0 && whole > 0,
         "refused {refused}, unread {unread}, earlier {earlier}, whole {whole}"
     );
     // And untouched, it opens whole.
@@ -1249,10 +1253,12 @@ fn a_write_on_a_read_answers_the_failure_its_read_met(tag: &str, write: &WriteOn
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The log cut at any byte, as a power loss cuts it, opens: as the commits
-/// whose records are whole before the cut, each a state the store
-/// acknowledged, later for a later cut, and the whole store for the whole
-/// log.
+/// The log cut at any byte opens as the commits whose records are whole
+/// before the cut, each a state the store acknowledged, later for a later
+/// cut, and the whole store for the whole log -- or is refused, where the
+/// cut keeps a page header that names a commit it took: a sync had covered
+/// that commit, so no power cut takes it, and the store is not opened as
+/// one that lost it.
 #[test]
 fn a_log_cut_anywhere_opens_as_the_commits_before_the_cut() {
     let dir = scratch("cut");
@@ -1264,10 +1270,18 @@ fn a_log_cut_anywhere_opens_as_the_commits_before_the_cut() {
         .expect("a log");
     let mut last = 0;
     let mut states = std::collections::BTreeSet::new();
+    let mut named = 0;
     for cut in (0..bytes.len()).step_by(7).chain([bytes.len()]) {
         restore(&dir, &pristine);
         std::fs::write(dir.join(log), &bytes[..cut]).unwrap();
-        let db = Db::open(&dir, tiny(4)).unwrap_or_else(|e| panic!("cut at {cut}: {e}"));
+        let db = match Db::open(&dir, tiny(4)) {
+            Ok(db) => db,
+            Err(e) if e.to_string().contains("a durable commit is missing") => {
+                named += 1;
+                continue;
+            }
+            Err(e) => panic!("cut at {cut}: {e}"),
+        };
         let d = digest_of(&db);
         let at = history
             .iter()
@@ -1279,6 +1293,10 @@ fn a_log_cut_anywhere_opens_as_the_commits_before_the_cut() {
     }
     assert_eq!(last, history.len() - 1, "the whole log is the whole store");
     assert!(states.len() > 3, "the cuts fell in {} states", states.len());
+    assert!(
+        named > 0,
+        "premise: a cut kept a header naming what it took"
+    );
 }
 
 /// What a crash leaves in the directory beside the store: an envelope no
@@ -1622,7 +1640,7 @@ fn a_recycled_log_under_a_cipher_holds_what_was_committed_and_no_more() {
     // The premise: what stands under the next log's name is a sealed log's
     // header of a kind, a key wrapped for another file.
     assert!(
-        kept.starts_with(b"SUPDBWE") && matches!(kept.get(7), Some(4..=6)),
+        kept.starts_with(b"SUPDBWE") && matches!(kept.get(7), Some(0x14..=0x16)),
         "{:?}",
         &kept[..8.min(kept.len())]
     );
@@ -3361,7 +3379,7 @@ fn a_changed_byte_in_a_logs_header_is_refused() {
     const HEAD: usize = 76;
     assert!(
         bytes.starts_with(b"SUPDBWE")
-            && bytes[7] == 4
+            && bytes[7] == 0x14
             && bytes[8..16] == id.to_le_bytes()
             && bytes.len() > HEAD,
         "{log}: {:?}",
@@ -3391,7 +3409,9 @@ fn a_changed_byte_in_a_logs_header_is_refused() {
             &format!("byte {at} of the name"),
         );
     }
-    for kind in [5u8, 6] {
+    // Every other kind a sealed log can be, paged or not: the key was
+    // wrapped as of this one.
+    for kind in [0x15u8, 0x16, 4, 5, 6] {
         let mut bad = bytes.clone();
         bad[7] = kind;
         refused(&bad, changed, &format!("kind {kind}"));
@@ -3495,7 +3515,9 @@ fn a_loose_log_chained_in_place_opens_either_side_of_the_write() {
     drop(paused);
     let loose: Vec<(String, Vec<u8>)> = listed
         .into_iter()
-        .filter(|(n, b)| n.starts_with("wal-") && b.starts_with(b"SUPDBWE") && b.get(7) == Some(&5))
+        .filter(|(n, b)| {
+            n.starts_with("wal-") && b.starts_with(b"SUPDBWE") && b.get(7) == Some(&0x15)
+        })
         .collect();
     assert!(!loose.is_empty(), "the premise, a loose sealed log");
     db.sync().unwrap();
@@ -3512,7 +3534,7 @@ fn a_loose_log_chained_in_place_opens_either_side_of_the_write() {
     let kept: Vec<_> = loose
         .iter()
         .filter_map(|(n, b)| Some((n, b, &synced.iter().find(|(m, _)| m == n)?.1)))
-        .filter(|(_, _, after)| after[7] == 4)
+        .filter(|(_, _, after)| after[7] == 0x14)
         .collect();
     assert!(
         kept.iter().any(|(n, _, _)| **n == newest),
@@ -3718,10 +3740,11 @@ fn a_write_past_one_sealed_record_is_sealed_as_several() {
     let was = snapshot(&dir);
     drop(db);
     restore(&dir, &was);
-    let file = std::fs::read(dir.join(&log)).unwrap();
+    let raw = std::fs::read(dir.join(&log)).unwrap();
+    let (file, _) = log_stream(&raw);
     assert!(file.len() > 20_000, "premise: the batch in the log");
-    // The records, by their lengths behind the sealed header: the batch
-    // past what one holds is in twenty or more.
+    // The records, by their lengths behind the sealed header, in the log's
+    // stream: the batch past what one holds is in twenty or more.
     let (mut at, mut records) = (8 + 8 + 12 + 32 + 16, 0);
     while at + 4 <= file.len() {
         let len = u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
@@ -3749,76 +3772,164 @@ fn a_write_past_one_sealed_record_is_sealed_as_several() {
     // Cut inside the batch's records: the batch and what follows lost, the
     // commit before kept.
     restore(&dir, &was);
-    std::fs::write(dir.join(&log), &file[..file.len() / 2]).unwrap();
+    std::fs::write(dir.join(&log), &raw[..raw.len() / 2]).unwrap();
     let db = Db::open(&dir, opts).unwrap();
     assert_eq!(read(&db, b"a"), vec![b"before".to_vec()]);
     assert!(read(&db, b"b").is_empty() && read(&db, b"c").is_empty() && read(&db, b"d").is_empty());
 }
 
-/// A write sealed as several records whose first record was changed, in a
-/// log whose records a seal covers (`seal_rotates_wal` off): the records
+/// A sealed write that fails after a record of it landed is cut back to
+/// where it began, and the page of the log's end the writer keeps for the
+/// write that next rides from its page's start (`Wal::ride`) is read again
+/// from the file (`Wal::load_tail`): the record that landed had crossed into
+/// the next page, so the page kept was that one's. The batch stays staged,
+/// the commit after it writes it riding from the page's start, and every
+/// commit acknowledged opens.
+#[test]
+fn a_sealed_write_refused_after_a_record_landed_keeps_the_page_on_the_file() {
+    let dir = scratch("sealed-refused-part");
+    let opts = Options {
+        direct_ingest: false,
+        ..under(1)
+    };
+    let read = |db: &Db, k: &[u8]| {
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        db.read_all(k, vf(&mut |v| out.push(v.to_vec()))).unwrap();
+        out
+    };
+    let mut db = Db::create(&dir, opts.clone()).unwrap();
+    let fill: Vec<u8> = (0..3_700u32).map(|i| (i % 241) as u8).collect();
+    db.put(b"a", &fill);
+    db.commit().unwrap();
+    db.sync().unwrap();
+    let (_, _, before) = db.wal_durable();
+    assert!(
+        (3_500..4_096).contains(&before),
+        "premise: the log's end late in its first page: {before}"
+    );
+    db.log_records_at_most(600);
+    db.fail_wal_record(1);
+    let big: Vec<u8> = (0..3_000u32).map(|i| (i % 251) as u8).collect();
+    db.put(b"b", &big);
+    let e = db.commit().unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("injected: a log record's write failed"),
+        "{e}"
+    );
+    let (log, _, after) = db.wal_durable();
+    assert_eq!(after, before, "the failed write was cut back");
+    assert_eq!(
+        std::fs::metadata(&log).unwrap().len(),
+        before,
+        "the file cut back to where the write began"
+    );
+    db.put(b"c", b"beside it");
+    db.commit().expect("the commit after the refused write");
+    let (_, _, end) = db.wal_durable();
+    assert!(
+        end > 4_096 + 3_000,
+        "premise: the batch written past the first page: {end}"
+    );
+    db.sync().unwrap();
+    drop(db);
+    let db = Db::open(&dir, opts).unwrap();
+    assert_eq!(read(&db, b"a"), vec![fill]);
+    assert_eq!(
+        read(&db, b"b"),
+        vec![big],
+        "the batch the refused write staged"
+    );
+    assert_eq!(read(&db, b"c"), vec![b"beside it".to_vec()]);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A write sealed as several records one of which was changed, in a log
+/// whose records a seal covers (`seal_rotates_wal` off): the records
 /// behind it that begin no batch are the rest of that write, their first
 /// bytes no frame's, and are passed over; the first behind them that
 /// begins a batch begins it below what the seal covers, so what failed was
 /// covered, and the open reads on past it to the commit after the seal.
-/// Where the walk took the first record behind as a batch's, or stopped
-/// at it, the commit after the seal was dropped.
+/// Changed at the write's first record, where the walk took the first
+/// record behind as a batch's, or stopped at it, the commit after the seal
+/// was dropped; changed at its third, the two records before it had left
+/// the write's head in the frames the walk reads, the record taken was
+/// laid behind that cut batch, and the walk ended at the cut, the commit
+/// after the seal dropped again (the coordinator's read of step 0).
 #[test]
 fn a_changed_record_of_a_covered_write_sealed_as_several_is_read_past() {
-    let dir = scratch("sealed-split-covered");
-    let opts = Options {
-        direct_ingest: false,
-        seal_rotates_wal: false,
-        ..under(1)
-    };
-    let mut db = Db::create(&dir, opts.clone()).unwrap();
-    db.put(b"a", b"before");
-    db.commit().unwrap();
-    db.log_records_at_most(1000);
-    let big: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
-    db.put(b"b", &big);
-    db.commit().unwrap();
-    db.put(b"c", b"covered too");
-    db.commit().unwrap();
-    db.flush().unwrap();
-    db.settle().unwrap();
-    db.put(b"d", b"after the seal");
-    db.commit().unwrap();
-    let log = {
-        let (p, _, _) = db.wal_durable();
-        p.file_name().unwrap().to_string_lossy().into_owned()
-    };
-    let was = snapshot(&dir);
-    drop(db);
-    restore(&dir, &was);
-    let mut file = std::fs::read(dir.join(&log)).unwrap();
-    let mut starts = Vec::new();
-    let mut at = 8 + 8 + 12 + 32 + 16;
-    while at + 4 <= file.len() {
-        let len = u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
-        if len == 0 || at + 4 + 12 + len + 16 > file.len() {
-            break;
+    for changed in [1usize, 3] {
+        let dir = scratch(&format!("sealed-split-covered-{changed}"));
+        let opts = Options {
+            direct_ingest: false,
+            seal_rotates_wal: false,
+            ..under(1)
+        };
+        let mut db = Db::create(&dir, opts.clone()).unwrap();
+        db.put(b"a", b"before");
+        db.commit().unwrap();
+        db.log_records_at_most(1000);
+        let big: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+        db.put(b"b", &big);
+        db.commit().unwrap();
+        db.put(b"c", b"covered too");
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        db.put(b"d", b"after the seal");
+        db.commit().unwrap();
+        let log = {
+            let (p, _, _) = db.wal_durable();
+            p.file_name().unwrap().to_string_lossy().into_owned()
+        };
+        let was = snapshot(&dir);
+        drop(db);
+        restore(&dir, &was);
+        let file = std::fs::read(dir.join(&log)).unwrap();
+        let (mut stream, _) = log_stream(&file);
+        let mut starts = Vec::new();
+        let mut at = 8 + 8 + 12 + 32 + 16;
+        while at + 4 <= stream.len() {
+            let len = u32::from_le_bytes(stream[at..at + 4].try_into().unwrap()) as usize;
+            if len == 0 || at + 4 + 12 + len + 16 > stream.len() {
+                break;
+            }
+            starts.push(at);
+            at += 4 + 12 + len + 16;
         }
-        starts.push(at);
-        at += 4 + 12 + len + 16;
+        assert!(
+            starts.len() >= 24,
+            "premise: a, b in twenty or more, c, d: {}",
+            starts.len()
+        );
+        // A byte of the ciphertext of one of b's records.
+        stream[starts[changed] + 4 + 12 + 5] ^= 1;
+        std::fs::write(dir.join(&log), log_unstream(&file, &stream)).unwrap();
+        let read = |db: &Db, k: &[u8]| {
+            let mut out = Vec::new();
+            db.read_all(k, vf(&mut |v| out.push(v.to_vec()))).unwrap();
+            out
+        };
+        let db = Db::open(&dir, opts).expect("a covered record read past");
+        assert_eq!(
+            read(&db, b"b"),
+            vec![big],
+            "record {changed}: b, from the seal"
+        );
+        assert_eq!(
+            read(&db, b"c"),
+            vec![b"covered too".to_vec()],
+            "record {changed}"
+        );
+        assert_eq!(
+            read(&db, b"d"),
+            vec![b"after the seal".to_vec()],
+            "record {changed}: the commit after the seal"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
-    assert!(
-        starts.len() >= 24,
-        "premise: a, b in twenty or more, c, d: {}",
-        starts.len()
-    );
-    // A byte of the ciphertext of b's first record.
-    file[starts[1] + 4 + 12 + 5] ^= 1;
-    std::fs::write(dir.join(&log), &file).unwrap();
-    let read = |db: &Db, k: &[u8]| {
-        let mut out = Vec::new();
-        db.read_all(k, vf(&mut |v| out.push(v.to_vec()))).unwrap();
-        out
-    };
-    let db = Db::open(&dir, opts).expect("a covered record read past");
-    assert_eq!(read(&db, b"b"), vec![big], "b, from the seal");
-    assert_eq!(read(&db, b"c"), vec![b"covered too".to_vec()]);
-    assert_eq!(read(&db, b"d"), vec![b"after the seal".to_vec()]);
 }
 
 /// The second review's item 6: under `SyncPolicy::Explicit` a spill holds

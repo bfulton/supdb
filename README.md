@@ -10,6 +10,14 @@ from either source.
 - A durable commit is one log append and one `fdatasync`: the WAL's, or, for
   keys arriving above the store's greatest, the segment they are written
   into. Batches are atomic, and `Txn` builds one.
+- The log is laid in 4096-byte pages, each beginning with a header that
+  names the commits a sync had made durable when it was written; the page
+  a commit begins in is given a new one at each commit. Damage to a commit
+  a header names is refused at the `open`, the directory as found, and so
+  is the log cut short of a commit a header it keeps names. Damage to the
+  last commit synced, which no header names yet, reads as the log's end, as
+  a torn write does, and so does a cut that takes the headers naming what
+  it took.
 - Data lives in immutable sealed segments behind a flat hash index. Compaction
   partitions by key range, so a read routes to one partition and the recent
   pieces over it.
@@ -360,9 +368,12 @@ directory made without the key does, each held by the test named
   slot, as after a torn write, and opens as the state it names, or is
   refused where the log no longer reaches back to it
   (`a_fall_back_under_a_cipher_past_a_slot_whose_log_retired_is_refused`);
-- a byte changed in a log record: the log ends before that record, as at a
-  torn write, and the store opens as a state it acknowledged
-  (`a_changed_byte_is_refused_or_is_where_the_log_ends`);
+- a byte changed in a log record: the `open` is refused where a page's
+  header names the commit, and otherwise -- the last commit synced -- the
+  log ends before that record, as at a torn write, and the store opens as
+  a state it acknowledged
+  (`damage_to_a_paged_log_is_refused_where_a_header_names_it_under_a_cipher`,
+  `a_changed_byte_is_refused_or_is_where_the_log_ends`);
 - a byte changed in a log file's header: the `open` is refused, the
   directory as found; a header the store wrote for another file, which a
   crash at a rotation leaves, reads as a log with nothing in it

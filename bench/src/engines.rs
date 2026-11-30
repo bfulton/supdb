@@ -6232,6 +6232,9 @@ impl Engine for Supdb {
             ("wal_dropped", db.wal_held().dropped as f64),
             ("wal_spilled", db.wal_held().spilled as f64),
             ("wal_spills", db.wal_held().spills as f64),
+            // The page headers the log laid: the count that says the
+            // paged log's mechanism fired in an arm.
+            ("wal_pages", db.wal_held().pages as f64),
             ("snapshot_builds", db.snapshot_builds() as f64),
             ("snapshots_stood", db.snapshots_stood() as f64),
             ("snapshot_extends", db.snapshot_extends() as f64),
@@ -9857,7 +9860,18 @@ mod tests {
                 .unwrap()
                 .map(|e| e.unwrap())
                 .filter(|e| e.file_name().to_string_lossy().starts_with("wal-"))
-                .map(|e| e.metadata().unwrap().len().saturating_sub(8))
+                .map(|e| {
+                    // The log's header: its own eight bytes, and page 0's
+                    // sixteen behind them where its kind says it is laid in
+                    // pages.
+                    let b = std::fs::read(e.path()).unwrap();
+                    let head = if b.get(7).is_some_and(|k| k & 0x10 != 0) {
+                        24
+                    } else {
+                        8
+                    };
+                    (b.len() as u64).saturating_sub(head)
+                })
                 .sum()
         };
         let count = |e: &Supdb, name: &str| -> f64 {

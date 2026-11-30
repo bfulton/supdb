@@ -58,8 +58,16 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   a cipher shows today (`vault::shown`) out with it. The log's files become
   runs of the file, with no header of a file's own to say whether a gap before
   one is a tail lost or damage (the chained and loose kinds): the headers of
-  the log's pages say it, if the page headers' design finds that they say all
-  the kinds do, and under a cipher the kind's rewrap goes with the kinds.
+  the log's pages say it, and under a cipher the kind's rewrap goes with the
+  kinds. The headers say all a kind does but from the first sync after a
+  loose rotation until a header is next written, so the kinds go once
+  `chain` rewrites the live page's header to name what the loose files' and
+  runs' syncs covered, and the log's durable mark counts a closed run's
+  commits once a sync covers them (`release/findings/wal-pages.md`, case c). A
+  log file of the kind before the pages, which no release wrote, is read
+  and appended in its own layout until the next rotation begins a paged
+  file, and damage in it reads as a torn tail until then; its reading goes
+  with the kinds.
   Open: the file's extension, `.sup` or one of its own, and with it what a
   segment published on its own is called. Done when the default is set where
   the suite reads it better and the gate passes, or the layout is refuted.
@@ -352,6 +360,13 @@ a tenth behind its comparator or behind a shape the engine already reaches.
 
 ## Low priority
 
+- [ ] **The log's replay without its copy.** An open copies each log file's
+  frames out from around its page headers before it walks them
+  (`wal_unlay`): 16.5 instructions an operation of the merge probe of the
+  27 the pages cost there (`bench/DESIGN.md`). A walk of the mapped file
+  that steps over the headers where it reads a frame builds no stream.
+  Done when `COST_BASE=40c70e4d sh scripts/check.sh cost` reads `merge`
+  within the headers' own read, with the cut and damage matrices green.
 - [ ] **`src/db.rs` in modules.** The engine is one file of sixty-six
   thousand lines, five thousand of them its unit tests. A split changes
   nothing a store does and was put after the first tag (the owner,
