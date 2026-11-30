@@ -18,7 +18,8 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   builder shares with the evictor waits on it in turn, a chunk it left
   mid-fill first. Beside the builds, `supdb-cipher`'s scan after the
   ten-percent burst, ycsb-D and ycsb-E lean slower for it
-  (`release/findings/cipher-bound.md`). Wanted (the owner, 2026-11-29):
+  (`release/findings/cipher-bound.md` at `07dec03b`). Wanted (the owner,
+  2026-11-29):
   nothing the evictor or a read waits on is held by a thread of the idle
   class. First, a builder that shares nothing: it reads its segment beside the
   cache, into a buffer of its own, as a merge reads its inputs, and stays in
@@ -63,6 +64,28 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   segment published on its own is called. Done when the default is set where
   the suite reads it better and the gate passes, or the layout is refuted.
   Design: `scratch/onefile/design.md` at `5b81772`.
+- [ ] **A settled layout on record.** `README.md` says the layout is not
+  settled, and nothing yet holds a later release to this one's stores.
+  `tests/data` has no store: the upgrade path is tested on files this tree
+  writes with a marker rewritten, and a layout changed with no magic moved
+  passes every test. Spare fields are not checked on read, so none can be
+  given a meaning without a magic moved. An open upgrades an older store in
+  place, for good, and says nothing. `STORE_FORMAT_OLDEST` is 1, a promise of
+  versions no release wrote and no fixture holds. The one-file layout's
+  version, 3, is on the line a plain store's next version would take, and
+  its head's version word is read by no open
+  (`release/findings/format.md` at `07dec03b`: F2, F4, F8, F11, F12). Done,
+  with the store in one file, when a clean store and a crashed one of the
+  settled version are checked in and read by a test and by `web/`; today's
+  writer is held to a checked-in segment byte for byte; each spare field is
+  checked zero or has a written rule; the oldest version promised is one a
+  fixture holds; and `README.md` says what an open does to an older store.
+- [ ] **`flatindex`'s in-place variants out of the public API.** `plan`,
+  `plan_inline`, `encode` and `encode_inline` are public and take
+  `insert_slack` and `record_slack`, the knobs of a store updated in place,
+  which no engine path writes and the readers still parse
+  (`release/findings/format.md` at `07dec03b`, F6). Done when the knobs are
+  the crate's own and a reader may refuse a section that carries them.
 - [ ] **A scan's limit counts the keys it answers.** `scan(from, limit)`
   counts deleted keys the store still records, so a page comes back
   short: with eight of the first sixteen keys deleted, a scan of ten hands
@@ -198,7 +221,9 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   settle, which killed it at five million keys under 640 MiB, hold nothing
   of the cache: twelve lag sweeps of twelve passed at `471ec44`, at worst
   25-58 MiB from the limit. A seal's output and a run's file reach the
-  cache's room unannounced; `supdb-cipherauto` was lost once at ten million
+  cache's room unannounced, and `Vault::page_of` adopts a whole file with no
+  look at the room, the segment work's opens among them; `supdb-cipherauto`
+  was lost once at ten million
   keys under 1.25 GiB (`26315ea`). Done when ten sittings of the lag sweep
   and the mixes, over numbered keys and ids, kill nothing at three and ten
   million keys under 1 GiB and 1.25 GiB.
@@ -256,8 +281,11 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   as it asks for the cipher, the feature giving both. Done when a store is
   made and opened under the feature with a key and nothing else, the suite
   has an arm of it, the adapter's contract is written on the trait (a record
-  that fails its tag leaves what it was handed untouched, the tag is compared
-  in constant time, a key is thirty-two bytes), and a store holds the cipher
+  that fails its tag leaves what it was handed untouched; the tag is 128
+  bits, whole, and compared in constant time; the associated data is
+  authenticated; the nonce is used as given; a key is thirty-two bytes, all
+  used, and serves no other scheme) with known answers an adapter can be run
+  against, and a store holds the cipher
   it is given to the first of those where it takes it.
 - [ ] **An export and an import in a standard format.** A store under a
   cipher keeps no reader of an earlier layout (`README.md`), so the way
@@ -390,9 +418,10 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   random wide 3`, the binaries alternated), and `sh scripts/cost.sh 1701c3f
   shared_update` counts +4.00 instructions an update. The copy itself is
   level; the rest is on `write_shared`'s lines for the reader's leave, an
-  atomic access and the chain's match (`release/findings/unsafe.md`, the
-  third round). Done when the commit that added them is named and the update
-  pairs at or above `1701c3f`'s in two sittings.
+  atomic access and the chain's match (`release/findings/unsafe.md` at
+  `07dec03b`, the third round); beside them `key_cells` looks its block up
+  three times for one header. Done when the commit that added them is named
+  and the update pairs at or above `1701c3f`'s in two sittings.
 
 ## Low priority
 
@@ -512,8 +541,12 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   them in flight at a crash, and the wake of the threads that park between
   turns survives its mutant. Done when each mutant fails.
 - [ ] **Two states of the settle no test builds.** A frozen batch cut by a
-  budget, and the cache's bind at the fill's check. Done when a test builds
-  each and its mutant fails, or the path is shown unreachable and removed.
+  budget, and the cache's bind at the fill's check. Beside them, no test
+  fails a `State::keeps_short` that reads the position before the kept list:
+  in the seam that holds a freeze beside a look (`Db::look_inside_a_freeze`)
+  the look trims before the publish, where the order makes no difference.
+  Done when a test builds each and its mutant fails, or the path is shown
+  unreachable and removed.
 - [ ] **Concurrent writers with conflict detection.** Transactions from
   several threads that commit or are refused on a conflict, as RocksDB's
   `TransactionDB` does, where today one writer applies every batch.
@@ -595,7 +628,10 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   the same store with no slot synced and nothing checked; folding the check
   to segments whose fences take each key did not move it. The check opens
   each unnamed segment whole (`Blob::open`, its checksum row) for one key,
-  and each holder whole. Done when the open's phases are stamped and, if the
+  and each holder whole. No test bounds an open's time or its reads, and
+  the bounded rows run `recover` only where asked (`--passes recover`), so a
+  recovery out of core is unmeasured. Done when the open's phases are
+  stamped, a recovery is in a bounded row and, if the
   whole opens are the cost, a last-key read checked only where it reads is
   priced against them.
 - [ ] **A write's first touch of the memtable's index.** Through the lag
@@ -653,8 +689,9 @@ a tenth behind its comparator or behind a shape the engine already reaches.
 - [ ] **A store under a cipher on another platform.** The memory files a
   file is written in and the cache gives pages back from are Linux's
   (`memfd_create`, `MADV_REMOVE`), so elsewhere `Encryption::Cipher` is
-  refused before it writes anything. Done when a store under a cipher opens
-  and passes `tests/cipher.rs` on macOS.
+  refused before it writes anything, which no test off Linux holds. Done
+  when a store under a cipher opens and passes `tests/cipher.rs` on macOS,
+  and until then when a test there holds the refusal.
 - [ ] **A store under a cipher, in its cache, at the plain store's rate.**
   With the whole store in its cache a reader under a cipher still asks for
   every range before it reads it: point reads trail the store in the clear a
@@ -737,14 +774,17 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   Done when every read a build makes in the data file is bounded to its
   extent, the mapping advised random and asked ahead in pieces, and the
   one-file arm's builds are priced with it.
-- [ ] **The hosted gates green on main.** At #35's merge (`09cadec0`) the
-  x64 `test` leg failed `tests/settle.rs`'s
-  `a_copy_of_fixed_size_records_is_one_stream_until_a_write_it_cannot_take`,
-  its copies dropped across a merge that kept their keys; here it failed
-  once in about 150 whole runs of the binary. At #35's head the ARM leg had
-  failed a `tests/durable.rs` case not reached. The door's libc test fails
-  a vendored or offline registry. Done when every job of `ci.yml` passes at
-  main's head and the settle state is held through a seam.
+- [ ] **The hosted gates green on main.** Two hosted failures have a
+  mechanism forced and fixed here and a hosted cause not named:
+  `a_build_ahead_bought_while_in_flight_is_trusted_at_once_where_its_read_back_read_the_device`
+  (ARM, the `onefile` group: a build left without its word, both known ways
+  for `zfile::reads_device` to be wrong fixed since) and
+  `builds_ahead_under_a_cipher_seal_their_form_files_and_keep_them_cold` (a
+  drop that took nothing). The first prints the counts that tell its causes
+  apart (`drops_again`, `drops_short`). At #35's head the ARM leg had failed
+  a `tests/durable.rs` case not reached. The door's libc test fails a
+  vendored or offline registry. Done when every job of `ci.yml` passes at
+  main's head; a failure of either test before then is read by its counts.
 - [ ] **The count's verdict by function.** `sh scripts/cost.sh` exits red by
   function, so a function the other build inlines reads as a gain beside the
   caller that lost more; loop-head padding counts as instructions
@@ -768,15 +808,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   change by change, and a count sees no stall. Done when the quick, full and
   bounded rows at `09cadec` stand beside the same rows at `99d44af` on one
   host, and no cell of the plain arms is on the worse side.
-- [ ] **The `zpages` tests' waits under load.** Four copies of the checked
-  `zpages` binary at once fail most rounds, before and after the encryption
-  work alike, in tests that wait on the wall clock or a count of rounds for
-  a controller state
-  (`scans_after_a_quiet_stretch_have_the_cold_form_files_asked_for` most
-  often); one copy passes. Each moves to a wait on the state
-  (`drive_to_built`, `tick_until_built`) test by test, since a bulk change
-  broke tests exact to a tick. Done when four copies at once pass three
-  rounds.
 - [ ] **Defaults inherited unpriced under a cipher.** `bounds_by_heads` and
   `land_bounds_read` were made defaults on pairings of plain stores, and the
   cipher arms run them with no arm that has them off. Done when each is
@@ -805,7 +836,13 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   readers or the wasm module); what each `Encryption` mode protects; what
   counts as a vulnerability; what an embedder must do; and what is said and
   not fixed: the unkeyed index hash, a blob replaced only by rename, the
-  browser's short-lived read-only credentials. Done when it is written,
+  browser's short-lived read-only credentials and its running `supdb.wasm`
+  unhashed; under a kernel key, that a device read at several moments shows
+  which blocks changed and can be put back block by block, and that `lock`
+  gives the kernel the key again to learn its identifier; under a cipher,
+  what stays in the clear beside names and sizes (each envelope's plaintext
+  length, the manifest's sequence, the logs' ids, the suffix that tells an
+  index from a form file). Done when it is written,
   after the reporting channel and whether `Db::open` of a copied store is in
   scope are decided.
 - [ ] **The read-only parsers fuzzed behind a valid checksum.** `Blob`,
@@ -814,7 +851,12 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   recomputed rows (`tests/forged.rs`), every reader held to no panic and no
   endless read. Still to forge under their own checksums: the block table, a
   block's chunks and the superblock's two slots; and the wasm ABI is not
-  driven at all. Done when each is, with a known-red run for each.
+  driven at all. The harness that changes a store's and a segment's bytes
+  (`release/findings/hostile-input/harness` at `07dec03b`) built no store that
+  kept a form file, so none was changed, and its runs under AddressSanitizer
+  were shorter than its plain ones. Done when each is, with a known-red run
+  for each, a form file among the files changed, and the long ranges run
+  under AddressSanitizer.
 - [ ] **The checked LZ4 decoder on the path an untrusted blob reaches.**
   `lz4_flex` is built without `safe-decode`, so `src/block.rs` decodes
   blocks of a file the reader did not write with the crate's unsafe decoder,
@@ -825,3 +867,106 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   differential fuzz found the empty key and the long common prefix; the
   guarantee is stated nowhere. Done when the crate docs state it and the
   fuzz draws from the whole of the key and value space under it.
+- [ ] **A damaged ordered index under a cipher, rebuilt.** A changed byte in
+  an ordered index's envelope fails its tag, and every read and write after
+  it answers the error, where a store in the clear rebuilds the index
+  (`Db::ord_rebuilt`): the cache takes only a form file as one it can do
+  without (`pager.rs`, `regenerable`). Done when a failed tag on an ordered
+  index is answered by a rebuild, held by a test with a changed byte.
+- [ ] **A segment lent from an unaligned buffer.** The block table's parse
+  and a record tail's refuse bytes not aligned for `BlockRec` or `Ext`
+  (`src/flatindex.rs`), so a valid segment lent from a buffer at an odd
+  address is refused at open ("the block table is not readable"), and six
+  `flatindex` tests fail under Miri for it. Done when the table is read
+  unaligned, or copied where it is not aligned, and a segment opens at every
+  offset of eight.
+- [ ] **`Db::crash` gives back the store's memory.** The tests' crash keeps
+  mappings of each store it ends, for good, and a process that crashes
+  stores by the thousand runs out of them
+  (`release/findings/hostile-input/harness` at `07dec03b`: `hostile leak 0 501
+  crash` beside `hostile leak 0 501 close`). Done when a crash frees the
+  store's anonymous memory once its threads have ended, or its doc says what
+  it keeps.
+- [ ] **Unsafe code's contracts in types and checks.** Four lows of the
+  unsafe pass (`release/findings/unsafe.md` at `07dec03b`: US-4, US-5, US-7,
+  US-8). `prefetch_lines` forms addresses outside its allocation with `add`.
+  `MmapBytes::open` is safe and public, and a file truncated or rewritten
+  under it is a fault, or bytes changing under a slice. `RetiredForm`,
+  `RetiredSnap`, `RetiredZ`, `Op` and `WriterOp` own raw pointers and are
+  built in safe code. Nine invariants are held by `debug_assert!` alone.
+  Done when the first wraps, the second's contract is in its doc or its
+  signature, the third are made by an `unsafe fn` or from a `Box`, and each
+  of the fourth is an `assert!` off the hot path or says that the checked
+  profile holds it.
+- [ ] **The store's threads joined at close.** ThreadSanitizer reports the
+  `go_away` thread and the upkeep thread running after a test's store is
+  dropped (`tests/share.rs`, `tests/jobs_mapped.rs`;
+  `release/findings/unsafe.md` at `07dec03b`, US-9); `scripts/tsan.sh` reads
+  data races, so nothing fails. Done when `close` and `Drop` join both, or
+  each is said detached where it is spawned.
+- [ ] **Miri in a gate.** Miri found the memtable's index freed under a live
+  borrow, fixed since, and runs in no gate. Four tests need their case counts
+  cut under `cfg(miri)`, eight ran out of their ten minutes and were not run
+  again, and two tests of the put index have no verdict
+  (`release/findings/unsafe/miri.sh` and `release/findings/unsafe.md` at
+  `07dec03b`). Done when a group of `scripts/check.sh` outside the default set
+  runs the lib's tests under Miri and is green.
+- [ ] **`crypt::encrypt` on every platform.** It is compiled under
+  `cfg(unix)` alone; elsewhere `encrypt_with_id` is the one writer of an
+  envelope. Done when `encrypt` compiles and is tested off Unix.
+- [ ] **A breath that runs out.** Under a cipher a builder waits for the
+  cache at each block, twenty milliseconds at most (`Pager::breathe_unless`),
+  and reads on whether or not the cache came back: an evictor kept off its
+  core through several breaths lets the builder past the line a block a
+  breath (`release/findings/cipher-bound.md` at `07dec03b`). Done when a
+  breath that ran out is counted and a test holds the cache's bound with the
+  evictor held.
+- [ ] **A checkpoint under a kernel key, held to its refusal.** A checkpoint
+  is refused under either encryption. `tests/cipher.rs` holds the cipher's
+  refusal and nothing holds the kernel key's. Done when the `fscrypt` group
+  has the twin: the refusal's kind and words, the store unflushed, its files
+  unmoved and the destination absent, red with the refusal out.
+- [ ] **A store under a kernel key through a power cut.** Its crash test
+  (`tests/dirkey.rs`) crashes by `Db::crash` alone: no power-cut state is
+  built on the encrypted filesystem, and no mutant was run against it. Done
+  when the cut states run there and a mutant fails them.
+- [ ] **An open past one damaged segment.** One segment whose key section
+  fails its checksum refuses the whole store, and nothing says how the rest
+  is reached. Done when an open sets a segment aside on the caller's word,
+  naming what it leaves out, held by a test.
+- [ ] **What a publish ships.** `publish = false` stands until the owner
+  says otherwise. A publish with no `include` ships the suite, the documents
+  and the web reader with the crate; `crate-type` names `cdylib`, so every
+  dependent links a native library it does not use; and `cargo audit` has
+  not been run. Done before a publish: an `include` of the sources, the
+  examples, the manifest, the license and the README; the wasm build in a
+  crate of its own, or the `cdylib` said; `cargo audit` in a workflow.
+- [ ] **The workflows' leftovers.** There is no `dependabot.yml`. A fork's
+  pull request saves caches `pr-caches.yml` cannot delete. `.localmostrc`
+  lets a job on the owner's runner write all of `~/.cargo`; narrowing it to
+  `registry` and `git` refuses cargo's own cache files, and has to be tried
+  on the runner (`release/findings/supply-chain.md` at `07dec03b`: SC4, SC8).
+  Done when each is changed, or accepted in the file it
+  concerns.
+- [ ] **An S3 key outside the plain characters.** The browser's S3 reader
+  signs the path encoded and fetches it raw (`web/s3.mjs`), so a key with
+  `?`, `#` or `%` does not reach its object. Done when the path fetched is
+  the path signed, encoded as S3 encodes it, held by a test with such keys.
+- [ ] **A budget for the wasm module's size.** `web/build.sh` prints the
+  module's size and holds it to nothing. Done when the build fails past a
+  declared size.
+- [ ] **Structures nothing fills, and a field nothing reads.** Phase 1 took
+  out the paths that filled `Seg.ranks` and `BlockTable.dense`, and their
+  readers stand: a settle still prefetches a line of `dense` for a block
+  ahead and takes from it at each block. `SegmentWriter::last_value` is set
+  at six sites and read at none. Done when each is out and the count reads
+  level or under.
+- [ ] **A plain merge that asks nothing where its inputs are resident.** No
+  test holds it since the test of a plain store's ask went with
+  `Options::merge_read_ahead`. Done when a test counts no ask over resident
+  inputs, red with the look at residency out.
+- [ ] **`SegmentOptions::compact_records`, in or out.** With it off a writer
+  keeps full records in a segment of the same format, and only the tests of
+  segments full throughout hold the reader of a full record that would have
+  been compact. Done when the option is out, or a test reads a segment that
+  holds both.

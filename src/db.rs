@@ -514,9 +514,10 @@ pub enum SyncPolicy {
     /// nothing is promised of it until a `sync`, a `flush` or the close,
     /// each of which promises everything committed before it as it does
     /// under the other policies. A process's death, like a machine's,
-    /// takes the commits since the last of those, whole and never in
-    /// part, which is what FASTER promises between two checkpoints, for
-    /// the caller who would otherwise pick it.
+    /// takes at most the commits since the last of those, the newest
+    /// first and each whole, never in part, so what reopens is a prefix
+    /// of what was committed: what FASTER promises between two
+    /// checkpoints, for the caller who would otherwise pick it.
     ///
     /// The frames the log holds (`Options::wal_hold_bytes` of them at
     /// most) are written to its file by a `sync`, which syncs them, and

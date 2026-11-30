@@ -7701,7 +7701,7 @@ fn a_maps_reader_or_a_backtrace_in_the_library_fails() {
     assert_eq!(maps_readers(&src), Vec::<String>::new());
 }
 
-// The shared table's sequence lock (`release/findings/unsafe.md`, US-1):
+// The shared table's sequence lock (`release/findings/unsafe.md` at `07dec03b`, US-1):
 // the four places a value is copied beside the writers that overwrite it
 // in place copy it by relaxed atomics, the readers' two by atomic loads
 // and the writers' two by atomic stores, each through the function that
