@@ -100,6 +100,8 @@ Rounds run on the merged tree (`release/tools/round.sh`):
 | b27 | the tree of pull request #50's merge, `8fd28f27`: `677450a6` (the plan of a read of a key with no value) with the wal-format session's `04c07fae`, which holds #49 by merge | **all green** | against `1ed63f76`, the head before #49 and the pages: red by name. The pages' names as in b24. #49's: `Reader::scan` +7 a scan (+11 under shared tables), `scan_z` +37 and `scan_long_z` +55 a scan; `work` +24 an op (`Reader::scan` +9.9, `Reader::emit_unsealed` +7.1, the memtable's chain accessors +2.9); `merge` +45 an op (`block::crc32_x4` in for the open's verification, `compact_run` +21, `MemTable::chunk_prev` +13); `land` +4.3, `seal` +2.0; point reads level; the shared updates 10 to 13 an op lower, the overwrite counted under `Reader::put`. Each to be read by instruction in the reading against the freeze | **green, both** |
 | b28 | `b8c754e4`: pull request #50 merged (`1c46db23`, tree `8fd28f27`, the tree of b27) and the four fixes from the audits of #49 | **all green** | not counted | **green, both** |
 | b29 | `8b86fa62`: b28's head, the record of the day, and the directory sync that fails beside a seal in flight | **all green** | not counted: to be read whole against the freeze | **green, both** |
+| b30 | `76055c7f`: the suite's tests put no run beside the cold reads (tests only) | `bench` and `lint` **green**, the groups its tests run in | not counted: no code a store runs | not run |
+| b31 | `3001060f`: the open's reading of the paged log (the walk ahead not made for an empty temp name, the log walked where it lies, its headers read behind the walk) | **all green** | against `39b7ab52`: every probe level but `merge`, +7.78 an operation, red by `Wal::replay_frames` +20.3, `Laid::gather` +3.3, `Wal::named_in` +1.4 and `Laid::left` +0.8, with libc's copy -12.3 and the old header read and `wal_unlay` gone | **green, both** |
 
 ## The coordinator's scratch, and what replaces it
 
@@ -347,6 +349,25 @@ listed after.
   beside a machine loaded from outside the suite, a roadmap item ("The
   cold reads' premise beside a busy machine"). `bench` and `lint` green on
   the fix (round b30); the suite's measured code is untouched, tests only.
+- **The measurement found a regression of the pages, fixed** (`3001060f`;
+  `findings/recover-open.md`). Its first row (quick, numbered, at
+  `87b88c05`) read the open after a killed shuffled load at 1.3x to 1.9x
+  the freeze's. Paired here, 98-102 ms at the freeze against 172-183; three
+  causes in the open's reading of the paged log, none a count of
+  instructions showed; with them fixed, level. One test holds a read no
+  test held before: a synced commit gone from a loose log file is refused
+  by a later file's headers. The fix is an engine change, so **the rows of
+  record are taken at `3001060f`** and the measurement's rows of `87b88c05` (three
+  quick rows and a bounded row cut by a restart) stay in its log as what
+  found it. Its container came back from that restart on another host
+  class (2.80GHz), where the freeze has no row: every comparison with the
+  freeze is now the freeze's own row taken on that host in the same boot,
+  the head's first, and a family a pair flags is paired before it is
+  called the engine's. A session that measures holds a run by foreground
+  waits and ends its turn only between runs; a message for it mid-run is
+  sent with priority "now". What the pairing here left unresolved: the
+  ordered recovery open, some 2.5 ms of 70 over the freeze's in 31 of 40
+  runs, by the same calls to the kernel and 0.4% more instructions.
 - **One session from here** (Bright, 2026-11-30), once the wal-format
   session is archived, but for the measurement, which gets a session and a
   machine of its own from the last code commit.

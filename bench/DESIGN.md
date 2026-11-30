@@ -438,15 +438,24 @@ instructions against 432 (`probe DIR vda 128 1 3000`), and one of sixteen
 1,578 against 1,612 (`128 16 500`); against the engine without the pages
 (`COST_BASE=40c70e4d sh scripts/check.sh cost` at `ee0ae5fc`) the commit
 probes read 0.16 an operation lower, the round of mixed work 3.74 higher and
-the landing 10.40, the ride and the kept page. An open pays at its replay:
-the merge probe reads 26.95 an operation higher, the log's stream copied out
-from around its headers (16.5) and the headers read (2.9) the most of it. No
-pairing resolves the price in time, the loads, reads and mixes alternated
-against the log without the headers and against the header written in a
-write of its own, nor in the device's bytes
-(`release/findings/wal-pages.md` at `1c46db23`). What could be taken back
-is the replay's copy: a walk of the mapped file that steps over the headers
-where it reads the frames, with no stream built.
+the landing 10.40, the ride and the kept page. An open pays at its replay,
+which walks the mapped file where it lies and steps over the headers: the
+bookkeeping of which frame lies whole in its page and which crosses one is
+32 instructions a replayed record, 222.9M instructions against 214.7M for
+the open of a store killed over a shuffled load of three hundred thousand
+keys, and the same time, 102-108 ms against 99-105 in the middle four of
+six alternated runs each (`bench ab --arms supdb,lmdb --size 300000
+--passes recover --reps 3`, the suite at `b3a043dc` against `3001060f`, and
+`valgrind --tool=callgrind` toggled on `<supdb::db::Db>::open`;
+`release/findings/recover-open.md` at `3001060f`). No pairing resolves the price in time,
+the loads, reads and mixes alternated against the log without the headers
+and against the header written in a write of its own, nor in the device's
+bytes (`release/findings/wal-pages.md` at `1c46db23`). The recovery opens
+were not among those pairings, and paid most: the log walked a second time
+for an empty file every store holds, copied out from around its headers,
+and its headers read through a mapping of their own, 172-183 ms against
+98-102, which no count of instructions showed and the first row taken
+against the freeze did.
 
 Neither follows from the other. Ordered ingest cut supdb's device bytes
 from 2.63 to 1.48 and left its 1.44 on disk exactly where it was, because

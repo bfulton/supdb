@@ -362,13 +362,28 @@ a tenth behind its comparator or behind a shape the engine already reaches.
 
 ## Low priority
 
-- [ ] **The log's replay without its copy.** An open copies each log file's
-  frames out from around its page headers before it walks them
-  (`wal_unlay`): 16.5 instructions an operation of the merge probe of the
-  27 the pages cost there (`bench/DESIGN.md`). A walk of the mapped file
-  that steps over the headers where it reads a frame builds no stream.
-  Done when `COST_BASE=40c70e4d sh scripts/check.sh cost` reads `merge`
-  within the headers' own read, with the cut and damage matrices green.
+- [ ] **The paged log's walk at the plain walk's count.** An open walks a
+  paged log where it lies (`Wal::replay_frames`, `Laid`), with no copy of
+  it; what the pages still cost a replayed record is the walk's own
+  bookkeeping, which frame lies whole in its page and which is gathered:
+  64.4M instructions in the walk against 54.7M before the pages over
+  three hundred thousand records, 32 a record, in an open of 222.9M
+  against 214.7M (`release/findings/recover-open.md` at `3001060f`, the
+  callgrind command there). Done when the walk of a paged log reads within five
+  instructions a record of the walk of the same stream unpaged, with
+  `a_paged_log_walked_where_it_lies_is_its_stream_walked` and the cut and
+  damage matrices green.
+- [ ] **One walk of the log at an open over a run.** Where a run of
+  ordered ingest stands beside a log whose page headers name past the
+  slot, the open walks the log three times: touching nothing, to hold the
+  headers to where the history ends before it takes the run
+  (`Db::log_named_past_runs`); to find where the runs lie in the history;
+  and to replay. Each maps the files again. No row of the suite makes the
+  shape, a store killed with a run open and megabytes of log behind it.
+  Done when such an open walks its log once before the replay, counted
+  (`SealWaits::log_dry_walks` beside a count of the runs' walk), and a
+  pairing of the shape reads the open no slower than the same log with no
+  run.
 - [ ] **`src/db.rs` in modules.** The engine is one file of sixty-six
   thousand lines, five thousand of them its unit tests. A split changes
   nothing a store does and was put after the first tag (the owner,
