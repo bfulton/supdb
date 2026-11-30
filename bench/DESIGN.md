@@ -170,6 +170,33 @@ and its filter beside the records, and out of core the compact form's
 files stand beside the raw ones: that is the price of the reads those
 structures serve.
 
+The log's page headers are a price supdb pays at every commit and every
+replayed record. Every 4 KB page of a log file begins with sixteen bytes
+naming the sequence below which every commit was synced, and a commit's
+write raises the header of the page it begins in, in the same write, where
+the header names less; a commit hands the file its frames and those headers
+as slices and keeps the page it ends in, so that the next write can ride
+from the page's start. What it buys: damage to a commit a sync covered is
+refused at the open, where without the headers it read as a torn tail and
+the open dropped that commit and every one after it; the last synced commit
+alone still reads as a tear. Counted against the log before the headers
+(`valgrind --tool=callgrind` over the commit probe of
+`release/findings/wal-pages/commitprobe`, `Db::log_commit` inclusive, at
+`b3a043dc` and `ee0ae5fc`), a synced commit of one 128-byte record pays 676
+instructions against 432 (`probe DIR vda 128 1 3000`), and one of sixteen
+1,578 against 1,612 (`128 16 500`); against the engine without the pages
+(`COST_BASE=40c70e4d sh scripts/check.sh cost` at `ee0ae5fc`) the commit
+probes read 0.16 an operation lower, the round of mixed work 3.74 higher and
+the landing 10.40, the ride and the kept page. An open pays at its replay:
+the merge probe reads 26.95 an operation higher, the log's stream copied out
+from around its headers (16.5) and the headers read (2.9) the most of it. No
+pairing resolves the price in time, the loads, reads and mixes alternated
+against the log without the headers and against the header written in a
+write of its own, nor in the device's bytes
+(`release/findings/wal-pages.md`). What could be taken back is the replay's
+copy: a walk of the mapped file that steps over the headers where it reads
+the frames, with no stream built.
+
 Neither follows from the other. Ordered ingest cut supdb's device bytes
 from 2.63 to 1.48 and left its 1.44 on disk exactly where it was, because
 what went away was the WAL write and not a byte of the segment. The state
