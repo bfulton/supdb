@@ -24863,13 +24863,32 @@ const HEADS_A_LOOK: usize = 4;
 /// compare-and-swap onto the head, and a sweep takes the whole list with
 /// one swap, drops what no pinned reader can reach and puts the rest back
 /// the same way. Two sweeps at once split the list between them, and what
-/// one holds the other simply does not see until the next; nothing is
-/// freed early, because only a sweep that took an item decides it.
+/// one holds the other does not see; nothing is freed early, because only
+/// a sweep that took an item decides it, and nothing is left behind,
+/// because a sweep says that it came before it takes the list and reads
+/// what the others said after it puts back what it kept (`asks`).
 struct RetireList<T> {
     head: AtomicPtr<RetireNode<T>>,
     /// Items in the list or in a sweep's hands: for a caller to tell
     /// there is nothing to sweep without taking the list.
     len: AtomicUsize,
+    /// The sweeps so far, each counted before it takes the list. A sweep
+    /// keeps an item on the word of the pins it read, and a reader that
+    /// leaves after that read sweeps for itself: where its sweep found
+    /// the list in the first one's hands it freed nothing, the first put
+    /// the item back behind it, and the item stood until whatever sweep
+    /// came next, which in a store gone quiet is none. A state a landing
+    /// replaced stood so past a settle, held by nobody: the segment
+    /// work's thread, leaving an operation of its loop, had read the
+    /// writer's pin as the writer's own leave came (`tests/db.rs`,
+    /// `a_reader_handle_sees_what_its_isolation_says`, once in a gate).
+    /// So a sweep that put anything back reads this word after, and
+    /// sweeps again where another sweep was counted meanwhile: that one
+    /// counted itself after its reader's unpin, so the pins read again are
+    /// read past the unpin. Each side writes and then reads what the other
+    /// wrote, the store-buffering shape, so this word and the head's swap
+    /// and splice are sequentially consistent.
+    asks: AtomicU64,
 }
 
 struct RetireNode<T> {
@@ -24884,6 +24903,7 @@ impl<T> RetireList<T> {
         RetireList {
             head: AtomicPtr::new(std::ptr::null_mut()),
             len: AtomicUsize::new(0),
+            asks: AtomicU64::new(0),
         }
     }
 
@@ -24932,10 +24952,12 @@ impl<T> RetireList<T> {
             // SAFETY: the chain is this call's until the swap below
             // publishes it.
             unsafe { (*last).next = head };
+            // Sequentially consistent, for the sweep that reads `asks`
+            // after it.
             match self.head.compare_exchange_weak(
                 head,
                 first,
-                AtomicOrdering::Release,
+                AtomicOrdering::SeqCst,
                 AtomicOrdering::Relaxed,
             ) {
                 Ok(_) => return,
@@ -24956,46 +24978,65 @@ impl<T> RetireList<T> {
     /// nothing, and `oldest` is where the sweep's barrier is: it is told
     /// the lowest tag in the list, so it can answer without one when no
     /// pin it can see is at or past that tag (`Readers::oldest_for`).
-    fn sweep(&self, oldest: impl FnOnce(u64) -> u64) {
-        if self.head.load(AtomicOrdering::Relaxed).is_null() {
+    fn sweep(&self, mut oldest: impl FnMut(u64) -> u64) {
+        // Nothing retired, in the list or in a sweep's hands.
+        if self.len.load(AtomicOrdering::Relaxed) == 0 {
             return;
         }
-        let mut p = self
-            .head
-            .swap(std::ptr::null_mut(), AtomicOrdering::Acquire);
-        if p.is_null() {
-            return;
-        }
-        let mut lowest = u64::MAX;
-        let mut q = p;
-        while !q.is_null() {
-            // SAFETY: taken off the list by the swap, so this sweep's alone.
-            unsafe {
-                lowest = lowest.min((*q).epoch);
-                q = (*q).next;
+        // Said before the list is taken, and so after the unpin this sweep
+        // follows (`asks`).
+        let mut said = self.asks.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        loop {
+            let mut p = self.head.swap(std::ptr::null_mut(), AtomicOrdering::SeqCst);
+            if p.is_null() {
+                // In the hands of a sweep that reads `asks` once it has
+                // put back what it keeps, or being pushed by a thread
+                // that sweeps after.
+                return;
             }
-        }
-        let oldest = oldest(lowest);
-        let (mut first, mut last) = (std::ptr::null_mut(), std::ptr::null_mut());
-        let mut freed = 0;
-        while !p.is_null() {
-            // SAFETY: taken off the list by the swap, so this sweep's alone.
-            let next = unsafe { (*p).next };
-            if unsafe { (*p).epoch } <= oldest {
-                drop(unsafe { Box::from_raw(p) });
-                freed += 1;
-            } else {
-                unsafe { (*p).next = first };
-                if first.is_null() {
-                    last = p;
+            let mut lowest = u64::MAX;
+            let mut q = p;
+            while !q.is_null() {
+                // SAFETY: taken off the list by the swap, so this sweep's
+                // alone.
+                unsafe {
+                    lowest = lowest.min((*q).epoch);
+                    q = (*q).next;
                 }
-                first = p;
             }
-            p = next;
-        }
-        self.len.fetch_sub(freed, AtomicOrdering::Relaxed);
-        if !first.is_null() {
+            let oldest = oldest(lowest);
+            let (mut first, mut last) = (std::ptr::null_mut(), std::ptr::null_mut());
+            let mut freed = 0;
+            while !p.is_null() {
+                // SAFETY: taken off the list by the swap, so this sweep's
+                // alone.
+                let next = unsafe { (*p).next };
+                if unsafe { (*p).epoch } <= oldest {
+                    drop(unsafe { Box::from_raw(p) });
+                    freed += 1;
+                } else {
+                    unsafe { (*p).next = first };
+                    if first.is_null() {
+                        last = p;
+                    }
+                    first = p;
+                }
+                p = next;
+            }
+            self.len.fetch_sub(freed, AtomicOrdering::Relaxed);
+            if first.is_null() {
+                return;
+            }
             self.splice(first, last);
+            // Another sweep counted since this one's count found the list
+            // in these hands, or came after the put back and has it now:
+            // the pins are read again past its unpin, or the list is found
+            // taken.
+            let now = self.asks.load(AtomicOrdering::SeqCst);
+            if now == said {
+                return;
+            }
+            said = now;
         }
     }
 }
@@ -68186,6 +68227,69 @@ mod lockfree {
         assert!(
             drops.iter().all(|d| d.load(SeqCst) == 1),
             "the list's drop frees the rest, once each"
+        );
+    }
+
+    /// A sweep that put an item back looks at the pins again where another
+    /// sweep came while it held the list. The first sweep here reads the
+    /// one reader pinned before the item's epoch and is held with the list
+    /// in hand; the reader leaves and sweeps for itself, which finds
+    /// nothing; the first, let go, puts the item back, reads that a sweep
+    /// was counted meanwhile and sweeps again, past the unpin. Put back
+    /// and left, the item stood until the next sweep of anyone, and a
+    /// store gone quiet makes none.
+    #[test]
+    fn a_sweep_looks_again_where_another_came_while_it_held_the_list() {
+        use std::sync::atomic::AtomicBool;
+        let wait = std::time::Duration::from_secs(60);
+        let drops: Arc<Vec<AtomicU8>> = Arc::new(vec![AtomicU8::new(0)]);
+        let list = Arc::new(super::RetireList::<Tracked>::new());
+        list.push(5, Tracked(drops.clone(), 0));
+        // The one reader, pinned at 4: before the item's epoch.
+        let pinned = Arc::new(AtomicBool::new(true));
+        fn oldest(pinned: &AtomicBool) -> u64 {
+            if pinned.load(SeqCst) {
+                4
+            } else {
+                u64::MAX
+            }
+        }
+        let (held, is_held) = std::sync::mpsc::channel();
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let looks = Arc::new(AtomicU8::new(0));
+        let first = {
+            let (list, pinned, looks) = (list.clone(), pinned.clone(), looks.clone());
+            std::thread::spawn(move || {
+                list.sweep(|_| {
+                    let seen = oldest(&pinned);
+                    // Held with the list in hand and the pins read, at
+                    // the first look alone.
+                    if looks.fetch_add(1, SeqCst) == 0 {
+                        held.send(()).unwrap();
+                        gone.recv_timeout(wait).expect("let go");
+                    }
+                    seen
+                });
+            })
+        };
+        is_held
+            .recv_timeout(wait)
+            .expect("the first sweep read the pins");
+        // The reader leaves, and sweeps for itself.
+        pinned.store(false, SeqCst);
+        list.sweep(|_| oldest(&pinned));
+        assert_eq!(
+            (list.len(), drops[0].load(SeqCst)),
+            (1, 0),
+            "premise: the item is in the first sweep's hands, and the reader's own sweep freed nothing"
+        );
+        go.send(()).unwrap();
+        first.join().unwrap();
+        assert_eq!(looks.load(SeqCst), 2, "the first sweep read the pins again");
+        assert_eq!(
+            (list.len(), drops[0].load(SeqCst)),
+            (0, 1),
+            "the item is freed, with no sweep after the two"
         );
     }
 

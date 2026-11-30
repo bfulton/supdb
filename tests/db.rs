@@ -10675,12 +10675,26 @@ fn a_reader_handle_sees_what_its_isolation_says() {
     tell(Ask::Release);
     assert_eq!(read(7), vec![b"v2".to_vec()], "released: the latest commit");
     // Another publish, and the states the snapshot held are freed: nothing
-    // is pinned before them.
+    // is pinned before them. Waited for by the count, with no operation
+    // of the store's between: the sweep that frees the last of them may
+    // be another thread's and still have it in hand as the settle returns
+    // -- the segment work's, leaving an operation of its loop as the
+    // writer leaves its own -- and read at once the count was one, once in
+    // a gate. Nothing sweeps on this wait's behalf: a state put back and
+    // left for the next sweep fails it (`RetireList::asks`).
     db.append(&key(3000), b"x");
     db.commit().unwrap();
     db.seal().unwrap();
     db.settle().unwrap();
-    assert_eq!(db.retired_states(), 0, "no reader pins the retired states");
+    let since = std::time::Instant::now();
+    while db.retired_states() != 0 {
+        assert!(
+            since.elapsed() < std::time::Duration::from_secs(60),
+            "no reader pins the retired states: {} left",
+            db.retired_states()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     tell(Ask::Stop);
     t.join().unwrap();
 }
