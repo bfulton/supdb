@@ -245,20 +245,18 @@ listed after.
   contents, not its files' names or sizes.
 - **The tag is `v0.1.0`**, on main after the one pull request; nothing is
   published to crates.io yet; `README.md` goes on saying a prototype.
-- **Open with Bright:** a page's header raised after each sync or laid once
-  a page. The wal-format session paired both in the engine
-  (`release/findings/wal-pages.md` on its branch, "The two designs paired,
-  in the engine"): neither moves a cell past the control's lean in two
-  sittings; raised, damage reads as a tear in the last commit alone (345 of
-  38,783 bytes against 3,656). Put to Bright on 2026-11-29 with the raised
-  header recommended; the session builds its landing on it meanwhile.
-  Asked what the raise costs, most writes landing in one page, and
-  answered from the engine at the session's `949d94bd`: one 16-byte write
-  a sync and nothing else (`strace`), 174.9 instructions a commit in
-  `Wal::raise` (callgrind), 1.2 to 1.5 us of CPU for the write here
+- **A page's header is raised after each sync** (Bright, 2026-11-29, "Try
+  R"), not laid once a page. The wal-format session paired both in the
+  engine (`release/findings/wal-pages.md` on its branch, "The two designs
+  paired, in the engine"): neither moves a cell past the control's lean in
+  two sittings; raised, damage reads as a tear in the last commit alone
+  (345 of 38,783 bytes against 3,656). Its cost, counted in the engine at
+  the session's `949d94bd`: one 16-byte write a sync and nothing else
+  (`strace`), 174.9 instructions a commit in `Wal::raise` (callgrind), 1.2
+  to 1.5 us of CPU for the write here
   (`release/findings/wal-pages/raise.rs`) on a durable commit of about
-  300 us, no pairing resolving it. The session is to price the raise
-  riding the commit's own write, which takes the second write away.
+  300 us, no pairing resolving it. The session lands it, and prices the
+  raise riding the commit's own write, which takes the second write away.
 - **To put to Bright next:** whether `src/db.rs` is split before the tag
   (phase 2) or first after it. Every gate that reads names moves with it
   (`cost` by function, the wall by file), and two sessions still land on
