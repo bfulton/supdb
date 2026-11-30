@@ -56912,6 +56912,15 @@ struct Maint {
     /// merge's -- is reported here at the next, and the seal that meets
     /// it fails, since its segments' names may be what that fsync lost.
     dir_held: vault::HeldDir,
+    /// A failure this description reported to a fsync that was no seal's
+    /// own -- a promotion's, the spare run file's -- while a seal was in
+    /// flight: kept for that seal's sync of the directory, which answers
+    /// it. The kernel reports a recorded error to a description once, so
+    /// the seal's own fsync after it answered `Ok`, the seal was named,
+    /// and what held its records was retired over names that the failed
+    /// fsync was to make durable and no fsync writes again
+    /// (`dir_failed_beside`).
+    dir_unheard: Option<std::io::Error>,
     /// Inside the segment work's own turn (`collect`), whose failures reach
     /// the writer only as an error posted for its next commit.
     collecting: bool,
@@ -57939,6 +57948,7 @@ impl Maint {
             r,
             dir: dir.to_path_buf(),
             dir_held,
+            dir_unheard: None,
             one,
             one_seen: 0,
             one_wait: None,
@@ -58467,7 +58477,28 @@ impl Maint {
     /// a seal's names, a promotion's, the spare run file's -- but the sync
     /// helper's, which takes the description itself.
     fn dir_sync(&mut self) -> Result<()> {
-        self.dir_held.sync()
+        let r = self.dir_held.sync();
+        if let Err(e) = &r {
+            self.dir_failed_beside(e);
+        }
+        r
+    }
+
+    /// A failure of the directory's fsync through the segment work's
+    /// description, kept for the next seal's sync of the directory where a
+    /// seal is in flight (`dir_unheard`): its names may stand made, and
+    /// the description will not report the failure again. In flight by the
+    /// writer's count, which moves at the hand-off (`Shared::in_seal`),
+    /// ahead of this thread's own list. With no seal in flight the names
+    /// in doubt are the failed step's own, which it takes back or answers
+    /// for.
+    #[cold]
+    #[inline(never)]
+    fn dir_failed_beside(&mut self, e: &std::io::Error) {
+        let in_flight = self.shared.in_seal.load(AtomicOrdering::Acquire) > 0;
+        if in_flight && self.dir_unheard.is_none() {
+            self.dir_unheard = Some(std::io::Error::new(e.kind(), e.to_string()));
+        }
     }
 
     /// The directory's fsync for a seal's names, at its
@@ -58477,6 +58508,11 @@ impl Maint {
     /// (`Db::fail_next_seal_dir_sync`) is left on the directory as a real
     /// one's is (`vault::HeldDir::failed_here`).
     fn seal_dir_sync(&mut self) -> Result<()> {
+        // A failure the description reported beside this seal, to a fsync
+        // that was not its own, is this one's answer.
+        if let Some(e) = self.dir_unheard.take() {
+            return Err(e);
+        }
         if self.shared.fail_seal_dir_sync.load(AtomicOrdering::Relaxed)
             && self
                 .shared
@@ -65027,11 +65063,11 @@ impl Maint {
             .swap(false, AtomicOrdering::AcqRel)
         {
             // A test's failure of the directory's sync
-            // (`Db::fail_next_spare_sync`).
+            // (`Db::fail_next_spare_sync`), left as a real one leaves it.
             self.dir_held.failed_here();
-            Err(std::io::Error::other(
-                "the directory's sync failed (injected)",
-            ))
+            let e = std::io::Error::other("the directory's sync failed (injected)");
+            self.dir_failed_beside(&e);
+            Err(e)
         } else {
             self.dir_sync()
         };

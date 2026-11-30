@@ -881,6 +881,63 @@ fn wait_for_spare(db: &Db, state: u8) {
     }
 }
 
+/// A failure of the directory's fsync that the segment work meets outside
+/// a seal's own step, while a seal is in flight, is that seal's failure:
+/// the kernel reports a recorded error once to the segment work's one
+/// description, so the seal's own sync after it would answer `Ok` over
+/// names the failed one was to cover. Here the sync for a run's file made
+/// ahead fails while a run's close is held on its thread: the close's
+/// landing answers the failure, the seals stop, the flush after says so,
+/// and the store reopens with every commit it acknowledged. With no seal
+/// in flight the same failure costs the file alone (the test above).
+#[test]
+fn a_directory_sync_failed_beside_a_seal_in_flight_is_that_seals_failure() {
+    let always = || Options {
+        sync: SyncPolicy::Always,
+        adaptive_shape: false,
+        ..common::options()
+    };
+    let d = dir("spare-fails-beside-seal");
+    let mut db = Db::create(&d, always()).unwrap();
+    ordered_batch(&mut db, 1);
+    db.flush().unwrap();
+    wait_for_spare(&db, SPARE_READY);
+    // The run that takes the file made ahead, so that the next is wanted;
+    // and its close held on its thread, so that no landing makes one.
+    ordered_batch(&mut db, 4);
+    assert_eq!(db.run_spare_state(), SPARE_WANTED);
+    db.hold_seal_landing(true);
+    db.put(&key(2), b"closes the run");
+    db.commit().unwrap();
+    assert!(db.in_flight().0, "the premise: the run's close in flight");
+    assert_eq!(db.run_spare_state(), SPARE_WANTED);
+    db.fail_next_spare_sync();
+    db.run_spare_look_again();
+    wait_for_spare(&db, SPARE_FAILED);
+    db.hold_seal_landing(false);
+    let t = std::time::Instant::now();
+    while db.in_flight().0 {
+        assert!(t.elapsed().as_secs() < 60, "the close never ended");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(
+        db.seals_wedged(),
+        "a seal landed after a directory sync had failed beside it"
+    );
+    assert!(
+        db.flush().is_err(),
+        "the flush after a directory sync failed beside a seal answered Ok"
+    );
+    drop(db);
+    let db = Db::open(&d, always()).unwrap();
+    for b in [1, 4] {
+        assert!(holds(&db, b), "batch {b} is gone");
+    }
+    assert_eq!(values(&db, &key(2)), vec![b"closes the run".to_vec()]);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A run begun in a file made ahead of it has its name behind a directory
 /// sync before its first commit (`Options::run_spare`), so that commit is
 /// acknowledged with no barrier of the writer's: the store's first run in
