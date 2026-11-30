@@ -141,3 +141,28 @@ and copied here under `measure/rows/` at the same relative path.
   (`release-measure:measure/rows-enc/quick/20261127T234108Z-b3a043d.json`),
   so no cell is compared with it. Its reading, for the record and not as a
   verdict: 111/17/16, 114/9/21, 118/19/15, 119/8/25, 0/43/101, 2/35/115.
+
+## 4. Bounded row, 1.25 GiB, numbered keys — cut by a container restart, not resumed
+
+- Command: `cd /home/user/m87/bench && TMPDIR=/home/user/base/tmp/ooc-1280-num sh scripts/ooc.sh 1342177280 --out /home/user/base/rows`
+- Start 2026-11-30T15:42:48Z. The container was restarted between 18:31Z
+  and 18:42Z (uptime 0 at 18:42:51Z), in rep 3 of the 10M rung: the run's
+  last line is at 9,795 s (18:26Z), with LMDB's pass in flight. Not a kill
+  under the bound; no pass was killed before it. Until 18:31Z the session
+  held the run by foreground waits; at 18:31Z it ended its turn with a
+  ten-minute wake-up scheduled, so that the coordinator's messages could
+  reach it, and the restart came inside that wait.
+- The container came back on another host class:
+  `x86_64/intel-r-xeon-r-processor-2.80ghz/4c/16g/hypervisor` (kernel
+  6.18.44-fc-v1045). Every row above is of the 2.30GHz class; the baseline
+  has no row of the 2.80GHz class. A resume on another class is refused,
+  so none was attempted.
+- What stands: the 3M rung whole, 3 reps (the partial row as the run last
+  wrote it, `measure/rows/ooc-cut/20261130T154252Z-87b88c0.json`, 1507
+  measurements; not a row of the series), and in the ledger reps 1 and 2
+  of the 10M rung (`measure/rows/inflight/20261130T154252Z-87b88c0`;
+  resume with `sh scripts/ooc.sh 1342177280 --resume <ledger>` on a 2.30GHz
+  host with the same binary). The run's stdout to the cut:
+  `measure/logs/ooc-1280-num-cut.out`.
+- `/home/user/base` and `/home/user/m87` survived the restart; the binary's
+  stamp still reads `87b88c05`, clean.
