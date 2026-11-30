@@ -428,7 +428,9 @@ What the designs leave, from the damage test above (`damage_matrix`, plain,
 those after it; raised at each append, it refuses 38,278 and reads 345
 short, the last commit's alone, headers naming to 1,407 of 1,420 where
 the other names to 1,286. The cut matrix opens every state under both.
-The choice is Bright's.
+Bright chose R on 2026-11-29 ("Try R"), on the count above: one 16-byte
+write a sync, about 1.4 us of CPU on a durable commit of about 300 us, and
+no byte more to the device.
 
 ### The tests that hold it
 
