@@ -47,3 +47,48 @@ are named and not compared: every mix of both families (`ycsb-*`,
 
 Rows are kept at the run sheet's `$BASE/rows/...` paths (`BASE=/home/user/base`)
 and copied here under `measure/rows/` at the same relative path.
+
+## 1. Quick row, numbered keys
+
+- Command: `cd /home/user/m87 && TMPDIR=/home/user/base/tmp/quick-num sh scripts/check.sh quick`
+- Start 2026-11-30T14:15:53Z, group ended 14:41:53Z (26 minutes), exit 1 at
+  its gate. No kill. The row is whole; the group stopped at the gate, so
+  there is no `all checks passed: quick` line and no figures were drawn.
+- Row: `measure/rows/quick/20261130T141553Z-87b88c0.json` (15 arms, to 300,000 keys, 5 reps).
+- Gate (`measure/logs/quick-num-gate.txt`), 10 prior rows of this class:
+  - `host: OUT OF BAND -- mem-floor ops_per_s median 5822628 against the window's medians [6962337, 21764407]`
+  - `REGRESSED: 40 of 2288 quantities are worse than every row in the window; 18 withheld from the machine`
+  - The 40: the load's `device_bytes_per_byte` in 39 cells, every supdb arm
+    and three comparators at every rung, which is the quantity #49 moved to
+    the device's counter (a definition step, the window being of the old
+    counter), and the mem-floor itself. The 18 withheld: `recover-shuffled`
+    `open_ms` of supdb arms. 17 flagged better (LMDB's device bytes, 13 mixes).
+  - One `read-cold` pass took its second attempt (supdb-noadvice at 30,000); none refused.
+- Against C0's row of this class (`release-measure:measure/rows/quick/20261128T110128Z-b3a043d.json`),
+  floor `floor-supdb-core-numbered`: `measure/cmp/quick-num.txt`.
+  - Controls. Floors, ours over C0's: mem 0.56x, wal 0.87x, page 0.96x,
+    scan 1.25x. Comparators' rate cells: median 0.96x, tenth to ninetieth
+    percentile 0.76x to 1.16x; 22 of 456 comparator cells with every rep apart.
+  - (a) comparators ahead, every rep apart, 56 cells: bytes on disk and
+    device bytes a byte stored (LMDB 0.84-0.99x of ours, RocksDB 0.75-0.82x)
+    and the recovery opens (LMDB's 0.1-1 ms against 3-173 ms) at every rung
+    in both groups, 48 cells; FASTER over the held arm in 8: `read-cold` at
+    10,000 (1.18x), `ycsbs-B`, `-D`, `-F` at 10,000 (1.88x, 1.29x, 1.57x),
+    `ycsb-F` at 100,000 and 300,000 (1.62x, 1.45x), `ycsbs-D`, `-F` at
+    100,000 (1.18x, 1.26x). No rate cell of LMDB's or RocksDB's.
+  - (b) worse, 39 cells past the floor with reps apart, 31 of them the
+    recovery opens. One family holds across arms and rungs:
+    `recover-shuffled` `open_ms` of the durable supdb arms, 1.3-1.9x C0's
+    at 30,000, 100,000 and 300,000 keys (`supdb` at 300,000: 153-179 ms
+    in 5 reps against 76-119 here, and against 90-125 in C0's full row of
+    this class), RocksDB's open level (0.91-1.29x, reps overlapping);
+    `supdb-ingest` 1.2-1.6x at the same rungs. LMDB's open is no control
+    for it: it reads two shapes, 0.1 ms or 0.9 ms, in C0's rows and 0.9 ms
+    in every rep here. The ordered `recover` open is level. The other
+    8 cells are single arms at single rungs (point reads at 30,000 and
+    100,000, 0.76-0.85x) beside comparators leaning the same way.
+  - (c) better, 4 cells, single arms at single rungs
+    (`supdb-settle` read at 10,000 1.43x, `supdb-nozpages` scan-mixed on
+    two threads at 300,000 1.17x): nothing that holds across arms.
+  - Stepped and not compared: 712 cells of the mixes, 60 of the load's
+    device bytes; `read-cold` is new (60 cells).
