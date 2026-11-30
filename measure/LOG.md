@@ -267,3 +267,49 @@ Boot of 2026-11-30T19:29Z, 2.10GHz class (checked before each run: same class, u
     `recover open_ms` at 300,000 0.64-0.79x on four arms (68-71 ms against
     89-107); the shuffled load at 300,000 1.14-1.21x on six arms, where
     FASTER's reads 1.42x with reps overlapping, so the rung leaned.
+
+## 8. Pair 3: the encrypted roster's quick row
+
+- C0 first: `cd /home/user/c0/bench && ./target-enc/release/bench run --scale quick --arms enc --out /home/user/base/c0rows-enc`,
+  20:16:13Z to 20:46:21Z, exit 0. Row `measure/c0-here/enc-quick/20261130T201614Z-b3a043d.json`;
+  `encrow.py`: `measure/logs/c0-here-encrow.txt` (120/16/8, 116/11/17, 120/18/…, 124/9/…).
+- Head: the same from `/home/user/h30/bench` (enc build: cargo reported 8m 18s,
+  stamp `3001060f…`, clean), 22:00:04Z to 22:32:34Z (32 minutes), exit 0, no kill.
+  Row `measure/rows-3001060/enc-quick/20261130T220004Z-3001060.json`.
+  `encrow.py` (`measure/logs/h30-encrow.txt`): supdb-cipher against lmdb3-enc
+  ahead 126, behind 17, unresolved 5; against rocksdb-tuned-enc 123/9/16;
+  supdb-ingestcipher against lmdb3-nosync-enc ahead 125, behind 17;
+  against rocksdb-tuned-nosync-enc ahead 130, behind 10.
+- (a) where the encrypted comparators lead, every rep apart: bytes on disk
+  and device bytes at every rung, the recovery opens against LMDB, and load
+  rates: `supdb-cipher` at 10,000 and 30,000 against lmdb3-enc (0.68x,
+  0.71x), at 10,000 against rocksdb-tuned-enc (0.62x); `supdb-ingestcipher`
+  at 10,000 against lmdb3-nosync-enc (0.62x), at 10,000 and 100,000 against
+  rocksdb-tuned-nosync-enc (0.68x, 0.75x).
+- The pair (`measure/cmp/pair3-enc-quick.txt`). Floors, head over C0: mem 0.97x,
+  page 1.09x, scan 1.02x, wal 1.18x. Comparators' rate cells: median 1.07x,
+  tenth to ninetieth percentile 0.98x to 1.26x: the head's sitting leaned faster.
+  - (b) worse. `supdb-ingestcipher`'s recovery opens: `recover open_ms` at
+    300,000 head 158 160 168 169 161 against C0 here 125 123 137 138 122
+    (the baseline's row 127 142 108 116 117); `recover-shuffled` at 100,000
+    50.9 50.5 49.5 61.5 49.2 against 44.2 33.9 36.9 34.2 39.8. Taken to an
+    alternated pairing before being called the engine's, below. And bytes
+    on disk a byte stored of both cipher arms, 0.1-0.2% up at every rung
+    (2.489 against 2.486 at 10,000; a count, the same in every rep).
+  - (c) better: 13 cells, single arms and rungs (threaded reads on two
+    threads 1.36-1.44x in four cells), beside comparators leaning the same way.
+- The alternated pairing, same boot, 22:33:11Z to 22:34:30Z: the two enc
+  binaries by turns, H C C H H C, each
+  `./target-enc/release/bench ab --arms supdb-ingestcipher,rocksdb-tuned-nosync-enc --size 300000 --passes recover --reps 3 --pairs open_ms`
+  (`measure/tools/altpair.sh`; tables `measure/pairs2/encopen-300k-*`).
+  `supdb-ingestcipher` medians, ms, in run order:
+  `recover open_ms` H 156.8, C 117.9, C 125.3, H 160.1, H 161.3, C 117.7;
+  `recover-shuffled open_ms` H 157.5, C 127.1, C 111.6, H 148.3, H 156.0, C 115.8.
+  By rep the head reads 147-202 and C0 106-137, no overlap in either cell.
+  The control, RocksDB encrypted without sync: `recover` 205.9, 207.2, 206.4,
+  205.4, 206.9, 202.8; `recover-shuffled` 733, 702, 758, 726, 813, 742: level.
+  So the open of a buffered store under a cipher is about 1.3x C0's at
+  `3001060f` in one sitting of six alternated runs. The rows put it at
+  `87b88c05` already (the arm's open over `supdb-cipher`'s in one row:
+  0.61-0.79 in C0's row here, 0.77-0.97 at `87b88c05`, 0.90-1.05 at `3001060f`).
+  `supdb-cipher`'s own opens read level with C0's in the pair.

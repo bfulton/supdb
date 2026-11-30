@@ -1,0 +1,21 @@
+
+quantity                           supdb-ingestcipher rocksdb-tuned-nosync-enc      B/A B above A   sign p
+prime us_per_page                         1.1198        1.1069   0.988x     2/3      1.000
+recover first_read_us                     8.1020       59.1030   7.295x     3/3      0.250
+recover open_ms                         125.3487      206.4226   1.647x     3/3      0.250
+recover unrecovered_batches               0.0000        0.0000     NaNx     0/0      1.000
+recover-shuffled first_read_us            7.6970       59.1070   7.679x     3/3      0.250
+recover-shuffled open_ms                111.6495      757.7886   6.787x     3/3      0.250
+recover-shuffled unrecovered_batches        0.0000        0.0000     NaNx     0/0      1.000
+
+7 quantities: 0 marked *, where a coin marks about 0.4; 0 marked **, which holds for the table as a whole (Holm)
+
+recover open_ms by rep (A first on even reps):
+  rep   1           131.61          207.65    1.578x
+  rep   2           125.35          201.92    1.611x
+  rep   3           117.50          206.42    1.757x
+
+recover-shuffled open_ms by rep (A first on even reps):
+  rep   1           111.65          754.74    6.760x
+  rep   2           116.87          757.79    6.484x
+  rep   3           110.97          780.67    7.035x
