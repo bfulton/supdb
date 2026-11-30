@@ -6,6 +6,7 @@
 // 16-byte write alone, two million times. The process's CPU time (user and
 // system) and the wall time a commit, the median of the blocks.
 //     rustc -O raise.rs && ./raise FILE FRAME COMMITS_A_BLOCK BLOCKS
+use std::fs::OpenOptions;
 use std::os::unix::fs::FileExt;
 
 #[repr(C)]
