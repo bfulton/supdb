@@ -1238,6 +1238,23 @@ fn a_fall_back_under_a_cipher_past_a_slot_whose_log_retired_is_refused() {
         ..under(9)
     };
     let mut db = Db::create(&dir, opts()).unwrap();
+    // Each slot write, by its sequence and the file it goes to, as the
+    // segment work says it (`Db::watch_slot_writes`). The files' stamps do
+    // not say which was written last: they tick with the filesystem's
+    // clock, four milliseconds here, the two writes fell four and eight
+    // apart, and inside one tick the stamps were equal, the older slot was
+    // taken for the newest and damaged, and the open stood on the newest
+    // and answered Ok, once in a gate under load.
+    let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u64, usize)>::new()));
+    let heard = written.clone();
+    db.watch_slot_writes(Some(std::sync::Arc::new(
+        move |w: &supdb::db::SlotWrite| {
+            heard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((w.seq, w.slot));
+        },
+    )));
     for i in 0..2000u32 {
         db.put(&k((i * 7919) % 2000), &v(0, 0));
     }
@@ -1255,14 +1272,17 @@ fn a_fall_back_under_a_cipher_past_a_slot_whose_log_retired_is_refused() {
     // both slots' place.
     drop(db);
     // The slot written last is the newest: the one the seal of the
-    // rewrites landed in.
+    // rewrites landed in. The premise: the other file's last write is an
+    // earlier publish, the slot the open falls back to.
     let slot = |n: &str| dir.join(n);
-    let age = |n: &str| std::fs::metadata(slot(n)).unwrap().modified().unwrap();
-    let newest = if age("manifest") >= age("manifest.alt") {
-        "manifest"
-    } else {
-        "manifest.alt"
-    };
+    let written = written.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let &(seq, at) = written.last().expect("a slot written under the watch");
+    let earlier = written.iter().rev().find(|w| w.1 != at);
+    assert!(
+        earlier.is_some_and(|w| w.0 < seq),
+        "premise: the other slot holds an earlier publish: {written:?}"
+    );
+    let newest = ["manifest", "manifest.alt"][at];
     let saved = std::fs::read(slot(newest)).unwrap();
     let mut bad = saved.clone();
     let at = bad.len() / 2;
