@@ -16,6 +16,7 @@
 # above the file's fails as growth, one below it fails until the file is
 # lowered in the same change. The scopes say where; a coupling moved between
 # scopes changes no total. SUPDB_WALL_PRINT=1 prints the measured table.
+src/blob.rs	Blob::scan	piecewise/ASK_PIECES	code	2	stays	the dispatch on the source kind (R2 keeps it in blob): a scan from a key, which counts the keys that hold a value where a walk from a rank counts records
 src/blob.rs	Blob::scan_at	piecewise/ASK_PIECES	code	2	stays	the dispatch on the source kind (R2 keeps it in blob)
 src/blob.rs	Blob::scan_at_in	piecewise/ASK_PIECES	code	1	stays	the dispatch on the source kind (R2 keeps it in blob); new since 3b36b029
 src/blob.rs	Blob::scan_refused	piecewise/ASK_PIECES	code	1	stays	the dispatch on the source kind (R2 keeps it in blob)
@@ -175,11 +176,11 @@ src/db.rs	Reader::paged_bits	pager	code	1	stays	Reader read path: ATTN_PAGED, re
 src/db.rs	Reader::read_all_in	attn/rest word	code	1	stays	the handle bit (ATTN_PAGED) at a point read's start, which sends a store under a cipher to a read of its own (Reader::read_all_paged)
 src/db.rs	Reader::read_rest	pager	code	1	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
 src/db.rs	Reader::read_rest	vault/pager method	code	2	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
+src/db.rs	Reader::read_values	attn/rest word	code	1	stays	the handle bit (ATTN_PAGED) where a conditional write or a read-modify-write ends its read below a shared table, before its write: a store under a cipher answers the failure the read met (Reader::end_slow)
 src/db.rs	Reader::release	attn/rest word	code	1	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
 src/db.rs	Reader::release	pager	code	1	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
 src/db.rs	Reader::rest	pager	code	1	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
 src/db.rs	Reader::rest	vault/pager method	code	2	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
-src/db.rs	Reader::rmw	attn/rest word	code	1	stays	the handle bit (ATTN_PAGED) where a handle's read-modify-write ends its read below a shared table, before its put: a store under a cipher answers the failure the read met (Reader::end_slow)
 src/db.rs	Reader::seal_reader	paged	code	1	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
 src/db.rs	Reader::snapshot	attn/rest word	code	1	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
 src/db.rs	Reader::start_ahead	attn/rest word	code	2	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
@@ -238,6 +239,10 @@ src/db.rs	a_merge_writing_an_envelope_holds_nothing_of_the_cache	crypt	test	2	st
 src/db.rs	a_merge_writing_an_envelope_holds_nothing_of_the_cache	envelope	test	4	stays	cipher_looks: a merge parked at its output's envelope, the cache read through its own handle while it stands there
 src/db.rs	a_merge_writing_an_envelope_holds_nothing_of_the_cache	pager	test	7	stays	cipher_looks: a merge parked at its output's envelope, the cache read through its own handle while it stands there
 src/db.rs	a_merge_writing_an_envelope_holds_nothing_of_the_cache	vault::tests	test	4	stays	cipher_looks: a merge parked at its output's envelope, the cache read through its own handle while it stands there
+src/db.rs	a_merge_and_a_seal_under_a_cipher_hear_of_a_directory_fsync_failed_while_they_wrote	cipher	test	5	stays	cipher_looks: a merge and a seal parked at an envelope while the directory is marked failed, each held to hearing of it through its own handle on the directory
+src/db.rs	a_merge_and_a_seal_under_a_cipher_hear_of_a_directory_fsync_failed_while_they_wrote	crypt	test	2	stays	cipher_looks: a merge and a seal parked at an envelope while the directory is marked failed, each held to hearing of it through its own handle on the directory
+src/db.rs	a_merge_and_a_seal_under_a_cipher_hear_of_a_directory_fsync_failed_while_they_wrote	envelope	test	3	stays	cipher_looks: a merge and a seal parked at an envelope while the directory is marked failed, each held to hearing of it through its own handle on the directory
+src/db.rs	a_merge_and_a_seal_under_a_cipher_hear_of_a_directory_fsync_failed_while_they_wrote	vault::tests	test	5	stays	cipher_looks: a merge and a seal parked at an envelope while the directory is marked failed, each held to hearing of it through its own handle on the directory
 src/db.rs	a_reads_rest_waits_for_a_cache_another_reader_holds	cipher	test	4	stays	cipher_looks: a read's rest counted as a breath where another reader holds the cache
 src/db.rs	a_reads_rest_waits_for_a_cache_another_reader_holds	crypt	test	2	stays	cipher_looks: a read's rest counted as a breath where another reader holds the cache
 src/db.rs	a_reads_rest_waits_for_a_cache_another_reader_holds	pager	test	8	stays	cipher_looks: a read's rest counted as a breath where another reader holds the cache, and the evictor's era read where the other reader has parked

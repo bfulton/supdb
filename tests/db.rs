@@ -21,6 +21,22 @@ fn dir(name: &str) -> PathBuf {
     d
 }
 
+/// The first byte at which two files a store left differ, `None` when they
+/// are the same file. A segment (`.sup`) is compared without its clock; the
+/// ordered index beside it, and everything else, byte for byte, since none
+/// of it carries one.
+fn first_difference(name: &str, a: &[u8], b: &[u8]) -> Option<usize> {
+    if a.len() != b.len() {
+        return Some(a.len().min(b.len()));
+    }
+    let (x, y) = if name.ends_with(".sup") {
+        (without_the_clock(a), without_the_clock(b))
+    } else {
+        (a.to_vec(), b.to_vec())
+    };
+    x.iter().zip(&y).position(|(p, q)| p != q)
+}
+
 /// The manifest's two slots: the file names a
 /// publish alternates between.
 const MANIFEST_SLOTS: [&str; 2] = ["manifest", "manifest.alt"];
@@ -940,6 +956,161 @@ fn an_upkeep_pass_that_pins_a_landed_table_gives_its_forms_up() {
     .unwrap();
     assert!(scanned == model, "the scan after reads every write");
     assert!(!db.upkeep_outran());
+}
+
+/// And a settle hears the ask between the writes it applies
+/// (`Options::settle_apply_looks`): a pass held inside its apply, pinned,
+/// as an apply that faults on every write is, while a table the writer
+/// froze lands behind the pin, gives its forms up at its next look there,
+/// before the batch is done; with the look off the same hold ends in the
+/// batch's end, nothing heard inside it.
+/// The batch is a burst's under the held log, lent to the thread with
+/// reads around and filed by it (the commit's own filing off, as in the
+/// test above). Both halves run, and the scan after each reads every
+/// write.
+#[test]
+fn a_settle_hears_the_ask_between_the_writes_it_applies() {
+    for looks in [true, false] {
+        let d = dir(&format!("apply-looks-{looks}"));
+        let mut db = Db::create(
+            &d,
+            Options {
+                upkeep: supdb::Upkeep::Background(1),
+                upkeep_keep_bytes: 1,
+                seal_bytes: 64 << 10,
+                partition_bytes: Some(256 << 10),
+                seal_max_pct: 0,
+                forms_settle_every: false,
+                forms_settle_builds: false,
+                // The held log, whose bursts are lent and never waited
+                // for (`Options::held_bursts_lend`): a store that syncs
+                // paces its writer behind the thread, which the hold
+                // would hold too.
+                sync: supdb::SyncPolicy::Explicit,
+                settle_apply_looks: looks,
+                ..common::options()
+            },
+        )
+        .unwrap();
+        let keys = 20_000u32;
+        let key = |k: u32| format!("key-{k:06}").into_bytes();
+        let mut want: HashMap<u32, String> = HashMap::new();
+        for k in 0..keys {
+            db.append(&key(k), b"0");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        assert!(db.levels().0 > 0, "partitions for the forms to hang on");
+        let check = |db: &Reader, want: &HashMap<u32, String>, when: &str| {
+            let mut seen = 0u32;
+            db.scan(
+                &key(0),
+                keys as usize,
+                kv(&mut |k, v| {
+                    let kn: u32 = std::str::from_utf8(&k[4..]).unwrap().parse().unwrap();
+                    let expect = want.get(&kn).map_or("0", |s| s.as_str());
+                    assert_eq!(std::str::from_utf8(v).unwrap(), expect, "key {kn} {when}");
+                    seen += 1;
+                }),
+            )
+            .unwrap();
+            assert_eq!(seen, keys, "every key {when}");
+        };
+        check(&db, &want, "before the burst");
+        // The first commit after a scan files its batch at the commit.
+        db.put(&key(0), b"w");
+        want.insert(0, "w".to_string());
+        db.commit().unwrap();
+        db.settle().unwrap();
+        let settled0 = db.settle_density()[1];
+        // A burst's batches, lent to the thread, which files them and
+        // holds at its apply's first look.
+        db.hold_upkeep_applying(true);
+        let t = std::time::Instant::now();
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut round = 0u32;
+        while !db.upkeep_holding() {
+            assert!(
+                t.elapsed().as_secs() < 60,
+                "looks {looks}: the thread never held inside an apply"
+            );
+            for _ in 0..1000 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let k = (x % keys as u64) as u32;
+                db.put(&key(k), format!("b{round}").as_bytes());
+                want.insert(k, format!("b{round}"));
+            }
+            db.commit().unwrap();
+            round += 1;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(db.upkeep_abandons(), 0, "looks {looks}");
+        // One freeze past the pin, and its landing: what the pass's own
+        // pin holds and nobody else does.
+        let (_, _, lives0, _) = db.upkeep_abandon_state();
+        let landed0 = db.tables_landed();
+        while db.upkeep_abandon_state().2 == lives0 {
+            assert!(t.elapsed().as_secs() < 60, "looks {looks}: no freeze");
+            for _ in 0..100 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let k = (x % keys as u64) as u32;
+                db.put(&key(k), b"c");
+                want.insert(k, "c".to_string());
+            }
+            db.commit().unwrap();
+        }
+        while db.tables_landed() == landed0 {
+            assert!(
+                t.elapsed().as_secs() < 60,
+                "looks {looks}: the frozen table never landed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(
+            db.upkeep_abandons(),
+            0,
+            "looks {looks}: held, nothing heard yet"
+        );
+        db.hold_upkeep_applying(false);
+        if looks {
+            while db.upkeep_abandons() == 0 {
+                assert!(
+                    t.elapsed().as_secs() < 60,
+                    "the pass never gave its forms up"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert_eq!(db.settle_apply_abandons(), 1, "heard inside the apply");
+            assert!(db.upkeep_outran());
+        }
+        // The thread's pass joined: off, the batch ran to its end with the
+        // ask unheard inside it, whatever a look after it made of the ask.
+        db.settle().unwrap();
+        assert_eq!(
+            db.settle_apply_abandons(),
+            u64::from(looks),
+            "looks {looks}: heard inside the apply where it looks, and only there"
+        );
+        // And the apply stopped there: the keys settled are the groups it
+        // entered before its look, short of the thousand-write batch it
+        // held in, where the apply that hears nothing settles that batch.
+        let settled = db.settle_density()[1] - settled0;
+        if looks {
+            assert!(settled < 256, "stopped at its look: {settled} keys settled");
+        } else {
+            assert!(
+                settled >= 900,
+                "the batch applied whole: {settled} keys settled"
+            );
+        }
+        check(&db, &want, "after the pass");
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// A burst's batch lent to the upkeep thread while reads are around is
@@ -2501,6 +2672,19 @@ fn a_store_takes_back_the_blocks_its_tables_gave() {
             db.commit().unwrap();
             db.settle().unwrap();
         }
+        // A table goes to the pool when the state that held it is freed,
+        // past every pin, at the end of an operation of the writer's; a
+        // pin of the segment work's standing at the settle's end leaves
+        // that to a later one. The pool is read once nothing waits.
+        let quiet = |db: &Db| {
+            let t = std::time::Instant::now();
+            while db.retired_states() > 0 {
+                assert!(t.elapsed().as_secs() < 60, "{name}: a state never freed");
+                let _ = read_vec(db, &key(0));
+                std::thread::sleep(std::time::Duration::from_micros(100));
+            }
+        };
+        quiet(&db);
         let (held, takes, gives) = db.block_pool_counts();
         if gate == RAW {
             assert!(
@@ -2521,6 +2705,12 @@ fn a_store_takes_back_the_blocks_its_tables_gave() {
             }
         };
         check(&db, "after the seals");
+        quiet(&db);
+        assert_eq!(
+            db.block_pool_counts(),
+            (held, takes, gives),
+            "{name}: the pool moved with nothing freed"
+        );
         let census = db.memory_census();
         let pooled = census
             .iter()
@@ -3923,6 +4113,143 @@ fn a_buffered_flush_is_answered_by_its_slot_and_needs_nothing_of_its_log() {
     }
 }
 
+/// A seal's batched lay (`Options::seal_lays_runs`) writes the files the
+/// record at a time does, byte for byte, its ordered indexes too: a drain
+/// of a shuffled load whose keys run from the empty key through `0xff`
+/// keys, of every length either side of the records' four-byte pad, with
+/// values of every length up to and past the lay's batch; then seals cut at
+/// the partitions' fences into several pieces, the upper ones fresh keys
+/// alone and laid, the lower ones holding deletes, second values and puts
+/// over older values -- a tombstone and a value each -- which the lay
+/// leaves to the record at a time. The count says which pieces were laid.
+#[test]
+fn a_seal_laid_a_batch_at_a_time_writes_the_record_at_a_times_bytes() {
+    let mut keys: Vec<Vec<u8>> = vec![Vec::new(), vec![0xff; 1], vec![0xff; 16], vec![0xff; 40]];
+    for i in 0u32..6000 {
+        let klen = (i % 37) as usize;
+        let mut k = format!("{:05}", (i * 7919) % 6000).into_bytes();
+        k.resize(5 + klen, b'k' + (i % 3) as u8);
+        keys.push(k);
+    }
+    let value = |i: usize, round: u32| -> Vec<u8> {
+        let vlen = match i % 211 {
+            0 => 70_000,
+            1 => 1,
+            n => 1 + (n * 13) % 400,
+        };
+        (0..vlen)
+            .map(|j| (j as u32 ^ i as u32 ^ round) as u8)
+            .collect()
+    };
+    let mut files: Vec<std::collections::BTreeMap<String, Vec<u8>>> = Vec::new();
+    let mut laid = Vec::new();
+    let mut pieces = 0u64;
+    for lays in [true, false] {
+        let d = dir(if lays { "seallays" } else { "seallaysoff" });
+        let opts = Options {
+            seal_lays_runs: lays,
+            inline_bytes: 128 << 10,
+            partition_bytes: Some(256 << 10),
+            // Every seal builds the copy the lay reads, and no merge but
+            // the drain's rewrites what the seals wrote before the files
+            // are read.
+            seal_snapshot_far: true,
+            l0_trigger: usize::MAX,
+            ..common::files(wal_arm())
+        };
+        let mut db = Db::create(&d, opts).unwrap();
+        for (i, k) in keys.iter().enumerate() {
+            db.append(k, &value(i, 0));
+            if i % 300 == 299 {
+                db.commit().unwrap();
+            }
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let first = db.seal_waits().seal_laid;
+        let merges = db.seal_waits().merges;
+        let partitions = db.segments() as u64;
+        // Then rounds over every range, some keys of the first half deleted
+        // or given a second value, the second half's written once.
+        for round in 1u32..3 {
+            for (i, k) in keys.iter().enumerate().skip(round as usize).step_by(5) {
+                let low = k.get(1).is_some_and(|b| *b < b'3');
+                if low && i % 7 == 0 {
+                    db.delete(k);
+                } else if low && i % 7 == 1 {
+                    db.append(k, &value(i, round + 10));
+                    db.append(k, &value(i, round + 20));
+                } else if low {
+                    db.put(k, &value(i, round));
+                } else {
+                    // A key of its own, so its chain is the one value.
+                    let mut fresh = k.clone();
+                    fresh.push(b'0' + round as u8);
+                    db.append(&fresh, &value(i, round));
+                }
+            }
+            db.commit().unwrap();
+            db.seal().unwrap();
+            db.settle().unwrap();
+        }
+        let after = db.seal_waits().seal_laid;
+        pieces = db.segments() as u64 - partitions;
+        assert_eq!(
+            db.seal_waits().merges,
+            merges,
+            "lays {lays}: no merge past the drain's"
+        );
+        laid.push((first, after));
+        for (i, k) in keys.iter().enumerate().take(50) {
+            assert!(
+                !read_vec(&db, k).is_empty() || i % 7 == 0,
+                "lays {lays}: key {i} reads"
+            );
+        }
+        drop(db);
+        let mut m = std::collections::BTreeMap::new();
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            let name = p.file_name().unwrap().to_str().unwrap().to_string();
+            if name.ends_with(".sup") || name.ends_with(".oidx") {
+                m.insert(name, std::fs::read(&p).unwrap());
+            }
+        }
+        assert!(
+            m.len() > 2,
+            "lays {lays}: the seals left several files: {:?}",
+            m.keys()
+        );
+        files.push(m);
+    }
+    // The premise: the first drain's one piece laid; the rounds' seals laid
+    // their clean pieces and left the others; the record at a time laid none.
+    assert_eq!(laid[0].0, 1, "the drain's piece was laid");
+    assert!(
+        laid[0].1 > laid[0].0,
+        "a round laid a clean piece: {laid:?}"
+    );
+    assert!(
+        laid[0].1 - laid[0].0 < pieces,
+        "a round left a piece with a delete to the record at a time: {laid:?} of {pieces}"
+    );
+    assert_eq!(laid[1], (0, 0), "nothing laid with the option off");
+    let (a, b) = (&files[0], &files[1]);
+    assert_eq!(
+        a.keys().collect::<Vec<_>>(),
+        b.keys().collect::<Vec<_>>(),
+        "the same files"
+    );
+    for (name, bytes) in a {
+        let first = first_difference(name, bytes, &b[name]);
+        assert!(
+            first.is_none(),
+            "{name} differs between the lay and the record at a time, first at {first:?}"
+        );
+    }
+}
+
 /// The bytes of a store's files but its log's: the live WAL and its spare
 /// are pre-written and recycled at sizes of their own
 /// (`Options::recycle_wal`), and say nothing of what the store holds.
@@ -4998,10 +5325,10 @@ fn a_short_scan_keeps_the_random_advice_and_a_long_one_gives_it_up() {
 
 /// What a scan over the store must answer, kept beside it: each key's live
 /// values in append order, and the keys any unsealed source has touched
-/// since the last flush. A touched key is visited by the scan and counts
-/// toward its limit whether or not it has a value left -- that is what the
-/// merge over unrouted sources does with a tombstone-only key, and the bulk
-/// walk has to agree with it.
+/// since the last flush, which the point reads of `check` sample. A scan
+/// visits a key and counts it toward its limit only where the key holds a
+/// value: a key whose values a delete took is no key of a scan's, wherever
+/// the delete and the values lie.
 #[derive(Default)]
 struct ScanModel {
     vals: BTreeMap<Vec<u8>, Vec<Vec<u8>>>,
@@ -5031,11 +5358,11 @@ impl ScanModel {
         self.vals.retain(|_, v| !v.is_empty());
         self.touched.clear();
     }
-    /// The keys a scan visits, in order.
+    /// The keys a scan visits, in order: those that hold a value.
     fn visited(&self) -> Vec<&[u8]> {
         self.vals
             .iter()
-            .filter(|(k, v)| !v.is_empty() || self.touched.contains(*k))
+            .filter(|(_, v)| !v.is_empty())
             .map(|(k, _)| k.as_slice())
             .collect()
     }
@@ -5128,6 +5455,60 @@ impl ScanModel {
         self.check_scans(db, state);
     }
 
+    /// The store walked end to end a page at a time (`Reader::scan_page`),
+    /// `page` keys a page, against the model: each page hands over the
+    /// model's next `page` keys with their values and names where the next
+    /// starts, but the last, which hands over what is left and names none.
+    fn check_pages(&self, db: &Reader, page: usize, state: &str) {
+        let visited = self.visited();
+        let lossy = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        let mut from: Vec<u8> = Vec::new();
+        let mut at = 0usize;
+        for turn in 0..=visited.len() {
+            let want = &visited[at..visited.len().min(at + page)];
+            let mut got: Vec<(Vec<u8>, Vec<Vec<u8>>)> = Vec::new();
+            let p = db
+                .scan_page(
+                    &from,
+                    page,
+                    kv(&mut |k, v| match got.last_mut() {
+                        Some((lk, vs)) if lk.as_slice() == k => vs.push(v.to_vec()),
+                        _ => got.push((k.to_vec(), vec![v.to_vec()])),
+                    }),
+                )
+                .unwrap();
+            let wanted: Vec<(Vec<u8>, Vec<Vec<u8>>)> = want
+                .iter()
+                .map(|k| (k.to_vec(), self.vals[*k].clone()))
+                .collect();
+            assert_eq!(
+                (p.keys, &got),
+                (want.len(), &wanted),
+                "{state}: page {turn} of {page} from {:?}",
+                lossy(&from)
+            );
+            at += want.len();
+            match p.next {
+                Some(next) => {
+                    assert_eq!(p.keys, page, "{state}: page {turn} names a next page");
+                    let last = &got.last().expect("a full page").0;
+                    assert_eq!(
+                        next,
+                        [last.as_slice(), &[0]].concat(),
+                        "{state}: page {turn}'s next starts just above its last key"
+                    );
+                    from = next;
+                }
+                None => {
+                    assert!(p.keys < page, "{state}: page {turn} short of its limit");
+                    assert_eq!(at, visited.len(), "{state}: the pages reached the end");
+                    return;
+                }
+            }
+        }
+        panic!("{state}: the pages of {page} never ended");
+    }
+
     /// The scans of `check` alone, for a store that must stay far from
     /// point reads (`Options::scan_cache_copies_fit`).
     fn check_scans(&self, db: &Reader, state: &str) {
@@ -5149,6 +5530,748 @@ impl ScanModel {
             }
         }
     }
+}
+
+/// Where a scan-limit fixture leaves its deletes and the values they take.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DelShape {
+    /// The keys and their deletes in the live table.
+    Unsealed,
+    /// The keys and their deletes sealed into one piece, before any
+    /// partition: the piece holds a record with no value for each.
+    Piece,
+    /// The keys in a piece, their deletes unsealed over it.
+    OverAPiece,
+    /// The keys in the partitions, their deletes unsealed over them.
+    OverPartitions,
+    /// The keys in the partitions, their deletes in a piece over them.
+    PieceOverPartitions,
+    /// The keys written and deleted past the partitions' last key, sealed
+    /// and flushed: a run of pieces the flush would promote by rename.
+    PastThePartitions,
+}
+
+/// A store whose first keys are deleted every other one, left in `shape`,
+/// with its model: forty keys `key-00000` on, two values on every third,
+/// and eight of the sixteen from `first` deleted, `first` being four in
+/// the shape past the partitions, whose first four keys are the partition
+/// the rest are past, and zero in every other.
+fn deleted_every_other(d: &std::path::Path, o: Options, shape: DelShape) -> (Db, ScanModel) {
+    let key = |k: u32| format!("key-{k:05}");
+    let mut db = Db::create(
+        d,
+        Options {
+            seal_bytes: 1 << 30,
+            direct_ingest: false,
+            ..o
+        },
+    )
+    .unwrap();
+    let mut m = ScanModel::default();
+    let first = if shape == DelShape::PastThePartitions {
+        4
+    } else {
+        0
+    };
+    let write = |db: &mut Db, m: &mut ScanModel, keys: std::ops::Range<u32>| {
+        for k in keys {
+            m.append(db, &key(k), &format!("v{k}"));
+            if k % 3 == 0 {
+                m.append(db, &key(k), &format!("w{k}"));
+            }
+        }
+    };
+    let delete = |db: &mut Db, m: &mut ScanModel| {
+        for k in (first..first + 16).step_by(2) {
+            m.delete(db, &key(k));
+        }
+    };
+    match shape {
+        DelShape::Unsealed => {
+            write(&mut db, &mut m, 0..40);
+            db.commit().unwrap();
+            delete(&mut db, &mut m);
+            db.commit().unwrap();
+        }
+        DelShape::Piece => {
+            write(&mut db, &mut m, 0..40);
+            delete(&mut db, &mut m);
+            db.commit().unwrap();
+            db.seal().unwrap();
+            db.settle().unwrap();
+        }
+        DelShape::OverAPiece => {
+            write(&mut db, &mut m, 0..40);
+            db.commit().unwrap();
+            db.seal().unwrap();
+            db.settle().unwrap();
+            delete(&mut db, &mut m);
+            db.commit().unwrap();
+        }
+        DelShape::OverPartitions | DelShape::PieceOverPartitions => {
+            write(&mut db, &mut m, 0..40);
+            db.commit().unwrap();
+            db.flush().unwrap();
+            m.flushed();
+            delete(&mut db, &mut m);
+            db.commit().unwrap();
+            if shape == DelShape::PieceOverPartitions {
+                db.seal().unwrap();
+                db.settle().unwrap();
+            }
+        }
+        DelShape::PastThePartitions => {
+            write(&mut db, &mut m, 0..first);
+            db.commit().unwrap();
+            db.flush().unwrap();
+            m.flushed();
+            write(&mut db, &mut m, first..40);
+            delete(&mut db, &mut m);
+            db.commit().unwrap();
+            db.flush().unwrap();
+            m.flushed();
+        }
+    }
+    (db, m)
+}
+
+/// A scan's limit counts the keys it answers, wherever the deletes and the
+/// values they took lie: with eight of the first sixteen keys deleted, a
+/// scan of ten hands over ten keys' values, through every scan path
+/// (`scan_path_arms`), on the writer and on a handle, and with the deletes
+/// in each place a store keeps them (`DelShape`). Every other start and
+/// limit is held to the model beside it (`ScanModel::check`).
+#[test]
+fn a_scans_limit_counts_the_keys_that_hold_a_value() {
+    use DelShape::*;
+    let shapes = [
+        Unsealed,
+        Piece,
+        OverAPiece,
+        OverPartitions,
+        PieceOverPartitions,
+        PastThePartitions,
+    ];
+    for (arm, o) in scan_path_arms() {
+        for shape in shapes {
+            let name = format!("{arm} {shape:?}");
+            let d = dir(&format!("limit-counts-{arm}-{shape:?}"));
+            let (db, m) = deleted_every_other(&d, o.clone(), shape);
+            // The fixture is the shape it names.
+            let (parts, pieces) = db.levels();
+            let want = match shape {
+                Unsealed => (0, 0),
+                Piece | OverAPiece => (0, 1),
+                OverPartitions | PastThePartitions => (parts.max(1), 0),
+                PieceOverPartitions => (parts.max(1), 1),
+            };
+            assert_eq!((parts, pieces), want, "{name}: partitions and pieces");
+            let r = db.reader().unwrap();
+            for (who, src) in [("writer", &*db), ("handle", &r)] {
+                let mut keys: Vec<Vec<u8>> = Vec::new();
+                let n = src
+                    .scan(
+                        b"",
+                        10,
+                        kv(&mut |k, _| {
+                            if keys.last().map(Vec::as_slice) != Some(k) {
+                                keys.push(k.to_vec());
+                            }
+                        }),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    (n, keys.len()),
+                    (10, 10),
+                    "{name}: the {who}'s scan of ten counts and hands over ten keys"
+                );
+                m.check(src, &format!("{name}, the {who}"));
+                for page in [1, 2, 3, 7, 10, 64] {
+                    m.check_pages(src, page, &format!("{name}, the {who}"));
+                }
+            }
+            drop(r);
+            db.close().unwrap();
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
+/// A page of no keys names its own start as the next, and a page that ends
+/// at the store's last key names a next page that hands over nothing and
+/// names none, whatever the keys: the empty key, keys of `0xff` bytes, and
+/// a key of the longest length, whose next page starts at a key one byte
+/// longer than a key may be.
+#[test]
+fn a_page_names_where_the_next_starts_at_the_edges_of_the_key_space() {
+    let d = dir("page-edges");
+    let mut db = Db::create(&d, common::options()).unwrap();
+    let long = vec![0xffu8; u16::MAX as usize];
+    let keys: Vec<Vec<u8>> = vec![
+        Vec::new(),
+        vec![0],
+        vec![0xff],
+        vec![0xff, 0xff],
+        long.clone(),
+    ];
+    for k in &keys {
+        db.append(k, b"v");
+    }
+    db.commit().unwrap();
+    let none =
+        |db: &Db, from: &[u8], limit: usize| db.scan_page(from, limit, kv(&mut |_, _| {})).unwrap();
+    for sealed in [false, true] {
+        let state = if sealed { "flushed" } else { "unsealed" };
+        assert_eq!(
+            none(&db, b"\x01", 0),
+            supdb::Page {
+                keys: 0,
+                next: Some(b"\x01".to_vec())
+            },
+            "{state}: a page of no keys"
+        );
+        // Every key a page of one, each naming the next just above it.
+        let mut from = Vec::new();
+        for k in &keys {
+            let p = none(&db, &from, 1);
+            let next = [k.as_slice(), &[0]].concat();
+            assert_eq!(
+                p,
+                supdb::Page {
+                    keys: 1,
+                    next: Some(next.clone())
+                },
+                "{state}: the page of key {:?}",
+                &k[..k.len().min(4)]
+            );
+            from = next;
+        }
+        assert_eq!(
+            from.len(),
+            u16::MAX as usize + 1,
+            "{state}: past the longest key"
+        );
+        assert_eq!(
+            none(&db, &from, 1),
+            supdb::Page {
+                keys: 0,
+                next: None
+            },
+            "{state}: the page after the last key"
+        );
+        // The whole store in one page that ends at its last key.
+        assert_eq!(
+            none(&db, b"", keys.len()).next,
+            Some([long.as_slice(), &[0]].concat()),
+            "{state}: a page ending at the last key"
+        );
+        assert_eq!(
+            none(&db, b"", keys.len() + 1),
+            supdb::Page {
+                keys: keys.len(),
+                next: None
+            },
+            "{state}: a page past the last key"
+        );
+        db.flush().unwrap();
+    }
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A flush promotes a piece past the partitions' last key by rename, and
+/// takes none that holds a record with no value -- a delete of a key
+/// nothing was written to after it -- which it merges instead, so that no
+/// partition holds one and a partition's walk counts its records as the
+/// keys a scan answers. The same piece with puts in the deletes' place,
+/// each a tombstone with a value after it, or with appends alone, is
+/// promoted. Each is asked with the piece's facts from its writer and, the
+/// store reopened between the seal and the flush, from the open's walk of
+/// its records.
+#[test]
+fn a_promotion_takes_no_piece_that_holds_a_key_with_no_value() {
+    let key = |k: u32| format!("key-{k:05}");
+    for (what, write) in [("deletes", 0u8), ("puts", 1), ("appends", 2)] {
+        for reopened in [false, true] {
+            let name = format!("{what}{}", if reopened { ", reopened" } else { "" });
+            let d = dir(&format!("promote-bare-{what}-{reopened}"));
+            let o = Options {
+                seal_bytes: 1 << 30,
+                direct_ingest: false,
+                ..common::options()
+            };
+            let mut db = Db::create(&d, o.clone()).unwrap();
+            let mut m = ScanModel::default();
+            for k in 0..4 {
+                m.append(&mut db, &key(k), &format!("v{k}"));
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+            m.flushed();
+            assert_eq!(db.levels(), (1, 0), "{name}: one partition below the piece");
+            for k in 4..40 {
+                m.append(&mut db, &key(k), &format!("v{k}"));
+            }
+            for k in (4..20).step_by(2) {
+                match write {
+                    0 => m.delete(&mut db, &key(k)),
+                    1 => {
+                        m.delete(&mut db, &key(k));
+                        m.append(&mut db, &key(k), &format!("p{k}"));
+                    }
+                    _ => {}
+                }
+            }
+            db.commit().unwrap();
+            db.seal().unwrap();
+            db.settle().unwrap();
+            assert_eq!(db.levels(), (1, 1), "{name}: a piece past the partition");
+            if reopened {
+                db.crash();
+                db = Db::open(&d, o.clone()).unwrap();
+                assert_eq!(db.levels(), (1, 1), "{name}: the piece reopened");
+            }
+            let before = db.promotions().0;
+            db.flush().unwrap();
+            m.flushed();
+            let promoted = db.promotions().0 - before;
+            let (parts, pieces) = db.levels();
+            if write == 0 {
+                assert_eq!(
+                    (promoted, parts, pieces),
+                    (0, 1, 0),
+                    "{name}: the piece merged, not promoted"
+                );
+            } else {
+                assert_eq!(
+                    (promoted, parts, pieces),
+                    (1, 2, 0),
+                    "{name}: the piece promoted"
+                );
+            }
+            m.check(&db, &name);
+            db.close().unwrap();
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
+/// A store a release from before the rule that no partition holds a
+/// record with no value left -- a piece holding deletes with nothing after
+/// them promoted to a partition, and slots that say nothing of the
+/// partitions (`Db::write_as_older_release`) -- scans by the keys that
+/// hold a value once reopened: the open walks every partition the slot
+/// says nothing of and finds the one, the scans take the merge paths while
+/// it stands, and the flush merges it out, after which the slots say the
+/// partitions hold none and the open after walks nothing. Through every
+/// scan path.
+#[test]
+fn a_store_an_older_release_promoted_into_scans_by_the_keys_that_hold_a_value() {
+    let key = |k: u32| format!("key-{k:05}");
+    for (arm, o) in scan_path_arms() {
+        let name = format!("older-promoted {arm}");
+        let d = dir(&format!("older-promoted-{arm}"));
+        let o = Options {
+            seal_bytes: 1 << 30,
+            direct_ingest: false,
+            ..o
+        };
+        let mut db = Db::create(&d, o.clone()).unwrap();
+        db.write_as_older_release(true);
+        let mut m = ScanModel::default();
+        for k in 0..4 {
+            m.append(&mut db, &key(k), &format!("v{k}"));
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        m.flushed();
+        for k in 4..40 {
+            m.append(&mut db, &key(k), &format!("v{k}"));
+        }
+        for k in (4..20).step_by(2) {
+            m.delete(&mut db, &key(k));
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        m.flushed();
+        // The older release's store: the piece holding the deletes
+        // promoted, and slots saying nothing of the partitions.
+        assert_eq!(
+            (db.promotions().0, db.levels()),
+            (1, (2, 0)),
+            "{name}: the piece promoted"
+        );
+        db.close().unwrap();
+        let mut db = Db::open(&d, o.clone()).unwrap();
+        assert_eq!(
+            db.bare_walks(),
+            (2, 1),
+            "{name}: both partitions walked, one bare"
+        );
+        m.check(&db, &format!("{name}, reopened"));
+        for page in [1, 3, 10] {
+            m.check_pages(&db, page, &format!("{name}, reopened"));
+        }
+        let r = db.reader().unwrap();
+        m.check(&r, &format!("{name}, reopened, a handle"));
+        drop(r);
+        // The store written again: its next landing merges the partition
+        // that holds them, due whatever stands over it.
+        m.append(&mut db, &key(40), "after");
+        db.commit().unwrap();
+        db.flush().unwrap();
+        m.flushed();
+        db.settle().unwrap();
+        assert_eq!(db.levels().1, 0, "{name}: nothing above the partitions");
+        m.check(&db, &format!("{name}, merged"));
+        db.close().unwrap();
+        let db = Db::open(&d, o.clone()).unwrap();
+        assert_eq!(
+            db.bare_walks(),
+            (0, 0),
+            "{name}: the slot says the partitions clean"
+        );
+        m.check(&db, &format!("{name}, merged and reopened"));
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// The flush merges such a partition out where nothing stands over it. The
+/// piece a flush sealed may be a partition by the time its drain looks,
+/// promoted by link at its landing, and the partition that holds a record
+/// with no value is due by itself. Held here in that order -- the seal
+/// handed and landed, its piece promoted, then the flush -- with the
+/// background's own plan off (`Options::merge_plan_idle`), which merges the
+/// partition at an idle turn after a scan and so before most flushes. The
+/// drain looked for what was due only where a piece stood: a store flushed,
+/// settled and closed in this order kept the partition, its slot said
+/// nothing of the partitions, and the open after walked all three -- the
+/// test above, twice in 240 runs six at a time beside four busy loops.
+/// Where the flush partitions, and where it schedules the merge and the
+/// settle joins it (`Options::partition_on_flush`).
+#[test]
+fn a_flush_merges_out_a_partition_holding_no_value_whose_piece_a_landing_promoted() {
+    let key = |k: u32| format!("key-{k:05}");
+    for (arm, partition_on_flush) in [("partitioning", true), ("scheduling", false)] {
+        let name = format!("older-promoted-landed {arm}");
+        let d = dir(&format!("older-promoted-landed-{arm}"));
+        let o = Options {
+            seal_bytes: 1 << 30,
+            direct_ingest: false,
+            merge_plan_idle: false,
+            partition_on_flush,
+            ..common::options()
+        };
+        let mut db = Db::create(&d, o.clone()).unwrap();
+        db.write_as_older_release(true);
+        let mut m = ScanModel::default();
+        for k in 0..4 {
+            m.append(&mut db, &key(k), &format!("v{k}"));
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        m.flushed();
+        for k in 4..40 {
+            m.append(&mut db, &key(k), &format!("v{k}"));
+        }
+        for k in (4..20).step_by(2) {
+            m.delete(&mut db, &key(k));
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        m.flushed();
+        assert_eq!(
+            db.levels(),
+            (2, 0),
+            "{name}: the piece that holds the deletes promoted"
+        );
+        db.close().unwrap();
+        let mut db = Db::open(&d, o.clone()).unwrap();
+        assert_eq!(
+            db.bare_walks(),
+            (2, 1),
+            "{name}: both partitions walked, one bare"
+        );
+        // The seal handed with no flush behind it, and landed: its piece,
+        // of a key above the last partition's, is a partition by link.
+        m.append(&mut db, &key(40), "after");
+        db.commit().unwrap();
+        db.seal().unwrap();
+        let since = std::time::Instant::now();
+        while db.in_flight().0 || db.levels() != (3, 0) {
+            assert!(
+                since.elapsed() < std::time::Duration::from_secs(60),
+                "{name}: the seal's piece promoted at its landing: {:?} {:?}",
+                db.in_flight(),
+                db.levels()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(
+            (db.promotions().0, db.in_flight().1),
+            (1, false),
+            "{name}: premise: the piece promoted, and no merge begun of the partition under it"
+        );
+        db.flush().unwrap();
+        m.flushed();
+        db.settle().unwrap();
+        m.check(&db, &format!("{name}, merged"));
+        db.close().unwrap();
+        let db = Db::open(&d, o.clone()).unwrap();
+        assert_eq!(
+            db.bare_walks(),
+            (0, 0),
+            "{name}: the slot says the partitions clean"
+        );
+        m.check(&db, &format!("{name}, merged and reopened"));
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A store this release wrote is walked at no open, and one an older
+/// release wrote over after it is walked at the next: a slot such a
+/// release writes says nothing of the partitions (`MANIFEST_CLEAN`), and
+/// one of its promotions may have made a partition that holds a record
+/// with no value.
+#[test]
+fn a_slot_an_older_release_writes_has_the_partitions_walked() {
+    let d = dir("older-slot-walks");
+    let mut db = Db::create(&d, common::options()).unwrap();
+    for k in 0..300u32 {
+        db.append(format!("key-{k:05}").as_bytes(), b"v");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.close().unwrap();
+    let mut db = Db::open(&d, common::options()).unwrap();
+    assert_eq!(
+        db.bare_walks(),
+        (0, 0),
+        "this release's store is walked at no open"
+    );
+    let parts = db.levels().0 as u64;
+    assert!(parts > 0, "a store with partitions");
+    db.write_as_older_release(true);
+    for k in 300..320u32 {
+        db.append(format!("key-{k:05}").as_bytes(), b"v");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let parts = db.levels().0 as u64;
+    db.close().unwrap();
+    let db = Db::open(&d, common::options()).unwrap();
+    assert_eq!(
+        db.bare_walks(),
+        (parts, 0),
+        "every partition walked after an older release's slot, none bare"
+    );
+    db.close().unwrap();
+    let db = Db::open(&d, common::options()).unwrap();
+    assert_eq!(
+        db.bare_walks(),
+        (0, 0),
+        "and at no open after this release's slot"
+    );
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The open verifies each segment's key section against its checksum row
+/// (`Options::verify_at_open`): a byte of a value held inline in a
+/// partition's record changed on the device is refused at the default's
+/// open, in the checksum's words and with the directory left as found;
+/// with the option off the same store opens, the section unchecked, and
+/// the key answers the value its damaged record holds. Through the raw
+/// form, a store of files whose segment is changed by its path.
+#[test]
+fn an_open_verifies_the_key_sections_unless_told_not_to() {
+    let d = dir("verify-at-open");
+    let o = common::files(Options {
+        zpages: supdb::ZPages::Off,
+        ..common::options()
+    });
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    for k in 0..2000u32 {
+        db.append(
+            format!("key-{k:05}").as_bytes(),
+            format!("value-{k:05}").as_bytes(),
+        );
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    assert_eq!(db.levels(), (1, 0), "one partition");
+    db.close().unwrap();
+    let seg = common::store_names(&d)
+        .into_iter()
+        .find(|n| n.starts_with("par-") && n.ends_with(".sup"))
+        .expect("the partition's file");
+    let path = d.join(&seg);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let at = bytes
+        .windows(11)
+        .position(|w| w == b"value-01000")
+        .expect("the value inline in its record");
+    bytes[at] = b'w';
+    std::fs::write(&path, &bytes).unwrap();
+    let before = common::store_names(&d);
+    let e = Db::open(&d, o.clone()).err().expect("the damage refused");
+    assert!(
+        e.to_string().contains("key index checksum mismatch"),
+        "the refusal names the checksum: {e}"
+    );
+    assert_eq!(
+        common::store_names(&d),
+        before,
+        "the directory left as found"
+    );
+    let db = Db::open(
+        &d,
+        Options {
+            verify_at_open: false,
+            ..o
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        read_vec(&db, b"key-01000"),
+        vec![b"walue-01000".to_vec()],
+        "the damaged record read unchecked"
+    );
+    assert_eq!(read_vec(&db, b"key-01001"), vec![b"value-01001".to_vec()]);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A conditional write applies only where the key's newest value is the
+/// one expected (`Db::put_if`, `Db::delete_if`, and a transaction's): the
+/// writer's check reads its staged writes, a transaction's its own staged
+/// operations, a key with no value is expected as none and a deleted key
+/// reads as one, and wherever the key's values lie -- unsealed, in a piece,
+/// in a partition. A refused write leaves the store and the staged batch as
+/// they were: the writer reads what it read before, the batch commits
+/// what was staged, and the store a crash and a reopen leave holds every
+/// applied write and no refused one.
+#[test]
+fn a_conditional_write_applies_only_where_the_key_is_as_it_was_read() {
+    let d = dir("put-if");
+    let o = common::options();
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    for (state, step) in ["unsealed", "in a piece", "in a partition"].iter().zip(0..) {
+        let k = |s: &str| format!("{step}-{s}").into_bytes();
+        db.put(&k("a"), b"1");
+        db.commit().unwrap();
+        match step {
+            1 => {
+                db.seal().unwrap();
+                db.settle().unwrap();
+            }
+            2 => db.flush().unwrap(),
+            _ => {}
+        }
+        assert!(
+            db.put_if(&k("a"), Some(b"1"), b"2").unwrap(),
+            "{state}: as read"
+        );
+        assert_eq!(
+            read_vec(&db, &k("a")),
+            vec![b"2".to_vec()],
+            "{state}: the staged put read"
+        );
+        let staged = db.unsealed_keys();
+        assert!(
+            !db.put_if(&k("a"), Some(b"1"), b"3").unwrap(),
+            "{state}: read before the put"
+        );
+        assert!(
+            !db.delete_if(&k("a"), Some(b"1")).unwrap(),
+            "{state}: a stale delete"
+        );
+        assert!(
+            !db.put_if(&k("a"), None, b"3").unwrap(),
+            "{state}: a key with a value"
+        );
+        assert!(
+            !db.put_if(&k("new"), Some(b"x"), b"3").unwrap(),
+            "{state}: a key with none"
+        );
+        assert_eq!(
+            db.unsealed_keys(),
+            staged,
+            "{state}: nothing staged by a refusal"
+        );
+        assert_eq!(
+            read_vec(&db, &k("a")),
+            vec![b"2".to_vec()],
+            "{state}: refused, unchanged"
+        );
+        assert!(
+            db.put_if(&k("new"), None, b"1").unwrap(),
+            "{state}: a key with no value"
+        );
+        assert!(
+            db.delete_if(&k("a"), Some(b"2")).unwrap(),
+            "{state}: a delete as read"
+        );
+        assert!(
+            db.put_if(&k("a"), None, b"4").unwrap(),
+            "{state}: a deleted key reads none"
+        );
+        db.commit().unwrap();
+        // A transaction's: its own staged operations are what it reads.
+        let mut tx = db.begin();
+        assert!(
+            tx.put_if(&k("tx"), None, b"1").unwrap(),
+            "{state}: a transaction's first"
+        );
+        let n = tx.len();
+        assert!(
+            !tx.put_if(&k("tx"), None, b"x").unwrap(),
+            "{state}: its own put read"
+        );
+        assert!(
+            !tx.delete_if(&k("a"), Some(b"2")).unwrap(),
+            "{state}: the store's value read"
+        );
+        assert_eq!(tx.len(), n, "{state}: nothing staged by a refusal");
+        assert!(
+            tx.put_if(&k("tx"), Some(b"1"), b"2").unwrap(),
+            "{state}: over its own"
+        );
+        assert!(
+            tx.delete_if(&k("new"), Some(b"1")).unwrap(),
+            "{state}: the store's, deleted"
+        );
+        tx.commit().unwrap();
+        assert_eq!(read_vec(&db, &k("tx")), vec![b"2".to_vec()]);
+        assert_eq!(read_vec(&db, &k("new")), Vec::<Vec<u8>>::new());
+        assert_eq!(read_vec(&db, &k("a")), vec![b"4".to_vec()]);
+    }
+    db.crash();
+    let db = Db::open(&d, o).unwrap();
+    for step in 0..3 {
+        let k = |s: &str| format!("{step}-{s}").into_bytes();
+        assert_eq!(
+            read_vec(&db, &k("a")),
+            vec![b"4".to_vec()],
+            "step {step} reopened"
+        );
+        assert_eq!(
+            read_vec(&db, &k("tx")),
+            vec![b"2".to_vec()],
+            "step {step} reopened"
+        );
+        assert_eq!(
+            read_vec(&db, &k("new")),
+            Vec::<Vec<u8>>::new(),
+            "step {step} reopened"
+        );
+    }
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// The bulk walk over partitions with unsealed keys laid over it, held to
@@ -8320,6 +9443,139 @@ fn a_wide_blocks_window_stops_at_the_scans_limit() {
     held(&db, 0);
 }
 
+/// A scan's window over a block takes its limit of keys from each source,
+/// which held enough while every key counted; a run of keys a delete left
+/// no value of counts nothing, so the walk stops at the window's last key
+/// and the scan resumes above it (`Overlay::cut`) until it has its limit.
+/// Held over a wide block's window, with a run of keys past the
+/// partitions' end appended and deleted in the live table and scans of a
+/// few from inside it, each a page at a time beside it.
+#[test]
+fn a_scan_resumes_past_a_window_of_keys_with_no_value() {
+    {
+        let shape = "wide";
+        let d = dir("window-resume");
+        let opts = Options {
+            seal_bytes: 1 << 20,
+            partition_bytes: Some(2 << 10),
+            l0_trigger: 64,
+            scan_block_cache: true,
+            forms_copy_hot_wide: false,
+            ..common::options()
+        };
+        let mut db = Db::create(&d, opts).unwrap();
+        let mut m = ScanModel::default();
+        for k in (0..600u32).step_by(3) {
+            m.append(&mut db, &format!("key-{k:05}"), &format!("p{k}"));
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        m.flushed();
+        let tail = |k: u32| format!("key-00600x{k:04}");
+        for k in 0..1280u32 {
+            m.append(&mut db, &tail(k), "tail");
+        }
+        // Forty keys appended and deleted, between and among the rest.
+        for k in 100..140u32 {
+            m.delete(&mut db, &tail(k));
+        }
+        db.commit().unwrap();
+        let before = db.window_resumes();
+        for from in [tail(98), tail(100), tail(120)] {
+            for limit in [1usize, 3, 5] {
+                m.check_one(&db, from.as_bytes(), limit, shape);
+            }
+        }
+        assert!(
+            db.window_resumes() > before,
+            "{shape}: a walk stopped at a cut window and the scan resumed"
+        );
+        m.check(&db, shape);
+        for page in [1, 4] {
+            m.check_pages(&db, page, shape);
+        }
+        held(&db, 0);
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A scan through a handle that resumes past a cut window counts as one
+/// scan in the handle's looks at the canonical forms, and takes back of the
+/// walk it made again exactly what that walk counted: with the forms'
+/// position moved to the handle's own between a walk and its take-back
+/// (`Reader::move_forms_at_resume`) -- the walk read the forms not current
+/// and counted no hit, and a take-back that read the position again would
+/// take one back from none and wrap the count -- the hits never pass the
+/// tries, and the tries are the scans made.
+#[test]
+fn a_resumed_scan_takes_back_what_its_walk_counted_and_no_more() {
+    let d = dir("window-resume-counts");
+    let opts = Options {
+        seal_bytes: 1 << 20,
+        partition_bytes: Some(2 << 10),
+        l0_trigger: 64,
+        scan_block_cache: true,
+        forms_copy_hot_wide: false,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    for k in (0..600u32).step_by(3) {
+        db.append(format!("key-{k:05}").as_bytes(), b"p");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let tail = |k: u32| format!("key-00600x{k:04}");
+    for k in 0..1280u32 {
+        db.append(tail(k).as_bytes(), b"tail");
+    }
+    for k in 100..140u32 {
+        db.delete(tail(k).as_bytes());
+    }
+    db.commit().unwrap();
+    let r = db.reader().unwrap();
+    let (tried0, hit0) = db.canonical_tries();
+    let resumes0 = r.window_resumes();
+    r.move_forms_at_resume(true);
+    let mut scans = 0u64;
+    for from in [tail(98), tail(100), tail(120)] {
+        for limit in [1usize, 3, 5] {
+            let mut keys = 0usize;
+            let mut last: Vec<u8> = Vec::new();
+            let n = r
+                .scan(
+                    from.as_bytes(),
+                    limit,
+                    kv(&mut |k, _| {
+                        if last.as_slice() != k {
+                            keys += 1;
+                            last = k.to_vec();
+                        }
+                    }),
+                )
+                .unwrap();
+            assert_eq!((n, keys), (limit, limit), "from {from} limit {limit}");
+            scans += 1;
+        }
+    }
+    r.move_forms_at_resume(false);
+    assert!(
+        r.window_resumes() > resumes0,
+        "premise: a walk through the handle stopped at a cut window and resumed"
+    );
+    let (tried, hit) = db.canonical_tries();
+    assert_eq!(tried - tried0, scans, "one look at the forms a scan");
+    assert!(
+        hit >= hit0 && hit - hit0 <= tried - tried0,
+        "the hits within the tries: {} of {}",
+        hit.wrapping_sub(hit0),
+        tried - tried0
+    );
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A block wide by its count of keys past the end is copied once its walks
 /// have paid for the copy, and the copy stands past the wide bound: the
 /// inserts after it are appended to it, a delete and an update of keys in it
@@ -9541,12 +10797,26 @@ fn a_reader_handle_sees_what_its_isolation_says() {
     tell(Ask::Release);
     assert_eq!(read(7), vec![b"v2".to_vec()], "released: the latest commit");
     // Another publish, and the states the snapshot held are freed: nothing
-    // is pinned before them.
+    // is pinned before them. Waited for by the count, with no operation
+    // of the store's between: the sweep that frees the last of them may
+    // be another thread's and still have it in hand as the settle returns
+    // -- the segment work's, leaving an operation of its loop as the
+    // writer leaves its own -- and read at once the count was one, once in
+    // a gate. Nothing sweeps on this wait's behalf: a state put back and
+    // left for the next sweep fails it (`RetireList::asks`).
     db.append(&key(3000), b"x");
     db.commit().unwrap();
     db.seal().unwrap();
     db.settle().unwrap();
-    assert_eq!(db.retired_states(), 0, "no reader pins the retired states");
+    let since = std::time::Instant::now();
+    while db.retired_states() != 0 {
+        assert!(
+            since.elapsed() < std::time::Duration::from_secs(60),
+            "no reader pins the retired states: {} left",
+            db.retired_states()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     tell(Ask::Stop);
     t.join().unwrap();
 }

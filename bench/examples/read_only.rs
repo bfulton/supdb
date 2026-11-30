@@ -123,7 +123,11 @@ fn main() {
     let mode = args.get(4).cloned().unwrap_or("c-sleep".into());
     let (counters_between, wait) = mode.split_once('-').unwrap_or(("c", "sleep"));
     let payload = Payload::new(100, 0.5, 0xE1);
-    let root = std::env::temp_dir().join(format!("supdb-readonly-{}", std::process::id()));
+    // The process id at a fixed width: the store's path is in strings the
+    // engine allocates and copies, and an id one digit longer moved the
+    // allocator's count by a sixth under the cost job's count of one source
+    // (scripts/cost.sh, the probes' toggles).
+    let root = std::env::temp_dir().join(format!("supdb-readonly-{:010}", std::process::id()));
     let mut kb = [0u8; 16];
     for rep in 0..reps {
         let dir = root.join(format!("r{rep}"));

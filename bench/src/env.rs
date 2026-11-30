@@ -200,14 +200,7 @@ fn queue_num(dev: &str, name: &str) -> Option<u64> {
 /// a tmpfs, whose numbers are anonymous -- or on a host without `/sys`.
 #[cfg(target_os = "linux")]
 pub fn block_device_of(path: &std::path::Path) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
-    let dev = std::fs::metadata(path).ok()?.dev();
-    // The kernel's encoding of a device number (`include/linux/kdev_t.h`,
-    // the `new_encode_dev` form glibc's `major` and `minor` undo): twelve
-    // bits of major split around the low byte of minor.
-    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
-    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
-    let link = std::fs::read_link(format!("/sys/dev/block/{major}:{minor}")).ok()?;
+    let link = std::fs::read_link(dev_block_entry(path)?).ok()?;
     let sys = std::path::Path::new("/sys/dev/block").join(&link);
     let node = if sys.join("partition").exists() {
         sys.parent()?.to_path_buf()
@@ -224,6 +217,310 @@ pub fn block_device_of(path: &std::path::Path) -> Option<String> {
 #[cfg(not(target_os = "linux"))]
 pub fn block_device_of(_path: &std::path::Path) -> Option<String> {
     None
+}
+
+/// `/sys/dev/block/MAJ:MIN` for the device number the file at `path`
+/// sits on, whether or not the kernel has an entry there.
+#[cfg(target_os = "linux")]
+fn dev_block_entry(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let dev = std::fs::metadata(path).ok()?.dev();
+    // The kernel's encoding of a device number (`include/linux/kdev_t.h`,
+    // the `new_encode_dev` form glibc's `major` and `minor` undo): twelve
+    // bits of major split around the low byte of minor.
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+    Some(std::path::PathBuf::from(format!(
+        "/sys/dev/block/{major}:{minor}"
+    )))
+}
+
+/// The `stat` file of the block device the filesystem holding `path` is
+/// on, as the kernel counts that device's requests: the partition where
+/// the filesystem is on one, the disk where it is on the disk, the
+/// mapped volume where it is on one. Not the disk under a partition, whose
+/// counts are every partition's. None where the device number has no
+/// block device behind it -- an overlay, a tmpfs, whose numbers are
+/// anonymous -- and off Linux.
+#[cfg(target_os = "linux")]
+pub fn device_stat_of(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let stat = dev_block_entry(path)?.join("stat");
+    device_written_bytes(&stat).map(|_| stat)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn device_stat_of(_path: &std::path::Path) -> Option<std::path::PathBuf> {
+    None
+}
+
+/// The bytes a block device has written since it appeared, from its
+/// `stat` file: the seventh field, sectors written, which the kernel
+/// counts in 512-byte units whatever the device's own sector size
+/// (`Documentation/block/stat.rst`), as each write request completes.
+/// What the device was asked to write, by whichever process or kernel
+/// thread asked, a filesystem's journal and metadata included.
+pub fn device_written_bytes(stat: &std::path::Path) -> Option<u64> {
+    let text = std::fs::read_to_string(stat).ok()?;
+    stat_written_bytes(&text)
+}
+
+/// `device_written_bytes` of a `stat` file's text.
+fn stat_written_bytes(text: &str) -> Option<u64> {
+    let sectors: u64 = text.split_whitespace().nth(6)?.parse().ok()?;
+    sectors.checked_mul(512)
+}
+
+/// The counter the load's device bytes are read from: what the disk under
+/// a directory has written, as the disk's own driver counts it. On Linux
+/// the `stat` of the block device the filesystem is on
+/// (`device_stat_of`); on macOS the statistics IOKit's block storage
+/// driver keeps for the disk under the volume, which are the whole
+/// disk's, every volume and partition on it together. None where no such
+/// device is under the directory, and on any other host.
+pub struct DeviceWrites {
+    #[cfg(target_os = "linux")]
+    stat: std::path::PathBuf,
+    #[cfg(target_os = "macos")]
+    driver: iokit::Driver,
+}
+
+impl DeviceWrites {
+    #[cfg(target_os = "linux")]
+    pub fn of(path: &std::path::Path) -> Option<DeviceWrites> {
+        device_stat_of(path).map(|stat| DeviceWrites { stat })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn of(path: &std::path::Path) -> Option<DeviceWrites> {
+        let driver = iokit::Driver::under(path)?;
+        driver.written_bytes()?;
+        Some(DeviceWrites { driver })
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub fn of(_path: &std::path::Path) -> Option<DeviceWrites> {
+        None
+    }
+
+    /// The bytes the device has written since it appeared, or none where
+    /// the counter cannot be read.
+    pub fn written_bytes(&self) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        return device_written_bytes(&self.stat);
+        #[cfg(target_os = "macos")]
+        return self.driver.written_bytes();
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        None
+    }
+}
+
+/// The disk's write counter on macOS, through IOKit and CoreFoundation by
+/// their C interfaces: the volume's BSD name from `statfs`, its registry
+/// entry by that name, and up the service plane to the
+/// `IOBlockStorageDriver` the disk's media hang from, whose `Statistics`
+/// dictionary counts the bytes it has written (`Bytes (Write)`,
+/// `kIOBlockStorageDriverStatisticsBytesWrittenKey` in IOKit's headers).
+/// An APFS volume is media of its container, which is media of a
+/// partition of the disk, so the walk passes through each of them.
+#[cfg(target_os = "macos")]
+mod iokit {
+    use std::ffi::{c_char, c_int, c_void, CStr, CString};
+
+    /// `io_object_t`, a Mach port name.
+    type IoObject = u32;
+    type CfRef = *const c_void;
+
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOBSDNameMatching(main_port: u32, options: u32, name: *const c_char) -> *mut c_void;
+        fn IOServiceGetMatchingService(main_port: u32, matching: *mut c_void) -> IoObject;
+        fn IOObjectConformsTo(object: IoObject, class: *const c_char) -> c_int;
+        fn IORegistryEntryGetParentEntry(
+            entry: IoObject,
+            plane: *const c_char,
+            parent: *mut IoObject,
+        ) -> c_int;
+        fn IORegistryEntryCreateCFProperty(
+            entry: IoObject,
+            key: CfRef,
+            allocator: CfRef,
+            options: u32,
+        ) -> CfRef;
+        fn IOObjectRelease(object: IoObject) -> c_int;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateWithCString(alloc: CfRef, s: *const c_char, encoding: u32) -> CfRef;
+        fn CFDictionaryGetValue(dict: CfRef, key: CfRef) -> CfRef;
+        fn CFNumberGetValue(number: CfRef, kind: isize, value: *mut c_void) -> u8;
+        fn CFGetTypeID(cf: CfRef) -> usize;
+        fn CFDictionaryGetTypeID() -> usize;
+        fn CFNumberGetTypeID() -> usize;
+        fn CFRelease(cf: CfRef);
+    }
+
+    /// `kIOMainPortDefault`, the null port, which IOKit takes for its own.
+    const MAIN_PORT: u32 = 0;
+    const UTF8: u32 = 0x0800_0100;
+    /// `kCFNumberSInt64Type`.
+    const SINT64: isize = 4;
+
+    /// A CoreFoundation object this module made, released when dropped.
+    struct Cf(CfRef);
+
+    impl Cf {
+        fn string(s: &CStr) -> Option<Cf> {
+            // SAFETY: a NUL-terminated string and the default allocator.
+            let r = unsafe { CFStringCreateWithCString(std::ptr::null(), s.as_ptr(), UTF8) };
+            (!r.is_null()).then_some(Cf(r))
+        }
+    }
+
+    impl Drop for Cf {
+        fn drop(&mut self) {
+            // SAFETY: an object made by a create call, released once.
+            unsafe { CFRelease(self.0) }
+        }
+    }
+
+    /// A registry entry this module holds a reference to.
+    pub struct Driver(IoObject);
+
+    impl Drop for Driver {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                // SAFETY: a reference IOKit handed out, released once.
+                unsafe { IOObjectRelease(self.0) };
+            }
+        }
+    }
+
+    impl Driver {
+        /// The block storage driver of the disk the volume holding `path`
+        /// is on, or none: a volume whose source is no disk (devfs, an
+        /// automount map, a network share), or a disk with no such driver
+        /// above it.
+        pub fn under(path: &std::path::Path) -> Option<Driver> {
+            use std::os::unix::ffi::OsStrExt as _;
+            let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+            // SAFETY: an all-zero `statfs` is a valid value of the type.
+            let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+            // SAFETY: a NUL-terminated path and a buffer of the type.
+            if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
+                return None;
+            }
+            // SAFETY: the kernel NUL-terminates the name within the array.
+            let from = unsafe { CStr::from_ptr(st.f_mntfromname.as_ptr()) };
+            let name = from.to_bytes().strip_prefix(b"/dev/")?;
+            if !name.starts_with(b"disk") {
+                return None;
+            }
+            let name = CString::new(name).ok()?;
+            // SAFETY: a NUL-terminated name; the dictionary returned is
+            // consumed by the call it is handed to.
+            let matching = unsafe { IOBSDNameMatching(MAIN_PORT, 0, name.as_ptr()) };
+            if matching.is_null() {
+                return None;
+            }
+            // SAFETY: as above.
+            let mut entry = Driver(unsafe { IOServiceGetMatchingService(MAIN_PORT, matching) });
+            while entry.0 != 0 {
+                // SAFETY: an entry held, and a NUL-terminated class name.
+                if unsafe { IOObjectConformsTo(entry.0, c"IOBlockStorageDriver".as_ptr()) } != 0 {
+                    return Some(entry);
+                }
+                let mut parent: IoObject = 0;
+                // SAFETY: an entry held, the plane's name, and the parent's
+                // slot; the parent comes back with a reference of its own.
+                let kr = unsafe {
+                    IORegistryEntryGetParentEntry(entry.0, c"IOService".as_ptr(), &mut parent)
+                };
+                entry = Driver(if kr == 0 { parent } else { 0 });
+            }
+            None
+        }
+
+        /// The bytes the driver has written, from its `Statistics`.
+        pub fn written_bytes(&self) -> Option<u64> {
+            let key = Cf::string(c"Statistics")?;
+            // SAFETY: an entry held and a key made above; the property is
+            // a new reference, released by its `Cf`.
+            let stats =
+                unsafe { IORegistryEntryCreateCFProperty(self.0, key.0, std::ptr::null(), 0) };
+            if stats.is_null() {
+                return None;
+            }
+            let stats = Cf(stats);
+            // SAFETY: an object held, asked its type.
+            if unsafe { CFGetTypeID(stats.0) != CFDictionaryGetTypeID() } {
+                return None;
+            }
+            let field = Cf::string(c"Bytes (Write)")?;
+            // SAFETY: a dictionary held; the value is borrowed from it.
+            let n = unsafe { CFDictionaryGetValue(stats.0, field.0) };
+            // SAFETY: as above, the value asked its type while the
+            // dictionary is held.
+            if n.is_null() || unsafe { CFGetTypeID(n) != CFNumberGetTypeID() } {
+                return None;
+            }
+            let mut v: i64 = 0;
+            // SAFETY: a number held through its dictionary, read into an
+            // `i64` as `kCFNumberSInt64Type` says.
+            let ok = unsafe { CFNumberGetValue(n, SINT64, (&mut v as *mut i64).cast()) };
+            (ok != 0).then(|| u64::try_from(v).ok()).flatten()
+        }
+    }
+}
+
+/// Every write the filesystem holding `dir` has been handed, data and
+/// metadata, made durable, so that a reading of the device's counter
+/// after it covers them: `syncfs(2)` on Linux, the volume's sync on macOS
+/// (`fsync_volume_np`, waiting, and through the disk's cache), nothing
+/// elsewhere, where the counter is not read either. The result is the
+/// sync's own.
+#[cfg(target_os = "linux")]
+pub fn sync_filesystem(dir: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::io::AsRawFd as _;
+    let f = std::fs::File::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    // SAFETY: a syscall on a descriptor this function holds open.
+    if unsafe { libc::syncfs(f.as_raw_fd()) } != 0 {
+        return Err(format!(
+            "syncfs {}: {}",
+            dir.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub fn sync_filesystem(dir: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::io::AsRawFd as _;
+    unsafe extern "C" {
+        /// `<unistd.h>`: the volume holding the descriptor synced, as its
+        /// flags say; 0, or the error.
+        fn fsync_volume_np(fd: std::ffi::c_int, flags: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    /// `SYNC_VOLUME_FULLSYNC | SYNC_VOLUME_WAIT`.
+    const FULL_AND_WAIT: std::ffi::c_int = 0x01 | 0x02;
+    let f = std::fs::File::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    // SAFETY: a call on a descriptor this function holds open.
+    let rc = unsafe { fsync_volume_np(f.as_raw_fd(), FULL_AND_WAIT) };
+    if rc != 0 {
+        let e = if rc == -1 {
+            std::io::Error::last_os_error()
+        } else {
+            std::io::Error::from_raw_os_error(rc)
+        };
+        return Err(format!("fsync_volume_np {}: {e}", dir.display()));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn sync_filesystem(_dir: &std::path::Path) -> Result<(), String> {
+    Ok(())
 }
 
 #[cfg(not(target_os = "macos"))]

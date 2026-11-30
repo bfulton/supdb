@@ -94,56 +94,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   which no engine path writes and the readers still parse
   (`release/findings/format.md` at `07dec03b`, F6). Done when the knobs are
   the crate's own and a reader may refuse a section that carries them.
-- [ ] **A scan's limit counts the keys it answers.** `scan(from, limit)`
-  counts deleted keys the store still records, so a page comes back
-  short: with eight of the first sixteen keys deleted, a scan of ten hands
-  over five values. Count only keys that hold a value, and add
-  `scan_page`, which answers where the next page starts. Open: whether a
-  partition may hold a record with no value, a format change. Done when the
-  differential fuzz pages a store end to end with deletes unsealed, in a
-  piece and in a partition, and the scan pass and ycsb-E are priced.
-- [ ] **A cheaper verification at open, and a way to skip it.** Every open
-  but a cipher's (`Bytes::authenticated`) verifies each segment's whole key
-  section against its checksum row, which with inline records is the whole
-  segment: four fifths of the open's instructions, about 90 ms at three
-  million keys. It stays at open. The CRC runs as one dependency chain;
-  verifying several 16 KB pieces at once read twice the rate in a
-  micro-probe. Add an option that skips it, stating what is then unchecked.
-  Done when the open's verification runs at memory bandwidth and the option
-  is tested.
-- [ ] **A conditional write.** A put or delete that applies only if the
-  key is as its caller read it, on the writer and in a `Txn`.
-  `Reader::rmw` exists for handles under the held log, and is atomic only
-  where the live table holds the key's whole read. Done when a refused
-  write leaves the store and its batch as they were, threads
-  read-modify-writing a few hot keys lose no update, and `threads-RMW` runs
-  every arm through it. Design: `docs/engine.md`, "A live table every
-  writer writes".
-- [ ] **The held arm through a full rewrite at ten million keys.**
-  `supdb-heldpart` was killed once under 1.25 GiB, and the kill's owner was
-  never read. Done when a run sampled from outside the process names it,
-  which needs a count of the engine's mapped blocks by length.
-- [ ] **What each engine's checksums verify.** RocksDB reads with
-  `verify_checksums(false)`, in memory, from its files out of core and in
-  `rocksdb-tuned-enc`, whose counter-mode Env has no tag, while a store
-  under a cipher checks a tag on every chunk it reads. Done when RocksDB
-  reads with its default, or the methods say what each engine verifies, the
-  encrypted arms included.
-- [ ] **A kill in a rep taken again.** `Ledger::forget_rep` deletes a cut
-  rep's kills with its passes, so a row can lose a kill. Done when the row
-  keeps them and the gate reads them.
-- [ ] **Device bytes measured at the device.** "Device bytes written" is
-  the process's `/proc/self/io` count, which equals bytes on disk for
-  buffered arms, while `bench/DESIGN.md` calls it the device's counter.
-  Done when it reads the device, or is renamed.
-- [ ] **The scan pass after a lent burst.** Under the held log a burst is
-  lent to the upkeep thread, and the first scan waits for the thread's pass
-  and settles its trail: the pass after a full rewrite reads 0.15x to 0.35x
-  of the filed store's. Let the scan settle only the blocks it walks while
-  the thread files the rest. Done when that pass reads level with the
-  filed store's in both orders, with the bursts at the lent rate. Design:
-  `docs/engine.md`, "What a burst costs under the held log" and "What
-  filing a write costs".
 - [ ] **The forms stood down through point operations.** Under the held log
   the point mixes on one thread trail FASTER (A, B, F and the scrambled
   mixes, in the quick row at `33bc663`), because the scans' forms are kept
@@ -156,34 +106,27 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   the thread costs A a sixth less and E an unresolved amount. Done when E's
   price is counted at ten, a hundred and three hundred thousand keys and
   the alert is keyed on what E needs. Design: as above.
-- [ ] **The one writer's get beside FASTER's.** C on a clean store reads
-  ahead in the quick row at `33bc663`; F's gets still trail. Done when C
-  and F's gets read level or ahead in both orders of a pairing at a hundred
-  thousand keys. Design: `docs/engine.md`, "Past FASTER: what an operation
-  costs".
-- [ ] **The threaded mixes at three hundred thousand keys.** `threads-A` on
-  one thread reads 0.85x of FASTER in the quick row at `33bc663`; the cells
-  at ten thousand keys that trailed before read ahead there. Done when a
-  pairing in the row's order reads every threaded cell level or ahead.
+- [ ] **The one writer's get beside FASTER's.** C reads ahead in both
+  orders at a hundred thousand keys on the store read through before each
+  mix family (`cdf0f3c`); the cold point reads (`read-cold`, the row's cell
+  beside it) read level or ours past ten thousand keys, and at ten thousand
+  are a loss `bench/DESIGN.md` states. F's gets trail 1.44x by kind: about seven tenths is the
+  forms kept beside the commits and the appends that seal the table under
+  the mix, the rest the one writer's three dependent loads to a value
+  against the shared table's two, and the shared table reads them level.
+  Done when F's gets read level or ahead in both orders of a pairing at a
+  hundred thousand keys, which the item above closes with it if it stands
+  the forms down onto the shared table. Design: `docs/engine.md`, "Past
+  FASTER: what an operation costs".
 - [ ] **The held log's small bursts.** The one-percent burst at ten
   thousand keys reads 0.85x of FASTER and the full rewrite at a hundred
   thousand 0.96x in the quick row at `33bc663`. Done when both read level
   or ahead in both orders.
-- [ ] **A shared table left when its handles stop writing.** It is left
-  only at the writer's own commit or seal, so a store whose handles stop
-  writing scans by merging until the writer commits. Done when such a
-  store scans at the block cache's rate with no commit. Design:
-  `docs/engine.md`, "A live table that follows who writes it".
 - [ ] **The buffered arm against LMDB without sync.** The quick row at
   `33bc663` reads its scan pass at 0.93x to 0.96x, its scrambled E at
   0.89x and the pass after a full rewrite at 0.88x at three hundred
   thousand keys. Done when each is paired in the row's order and won or
   decomposed.
-- [ ] **The durable loads at the small rungs.** The ordered load reads
-  0.89x to 0.92x of RocksDB at ten and a hundred thousand keys, and the
-  shuffled load 0.94x at ten thousand, where the seal hands the writer its
-  records one at a time. Done when both are ahead in both orders of a
-  pairing in the row's shape.
 - [ ] **Buffered bursts at a million keys and up.** The full row at
   `a728c4c` reads the buffered arm's lag bursts at 0.62x to 0.84x of
   RocksDB's at one and three million keys, and its one-percent burst below
@@ -209,22 +152,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   returns the memos' memory and is off, since the hot-raw policy's room is
   drawn from memory the slab moves. Done when the room is drawn from
   something else and the slab is priced again at both ten-million bounds.
-- [ ] **A fall back held by a segment's last key.** In the clear an open
-  sweeps an unnamed segment newer than every segment its slot names where
-  that slot's segments or a run's temp name hold its last key. A merge
-  output past what the slot covers that folded in a run's piece, whose temp
-  name the newer slot retired, reads as a seal's and is swept: under media
-  damage, its writes are lost. Done when a segment says in its bytes that it
-  is a merge's output and an open shows no merge in the crash window past
-  its slot.
-- [ ] **What `sync` answers after a seal fails.** A seal that fails at any
-  step stops the seal queue for the open's life (`Shared::seal_wedged`).
-  `flush` and `settle` answer it; `sync`, whose promise is in the log,
-  answers nothing of it until a write is dropped for want of room in the
-  frozen tables, so a caller that syncs and never flushes learns of it from
-  one commit. Every `sync` answering it, with commits still `Ok`, is the
-  other contract. Done when one is chosen, stated on `Db::sync`, and tested
-  at each step a seal can fail.
 - [ ] **A store under a cipher under a bound.** Its close and a read's
   settle, which killed it at five million keys under 640 MiB, hold nothing
   of the cache: twelve lag sweeps of twelve passed at `471ec44`, at worst

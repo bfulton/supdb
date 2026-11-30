@@ -39,6 +39,7 @@ Reader::zpage_counts	-	a test seam or a counter: reads or sets the store's bookk
 Reader::ord_point_reads	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::read_all	read,read_z,read_s,work
 Reader::scan	scan,scan_long,scan_z,scan_long_z,scan_s,scan_long_s,work,land
+Reader::scan_page	-	a scan by the page: `scan` beneath it, which the scan probes count, and a copy of the last key a page hands over; no probe walks by the page
 Reader::forms_trims	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::forms_trim_looks	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::forms_trim_us	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
@@ -48,10 +49,15 @@ Reader::block_state	-	a test seam or a counter: reads or sets the store's bookke
 Reader::forget_form_unretracted	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::published_kind	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::form_choices	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Reader::move_forms_at_resume	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Reader::window_resumes	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::settle_density	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::canonical_forms	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::published_form_bytes	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::debug_key	-	a debug accessor naming a key's sources, for a failing test
+Reader::holders_of	-	a test seam naming the sources that hold a key's record, for the differential fuzz, at no key, entry, block or step of an operation
+Db::bare_walks	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::write_as_older_release	-	a test seam that has the store write as a release from before the rule that no partition holds a record with no value, at no key, entry, block or step of an operation
 Reader::block_cache_kinds	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::block_cache_layout	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::block_cache_identity	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
@@ -209,6 +215,10 @@ Db::emulate_unraised_deletes	-	a test seam or a counter: reads or sets the store
 Db::panic_segment_work	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::hold_merge_landing	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::hold_merge_start	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Reader::hold_loose_note	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Reader::seal_queue_stopped	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::hold_merge_sync	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::merge_waits_at_sync	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::plan_joins_merge	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::merge_plan_joining	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::merges_in_flight	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
@@ -258,6 +268,8 @@ Db::forms_cloned	-	a test seam or a counter: reads or sets the store's bookkeepi
 Db::hold_upkeep_pass	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::hold_upkeep_pinned	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::upkeep_holding	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::hold_upkeep_applying	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::settle_apply_abandons	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::hold_landing_swap	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::landing_holding	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::look_after_a_landing	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
@@ -277,6 +289,7 @@ Db::mapped_bytes	-	a test seam or a counter: reads or sets the store's bookkeepi
 Db::job_buffers_mapped	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::memo_cells_taken	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::mapped_resident_bytes	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::mapped_by_length	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::trim_now	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::hold_trim	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::release_trim_after	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
@@ -397,6 +410,8 @@ Reader::shared_lean_ops	-	main #30-#33: a test seam or a counter: reads or sets 
 Reader::shared_len_carried	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::shared_rmw_below	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::shared_writes_held	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Reader::share_idle_counts	-	a counter of the closes scans began over a shared live table no handle wrote and those settled, read by tests/share.rs and tests/fuzz.rs, at no key, entry, block or step of an operation
+Reader::sharing_read	-	a test seam that reads whether the state a handle holds stands a shared table that may still be written, read by tests/share.rs, at no key, entry, block or step of an operation
 Reader::unshare_holding	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::upkeep_passes_ended	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::upkeep_passes_begun	-	a test seam: the upkeep thread's passes begun, read by tests/db.rs beside upkeep_passes_ended, at no key, entry, block or step of an operation
@@ -405,3 +420,14 @@ Reader::put	-	main #30: a write through a handle under the held log (Options::sh
 Reader::append	-	main #30: a write through a handle under the held log (Options::shared_writers, share_on_write), an operation on no probe of scripts/cost.sh: the gap, owed a probe beside the writer's own put
 Reader::delete	-	main #30: a write through a handle under the held log (Options::shared_writers, share_on_write), an operation on no probe of scripts/cost.sh: the gap, owed a probe beside the writer's own put
 Reader::rmw	-	main #30: a write through a handle under the held log (Options::shared_writers, share_on_write), an operation on no probe of scripts/cost.sh: the gap, owed a probe beside the writer's own put
+Reader::put_if	-	a write on condition through a handle under the held log (Options::shared_writers, share_on_write), an operation on no probe of scripts/cost.sh: the gap, owed a probe beside the writer's own put, as Reader::put
+Reader::delete_if	-	the same write's delete, as Reader::delete
+Reader::cond_again	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Reader::cond_insert_held	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Reader::hold_cond_inserts	-	a test seam that holds a conditional write between its probe and its insert, at no key, entry, block or step of an operation
+Reader::hold_rmw_reads	-	a test seam that holds a read-modify-write between its read and its put on condition, at no key, entry, block or step of an operation
+Reader::hold_own_seals	-	a test seam that holds the writer's own write into a shared live table past each seal it makes for room, at no key, entry, block or step of an operation
+Reader::own_seal_held	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Reader::release_own_seal	-	a test seam that lets the writer's own write go from that hold, at no key, entry, block or step of an operation
+Db::put_if	-	a write on condition: a point read, which the read probes count through read_all, and Db::put's path past its pin, which work and land count through Db::put; no probe writes on condition
+Db::delete_if	-	the same write's delete: the point read, and Db::delete's path, which work counts

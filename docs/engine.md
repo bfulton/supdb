@@ -122,8 +122,24 @@ checkpoint.
   probe on the sources that hold the key. Every merge writes the bottom
   level, so a tombstone never survives one: values older than it are
   dropped, a key with nothing live is left out, and its bytes come back at
-  the next merge that reaches it. What that costs and what it returns is
-  measured under the next point.
+  the next merge that reaches it. A scan's limit counts the keys that hold
+  a value, so the merge paths and the block walks count a key once a value
+  of it is handed over, and a form that keeps an entry for a deleted key
+  (a copy, a sparse form) counts it only where its run holds one. A
+  partition holds no record without a value: the merge leaves such a key
+  out, and a promotion takes no piece that holds one -- a piece's open, or
+  its writer, records whether it does (`Seg::bare`) -- so a partition's
+  walks, raw and through its form file, go on counting ranks. A release
+  from before the rule promoted such pieces, so every slot now says in a
+  word behind the log file it needs that its partitions hold none
+  (`MANIFEST_CLEAN`); a release from before the word writes none, and an
+  open that takes a slot without it walks the partitions once, takes the
+  scans off their walks while one that holds such a record stands, and has
+  the next landing merge it out. A scan's
+  window over a block takes its limit of keys from each source, enough
+  while every key counted; where keys with no value leave the walk short,
+  it stops at the window's last key and the scan resumes above it. What
+  that costs and what it returns is measured under the next point.
 - **Commit is a batch, and a batch is atomic.** WAL frames carry a kind --
   put, delete, commit -- and replay applies the frames between commit
   frames whole or not at all; a partial batch used to replay as whole,
@@ -169,7 +185,16 @@ checkpoint.
   of CRC32C words, one per 16 KiB object page it touches, named by two
   spare header words; `Blob::open` verifies every piece once -- 26 ms for a
   million-key segment, more than predicted, because with inline runs the
-  index is the data -- and no read pays after. The sparse reader rounds its
+  index is the data -- and no read pays after. The pieces are hashed four
+  at a time (`block::crc32_x4`): one piece at a time was one chain of the
+  CRC instruction's latency, and over a key section of 418 MB held in
+  memory, three million keys of the suite's shape, the verification took
+  70-71 ms at 5.9-6.0 GB/s, and takes 38 ms at 11.0-11.1 GB/s four at a
+  time, where one core sums the same bytes a word at a time at 9.8-10.2
+  (`cargo run --release --example verify_rate -- 3000000 9`, over the
+  engine at `b3a043d` and with the change, two rounds each alternated).
+  `Options::verify_at_open` off skips it, and its doc says what is then
+  unchecked. The sparse reader rounds its
   plans to the same pages and verifies each on first use. A store's
   in-place-editable index carries no row. `tests/segwriter.rs` flips every
   seventh byte of a segment's key section and requires the open to fail.
@@ -1254,11 +1279,40 @@ The first and the last are built, with the second:
 - **A handle's read-modify-write** (`Reader::rmw`) is one probe and one hold
   of the key's stripe where the live chain holds a tombstone. That covers
   every key a put has reached, and is FASTER's `Rmw` as one operation.
-  Elsewhere it is a read and then a put.
+  Elsewhere it is a read and then a put on condition that the key's newest
+  value is still the one read, both made again where another writer's
+  write of the key came between, as a conditional write is made (below).
 - **`supdb-heldsharedbig`** sizes the table at twice the store's records as
   FASTER's log counts them (`Options::shared_table_bytes`), so the table
   holds every key with room for the ranges not yet reused. Its index is
   twice the bytes of FASTER's.
+
+A conditional write puts or deletes a key only where its newest value is
+the one its caller names, none for a key that reads no value (`put_if`
+and `delete_if`, on a `Reader`, the `Db` and a `Txn`). A handle's
+check is made where no write of the key can come between it and the write:
+- **A key the live table holds** is checked at the head of its chain under
+  the key's stripe, and written under the same hold
+  (`MemTable::chain_shared_if`).
+- **A key it does not hold** is read below the table in the handle's pin,
+  whose sources no write changes, and laid down by a compare-and-swap of the
+  slot the probe found vacant. Another writer's insert there may be of the
+  key, so a lost slot is probed again and the check made on what the slot
+  now holds (`MemTable::insert_shared_if`).
+
+The writer's own check reads its staged writes with the store's, and its
+write is staged as any put is. A `Txn` checks against what it sees, its own
+staged operations included, and a refused write stages nothing. Under
+`Options::shared_writers` a handle's write landing between a transaction's
+check and its commit is not seen by the check, where `Db::put_if` makes the
+check in the one hold a handle's does. In `threads-RMW` the one-writer arms
+read through each thread's handle and put through the writer, each thread's
+puts made a hundred at a time in one hold of the writer's lock: a put whose
+key no other thread wrote since the read, by the keys each hold records, is
+made as it is, and any other over the writer's own read in the hold, where
+no write can come between the read and the put. No arm of the engine's
+loses an update, and the reads go on while another thread's commit syncs,
+as they did beside a batched put.
 
 Paired at `7b895b9`, with the same passes and reps as above:
 - **Against FASTER** (`pair.sh supdb-heldsharedbig faster 300000`), the
@@ -1572,6 +1626,57 @@ scan after writes. Its wins are the handles' writes, which only the
 threaded mixes make, and the bursts' commits, which file nothing into a
 cache.
 
+The one writer's own get, under the held log with no frames, is the
+other half. C reads its gets over the store as loaded and F its gets over
+the store A and F's own read-modify-writes leave, and a pairing of the
+roster's arm against FASTER at a hundred thousand keys read C at
+1.09-1.23x FASTER's and F's gets, timed by kind, at 1.45-1.55x. C's was
+the suite's, not the get's: FASTER skips the scan passes, so its mixes
+followed its threaded reads and ours the threaded scans, which push the
+partition's slot table out of the last-level cache, and with every arm's
+store read through before each family (`bench/DESIGN.md`, the pass an arm
+skips) C reads 1.05-1.10x ours in four sittings of both orders. The probe
+that reads arms by turns in one process (`bench/examples/point_ops.rs`,
+several arms, `POINT_OPS_CLASSES=1 POINT_OPS_LAND=1`) says what a get over
+a written store costs by where it is answered, warm, round by round over
+FASTER's in the same round, and the instructions under callgrind:
+
+| answered by | over FASTER's time | instructions | FASTER's |
+|---|---|---|---|
+| the live table | 1.56-1.60x | 752 | 373 |
+| a piece | 1.75-1.77x | 909 | 374 |
+| the partition, under both | 1.49-1.64x | 899 | 372 |
+
+Warm, the time follows the instructions, and a read that asked the live
+table once at its top and read the sources below it in one pass with
+none of the placed read's frames took 474, 807 and 803, and read the
+live class at 1.14-1.17x. In the suite's own shape it read level
+(`SUPDB_MIX_KINDS=1 bench ab --arms supdb-heldnoframes,supdb-heldlivefirst
+--size 100000 --reps 60`, at `55a6359`: F's gets 0.984x of the shape
+before, slower in 29 of 60), and on the in-place store level again, so it
+was taken back out. A mix's gets wait: cut to F's windows on the writer's
+thread, the profile puts the get's samples on three loads, the live
+table's index slot, the entry's head in the slab and the chunk's header,
+each the address of the next, where FASTER's get loads its bucket and its
+record. The same count in a probe of gets and puts by turns under
+callgrind with the cache simulated at the host's L2 has the two engines'
+gets missing it alike, 1.86 to FASTER's 1.76 a get, and missing the first
+level 5.1 times to its 3.4.
+
+What F's gets are made of, in the suite's shape with the read-through,
+each arm against FASTER and against each other by kind, thirty reps
+(`SUPDB_MIX_KINDS=1 bench ab --arms X,Y --size 100000 --reps 30 --passes
+load,read,read-threaded,scan,scan-threaded,mixes`, at `cdf0f3c`): the
+roster's arm 1.44x FASTER's; `supdb-heldinplace`, which files nothing
+beside its commits and writes its puts where they lie, so that the table
+seals no piece in the mix, 1.13x; and `supdb-heldsharedbig`, whose table
+is the shared one -- nothing filed beside a commit, and a value two
+dependent loads from the key, the slot and the record -- level, 0.98x
+(FASTER slower in 16 of 30), 0.94x of the in-place arm's. So about seven
+tenths of F's gap is the forms kept current beside the commits and the
+appends that seal the table under the mix, and the rest is the one
+writer's three loads to a value against the shared table's two.
+
 #### A live table that follows who writes it
 
 `Options::share_on_write` makes the two arms one store, and it is the
@@ -1580,17 +1685,22 @@ writer's table and what goes with it. A handle's write to that table is
 answered `false`, as a full shared table's is; the writer's next commit
 finds a handle that writes and installs a shared table, the live table
 frozen under it, an empty one replaced, a run of ordered ingest closed
-first (`Db::share_look`, `Db::share`). While a state holds a shared table,
-live or frozen, the store is read and written as the shared arm is: no
-block form is built, kept or published, nothing is lent to the upkeep
-thread, no table is kept for its look, no builder is started, and no run
-of ordered ingest takes the live table's place (`Reader::sharing`). Each of
-those was an option `shared_writers` refuses at the open, and each is a
-hazard of a table and not of a store: a form is a copy of a block's values
-kept current from the one writer's log, and a handle's write is in no log.
-So they are stood down by the state an operation holds. Every change of
-that state is a publish, which a handle meets as a new generation and
-drops its tables at, as at any; the writer's own go at its flip.
+first (`Db::share_look`, `Db::share`). While a state holds a shared table
+that may still be written, live or frozen, the store is read and written
+as the shared arm is: no block form is built, kept or published, nothing
+is lent to the upkeep thread, no table is kept for its look, no builder is
+started, and no run of ordered ingest takes the live table's place
+(`Reader::sharing`). Each of those was an option `shared_writers` refuses
+at the open, and each is a hazard of a table and not of a store: a form is
+a copy of a block's values kept current from the one writer's log, and a
+handle's write is in no log. So they are stood down by the state an
+operation holds. The change into that state is a publish, which a handle
+meets as a new generation and drops its tables at, as at any; the
+writer's own go at its flip, and no state a shared table stands in open
+holds a form. The way out is a table's settling, below: a settled table
+is one nothing writes again, as the one writer's frozen tables are, so
+every form made once its table has settled is made over what the table
+holds for good, and the store reads with its block cache beside it.
 
 A handle that will write is claimed as one (`Db::writer`): the claim
 commits what the writer has staged, and that commit, finding the handle,
@@ -1670,6 +1780,32 @@ the one writer's table serves: the single-threaded update mixes, F at
 0.50 to 0.77 at every rung in both orders, and the lag sweep's bursts at
 0.29 to 0.93.
 
+The quick row at `33bc663` read A on one thread at three hundred thousand
+keys at 0.84x of FASTER, and its reps were two shapes in both arms, ours
+3.4-3.6M and 4.6M operations a second and FASTER's 3.0-3.1M and 4.3-4.5M,
+ours ahead in three reps of five. Paired at that commit in the row's order
+(`pair.sh supdb-heldnoframes faster 300000 --passes
+load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag,recover,mixes-threaded
+--reps 5`), the cell read 1.03x and 1.10x ours; at `ac33a8c` every
+threaded cell read ours in both orders of two sittings (the same command,
+and with `--reps 10`), the least 1.03x and 1.12x, then 1.09x and 1.08x. The
+row's shape reproduced at that rung (`bench run --scale quick --top 300000
+--bottom 300000 --reps 5`, at `ac33a8c`) read the threaded mixes between
+0.86x and 1.22x of FASTER by their medians, with the two arms' reps a
+quarter apart and fast in alternate reps, while the default arm's own
+threaded read on three threads read 9.0M to 12.4M a second across its five
+reps: in a roster the two arms run minutes apart, and the cell is the
+host's speed at each.
+
+A handle writes while it is alive and has asked a write of the shared
+table since the store last looked, a write refused included; one alive
+and idle -- a pool's connection that wrote once and now only reads -- does
+not. Each handle counts the writes it asks in a word on its own slot's
+line, which no other thread writes, and the store sums the words of the
+handles on the writers' list, with those of the handles gone, where it
+asks (`Shared::handle_writes`): a sum that has moved since the last look
+says a handle wrote between them.
+
 The way back is the writer's. A seal makes the next table, so a seal that
 finds no handle that writes makes the one writer's, at no cost of its own.
 A commit that finds none counts the writer's own writes into the table and
@@ -1680,7 +1816,129 @@ held nothing (`Db::unshare`, `Db::unfreeze`). Leaving costs a seal of the
 table's entries and a merge of its piece, so the store has done about that
 much work in the form that suits its work less before it pays to leave, and
 handles that come and go cost a leave only after as much work without
-them. The store reads as it did once the shared tables have landed.
+them. The freeze settles the table, and the store reads with its block
+cache from there, the table on its way to a segment. Work since a look at
+which a handle had written, whether it is alive or gone at the next,
+counts for nothing.
+
+A writer that only reads never commits, and a store whose handles had
+stopped writing scanned by merging until it did: at a hundred thousand
+keys, after two threads' puts through handles and the handles dropped,
+its second to fifth passes read 46 to 72 thousand scans of a hundred
+entries a second, where the arm whose threads take the one writer read
+258 to 710 thousand through its cache (`share_left
+supdb-heldnoframes,supdb-heldnoshare 100000 2 2 5`, below, with the
+engine at `ac33a8c`). So the scans leave too (`Reader::leave_idle`). With no
+handle that has written since the scan before, alive or gone, a scan's
+entries count toward the same rent, its handle's own from the first scan
+to find none, and the scan that brings
+them to the table's entries closes the table: the epoch bumped and the
+pins synced, as a freeze's close does, and nothing waited for, since a
+scan may be the writer's own or on the thread that holds the writer's
+transaction. The scans after it settle the table once every pin a write
+of it may hold has moved past the close -- each handle's that has written,
+and the writer's, which pins for each of its operations and reads
+`closed` after the pin as a handle does (`Reader::settle_idle`) -- and
+from there the store reads through its block cache, the table live and
+nothing committed. The closed table is left by the paths a full one is: the writer's
+next write seals it for the one writer's table, an empty one included
+(`Db::seal_live`), and a handle that writes is refused and asks, and the
+writer's commit installs a fresh shared table for it (`Db::share_look`).
+Over a closed table both ask whether a handle has written since the scan
+that closed it (`SharedTable::idle_seen`, `Db::handle_wrote`): a write
+the close found already made is in the closed table and asks for
+nothing.
+
+Measured as the item asked, the store scanned with no commit after its
+handles' writes (`share_left supdb-heldnoframes,supdb-heldnoshare SIZE 4 2
+6`, `bench/examples/share_left.rs`, at `c4d9e92`), thousands of scans a
+second by pass, the first pass the rent's:
+
+| keys | | pass 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|---|
+| 100,000 | shared, left by its scans | 35-42 | 54-77 | 260-318 | 550-777 | 795-978 | 820-978 |
+| | the one writer's | 46-99 | 295-530 | 570-888 | 706-962 | 687-1,030 | 790-1,002 |
+| 300,000 | shared, left by its scans | 23-32 | 47-63 | 282-302 | 482-557 | 540-704 | 573-858 |
+| | the one writer's | 47-80 | 182-544 | 432-704 | 448-732 | 508-807 | 528-838 |
+
+A second sitting at `76db5fd`, the arms listed the other way (`share_left supdb-heldnoshare,supdb-heldnoframes SIZE 4 2
+6`):
+
+| keys | | pass 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|---|
+| 100,000 | shared, left by its scans | 24-26 | 47-51 | 229-341 | 407-535 | 554-660 | 578-645 |
+| | the one writer's | 58-254 | 255-735 | 482-824 | 476-840 | 589-933 | 500-891 |
+| 300,000 | shared, left by its scans | 29-35 | 58-68 | 304-419 | 520-687 | 705-752 | 770-824 |
+| | the one writer's | 31-112 | 302-563 | 422-673 | 483-757 | 487-813 | 524-857 |
+
+The table closed and settled once a round in every round of both
+sittings. The store pays the rent's pass at the merge's rate and builds
+its cache a pass behind the one writer's, and from the fifth pass the
+two read alike; the passes before the writes, the same code in both,
+read 270 to 440 thousand across the sittings' rounds. The rent's pass
+itself is the merge it was: the base's engine and this one alternated
+in the second sitting, four processes each, read its first pass at 34
+to 39 and 25 to 38 thousand.
+
+Those passes ran with the writers dropped. A handle alive and idle held
+the table shared for its life until a handle counted as writing by whether
+it had written (`Shared::handle_writes`): with the writers kept alive and
+idle through the passes, scanning through a reader of the arm's on a
+thread of its own (`SHARE_LEFT_KEEP=1 share_left
+supdb-heldnoframes,supdb-heldnoshare SIZE 2 2 6`, the probe at `6e5f487`
+built over the engine before, at `b535880`, and over the engine at
+`6e5f487`, the two alternated, and a second sitting with the arms listed
+the other way), thousands of scans a second by pass across both sittings'
+rounds:
+
+| keys | engine | pass 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|---|
+| 100,000 | before, shared | 37-54 | 100-119 | 102-120 | 106-120 | 104-120 | 86-122 |
+| | after, shared | 27-50 | 48-73 | 173-246 | 349-648 | 622-992 | 633-1,167 |
+| | the one writer's, both | 33-99 | 65-510 | 106-595 | 174-982 | 390-1,178 | 156-1,225 |
+| 300,000 | before, shared | 36-44 | 84-103 | 51-104 | 58-106 | 87-106 | 84-106 |
+| | after, shared | 29-45 | 47-60 | 159-204 | 330-460 | 464-697 | 557-884 |
+| | the one writer's, both | 41-96 | 64-671 | 82-791 | 124-930 | 96-966 | 230-1,015 |
+
+Before, no round closed its table and every pass merged; after, every
+round closed and settled it once, and from the fifth pass it read as the
+one writer's does.
+
+The count is a word each handle writes at each write it asks, a load, an
+add and a store, on a line of its own beside the reader slots
+(`Shared::write_counts`): in the slot it took a fifth line, and a slot of
+five lines is addressed by a multiply where four are a shift, one more
+instruction at every pin and unpin of every read. Twelve instructions a
+handle's write, all in `Reader::may_write_shared`, twenty-five before and
+thirty-seven after (the word's address, the increment, a register saved),
+and no other function's count moved, on a put of about eleven hundred
+(`valgrind --tool=callgrind --toggle-collect='share_left::puts'
+share_left ARM 20000 1 1 0`, both shared arms, `supdb-heldnoframes` and
+`supdb-heldsharedbig`, the engines at `b535880` and `6e5f487`). Timed,
+the threaded mixes at three hundred thousand keys, the engines at
+`6c0b961` and `bb00d3c` alternated six rounds a sitting with the order
+turned each round, a shared arm against the one writer's in each
+(`bench ab --arms ARM,supdb-heldnoshare --size 300000 --passes
+load,mixes-threaded --reps 4`, counters off), read the shared-on-demand
+arm's threaded cells at 0.97 to 1.11 of before by their medians in one
+sitting and 0.98 to 1.03 in the other, and the always-shared arm's at
+0.89 to 1.05 and 0.94 to 1.02, where that arm's own load, which writes
+through no handle, read 0.95 and 0.93 and the one writer's cells beside
+it 0.94 to 1.05: no effect larger than the cells it cannot reach lean.
+
+A settled table turned up a count no path had asked of a shared table: a
+builder ahead (`Reader::start_ahead`), which a scan starts over a
+settled live table, sized its snapshot by the commit's entry count, and a
+shared table's mark carried none, so the builder's allocation overflowed
+and its thread panicked. A settled table's length is its count, and the
+builder takes it (`Reader::start_ahead`): in the mark itself, which every
+operation's entry reads, the arm moved a scan's registers by two
+instructions a scan and made the mark a call the writer's entry framed
+for, counted by function (`cost`). And the panic left
+every test green, since the builder's thread was joined and its result
+dropped; it is raised on the thread that joins it now (`join_builder`), as
+the upkeep thread's is, and a test with a builder for a store of any size
+holds both (`a_builder_ahead_builds_over_a_live_table_a_scan_settled`).
 
 Three things held because every write went through one thread, and a
 shared table's writes go through none of them. None showed in the arm that
@@ -2004,10 +2262,49 @@ been priced as a win at three million keys under a bound, where a miss is
 memory's and not a cache's); a conversion is twenty thousand instructions,
 most of them the partition's records read through the general scan; and
 the snapshot's refresh sorts the keys the settle has just sorted. None of
-them is the factor the trade needs. That would take the scan after a burst
-going on without the whole trail filed -- the blocks it walks settled as
-it reaches them, the thread filing the rest beside it -- which nothing
-here builds.
+them is the factor the trade needs.
+
+#### The pass after a lent burst, by what it walks
+
+The scan after a burst going on without the whole trail filed -- the
+blocks it walks settled as it reaches them, the thread filing the rest
+beside it -- cannot bring that pass level with the filed store's, by two
+counts. The pass walks as many entries as the store holds, `size/100`
+scans of a hundred from uniform starts, so it walks 1-1/e of the store's
+keys at every rung, and the same share of whatever the thread has not
+filed when it starts. And what the thread has not filed when a full
+rewrite ends is several passes' worth of its work. At three hundred
+thousand keys, by the thread's last report as the burst ends, 176 to 229
+thousand of the 300 thousand writes were lent and not filed, and 0.630 of
+them lay in the keys the pass walks; at a hundred thousand, 1 to 80
+thousand of 100 thousand, and 0.631 to 0.638 of them
+(`LAG_TRAIL=1 LAG_PCTS=0,100
+bench/target/release/examples/lag_only supdb-heldnoframes SIZE 4`, two
+sittings, the second at `c57cda5`). Started after the thread is done, the
+pass reads level with the filed arm's: at three hundred thousand keys
+6.0-9.3 ms a hundred milliseconds after the burst against 7.2-9.6 for
+`supdb-heldfiles`, and 17.5-24.5 at sixty milliseconds; at a hundred
+thousand 2.1-3.1 forty milliseconds after it against 1.9-2.9
+(`LAG_WAIT_MS=W` beside the same command, the filed arm under the same
+command without it, at `c57cda5`). So the forms the thread leaves are the
+filed store's, and the pass's excess is the trail alone; settling only
+what the pass walks still puts 0.63 of the trail on the pass -- at three
+hundred thousand keys a trail the thread takes sixty to a hundred
+milliseconds more to file, against a filed pass of eight -- and what the
+thread could file beside it is no more than the pass is long. The writer's own upkeep is
+lent and never shared, so the thread cannot file beside the scan that
+holds it in any case.
+
+What decides the cell is the thread's rate against the writer's. Over a
+full rewrite left to the thread whole (`LAG_WAIT_MS=100`) its busy time
+is 0.44 to 0.72 µs a write, and the writer's burst over every rep 0.26 to
+0.52, and in the reps where the writer ran no
+faster than the thread the pass read at the filed store's: 1,000 writes
+unfiled and the pass 4.0 ms at a hundred thousand keys, with the burst at
+0.47 µs a write and the thread at 0.46 (the same command). A pass level
+with the filed store's beside bursts at the lent rate wants the thread
+filing at the writer's rate, which is the factor the paragraph above
+finds no step of the settle holding.
 
 #### The point mixes on one thread, by what is taken away
 
@@ -5971,7 +6268,22 @@ after the answer, retiring the WAL and the temp names behind that sync.
 A crash inside the window leaves a torn or absent newest slot, which the
 open ignores for the slot before it and recovers the run from its temp
 name, as it does for any publish torn between write and sync; a newer
-publish supersedes the owed slot; `settle` and the close sync it first.
+publish supersedes the owed slot; `settle` and the close sync it first,
+and so does a merge's start.
+A merge's landing writes over the owed slot and retires what held the
+segments it folded -- a run's temp name, a seal's log -- behind its own
+slot alone, so a merge started over a segment only the owed slot named
+left its output past what the slot before covered, and with the
+landing's slot damaged the open took that slot and swept the output as a
+seal's: a flushed run, merged, was lost. A merge starts only once a slot
+on the device names its inputs: the owed slot synced, a slot whose sync
+failed written again whole, and the names a pending slot leaves in doubt
+published (`Maint::inputs_named_durable`). No crash then leaves a merge's
+output past its slot, and its output says it is one in its superblock
+page, where a run's says it is a run's: an open that finds one past the
+slot it takes has fallen back past the slot that named it, and holds it
+by its last key, as it holds a run's piece, refusing where nothing the
+slot names holds it (`tests/durable.rs`, the open-order section).
 Priced against the waiting shape in one process over three sittings of
 twenty-four pairs at ten thousand keys, the publish step fell from 391
 µs to 22, the drain column by 0.13, 0.52 and 0.39 ms, and the load read
@@ -6076,6 +6388,42 @@ instructions a record fewer by count, 7% of the job, and the records
 phase at thirty thousand keys 1.1 and 2.5 ms shorter in two sittings
 with the drain's end 1.3 to 1.5 ms earlier; at ten thousand the phase
 moved within the host's noise and no rate resolved either rung.
+
+The one-value path still wrote a record at a time: the record staged in
+a buffer zeroed for it, its pads filled by calls, the buffer copied into
+the aligned writer by a write of its own with the checksum's bookkeeping,
+and the key copied, hashed and given its span and offset for the
+trailer, which the finish then read back. Callgrind over the seal
+thread's whole run (`valgrind --tool=callgrind --separate-threads=yes
+bench/target/release/examples/load_only supdb 10000 2 shuffled`, the
+thread of the seals) put 800 of a record's 2,020 instructions there. A
+piece whose every key holds one inline value and no tombstone -- every
+piece a load's seals write -- is laid a batch of 64 KiB at a time now, by
+the record layout the direct run lays its records with
+(`flatindex::record_into_lean`), written in one write a batch and
+accounted at once, its keys left in the table's copy for the finish,
+which hashes them and composes the ordered index in its one pass over
+them, as a direct run's finish takes its keys from its table
+(`Options::seal_lays_runs`, `Db::seal_lay_runs`). The copy's arena is
+read through the block it was last found in (`SnapView`), since the
+lookup a key and a run each asked for was six a record on this path.
+The thread's run counts 1,500 instructions a record. A piece with any
+other key -- a delete, a second value, a put over an older value, which
+is a tombstone and a value -- is written a record at a time as before,
+decided by a look at each key's run header before the first byte, and
+a test holds the two to the same files with both kinds of piece among a
+store's seals (`seal_laid` counts the pieces laid). Paired against the
+record at a time over the load pass (`sh scripts/pair.sh
+SUPDB_LOAD_PHASES=1 supdb supdb-sealputone SIZE --passes load --reps 24`
+at `7da3b4a`), the shuffled load's drain at ten thousand keys read 3.89
+and 3.95 ms against 4.12 and 4.38 and at a hundred thousand 46.8 and
+44.1 against 47.6 and 48.9; the shuffled load 1.03x and 1.07x at ten
+thousand and 1.01x and 1.03x at a hundred, inside the lean of the
+ordered load beside it, which the option cannot reach and which read
+0.91x and 1.10x. At a hundred thousand keys only the drain's seal lays:
+a load's seals between its commits are far from every scan and build no
+copy, and write from the table's chains. The record at a time is the
+arm `supdb-sealputone` and `supdb-ingestsealputone`.
 
 The direct run's close was taken apart the same way, with the stamps and
 the loads' phases at ten thousand keys: the seal thread's start 0.2 ms
@@ -7680,6 +8028,94 @@ times a sweep, 70-130 ms, and two pairings there disagree
 again with `SUPDB_SCAN_OPS=1`): the passes move by the host's two speeds,
 a median scan of 2.8-3.0 µs or 3.6-3.8 with the thread's CPU at its
 wall, whichever arm.
+
+#### The upkeep's pass through a full rewrite
+
+Under 1.25 GiB the bound killed `supdb-heldpart` in the lag sweep's full
+rewrite at ten million keys, in one rep of the roster at `5fea7c0`, and
+the row keeps the group's memory only at the phase before. Read from
+outside the pass -- the group's `memory.stat` every 10 ms and the
+process's mappings every 100 ms (`GROUPMEM_INTERVAL_MS=10
+GROUPMEM_SMAPS_MS=100 python3 scripts/groupmem.py sample OUT`, laid out by
+`groupmem.py end`), beside the engine's mapped blocks by length printed at
+each new peak (`SUPDB_BLOCKS_WATCH=10`, `Db::mapped_by_length`), since the
+kernel merges two anonymous mappings that lie side by side and this one
+names none -- the charge the group cannot take back peaks in the first
+second or two of the full rewrite's burst in every rep, and it is the
+engine's. At the highest of three reps that lived, 1,170 MB of the
+1,280 MiB bound, with the page cache down to 107 MB, the engine's blocks
+held 852 MB of 1,158 anonymous: ninety-eight blocks of 4 MiB (373 MB
+resident), three of 128 MiB (289) and five of 16 MiB (74)
+(`SUPDB_BLOCKS_WATCH=10 SUPDB_LAG_MARK=1 bench run --scale ooc --bound
+1342177280 --arms supdb-heldpart --bottom 10000000 --reps 3`, at
+`3e09327`). The lengths name the structures: a table's arena blocks are
+4 MiB (`ARENA_SHIFT`), its index at this size 16 MiB and its entries'
+slabs 1.5 MiB, and a block of 128 MiB is a seal's copy of its table for
+scans, an arena whose first block is the table's bytes rounded up to a
+power of two (`Snapshot::from_frozen`). Five tables stood, three of them
+copied.
+
+The tables' trace said how (`SUPDB_TABLES_TRACE` at `d682bb7`: each seal,
+freeze, copy, landing, ask and abandon, stamped as the marks are; an
+instrument on the seal's and the landing's path, which the cost gate
+counts, and out of the tree since). A table freezes at
+131 MB here and is counted at twice that against the frozen tables' bound
+of 160 MB, so that bound keeps its floor of one; every seal of the burst's
+start reads reads as near, the sweep's scans having just run
+(`reads_around`), so each copies its table; and every table a landing
+retires stands behind the upkeep thread's pass, pinned since the burst
+began, until the pass gives its forms up. Under the same watch, with the
+stall watcher beside it (`scripts/stallwatch.py`), the shape before gave
+them up 0.7 to 1.9 seconds into the burst in the seven reps of eight it
+lived at `09e3bc5`, on the writer's ask in six and its pin's price in one,
+and in the eighth the bound killed it: the writer asked 2.35 and 3.16
+seconds into the burst and nothing gave up, four tables landed with four
+copies, and at the last sample the group stood at its limit with no page
+cache left and the engine's blocks at 918 MB of 1,255 anonymous, four
+copies (313 MB resident), 105 arena blocks (398) and 47 slabs (64)
+(`SUPDB_TABLES_TRACE=1 SUPDB_BLOCKS_WATCH=10 SUPDB_LAG_MARK=1 bench run
+--scale ooc --bound 1342177280 --arms supdb-heldpartapplydeaf --bottom
+10000000 --reps 8`, at `d682bb7`). Each thread's stack sampled at the limit (`stallwatch.py
+OUT --within 600 --after 0.3 --dumps 4`, beside the same run at `ab0d0f8`,
+`--reps 3`, killed in its first) put the upkeep thread in its settle's
+apply in the first dumps of both passes it took: a block's conversion to a copy
+walking its partition's raw records (`Reader::convert_settled`,
+`BuildCtx::copy_from_deltas`) and a patch's splice (`Reader::patch_block`),
+waiting in the kernel for a page read or, in `mprotect`, for the mapping
+lock beside the faults. The settle's resolve loop heard the ask every
+sixty-four writes; its apply loop heard nothing until its batch was done,
+and out of core every write it applies is such a fault, which at the
+bound waits on reclaim the pinned tables keep from coming.
+
+The apply loop hears the ask between its writes as the resolves do
+(`Options::settle_apply_looks`; `supdb-heldpartapplydeaf` and
+`supdb-applydeaf` are the shape before), and what it applied before its
+look is counted as applied. Under the same watch the held arm gave its
+forms up 0.8 to 1.2 seconds into each of eight full rewrites, seven times
+on its own pin's price (`Reader::abandon_by_pin`), and the burst's peak
+read 638 to 802 MB,
+where the shape before read 643 to 993 in the seven reps it lived (the
+same command with `--arms supdb-heldpart`, at `09e3bc5`). Paired, no pass
+of either arm was killed in sixteen and no quantity was marked in either
+sitting: the lag sweep's first point, which runs before any burst and
+which the look cannot reach, read 1.41x and 0.59x between the orders, as
+far apart as any cell it can; the peaks read 648 to 778 MB against 607 to
+911 (`SUPDB_LAG_MARK=1 sh
+scripts/pair.sh supdb-heldpart supdb-heldpartapplydeaf 10000000 --bound
+1342177280 --passes load,lag --ops-div 10 --reps 4`, at `09e3bc5`; at
+`ab0d0f8` the same pairing's first sitting had the shape before killed in
+one rep of four). The durable arm's writer waits on the thread's trail
+(`Options::upkeep_pace_syncs_bp`), and its apply's look fired in none of
+its six passes (`pair.sh supdb supdb-applydeaf 10000000` with the same
+options, `--reps 3`, at `ab0d0f8`).
+
+A seal's copy is freed with its table, which outlives its landing for the
+upkeep's look and behind a pin. Taken back at the landing through the
+epoch instead, with the look in place, the burst's peak read 600 to 710 MB
+against 641 to 763 over eight passes each, the take's count firing in its
+arm alone (`pair.sh supdb-heldpart supdb-heldpartcopykept` with the
+options above, at `ab0d0f8`): the peak is the pin's, and a copy taken
+through the epoch is freed past the same pin, so the take is not kept.
 
 #### Seals whenever the sealer is idle
 

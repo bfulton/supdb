@@ -575,8 +575,11 @@ shown Q
 tail -1 "$R/Q.log" | grep -qx 'cost: RED' || fail "Q: the verdict line is not cost: RED"
 grep -q 'HOT GAINED: supdb::db::Reader::read_shared_records ' "$R/Q.log" ||
     fail "Q: the gain was not reported in the shared read"
-grep -q 'HOT GAINED: supdb::db::Reader::write_shared ' "$R/Q.log" ||
-    fail "Q: the gain was not reported in the overwrite"
+# The overwrite's function is the handle's write, or the put it is inlined
+# into where the compiler leaves it no symbol (scripts/cost-hot.txt).
+over=$(sed -n 's/.*HOT GAINED: supdb::db::Reader::\(write_shared\|put\) .*/\1/p' "$R/Q.log" | head -1)
+[ -n "$over" ] || fail "Q: the gain was not reported in the overwrite"
+echo "cost-red: Q: the overwrite's gain is under Reader::$over"
 echo "cost-red: Q ok"
 rm -rf "$R/h"
 }

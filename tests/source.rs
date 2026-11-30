@@ -88,7 +88,9 @@ const FORM: &[&str] = &[
 /// The vault's functions that are the door every file operation of the
 /// engine goes through, a plain store's included, and so name no cipher:
 /// forms.md R0's verbs, the plain I/O verbs beside them, the directory's
-/// guards and fsync counters, the table of a store kept in one file by
+/// guards and fsync counters, a party's held handle on a directory or a
+/// file for its syncs (`HeldDir`, `Watch`) and a test's mark of a failed
+/// sync on one, the table of a store kept in one file by
 /// its directory -- a plain store's (`one_under`) or whichever store's
 /// (`one_of`), whose callers do with it what they do for a plain store --
 /// and the I/O trace the tests read. Any other
@@ -105,7 +107,6 @@ const DOOR: &[&str] = &[
     "open_write",
     "open_append",
     "open_slot",
-    "open_dir",
     "map",
     "rename",
     "hard_link",
@@ -139,6 +140,12 @@ const DOOR: &[&str] = &[
     "note_file",
     "trace_io",
     "traced_descriptors",
+    "HeldDir",
+    "hold_dir",
+    "Watch",
+    "watch",
+    "mark_failed",
+    "mark_failed_dir",
 ];
 
 /// The stages a line may name (forms.md section 4, design.md section 10).
@@ -7954,7 +7961,15 @@ const READS_SENT: &[(&str, &str, &[&str])] = &[(
 
 /// A `pub fn` that hands records to a callback and reads them through
 /// another read, by the call it makes.
-const READS_THROUGH: &[(&str, &str)] = &[("Txn::read_all", "self.db.read_all(")];
+const READS_THROUGH: &[(&str, &str)] = &[
+    ("Txn::read_all", "self.db.read_all("),
+    // A page of a scan is a scan, which ends its own read.
+    ("Reader::scan_page", "self.scan("),
+    // What a read-modify-write reads past the live table, which is no
+    // file of the store's, it reads in `rmw_spread`, through
+    // `read_values`, where the read ends before the put on its condition.
+    ("Reader::rmw", "self.rmw_spread("),
+];
 
 /// Where `name` is called in `flat`: the word, then `(` or a turbofish,
 /// and no `fn` before it.
@@ -8137,9 +8152,9 @@ fn a_read_that_does_not_end_in_the_caches_check_fails() {
     let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
     let swaps: &[(&str, &str, &str)] = &[
         (
-            "                            self.end_slow(read)\n",
-            "                            read\n",
-            "Reader::rmw: line ",
+            "            self.end_slow(read)\n",
+            "            read\n",
+            "Reader::read_values: line ",
         ),
         (
             "        let r = self.scan_in(from, limit, f);\n        entered.finish(r)\n",
