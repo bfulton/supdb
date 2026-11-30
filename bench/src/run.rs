@@ -708,7 +708,7 @@ fn counters_line(
     let get = |c: &[(&str, f64)], n: &str| c.iter().find(|(k, _)| *k == n).map_or(0.0, |(_, v)| *v);
     let d = |n: &str| get(c1, n) - get(c0, n);
     eprintln!(
-        "{tag} {arm} {point} flt up {flt_up} main {flt_main} memfree_mb {} burst_ms {burst_ms:.1} pass_ms {pass_ms:.1} | ph take {:.2} sync {:.2} settle {:.2} snap {:.2} ahead {:.2} install {:.2} | thread {:.1}ms/{:.0}p holds {:.0}/{:.1}ms maint {:.1}ms | built up {:.0} eng {:.0} rd {:.0} cloned {:.0} | snaps {:.0} refr {:.0} stood {:.0} dropped_mb {:.0} | walks {:.0}/{:.0}/{:.0} starts {:.0}/{:.0} | pieces {:.0} unsealed {:.0} handles-scans {:.0} | z reads {:.0} dec {:.0} scans {:.0} groups {:.0} memo {:.0}/{:.0} pf {:.0} | steps settle {:.1} snap {:.1} fillwalk {:.1} fillbuild {:.1} ms fills {:.0} cuts {:.0} left {:.0} owed {:.0} | zs reads {:.0} checks {:.0} cursor {:.0} builds {:.0} files {:.0} | gets lone {:.0} layers {:.0} placed {:.0} live {:.0} | merges {:.0} keyseqs {:.0} patches {:.0}/{:.0} packs {:.0}/{:.0} heads {:.0}/{:.0}",
+        "{tag} {arm} {point} flt up {flt_up} main {flt_main} memfree_mb {} burst_ms {burst_ms:.1} pass_ms {pass_ms:.1} | ph take {:.2} sync {:.2} settle {:.2} snap {:.2} ahead {:.2} install {:.2} | thread {:.1}ms/{:.0}p holds {:.0}/{:.1}ms maint {:.1}ms | built up {:.0} eng {:.0} rd {:.0} cloned {:.0} | snaps {:.0} refr {:.0} stood {:.0} | walks {:.0}/{:.0}/{:.0} starts {:.0}/{:.0} | pieces {:.0} unsealed {:.0} handles-scans {:.0} | z reads {:.0} dec {:.0} scans {:.0} groups {:.0} memo {:.0}/{:.0} pf {:.0} | steps settle {:.1} snap {:.1} fillwalk {:.1} fillbuild {:.1} ms fills {:.0} cuts {:.0} left {:.0} owed {:.0} | zs reads {:.0} checks {:.0} cursor {:.0} builds {:.0} files {:.0} | gets lone {:.0} layers {:.0} placed {:.0} live {:.0} | merges {:.0} keyseqs {:.0} patches {:.0}/{:.0} packs {:.0}/{:.0} heads {:.0}/{:.0}",
         mem_free_mb(),
         d("scan_take_us") / 1e3,
         d("scan_sync_us") / 1e3,
@@ -728,7 +728,6 @@ fn counters_line(
         d("snapshot_builds"),
         d("snapshot_refreshes"),
         d("snapshots_stood"),
-        d("merge_dropped_mb"),
         d("walk_copy"),
         d("walk_sparse"),
         d("walk_other"),
@@ -773,7 +772,7 @@ fn counters_line(
     // The process's memory beside the structures that count their own: the
     // resident bytes, what the allocator has handed out and what it holds
     // free (`inuse`, `free`, and `mmapped` for the chunks it mapped),
-    // the engine's own mapped blocks (`mapped`, `Options::blocks_mapped`,
+    // the engine's own mapped blocks (`mapped`,
     // anonymous bytes the allocator knows nothing of), and the writer's
     // tables and the published forms by their counts. The gap between the resident bytes and the sum of the
     // structures is slack, retention and everything uncounted, which the
@@ -907,9 +906,9 @@ fn counters_line(
             "zpage_stride_no_small",
             "zpage_stride_no_self_check",
             // The writer's settles over the mix: runs, keys, the blocks
-            // the keys grouped into, the blocks dropped for a rebuild, and
-            // the keys filed with their cut unresolved against those
-            // resolved by a seek (`Db::settle_density`, `Db::lazy_cuts`).
+            // the keys grouped into, and the keys filed with their cut
+            // unresolved against those resolved by a seek
+            // (`Db::settle_density`, `Db::lazy_cuts`).
             "settle_runs",
             // The commits that filed nothing, by why: the forms given
             // up, far from the scans, no room to build, nothing due
@@ -920,7 +919,6 @@ fn counters_line(
             "settle_notdue",
             "settle_keys",
             "settle_blocks",
-            "settle_rebuilds",
             "lazy_cuts_filed",
             "lazy_cuts_resolved",
             "seeks_planned",
@@ -930,14 +928,6 @@ fn counters_line(
             // (`Db::heads_owned_counts`).
             "heads_owned",
             "heads_disowned",
-            // The scans' start blocks the start cache named, and the
-            // starts it kept (`Db::start_cache_counts`).
-            "start_cache_hits",
-            "start_cache_puts",
-            // The scans that started in a block scans keep starting in,
-            // and on a copy with no seek (`Db::hot_starts`).
-            "hot_starts",
-            "hot_copy_starts",
             "builds_copy",
             "builds_sparse",
             "builds_wide",

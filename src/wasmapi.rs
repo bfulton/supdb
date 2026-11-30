@@ -27,7 +27,9 @@
 //! download budget this library is designed around is 32 MB, so the limit is
 //! two orders of magnitude clear of anything a browser will hand it, and
 //! keeping it out of BigInt keeps the JS glue plain. An object at or over the
-//! limit is refused at open rather than wrapped.
+//! limit is refused at open rather than wrapped: its length crosses as a
+//! JavaScript number (`f64`, exact to 2^53), never as a `u32`, which the
+//! host's number would reach taken modulo 2^32.
 
 use crate::blob::{Blob, SparseBlob};
 use crate::bytes::{short, Bytes, VecBytes};
@@ -45,8 +47,9 @@ const MAX_OBJECT: u64 = u32::MAX as u64;
 // update surfaced it here.
 #[link(wasm_import_module = "env")]
 extern "C" {
-    /// Total bytes of the host's object.
-    fn supdb_host_len() -> u32;
+    /// Total bytes of the host's object, as the JavaScript number it is
+    /// (`object_len`).
+    fn supdb_host_len() -> f64;
     /// Read `len` bytes at `off` into `ptr`. Zero on success, anything else
     /// on failure.
     fn supdb_host_read(off: u32, ptr: *mut u8, len: u32) -> i32;
@@ -64,9 +67,38 @@ pub struct HostBytes {
 impl HostBytes {
     fn new() -> HostBytes {
         HostBytes {
-            len: unsafe { supdb_host_len() } as u64,
+            len: object_len(unsafe { supdb_host_len() }),
         }
     }
+}
+
+/// An object's length as the host gives it, a JavaScript number: itself
+/// where it is a whole number no greater than 2^53, which a number holds
+/// exactly, and `u64::MAX` for anything else, which no object is and
+/// every open refuses (`too_large`).
+fn object_len(n: f64) -> u64 {
+    if (0.0..=9_007_199_254_740_992.0).contains(&n) && n.fract() == 0.0 {
+        n as u64
+    } else {
+        u64::MAX
+    }
+}
+
+/// The refusal of an object at or over what this ABI addresses, or none.
+fn too_large(len: u64) -> Option<u32> {
+    (len >= MAX_OBJECT).then(|| {
+        fail(
+            format!(
+                "this ABI addresses objects below {MAX_OBJECT} bytes and the host offered {}",
+                if len == u64::MAX {
+                    "a length that is not one".to_string()
+                } else {
+                    len.to_string()
+                }
+            ),
+            u32::MAX,
+        )
+    })
 }
 
 impl Bytes for HostBytes {
@@ -201,7 +233,8 @@ pub extern "C" fn supdb_alloc(len: u32) -> *mut u8 {
 #[no_mangle]
 pub unsafe extern "C" fn supdb_free(ptr: *mut u8, len: u32) {
     if !ptr.is_null() {
-        drop(Vec::from_raw_parts(ptr, 0, len as usize));
+        // SAFETY: the pointer and length this function's `# Safety` asks for.
+        drop(unsafe { Vec::from_raw_parts(ptr, 0, len as usize) });
     }
 }
 
@@ -264,9 +297,14 @@ pub extern "C" fn supdb_open_probe() -> u32 {
 /// # Safety
 /// `ptr` must point at `len` readable bytes.
 #[no_mangle]
-pub unsafe extern "C" fn supdb_open_plan(ptr: *const u8, len: u32, object_len: u32) -> u32 {
-    let head = std::slice::from_raw_parts(ptr, len as usize);
-    match crate::blob::open_ranges(head, object_len as u64) {
+pub unsafe extern "C" fn supdb_open_plan(ptr: *const u8, len: u32, object_len: f64) -> u32 {
+    let object_len = self::object_len(object_len);
+    if let Some(refused) = too_large(object_len) {
+        return refused;
+    }
+    // SAFETY: the pointer and length this function's `# Safety` asks for.
+    let head = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+    match crate::blob::open_ranges(head, object_len) {
         Ok(ranges) => STATE.with(|s| {
             let mut st = s.borrow_mut();
             st.err.clear();
@@ -289,7 +327,8 @@ pub unsafe extern "C" fn supdb_open_plan(ptr: *const u8, len: u32, object_len: u
 /// `ptr` must point at `len` initialised bytes from `supdb_alloc`.
 #[no_mangle]
 pub unsafe extern "C" fn supdb_open_mem(ptr: *mut u8, len: u32) -> u32 {
-    let v = Vec::from_raw_parts(ptr, len as usize, len as usize);
+    // SAFETY: the pointer and length this function's `# Safety` asks for.
+    let v = unsafe { Vec::from_raw_parts(ptr, len as usize, len as usize) };
     match Blob::open(VecBytes(v)) {
         Ok(b) => put(AnyBlob::Mem(b)),
         Err(e) => fail(e.to_string(), u32::MAX),
@@ -302,14 +341,8 @@ pub unsafe extern "C" fn supdb_open_mem(ptr: *mut u8, len: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn supdb_open_host() -> u32 {
     let src = HostBytes::new();
-    if src.len() >= MAX_OBJECT {
-        return fail(
-            format!(
-                "this ABI addresses objects below {MAX_OBJECT} bytes and the host offered {}",
-                src.len()
-            ),
-            u32::MAX,
-        );
+    if let Some(refused) = too_large(src.len()) {
+        return refused;
     }
     match Blob::open(src) {
         Ok(b) => put(AnyBlob::Host(b)),
@@ -382,7 +415,8 @@ fn as_sparse<'a>(b: &'a AnyBlob, what: &str) -> Result<&'a SparseBlob<HostBytes>
 /// `ptr` must point at `len` readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn supdb_ranges(h: u32, ptr: *const u8, len: u32) -> u32 {
-    let buf = std::slice::from_raw_parts(ptr, len as usize);
+    // SAFETY: the pointer and length this function's `# Safety` asks for.
+    let buf = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
     with_blob(h, u32::MAX, |b, out| {
         fn bad(what: &str) -> std::io::Error {
             std::io::Error::new(
@@ -443,7 +477,8 @@ pub extern "C" fn supdb_generation(h: u32) -> u32 {
 /// `kptr` must point at `klen` readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn supdb_count(h: u32, kptr: *const u8, klen: u32) -> u64 {
-    let key = std::slice::from_raw_parts(kptr, klen as usize);
+    // SAFETY: the pointer and length this function's `# Safety` asks for.
+    let key = unsafe { std::slice::from_raw_parts(kptr, klen as usize) };
     with_blob(h, u64::MAX, |b, _| on!(b, count, key))
 }
 
@@ -454,7 +489,8 @@ pub unsafe extern "C" fn supdb_count(h: u32, kptr: *const u8, klen: u32) -> u64 
 /// `kptr` must point at `klen` readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn supdb_stored_bytes(h: u32, kptr: *const u8, klen: u32) -> u64 {
-    let key = std::slice::from_raw_parts(kptr, klen as usize);
+    // SAFETY: the pointer and length this function's `# Safety` asks for.
+    let key = unsafe { std::slice::from_raw_parts(kptr, klen as usize) };
     with_blob(h, u64::MAX, |b, _| Ok(on!(b, stored_bytes, key)))
 }
 
@@ -470,7 +506,8 @@ pub unsafe extern "C" fn supdb_stored_bytes(h: u32, kptr: *const u8, klen: u32) 
 /// `kptr` must point at `klen` readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn supdb_count_fixed(h: u32, kptr: *const u8, klen: u32, width: u32) -> u64 {
-    let key = std::slice::from_raw_parts(kptr, klen as usize);
+    // SAFETY: the pointer and length this function's `# Safety` asks for.
+    let key = unsafe { std::slice::from_raw_parts(kptr, klen as usize) };
     with_blob(h, u64::MAX, |b, _| {
         Ok(on!(b, count_fixed, key, width).unwrap_or(u64::MAX))
     })
@@ -486,7 +523,8 @@ pub unsafe extern "C" fn supdb_count_fixed(h: u32, kptr: *const u8, klen: u32, w
 /// `kptr` must point at `klen` readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn supdb_lookup(h: u32, kptr: *const u8, klen: u32) -> u32 {
-    let key = std::slice::from_raw_parts(kptr, klen as usize);
+    // SAFETY: the pointer and length this function's `# Safety` asks for.
+    let key = unsafe { std::slice::from_raw_parts(kptr, klen as usize) };
     with_blob(h, u32::MAX, |b, out| {
         out.extend_from_slice(&0u32.to_le_bytes());
         let n = on!(b, read_all, key, |v: &[u8]| {
@@ -511,7 +549,8 @@ pub unsafe extern "C" fn supdb_lookup(h: u32, kptr: *const u8, klen: u32) -> u32
 /// `kptr` must point at `klen` readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn supdb_read_concat(h: u32, kptr: *const u8, klen: u32) -> u32 {
-    let key = std::slice::from_raw_parts(kptr, klen as usize);
+    // SAFETY: the pointer and length this function's `# Safety` asks for.
+    let key = unsafe { std::slice::from_raw_parts(kptr, klen as usize) };
     with_blob(h, u32::MAX, |b, out| {
         out.extend_from_slice(&0u32.to_le_bytes());
         let n = on!(b, read_all, key, |v: &[u8]| {
@@ -534,7 +573,8 @@ pub unsafe extern "C" fn supdb_read_concat(h: u32, kptr: *const u8, klen: u32) -
 /// `fptr` must point at `flen` readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn supdb_scan_counts(h: u32, fptr: *const u8, flen: u32, limit: u32) -> u32 {
-    let from = std::slice::from_raw_parts(fptr, flen as usize);
+    // SAFETY: the pointer and length this function's `# Safety` asks for.
+    let from = unsafe { std::slice::from_raw_parts(fptr, flen as usize) };
     with_blob(h, u32::MAX, |b, out| {
         out.extend_from_slice(&0u32.to_le_bytes());
         let n = on!(b, scan_counts, from, limit as usize, |k: &[u8], c: u64| {
@@ -567,7 +607,8 @@ pub unsafe extern "C" fn supdb_scan_counts_fixed(
     limit: u32,
     width: u32,
 ) -> u32 {
-    let from = std::slice::from_raw_parts(fptr, flen as usize);
+    // SAFETY: the pointer and length this function's `# Safety` asks for.
+    let from = unsafe { std::slice::from_raw_parts(fptr, flen as usize) };
     with_blob(h, u32::MAX, |b, out| {
         out.extend_from_slice(&0u32.to_le_bytes());
         let n = on!(
@@ -612,6 +653,9 @@ pub extern "C" fn supdb_open_sparse_plan(phase: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn supdb_open_sparse_plan_opts(phase: u32, flags: u32) -> u32 {
     let src = HostBytes::new();
+    if let Some(refused) = too_large(src.len()) {
+        return refused;
+    }
     let directory = flags & 1 != 0;
     let r = match phase {
         1 => crate::blob::sparse_open_ranges_via_opts(&src, directory),
@@ -647,14 +691,8 @@ pub extern "C" fn supdb_open_host_sparse() -> u32 {
 #[no_mangle]
 pub extern "C" fn supdb_open_host_sparse_opts(flags: u32) -> u32 {
     let src = HostBytes::new();
-    if src.len() >= MAX_OBJECT {
-        return fail(
-            format!(
-                "this ABI addresses objects below {MAX_OBJECT} bytes and the host offered {}",
-                src.len()
-            ),
-            u32::MAX,
-        );
+    if let Some(refused) = too_large(src.len()) {
+        return refused;
     }
     let opts = crate::blob::BlobOptions {
         resident_directory: flags & 1 != 0,
@@ -668,17 +706,23 @@ pub extern "C" fn supdb_open_host_sparse_opts(flags: u32) -> u32 {
 
 /// A key range as the dictionary calls take it: `lo` inclusive, `hi`
 /// exclusive, and `hlen == u32::MAX` for no upper bound at all.
+///
+/// # Safety
+/// `lptr` points at `llen` readable bytes, and `hptr` at `hlen` unless
+/// `hlen` is `u32::MAX`, for as long as `'a`.
 unsafe fn range_args<'a>(
     lptr: *const u8,
     llen: u32,
     hptr: *const u8,
     hlen: u32,
 ) -> (&'a [u8], Option<&'a [u8]>) {
-    let lo = std::slice::from_raw_parts(lptr, llen as usize);
+    // SAFETY: the pointers and lengths `range_args`' caller vouches for.
+    let lo = unsafe { std::slice::from_raw_parts(lptr, llen as usize) };
     let hi = if hlen == u32::MAX {
         None
     } else {
-        Some(std::slice::from_raw_parts(hptr, hlen as usize))
+        // SAFETY: the pointers and lengths `range_args`' caller vouches for.
+        Some(unsafe { std::slice::from_raw_parts(hptr, hlen as usize) })
     };
     (lo, hi)
 }
@@ -699,7 +743,8 @@ pub unsafe extern "C" fn supdb_dict_plan(
     hlen: u32,
     phase: u32,
 ) -> u32 {
-    let (lo, hi) = range_args(lptr, llen, hptr, hlen);
+    // SAFETY: the pointer and length this function's `# Safety` asks for.
+    let (lo, hi) = unsafe { range_args(lptr, llen, hptr, hlen) };
     with_blob(h, u32::MAX, |b, out| {
         let sb = as_sparse(b, "supdb_dict_plan")?;
         let ranges = match phase {
@@ -729,7 +774,8 @@ pub unsafe extern "C" fn supdb_dict_counts(
     hptr: *const u8,
     hlen: u32,
 ) -> u32 {
-    let (lo, hi) = range_args(lptr, llen, hptr, hlen);
+    // SAFETY: the pointer and length this function's `# Safety` asks for.
+    let (lo, hi) = unsafe { range_args(lptr, llen, hptr, hlen) };
     with_blob(h, u32::MAX, |b, out| {
         let sb = as_sparse(b, "supdb_dict_counts")?;
         out.extend_from_slice(&0u32.to_le_bytes());
@@ -759,7 +805,8 @@ pub unsafe extern "C" fn supdb_dict_ranges(
     hptr: *const u8,
     hlen: u32,
 ) -> u32 {
-    let (lo, hi) = range_args(lptr, llen, hptr, hlen);
+    // SAFETY: the pointer and length this function's `# Safety` asks for.
+    let (lo, hi) = unsafe { range_args(lptr, llen, hptr, hlen) };
     with_blob(h, u32::MAX, |b, out| {
         let sb = as_sparse(b, "supdb_dict_ranges")?;
         let mut all: Vec<(u64, u64)> = Vec::new();
@@ -801,7 +848,8 @@ pub unsafe extern "C" fn supdb_dict_ranges(
 /// `kptr` must point at `klen` readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn supdb_dict_read_concat(h: u32, kptr: *const u8, klen: u32) -> u32 {
-    let key = std::slice::from_raw_parts(kptr, klen as usize);
+    // SAFETY: the pointer and length this function's `# Safety` asks for.
+    let key = unsafe { std::slice::from_raw_parts(kptr, klen as usize) };
     with_blob(h, u32::MAX, |b, out| {
         let sb = as_sparse(b, "supdb_dict_read_concat")?;
         let mut hi = key.to_vec();

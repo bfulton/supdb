@@ -280,6 +280,9 @@ struct Super {
     /// reader's contract to serve.
     log_off: u64,
     log_len: u64,
+    /// The file's flags (`format::SB_FLAGS`), every bit one this reader
+    /// knows: `pick_super` refuses the rest.
+    flags: u64,
 }
 
 impl Super {
@@ -305,6 +308,12 @@ impl Super {
         if u64::from_le_bytes(buf[SB_FIELDS * 8 + 8..SB_BYTES].try_into().unwrap()) != h {
             return None;
         }
+        // The section lengths are taken as `usize` where they size or bound
+        // a section: a length that does not fit the target's is a damaged
+        // field, refused here rather than narrowed on wasm32.
+        for i in [4, 5, 7, 8] {
+            usize::try_from(f[i]).ok()?;
+        }
         Some(Super {
             generation: f[0],
             timestamp: f[2],
@@ -317,6 +326,7 @@ impl Super {
             high_water: f[12],
             log_off: f[13],
             log_len: f[14],
+            flags: f[crate::format::SB_FLAGS],
         })
     }
 }
@@ -350,10 +360,32 @@ fn pick_super(head: &[u8], object_len: u64) -> Result<Super> {
         (None, Some(y)) => y,
         (None, None) => return Err(corrupt("no valid supdb checkpoint")),
     };
+    // A flag is under the FNV, so an unknown one is a newer writer's, about
+    // a file this reader would misread: refused, never read past.
+    if sb.flags & !crate::format::SB_KNOWN_FLAGS != 0 {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            format!(
+                "the superblock carries flags {:#x} this reader does not know: a newer writer's",
+                sb.flags & !crate::format::SB_KNOWN_FLAGS
+            ),
+        ));
+    }
     if sb.high_water > object_len {
         return Err(corrupt(
             "the superblock describes more bytes than the object holds: it is truncated",
         ));
+    }
+    // Each section ends inside what the writer wrote: its high water is the
+    // end of the last byte, the block table's included. An end past it, or
+    // one that does not fit a u64, is a damaged field, refused before any
+    // length of it sizes a buffer or any offset of it is summed.
+    for (off, len) in [(sb.key_off, sb.key_stored), (sb.blk_off, sb.blk_stored)] {
+        if off.checked_add(len).is_none_or(|end| end > sb.high_water) {
+            return Err(corrupt(
+                "the superblock names a section past the end of what was written",
+            ));
+        }
     }
     // A section that was compressed cannot be addressed where it lies, and
     // this reader has no reason to support the varint formats -- they are
@@ -367,6 +399,21 @@ fn pick_super(head: &[u8], object_len: u64) -> Result<Super> {
         ));
     }
     Ok(sb)
+}
+
+/// A segment's key section names its checksum row: both layouts of the
+/// segment writer write one, as every writer of a segment has since the
+/// first (`STORE_FORMAT_OLDEST`), so a section that names none is a header
+/// word zeroed by damage, never a section without a row. Read as absence,
+/// that one word turned the section's verification off and every other
+/// change in it was answered as fact.
+fn named_row(crc_off: usize) -> Result<()> {
+    if crc_off == 0 {
+        return Err(corrupt(
+            "the key index names no checksum row: its header is damaged",
+        ));
+    }
+    Ok(())
 }
 
 /// Does the arena the superblock names hold a record? Four bytes decide:
@@ -415,6 +462,43 @@ pub fn open_ranges(head: &[u8], object_len: u64) -> Result<Vec<(u64, u64)>> {
     }
     merge_ranges(&mut v);
     Ok(v)
+}
+
+/// `base + off`, an offset into the object out of a sum of file words:
+/// one that does not fit a u64 is a damaged word.
+fn at(base: u64, off: usize) -> Result<u64> {
+    base.checked_add(off as u64)
+        .ok_or_else(|| corrupt("a segment names an offset past the end of any object"))
+}
+
+/// Every range a sparse open plans, held to the object before its ends are
+/// summed: the ranges come from words a forger can write under a valid
+/// FNV (the superblock extension's), and an end past the object is a
+/// damaged word, refused here rather than overflowed or fetched.
+fn in_object(v: &[(u64, u64)], object_len: u64) -> Result<()> {
+    for &(off, len) in v {
+        if off.checked_add(len).is_none_or(|end| end > object_len) {
+            return Err(corrupt(
+                "a segment plans a range past the end of the object",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The length of the checksum row `hdr` names in a section of `sec_len`
+/// bytes at object offset `base`, once the row is held inside the section:
+/// a row offset past it is a damaged word, refused before it is summed.
+fn row_len(hdr: &flatindex::Header, sec_len: usize, base: u64) -> Result<usize> {
+    let outside = || corrupt("the key index names a checksum row outside its section");
+    if hdr.crc_off > sec_len {
+        return Err(outside());
+    }
+    let n = flatindex::checksum_row_len(hdr.crc_off, hdr.piece_shift, base);
+    match hdr.crc_off.checked_add(n) {
+        Some(end) if end <= sec_len => Ok(n),
+        _ => Err(outside()),
+    }
 }
 
 /// Sort byte ranges and merge the overlapping and the adjacent.
@@ -490,6 +574,14 @@ impl Sec {
         }
         if src.slice_at(off, len).is_some() {
             return Ok(Sec::Lent { off, len });
+        }
+        // The superblock's length, held to the object before it sizes
+        // anything (`pick_super` holds it to the high water as well).
+        if off
+            .checked_add(len as u64)
+            .is_none_or(|end| end > src.len())
+        {
+            return Err(short(off, len, src.len()));
         }
         let mut v = vec![0u8; len];
         src.read_at(off, &mut v)?;
@@ -645,7 +737,7 @@ fn open_head<B: Bytes>(src: &B) -> Result<Super> {
 /// else the window from the frontier, or from the walk where the walk has
 /// passed it, cut at the end. Shared by the open's verification walk
 /// (`BlobOptions::read_ahead`) and the merge's second pass
-/// (`Options::merge_read_ahead`).
+/// (`Options::merge_read_ahead_cipher`).
 /// A window of a section asked for ahead of a walk over it, where the
 /// window's first page is not resident: the bytes the source says it asked
 /// for. Out of line: written into the open's walk of the key section's
@@ -708,7 +800,9 @@ mod ahead_tests {
 pub struct BlobOptions {
     /// Verify block checksums. On by default, matching `ReadOptions`: a
     /// browser reading an object off a CDN has more reason to check than a
-    /// process reading its own disk, not less.
+    /// process reading its own disk, not less. A file whose writer stored
+    /// no block checksums says so in its superblock, and its blocks are
+    /// read unverified whatever this says (`Blob::block_checksums`).
     pub verify_checksums: bool,
     /// The open's verification of the key section's checksum row asks the
     /// kernel for the section this many bytes ahead of its walk, a window
@@ -716,7 +810,7 @@ pub struct BlobOptions {
     /// only where its first page is not resident: over a mapping that walk
     /// is the one sequential read of the section, and a merge's inputs
     /// out of core read it one kernel readahead window a wait behind the
-    /// readers' faults (`Options::merge_read_ahead`). Zero asks nothing;
+    /// readers' faults (`Options::merge_read_ahead_cipher`). Zero asks nothing;
     /// the asks made are `Blob::open_ahead`. Only a section held whole is
     /// walked this way: a section held by the piece is verified through its
     /// source's asks, one piece at a time, and this window is not used.
@@ -734,6 +828,18 @@ pub struct BlobOptions {
     /// one dependent read -- the records -- instead of two. Costs the
     /// directory (four bytes a key) at open; off by default.
     pub resident_directory: bool,
+}
+
+impl BlobOptions {
+    /// These options as they apply to the file `sb` heads: a file that
+    /// stored no block checksums has none to verify, and its zeroes would
+    /// read as damage.
+    fn for_file(mut self, sb: &Super) -> BlobOptions {
+        if sb.flags & crate::format::SB_NO_BLOCK_SUMS != 0 {
+            self.verify_checksums = false;
+        }
+        self
+    }
 }
 
 impl Default for BlobOptions {
@@ -790,6 +896,8 @@ pub struct Blob<B: Bytes> {
     blocks: MappedBlocks,
     generation: u64,
     timestamp: u64,
+    /// Whether the file's writer stored block checksums (`format::SB_FLAGS`).
+    block_sums: bool,
     opts: BlobOptions,
     /// One bit per (block, chunk), so a chunk is checksummed once per reader
     /// and not once per value. Same argument as `Reader::verified`: an
@@ -1090,12 +1198,20 @@ macro_rules! indexed {
 }
 
 impl<B: Bytes> Blob<B> {
+    /// Whether this file's blocks carry checksums: false for a file its
+    /// writer wrote with `SegmentOptions::checksums` off, which says so in
+    /// its superblock, and whose blocks no reader can verify.
+    pub fn block_checksums(&self) -> bool {
+        self.block_sums
+    }
+
     pub fn open(src: B) -> Result<Blob<B>> {
         Blob::open_with(src, BlobOptions::default())
     }
 
     pub fn open_with(src: B, opts: BlobOptions) -> Result<Blob<B>> {
         let sb = open_head(&src)?;
+        let opts = opts.for_file(&sb);
         let key = Sec::read(&src, sb.key_off, sb.key_stored as usize)?;
         let blk = Sec::read(&src, sb.blk_off, sb.blk_stored as usize)?;
         let idx = match key.pieces(&src) {
@@ -1111,11 +1227,12 @@ impl<B: Bytes> Blob<B> {
         // The whole section is resident, so the whole row is checked here,
         // once, and no read path pays anything after.
         let mut open_ahead = (0u64, 0u64);
+        named_row(idx.crc_off)?;
         // A section held by the piece is not asked for whole, here or
         // anywhere: its row is verified a piece an ask where the source
         // has not checked what it lends, and skipped where it has
         // (`verify_row_by_piece`).
-        if idx.crc_off != 0 && opts.verify_index {
+        if opts.verify_index {
             match key.pieces(&src) {
                 Some(p) => verify_row_by_piece(&src, p, idx.crc_off, idx.piece_shift, sb.key_off)?,
                 None => {
@@ -1175,6 +1292,7 @@ impl<B: Bytes> Blob<B> {
             blk,
             blocks,
             timestamp: sb.timestamp,
+            block_sums: sb.flags & crate::format::SB_NO_BLOCK_SUMS == 0,
             opts,
             verified: verified.into_iter().map(AtomicU64::new).collect(),
             id: NEXT_BLOB_ID.fetch_add(1, AtomicOrdering::Relaxed),
@@ -1624,16 +1742,6 @@ impl<B: Bytes> Blob<B> {
         Some(self.index_offset() + recs_at as u64 + a as u64)
     }
 
-    /// The pages of the records in `from..to` (file offsets, as
-    /// `record_offset` gives them) unmapped from the process
-    /// (`Bytes::advise_dontneed_range`), for a walk that has read them once
-    /// and will not again; the caller drops the file's cache behind.
-    pub fn drop_records(&self, from: u64, to: u64) {
-        if to > from {
-            self.src.advise_dontneed_range(from, (to - from) as usize);
-        }
-    }
-
     /// PROTOTYPE: a hint to fetch the directory's lines for the ranks
     /// `rank` to `n` on, ahead of a seek that will read one of them;
     /// nothing is waited for and nothing is read. A scan's start was three
@@ -1641,7 +1749,7 @@ impl<B: Bytes> Blob<B> {
     /// record hint needs, then the first record -- and the stride's window
     /// is known before its heads are read, so the window's directory lines
     /// asked for with the heads make the directory's fill the heads' and
-    /// not a fill of its own (`Options::seek_prefetch_dir`).
+    /// not a fill of its own (`Reader::scan_seek`).
     #[cfg(not(target_family = "wasm"))]
     pub fn prefetch_dir(&self, rank: usize, n: usize) {
         let Some((sec, idx)) = self.flat() else {
@@ -1784,7 +1892,7 @@ impl<B: Bytes> Blob<B> {
     /// The record region's bytes as the section's header gives them, the
     /// `recs_len` of [`Blob::z_source_facts`] without the checksum row's
     /// hash: what the raw-tail form's size is read off where the coding is
-    /// picked again (`Options::zpages_coding_auto`).
+    /// picked again (`zselect::choose_coding`).
     #[cfg(not(target_family = "wasm"))]
     #[doc(hidden)]
     pub fn z_records_len(&self) -> Option<u64> {
@@ -1961,7 +2069,7 @@ impl<B: Bytes> Blob<B> {
         for e in exts {
             // An inline run is in the index, which is resident after open:
             // it costs the plan nothing and fetches nothing; nor does a run
-            // of no bytes, which a read reads from nothing (`with_extent`).
+            // of no bytes, which a read hands out nothing of.
             if e.is_inline() || e.len == 0 {
                 continue;
             }
@@ -1980,20 +2088,51 @@ impl<B: Bytes> Blob<B> {
         // exists to remove, and `Reader::loc_of` carries the same note for the
         // same reason -- a `scan` that indexed the block table with a number
         // straight out of a damaged file panicked the calling process.
-        match self.blk_sec() {
+        let found = match self.blk_sec() {
             Ok(sec) => self.blocks.get(sec, id as usize),
             Err(_) => {
                 core::hint::cold_path();
                 self.blk_pieces()
                     .and_then(|sec| self.blocks.get(sec, id as usize))
             }
+        };
+        match found {
+            Some(loc) => Ok(loc),
+            None => self.no_block(id),
         }
-        .ok_or_else(|| {
-            corrupt(&format!(
-                "an extent names block {id} but the table has {}",
-                self.blocks.len()
-            ))
-        })
+    }
+
+    /// What the table answers for a block it does not hold. The block one
+    /// past its last is the one a writer was filling when it finished and
+    /// never wrote, having put nothing in it, and a key with no values that
+    /// the writer placed in a block and not inline (`set_inline_max(0)`)
+    /// names it, at no offset and of no length: it reads as a block of no
+    /// bytes, so that such a run is read as every run is and hands out
+    /// nothing, and a run of bytes that names it runs past its block and is
+    /// refused there. Any other is a number the file does not back. Out of
+    /// line and cold: the answer was first given where each read looks its
+    /// block up, in an arm beside the lookup, and cost every read and every
+    /// key of a scan two instructions (`sh scripts/cost.sh 5a5fa103 read_z
+    /// scan` at `2324c5c2`).
+    #[cold]
+    #[inline(never)]
+    fn no_block(&self, id: u32) -> Result<BlockLoc> {
+        if id as usize == self.blocks.len() {
+            return Ok(BlockLoc {
+                off: 0,
+                stored: 0,
+                uncompressed: 0,
+                cap: 0,
+                chunked: false,
+                crc: block::crc32(&[]),
+                chunk_crc: false,
+                solo: false,
+            });
+        }
+        Err(corrupt(&format!(
+            "an extent names block {id} but the table has {}",
+            self.blocks.len()
+        )))
     }
 
     /// Byte ranges holding block payload, as (offset, stored length).
@@ -2072,11 +2211,19 @@ impl<B: Bytes> Blob<B> {
         // `raw` holds the block's bytes from `base` on: the whole block when
         // `base` is zero and `raw` is `stored` long, else the chunks a
         // partial read fetched. `lo..hi` are block offsets.
-        if !self.opts.verify_checksums || !block::checksums_on() {
+        if !self.opts.verify_checksums {
             return Ok(());
         }
         let whole = |this: &Self| -> Result<()> {
             if base != 0 || raw.len() != loc.stored as usize {
+                // A run of no bytes -- a key with no values the writer put
+                // in a block, as it does with nothing inline -- asks for no
+                // chunk and hands out nothing, so nothing of the block is
+                // fetched for it to check; a reader that fetches by the
+                // piece holds a part of the block here all the same.
+                if lo == hi {
+                    return Ok(());
+                }
                 return Err(corrupt("a partial block read needs per-chunk checksums"));
             }
             if this.is_verified(id, 0) {
@@ -2149,13 +2296,6 @@ impl<B: Bytes> Blob<B> {
         if e.is_inline() {
             return Err(corrupt("inline run read without its record"));
         }
-        // A run of no bytes is read from nothing: a delete with no value
-        // after it, which a writer with no inline limit placed in a block
-        // it never wrote a byte of. Its count is held to the empty run by
-        // the walk of it.
-        if e.len == 0 {
-            return f(&[]);
-        }
         let loc = self.loc_of(e.block)?;
         let (a, b) = (
             e.off as usize,
@@ -2177,7 +2317,10 @@ impl<B: Bytes> Blob<B> {
                 return f(&raw[a - c0..b - c0]);
             }
             let un = loc.uncompressed as usize;
-            if b > un {
+            // The decode buffer is sized by the table's uncompressed length,
+            // which no checksum covers: held to what the stored bytes can
+            // decode to before it sizes anything.
+            if b > un || un > raw.len().saturating_mul(block::LZ4_MAX_RATIO) {
                 return Err(corrupt("extent runs past its block"));
             }
             let mut dec = SCRATCH.with(|s| s.dec.take());
@@ -2253,7 +2396,7 @@ impl<B: Bytes> Blob<B> {
     }
 
     /// `read_all_hashed` with the common record read where it lies
-    /// (`FlatIndex::read_fixed_hashed`, `Options::point_fixed`), and every
+    /// (`FlatIndex::read_fixed_hashed`), and every
     /// other record as `read_all_hashed` reads it, out of line: with the
     /// general read's frame beside it, the common read saved and restored
     /// six registers it never used.
@@ -2262,11 +2405,10 @@ impl<B: Bytes> Blob<B> {
         &self,
         key: &[u8],
         h: u64,
-        ahead: bool,
         f: &mut F,
     ) -> Result<u64> {
         if let Some((sec, idx)) = self.flat() {
-            if let Some(n) = idx.read_fixed_hashed(sec, key, h, ahead, f) {
+            if let Some(n) = idx.read_fixed_hashed(sec, key, h, f) {
                 return Ok(n);
             }
         }
@@ -2284,10 +2426,9 @@ impl<B: Bytes> Blob<B> {
         &self,
         key: &[u8],
         h: u64,
-        ahead: bool,
     ) -> Option<Option<crate::flatindex::CompactFixed<'_>>> {
         let (sec, idx) = self.flat()?;
-        idx.find_fixed_hashed(sec, key, h, ahead)
+        idx.find_fixed_hashed(sec, key, h)
     }
 
     /// `read_all_hashed`, never inlined (`read_all_fixed_hashed`).
@@ -2332,16 +2473,6 @@ impl<B: Bytes> Blob<B> {
                 crate::db::prefetch_lines(sec[at..].as_ptr(), 8);
             }
         }
-    }
-
-    /// EXPERIMENT: `read_all` through `lookup_full`, the extents returned
-    /// by value: the shape before `with_lookup`, kept to price it
-    /// (`Options::exts_by_value`).
-    pub fn read_all_by_value<F: FnMut(&[u8])>(&self, key: &[u8], f: F) -> Result<u64> {
-        let Some((exts, tail)) = self.lookup_full(key) else {
-            return Ok(0);
-        };
-        self.read_exts(&exts, tail, f)
     }
 
     /// Every value in `exts`, in order -- the extents and tail a
@@ -2787,7 +2918,7 @@ impl<B: Bytes> Blob<B> {
         if B::ASK_PIECES && self.src.piecewise() {
             return self.scan_pieces::<true, F>(rank, limit, f);
         }
-        self.scan_at_in::<false, true, F>(self.walk_regions(), rank, limit, 0, f)
+        self.scan_at_in::<true, F>(self.walk_regions(), rank, limit, f)
     }
 
     /// `scan_at`'s walk of the common record for a reader that holds its
@@ -2963,36 +3094,7 @@ impl<B: Bytes> Blob<B> {
         limit: usize,
         f: F,
     ) -> Result<usize> {
-        self.scan_at_with::<false, F>(from_rank, limit, 0, f)
-    }
-
-    /// `scan_at`, asking for the records `lead` bytes ahead of the one
-    /// being read as the walk goes: the first `lead` bytes at the start,
-    /// then each line as the walk comes within `lead` of it, so the fetch
-    /// runs beside the walk rather than before it. A hint, nothing waited
-    /// for; the common record shape only, as the walk's fast loop is.
-    /// A source that lends by the piece is refused with `Unsupported`
-    /// before anything is walked, as every walk for a reader that holds
-    /// its key section whole refuses it; `scan_at` walks such a source.
-    #[cfg(not(target_family = "wasm"))]
-    pub fn scan_at_paced<F: FnMut(&[u8], &[u8])>(
-        &self,
-        from_rank: usize,
-        limit: usize,
-        lead: usize,
-        f: F,
-    ) -> Result<usize> {
-        self.scan_at_with::<true, F>(from_rank, limit, lead, f)
-    }
-
-    /// A walker over this segment's records for several runs in turn, the
-    /// record regions resolved once (`RunWalk::scan_at`): what a sparse
-    /// block's walk takes between its deltas, a run at a time.
-    pub fn run_walk(&self) -> RunWalk<'_, B> {
-        RunWalk {
-            blob: self,
-            walk: self.walk_regions(),
-        }
+        self.scan_at_with(from_rank, limit, f)
     }
 
     /// The flat index and its record region and directory, as a walk over
@@ -3002,30 +3104,32 @@ impl<B: Bytes> Blob<B> {
             .and_then(|(sec, idx)| idx.regions(sec).map(|(recs, dir)| (idx, recs, dir)))
     }
 
-    fn scan_at_with<const PACE: bool, F: FnMut(&[u8], &[u8])>(
+    fn scan_at_with<F: FnMut(&[u8], &[u8])>(
         &self,
         from_rank: usize,
         limit: usize,
-        lead: usize,
         f: F,
     ) -> Result<usize> {
         // The regions once, not once a key: `exts_at_full` re-resolves the
         // section and re-slices the directory and the records every call, and
         // that plumbing rather than the record read is most of what resolving
         // a rank costs.
-        self.scan_at_in::<PACE, false, F>(self.walk_regions(), from_rank, limit, lead, f)
+        self.scan_at_in::<false, F>(self.walk_regions(), from_rank, limit, f)
     }
 
     /// `scan_at_with` over regions the caller resolved (`walk_regions`);
     /// under `KEYS` the general walk counts only the records that hold a
     /// value (`Blob::scan`), where the common shape's loop holds one a
     /// record and counts each.
-    fn scan_at_in<const PACE: bool, const KEYS: bool, F: FnMut(&[u8], &[u8])>(
+    /// Out of line: the walk's loop is the scan's, and inlined into
+    /// `scan_whole` once it had that caller alone it counted a twentieth
+    /// more instructions a record, by the registers its caller kept.
+    #[inline(never)]
+    fn scan_at_in<const KEYS: bool, F: FnMut(&[u8], &[u8])>(
         &self,
         walk: Option<(&FlatIndex, &[u8], &[u8])>,
         from_rank: usize,
         limit: usize,
-        lead: usize,
         f: F,
     ) -> Result<usize> {
         let mut f = f;
@@ -3080,13 +3184,6 @@ impl<B: Bytes> Blob<B> {
                 .unwrap_or(&[])
                 .as_chunks::<4>()
                 .0;
-            // The next byte of the records not yet asked for, under `PACE`;
-            // the engine's prefetch is not built for wasm, and neither is a
-            // caller that paces.
-            #[cfg(not(target_family = "wasm"))]
-            let mut asked = 0usize;
-            #[cfg(target_family = "wasm")]
-            let _ = lead;
             walk_fixed!(
                 recs,
                 true,
@@ -3096,20 +3193,7 @@ impl<B: Bytes> Blob<B> {
                 rank,
                 w,
                 off,
-                let off = {
-                    let off = u32::from_le_bytes(*w) as usize;
-                    #[cfg(not(target_family = "wasm"))]
-                    if PACE {
-                        let want = off.saturating_add(lead).min(recs.len());
-                        let from = asked.max(off);
-                        if from < want {
-                            // SAFETY: `[from, want)` lies inside `recs`.
-                            crate::db::prefetch_lines(unsafe { recs.as_ptr().add(from) }, want - from);
-                            asked = want;
-                        }
-                    }
-                    off
-                }
+                let off = u32::from_le_bytes(*w) as usize
             );
         } else if self.src.piecewise() {
             return Err(by_the_piece());
@@ -3127,29 +3211,6 @@ impl<B: Bytes> Blob<B> {
             rank += 1;
         }
         Ok(seen)
-    }
-}
-
-/// A segment's record regions resolved once, for a walk that reads several
-/// runs of its records in turn (`Blob::run_walk`): each `scan_at` is the
-/// blob's own over the same regions, without resolving them again.
-pub struct RunWalk<'a, B: Bytes> {
-    blob: &'a Blob<B>,
-    walk: Option<(&'a FlatIndex, &'a [u8], &'a [u8])>,
-}
-
-impl<B: Bytes> RunWalk<'_, B> {
-    /// `Blob::scan_at` over the regions this walker holds, for a reader
-    /// that holds its key section whole: a source that lends by the piece
-    /// is refused with `Unsupported` before anything is walked.
-    pub fn scan_at<F: FnMut(&[u8], &[u8])>(
-        &self,
-        from_rank: usize,
-        limit: usize,
-        f: F,
-    ) -> Result<usize> {
-        self.blob
-            .scan_at_in::<false, false, F>(self.walk, from_rank, limit, 0, f)
     }
 }
 
@@ -3231,6 +3292,7 @@ pub fn open_sparse_ranges_opts(
                     None => x.dir,
                 });
             }
+            in_object(&v, object_len)?;
             round_to_pieces(&mut v, sb.key_off, &hdr);
         }
         None => {
@@ -3276,20 +3338,23 @@ pub fn open_sparse_fence_ranges_opts(
         corrupt("the key index header is not the flat format this reader understands")
     })?;
     let (off, len) = fence_region(&hdr, sb.key_stored as usize)?;
-    let mut v = vec![(sb.key_off + off as u64, len as u64)];
+    let mut v = vec![(at(sb.key_off, off)?, len as u64)];
     if directory {
-        v.push((sb.key_off + hdr.dir_off as u64, hdr.nkeys as u64 * 4));
+        let dir = (hdr.nkeys as u64).saturating_mul(4);
+        v.push((at(sb.key_off, hdr.dir_off)?, dir));
     }
     if hdr.crc_off != 0 {
         // A checksummed index: the row itself, exactly; the header's own
         // piece, so the header is verified before any word of it is trusted
         // past this point; and the fence rounded out to the pieces that
         // verify it.
-        let row = flatindex::checksum_row_len(hdr.crc_off, hdr.piece_shift, sb.key_off);
-        v.push((sb.key_off + hdr.crc_off as u64, row as u64));
+        let row = row_len(&hdr, sb.key_stored as usize, sb.key_off)?;
+        v.push((at(sb.key_off, hdr.crc_off)?, row as u64));
         v.push((sb.key_off, flatindex::HEADER_BYTES as u64));
+        in_object(&v, object_len)?;
         round_to_pieces(&mut v, sb.key_off, &hdr);
     }
+    in_object(&v, object_len)?;
     merge_ranges(&mut v);
     Ok(v)
 }
@@ -3303,7 +3368,9 @@ fn round_to_pieces(v: &mut [(u64, u64)], sec_off: u64, hdr: &flatindex::Header) 
         return;
     }
     let piece = 1u64 << hdr.piece_shift;
-    let end = sec_off + hdr.crc_off as u64;
+    // A bound the ranges are clamped to, not a range: the plans' ranges are
+    // held to the object first (`in_object`).
+    let end = sec_off.saturating_add(hdr.crc_off as u64);
     for r in v.iter_mut() {
         let (a, b) = (r.0, r.0 + r.1);
         if a < sec_off || a >= end || r.1 == 0 {
@@ -3407,6 +3474,7 @@ impl<B: Bytes> SparseBlob<B> {
 
     pub fn open_with(src: B, opts: BlobOptions) -> Result<SparseBlob<B>> {
         let sb = open_head(&src)?;
+        let opts = opts.for_file(&sb);
         let sec_len = sb.key_stored as usize;
         if sec_len < flatindex::HEADER_BYTES {
             return Err(corrupt("the key index is shorter than its header"));
@@ -3462,20 +3530,17 @@ impl<B: Bytes> SparseBlob<B> {
             }
         }
         if fence_from_section {
-            src.read_at(sb.key_off + foff as u64, &mut fence)?;
+            src.read_at(at(sb.key_off, foff)?, &mut fence)?;
         }
+        named_row(hdr.crc_off)?;
         let mut crcs = Vec::new();
-        if hdr.crc_off != 0 && opts.verify_index {
-            let n = flatindex::checksum_row_len(hdr.crc_off, hdr.piece_shift, sb.key_off);
-            if hdr.crc_off.checked_add(n).is_none_or(|e| e > sec_len) {
-                return Err(corrupt(
-                    "the key index names a checksum row outside its section",
-                ));
-            }
+        if opts.verify_index {
+            let n = row_len(&hdr, sec_len, sb.key_off)?;
             crcs = vec![0u8; n];
-            let row_at = ext
-                .and_then(|x| x.row_copy)
-                .unwrap_or(sb.key_off + hdr.crc_off as u64);
+            let row_at = match ext.and_then(|x| x.row_copy) {
+                Some(o) => o,
+                None => at(sb.key_off, hdr.crc_off)?,
+            };
             src.read_at(row_at, &mut crcs)?;
         }
         let (toff, tlen) = ext
@@ -3501,7 +3566,7 @@ impl<B: Bytes> SparseBlob<B> {
                     }
                     dir_from_section = false;
                 }
-                None => src.read_at(sb.key_off + hdr.dir_off as u64, &mut raw)?,
+                None => src.read_at(at(sb.key_off, hdr.dir_off)?, &mut raw)?,
             }
             Some(
                 raw.as_chunks::<4>()
@@ -3533,6 +3598,7 @@ impl<B: Bytes> SparseBlob<B> {
                 blk,
                 blocks,
                 timestamp: sb.timestamp,
+                block_sums: sb.flags & crate::format::SB_NO_BLOCK_SUMS == 0,
                 opts,
                 verified: verified.into_iter().map(AtomicU64::new).collect(),
                 open_ahead: (0, 0),

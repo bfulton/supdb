@@ -1,0 +1,15 @@
+diff --git a/src/db/vault.rs b/src/db/vault.rs
+index 46c9090e..edc90a80 100644
+--- a/src/db/vault.rs
++++ b/src/db/vault.rs
+@@ -3647,6 +3647,10 @@ impl File {
+     /// as an fsync would. Off Linux, where nothing waits for a range, the
+     /// file's sync.
+     pub(crate) fn written_back(&self, at: u64, len: u64) -> Result<()> {
++        if std::env::var_os("SUPDB_PROBE_WRITEBACK_SYNCS").is_some() {
++            let _ = (at, len);
++            return self.sync_data();
++        }
+         #[cfg(target_os = "linux")]
+         {
+             let rc = self.sync_range(

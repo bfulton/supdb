@@ -8,6 +8,30 @@ a tenth behind its comparator or behind a shape the engine already reaches.
 
 ## High priority
 
+- [ ] **The store in one file.** The first work after the first tag, which
+  ships the directory of files (the owner, 2026-11-29). Segments, ordered
+  indexes and form files can be extents of one data file
+  (`Options::one_file`, off), in the clear and under a cipher. Left: the
+  log, the manifest's slots and an ordered run in the file; a full-copy
+  checkpoint; mechanical mutants over
+  `src/db/onefile.rs`; and what leans explained, among it the three-thread
+  read pass under 1 GiB at 0.94x and the pass after the full rewrite under a
+  cipher at 0.32-0.43x. With nothing of the store left beside it, the
+  directory goes: a store is made at the path of a file the caller names,
+  where today the data file is `store.one` in a directory. The file's table
+  then names an extent by its kind and its number, where today it carries
+  the name the extent had as a file, prefix and extension, which is how the
+  engine tells a segment from an index; and a refusal names the file and a
+  place in it, with no name to show, which takes the label a store under a
+  cipher shows today (`vault::shown`) out with it. The log's files become
+  runs of the file, with no header of a file's own to say whether a gap
+  before one is a tail lost or damage (the chained and loose kinds): the
+  headers of the log's pages say it, if the page headers' design finds
+  that they say all the kinds do, and under a cipher the kind's rewrap goes
+  with the kinds. Open: the file's extension, `.sup` or one of its own, and
+  with it what a segment published on its own is called. Done when the
+  default is set where the suite reads it better and the gate passes, or
+  the layout is refuted. Design: `scratch/onefile/design.md` at `5b81772`.
 - [ ] **The forms stood down through point operations.** Under the held log
   the point mixes on one thread trail FASTER (A, B, F and the scrambled
   mixes, in the quick row at `33bc663`), because the scans' forms are kept
@@ -86,6 +110,135 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   keys under 1.25 GiB (`26315ea`). Done when ten sittings of the lag sweep
   and the mixes, over numbered keys and ids, kill nothing at three and ten
   million keys under 1 GiB and 1.25 GiB.
+- [ ] **A rotation of a cipher store's own key.** `cipher_rewrap` moves a
+  store to another of the caller's keys and leaves the store's key as it
+  was, so whoever holds the old caller key and an earlier copy of the
+  marker reads the store from then on. Wanted: a new store key drawn, every
+  file's key wrapped again under it in a new slot, the log rotated onto it,
+  and the old marker's key gone; files written before stay readable to the
+  old store key until they are written again, which a full rewrite does.
+  Done when a store rotated opens under the new keys alone, the old marker
+  with the old caller key unwraps nothing a slot names, and each step's
+  crash window is tested.
+- [ ] **An envelope that commits to its key.** AES-GCM's tag does not say
+  which key sealed a chunk, and a reader picks its key by the id in the
+  envelope's header (the browser's `key(h)`), so whoever holds two keys can
+  make one file that opens under each, to different bytes. Wanted (the owner,
+  2026-11-29): one key opens the file, by a check that cannot pass under two,
+  a keyed hash of the header under the caller's key, and the key the chunks
+  are sealed under is what the header then gives, so the chunks open as fast
+  as they do now. The keyed hash is a vetted crate's (`aws-lc-rs`, for its
+  speed; a browser has its own), which takes the place of the crate's own
+  SHA-256 from the day a hash here touches a key. A new envelope version
+  beside the one a release reads. Open, for review: which keyed hash and what
+  it covers, and whether the store's own wraps (its key under the caller's, a
+  file's under the store's) want the same. Done when a file built to open
+  under two keys is refused under each, by a test that builds one; the layout
+  is on record for both readers (`tests/data`); and `crypt_cost` prices the
+  open.
+- [ ] **Keys and working buffers out of swap and core files.** A store
+  under a cipher wipes its keys and what it unwraps them through, and asks
+  that its keys and its cache be left out of a core file. Left: the pages
+  that hold keys locked so the kernel never writes them to swap; each key
+  made where it stays, so no copy of it is left behind a move; the buffers
+  that hold plaintext for a while (a merge's stream, the log as it is
+  replayed, a writer's view of a file not yet sealed) wiped where they are
+  given up and left out of a core file; and the cipher's contract saying
+  that a cipher wipes its own key. The cache itself can reach swap, which
+  is the machine's to encrypt or turn off; a setting that locks it is open.
+  None of it is on a read or a write. With the cipher the crate supplies,
+  below. Done when a core file and the swap of a store that ran hold no
+  key, by a test that looks.
+- [ ] **A cipher the crate supplies.** A store under a cipher, and an
+  envelope, take the caller's cipher behind `supdb::crypt::Aead`, and the
+  crate ships none: every caller writes the adapter, whose requirements the
+  trait does not all write down. Wanted (the owner, 2026-11-29): a feature of
+  the crate, off by default so that a store in the clear compiles no
+  cryptography, that gives a store its cipher from a key alone, by a vetted
+  crate, `aws-lc-rs` for its speed (it builds C, and not for a browser, which
+  has its own). An envelope's stays AES-GCM, which is what a browser has. A
+  store's is the fastest the suite's cells under a cipher read against the
+  comparators', chosen as any default is (the owner: a caller after another
+  property gives its own, as now). Open, for review: what that cipher leaves
+  a caller to know; and whether `supdb::crypt` asks its caller for the hash
+  as it asks for the cipher, the feature giving both. Done when a store is
+  made and opened under the feature with a key and nothing else, the suite
+  has an arm of it, the adapter's contract is written on the trait (a record
+  that fails its tag leaves what it was handed untouched, the tag is compared
+  in constant time, a key is thirty-two bytes), and a store holds the cipher
+  it is given to the first of those where it takes it.
+- [ ] **An export and an import in a standard format.** A store under a
+  cipher keeps no reader of an earlier layout (`README.md`), so the way
+  across a release that moves the layout is the caller's own scan and load.
+  Wanted: one call that writes every key with its values, in key order, as
+  JSON Lines, a key a line, streamed; and one that loads such a file into
+  an empty store. By default the export finds the likely type of each
+  column, the keys and the values, from what the store holds: text where
+  every one is valid UTF-8, a number where every one is an integer's width
+  and not text (the keys' byte order the one their order in the store
+  agrees with), and base64 otherwise; the caller can name a column's type
+  over the guess. The file's first line says what was chosen, so an import
+  reads it and writes back the bytes it was given, never guessing again. A
+  JSON number past 2^53 is not exact in every reader, so a wide integer is
+  written as a string of digits. An export of a store under a cipher is
+  sealed in an envelope where the caller asks. Open: CSV beside it, and
+  whether a value past some size is written in parts. Done when a file one
+  release exported is kept in `tests/data` and every later release imports
+  it to the same store, and a store exported and imported reads back equal
+  under the differential fuzz.
+- [ ] **A log under a cipher bound to its history.** A log file put back
+  from a history the store left after a cut (the copy taken before the
+  cut, the store run on from it) replays where no later file holds the
+  sequences it holds, the newest file for one: its records are under its
+  own key, and the open splices the two histories into a state it never
+  held. Where a later file overlaps it, the open refuses already. Wanted: each log file bound to what comes before it (its
+  first sequence and a value from the file before it in its key's wrap, or
+  an epoch an open draws and the sealed slot carries). Done when the case
+  is refused in a store test, every crash window of a rotation still opens,
+  and the README's sentence on it goes.
+- [ ] **Nonces under a cipher, over a store's life and across copies of a
+  process the process cannot see.** A store's key never changes, and each
+  open draws eight random bytes as its nonces' prefix: two opens share one by
+  chance, one chance in 2^32 by about ninety-two thousand opens, and a
+  finished file's key over as many objects has the same count by the hash of
+  each object's id. A fork draws a fresh prefix; a virtual machine's snapshot
+  resumed twice, or a process restored from a checkpoint, goes on from one
+  count in both copies. Wanted: a key of each open's own, derived by a vetted
+  crate's hash (as the envelope's commitment is, above) from the store's key
+  and a wide random value kept beside what it seals, so that a nonce has only
+  to be unique within one open, which its count makes it. That answers the
+  opens and not the copies, which hold one open's key and one count between
+  them. For those (the owner, 2026-11-29), what costs a write nothing: a
+  generation the platform gives, such as vmgenid, at which the store draws
+  its prefix again as it does after a fork. A cipher that a nonce used twice
+  does not break (AES-GCM-SIV, which `aws-lc-rs` has) seals in two passes: it
+  is for what no commit and no read waits on, a key's wrap and a manifest's
+  slot, and for a log's records or a file's chunks only where the suite's
+  cells under a cipher read it level with the comparators' in two sittings.
+  Open, for review: the derivation and what is kept beside it, and what a
+  platform with no such generation is told. Done when neither two opens nor
+  two such copies can share a nonce to any harm, a test resumes one state
+  twice, and no cell under a cipher reads slower for it.
+- [ ] **A form builder under a cipher out of the foreground's cores.** Under
+  a cipher the form builder runs in the normal scheduling class: it holds the
+  cache from its first read to its last, and a thread of the idle class,
+  which runs only when nothing else wants its core, held the evictor while
+  the cache filled to several times its budget. A hold scoped to the
+  builder's files did not cure it: whatever state the starved builder shares
+  with the evictor waits on it in turn, a chunk it left mid-fill first.
+  Beside the builds, `supdb-cipher`'s scan after the ten-percent burst,
+  ycsb-D and ycsb-E lean slower for it (`release/findings/cipher-bound.md`).
+  Wanted (the owner, 2026-11-29): nothing the evictor or a read waits on is
+  held by a thread of the idle class. First, a builder that shares nothing:
+  it reads its segment beside the cache, into a buffer of its own, as a merge
+  reads its inputs, and stays in the idle class with no hold, no fill and no
+  lock of the pager's; what it decrypts that the cache also holds is the idle
+  class's time. Its output's path, which the cache counts, is to be read for
+  a wait as well. Failing that, whoever waits does the work itself, or raises
+  the builder's class for as long as it waits. Done when those three cells
+  pair at or above `1701c3f`'s under a cipher in two sittings, with the
+  compact form's cache test in `tests/cipher.rs` green beside four busy loops
+  and the idle-class check on a hold in place.
 - [ ] **The page layer.** The cipher runs through the engine as an envelope
   a file, a memory file while it is written and a sealed record in the log,
   so a run's double write, an envelope written after its segment, a form
@@ -119,15 +272,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   open read the envelope to its last whole commit. Done when such a run
   writes no log frame and `tests/cipher.rs` builds its torn states as
   `tests/runlog.rs` does a plain run's.
-- [ ] **The store in one file.** Segments, ordered indexes and form files
-  can be extents of one data file (`Options::one_file`, off), in the clear
-  and under a cipher. Left: the log, the manifest's slots and an ordered run
-  in the file; a full-copy checkpoint; mechanical mutants over
-  `src/db/onefile.rs`; and what leans explained, among it the three-thread
-  read pass under 1 GiB at 0.94x and the pass after the full rewrite under a
-  cipher at 0.32-0.43x. Done when the default is set where the suite reads
-  it better and the gate passes, or the layout is refuted. Design:
-  `scratch/onefile/design.md` at `5b81772`.
 - [ ] **The ordered load under a cipher.** In the encrypted quick row at
   `cc1af6a` (`bench run --scale quick --arms enc`) the durable load trails
   both encrypted comparators at ten thousand keys (0.66x) and reads
@@ -168,9 +312,38 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   merge under a cipher costs 342 ms of CPU to the plain store's 196. Done
   when it is ahead in every rep in both orders, there and at five million
   keys under 640 MiB.
+- [ ] **The shared table's in-place update at the suite's shape.** A
+  handle's put over a value of its length reads 4-5% slower than at
+  `1701c3f` in two sittings (`bench/examples/shared_copy.rs 100000 fixed
+  random wide 3`, the binaries alternated), and `sh scripts/cost.sh 1701c3f
+  shared_update` counts +4.00 instructions an update. The copy itself is
+  level; the rest is on `write_shared`'s lines for the reader's leave, an
+  atomic access and the chain's match (`release/findings/unsafe.md`, the
+  third round). Done when the commit that added them is named and the update
+  pairs at or above `1701c3f`'s in two sittings.
 
 ## Low priority
 
+- [ ] **A read under a cipher that cannot answer without its check.** A
+  chunk that fails its tag is remembered by the store's cache, and a read
+  asks the cache as it ends (`Pager::check`) and answers the failure in
+  place of what it read. Each read path asks because it was written to.
+  Wanted (the owner, 2026-11-29): the asking made by the type a read
+  answers through, so that a path which does not ask does not compile.
+  Done when no read path names the check itself, and `cost` reads no
+  instruction more a read.
+- [ ] **A failed sync of a store in one file's table is looked at again.**
+  After the segment work's sync of the data file through the table's
+  description fails, its look does not ask again until something new
+  rides or syncs, so a file that rode stays unlisted until then: rebuilt
+  at the next open, not lost. Done when a failed table sync is followed
+  by another within `ONE_RIDE_WAIT`, held to by
+  `tests/onefile.rs::a_failed_sync_of_the_tables_description_lists_nothing_it_was_for`
+  reading the listing after it.
+- [ ] **The browser's reader says whether it verified a file's blocks.**
+  `Blob::block_checksums` has no export in the wasm module (`web/README.md`).
+  Done when the module answers it and `web/` tests a file written without
+  checksums.
 - [ ] **The first scan after a burst.** It waits for the upkeep thread's
   pass in flight and settles what the thread trailed by, and a merge the
   idle plan starts can run beside it. Done when that scan costs what the

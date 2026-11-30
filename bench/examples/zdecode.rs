@@ -34,7 +34,7 @@
 //! file's own) and what it saves in decode: one run a group, the point
 //! read's decode, and all `k` runs, the scan's, each cycling the groups as
 //! above. The form as shipped cuts a page at two kibibytes of records
-//! (`Options::zpages_group_bytes`); a store built with the target at zero
+//! (`zpages::ZGROUP_BYTES`); a store built with the target at zero
 //! (one group a page) is what the split was first priced on.
 //!
 //! And the compressor's side of the decode: `--hc LEVEL` recompresses every
@@ -211,7 +211,7 @@ fn ours_flat5(p: &Page, out: &mut [u8]) -> usize {
 }
 
 /// The flat loop (AVX-512) with the room it runs to the group's end in
-/// (`zlz4::FLAT_SLACK`, `Options::zpages_flat_slack`), the engine's shape.
+/// (`zlz4::FLAT_SLACK`), the engine's shape.
 fn ours_flat5_end(p: &Page, out: &mut [u8]) -> usize {
     supdb::db::zlz4::decompress_in_flat_on(
         supdb::db::zlz4::FlatIsa::Avx512,
@@ -829,6 +829,10 @@ fn main() {
         }
     }
     println!("the decoders agree on every group");
+    println!(
+        "the widest flat loop this CPU runs: {:?}",
+        supdb::db::zlz4::flat_isa()
+    );
 
     if let Some(which) = count {
         let n = match which.as_str() {
@@ -944,12 +948,26 @@ fn main() {
     let bytes = total_u as f64 / pages.len() as f64;
     let (mf, mc) = (median(&mut cyc_f), median(&mut cyc_c));
     let (mo, mr) = (median(&mut cyc_o), median(&mut cyc_r));
-    for (name, cyc, h) in [
-        ("base", &mut cyc_flat, hot_flat),
-        ("avx2", &mut cyc_flat2, hot_flat2),
-        ("avx512", &mut cyc_flat5, hot_flat5),
-        ("avx512, to the end", &mut cyc_flat5_end, hot_flat5_end),
+    use supdb::db::zlz4::{flat_isa, runnable_isa, FlatIsa};
+    for (name, isa, cyc, h) in [
+        ("base", FlatIsa::Base, &mut cyc_flat, hot_flat),
+        ("avx2", FlatIsa::Avx2, &mut cyc_flat2, hot_flat2),
+        ("avx512", FlatIsa::Avx512, &mut cyc_flat5, hot_flat5),
+        (
+            "avx512, to the end",
+            FlatIsa::Avx512,
+            &mut cyc_flat5_end,
+            hot_flat5_end,
+        ),
     ] {
+        // A loop this CPU lacks is decoded by the widest it has
+        // (`zlz4::runnable_isa`): the row says so, by the loop that ran.
+        let ran = runnable_isa(isa, flat_isa());
+        let name = if ran == isa {
+            name.to_string()
+        } else {
+            format!("{name}, which this CPU lacks: ran {ran:?}")
+        };
         let m = median(cyc);
         println!(
             "cycle, the flat loop ({name}): {:.0} ns a group ({:.2} of the paged fast loop, {:.2} of liblz4); hot {:.0} ({:.2} of the paged)",
