@@ -196,8 +196,8 @@ request at the end, into main, is still Bright's to open and merge.
 
 ## After phase 1
 
-- Phase 2: split `src/db.rs` (the renames file read by
-  `scripts/cost-diff.py` lands first, `release/baseline.md` 7.15).
+- Phase 2, the split of `src/db.rs`, is after the tag by Bright's word of
+  2026-11-29 and on the roadmap; nothing of it is owed before the tag.
 - Phase 3's mediums (`release/findings/hostile-input.md`, `unsafe.md`):
   mid-log WAL damage read as a torn tail; a valid segment refused under
   `inline_max` 0; the shared table's sequence lock copying with plain
@@ -245,24 +245,23 @@ listed after.
   contents, not its files' names or sizes.
 - **The tag is `v0.1.0`**, on main after the one pull request; nothing is
   published to crates.io yet; `README.md` goes on saying a prototype.
-- **Open with Bright:** a page's header raised after each sync or laid once
-  a page. The wal-format session paired both in the engine
-  (`release/findings/wal-pages.md` on its branch, "The two designs paired,
-  in the engine"): neither moves a cell past the control's lean in two
-  sittings; raised, damage reads as a tear in the last commit alone (345 of
-  38,783 bytes against 3,656). Put to Bright on 2026-11-29 with the raised
-  header recommended; the session builds its landing on it meanwhile.
-  Asked what the raise costs, most writes landing in one page, and
-  answered from the engine at the session's `949d94bd`: one 16-byte write
-  a sync and nothing else (`strace`), 174.9 instructions a commit in
-  `Wal::raise` (callgrind), 1.2 to 1.5 us of CPU for the write here
+- **A page's header is raised after each sync** (Bright, 2026-11-29, "Try
+  R"), not laid once a page. The wal-format session paired both in the
+  engine (`release/findings/wal-pages.md` on its branch, "The two designs
+  paired, in the engine"): neither moves a cell past the control's lean in
+  two sittings; raised, damage reads as a tear in the last commit alone
+  (345 of 38,783 bytes against 3,656). Its cost, counted in the engine at
+  the session's `949d94bd`: one 16-byte write a sync and nothing else
+  (`strace`), 174.9 instructions a commit in `Wal::raise` (callgrind), 1.2
+  to 1.5 us of CPU for the write here
   (`release/findings/wal-pages/raise.rs`) on a durable commit of about
-  300 us, no pairing resolving it. The session is to price the raise
-  riding the commit's own write, which takes the second write away.
-- **To put to Bright next:** whether `src/db.rs` is split before the tag
-  (phase 2) or first after it. Every gate that reads names moves with it
-  (`cost` by function, the wall by file), and two sessions still land on
-  the file.
+  300 us, no pairing resolving it. The session lands it, and prices the
+  raise riding the commit's own write, which takes the second write away.
+- **`src/db.rs` is split after the tag, not before it** (Bright,
+  2026-11-29): phase 2 is off the list before the tag and on the roadmap
+  (`ROADMAP.md`, low, "`src/db.rs` in modules"), to go with the store in
+  one file. Every gate that reads names moves with a split (`cost` by
+  function, the wall by file), and two sessions still land on the file.
 
 Before the tag, from these: the form builder that shares nothing (the
 cipher-looks session); the pages' headers (the wal-format session). Done:
