@@ -1172,14 +1172,15 @@ fn a_conditional_write_answers_the_failure_its_read_met() {
     });
 }
 
+/// A write of key `i` on what the store reads of it, through the writer or
+/// a handle: whether it was made as on the key's value, and what it said.
+type WriteOnARead = dyn Fn(&mut Db, &supdb::Reader, u32) -> std::io::Result<(bool, String)>;
+
 /// `write` made of every key of a store under a cipher, its live table
 /// shared, a byte changed at each of many places in each envelope: each
 /// call answers the failure a file of the store met or `true` with what
 /// it has to say, and one at least of the changed bytes is met by a call.
-fn a_write_on_a_read_answers_the_failure_its_read_met(
-    tag: &str,
-    write: &dyn Fn(&mut Db, &supdb::Reader, u32) -> std::io::Result<(bool, String)>,
-) {
+fn a_write_on_a_read_answers_the_failure_its_read_met(tag: &str, write: &WriteOnARead) {
     let n = 700u32;
     let opts = || Options {
         sync: supdb::SyncPolicy::Explicit,
