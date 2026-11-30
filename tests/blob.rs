@@ -455,6 +455,84 @@ fn build_bare(path: &Path) -> Vec<(Vec<u8>, Vec<Vec<u8>>)> {
     want
 }
 
+/// A source that answers only the ranges it was told a read would touch
+/// (`Planned::allow`), as the browser's host does once a plan is fetched:
+/// anything outside them is refused.
+struct Planned {
+    bytes: Vec<u8>,
+    allowed: std::sync::Mutex<Option<Vec<(u64, u64)>>>,
+}
+
+impl Planned {
+    fn allow(&self, ranges: Option<Vec<(u64, u64)>>) {
+        *self.allowed.lock().unwrap() = ranges;
+    }
+}
+
+impl Bytes for Planned {
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+    fn read_at(&self, off: u64, dst: &mut [u8]) -> std::io::Result<()> {
+        let end = off + dst.len() as u64;
+        let planned = match &*self.allowed.lock().unwrap() {
+            None => true,
+            Some(r) => dst.is_empty() || r.iter().any(|&(a, n)| a <= off && end <= a + n),
+        };
+        if end > self.len() || !planned {
+            return Err(std::io::Error::other(format!(
+                "a read of {} bytes at {off} that no plan named",
+                dst.len()
+            )));
+        }
+        dst.copy_from_slice(&self.bytes[off as usize..end as usize]);
+        Ok(())
+    }
+}
+
+/// A plan names what the read after it touches, for a key with no value as
+/// for any other: with nothing inline, such a key's run of no bytes lies in
+/// a block the keys beside it wrote into, and a host that serves what was
+/// planned and nothing else answers its read.
+#[test]
+fn a_read_of_a_key_with_no_value_touches_what_its_plan_names() {
+    let path = scratch("bare-planned");
+    let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).expect("create");
+    w.set_inline_max(0);
+    for k in 0..64u32 {
+        let key = format!("term={k:08}").into_bytes();
+        w.begin(&key).expect("begin");
+        if k % 3 != 0 {
+            w.value(format!("{k:04}").as_bytes());
+        }
+        w.end_with(k % 3 == 0).expect("end");
+    }
+    w.finish(1).expect("finish");
+    let src = Planned {
+        bytes: std::fs::read(&path).unwrap(),
+        allowed: std::sync::Mutex::new(None),
+    };
+    let blob = Blob::open(src).expect("open");
+    let mut in_a_block = 0;
+    for k in 0..64u32 {
+        let key = format!("term={k:08}").into_bytes();
+        blob.source().allow(None);
+        let plan = blob.ranges_for(&key).unwrap();
+        blob.source().allow(Some(plan.clone()));
+        let mut got = 0usize;
+        let n = blob
+            .read_all(&key, |_| got += 1)
+            .unwrap_or_else(|e| panic!("key {k}, planned {plan:?}: {e}"));
+        let held = usize::from(k % 3 != 0);
+        assert_eq!((n, got), (held as u64, held), "key {k}");
+        in_a_block += usize::from(k % 3 == 0 && k > 0);
+    }
+    assert!(
+        in_a_block > 0,
+        "the premise: keys with no value beside keys that wrote a block"
+    );
+}
+
 /// What a segment's reader counts, through one source: a scan from a key
 /// (`Blob::scan`, `scan_counts`, `scan_counts_fixed`) hands over and counts
 /// only the keys that hold a value, from every key and between them at
@@ -518,9 +596,9 @@ fn counts_keys_with_a_value<B: Bytes>(
             );
         }
     }
-    // A point read of a key with no value hands nothing and reads nothing,
-    // its record's run of no bytes in a block it named and never wrote
-    // into, and its plan names nothing to fetch.
+    // A point read of a key with no value hands nothing. What it touches
+    // is what its plan names, a block the keys beside it wrote among it
+    // (`a_read_of_a_key_with_no_value_touches_what_its_plan_names`).
     for k in (0..64u32).step_by(3) {
         let key = format!("term={k:08}").into_bytes();
         let mut got = 0usize;
@@ -533,10 +611,6 @@ fn counts_keys_with_a_value<B: Bytes>(
             (got, blob.count(&key).unwrap()),
             (0, 0),
             "{what}: count of {k}"
-        );
-        assert!(
-            blob.ranges_for(&key).unwrap().is_empty(),
-            "{what}: plan of {k}"
         );
     }
     // By the rank: every record counted, a bare one among them handing

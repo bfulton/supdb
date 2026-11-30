@@ -2068,9 +2068,12 @@ impl<B: Bytes> Blob<B> {
     fn plan_exts(&self, exts: &[Ext], out: &mut Vec<(u64, u64)>) -> Result<()> {
         for e in exts {
             // An inline run is in the index, which is resident after open:
-            // it costs the plan nothing and fetches nothing; nor does a run
-            // of no bytes, which a read hands out nothing of.
-            if e.is_inline() || e.len == 0 {
+            // it costs the plan nothing and fetches nothing. A run of no
+            // bytes is planned as the read makes it (`with_extent`): the
+            // chunk or the block its offset lies in, where a key beside it
+            // wrote one, and nothing where it names a block never written
+            // (`no_block`), whose span is empty and falls out of the plan.
+            if e.is_inline() {
                 continue;
             }
             let loc = self.loc_of(e.block)?;
