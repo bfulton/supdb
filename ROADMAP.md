@@ -385,6 +385,21 @@ a tenth behind its comparator or behind a shape the engine already reaches.
 
 ## Low priority
 
+- [ ] **`src/db.rs` in modules.** The engine is one file of sixty-six
+  thousand lines, five thousand of them its unit tests. A split changes
+  nothing a store does and was put after the first tag (the owner,
+  2026-11-29), to go with the store in one file, which reshapes the log
+  and the door's side of it anyway. What moves with it: `cost` compares by
+  a function's name, and eighty-six lines of `scripts/cost-hot.txt` name an
+  item of `supdb::db`, so a file of renames read by `scripts/cost-diff.py`,
+  with a red input of its own, lands before anything moves; the wall's list
+  is kept by file, and its two hundred and thirty-two rows for `src/db.rs`
+  follow their code; `scripts/cost-red.sh` and the checks of
+  `tests/source.rs` that read the file by name follow it in the same
+  commit. Done when no file of the engine holds more than one of its parts
+  (the log, the tables, the segment writer, the reader, the writer, the
+  segment work), `cost` reads green by the renames with no count moved, and
+  the gate passes.
 - [ ] **A read under a cipher that cannot answer without its check.** A
   chunk that fails its tag is remembered by the store's cache, and a read
   asks the cache as it ends (`Pager::check`) and answers the failure in
