@@ -186,7 +186,8 @@ for g in $groups; do
       # The differential fuzz with handles that write, every seed's log
       # held with no frames: the live table goes to the shared one and
       # back many times a seed, the block cache on in every seed, and a
-      # range that reached no flip fails.
+      # range that reached no flip, or no close of a table by its scans,
+      # fails.
       ZFUZZ_SHARE=all ZFUZZ_CACHE=all ZFUZZ_FROM=0 ZFUZZ_TO=24 \
         cargo test --profile checked --test fuzz fuzz_range -- --exact
       ;;

@@ -60,11 +60,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   thousand keys reads 0.85x of FASTER and the full rewrite at a hundred
   thousand 0.96x in the quick row at `33bc663`. Done when both read level
   or ahead in both orders.
-- [ ] **A shared table left when its handles stop writing.** It is left
-  only at the writer's own commit or seal, so a store whose handles stop
-  writing scans by merging until the writer commits. Done when such a
-  store scans at the block cache's rate with no commit. Design:
-  `docs/engine.md`, "A live table that follows who writes it".
 - [ ] **The buffered arm against LMDB without sync.** The quick row at
   `33bc663` reads its scan pass at 0.93x to 0.96x, its scrambled E at
   0.89x and the pass after a full rewrite at 0.88x at three hundred

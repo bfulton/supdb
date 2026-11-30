@@ -6375,6 +6375,11 @@ impl Engine for Supdb {
             ),
             // The bytes of those tables made whole at their install.
             ("share_populated", db.share_populated() as f64),
+            // The live tables scans closed with no handle writing, and
+            // settled, the store's cache back with no commit
+            // (`Reader::share_idle_counts`).
+            ("share_closed", db.share_idle_counts()[0] as f64),
+            ("share_settled", db.share_idle_counts()[1] as f64),
             // What the forms' upkeep did: see `Db::forms_events`.
             ("blk_by_upkeep", ev[0] as f64),
             ("table_drops", ev[1] as f64),
