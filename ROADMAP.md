@@ -8,30 +8,61 @@ a tenth behind its comparator or behind a shape the engine already reaches.
 
 ## High priority
 
-- [ ] **The store in one file.** The first work after the first tag, which
-  ships the directory of files (the owner, 2026-11-29). Segments, ordered
-  indexes and form files can be extents of one data file
-  (`Options::one_file`, off), in the clear and under a cipher. Left: the
-  log, the manifest's slots and an ordered run in the file; a full-copy
-  checkpoint; mechanical mutants over
-  `src/db/onefile.rs`; and what leans explained, among it the three-thread
-  read pass under 1 GiB at 0.94x and the pass after the full rewrite under a
-  cipher at 0.32-0.43x. With nothing of the store left beside it, the
-  directory goes: a store is made at the path of a file the caller names,
-  where today the data file is `store.one` in a directory. The file's table
-  then names an extent by its kind and its number, where today it carries
-  the name the extent had as a file, prefix and extension, which is how the
-  engine tells a segment from an index; and a refusal names the file and a
-  place in it, with no name to show, which takes the label a store under a
-  cipher shows today (`vault::shown`) out with it. The log's files become
-  runs of the file, with no header of a file's own to say whether a gap
-  before one is a tail lost or damage (the chained and loose kinds): the
-  headers of the log's pages say it, if the page headers' design finds
-  that they say all the kinds do, and under a cipher the kind's rewrap goes
-  with the kinds. Open: the file's extension, `.sup` or one of its own, and
-  with it what a segment published on its own is called. Done when the
-  default is set where the suite reads it better and the gate passes, or
-  the layout is refuted. Design: `scratch/onefile/design.md` at `5b81772`.
+- [ ] **A form builder under a cipher out of the foreground's cores.** The
+  first work after the first tag (the owner, 2026-11-29), which ships the
+  builder as it is here. Under a cipher the form builder runs in the normal
+  scheduling class: it holds the cache from its first read to its last, and a
+  thread of the idle class, which runs only when nothing else wants its core,
+  held the evictor while the cache filled to several times its budget. A hold
+  scoped to the builder's files did not cure it: whatever state the starved
+  builder shares with the evictor waits on it in turn, a chunk it left
+  mid-fill first. Beside the builds, `supdb-cipher`'s scan after the
+  ten-percent burst, ycsb-D and ycsb-E lean slower for it
+  (`release/findings/cipher-bound.md`). Wanted (the owner, 2026-11-29):
+  nothing the evictor or a read waits on is held by a thread of the idle
+  class. First, a builder that shares nothing: it reads its segment beside the
+  cache, into a buffer of its own, as a merge reads its inputs, and stays in
+  the idle class with no hold, no fill and no lock of the pager's; what it
+  decrypts that the cache also holds is the idle class's time. Its output's
+  path, which the cache counts, is to be read for a wait as well. Failing
+  that, whoever waits does the work itself, or raises the builder's class for
+  as long as it waits. Done when those three cells pair at or above
+  `1701c3f`'s under a cipher in two sittings, with the compact form's cache
+  test in `tests/cipher.rs` green beside four busy loops and the idle-class
+  check on a hold in place. Where it shares the cache today (the cipher-looks
+  session, 2026-11-29): the builder reads its segment through the cache under
+  a `pager::Hold` from `vault::hold` to the end of its pages' writes
+  (`zfile::build_file`, `SegSrc::Kept`), resting the hold at each page; a
+  merge's stream read (`vault::stream`) still takes a hold for its rests, so
+  the builder needs a reader that decrypts into a buffer of its own under no
+  hold, or a hold the evictor never waits on. Its output touches the cache as
+  well: the temp file is a memory file the cache counts, and the read-back of
+  the stride file maps it through the cache under the build's hold, so the
+  read-back needs the same buffer; the envelope's write after it is a wait on
+  the device, not on the cache.
+- [ ] **The store in one file.** After the first tag, which ships the
+  directory of files, and behind the item above (the owner, 2026-11-29).
+  Segments, ordered indexes and form files can be extents of one data file
+  (`Options::one_file`, off), in the clear and under a cipher. Left: the log,
+  the manifest's slots and an ordered run in the file; a full-copy checkpoint;
+  mechanical mutants over `src/db/onefile.rs`; and what leans explained, among
+  it the three-thread read pass under 1 GiB at 0.94x and the pass after the
+  full rewrite under a cipher at 0.32-0.43x. With nothing of the store left
+  beside it, the directory goes: a store is made at the path of a file the
+  caller names, where today the data file is `store.one` in a directory. The
+  file's table then names an extent by its kind and its number, where today it
+  carries the name the extent had as a file, prefix and extension, which is
+  how the engine tells a segment from an index; and a refusal names the file
+  and a place in it, with no name to show, which takes the label a store under
+  a cipher shows today (`vault::shown`) out with it. The log's files become
+  runs of the file, with no header of a file's own to say whether a gap before
+  one is a tail lost or damage (the chained and loose kinds): the headers of
+  the log's pages say it, if the page headers' design finds that they say all
+  the kinds do, and under a cipher the kind's rewrap goes with the kinds.
+  Open: the file's extension, `.sup` or one of its own, and with it what a
+  segment published on its own is called. Done when the default is set where
+  the suite reads it better and the gate passes, or the layout is refuted.
+  Design: `scratch/onefile/design.md` at `5b81772`.
 - [ ] **The forms stood down through point operations.** Under the held log
   the point mixes on one thread trail FASTER (A, B, F and the scrambled
   mixes, in the quick row at `33bc663`), because the scans' forms are kept
@@ -215,26 +246,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   platform with no such generation is told. Done when neither two opens nor
   two such copies can share a nonce to any harm, a test resumes one state
   twice, and no cell under a cipher reads slower for it.
-- [ ] **A form builder under a cipher out of the foreground's cores.** Under
-  a cipher the form builder runs in the normal scheduling class: it holds the
-  cache from its first read to its last, and a thread of the idle class,
-  which runs only when nothing else wants its core, held the evictor while
-  the cache filled to several times its budget. A hold scoped to the
-  builder's files did not cure it: whatever state the starved builder shares
-  with the evictor waits on it in turn, a chunk it left mid-fill first.
-  Beside the builds, `supdb-cipher`'s scan after the ten-percent burst,
-  ycsb-D and ycsb-E lean slower for it (`release/findings/cipher-bound.md`).
-  Wanted (the owner, 2026-11-29): nothing the evictor or a read waits on is
-  held by a thread of the idle class. First, a builder that shares nothing:
-  it reads its segment beside the cache, into a buffer of its own, as a merge
-  reads its inputs, and stays in the idle class with no hold, no fill and no
-  lock of the pager's; what it decrypts that the cache also holds is the idle
-  class's time. Its output's path, which the cache counts, is to be read for
-  a wait as well. Failing that, whoever waits does the work itself, or raises
-  the builder's class for as long as it waits. Done when those three cells
-  pair at or above `1701c3f`'s under a cipher in two sittings, with the
-  compact form's cache test in `tests/cipher.rs` green beside four busy loops
-  and the idle-class check on a hold in place.
 - [ ] **The page layer.** The cipher runs through the engine as an envelope
   a file, a memory file while it is written and a sealed record in the log,
   so a run's double write, an envelope written after its segment, a form
@@ -248,7 +259,7 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   is encrypted and written once finished, since the envelope's check binds
   the file's length; a plain one reaches the device as it is built. Wanted:
   a second layout for a store's own files, the published `crypt` envelope
-  staying version 1, whose chunks do not bind the length and whose last
+  staying as it is, whose chunks do not bind the length and whose last
   chunk says it is last. Done when files the cache has no room for are
   written with no memory file, priced on the pass after the full rewrite
   against `rocksdb-tuned-enc`, 0.55-0.82x at five million keys under 640 MiB
@@ -320,11 +331,44 @@ a tenth behind its comparator or behind a shape the engine already reaches.
 
 ## Low priority
 
+- [ ] **`src/db.rs` in modules.** The engine is one file of sixty-six
+  thousand lines, five thousand of them its unit tests. A split changes
+  nothing a store does and was put after the first tag (the owner,
+  2026-11-29), to go with the store in one file, which reshapes the log
+  and the door's side of it anyway. What moves with it: `cost` compares by
+  a function's name, and eighty-six lines of `scripts/cost-hot.txt` name an
+  item of `supdb::db`, so a file of renames read by `scripts/cost-diff.py`,
+  with a red input of its own, lands before anything moves; the wall's list
+  is kept by file, and its two hundred and thirty-two rows for `src/db.rs`
+  follow their code; `scripts/cost-red.sh` and the checks of
+  `tests/source.rs` that read the file by name follow it in the same
+  commit. Done when no file of the engine holds more than one of its parts
+  (the log, the tables, the segment writer, the reader, the writer, the
+  segment work), `cost` reads green by the renames with no count moved, and
+  the gate passes.
+- [ ] **A form file built before its segment has an envelope.** Under a cipher
+  a form file's envelope is written beside its segment's
+  (`Vault::persist_form`), and a build whose segment has none yet is answered
+  `false`, which the build does not read (`zfile::name_built`): the form file
+  stays a memory file, counted by the cache and nothing it can give back,
+  until the store closes. A segment renamed under its build is found since
+  `Vault::standing_disk`; a seal's partition read before its persist would
+  still meet this. Never observed, and not tested. Done when a test holds a
+  segment's persist past its form file's build and the form file has its
+  envelope once the segment has, or the build acts on the refusal.
+- [ ] **The ordered indexes' tops read again before a publish, priced under a
+  cipher.** `Maint::tops_before_publish` reads each ordered index's top five
+  to ten times between two passes of the cache's evictor, heating units the
+  evictor then cools on its first visit and marks on its second. It was the
+  cause of none of the cipher's flakes, and its price has not been measured.
+  Done when a count under `supdb-cipher` says what the re-reads cost a
+  landing, and they are kept, made once, or taken out by that count.
 - [ ] **A read under a cipher that cannot answer without its check.** A
   chunk that fails its tag is remembered by the store's cache, and a read
   asks the cache as it ends (`Pager::check`) and answers the failure in
-  place of what it read. Each read path asks because it was written to.
-  Wanted (the owner, 2026-11-29): the asking made by the type a read
+  place of what it read. Each read path asks because it was written to,
+  which the source's text is held to meanwhile (`tests/source.rs`,
+  `read_ends_check`). Wanted (the owner, 2026-11-29): the asking made by the type a read
   answers through, so that a path which does not ask does not compile.
   Done when no read path names the check itself, and `cost` reads no
   instruction more a read.

@@ -7949,10 +7949,9 @@ fn name_built(
     ) {
         let skip = || plan.drop_skipped();
         let cold: Option<&dyn Fn() -> bool> = plan.drop_output.then_some(&skip);
-        let d = super::vault::persist_form(dir, seg, &|n| same_zpg(n, seg), form, plan.sync, cold)
-            .inspect_err(|_| {
-                let _ = super::vault::remove_file(out);
-            })?;
+        let d = super::vault::persist_form(dir, seg, form, plan.sync, cold).inspect_err(|_| {
+            let _ = super::vault::remove_file(out);
+        })?;
         b.drops.add(d.asks, d.left);
     }
     if plan.sync {

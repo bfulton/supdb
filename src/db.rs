@@ -26624,11 +26624,22 @@ impl Reader {
         vals.clear();
         ends.clear();
         self.read_begin();
-        self.read_below(st, key, hint.0, hint.1, |v| {
+        let read = self.read_below(st, key, hint.0, hint.1, |v| {
             vals.extend_from_slice(v);
             ends.push(vals.len());
-        })?;
-        Ok(())
+        });
+        // The read ends here, its answer in hand, and the write on its
+        // condition comes after it: in a store under a cipher the answer
+        // is the failure a file of the store met while it was read
+        // (`end_slow`), at any depth, and nothing is written, or refused,
+        // on the word of a key whose values did not read. Behind the
+        // handle's byte, which a store in the clear has zero in.
+        let read = if self.attn & ATTN_PAGED != 0 {
+            self.end_slow(read)
+        } else {
+            read
+        };
+        read.map(|_| ())
     }
 
     /// A conditional write's insert of a key the table lacked, at the slot
@@ -64841,6 +64852,12 @@ mod snap_arena {
 mod cipher_looks {
     use super::*;
 
+    /// The writes in the live log the writer has not filed into its forms.
+    fn writer_unfiled(db: &Db) -> usize {
+        let _op = db.op();
+        db.r.log_end().saturating_sub(db.r.fs().log_seen.get())
+    }
+
     /// The forms' word for "nobody has asked for them to be given up" is
     /// the cipher's own in a store under one, and the looks of the
     /// writer's fills are rests there: at the store's making, and again
@@ -65393,9 +65410,25 @@ mod cipher_looks {
                 db.append(&key(i), &val(i, 1));
                 if c % 100 == 99 {
                     db.commit().unwrap();
+                    // The builder the first commit starts, joined: as in
+                    // `a_reads_rest_waits_for_a_cache_another_reader_holds`.
+                    if c == 99 {
+                        db.settle().unwrap();
+                    }
                 }
             }
             db.commit().unwrap();
+            // The premise: the backlog is the scan's to settle, every write
+            // of it but the two commits' that file theirs, where the scan is
+            // the writer's; a handle's forms are filed by its own reads.
+            if !through_handle {
+                let written = (0..n).step_by(step as usize).count();
+                let unfiled = writer_unfiled(&db);
+                assert!(
+                    unfiled + 200 >= written,
+                    "{unfiled} of the backlog's {written} writes left for the scan to settle"
+                );
+            }
             let pager = db.shared.pager.clone().expect("a store under a cipher");
             let t = std::time::Instant::now();
             while pager.held() > pager.budget() {
@@ -65522,9 +65555,26 @@ mod cipher_looks {
             db.append(&key(i), &val(i, 1));
             if c % 100 == 99 {
                 db.commit().unwrap();
+                // The first commit after a scan files its batch and starts
+                // the writer's builder ahead over the state it leaves
+                // (`Reader::fill_forms`), and the commit after the builder
+                // posts files every write before it. Joined here, its post
+                // falls at the next commit, and the rest of the backlog is
+                // the scan's.
+                if c == 99 {
+                    db.settle().unwrap();
+                }
             }
         }
         db.commit().unwrap();
+        // The premise: the backlog is the scan's to settle, every write of
+        // it but the two commits' that file theirs.
+        let written = (0..n).step_by(60).count();
+        let unfiled = writer_unfiled(&db);
+        assert!(
+            unfiled + 200 >= written,
+            "{unfiled} of the backlog's {written} writes left for the scan to settle"
+        );
         let pager = db.shared.pager.clone().expect("a store under a cipher");
         let first = key(n - 1);
         std::thread::scope(|s| {
@@ -65719,9 +65769,10 @@ mod threading {
             pool: None,
         });
         let stop = AtomicBool::new(false);
+        // The reader's reads, counted where the writer sees them.
+        let reads = std::sync::atomic::AtomicU64::new(0);
         std::thread::scope(|s| {
             let reader = s.spawn(|| {
-                let mut reads = 0u64;
                 let mut last = 0usize;
                 while !stop.load(Relaxed) {
                     let (log, len, wm) = mem.committed_at();
@@ -65732,13 +65783,36 @@ mod threading {
                     );
                     assert!(log >= last, "the commit went backwards");
                     last = log;
-                    reads += 1;
+                    reads.fetch_add(1, Relaxed);
                 }
-                reads
             });
-            fill(&mem, Box::new(|_| {}));
+            // The writer commits beside a reader that is reading: it waits
+            // for the reader's first read before its first commit, and for
+            // one read more at every sixty-fourth after. A reader whose
+            // thread had not started when the writer was done read nothing
+            // beside it, and the test held nothing. The wait ends where the
+            // reader has, by a failure of its own, which the join answers.
+            let mut seen = 0u64;
+            let another = |seen: &mut u64| {
+                while reads.load(Relaxed) == *seen && !reader.is_finished() {
+                    std::thread::yield_now();
+                }
+                *seen = reads.load(Relaxed);
+            };
+            another(&mut seen);
+            let mut commits = 0u64;
+            fill(
+                &mem,
+                Box::new(|_| {
+                    commits += 1;
+                    if commits.is_multiple_of(64) {
+                        another(&mut seen);
+                    }
+                }),
+            );
             stop.store(true, Relaxed);
-            let reads = reader.join().unwrap();
+            reader.join().unwrap();
+            let reads = reads.load(Relaxed);
             assert!(reads > 1000, "the reader read beside the writer: {reads}");
         });
     }
