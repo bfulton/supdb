@@ -166,3 +166,18 @@ and copied here under `measure/rows/` at the same relative path.
   `measure/logs/ooc-1280-num-cut.out`.
 - `/home/user/base` and `/home/user/m87` survived the restart; the binary's
   stamp still reads `87b88c05`, clean.
+
+## 5. C0's binaries on this container
+
+- On the coordinator's word (the fix of the recovery open is an engine
+  commit, so the list starts again at it; C0's rows are wanted on this host
+  for the cells with no same-class C0 row, which on the 2.80GHz class is
+  every cell).
+- Detached worktree of `b3a043dc` at `/home/user/c0`, clean;
+  `sh scripts/deps.sh`: `all deps ready: rust node libclang faster` (PIN = COMMIT = 332ea7da).
+- `cargo build --release --bin bench` (cargo reported 9m 42s): stamp
+  `b3a043dcad52f64b69af6590cafbeb94beb55d98`, no `-dirty`.
+- `cargo build --release --no-default-features --features enc --target-dir target-enc --bin bench`
+  (in two calls, the first stopped by this session's own ten-minute limit
+  at the last crate): stamp `b3a043dc…`, clean.
+- Both built with no run in flight, 2026-11-30T18:44Z to 19:04Z.
