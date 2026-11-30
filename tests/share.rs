@@ -2253,6 +2253,11 @@ fn a_shared_tables_seal_lays_the_record_at_a_times_bytes() {
             seal_lays_runs: lays,
             // Every seal builds the copy the lay reads.
             seal_snapshot_far: true,
+            // No merge but the ones the seals' landings plan, which the
+            // hold below keeps from their start: the segment work's idle
+            // plan could start one before the hold is set, and its output
+            // would land among the files compared.
+            merge_plan_idle: false,
             ..common::files(options())
         };
         let mut db = Db::create(&d, o).unwrap();
@@ -2266,6 +2271,14 @@ fn a_shared_tables_seal_lays_the_record_at_a_times_bytes() {
         db.flush().unwrap();
         db.settle().unwrap();
         let before = db.seal_waits().seal_laid;
+        // The load's own files are the drain's, whose shape is the threads'
+        // timing beside the load: only what the shared tables' seals write
+        // is compared.
+        let merges = db.seal_waits().merges;
+        let loaded: std::collections::BTreeSet<String> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_str().unwrap().to_string())
+            .collect();
         // No merge reads a piece until the files are read: a shared
         // table's piece is merged once it lands, and a merge's output is
         // the threads' timing as much as the seals' (`hold_merge_start`).
@@ -2315,14 +2328,36 @@ fn a_shared_tables_seal_lays_the_record_at_a_times_bytes() {
         assert!(!db.live_shared(), "lays {lays}: the write sealed the table");
         landed(&mut db);
         laid.push((before, frozen, db.seal_waits().seal_laid));
+        assert_eq!(
+            db.seal_waits().merges,
+            merges,
+            "lays {lays}: a merge landed among the pieces compared"
+        );
         let mut m = BTreeMap::new();
         for e in std::fs::read_dir(&d).unwrap() {
             let p = e.unwrap().path();
             let name = p.file_name().unwrap().to_str().unwrap().to_string();
-            if name.ends_with(".sup") || name.ends_with(".oidx") {
-                m.insert(name, std::fs::read(&p).unwrap());
+            if (name.ends_with(".sup") || name.ends_with(".oidx")) && !loaded.contains(&name) {
+                let mut bytes = std::fs::read(&p).unwrap();
+                // A piece's two superblock slots, 512 bytes apart, each
+                // carry the second its writer wrote it at (field 2, bytes
+                // 16..24) and the checksum over the fields (bytes
+                // 136..144): two stores' seals a second apart differ
+                // there and nowhere else, so both are blanked and every
+                // other byte compared.
+                if name.ends_with(".sup") {
+                    for slot in [0usize, 512] {
+                        for r in [slot + 16..slot + 24, slot + 136..slot + 144] {
+                            if let Some(b) = bytes.get_mut(r) {
+                                b.fill(0);
+                            }
+                        }
+                    }
+                }
+                m.insert(name, bytes);
             }
         }
+        assert!(!m.is_empty(), "lays {lays}: the seals wrote no piece");
         files.push(m);
         db.hold_merge_start(false);
         db.settle().unwrap();

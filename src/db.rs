@@ -15378,12 +15378,6 @@ struct Slot {
     /// by the accessors, which sum the slots.
     scans: AtomicU64,
     blockpath: AtomicU64,
-    /// The writes the handles that held this slot have asked of a shared
-    /// live table, refused ones and a claim (`Db::writer`) among them:
-    /// written by the handle that holds it alone, a plain load and store
-    /// on this line, and summed under the writers' list's lock where the
-    /// store asks whether a handle has written (`Shared::handle_writes`).
-    shared_writes: AtomicU64,
     /// Reads and scans this handle made over a store with pieces and no
     /// partition (`Options::adaptive_shape`).
     unshaped: AtomicU64,
@@ -15515,7 +15509,6 @@ impl Slot {
             page: AtomicU64::new(0),
             scans: AtomicU64::new(0),
             blockpath: AtomicU64::new(0),
-            shared_writes: AtomicU64::new(0),
             unshaped: AtomicU64::new(0),
             takes: AtomicU64::new(0),
             tried: AtomicU64::new(0),
@@ -15577,24 +15570,25 @@ impl Slot {
     }
 }
 
-// Five lines: the nine words that were here, the second form's thirteen
+// Four lines: the nine words that were here, the second form's thirteen
 // counters and the census's seventeen sums, thirty-nine words, were a
 // 384-byte slot since the census, the cursor's two counts (`zviews`,
 // `zaheads`) took it past forty-eight words into a fourth line, and the
 // count of a sparse stride walk's keys stepped by the field
 // (`zstride.direct`), the word after the cursor's steps (`zsteps`) filled
 // the fourth, took it into a fifth, and the look at a partition's heads'
-// residency gone (`zheadlooks`) took it back to four; the count of the
-// writes a handle asks of a shared table (`shared_writes`), which the store
-// sums to tell a handle that writes from one alive and idle, took it into a
-// fifth. What the layout is for is that no
+// residency gone (`zheadlooks`) took it back to four. The count of the
+// writes a handle asks of a shared table is beside the slots, not in them
+// (`Shared::write_counts`): in a fifth line it made every slot's address a
+// multiply where it is a shift, an instruction at every pin and unpin of
+// every read. What the layout is for is that no
 // other thread writes a slot's lines, which the lines a handle owns keep
 // as one did; the first line's sixteen words were full at the seventh
 // second-form counter, the second's at the census's third sum, the
 // third's at the cursor's first count, the fourth's at its steps. The
 // size is pinned so that a counter added moves it here and not in a
 // threaded cell.
-const _: () = assert!(std::mem::align_of::<Slot>() >= 128 && std::mem::size_of::<Slot>() == 640);
+const _: () = assert!(std::mem::align_of::<Slot>() >= 128 && std::mem::size_of::<Slot>() == 512);
 
 const READER_SLOTS: usize = 256;
 
@@ -23669,6 +23663,15 @@ impl Drop for State {
 #[repr(align(128))]
 struct ZGate(std::sync::atomic::AtomicU8);
 
+/// The writes the handles that held one reader slot have asked of a shared
+/// live table, refused ones and a claim (`Db::writer`) among them
+/// (`Shared::write_counts`): written by the handle that holds the slot
+/// alone, a plain load and store, on a line of its own, and summed under
+/// the writers' list's lock where the store asks whether a handle has
+/// written (`Shared::handle_writes`).
+#[repr(align(128))]
+struct WriteCount(AtomicU64);
+
 impl ZGate {
     fn new(zpages: ZPages) -> ZGate {
         ZGate(std::sync::atomic::AtomicU8::new(match zpages {
@@ -23990,6 +23993,9 @@ struct Shared {
     /// The reader slots of the handles that have written a shared table,
     /// which a freeze waits out (`Db::close_shared`).
     writer_slots: std::sync::Mutex<Vec<usize>>,
+    /// Each reader slot's count of the shared writes its handles asked,
+    /// by the slot's index (`WriteCount`).
+    write_counts: Box<[WriteCount]>,
     /// The writes of the handles that have left `writer_slots`, added
     /// under its lock as each leaves, so that what `handle_writes` sums
     /// never goes down.
@@ -25016,11 +25022,7 @@ impl Shared {
         let w = self.writer_slots.lock().unwrap_or_else(|e| e.into_inner());
         let listed: u64 = w
             .iter()
-            .map(|&s| {
-                self.readers.slots[s]
-                    .shared_writes
-                    .load(AtomicOrdering::Acquire)
-            })
+            .map(|&s| self.write_counts[s].0.load(AtomicOrdering::Acquire))
             .sum();
         (
             self.writes_departed
@@ -26470,8 +26472,8 @@ impl Drop for Reader {
                     .writer_slots
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                let mine = self.shared.readers.slots[slot]
-                    .shared_writes
+                let mine = self.shared.write_counts[slot]
+                    .0
                     .load(AtomicOrdering::Relaxed);
                 self.shared
                     .writes_departed
@@ -27028,7 +27030,7 @@ impl Reader {
                 "a handle holding a snapshot does not write: a freeze would wait for it",
             ));
         }
-        let writes = &self.shared.readers.slots[slot].shared_writes;
+        let writes = &self.shared.write_counts[slot].0;
         if !self.wrote_shared.replace(true) {
             let mut w = self
                 .shared
@@ -41248,6 +41250,9 @@ impl Db {
             live_handles: AtomicUsize::new(0),
             shared_cap: AtomicUsize::new(opts.shared_cap(opts.seal_bytes)),
             writer_slots: std::sync::Mutex::new(Vec::new()),
+            write_counts: (0..ENGINE_SLOTS + READER_SLOTS)
+                .map(|_| WriteCount(AtomicU64::new(0)))
+                .collect(),
             writes_departed: AtomicU64::new(0),
             writer_pin: AtomicUsize::new(usize::MAX),
             share_idle: Default::default(),
@@ -42648,6 +42653,9 @@ impl Db {
             live_handles: AtomicUsize::new(0),
             shared_cap: AtomicUsize::new(opts.shared_cap(opts.seal_bytes)),
             writer_slots: std::sync::Mutex::new(Vec::new()),
+            write_counts: (0..ENGINE_SLOTS + READER_SLOTS)
+                .map(|_| WriteCount(AtomicU64::new(0)))
+                .collect(),
             writes_departed: AtomicU64::new(0),
             writer_pin: AtomicUsize::new(usize::MAX),
             share_idle: Default::default(),
