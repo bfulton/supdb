@@ -69243,6 +69243,14 @@ mod one_file_marks {
         );
         p.release();
         wait("the merge's end", || !db.in_flight().1);
+        // The count falls where the segment work takes the merge up, before
+        // it has the thread's answer (`Maint::join_merge`): a commit between
+        // the two answered `Ok`, once in a gate, and every run with that
+        // join held there. What the commit below reads is the answer left
+        // for the writer.
+        wait("the merge's failure left for the writer", || {
+            !db.shared.maint_err.load(AtomicOrdering::Acquire).is_null()
+        });
         assert!(
             p.one.heard() > heard,
             "the merge's sync heard the table's failure"
