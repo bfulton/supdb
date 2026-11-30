@@ -444,3 +444,38 @@ In `tests/durable.rs`, at the prototype:
   without its check) refuse, and so does the recycle bug's (the spare's
   header read through an open that writes), at the premise that the
   recycled log kept the spare's pages.
+
+### The landing, on the raised header
+
+Built on R, the coordinator's recommendation to Bright, while his choice
+stands open: a change of mind is a revert. Both pricing switches are out,
+and the header begun with each page is no longer a mode: every log file a
+store begins is paged, and the header of the page a write begins in is
+raised after the write where what it names has moved (`Wal::raise`).
+
+- **A raised header torn.** The rewrite is sixteen bytes inside the page's
+  first sector, so a power cut leaves that sector as it was (the old
+  header, naming less, every commit below which was synced), as written
+  (the new one, naming the commits synced before the write), or as
+  neither (bytes that fail the header's check, which name nothing). The
+  cut matrix holds all three for the last written page of every file at
+  every cut (`TEAR_OLD_FIRST`, the first sector of the page's oldest
+  version over the rest of its newest, and `TEAR_HEADER_NOISE`, the
+  newest with its header's bytes changed), beside the tears at each
+  sector, and the open opens each with every acknowledged commit. Its
+  mutant, a raised header naming what the file was handed rather than
+  what a sync covered, refuses in all four runs.
+- **The open's run pre-pass.** Where runs of ordered ingest stand, the
+  open's walk takes each into a piece as it reaches it, before the replay
+  that holds the headers to the log's end; so the headers are held first
+  now by the same walk touching nothing (`Db::log_named_past_runs`), and a
+  refusal leaves the directory as found
+  (`damage_a_header_names_is_refused_before_a_run_standing_is_taken`;
+  with the check taken away the refused open has made the run's segment,
+  index, range and manifest slot and removed its file).
+- **The kinds stay** for the tag; their removal is the store in one
+  file's (`ROADMAP.md`, first item), with what it needs.
+- **An old-kind file** (a store from before the paged log) is read as it
+  was and appended to in its own layout; a spare of the old kind is cut to
+  nothing before it is recycled. `STORE_FORMAT` does not move: no release
+  has been tagged.

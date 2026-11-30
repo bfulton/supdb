@@ -26,9 +26,13 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   cipher shows today (`vault::shown`) out with it. The log's files become
   runs of the file, with no header of a file's own to say whether a gap
   before one is a tail lost or damage (the chained and loose kinds): the
-  headers of the log's pages say it, if the page headers' design finds
-  that they say all the kinds do, and under a cipher the kind's rewrap goes
-  with the kinds. Open: the file's extension, `.sup` or one of its own, and
+  headers of the log's pages say it, and under a cipher the kind's rewrap
+  goes with the kinds. The headers say all a kind does but from the first
+  sync after a loose rotation until a header is next written, so the kinds
+  go once `chain` rewrites the live page's header to name what the loose
+  files' and runs' syncs covered, and the log's durable mark counts a
+  closed run's commits once a sync covers them
+  (`release/findings/wal-pages.md`, case c). Open: the file's extension, `.sup` or one of its own, and
   with it what a segment published on its own is called. Done when the
   default is set where the suite reads it better and the gate passes, or
   the layout is refuted. Design: `scratch/onefile/design.md` at `5b81772`.

@@ -15938,6 +15938,12 @@ fn files_now(d: &Path) -> BTreeMap<String, Vec<u8>> {
 /// within which the device may still tear at a sector.
 const CUT_PAGE: usize = 4096;
 const CUT_SECTOR: usize = 512;
+/// The tears besides a sector count: the first sector of an older version
+/// over the rest of the newest, and the newest with its header's bytes
+/// neither version's -- what a power cut during a header's rewrite in
+/// place leaves (`Wal::raise`).
+const TEAR_OLD_FIRST: usize = 100;
+const TEAR_HEADER_NOISE: usize = 200;
 
 /// A deterministic draw (xorshift), so a failing state is named by its seed.
 struct Draw(u64);
@@ -16018,11 +16024,30 @@ impl LogCut<'_> {
             if let Some((tp, k, other)) = tear {
                 if tp == i {
                     let o = &versions[other];
-                    let cut = (k * CUT_SECTOR).min(page.len().max(o.len()));
-                    let mut torn: Vec<u8> = page.iter().copied().take(cut).collect();
-                    torn.resize(cut, 0);
-                    torn.extend(o.iter().copied().skip(cut));
-                    page = torn;
+                    if k == TEAR_OLD_FIRST {
+                        // The page's first sector as `other` holds it, the
+                        // rest as written last: a header raised in place
+                        // whose sector the cut kept as it was.
+                        let cut = CUT_SECTOR.min(page.len().max(o.len()));
+                        let mut torn: Vec<u8> = o.iter().copied().take(cut).collect();
+                        torn.resize(cut, 0);
+                        torn.extend(page.iter().copied().skip(cut));
+                        page = torn;
+                    } else if k == TEAR_HEADER_NOISE {
+                        // The header's sixteen bytes neither the old nor the
+                        // new: a sector the cut tore inside the rewrite.
+                        let sealed = base.starts_with(b"SUPDBWE");
+                        let at = if p == 0 { if sealed { 76 } else { 8 } } else { 0 };
+                        for (n, b) in page.iter_mut().skip(at).take(16).enumerate() {
+                            *b ^= 0xa5 ^ n as u8;
+                        }
+                    } else {
+                        let cut = (k * CUT_SECTOR).min(page.len().max(o.len()));
+                        let mut torn: Vec<u8> = page.iter().copied().take(cut).collect();
+                        torn.resize(cut, 0);
+                        torn.extend(o.iter().copied().skip(cut));
+                        page = torn;
+                    }
                 }
             }
             let at = p * CUT_PAGE;
@@ -16139,10 +16164,7 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
     }
     pages_laid += db.wal_held().pages;
     drop(db);
-    assert!(
-        pages_laid > 0 || std::env::var_os("SUPDB_WAL_UNPAGED").is_some(),
-        "{tag}: premise: the log laid page headers"
-    );
+    assert!(pages_laid > 0, "{tag}: premise: the log laid page headers");
     let mut draw = Draw(seed | 1);
     let (mut states, mut enumerated, mut drawn, mut tore) = (0u64, 0u64, 0u64, 0u64);
     // Two cuts in each step `c`, its writes in the page cache (snapshot c).
@@ -16247,6 +16269,8 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
                         torn.push((j, p, k, other));
                     }
                 }
+                torn.push((j, p, TEAR_OLD_FIRST, 1));
+                torn.push((j, p, TEAR_HEADER_NOISE, 0));
             }
         }
         for k in 0..n_states + torn.len() {

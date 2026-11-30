@@ -4758,8 +4758,8 @@ struct Wal {
     laid: Vec<u8>,
     /// The page headers this file has laid, a count.
     pages: u64,
-    /// The page whose header was last written and what it named, where
-    /// the header is raised at each append (`wal_raised`).
+    /// The page whose header was last written and what it named
+    /// (`Wal::raise`).
     named: (u64, u64),
     /// Under a cipher, the most plaintext one log record seals
     /// (`write_sealed`): what its 32-bit length names, less a test's.
@@ -4974,24 +4974,6 @@ fn wal_header(kind: u8) -> [u8; 8] {
     h[..WAL_HEAD.len()].copy_from_slice(WAL_HEAD);
     h[WAL_HEAD.len()] = kind;
     h
-}
-
-/// Whether the files a store begins are laid in pages: always, but where
-/// `SUPDB_WAL_UNPAGED` is set, which a pricing of the pages in one binary
-/// sets for one of its two runs (the prototype's; not for landing).
-fn wal_pages_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SUPDB_WAL_UNPAGED").is_none())
-}
-
-/// Whether the header of the page a write begins in is rewritten at each
-/// append to name what is durable then, the second design of
-/// `release/findings/wal-pages.md`: where `SUPDB_WAL_RAISED` is set, which
-/// a pricing of the two designs in one binary sets for one of its runs
-/// (the prototype's; not for landing).
-fn wal_raised() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SUPDB_WAL_RAISED").is_some())
 }
 
 /// The kind byte's bit for a file laid in pages (`WAL_PAGE`): every page
@@ -5440,7 +5422,7 @@ impl Wal {
             file,
             path: path.to_path_buf(),
             id,
-            paged: enc.is_some() || wal_pages_on(),
+            paged: true,
             durable,
             handed: durable,
             laid: Vec::new(),
@@ -5494,9 +5476,6 @@ impl Wal {
     ) -> Result<(Option<vault::LogCipher>, Vec<u8>)> {
         let page = wal_page_header(id, 0, durable);
         let Some(v) = path.parent().and_then(vault::under) else {
-            if !wal_pages_on() {
-                return Ok((None, wal_header(kind).to_vec()));
-            }
             let mut head = wal_header(kind | WAL_PAGED).to_vec();
             head.extend_from_slice(&page);
             return Ok((None, head));
@@ -5617,7 +5596,7 @@ impl Wal {
                 .and_then(|mut f| f.read_exact(&mut h))
                 .is_ok()
                 && wal_paged(&h);
-            if !paged && wal_pages_on() {
+            if !paged {
                 vault::open_write(spare)?.set_len(0)?;
             }
         }
@@ -5681,7 +5660,7 @@ impl Wal {
             file,
             path: path.to_path_buf(),
             id,
-            paged: wal_pages_on(),
+            paged: true,
             durable,
             handed: durable,
             laid: Vec::new(),
@@ -5793,7 +5772,7 @@ impl Wal {
             enc = e;
             loose = kind != WAL_CHAINED;
             after_run = kind == WAL_LOOSE_RUN;
-            paged = enc.is_some() || wal_pages_on();
+            paged = true;
         } else if let Some(v) = path.parent().and_then(vault::under) {
             // The file replay accepted: its key from its header, and the
             // records from here under nonces this open draws.
@@ -6365,12 +6344,16 @@ impl Wal {
     }
 
     /// The header of the page a write that began at `at` began in,
-    /// rewritten to name what is durable now, where the header is raised
-    /// at each append (`wal_raised`) and it names something else: every
-    /// commit before the one just written that a sync covered. A write
-    /// that began at a page's start laid that page's header itself.
+    /// rewritten to name what is durable now where it names something
+    /// else: every commit before the one just written that a sync covered
+    /// (`release/findings/wal-pages.md`, the header raised at each
+    /// append). A write that began at a page's start laid that page's
+    /// header itself. One write of sixteen bytes inside the page's first
+    /// sector, beside the commit's own; a power cut leaves that sector
+    /// with the old header, the new one, or bytes of neither, which fail
+    /// their check, and each names no commit no sync covered.
     fn raise(&mut self, at: u64) -> Result<()> {
-        if !self.paged || !wal_raised() || at.is_multiple_of(WAL_PAGE) {
+        if !self.paged || at.is_multiple_of(WAL_PAGE) {
             return Ok(());
         }
         let page = at / WAL_PAGE;
