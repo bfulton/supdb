@@ -1,0 +1,20 @@
+diff --git a/tests/db.rs b/tests/db.rs
+index 43cddd13..ff2b8e3c 100644
+--- a/tests/db.rs
++++ b/tests/db.rs
+@@ -8496,6 +8496,15 @@ fn a_read_consults_the_pieces_over_its_range() {
+     // so it spans every range the partitioning makes, and a read anywhere
+     // must consult it.
+     for round in 0..6 {
++        // PROBE: the writer off its core before the sixth seal.
++        if round == 5 {
++            if let Some(ms) = std::env::var("SUPDB_PROBE_SIXTH_SEAL_MS")
++                .ok()
++                .and_then(|v| v.parse::<u64>().ok())
++            {
++                std::thread::sleep(std::time::Duration::from_millis(ms));
++            }
++        }
+         write(&mut db, &format!("s{round}"));
+         db.seal().unwrap();
+     }
