@@ -1514,10 +1514,15 @@ pub struct Options {
     /// KiB piece of the section, four pieces hashed at a time
     /// (`block::crc32_x4`), which with inline values is the whole segment
     /// and most of an open's work. On by default. Off, what the section
-    /// holds is read unchecked for the store's life: its keys, each
-    /// record's extents and every value held inline in a record, so damage
-    /// there is answered as the store's -- a key or a value that was not
-    /// written -- or refused only where a read's bounds check meets it.
+    /// holds is read unchecked by the open and by every read after it: its
+    /// keys, each record's extents and every value held inline in a
+    /// record, so damage there is answered as the store's -- a key or a
+    /// value that was not written, a scan that ends short of a piece's
+    /// keys -- or refused only where a read's bounds check meets it. A
+    /// merge verifies its inputs' sections whatever this says: damage the
+    /// open passed over is refused where a merge next takes the segment,
+    /// that merge is not made, and nothing unverified is written again
+    /// under a new checksum.
     /// What stays checked: a value in a block against its block's checksum
     /// at every read (`SegmentOptions::checksums`), the superblock, the
     /// manifest and the log; and a store under a cipher, whose envelopes
@@ -27822,8 +27827,12 @@ impl Reader {
     /// condition that the key's newest value is still the one read, as
     /// `put_if` puts, both again where another writer's write of the key
     /// came between, and `f` is given the values of the read the put was
-    /// made over. `false` where the live table is full, as `put` answers,
-    /// nothing written, and what `f` was given then no read of the key's.
+    /// made over. The condition is `put_if`'s and no more: a write between
+    /// the two that leaves the newest value equal to the one read, the same
+    /// value put or appended again, is not seen, and `f` was then given
+    /// the values as they stood before it. `false` where the live table is
+    /// full, as `put` answers, nothing written, and what `f` was given then
+    /// no read of the key's.
     pub fn rmw(&self, key: &[u8], value: &[u8], mut f: impl FnMut(&[u8])) -> Result<bool> {
         // As `put` refuses a key or a value past its limit.
         write_fits(key, value)?;
