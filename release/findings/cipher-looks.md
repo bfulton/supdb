@@ -287,3 +287,20 @@ and were green in the second gate:
   (`tests/db.rs:19163`): `unpaced-sync-burst: the thread filed the lent
   batches: 0 passes`. A plain store with the compact form off, which no
   change here reaches. Not read further: the db-flakes session's.
+
+## The merged head
+
+`230821c` merges the coordination branch at `7c6208f`. The vault's
+`persist_form` there answers `(bool, Dropped)` and takes its cold look as
+an option, and `standing_disk` sits inside it. `scripts/raises.txt` has
+one line for each key that both branches raised: the vault's file names
+in tests, 180 to 194, and its identifiers in tests, 54 to 62. The line
+for `src/db.rs attn/rest word code` reads from the base `b3a043d`'s 21,
+where it had said 20 and the ratchet refused it. At `230821c`, alone on
+the machine:
+
+- `sh scripts/check.sh`: `all checks passed: build test stride onefile
+  lint wasm bench lists`, whole in one run.
+- `RUST_BACKTRACE=0 sh scripts/check.sh cross-arm`: `641 passed; 0
+  failed`.
+- The fuzz past the gate's ranges in the four shapes above: each `ok`.
