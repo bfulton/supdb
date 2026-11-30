@@ -181,3 +181,62 @@ and copied here under `measure/rows/` at the same relative path.
   (in two calls, the first stopped by this session's own ten-minute limit
   at the last crate): stamp `b3a043dc…`, clean.
 - Both built with no run in flight, 2026-11-30T18:44Z to 19:04Z.
+
+# Second list: `3001060f` against C0, pairs of one boot
+
+The coordinator stopped the list at `87b88c05` after section 4: the
+recovery family section 1 flagged was confirmed there by an alternated
+pairing as the engine's, and fixed in `3001060f` ("An open reads its paged
+log once, where it lies"). The rows of record are taken at `3001060f`
+(detached worktree `/home/user/h30`, stamp `3001060f80674cc9c4901108d9ab6602524ba77c`,
+clean; cargo reported 8m 58s). The container was restarted again while the
+session's turn was ended with nothing running (uptime 0 at 2026-11-30T19:29Z)
+and came back as `x86_64/intel-r-xeon-r-processor-2.10ghz/4c/16g/hypervisor`:
+three classes in a day, one per idle restart. From here each kind of row is
+a pair taken in one boot with the session's turn held open across both, the
+head's row and C0's (`/home/user/c0`), and lists (b) and (c) are read from
+the pair alone. The floor beside a cell is the baseline's of the 2.30GHz
+class (`release-measure:measure/pairs`), since none was taken on 2.10GHz.
+A pair is one reading, not a verdict.
+
+Boot of 2026-11-30T19:29Z, 2.10GHz class (checked before each run: same class, uptime rising).
+
+## 6. Pair 1: quick, numbered keys
+
+- C0 first: `cd /home/user/c0 && sh scripts/check.sh quick`, 19:29:35Z to
+  19:52:10Z, `all checks passed: quick`; gate `host: OUT OF BAND` (mem-floor
+  5.36M against the window's 6.18-7.72M; wal-floor 0.88M against 1.18-1.77M),
+  9 of 2228 no verdict, nothing the engine's own, 37 flagged
+  (`measure/logs/c0-quick-num-gate.txt`). Row `measure/c0-here/quick/20261130T192942Z-b3a043d.json`.
+- Head: `cd /home/user/h30 && sh scripts/check.sh quick`, 20:55:41Z to
+  21:22:56Z (27 minutes), exit 1 at its gate, no kill. Row
+  `measure/rows-3001060/quick/20261130T205541Z-3001060.json`.
+  Gate (`measure/logs/h30-quick-num-gate.txt`), 10 prior rows of the class:
+  `host: OUT OF BAND` (mem-floor 5.40M, wal-floor 1.02M, as C0's row an hour before);
+  `REGRESSED: 40 of 2288 quantities are worse than every row in the window; 4 withheld from the machine`.
+  The 40 named: the load's `device_bytes_per_byte` on the supdb arms and
+  comparators (the stepped quantity), the two floors, and FASTER's
+  `threads-RMW` on one thread at 100,000 (a comparator). The 4 withheld:
+  `supdb-heldnoframes` `recover-shuffled open_ms` at 30,000 to 300,000
+  (1.4-1.9 ms against the window's 0.5-1.2) and its `threads-RMW-uniform` on three threads at 300,000.
+- The pair (`measure/cmp/pair1-quick-num.txt`). Floors, head over C0: mem 1.01x,
+  page 0.95x, scan 0.93x, wal 1.16x. Comparators' rate cells: median 1.02x,
+  tenth to ninetieth percentile 0.88x to 1.16x; 7 of 456 with every rep apart.
+  - The cells the fix is for, `supdb` at 300,000 keys by rep, ms:
+    `recover-shuffled open_ms` head 110 111 139 111 120, C0 here 123 138 117 116 110
+    (the baseline's row of this class: 113 134 110 126 114);
+    `recover open_ms` head 68.3 74.9 69 73.5 74.5, C0 here 79.2 74.5 72.7 67.9 70.7.
+    Both level, at 100,000 too, and for `supdb-ingest`; RocksDB level.
+  - (a) comparators ahead, every rep apart, 58 cells: the 48 of bytes on
+    disk, device bytes and the recovery opens, and FASTER over the held arm
+    in 10 mixes (`ycsb-F` at 10,000, 100,000 and 300,000: 1.68x, 1.56x,
+    1.43x; `ycsbs-A`, `-B`, `-F` at 10,000: 1.76x, 2.55x, 1.32x; `ycsbs-A`,
+    `-B` at 30,000: 1.75x, 1.32x; `ycsbs-F` at 100,000 and 300,000: 1.40x, 1.13x).
+    No rate cell of LMDB's or RocksDB's.
+  - (b) worse, 2 single cells (`supdb-forms` burst at 1% at 10,000, 0.80x;
+    `supdb-ingest` `recover-shuffled first_read_us` at 30,000, 1.31x): no family.
+  - (c) better, 20 cells, one family: `recover first_read_us`, the first
+    read after the open of an ordered load, 0.11-0.27x C0's at 100,000 and
+    300,000 on every durable arm and the held arm (9-12 µs against 44-99),
+    comparators level (13 cells). The rest single cells.
+  - Stepped and not compared: the mixes (712), device bytes (60); `read-cold` new (60).
