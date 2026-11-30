@@ -4766,6 +4766,9 @@ struct Wal {
     /// write that names more there to write from the page's start
     /// (`Wal::ride`); nothing where the end is a page's start.
     tail: Vec<u8>,
+    /// The headers of the pages a write of the plain log begins, written
+    /// beside its frames (`Wal::put_out`).
+    heads: Vec<[u8; WAL_PAGE_HEAD]>,
     /// Under a cipher, the most plaintext one log record seals
     /// (`write_sealed`): what its 32-bit length names, less a test's.
     record_max: usize,
@@ -5087,7 +5090,8 @@ fn wal_page_from(at: u64, head: u64) -> u64 {
 /// write of `bytes` at `at` to `end` landed, the file's own header `head`
 /// bytes long: `bytes` what the write handed the file from `at`, the page
 /// it rode from before them not among them, and `header` written at its
-/// page's start where it rode (`Wal::ride`).
+/// page's start where it rode (`Wal::ride`). The sealed log's; the plain
+/// log's write keeps its own (`Wal::put_out`).
 #[inline]
 fn wal_keep_tail(
     tail: &mut Vec<u8>,
@@ -5107,6 +5111,44 @@ fn wal_keep_tail(
         tail.extend_from_slice(&bytes[..(end - at) as usize]);
         if let Some(h) = header {
             tail[..WAL_PAGE_HEAD].copy_from_slice(&h);
+        }
+    }
+}
+
+/// The slices a write of the log hands the file on the stack
+/// (`Wal::put_out`): the page it rides from, two; a page's header and the
+/// stretch behind it, two a page; the pad's zeros.
+const WAL_SLICES: usize = 8;
+
+/// The slices of a write of the log (`Wal::put_out`), held on the stack up
+/// to `WAL_SLICES` and in a vector past them.
+#[derive(Default)]
+struct WalSlices<'a> {
+    held: [&'a [u8]; WAL_SLICES],
+    more: Vec<&'a [u8]>,
+    n: usize,
+}
+
+impl<'a> WalSlices<'a> {
+    #[inline]
+    fn push(&mut self, part: &'a [u8]) {
+        if self.n < WAL_SLICES {
+            self.held[self.n] = part;
+        } else {
+            if self.n == WAL_SLICES {
+                self.more.extend_from_slice(&self.held);
+            }
+            self.more.push(part);
+        }
+        self.n += 1;
+    }
+
+    #[inline]
+    fn parts(&self) -> &[&'a [u8]] {
+        if self.n <= WAL_SLICES {
+            &self.held[..self.n]
+        } else {
+            &self.more
         }
     }
 }
@@ -5501,6 +5543,7 @@ impl Wal {
             fail_next: None,
             fail_cut: false,
             fail_record: None,
+            heads: Vec::new(),
             stray: false,
             extent: 0,
             pads: false,
@@ -5691,6 +5734,7 @@ impl Wal {
                 fail_next: None,
                 fail_cut: false,
                 fail_record: None,
+                heads: Vec::new(),
                 stray: false,
                 extent: 0,
                 pads: false,
@@ -5750,6 +5794,7 @@ impl Wal {
             fail_next: None,
             fail_cut: false,
             fail_record: None,
+            heads: Vec::new(),
             stray: false,
         };
         Ok(wal)
@@ -5909,6 +5954,7 @@ impl Wal {
             fail_next: None,
             fail_cut: false,
             fail_record: None,
+            heads: Vec::new(),
             stray: false,
             extent: 0,
             pads: false,
@@ -6150,28 +6196,29 @@ impl Wal {
         if self.enc.is_some() {
             return self.write_sealed(from);
         }
-        // Laid around the page headers of a paged file where the write
-        // begins a page or runs past its page's end, and the end where the
-        // laid bytes end; a write inside its page, and any write of a file
-        // of the kind before the pages, goes from `pending` as it stands.
+        // The headers of the pages the write begins (`WAL_PAGED`), kept in
+        // `heads`, and the end the write reaches: the stream's bytes laid
+        // around them on the file, none in a file of the kind before the
+        // pages.
         let bytes = (self.pending.len() - from) as u64;
-        let lay = self.paged && {
-            let o = self.written % WAL_PAGE;
-            o == 0 || o + bytes > WAL_PAGE
-        };
-        let mut laid = std::mem::take(&mut self.laid);
-        laid.clear();
-        let (end, pages) = if lay {
-            wal_lay(
-                &mut laid,
-                self.written,
-                &self.pending[from..],
-                self.id,
-                self.durable,
-            )
+        self.heads.clear();
+        let end = if self.paged {
+            let (mut f, mut left) = (self.written, bytes);
+            while left > 0 {
+                if f.is_multiple_of(WAL_PAGE) {
+                    self.heads
+                        .push(wal_page_header(self.id, f / WAL_PAGE, self.durable));
+                    f += WAL_PAGE_HEAD as u64;
+                }
+                let n = left.min(WAL_PAGE - f % WAL_PAGE);
+                left -= n;
+                f += n;
+            }
+            f
         } else {
-            (self.written + bytes, 0)
+            self.written + bytes
         };
+        let pages = self.heads.len() as u64;
         let grow = if self.ahead == 0 {
             false
         } else if (self.pending.len() - from) as u64 > WAL_AHEAD_COMMIT {
@@ -6190,7 +6237,6 @@ impl Wal {
             let to = ((end + self.ahead).min(self.cap) + zselect::PAGE - 1) & !(zselect::PAGE - 1);
             let t = std::time::Instant::now();
             if let Err(e) = self.extend_to(end, to) {
-                self.laid = laid;
                 return Err(self.put_back(e));
             }
             self.ahead_writes += 1;
@@ -6206,59 +6252,82 @@ impl Wal {
         } else {
             0
         };
-        if pad > 0 && lay {
-            laid.resize(laid.len() + pad, 0);
-        }
-        self.laid = laid;
         let ride = self.ride();
-        // What the write hands the file after the page it rides from: the
-        // laid bytes, or the pending ones and the pad's zeros.
+        // The write as slices, one shape whatever its length: the page it
+        // rides from where it rides (`Wal::ride`), then each page's header
+        // where it begins one and the stretch of `pending` behind it, then
+        // the pad's zeros. On the stack for a write across a page or two,
+        // a vector past them.
+        let mut slices = WalSlices::default();
+        let mut put = |part| slices.push(part);
+        if let Some((_, h)) = &ride {
+            put(h);
+            put(&self.tail[WAL_PAGE_HEAD..]);
+        }
+        {
+            let (mut f, mut i, mut k) = (self.written, from, 0);
+            while i < self.pending.len() {
+                if self.paged && f.is_multiple_of(WAL_PAGE) {
+                    put(&self.heads[k]);
+                    k += 1;
+                    f += WAL_PAGE_HEAD as u64;
+                }
+                let m = if self.paged {
+                    (self.pending.len() - i).min((WAL_PAGE - f % WAL_PAGE) as usize)
+                } else {
+                    self.pending.len() - i
+                };
+                put(&self.pending[i..i + m]);
+                i += m;
+                f += m as u64;
+            }
+        }
+        put(&WAL_ZEROS[..pad]);
+        let parts = slices.parts();
+        // Where the slices begin, and how many of their bytes are the page
+        // the write rides from, before the file's end.
+        let (at, before) = match &ride {
+            None => (self.written, 0),
+            Some((at, _)) => (*at, self.tail.len()),
+        };
         if self.fail_next.is_some() {
-            let (body, zeros): (&[u8], &[u8]) = if lay {
-                (&self.laid, &[])
-            } else {
-                (&self.pending[from..], &WAL_ZEROS[..pad])
-            };
-            let (at, all, before) = match &ride {
-                None => (self.written, [body, zeros].concat(), 0),
-                Some((at, h)) => (
-                    *at,
-                    [&h[..], &self.tail[WAL_PAGE_HEAD..], body, zeros].concat(),
-                    self.tail.len(),
-                ),
-            };
+            let all = parts.concat();
             let e = self.fail_injected(at, &all, before);
             return Err(self.put_back(e));
         }
-        let (body, zeros): (&[u8], &[u8]) = if lay {
-            (&self.laid, &[])
-        } else {
-            (&self.pending[from..], &WAL_ZEROS[..pad])
-        };
         // The log is a file of the directory's own, whatever the store
         // keeps in its data file (`onefile::takes`): written with no look
         // at its kind, at the offset the log counts.
         let plain = self.file.plain();
-        let call = |iov: &[std::io::IoSlice<'_>], at: u64| plain.pwritev(iov, at);
-        let r = match &ride {
-            None if zeros.is_empty() => plain.write_all_at(body, self.written),
-            None => pwritev_loop(self.written, &[body, zeros], call),
-            Some((at, h)) => {
-                pwritev_loop(*at, &[h, &self.tail[WAL_PAGE_HEAD..], body, zeros], call)
-            }
-        };
+        let r = pwritev_loop(at, parts, |iov: &[std::io::IoSlice<'_>], at: u64| {
+            plain.pwritev(iov, at)
+        });
         if let Err(e) = r {
             return Err(self.put_back(e));
         }
         if self.paged {
-            wal_keep_tail(
-                &mut self.tail,
-                self.head,
-                self.written,
-                end,
-                body,
-                ride.map(|(_, h)| h),
-            );
+            // The page of the end kept: begun by this write, its header and
+            // the pending bytes behind it, which follow every header the
+            // write laid; or the page the write began in, grown by the
+            // pending bytes, its header the one the write rode with.
+            let header = ride.map(|(_, h)| h);
+            if end.is_multiple_of(WAL_PAGE) {
+                self.tail.clear();
+            } else if let Some(last) = self.heads.last().filter(|_| {
+                self.written.is_multiple_of(WAL_PAGE) || end / WAL_PAGE != self.written / WAL_PAGE
+            }) {
+                let page = end / WAL_PAGE * WAL_PAGE;
+                let i = from + (page + WAL_PAGE_HEAD as u64 - self.written) as usize
+                    - WAL_PAGE_HEAD * self.heads.len();
+                self.tail.clear();
+                self.tail.extend_from_slice(last);
+                self.tail.extend_from_slice(&self.pending[i..]);
+            } else {
+                self.tail.extend_from_slice(&self.pending[from..]);
+                if let Some(h) = header {
+                    self.tail[..WAL_PAGE_HEAD].copy_from_slice(&h);
+                }
+            }
             self.named = (end / WAL_PAGE, self.durable);
         }
         self.written = end;
@@ -9583,7 +9652,7 @@ fn pwritev_loop(
     if left == 0 {
         return Ok(());
     }
-    let mut held = [std::io::IoSlice::new(&[]); 4];
+    let mut held = [std::io::IoSlice::new(&[]); WAL_SLICES];
     let mut iovs: Vec<std::io::IoSlice<'_>>;
     let mut iov: &mut [std::io::IoSlice<'_>] = if parts.len() <= held.len() {
         for (h, p) in held.iter_mut().zip(parts) {
@@ -9595,7 +9664,9 @@ fn pwritev_loop(
         &mut iovs[..]
     };
     loop {
-        let n = call(iov, at);
+        // No more slices to a call than the kernel takes (`IOV_MAX`): the
+        // rest go in the calls after it, as a short count's do.
+        let n = call(&iov[..iov.len().min(1024)], at);
         if n < 0 {
             let e = std::io::Error::last_os_error();
             if e.kind() == std::io::ErrorKind::Interrupted {
