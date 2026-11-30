@@ -2338,22 +2338,16 @@ fn a_shared_tables_seal_lays_the_record_at_a_times_bytes() {
             let p = e.unwrap().path();
             let name = p.file_name().unwrap().to_str().unwrap().to_string();
             if (name.ends_with(".sup") || name.ends_with(".oidx")) && !loaded.contains(&name) {
-                let mut bytes = std::fs::read(&p).unwrap();
-                // A piece's two superblock slots, 512 bytes apart, each
-                // carry the second its writer wrote it at (field 2, bytes
-                // 16..24) and the checksum over the fields (bytes
-                // 136..144): two stores' seals a second apart differ
-                // there and nowhere else, so both are blanked and every
-                // other byte compared.
-                if name.ends_with(".sup") {
-                    for slot in [0usize, 512] {
-                        for r in [slot + 16..slot + 24, slot + 136..slot + 144] {
-                            if let Some(b) = bytes.get_mut(r) {
-                                b.fill(0);
-                            }
-                        }
-                    }
-                }
+                let bytes = std::fs::read(&p).unwrap();
+                // A piece carries the second its writer wrote it at, and
+                // two stores' seals a second apart differ there and
+                // nowhere else: a segment is compared without its clock
+                // (`common::without_the_clock`), every other byte as it is.
+                let bytes = if name.ends_with(".sup") {
+                    common::without_the_clock(&bytes)
+                } else {
+                    bytes
+                };
                 m.insert(name, bytes);
             }
         }
