@@ -40725,6 +40725,10 @@ impl Db {
         // empty file named by the range (`cov_name`) says the gap is held,
         // made before the temp name goes and removed once the manifest
         // covers it.
+        // The page headers held to where the history ends before anything
+        // below takes a run into a piece, writes the range it holds or
+        // removes a file: a refusal leaves the directory as found.
+        Db::log_named_past_runs(dir, &listed, sealed, &live)?;
         let mut direct_tmps: Vec<(u64, PathBuf)> = Vec::new();
         let mut covs: Vec<(u64, u64)> = Vec::new();
         // Each run this open takes, by its start and its first key
@@ -42247,6 +42251,103 @@ impl Db {
     /// ends there with the run's own prefix kept; one that would reach
     /// past the frame after it is no state a writer leaves.
     #[allow(clippy::too_many_arguments)]
+    /// Where runs of ordered ingest stand, or ranges a run's piece holds,
+    /// the open takes them into pieces, writes their ranges and removes
+    /// their files as it walks the log (`fill_runs`), before the replay
+    /// that holds the page headers to where the history ends
+    /// (`Wal::named_past`). So the same walk is made first here touching
+    /// nothing: the runs by their starts and lengths, read as they stand,
+    /// the covered ones passed over, and the log's frames to the first
+    /// that fails; and the open refuses here, the directory as found, where
+    /// a header names a commit past where that walk ends. Nothing to do
+    /// where no run or range stands, or no header names past the slot.
+    fn log_named_past_runs(
+        dir: &Path,
+        listed: &[String],
+        sealed: u64,
+        live: &[String],
+    ) -> Result<()> {
+        let acted = listed
+            .iter()
+            .any(|n| n.starts_with("direct-") || Db::cov_range(n).is_some());
+        if !acted {
+            return Ok(());
+        }
+        let mut chain: Vec<u64> = listed
+            .iter()
+            .filter_map(|n| n.strip_prefix("wal-").filter(|r| !r.ends_with(".aside")))
+            .filter_map(|r| r.parse().ok())
+            .collect();
+        chain.sort_unstable();
+        let mut named = 0u64;
+        for &id in &chain {
+            named = named.max(Wal::durable_named(&Db::wal_path(dir, id), id)?);
+        }
+        if named <= sealed {
+            return Ok(());
+        }
+        let mut covs: Vec<(u64, u64)> = listed
+            .iter()
+            .filter_map(|n| Db::cov_range(n))
+            .filter(|&(_, b)| b > sealed)
+            .collect();
+        let mut runs: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+        for name in listed {
+            let Some(id) = name
+                .strip_prefix("direct-")
+                .and_then(|r| r.strip_suffix(".tmp"))
+                .and_then(|r| r.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            let tmp = dir.join(name);
+            if vault::len(&tmp).is_ok_and(|n| n == 0) {
+                continue;
+            }
+            let Some((start, _)) = SegmentWriter::run_start_of(&tmp)? else {
+                continue;
+            };
+            if start < sealed || covs.iter().any(|&(a, b)| a <= start && start < b) {
+                continue;
+            }
+            let len = SegmentWriter::walk_run(&tmp)?.len() as u64;
+            if live.iter().any(|n| Db::name_id(n) == Some(id)) {
+                covs.push((start, start + len));
+            } else if len > 0 {
+                runs.insert(start, len);
+            }
+        }
+        let mut fill = |mut next: u64, upto: u64| -> Result<u64> {
+            loop {
+                if let Some(&(_, b)) = covs.iter().find(|&&(a, b)| a == next && b <= upto) {
+                    next = b;
+                } else if let Some(len) = runs.remove(&next).filter(|&l| next + l <= upto) {
+                    next += len;
+                } else {
+                    return Ok(next);
+                }
+            }
+        };
+        let mut at = sealed;
+        let mut ended = false;
+        for (i, &id) in chain.iter().enumerate() {
+            let (next, _, e) =
+                Wal::replay(&Db::wal_path(dir, id), id, at, at, i == 0, |_, _, _, _| {}, &mut fill)?;
+            at = next;
+            if e {
+                ended = true;
+                break;
+            }
+        }
+        if !ended {
+            at = fill(at, u64::MAX)?;
+        }
+        if named > at {
+            return Err(Wal::named_past(named, at));
+        }
+        Ok(())
+    }
+
     fn fill_runs(
         dir: &Path,
         opts: &Options,
