@@ -579,3 +579,43 @@ listed where both of the head's medians lie on one side of both of C0's.
   read under half their sitting's best: two in `b1280m-numbered-3000000-H2`
   (`4485d54e`: 3.95e7, 1.06e7, 1.05e7) and one in the same set's C2 (C0:
   3.88e7, 9.01e6, 3.83e7). The shape is at the freeze too.
+
+# Rows of record at `5488cd3c`, the head alone
+
+`5488cd3c` ("A rotation reads one page of the spare it takes, and none
+ahead") is the last commit that touches code; the long rows are taken at
+it, alone, for the series. Detached worktree `/home/user/h54`, stamp
+`5488cd3c5cc083b185796451182524a396cafd40`, clean. Same boot as the sittings
+above (2.10GHz, up since 2026-12-01T01:37Z).
+
+## 18. Bounded row, 1.25 GiB, numbered keys, `5488cd3c`
+
+- Command: `cd /home/user/h54/bench && TMPDIR=/home/user/base/tmp/h54-ooc-1280-num sh scripts/ooc.sh 1342177280 --out /home/user/base/h54rows`
+- Start 2026-12-01T12:42:50Z, verdict `ooc.sh: bounded run under 1342177280 bytes banked`
+  at 15:49:30Z (3 h 07 m), one sitting, no kill.
+- Row: `measure/rows-5488cd3/ooc/20261201T124253Z-5488cd3.json` (10 arms, rungs 3M and 10M, 3 reps).
+- Gate `bench gate <row> --runs runs` (exit 1; `measure/logs/h54-ooc-1280-num-gate.txt`),
+  10 prior rows of class `.../b1280m`, floors within the window (8 of 8):
+  `REGRESSED: 18 of 3074 quantities are worse than every row in the window`;
+  no band yet for 520; 108 flagged better. The 18: the load's
+  `device_bytes_per_byte` on supdb arms and RocksDB (the stepped quantity);
+  `lag-burst read_bytes_per_op` at 10% at 3M on four supdb arms, 0.02 B/op
+  against a window of 0 (the one rotation's read, which falls in that burst
+  at this commit and in the 1% burst at C0, section 17); a comparator's
+  `read_us_per_io`; and cells of `supdb-nozpages`, the raw form alone, at
+  10M (faults and reads an operation in the lag scans at 10% and in
+  `ycsb-E`, a few percent past the window's top). No rate of the default arm's.
+- (a) comparators ahead, every rep apart (`measure/cmp/rec-ooc-1280-num.txt`),
+  rates: FASTER over `supdb-heldpart` in the shuffled load (2.02x at 3M,
+  2.44x at 10M), the bursts at 10M (1.51x at 10% and 100%) and at 100% at
+  3M (1.13x), and at 3M in `ycsb-A`, `-B`, `-F` (1.20x, 1.20x, 1.61x),
+  `ycsbs-A`, `-B`, `-C`, `-D`, `-F` (1.05-1.40x) and the read's p99. No
+  rate cell of LMDB's or RocksDB's leads `supdb`. The rest of the 117 are
+  bytes on disk, device bytes and the counts an operation.
+- First-point lag scans by rep, `supdb`: 3M 4.07e7 3.89e7 3.79e7; 10M
+  2.65e6 2.37e6 5.5e6. The other supdb arms at 3M 3.0-4.3e7 with no slow
+  rep; at 10M two shapes, about 2.5e6 and about 5.5e6, in three arms.
+- The baseline's row of this class and bound
+  (`release-measure:measure/rows/ooc/20261128T000943Z-b3a043d.json`, three
+  days earlier) is a reading and no verdict: comparators' rate cells
+  median 1.05x of theirs there, 86 of 289 comparator cells with reps apart.
