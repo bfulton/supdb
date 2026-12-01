@@ -13,6 +13,12 @@ What is done. The last code commit is `5488cd3c` (a rotation's read of the spare
 - The measurement's three quick pairs of record against the freeze, each
   in one boot: level.
 
+At `5488cd3c` itself: the whole gate and both fuzz ranges, the cost count
+against `4485d54e`, its own test 240 of 240 beside four busy loops four at
+once, and one whole run of `test` and `stride` beside four busy loops,
+all green. The dry run of the last commit was made on the tree before it;
+the last commit's own gate is the one that counts.
+
 What is left, in order:
 
 1. The measurement session (`claude/supdb-pretag-measure`): the bounded
