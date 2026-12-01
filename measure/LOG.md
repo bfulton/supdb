@@ -558,3 +558,24 @@ listed where both of the head's medians lie on one side of both of C0's.
   - supdb at `5488cd3c` over C0 with every rep apart, unstepped: lag scans
     at 1% 1.03x, scan-mixed on two and three threads 1.05x and 1.06x
     (LMDB 1.03x in all three, reps apart too). Nothing worse.
+- **1.25 GiB, 3M, numbered at `5488cd3c`** (`f-b1280m-numbered-3000000`,
+  `measure/tools/bsit54.sh`): H1 12:03:46Z, C1 12:13:48Z, C2, H2 12:32:46Z to
+  12:42:15Z, every sitting exit 0, no kill, same boot. Reading
+  `measure/cmp/bsit-f-b1280m-numbered-3000000.txt`.
+  - The count, `read_bytes_per_op` on the writer's thread, head | C0, both
+    sittings alike: shuffled load 0.0123-0.0137 | 0.0123; burst at 100%
+    0.0182 | 0.0182; at 10% 0.0152 | 0; at 1% 0 | 0.1365. The shuffled load
+    and the full burst are at C0's; the one read a rotation falls in the
+    10% burst at the head and in the 1% burst at C0.
+  - Timed, head over C0, both head sittings on one side of both of C0's:
+    all under a tenth but one (shuffled load 0.95x, LMDB 1.01x; threaded
+    reads on three threads 0.89x, LMDB 0.99x; threaded scans on three 0.92x,
+    LMDB 0.98x; burst at 100% 0.95x, LMDB 1.00x; ordered load 1.03x;
+    scan-mixed on three 1.06x). The one past a tenth: lag scans at 100%
+    0.81x (LMDB 0.99x). Scans on one thread 0.99x: the 1.21-1.28x of the
+    sets at `4485d54e` does not repeat here.
+- **The first-point lag scans by rep**, every 3M sitting
+  (`measure/cmp/bsit-first-point-by-rep.txt`): of 60 reps of supdb's, three
+  read under half their sitting's best: two in `b1280m-numbered-3000000-H2`
+  (`4485d54e`: 3.95e7, 1.06e7, 1.05e7) and one in the same set's C2 (C0:
+  3.88e7, 9.01e6, 3.83e7). The shape is at the freeze too.

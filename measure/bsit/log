@@ -46,3 +46,12 @@ b1024m-numbered-10000000 H2 kept
 b1024m-numbered-10000000 DONE
 b1024m-numbered-10000000 F1 start 2026-12-01T10:43:41Z
 b1024m-numbered-10000000 F1 exit 0 end 2026-12-01T12:03:06Z
+f-b1280m-numbered-3000000 H1 start 2026-12-01T12:03:46Z
+f-b1280m-numbered-3000000 H1 exit 0 end 2026-12-01T12:13:48Z
+f-b1280m-numbered-3000000 C1 start 2026-12-01T12:13:48Z
+f-b1280m-numbered-3000000 C1 exit 0 end 2026-12-01T12:23:31Z
+f-b1280m-numbered-3000000 C2 start 2026-12-01T12:23:31Z
+f-b1280m-numbered-3000000 C2 exit 0 end 2026-12-01T12:32:46Z
+f-b1280m-numbered-3000000 H2 start 2026-12-01T12:32:46Z
+f-b1280m-numbered-3000000 H2 exit 0 end 2026-12-01T12:42:15Z
+f-b1280m-numbered-3000000 DONE
