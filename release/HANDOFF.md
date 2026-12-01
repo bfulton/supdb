@@ -435,6 +435,16 @@ listed after.
   freeze and 2.59-2.75 at the head, at 100% 6.05-6.70 and 5.90-6.20, on the
   settled store 1.05-1.13 and 1.04-1.12. The head faults no more than the
   freeze; the row's reading is against a window of other days.
+- **The head's second long row** (bounded 1 GiB, numbered, `5488cd3c`):
+  banked, no kill, the host out of band on two floors and LMDB below its
+  window, fifteen cells withheld as the machine's, no rate of the default
+  arm flagged. The raw-form arm's E mixes at ten million keys read more
+  faults an operation than their window under both bounds. Paired here
+  with the read-through taken away, which is the freeze's definition of
+  the mixes, the arm faults the same at the freeze and at the head
+  (0.207-0.209 an operation in E, 0.895-0.906 in the scrambled E); with it
+  on, E's rise and A's and C's fall. It is the suite's step under a bound,
+  stated in `bench/DESIGN.md`, and not the engine's.
 - **The closing flake loops** at `4485d54e`: three whole runs of `test`
   and `stride` beside four busy loops and three beside two, six of six
   green (`release/findings/flake-hunt-1/loop.sh 4 3` and `2 3`). Hunt 1

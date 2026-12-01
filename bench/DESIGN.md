@@ -170,6 +170,19 @@ the scanning arm's threaded cells a fifth higher with the scan passes left
 out, so what the scans leave reaches those cells by something other than
 the store's lines, and the step does not claim them.
 
+Under a bound the read-through is a trade between the mixes of a family,
+since what the reads bring into the page cache something else leaves. For
+the raw form alone at ten million keys under 1 GiB it takes C's major
+faults from 0.25 an operation to 0.10 and A's from 0.056 to 0.034, and
+raises E's from 0.21 to 0.23 and the scrambled E's from 0.90 to 1.1
+(`SUPDB_REWARM=none` against unset, `bench ab --arms
+supdb-nozpages,supdb-nozpages --size 10000000 --bound 1073741824 --passes
+load,mixes,mixes-scrambled --ops-div 10 --reps 1`, at `5488cd3c`). So a
+bounded row's E after the step reads more faults than its window before
+it, and the engine's part is read with the step taken away: without it
+the same arm's E and scrambled E fault 0.207-0.209 and 0.895-0.906 an
+operation at `b3a043dc` and at `5488cd3c` alike, the two suites by turns.
+
 A row carries point reads in two states, and names them apart. The warm
 cell is C (`ycsb-C`, and `ycsbs-C` in the scrambled family): a store read
 through by the arm's own reads before its family, the state FASTER's arm
