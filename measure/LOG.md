@@ -619,3 +619,31 @@ above (2.10GHz, up since 2026-12-01T01:37Z).
   (`release-measure:measure/rows/ooc/20261128T000943Z-b3a043d.json`, three
   days earlier) is a reading and no verdict: comparators' rate cells
   median 1.05x of theirs there, 86 of 289 comparator cells with reps apart.
+
+## 19. Bounded row, 1 GiB, numbered keys, `5488cd3c`
+
+- Command: `cd /home/user/h54/bench && TMPDIR=/home/user/base/tmp/h54-ooc-1024-num sh scripts/ooc.sh 1073741824 --out /home/user/base/h54rows`
+- Start 2026-12-01T15:49:55Z, verdict `ooc.sh: bounded run under 1073741824 bytes banked`
+  at 20:06:05Z (4 h 16 m), one sitting, no kill. Same boot.
+- Row: `measure/rows-5488cd3/ooc/20261201T154958Z-5488cd3.json` (10 arms, rungs 3M and 10M, 3 reps).
+- Gate (exit 1; `measure/logs/h54-ooc-1024-num-gate.txt`), 4 prior rows of class `.../b1024m`:
+  `host: OUT OF BAND` (page-floor 535,124 pages/s against the window's
+  538,399-633,095; seek-floor p99 70.5 µs against 74.6-124.8);
+  `REGRESSED: 5 of 3136 quantities are worse than every row in the window; 15 withheld from the machine`;
+  no band yet for 1775; 53 flagged better. The lines it names: the load's
+  `device_bytes_per_byte` at 10M on five supdb arms and RocksDB (the
+  stepped quantity); the page floor; and LMDB's own cells at 10M (bursts
+  at 10% and 100%, `ycsbs-F`, its read's device time, its scan-mixed
+  counts): the comparator below its window. Withheld: `lag-burst
+  read_bytes_per_op` at 10% at 10M on four supdb arms (0.01 B/op against 0,
+  the rotation's read), and cells of `supdb-nozpages` at 10M (lag scans at
+  10% 5.7-6.4e5 entries/s against the window's 6.8e5-1.9e6; faults and
+  reads an operation in `ycsb-E`, `ycsbs-E`). No rate of the default arm's.
+- (a) comparators ahead, every rep apart (`measure/cmp/rec-ooc-1024-num.txt`),
+  rates: FASTER over `supdb-heldpart` in the shuffled load (2.42x at 3M,
+  2.70x at 10M), the bursts (1.57x at 100% at 3M; 1.51x and 1.44x at 10%
+  and 100% at 10M), the read's p99 at both rungs, and at 3M `ycsb-A`, `-B`,
+  `-F` (1.21x, 1.14x, 1.42x) and `ycsbs-A`, `-B`, `-C`, `-D`, `-F`
+  (1.09-1.49x). No rate cell of LMDB's or RocksDB's leads `supdb`. The
+  rest of the 191 are bytes on disk, device bytes and counts an operation.
+- First-point lag scans by rep, `supdb`: 3M 2.45e7 3.87e7 3.96e7; 10M 2.8e6 2.2e6 2.35e6.
