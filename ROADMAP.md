@@ -142,6 +142,24 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   0.88x of `supdb-nozpages` at ten million keys under both bounds. Done when
   it reads level, or the trade is priced against `supdb-noland` in the
   roster. Design: `docs/engine.md`, "Out of core: the second form".
+- [ ] **A scan pass that reads at a third with every count the same.** In
+  the bounded comparison with the freeze at three million keys under 1.25
+  GiB, two reps of three in one sitting of sixteen read the lag sweep's
+  first scans, on the store just settled, at 1.05e7 entries a second where
+  every other rep of both binaries read 2.5e7 to 3.9e7, with no fault, no
+  refault and no byte read in either shape (`bench ab --arms
+  supdb,lmdb-nordahead --size 3000000 --bound 1342177280 --ops-div 10
+  --reps 3 --keys numbered --passes
+  load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag`,
+  the suite at `4485d54e`). Forty passes here did not show it, twenty of
+  the freeze's among them (`--arms supdb,supdb --passes lag --reps 5`, and
+  with `SUPDB_LAG_COUNTERS=1 SUPDB_SCAN_OPS=1 SUPDB_LAG_REPEAT=1`), and at
+  that divisor the pass is three thousand scans in ten milliseconds, which
+  one stall of the thread moves by half. `bench/CLAUDE.md` has the same
+  shape from another evening, unnamed ("a sitting that was the machine's").
+  Done when a rep that shows it is taken with the counters and the repeat
+  on and the count or the stall that separates it is named, or a hundred
+  passes at the row's own length show none.
 - [ ] **The pass after a full rewrite under a bound.** Over random ids at
   ten million keys under 1 GiB it reads 0.6x to 0.9x of LMDB: the merge
   debt written beside it, and a working set larger than the bound. Done
