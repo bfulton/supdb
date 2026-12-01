@@ -475,3 +475,27 @@ Boot of 2026-12-01T01:37Z, 2.10GHz class.
     300,000), a count, the same in every rep, 8 cells. No rate and no open:
     the buffered cipher arm's recovery opens of section 8 are not in the list.
   - (c) better: 4 single cells; no family.
+
+## 17. The bounded comparison with the freeze, by alternated sittings
+
+`measure/tools/bsit.sh BOUND SIZE KEYS`: each sitting is `pair.sh`'s (room
+above the bound first, the SUPDB_ variables scrubbed)
+`bench ab --arms supdb,lmdb-nordahead --size SIZE --bound BOUND --ops-div 10 --reps 3 --keys KEYS --passes load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag --pairs ' '`,
+with the head's binary (H, `4485d54e`) and C0's (C) by turns and the arms'
+order turned between a binary's two sittings: H supdb first, C supdb first,
+C LMDB first, H LMDB first. LMDB is each sitting's control. Tables
+`measure/bsit/<name>-{H1,C1,C2,H2}.{out,err}`; read by
+`measure/tools/bsit_read.py` into `measure/cmp/bsit-<name>.txt`: a cell is
+listed where both of the head's medians lie on one side of both of C0's.
+
+- **1.25 GiB, 3M, numbered** (`b1280m-numbered-3000000`), 2.10GHz boot of
+  01:37Z: H1 04:13:36Z-04:27:03Z, C1 -04:41:54Z, C2 -04:53:23Z, H2 -05:04:53Z,
+  every sitting exit 0, no kill. A sitting takes 11 to 15 minutes.
+  supdb, head over C0: nothing worse. `scan entries_per_s` on one thread
+  1.28x (3.44e7 and 4.01e7 against 2.87e7 and 2.97e7; LMDB 1.00x), the one
+  timed cell with the head's sittings apart from C0's. One head sitting
+  read the scans at the sweep's first point at 1.06e7 where the other three
+  sittings read 3.7-3.8e7: two shapes, not resolved. Reads, threaded reads
+  and scans, both loads, bursts: within 0.94-1.07x with sittings overlapping.
+  Stepped and not compared: the mixes; the load's device bytes (LMDB's own
+  reads 1.40 at the head against 2.47 at C0, the counter's definition).
