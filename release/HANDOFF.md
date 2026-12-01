@@ -403,6 +403,15 @@ listed after.
   sets taken at `4485d54e` stand as the comparison with the freeze, with
   one bounded set and the quick rows taken again at it as a second
   sitting.
+- **The comparison out of core at ten million keys** (1 GiB, numbered, the
+  measurement's host): one sitting each of `4485d54e`, the freeze and
+  `5488cd3c` in one boot, supdb first, which resolves a factor and nothing
+  under it. No factor anywhere. The sitting of `4485d54e` read the lag
+  sweep's bursts about 0.8x of the freeze's relative to the control, with
+  every count of the bursts level and the device and the control slower
+  across that sitting; `5488cd3c` reads them 0.97x to 1.03x and nothing
+  worse than the freeze with reps apart. Read here as the sitting's
+  (`findings/recycle-read.md`, its last section).
 - **The closing flake loops** at `4485d54e`: three whole runs of `test`
   and `stride` beside four busy loops and three beside two, six of six
   green (`release/findings/flake-hunt-1/loop.sh 4 3` and `2 3`). Hunt 1

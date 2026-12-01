@@ -69,3 +69,26 @@ a longer run leaves it, each held as a premise by the kernel's count
 page is the cache's and the seven after it are not. With the advice taken
 out, `3 pages past the spare's first read from the device`. Linux's, and
 not under emulation, where no kernel answers.
+
+## On the measurement's host, at ten million keys
+
+The measurement took one sitting of `F` in the boot that held a sitting
+of `H` and one of the freeze (`bench ab --arms supdb,lmdb-nordahead --size
+10000000 --bound 1073741824 --ops-div 10 --reps 3 --keys numbered` with
+the bounded row's passes, supdb first in all three). supdb's
+`read_bytes_per_op` in the shuffled load, by rep: 0.02, 0.02, 0.01 at `F`,
+0.03, 0.02, 0.01 at the freeze, 0.06, 0.05, 0.05 at `H`.
+
+`H`'s sitting had read the lag sweep's bursts at 0.75x to 0.87x of the
+freeze's with the control at 0.94x, and the rotation's read was offered as
+the reason. It is not shown to be: by rep the bursts' faults, refaults and
+background reads were level between `H` and the freeze, the device
+answered a read in 0.66-1.7 ms in `H`'s sitting against 0.46-0.73, and
+LMDB read 0.77-0.97x across that sitting's cells. `F`'s bursts read 0.97x,
+0.98x and 1.03x of the freeze's at 1%, 10% and 100% (LMDB 0.93x, 0.99x,
+1.00x), and the lag pass alone here, the two suites by turns, read the
+10% burst level and the full rewrite within a twentieth. Between `H`'s
+sitting and `F`'s both the commit and the machine's hour changed, so the
+sitting is what the counts point at, and one read a rotation, a rotation
+a quarter of a million updates, could not carry a fifth of a burst.
+
