@@ -457,7 +457,14 @@ runs each (`bench ab --arms supdb-ingestcipher,supdb-ingest --size 300000
 file at `4485d54e`). No pairing resolves the price in time,
 the loads, reads and mixes alternated against the log without the headers
 and against the header written in a write of its own, nor in the device's
-bytes (`release/findings/wal-pages.md` at `1c46db23`). The recovery opens
+bytes (`release/findings/wal-pages.md` at `1c46db23`). On disk the headers
+are sixteen bytes of every 4,096 of a log file, which a store under a
+cipher shows after its ordered load, since its load goes through the log
+and the log stands when the load ends: its bytes on disk per byte stored
+read 2.489 against 2.486 at ten thousand keys and 2.469 against 2.465 at
+three hundred thousand, the segment and its ordered index byte for byte
+the same (`bench/examples/store_size.rs SIZE
+supdb-ingestcipher,supdb-cipher`, at `b3a043dc` and at `4485d54e`). The recovery opens
 were not among those pairings, and paid most: the log walked a second time
 for an empty file every store holds, copied out from around its headers,
 and its headers read through a mapping of their own, 172-183 ms against

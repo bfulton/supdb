@@ -717,6 +717,21 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   file to finish, and what else the open decrypts is unstamped. Done when
   the open's phases are stamped over both stores and it opens within its
   decryption's cost of the plain one.
+- [ ] **The log a store under a cipher keeps on disk after an ordered
+  load.** Under a cipher the ordered load goes through the log, and when
+  its `sync` answers the log's files stand beside the segment that holds
+  every record of them: 2.47 bytes on disk a byte stored where the plain
+  store holds 1.44, 1.16 of them the log (at ten thousand keys one file of
+  1.35 MB beside a segment of 1.44; at three hundred thousand a file kept
+  for the next rotation, 33.6 MB, and the live one, 6.7, beside 41.7), and
+  the encrypted comparators hold less at every rung of the encrypted quick
+  row. Since the pages, 0.39% of the log's bytes are their headers, which
+  is the 0.14% and 0.19% the cipher arms' bytes on disk rose by against
+  main (`bench/examples/store_size.rs SIZE supdb-ingestcipher,supdb-cipher`
+  at `b3a043dc` and at `4485d54e`, by file). Done when a log file a
+  manifest on the device covers holds no disk past the load's `sync`, with
+  the rotation's recycled file priced against freeing it, and the cipher
+  arms' bytes on disk read against the encrypted comparators' in a row.
 - [ ] **The encrypted roster past the quick scale, and the kernel's side.**
   The encrypted row is the quick scale's, its bounded cells two pairs an
   order at one bound, and encrypted LMDB stops at three hundred thousand
