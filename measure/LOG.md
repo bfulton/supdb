@@ -338,3 +338,38 @@ Boot of 2026-11-30T19:29Z, 2.10GHz class (checked before each run: same class, u
   under `measure/c0-here/ooc-cut/` (2.10GHz class; not resumable here).
 - The boot that held C0's halves of pairs 1 to 3 is gone, so a head row
   taken from here is not of their boot.
+
+# Third list: `4485d54e`, the commit of record
+
+`4485d54e` ("An open under a cipher reads its log where it lies; the fuzz's
+form builder keeps its class") is the commit the rows of record are taken
+at; nothing taken at `3001060f` is one. Detached worktree `/home/user/h44`,
+clean; default build (cargo reported 6m 40s) and enc build (6m 12s), both
+stamps `4485d54ead8624de2550ce7941666a1994dd4750`. The coordinator's plan from
+here, fitted to boots that last under five hours: the quick rows as pairs
+of one boot (head, then C0); the long rows' comparison with the freeze by
+alternated `bench ab` sittings of the two binaries; the head's long rows
+taken whole, alone, for the series.
+
+Boot of 2026-12-01T00:17Z, `x86_64/intel-r-xeon-r-processor-2.30ghz/4c/16g/hypervisor`.
+
+## 11. C0's bounded row, 1.25 GiB, numbered, second attempt — stopped on the coordinator's word
+
+- Start 2026-12-01T00:18:12Z on this boot, stopped by hand at 01:17Z in
+  rep 2 of the 10M rung: a lone C0 bounded row has no head row to be read
+  against unless a boot lasts seven hours. Not a kill under the bound. The
+  3M rung as it stood: `measure/c0-here/ooc-stopped/20261201T001820Z-b3a043d.json` (a record, not a row).
+
+## 12. The buffered cipher arm's open, C0 against `4485d54e`, alternated
+
+- 01:30:56Z to about 01:33Z, the two enc binaries C H H C C H H C, each
+  `./target-enc/release/bench ab --arms supdb-ingestcipher,supdb-ingest --size 300000 --passes recover --reps 3 --pairs open_ms`
+  (`measure/tools/altpair2.sh`; tables `measure/pairs2/encopen44-300k-*`).
+- `supdb-ingestcipher` medians, ms, in run order:
+  `recover open_ms` C 81.9, H 77.8, H 80.2, C 103.5, C 79.6, H 77.9, H 80.2, C 101.9;
+  `recover-shuffled open_ms` C 79.4, H 79.2, H 75.9, C 78.5, C 76.2, H 76.8, H 75.3, C 76.1.
+  The head's four runs read 77.8-80.2 and 75.3-79.2; C0's 79.6-103.5 (two
+  shapes, about 80 and about 102) and 76.1-79.4. Level: the 1.3x of
+  section 8 is gone at `4485d54e`.
+- The plain arm beside it (`supdb-ingest`, the same code path without the
+  cipher): `recover` 44.5-57.0 at C0, 46.3-48.7 at the head.
