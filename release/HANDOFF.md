@@ -390,6 +390,18 @@ listed after.
   fuzz sets (`Options::zpages_build_idle`), six of six green under the
   same load. The store's own conduct on a full machine is a roadmap item
   ("A form builder that is given no core").
+- **The closing flake loops** at `4485d54e`: three whole runs of `test`
+  and `stride` beside four busy loops and three beside two, six of six
+  green (`release/findings/flake-hunt-1/loop.sh 4 3` and `2 3`). Hunt 1
+  never ran the four-loop load; its first run here is what found the
+  fuzz's row above.
+- **The measurement's pairs of record at `4485d54e`**, head then freeze in
+  one boot: quick numbered and quick ids level, nothing worse than the
+  freeze, and the cipher arm's opens after a kill 78-80 ms against 80-104
+  on its host. Its container is restarted every one to five hours even
+  with a run held, so the long rows are compared with the freeze by
+  alternated sittings a rung, which a restart costs one of, and the head's
+  long rows are taken alone for the series.
 - **One session from here** (Bright, 2026-11-30), once the wal-format
   session is archived, but for the measurement, which gets a session and a
   machine of its own from the last code commit.
