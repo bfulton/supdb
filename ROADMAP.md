@@ -143,11 +143,12 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   it reads level, or the trade is priced against `supdb-noland` in the
   roster. Design: `docs/engine.md`, "Out of core: the second form".
 - [ ] **A scan pass that reads at a third with every count the same.** In
-  the bounded comparison with the freeze at three million keys under 1.25
-  GiB, two reps of three in one sitting of sixteen read the lag sweep's
-  first scans, on the store just settled, at 1.05e7 entries a second where
-  every other rep of both binaries read 2.5e7 to 3.9e7, with no fault, no
-  refault and no byte read in either shape (`bench ab --arms
+  the bounded comparison with the freeze at three million keys, three reps
+  of sixty over twenty sittings read the lag sweep's first scans, on the
+  store just settled, at 0.9e7 to 1.06e7 entries a second where the others
+  read 2.5e7 to 3.9e7: two in one sitting of the head's and one in a
+  sitting of the freeze's, so the shape is not this release's, with no
+  fault, no refault and no byte read in either shape (`bench ab --arms
   supdb,lmdb-nordahead --size 3000000 --bound 1342177280 --ops-div 10
   --reps 3 --keys numbered --passes
   load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag`,
@@ -158,6 +159,10 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   that divisor the pass is three thousand scans in ten milliseconds, which
   one stall of the thread moves by half. `bench/CLAUDE.md` has the same
   shape from another evening, unnamed ("a sitting that was the machine's").
+  The sweep's scans after the full rewrite are as short: one set of four
+  sittings read them 0.81x of the freeze's with the control level, and two
+  arms of one binary read them 1.08x and 1.23x apart here in the runs
+  above.
   Done when a rep that shows it is taken with the counters and the repeat
   on and the count or the stall that separates it is named, or a hundred
   passes at the row's own length show none.

@@ -412,6 +412,15 @@ listed after.
   across that sitting; `5488cd3c` reads them 0.97x to 1.03x and nothing
   worse than the freeze with reps apart. Read here as the sitting's
   (`findings/recycle-read.md`, its last section).
+- **The bounded set at `5488cd3c`** (three million keys, 1.25 GiB,
+  numbered, four alternated sittings against the freeze): the writer's
+  device reads are the freeze's again (0.012-0.014 an operation in the
+  shuffled load, 0.018 in the full rewrite), and every timed cell is
+  within a tenth but the lag sweep's scans after the full rewrite, 0.81x
+  with the control at 0.99x, a pass of some seventeen milliseconds at that
+  divisor that two arms of one binary read up to 1.23x apart here. The
+  slow first scans show once at the freeze too, by rep (the roadmap's
+  item). The head's long rows are being taken at `5488cd3c`.
 - **The closing flake loops** at `4485d54e`: three whole runs of `test`
   and `stride` beside four busy loops and three beside two, six of six
   green (`release/findings/flake-hunt-1/loop.sh 4 3` and `2 3`). Hunt 1
