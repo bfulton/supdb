@@ -499,3 +499,22 @@ listed where both of the head's medians lie on one side of both of C0's.
   and scans, both loads, bursts: within 0.94-1.07x with sittings overlapping.
   Stepped and not compared: the mixes; the load's device bytes (LMDB's own
   reads 1.40 at the head against 2.47 at C0, the counter's definition).
+- **1.25 GiB, 3M, ids** (`b1280m-ids-3000000`): 05:05:40Z to 05:54Z.
+  **1 GiB, 3M, numbered** (`b1024m-numbered-3000000`): 05:54:51Z to 06:44Z.
+  **1 GiB, 3M, ids** (`b1024m-ids-3000000`): 06:44:33Z to 07:38Z. Same boot;
+  all twelve sittings exit 0, no kill. Readings in `measure/cmp/bsit-<name>.txt`.
+- Across the four sets at 3M, supdb, head over C0:
+  - Worse, timed: nothing that holds. Single cells with the control apart
+    the same way or the head's two sittings barely apart (the ordered load
+    0.88x under 1.25 GiB with ids, LMDB 0.89x; lag scans at 10% under 1 GiB
+    with ids 0.84x).
+  - Worse, a count, in all four sets: the operating thread's device bytes
+    read an operation (`read_bytes_per_op`) in the shuffled load, 0.049-0.055
+    at the head against 0.012 at C0, and in the bursts at 100%, 0.073-0.080
+    against 0.017-0.024, and at 10%, 0.061 against 0. About four times, and
+    small: 0.05 bytes an operation is some 160 KB over a load of 3M keys.
+  - Better, timed: `scan entries_per_s` on one thread 1.21-1.28x in three
+    sets of four (LMDB 0.96-1.02x), 0.92x with sittings overlapping in the
+    fourth (1 GiB numbered); the sweep's first-point scans 1.22-1.26x in
+    the two sets of ids (LMDB 0.99-1.08x).
+  - Stepped and not compared: the mixes, the load's device bytes.

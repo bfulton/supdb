@@ -1,0 +1,50 @@
+b1024m-numbered-3000000: supdb's medians by sitting, H1 C1 C2 H2, and LMDB's
+  load          bytes_on_disk_per_byte       supdb      1.308      1.308      1.308      1.308   1.000x  | lmdb      1.147      1.147      1.147      1.147   1.000x 
+  load          device_bytes_per_byte        supdb      1.381      1.345      1.344      1.381   1.027x* | lmdb      1.394      2.466      2.466      1.394   0.565x* stepped
+  load          ops_per_s                    supdb  1.091e+06   1.03e+06  1.026e+06  1.047e+06   1.040x* | lmdb  6.627e+05  7.072e+05   7.57e+05  6.894e+05   0.923x*
+  load-shuffled ops_per_s                    supdb  4.306e+05  4.352e+05  4.184e+05  4.337e+05   1.013x  | lmdb  3.426e+04  3.108e+04  3.606e+04  3.285e+04   1.000x 
+  read          p99_us                       supdb      3.343      3.343      3.647      3.039   0.913x  | lmdb      4.383      4.447      3.855      4.959   1.125x 
+  read          reads_per_s                  supdb  1.451e+06   1.43e+06  1.418e+06  1.475e+06   1.027x* | lmdb   7.33e+05  7.093e+05  7.316e+05  7.078e+05   1.000x 
+  read          reads_per_s_2t               supdb   4.03e+06  4.337e+06   3.43e+06  3.949e+06   1.027x  | lmdb  1.598e+06   1.68e+06  1.728e+06  1.685e+06   0.963x 
+  read          reads_per_s_3t               supdb  6.099e+06  6.772e+06  5.698e+06  6.487e+06   1.009x  | lmdb  2.427e+06  2.578e+06  2.564e+06  2.484e+06   0.955x*
+  scan          entries_per_s                supdb  3.606e+07  3.545e+07  3.699e+07  3.062e+07   0.920x  | lmdb  2.467e+07   2.67e+07  2.087e+07  2.401e+07   1.023x 
+  scan          entries_per_s_2t             supdb  1.064e+08  9.827e+07  9.737e+07  1.019e+08   1.065x* | lmdb  5.047e+07  5.056e+07   5.32e+07   4.87e+07   0.956x*
+  scan          entries_per_s_3t             supdb  1.585e+08   1.54e+08  1.449e+08  1.264e+08   0.953x  | lmdb  7.406e+07  7.495e+07  7.297e+07  7.471e+07   1.006x 
+  scan-lag      entries_per_s_lag0pct        supdb  3.673e+07  3.653e+07  2.808e+07  3.105e+07   1.049x  | lmdb  1.513e+07    1.3e+07  1.436e+07  1.299e+07   1.028x 
+  scan-lag      entries_per_s_lag100pct      supdb  2.821e+07  2.301e+07  3.111e+07  2.526e+07   0.988x  | lmdb  1.436e+07  1.396e+07  1.333e+07   1.43e+07   1.050x*
+  scan-lag      entries_per_s_lag10pct       supdb  3.152e+07  2.759e+07  2.797e+07  3.113e+07   1.128x* | lmdb  1.522e+07  1.508e+07  1.047e+07  1.389e+07   1.139x 
+  scan-lag      entries_per_s_lag1pct        supdb  2.243e+07  1.886e+07   1.53e+07  1.909e+07   1.215x* | lmdb  1.298e+07  1.191e+07  1.454e+07  1.105e+07   0.908x 
+  scan-lag      updates_per_s_lag100pct      supdb  4.761e+05  4.616e+05  4.808e+05  4.461e+05   0.979x  | lmdb  2.784e+04  2.738e+04  2.774e+04  2.502e+04   0.959x 
+  scan-lag      updates_per_s_lag10pct       supdb  5.632e+05  5.495e+05  5.007e+05  5.995e+05   1.107x* | lmdb   2.86e+04  1.978e+04   3.02e+04  2.602e+04   1.093x 
+  scan-lag      updates_per_s_lag1pct        supdb   9.37e+05  8.644e+05  7.747e+05  8.392e+05   1.084x  | lmdb  2.685e+04  2.041e+04   2.86e+04  2.424e+04   1.043x 
+  scan-mixed    entries_per_s_2t             supdb  8.303e+07  8.118e+07  7.821e+07  7.358e+07   0.983x  | lmdb  5.007e+07  4.409e+07  4.824e+07  4.726e+07   1.054x 
+  scan-mixed    entries_per_s_3t             supdb  1.254e+08   1.17e+08   1.21e+08  1.255e+08   1.054x* | lmdb  7.375e+07  7.231e+07  7.535e+07  6.907e+07   0.967x 
+  ycsb-A        ops_per_s                    supdb  5.393e+05  5.547e+05  5.286e+05  5.299e+05   0.987x  | lmdb  6.521e+04  6.374e+04  7.097e+04   5.88e+04   0.921x  stepped
+  ycsb-B        ops_per_s                    supdb  1.382e+06  1.619e+06  1.468e+06  1.393e+06   0.899x* | lmdb  4.722e+05  4.891e+05  4.687e+05  4.668e+05   0.980x  stepped
+  ycsb-C        ops_per_s                    supdb  3.494e+06  3.492e+06  2.653e+06   3.44e+06   1.128x  | lmdb  1.608e+06  1.646e+06  1.624e+06  1.536e+06   0.961x* stepped
+  ycsb-D        ops_per_s                    supdb  1.325e+06  1.421e+06  1.335e+06  1.375e+06   0.980x  | lmdb  6.267e+05  5.946e+05   6.18e+05  6.092e+05   1.019x  stepped
+  ycsb-E        ops_per_s                    supdb  8.921e+05  7.723e+05  7.015e+05  8.695e+05   1.195x* | lmdb  3.822e+05  4.667e+05  5.035e+05  5.226e+05   0.933x  stepped
+  ycsb-F        ops_per_s                    supdb  5.496e+05  4.783e+05  5.279e+05  4.299e+05   0.973x  | lmdb  6.497e+04  6.469e+04    6.5e+04  6.138e+04   0.974x  stepped
+  ycsbs-A       ops_per_s                    supdb  5.727e+05  6.029e+05  5.556e+05  4.663e+05   0.897x  | lmdb  4.015e+04  3.924e+04  4.195e+04  3.835e+04   0.967x  stepped
+  ycsbs-B       ops_per_s                    supdb  1.385e+06  1.182e+06  1.237e+06  9.894e+05   0.981x  | lmdb  3.094e+05  2.819e+05  2.603e+05  2.767e+05   1.081x  stepped
+  ycsbs-C       ops_per_s                    supdb  2.503e+06  2.388e+06  2.269e+06  2.227e+06   1.016x  | lmdb  9.645e+05  9.698e+05  8.826e+05  7.818e+05   0.943x  stepped
+  ycsbs-D       ops_per_s                    supdb  1.736e+06  1.631e+06  1.432e+06  1.621e+06   1.096x  | lmdb  9.198e+05    7.9e+05  9.676e+05   9.18e+05   1.046x  stepped
+  ycsbs-E       ops_per_s                    supdb  5.245e+05  5.007e+05  4.609e+05  5.013e+05   1.067x* | lmdb  3.482e+05  3.273e+05   3.47e+05  3.398e+05   1.020x  stepped
+  ycsbs-F       ops_per_s                    supdb   4.35e+05  4.792e+05  4.196e+05  3.624e+05   0.887x  | lmdb  3.844e+04  3.811e+04  3.984e+04  3.872e+04   0.990x  stepped
+
+supdb cells where both head sittings lie on one side of both C0 sittings (head over C0; stepped cells left out):
+  lag-burst     read_bytes_per_op_lag100pct        3.746x worse (a count)
+  lag-burst     read_bytes_per_op_lag10pct           infx worse (a count)
+  lag-burst     read_bytes_per_op_lag1pct          0.250x better (a count)
+  lag-burst     read_us_per_io_lag100pct           4.415x worse (a count)  control lmdb 4.397x
+  load          ops_per_s                          1.040x better  control lmdb 0.923x (apart, other way)
+  load-shuffled bg_read_bytes_per_op               0.300x better (a count)
+  load-shuffled read_bytes_per_op                  3.885x worse (a count)  control lmdb 0.500x (apart, other way)
+  read          reads_per_s                        1.027x better  control lmdb 1.000x
+  scan          entries_per_s_2t                   1.065x better  control lmdb 0.956x (apart, other way)
+  scan-lag      entries_per_s_lag10pct             1.128x better  control lmdb 1.139x
+  scan-lag      entries_per_s_lag1pct              1.215x better  control lmdb 0.908x
+  scan-lag      updates_per_s_lag10pct             1.107x better  control lmdb 1.093x
+  scan-lag      weighted_ms_lag10pct               0.884x better (a count)  control lmdb 0.858x
+  scan-mixed    entries_per_s_3t                   1.054x better  control lmdb 0.967x
+  14 cells
