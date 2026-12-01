@@ -8221,6 +8221,101 @@ fn the_wal_drops_its_synced_frames_from_the_page_cache() {
     }
 }
 
+/// A rotation that takes the spare reads the spare's first eight bytes, to
+/// learn whether the file is laid in pages, and the file's head is out of
+/// the page cache by then, dropped behind its syncs. The read takes from
+/// the device the one page that holds them, which the header's write then
+/// lands in, and none ahead of it: by the kernel's default it read four,
+/// sixteen kilobytes on the writer's thread at every rotation where the
+/// write alone had read four.
+#[cfg(all(target_os = "linux", not(supdb_emulated)))]
+#[test]
+fn a_rotation_reads_one_page_of_the_spare_it_takes() {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::AsRawFd;
+    let d = dir("spare-one-page");
+    let opts = Options {
+        recycle_wal: true,
+        seal_bytes: 64 << 10,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    // Out of order, so the writes go through the log, and enough of them
+    // that the file a flush retires is many pages long.
+    for n in 0u32..3000 {
+        let i = n * 7919 % 3000;
+        db.append(format!("k{i:05}").as_bytes(), &[1u8; 64]);
+        if n % 50 == 49 {
+            db.commit().unwrap();
+        }
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let spare = std::fs::read_dir(&d)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("spare-"))
+        })
+        .expect("premise: a retired log kept as the spare");
+    let (ino, len) = {
+        let m = std::fs::metadata(&spare).unwrap();
+        (m.ino(), m.len() as usize)
+    };
+    const HEAD: usize = 8 * 4096;
+    assert!(
+        len >= HEAD,
+        "premise: a spare of eight pages, not {len} bytes"
+    );
+    // The spare's head as a store that ran longer leaves it: written back
+    // and out of the page cache.
+    {
+        let f = std::fs::File::open(&spare).unwrap();
+        f.sync_all().unwrap();
+        // SAFETY: a hint on an open descriptor.
+        let rc = unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        assert_eq!(rc, 0, "fadvise");
+    }
+    assert_eq!(
+        cached_pages(&spare, 0, HEAD),
+        0,
+        "premise: the spare's head out of the page cache before the rotation"
+    );
+    let (before, _, _) = db.wal_durable();
+    let mut fills = 0u32;
+    while db.wal_durable().0 == before {
+        db.append(format!("f{fills:05}").as_bytes(), &[2u8; 64]);
+        db.commit().unwrap();
+        fills += 1;
+        assert!(fills < 10_000, "the log never rotated");
+    }
+    let (live, _, written) = db.wal_durable();
+    assert_eq!(
+        std::fs::metadata(&live).unwrap().ino(),
+        ino,
+        "premise: the rotation took the spare"
+    );
+    assert!(
+        written < 4096,
+        "premise: the new life's writes within the file's first page: {written}"
+    );
+    assert_eq!(
+        cached_pages(&live, 0, 4096),
+        1,
+        "premise: the page the header was written in is the cache's"
+    );
+    let ahead = cached_pages(&live, 4096, HEAD - 4096);
+    assert_eq!(
+        ahead, 0,
+        "{ahead} pages past the spare's first read from the device for its eight bytes"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The seal grows with the store whatever the compact form's gate: a
 /// store whose threshold grew in core reads the same threshold with the
 /// gate away from the raw form, and a commit of twice the floor seals

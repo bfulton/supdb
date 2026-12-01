@@ -3694,6 +3694,15 @@ impl File {
         let _ = (at, len);
     }
 
+    /// `POSIX_FADV_RANDOM` over the whole file: a read through this open
+    /// takes from the device the pages it asks for and none ahead of them.
+    /// Nothing off Linux.
+    #[inline]
+    pub(crate) fn read_none_ahead(&self) {
+        #[cfg(target_os = "linux")]
+        let _ = self.advise(0, 0, libc::POSIX_FADV_RANDOM);
+    }
+
     /// `drop_range` over the whole file.
     #[inline]
     pub(crate) fn drop_all(&self) {

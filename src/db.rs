@@ -5903,10 +5903,17 @@ impl Wal {
             // Read through an open of its own: `open_write` opens for
             // writing alone, where a read fails, and every spare read so
             // was taken for unpaged and cut, so that no recycled file was
-            // pre-written any more.
+            // pre-written any more. And with no read ahead: the spare's
+            // head is out of the page cache by now, dropped behind its
+            // syncs, and for these eight bytes the kernel's default read
+            // four pages from the device at every rotation, where the
+            // header's write below, alone, had read the one it lands in.
             let mut h = [0u8; 8];
             let paged = vault::open(spare)
-                .and_then(|mut f| f.read_exact(&mut h))
+                .and_then(|mut f| {
+                    f.read_none_ahead();
+                    f.read_exact(&mut h)
+                })
                 .is_ok()
                 && wal_paged(&h);
             if !paged {
