@@ -151,9 +151,10 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   supdb,lmdb-nordahead --size 3000000 --bound 1342177280 --ops-div 10
   --reps 3 --keys numbered --passes
   load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag`,
-  the suite at `4485d54e`). Forty passes here did not show it, twenty of
-  the freeze's among them (`--arms supdb,supdb --passes lag --reps 5`, and
-  with `SUPDB_LAG_COUNTERS=1 SUPDB_SCAN_OPS=1 SUPDB_LAG_REPEAT=1`), and at
+  the suite at `4485d54e`). Thirty passes read rep by rep here did not
+  show it, ten of the freeze's among them (`--arms supdb,supdb --passes
+  lag --reps 5 --pairs ' '`, and ten of the head's with
+  `SUPDB_LAG_COUNTERS=1 SUPDB_SCAN_OPS=1 SUPDB_LAG_REPEAT=1`), and at
   that divisor the pass is three thousand scans in ten milliseconds, which
   one stall of the thread moves by half. `bench/CLAUDE.md` has the same
   shape from another evening, unnamed ("a sitting that was the machine's").
