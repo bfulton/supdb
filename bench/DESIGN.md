@@ -464,6 +464,23 @@ and its headers read through a mapping of their own, 172-183 ms against
 98-102, which no count of instructions showed and the first row taken
 against the freeze did.
 
+Three fixes are paid for in instructions beside it. Counted by function
+against the tree before them (`sh scripts/cost.sh b3a043dc` at
+`4485d54e`), every probe reads fewer instructions an operation than that
+tree (4 fewer on a durable load, 74 on a point read, 357 on a scan), but
+the shared table's point reads; and inside those totals three things
+gained.
+The bound on a key's and a value's length, tested at every write: 3.3 an
+operation of a batch (`batch_fits`) and 2 of a single write, for the
+refusal of a key a release build stored as another key and of a value
+that cut the log. The scans' limit counted in keys that hold a value and
+a page's answer of where the next begins: 7 an operation of the mixed
+round in `Reader::scan` and 7 in `Reader::emit_unsealed`. And the shared
+table's copy under its record's lock (`Options::shared_writers`, an
+experiment), made of atomic accesses so that a read beside a writer is no
+data race: 24 instructions a point read of a hundred-byte value and 34 of
+values of mixed lengths, the one total that rose, with the update level.
+
 Neither follows from the other. Ordered ingest cut supdb's device bytes
 from 2.63 to 1.48 and left its 1.44 on disk exactly where it was, because
 what went away was the WAL write and not a byte of the segment. The state

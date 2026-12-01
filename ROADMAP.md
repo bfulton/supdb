@@ -357,8 +357,13 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   level; the rest is on `write_shared`'s lines for the reader's leave, an
   atomic access and the chain's match (`release/findings/unsafe.md` at
   `07dec03b`, the third round); beside them `key_cells` looks its block up
-  three times for one header. Done when the commit that added them is named
-  and the update pairs at or above `1701c3f`'s in two sittings.
+  three times for one header. A point read of the table counts 24
+  instructions over main's at the suite's values and 34 at mixed lengths,
+  the copy out under the record's lock made of atomic accesses (`sh
+  scripts/cost.sh b3a043dc shared_read shared_read_mixed` at `4485d54e`).
+  Done when the commit that added them is named, the update pairs at or
+  above `1701c3f`'s in two sittings, and the read counts no more than
+  main's with ThreadSanitizer's group green.
 
 ## Low priority
 
