@@ -35,3 +35,12 @@ b1024m-ids-3000000 H2 start 2026-12-01T07:25:09Z
 b1024m-ids-3000000 H2 exit 0 end 2026-12-01T07:38:10Z
 b1024m-ids-3000000 DONE
 QUEUE DONE
+b1280m-numbered-10000000 H1 start 2026-12-01T07:38:41Z
+b1280m-numbered-10000000 H1 stopped on the coordinator's word 2026-12-01T07:48:53Z
+b1024m-numbered-10000000 H1 start 2026-12-01T07:48:53Z
+b1024m-numbered-10000000 H1 exit 0 end 2026-12-01T09:14:40Z
+b1024m-numbered-10000000 C1 start 2026-12-01T09:14:40Z
+b1024m-numbered-10000000 C1 exit 0 end 2026-12-01T10:34:08Z
+b1024m-numbered-10000000 C2 kept
+b1024m-numbered-10000000 H2 kept
+b1024m-numbered-10000000 DONE

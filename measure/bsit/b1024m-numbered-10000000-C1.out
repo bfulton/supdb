@@ -1,0 +1,1073 @@
+
+quantity                                   supdb lmdb-nordahead      B/A B above A   sign p
+bound-start group_bytes             1310720.0000  1310720.0000   1.000x     1/1      1.000
+bound-start process_bytes          13553664.0000 13602816.0000   1.004x     2/3      1.000
+bound-start room_above_bytes       13914624000.0000 13914116096.0000   1.000x     1/3      1.000
+lag-burst bg_read_bytes_per_op_lag100pct      633.5142        0.0000   0.000x     0/3      0.250
+lag-burst bg_read_bytes_per_op_lag10pct        0.0046        0.0000   0.000x     0/2      0.500
+lag-burst bg_read_bytes_per_op_lag1pct        0.0000        0.0000     NaNx     0/0      1.000
+lag-burst majfaults_per_op_lag100pct        0.0000        0.4563     NaNx     3/3      0.250
+lag-burst majfaults_per_op_lag10pct        0.0000        0.4568     NaNx     3/3      0.250
+lag-burst majfaults_per_op_lag1pct        0.0000        0.4582     NaNx     3/3      0.250
+lag-burst read_bytes_per_op_lag100pct        0.0096     1869.0521 195562.095x     3/3      0.250
+lag-burst read_bytes_per_op_lag10pct        0.0000     1871.1711     NaNx     3/3      0.250
+lag-burst read_bytes_per_op_lag1pct        0.0819     1876.7872 22910.000x     3/3      0.250
+lag-burst read_us_per_io_lag100pct      773.1321       32.9016   0.043x     0/3      0.250
+lag-burst read_us_per_io_lag10pct        83.3333       34.4063   0.413x     1/2      1.000
+lag-burst read_us_per_io_lag1pct        333.3333       33.5993   0.101x     1/3      1.000
+lag-burst refaults_per_op_lag100pct        0.0217        0.4563  21.074x     3/3      0.250
+lag-burst refaults_per_op_lag10pct        0.0000        0.4568 137048.667x     3/3      0.250
+lag-burst refaults_per_op_lag1pct         0.0000        0.4582     NaNx     3/3      0.250
+load bg_read_bytes_per_op               133.2183        0.0000   0.000x     0/3      0.250
+load bytes_on_disk_per_byte               1.9349        1.1465   0.593x     0/3      0.250
+load device_bytes_per_byte                1.9699        2.5537   1.296x     3/3      0.250
+load majfaults_per_op                     0.0000        0.0000     NaNx     3/3      0.250
+load ops_per_s                      1210789.5727   881911.5583   0.728x     0/3      0.250
+load read_bytes_per_op                    0.0016        0.0033   2.000x     3/3      0.250
+load read_us_per_io                    2744.5964      125.0000   0.046x     0/3      0.250
+load refaults_per_op                      0.0016        0.0000   0.001x     0/3      0.250
+load-shuffled bg_read_bytes_per_op      622.7067        0.0000   0.000x     0/3      0.250
+load-shuffled majfaults_per_op            0.0000        0.1270     NaNx     3/3      0.250
+load-shuffled ops_per_s              321260.5109    20996.2121   0.065x     0/3      0.250
+load-shuffled read_bytes_per_op           0.0188      520.2031 27609.283x     3/3      0.250
+load-shuffled read_us_per_io            463.1830       34.4386   0.074x     0/3      0.250
+load-shuffled refaults_per_op             0.1047        0.1270   1.214x     3/3      0.250
+prime us_per_page                         1.1086        1.3644   1.231x     2/3      1.000
+read bg_read_bytes_per_op                65.9046        0.0000   0.000x     0/3      0.250
+read bg_read_bytes_per_op_2t             19.6751        0.0020   0.000x     0/3      0.250
+read bg_read_bytes_per_op_3t             54.7512        0.0014   0.000x     0/3      0.250
+read majfaults_per_op                     0.0350        0.2199   6.291x     3/3      0.250
+read majfaults_per_op_2t                  0.0000        0.2073     NaNx     3/3      0.250
+read majfaults_per_op_3t                  0.0003        0.1985 775.409x     3/3      0.250
+read p99_us                              45.0550       61.9510   1.375x     3/3      0.250
+read read_bytes_per_op                  143.1716      900.7636   6.291x     3/3      0.250
+read read_bytes_per_op_2t                 0.0000      849.0086     NaNx     3/3      0.250
+read read_bytes_per_op_3t                 1.0486      813.0751 775.409x     3/3      0.250
+read read_us_per_io                     461.0825       33.2586   0.072x     0/3      0.250
+read read_us_per_io_2t                  960.0000       36.0916   0.038x     0/3      0.250
+read read_us_per_io_3t                  739.2857       42.2031   0.057x     0/3      0.250
+read reads_per_s                     349296.0306    90314.2903   0.259x     0/3      0.250
+read reads_per_s_2t                 2500471.0075   170854.4892   0.068x     0/3      0.250
+read reads_per_s_3t                 3225912.6882   227901.6169   0.071x     0/3      0.250
+read refaults_per_op                      0.0436        0.2199   5.038x     3/3      0.250
+read refaults_per_op_2t                   0.0000        0.2073     NaNx     3/3      0.250
+read refaults_per_op_3t                   0.0003        0.1985 775.411x     3/3      0.250
+scan bg_read_bytes_per_op               865.0752        0.0000   0.000x     0/3      0.250
+scan bg_read_bytes_per_op_2t            346.6322        0.0041   0.000x     0/3      0.250
+scan bg_read_bytes_per_op_3t            136.7777        0.0027   0.000x     0/3      0.250
+scan entries_per_s                 19089765.6139  2443139.4773   0.128x     0/3      0.250
+scan entries_per_s_2t              37739764.4076  4326139.8622   0.115x     0/3      0.250
+scan entries_per_s_3t              49401405.4183  5704984.5240   0.115x     0/3      0.250
+scan majfaults_per_op                     0.0000        0.8624     NaNx     3/3      0.250
+scan majfaults_per_op_2t                  0.0000        0.8688     NaNx     3/3      0.250
+scan majfaults_per_op_3t                  0.0000        0.8695     NaNx     3/3      0.250
+scan read_bytes_per_op                    0.0000     3532.3904     NaNx     3/3      0.250
+scan read_bytes_per_op_2t                 0.0000     3558.8014     NaNx     3/3      0.250
+scan read_bytes_per_op_3t                 0.0000     3561.5307     NaNx     3/3      0.250
+scan read_us_per_io                    1127.6596       31.3377   0.028x     0/3      0.250
+scan read_us_per_io_2t                 1457.7603       34.7877   0.024x     0/3      0.250
+scan read_us_per_io_3t                 1431.8182       41.3403   0.029x     0/3      0.250
+scan refaults_per_op                      0.0000        0.8624     NaNx     3/3      0.250
+scan refaults_per_op_2t                   0.0000        0.8688 579233.000x     3/3      0.250
+scan refaults_per_op_3t                   0.0000        0.8695 869515.333x     3/3      0.250
+scan-lag bg_read_bytes_per_op_lag0pct       54.0672        0.0000   0.000x     0/3      0.250
+scan-lag bg_read_bytes_per_op_lag100pct    42367.3856        0.0000   0.000x     0/3      0.250
+scan-lag bg_read_bytes_per_op_lag10pct    23728.5376        0.0000   0.000x     0/3      0.250
+scan-lag bg_read_bytes_per_op_lag1pct        0.0000        0.0000     NaNx     0/1      1.000
+scan-lag entries_per_s_lag0pct      2623838.4238   796838.7482   0.304x     0/3      0.250
+scan-lag entries_per_s_lag100pct    1080737.9322   878690.3201   0.813x     0/3      0.250
+scan-lag entries_per_s_lag10pct     1161306.2485   888257.3521   0.765x     0/3      0.250
+scan-lag entries_per_s_lag1pct      8081419.0034  3108473.5575   0.385x     0/3      0.250
+scan-lag majfaults_per_op_lag0pct         0.2460        2.6184  10.644x     3/3      0.250
+scan-lag majfaults_per_op_lag100pct        0.8455        2.6112   3.088x     3/3      0.250
+scan-lag majfaults_per_op_lag10pct        0.8749        2.5142   2.874x     3/3      0.250
+scan-lag majfaults_per_op_lag1pct         0.0000        0.6125     NaNx     3/3      0.250
+scan-lag read_bytes_per_op_lag0pct     3353.8048    10724.9664   3.198x     3/3      0.250
+scan-lag read_bytes_per_op_lag100pct     3463.1680    10695.4752   3.088x     3/3      0.250
+scan-lag read_bytes_per_op_lag10pct     3583.5904    10298.1632   2.874x     3/3      0.250
+scan-lag read_bytes_per_op_lag1pct        0.0000     2508.8000     NaNx     3/3      0.250
+scan-lag read_us_per_io_lag0pct          40.5333       33.2279   0.820x     0/3      0.250
+scan-lag read_us_per_io_lag100pct      1745.9354       31.0326   0.018x     0/3      0.250
+scan-lag read_us_per_io_lag10pct        410.5533       31.4215   0.077x     0/3      0.250
+scan-lag read_us_per_io_lag1pct           0.0000       35.2653     NaNx     1/1      1.000
+scan-lag refaults_per_op_lag0pct          0.4678        2.6184   5.597x     3/3      0.250
+scan-lag refaults_per_op_lag100pct       11.1891        2.6112   0.233x     0/3      0.250
+scan-lag refaults_per_op_lag10pct         6.6772        2.5142   0.377x     0/3      0.250
+scan-lag refaults_per_op_lag1pct          0.0000        0.6127     NaNx     3/3      0.250
+scan-lag updates_per_s_lag100pct     386703.3812    13927.4765   0.036x     0/3      0.250
+scan-lag updates_per_s_lag10pct      903466.9306    14016.9909   0.016x     0/3      0.250
+scan-lag updates_per_s_lag1pct      1282126.6810    14222.9805   0.011x     0/3      0.250
+scan-lag weighted_ms_lag100pct        41786.6395   668965.7913  16.009x     3/3      0.250
+scan-lag weighted_ms_lag10pct         18119.7969    87351.4426   4.821x     3/3      0.250
+scan-lag weighted_ms_lag1pct           2551.9755    13601.9069   5.330x     3/3      0.250
+scan-lag weighted_ms_lagall           59853.6626   768536.7641  12.840x     3/3      0.250
+scan-mixed bg_read_bytes_per_op_2t       56.7910        0.0020   0.000x     1/3      1.000
+scan-mixed bg_read_bytes_per_op_3t        0.0000        0.0027     NaNx     3/3      0.250
+scan-mixed entries_per_s_2t        25706996.2696  4279208.2007   0.166x     0/3      0.250
+scan-mixed entries_per_s_3t        38479128.8895  5652181.0045   0.147x     0/3      0.250
+scan-mixed majfaults_per_op_2t            0.0000        0.8722     NaNx     3/3      0.250
+scan-mixed majfaults_per_op_3t            0.0000        0.8712     NaNx     3/3      0.250
+scan-mixed read_bytes_per_op_2t           0.0000     3572.4308     NaNx     3/3      0.250
+scan-mixed read_bytes_per_op_3t           0.0000     3568.5827     NaNx     3/3      0.250
+scan-mixed read_us_per_io_2t           1482.0144       34.7132   0.023x     0/2      0.500
+scan-mixed refaults_per_op_2t             0.0000        0.8722     NaNx     3/3      0.250
+scan-mixed refaults_per_op_3t             0.0000        0.8712     NaNx     3/3      0.250
+ycsb-A bg_read_bytes_per_op               0.0000        0.0000     NaNx     0/1      1.000
+ycsb-A majfaults_per_op                   0.0000        0.0376     NaNx     3/3      0.250
+ycsb-A ops_per_s                     554835.1073    64826.8838   0.117x     0/3      0.250
+ycsb-A read_bytes_per_op                  0.0000      154.2141     NaNx     3/3      0.250
+ycsb-A read_us_per_io                  1214.9533       43.1609   0.036x     0/1      1.000
+ycsb-A refaults_per_op                    0.0000        0.0376     NaNx     3/3      0.250
+ycsb-B bg_read_bytes_per_op               0.0000        0.0000     NaNx     0/1      1.000
+ycsb-B majfaults_per_op                   0.0000        0.0420     NaNx     3/3      0.250
+ycsb-B ops_per_s                    1060653.5739   236520.9980   0.223x     0/3      0.250
+ycsb-B read_bytes_per_op                  0.0246      171.9334 6996.000x     3/3      0.250
+ycsb-B read_us_per_io                     0.0000       35.7805     NaNx     2/3      1.000
+ycsb-B refaults_per_op                    0.0000        0.0420     NaNx     3/3      0.250
+ycsb-C bg_read_bytes_per_op               0.0000        0.0000     NaNx     0/0      1.000
+ycsb-C majfaults_per_op                   0.0000        0.0542     NaNx     3/3      0.250
+ycsb-C ops_per_s                    1415896.9272   311573.0205   0.220x     0/3      0.250
+ycsb-C read_bytes_per_op                  0.0000      221.8717     NaNx     3/3      0.250
+ycsb-C refaults_per_op                    0.0000        0.0542     NaNx     3/3      0.250
+ycsb-D bg_read_bytes_per_op              74.5143        0.0000   0.000x     0/2      0.500
+ycsb-D majfaults_per_op                   0.0000        0.2019     NaNx     3/3      0.250
+ycsb-D ops_per_s                     506765.7563    93720.8439   0.185x     0/3      0.250
+ycsb-D read_bytes_per_op                  0.0000      826.9070     NaNx     3/3      0.250
+ycsb-D read_us_per_io                  1650.0000       32.5630   0.020x     0/2      0.500
+ycsb-D refaults_per_op                    0.0000        0.2019     NaNx     3/3      0.250
+ycsb-E bg_read_bytes_per_op             106.3893        0.0000   0.000x     0/2      0.500
+ycsb-E majfaults_per_op                   0.0000        0.0953     NaNx     3/3      0.250
+ycsb-E ops_per_s                     400221.7278   129667.5679   0.324x     0/3      0.250
+ycsb-E read_bytes_per_op                  0.0000      390.4136     NaNx     3/3      0.250
+ycsb-E read_us_per_io                  1441.6667       36.5687   0.025x     0/2      0.500
+ycsb-E refaults_per_op                    0.0000        0.0953     NaNx     3/3      0.250
+ycsb-F bg_read_bytes_per_op             132.4398        0.0000   0.000x     0/2      0.500
+ycsb-F majfaults_per_op                   0.0000        0.0356     NaNx     3/3      0.250
+ycsb-F ops_per_s                     392710.3929    64603.5776   0.165x     0/3      0.250
+ycsb-F read_bytes_per_op                  0.0000      145.8828     NaNx     3/3      0.250
+ycsb-F read_us_per_io                  2392.8571       41.1051   0.017x     0/2      0.500
+ycsb-F refaults_per_op                    0.0000        0.0356     NaNx     3/3      0.250
+ycsbs-A bg_read_bytes_per_op              0.0000        0.0000     NaNx     0/0      1.000
+ycsbs-A majfaults_per_op                  0.0000        0.1250     NaNx     3/3      0.250
+ycsbs-A ops_per_s                    443897.9492    37347.7105   0.084x     0/3      0.250
+ycsbs-A read_bytes_per_op                 0.0000      511.8433     NaNx     3/3      0.250
+ycsbs-A refaults_per_op                   0.0000        0.1250     NaNx     3/3      0.250
+ycsbs-B bg_read_bytes_per_op              0.0000        0.0000     NaNx     0/0      1.000
+ycsbs-B majfaults_per_op                  0.0000        0.1273     NaNx     3/3      0.250
+ycsbs-B ops_per_s                    642011.1608   110267.8909   0.172x     0/3      0.250
+ycsbs-B read_bytes_per_op                 0.0000      521.6246     NaNx     3/3      0.250
+ycsbs-B read_us_per_io                 1000.0000       32.5273   0.033x     0/1      1.000
+ycsbs-B refaults_per_op                   0.0000        0.1273     NaNx     3/3      0.250
+ycsbs-C bg_read_bytes_per_op              0.0000        0.0000     NaNx     0/0      1.000
+ycsbs-C majfaults_per_op                  0.0000        0.1356     NaNx     3/3      0.250
+ycsbs-C ops_per_s                    546359.9230   143650.9156   0.263x     0/3      0.250
+ycsbs-C read_bytes_per_op                 0.0000      555.3428     NaNx     3/3      0.250
+ycsbs-C refaults_per_op                   0.0000        0.1356     NaNx     3/3      0.250
+ycsbs-D bg_read_bytes_per_op              0.0000        0.0000     NaNx     0/0      1.000
+ycsbs-D majfaults_per_op                  0.0003        0.0556 201.587x     3/3      0.250
+ycsbs-D ops_per_s                    810630.5475   204681.2851   0.252x     0/3      0.250
+ycsbs-D read_bytes_per_op                 1.1305      227.8928 201.587x     3/3      0.250
+ycsbs-D read_us_per_io                   89.1089       35.2650   0.396x     0/3      0.250
+ycsbs-D refaults_per_op                   0.0003        0.0556 201.587x     3/3      0.250
+ycsbs-E bg_read_bytes_per_op              0.0000        0.0000     NaNx     0/0      1.000
+ycsbs-E majfaults_per_op                  0.0036        0.3551  99.124x     3/3      0.250
+ycsbs-E ops_per_s                    162576.4894    52635.0800   0.324x     0/3      0.250
+ycsbs-E read_bytes_per_op                14.6718     1454.3310  99.124x     3/3      0.250
+ycsbs-E read_us_per_io                   83.7521       31.2975   0.374x     0/3      0.250
+ycsbs-E refaults_per_op                   0.0036        0.3551  99.625x     3/3      0.250
+ycsbs-F bg_read_bytes_per_op              0.0000        0.0000     NaNx     0/0      1.000
+ycsbs-F majfaults_per_op                  0.0000        0.1262     NaNx     3/3      0.250
+ycsbs-F ops_per_s                    346690.0923    29050.9827   0.084x     0/3      0.250
+ycsbs-F read_bytes_per_op                 0.0000      517.0289     NaNx     3/3      0.250
+ycsbs-F refaults_per_op                   0.0000        0.1262     NaNx     3/3      0.250
+
+180 quantities: 0 marked *, where a coin marks about 9.0; 0 marked **, which holds for the table as a whole (Holm)
+
+bound-start group_bytes by rep (A first on even reps):
+  rep   1       1310720.00      1572864.00    1.200x
+  rep   2       1310720.00      1310720.00    1.000x
+  rep   3       1310720.00      1310720.00    1.000x
+
+bound-start process_bytes by rep (A first on even reps):
+  rep   1      13660160.00     13475840.00    0.987x
+  rep   2      13463552.00     13602816.00    1.010x
+  rep   3      13553664.00     13955072.00    1.030x
+
+bound-start room_above_bytes by rep (A first on even reps):
+  rep   1   13916577792.00  13919080448.00    1.000x
+  rep   2   13914624000.00  13914116096.00    1.000x
+  rep   3   13913878528.00  13913403392.00    1.000x
+
+lag-burst bg_read_bytes_per_op_lag100pct by rep (A first on even reps):
+  rep   1           636.09            0.00    0.000x
+  rep   2           633.51            0.00    0.000x
+  rep   3           611.94            0.00    0.000x
+
+lag-burst bg_read_bytes_per_op_lag10pct by rep (A first on even reps):
+  rep   1             0.02            0.00    0.000x
+  rep   2             0.00            0.00    0.000x
+  rep   3             0.00            0.00      NaNx
+
+lag-burst bg_read_bytes_per_op_lag1pct by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+lag-burst majfaults_per_op_lag100pct by rep (A first on even reps):
+  rep   1             0.00            0.46      NaNx
+  rep   2             0.00            0.46      NaNx
+  rep   3             0.00            0.46      NaNx
+
+lag-burst majfaults_per_op_lag10pct by rep (A first on even reps):
+  rep   1             0.00            0.46      NaNx
+  rep   2             0.00            0.46      NaNx
+  rep   3             0.00            0.46      NaNx
+
+lag-burst majfaults_per_op_lag1pct by rep (A first on even reps):
+  rep   1             0.00            0.46      NaNx
+  rep   2             0.00            0.46      NaNx
+  rep   3             0.00            0.46      NaNx
+
+lag-burst read_bytes_per_op_lag100pct by rep (A first on even reps):
+  rep   1             0.01         1868.80  146651.536x
+  rep   2             0.01         1869.05  195562.095x
+  rep   3             0.01         1869.20  195578.048x
+
+lag-burst read_bytes_per_op_lag10pct by rep (A first on even reps):
+  rep   1             0.09         1871.17  20557.300x
+  rep   2             0.00         1872.17      NaNx
+  rep   3             0.00         1871.03      NaNx
+
+lag-burst read_bytes_per_op_lag1pct by rep (A first on even reps):
+  rep   1             0.12         1876.01  15267.000x
+  rep   2             0.08         1876.79  22910.000x
+  rep   3             0.08         1878.59  22932.000x
+
+lag-burst read_us_per_io_lag100pct by rep (A first on even reps):
+  rep   1           741.78           33.87    0.046x
+  rep   2           790.56           32.90    0.042x
+  rep   3           773.13           32.75    0.042x
+
+lag-burst read_us_per_io_lag10pct by rep (A first on even reps):
+  rep   1            83.33           34.41    0.413x
+  rep   2             0.00           33.61      NaNx
+
+lag-burst read_us_per_io_lag1pct by rep (A first on even reps):
+  rep   1           333.33           34.96    0.105x
+  rep   2             0.00           32.67      NaNx
+  rep   3           500.00           33.60    0.067x
+
+lag-burst refaults_per_op_lag100pct by rep (A first on even reps):
+  rep   1             0.02            0.46   20.320x
+  rep   2             0.02            0.46   21.074x
+  rep   3             0.02            0.46   22.015x
+
+lag-burst refaults_per_op_lag10pct by rep (A first on even reps):
+  rep   1             0.00            0.46  13704.867x
+  rep   2             0.00            0.46  137121.667x
+  rep   3             0.00            0.46      NaNx
+
+lag-burst refaults_per_op_lag1pct by rep (A first on even reps):
+  rep   1             0.00            0.46  45802.000x
+  rep   2             0.00            0.46      NaNx
+  rep   3             0.00            0.46      NaNx
+
+load bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1           127.57            0.00    0.000x
+  rep   2           142.02            0.00    0.000x
+  rep   3           133.22            0.00    0.000x
+
+load bytes_on_disk_per_byte by rep (A first on even reps):
+  rep   1             1.93            1.15    0.594x
+  rep   2             1.93            1.15    0.593x
+  rep   3             1.95            1.15    0.589x
+
+load device_bytes_per_byte by rep (A first on even reps):
+  rep   1             1.97            2.55    1.298x
+  rep   2             1.97            2.55    1.296x
+  rep   3             1.98            2.55    1.288x
+
+load majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+load ops_per_s by rep (A first on even reps):
+  rep   1       1100150.84       751437.31    0.683x
+  rep   2       1210789.57       881911.56    0.728x
+  rep   3       1340289.39       941550.27    0.702x
+
+load read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.01    1.182x
+  rep   2             0.00            0.00    2.000x
+  rep   3             0.00            0.00    2.000x
+
+load read_us_per_io by rep (A first on even reps):
+  rep   1          2329.33          166.67    0.072x
+  rep   2          2882.60          125.00    0.043x
+  rep   3          2744.60            0.00    0.000x
+
+load refaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00    0.001x
+  rep   2             0.00            0.00    0.001x
+  rep   3             0.00            0.00    0.001x
+
+load-shuffled bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1           608.03            0.00    0.000x
+  rep   2           644.68            0.00    0.000x
+  rep   3           622.71            0.00    0.000x
+
+load-shuffled majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.13      NaNx
+  rep   2             0.00            0.13      NaNx
+  rep   3             0.00            0.13      NaNx
+
+load-shuffled ops_per_s by rep (A first on even reps):
+  rep   1        321260.51        20098.14    0.063x
+  rep   2        313247.25        21416.07    0.068x
+  rep   3        332596.89        20996.21    0.063x
+
+load-shuffled read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.03          520.96  19270.818x
+  rep   2             0.02          519.07  27549.109x
+  rep   3             0.01          520.20  38485.667x
+
+load-shuffled read_us_per_io by rep (A first on even reps):
+  rep   1           463.18           35.90    0.078x
+  rep   2           729.12           34.12    0.047x
+  rep   3           458.70           34.44    0.075x
+
+load-shuffled refaults_per_op by rep (A first on even reps):
+  rep   1             0.10            0.13    1.215x
+  rep   2             0.11            0.13    1.165x
+  rep   3             0.10            0.13    1.219x
+
+prime us_per_page by rep (A first on even reps):
+  rep   1             1.10            1.36    1.239x
+  rep   2             1.80            1.30    0.725x
+  rep   3             1.11            1.54    1.386x
+
+read bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1            65.90            0.00    0.000x
+  rep   2            68.02            0.00    0.000x
+  rep   3            53.12            0.00    0.000x
+
+read bg_read_bytes_per_op_2t by rep (A first on even reps):
+  rep   1            38.60            0.00    0.000x
+  rep   2            19.68            0.00    0.000x
+  rep   3            17.45            0.00    0.000x
+
+read bg_read_bytes_per_op_3t by rep (A first on even reps):
+  rep   1            62.89            0.00    0.000x
+  rep   2            54.75            0.00    0.000x
+  rep   3            49.24            0.00    0.000x
+
+read majfaults_per_op by rep (A first on even reps):
+  rep   1             0.04            0.22    6.149x
+  rep   2             0.03            0.22    7.070x
+  rep   3             0.03            0.22    6.291x
+
+read majfaults_per_op_2t by rep (A first on even reps):
+  rep   1             0.00            0.21      NaNx
+  rep   2             0.00            0.21      NaNx
+  rep   3             0.00            0.21      NaNx
+
+read majfaults_per_op_3t by rep (A first on even reps):
+  rep   1             0.00            0.20  776.688x
+  rep   2             0.00            0.20  547.347x
+  rep   3             0.00            0.20      NaNx
+
+read p99_us by rep (A first on even reps):
+  rep   1            45.05           66.05    1.466x
+  rep   2            48.64           61.95    1.274x
+  rep   3            42.24           56.83    1.345x
+
+read read_bytes_per_op by rep (A first on even reps):
+  rep   1           146.54          901.03    6.149x
+  rep   2           127.41          900.76    7.070x
+  rep   3           143.17          900.68    6.291x
+
+read read_bytes_per_op_2t by rep (A first on even reps):
+  rep   1             0.00          848.81      NaNx
+  rep   2             0.00          849.01      NaNx
+  rep   3             0.00          850.46      NaNx
+
+read read_bytes_per_op_3t by rep (A first on even reps):
+  rep   1             1.05          814.41  776.685x
+  rep   2             1.49          813.08  547.347x
+  rep   3             0.00          803.56      NaNx
+
+read read_us_per_io by rep (A first on even reps):
+  rep   1           609.52           33.41    0.055x
+  rep   2           461.08           33.26    0.072x
+  rep   3           338.57           30.56    0.090x
+
+read read_us_per_io_2t by rep (A first on even reps):
+  rep   1          1078.59           37.32    0.035x
+  rep   2           960.00           36.09    0.038x
+  rep   3           950.55           34.80    0.037x
+
+read read_us_per_io_3t by rep (A first on even reps):
+  rep   1           739.29           42.20    0.057x
+  rep   2           670.34           42.60    0.064x
+  rep   3          1388.10           41.01    0.030x
+
+read reads_per_s by rep (A first on even reps):
+  rep   1        347916.24        88989.69    0.256x
+  rep   2        349296.03        90314.29    0.259x
+  rep   3        382941.95        96519.27    0.252x
+
+read reads_per_s_2t by rep (A first on even reps):
+  rep   1       2500471.01       164357.34    0.066x
+  rep   2       2412854.58       170854.49    0.071x
+  rep   3       2723882.71       176235.56    0.065x
+
+read reads_per_s_3t by rep (A first on even reps):
+  rep   1       3031463.70       227282.93    0.075x
+  rep   2       3225912.69       227901.62    0.071x
+  rep   3       3631925.19       241504.65    0.066x
+
+read refaults_per_op by rep (A first on even reps):
+  rep   1             0.05            0.22    4.611x
+  rep   2             0.04            0.22    5.038x
+  rep   3             0.04            0.22    5.058x
+
+read refaults_per_op_2t by rep (A first on even reps):
+  rep   1             0.00            0.21  138153.667x
+  rep   2             0.00            0.21      NaNx
+  rep   3             0.00            0.21      NaNx
+
+read refaults_per_op_3t by rep (A first on even reps):
+  rep   1             0.00            0.20  776.688x
+  rep   2             0.00            0.20  545.844x
+  rep   3             0.00            0.20      NaNx
+
+scan bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1          3026.12            0.00    0.000x
+  rep   2           865.08            0.00    0.000x
+  rep   3           865.08            0.00    0.000x
+
+scan bg_read_bytes_per_op_2t by rep (A first on even reps):
+  rep   1           303.72            0.00    0.000x
+  rep   2           346.63            0.00    0.000x
+  rep   3           351.43            0.00    0.000x
+
+scan bg_read_bytes_per_op_3t by rep (A first on even reps):
+  rep   1           185.84            0.00    0.000x
+  rep   2           124.21            0.00    0.000x
+  rep   3           136.78            0.00    0.000x
+
+scan entries_per_s by rep (A first on even reps):
+  rep   1      17502212.98      2443139.48    0.140x
+  rep   2      19278450.03      2382804.80    0.124x
+  rep   3      19089765.61      2501888.66    0.131x
+
+scan entries_per_s_2t by rep (A first on even reps):
+  rep   1      37333938.25      4097568.95    0.110x
+  rep   2      37739764.41      4326139.86    0.115x
+  rep   3      41193666.79      4362018.57    0.106x
+
+scan entries_per_s_3t by rep (A first on even reps):
+  rep   1      46887060.45      5502164.95    0.117x
+  rep   2      49401405.42      5704984.52    0.115x
+  rep   3      51158167.77      5892826.71    0.115x
+
+scan majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.86      NaNx
+  rep   2             0.00            0.86      NaNx
+  rep   3             0.00            0.87      NaNx
+
+scan majfaults_per_op_2t by rep (A first on even reps):
+  rep   1             0.00            0.87      NaNx
+  rep   2             0.00            0.87  2711.173x
+  rep   3             0.00            0.87      NaNx
+
+scan majfaults_per_op_3t by rep (A first on even reps):
+  rep   1             0.00            0.87      NaNx
+  rep   2             0.00            0.87      NaNx
+  rep   3             0.00            0.87      NaNx
+
+scan read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00         3502.90      NaNx
+  rep   2             0.00         3532.39      NaNx
+  rep   3             0.00         3573.35      NaNx
+
+scan read_bytes_per_op_2t by rep (A first on even reps):
+  rep   1             0.00         3558.80      NaNx
+  rep   2             1.31         3553.59  2711.173x
+  rep   3             0.00         3560.84      NaNx
+
+scan read_bytes_per_op_3t by rep (A first on even reps):
+  rep   1             0.00         3563.62      NaNx
+  rep   2             0.00         3561.53      NaNx
+  rep   3             0.00         3560.42      NaNx
+
+scan read_us_per_io by rep (A first on even reps):
+  rep   1          1666.67           31.34    0.019x
+  rep   2          1127.66           32.12    0.028x
+  rep   3           878.05           29.92    0.034x
+
+scan read_us_per_io_2t by rep (A first on even reps):
+  rep   1          1541.18           36.66    0.024x
+  rep   2          1313.18           34.79    0.026x
+  rep   3          1457.76           34.37    0.024x
+
+scan read_us_per_io_3t by rep (A first on even reps):
+  rep   1          1482.63           42.78    0.029x
+  rep   2          1402.50           41.34    0.029x
+  rep   3          1431.82           40.08    0.028x
+
+scan refaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.86  2851.333x
+  rep   2             0.00            0.86      NaNx
+  rep   3             0.00            0.87      NaNx
+
+scan refaults_per_op_2t by rep (A first on even reps):
+  rep   1             0.00            0.87  579233.000x
+  rep   2             0.00            0.87  2681.845x
+  rep   3             0.00            0.87  579565.333x
+
+scan refaults_per_op_3t by rep (A first on even reps):
+  rep   1             0.00            0.87  435013.500x
+  rep   2             0.00            0.87  869515.333x
+  rep   3             0.00            0.87      NaNx
+
+scan-lag bg_read_bytes_per_op_lag0pct by rep (A first on even reps):
+  rep   1            54.07            0.00    0.000x
+  rep   2          6914.87            0.00    0.000x
+  rep   3            53.66            0.00    0.000x
+
+scan-lag bg_read_bytes_per_op_lag100pct by rep (A first on even reps):
+  rep   1         33207.91            0.00    0.000x
+  rep   2         45371.39            0.00    0.000x
+  rep   3         42367.39            0.00    0.000x
+
+scan-lag bg_read_bytes_per_op_lag10pct by rep (A first on even reps):
+  rep   1         22483.76            0.00    0.000x
+  rep   2         25549.21            0.00    0.000x
+  rep   3         23728.54            0.00    0.000x
+
+scan-lag bg_read_bytes_per_op_lag1pct by rep (A first on even reps):
+  rep   1             9.83            0.00    0.000x
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+scan-lag entries_per_s_lag0pct by rep (A first on even reps):
+  rep   1       2618138.53       786650.56    0.300x
+  rep   2       2623838.42       818927.78    0.312x
+  rep   3       2642888.29       796838.75    0.302x
+
+scan-lag entries_per_s_lag100pct by rep (A first on even reps):
+  rep   1        860414.59       843314.52    0.980x
+  rep   2       1080737.93       878690.32    0.813x
+  rep   3       1183137.37       893031.63    0.755x
+
+scan-lag entries_per_s_lag10pct by rep (A first on even reps):
+  rep   1       2407306.74       852659.65    0.354x
+  rep   2       1043691.19       919063.72    0.881x
+  rep   3       1161306.25       888257.35    0.765x
+
+scan-lag entries_per_s_lag1pct by rep (A first on even reps):
+  rep   1       6308596.17      2818727.18    0.447x
+  rep   2       8081419.00      3108473.56    0.385x
+  rep   3       8121743.97      3112900.60    0.383x
+
+scan-lag majfaults_per_op_lag0pct by rep (A first on even reps):
+  rep   1             0.24            2.62   10.805x
+  rep   2             0.25            2.62   10.668x
+  rep   3             0.30            2.62    8.784x
+
+scan-lag majfaults_per_op_lag100pct by rep (A first on even reps):
+  rep   1             0.95            2.61    2.755x
+  rep   2             0.79            2.62    3.308x
+  rep   3             0.85            2.61    3.087x
+
+scan-lag majfaults_per_op_lag10pct by rep (A first on even reps):
+  rep   1             0.08            2.51   32.722x
+  rep   2             0.87            2.52    2.875x
+  rep   3             0.88            2.51    2.843x
+
+scan-lag majfaults_per_op_lag1pct by rep (A first on even reps):
+  rep   1             0.00            0.61      NaNx
+  rep   2             0.00            0.62      NaNx
+  rep   3             0.00            0.61      NaNx
+
+scan-lag read_bytes_per_op_lag0pct by rep (A first on even reps):
+  rep   1          2991.31        10715.55    3.582x
+  rep   2          3353.80        10749.13    3.205x
+  rep   3          3720.81        10724.97    2.882x
+
+scan-lag read_bytes_per_op_lag100pct by rep (A first on even reps):
+  rep   1          3882.19        10695.48    2.755x
+  rep   2          3240.35        10717.59    3.308x
+  rep   3          3463.17        10689.74    3.087x
+
+scan-lag read_bytes_per_op_lag10pct by rep (A first on even reps):
+  rep   1           313.75        10266.62   32.722x
+  rep   2          3583.59        10302.67    2.875x
+  rep   3          3621.68        10298.16    2.843x
+
+scan-lag read_bytes_per_op_lag1pct by rep (A first on even reps):
+  rep   1             0.00         2508.80      NaNx
+  rep   2             0.00         2535.01      NaNx
+  rep   3             0.00         2496.92      NaNx
+
+scan-lag read_us_per_io_lag0pct by rep (A first on even reps):
+  rep   1            40.53           34.06    0.840x
+  rep   2           273.18           33.23    0.122x
+  rep   3            32.97           32.96    1.000x
+
+scan-lag read_us_per_io_lag100pct by rep (A first on even reps):
+  rep   1          1745.94           31.21    0.018x
+  rep   2          2544.44           31.03    0.012x
+  rep   3          1287.97           30.54    0.024x
+
+scan-lag read_us_per_io_lag10pct by rep (A first on even reps):
+  rep   1         10864.59           34.15    0.003x
+  rep   2           410.55           31.05    0.076x
+  rep   3            92.83           31.42    0.338x
+
+scan-lag read_us_per_io_lag1pct by rep (A first on even reps):
+  rep   1             0.00           35.27      NaNx
+
+scan-lag refaults_per_op_lag0pct by rep (A first on even reps):
+  rep   1             0.35            2.62    7.445x
+  rep   2             1.96            2.62    1.337x
+  rep   3             0.47            2.62    5.597x
+
+scan-lag refaults_per_op_lag100pct by rep (A first on even reps):
+  rep   1             7.99            2.61    0.327x
+  rep   2            11.87            2.62    0.220x
+  rep   3            11.19            2.61    0.233x
+
+scan-lag refaults_per_op_lag10pct by rep (A first on even reps):
+  rep   1             5.57            2.51    0.450x
+  rep   2             7.11            2.52    0.354x
+  rep   3             6.68            2.51    0.377x
+
+scan-lag refaults_per_op_lag1pct by rep (A first on even reps):
+  rep   1             0.00            0.61  255.292x
+  rep   2             0.00            0.62      NaNx
+  rep   3             0.00            0.61      NaNx
+
+scan-lag updates_per_s_lag100pct by rep (A first on even reps):
+  rep   1        386703.38        13656.44    0.035x
+  rep   2        386585.23        13927.48    0.036x
+  rep   3        403784.14        14040.78    0.035x
+
+scan-lag updates_per_s_lag10pct by rep (A first on even reps):
+  rep   1        804676.78        14038.93    0.017x
+  rep   2        903466.93        14016.99    0.016x
+  rep   3       1002438.32        13881.30    0.014x
+
+scan-lag updates_per_s_lag1pct by rep (A first on even reps):
+  rep   1       1140092.18        14264.42    0.013x
+  rep   2       1295964.17        13951.12    0.011x
+  rep   3       1282126.68        14222.98    0.011x
+
+scan-lag weighted_ms_lag100pct by rep (A first on even reps):
+  rep   1         46518.26       682745.63   14.677x
+  rep   2         41786.64       668965.79   16.009x
+  rep   3         39193.34       663385.59   16.926x
+
+scan-lag weighted_ms_lag10pct by rep (A first on even reps):
+  rep   1          9426.50        87563.49    9.289x
+  rep   2         20158.92        85969.07    4.265x
+  rep   3         18119.80        87351.44    4.821x
+
+scan-lag weighted_ms_lag1pct by rep (A first on even reps):
+  rep   1          3257.99        14105.85    4.330x
+  rep   2          2551.98        13601.91    5.330x
+  rep   3          2540.52        13455.75    5.296x
+
+scan-lag weighted_ms_lagall by rep (A first on even reps):
+  rep   1         59202.75       784414.97   13.250x
+  rep   2         64497.53       768536.76   11.916x
+  rep   3         59853.66       764192.79   12.768x
+
+scan-mixed bg_read_bytes_per_op_2t by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2            56.79            0.00    0.000x
+  rep   3            59.62            0.00    0.000x
+
+scan-mixed bg_read_bytes_per_op_3t by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+scan-mixed entries_per_s_2t by rep (A first on even reps):
+  rep   1      25706996.27      4188823.42    0.163x
+  rep   2      24862215.83      4279208.20    0.172x
+  rep   3      26309988.37      4335470.02    0.165x
+
+scan-mixed entries_per_s_3t by rep (A first on even reps):
+  rep   1      38479128.89      5483957.05    0.143x
+  rep   2      37281960.58      5652181.00    0.152x
+  rep   3      39228085.78      5694111.92    0.145x
+
+scan-mixed majfaults_per_op_2t by rep (A first on even reps):
+  rep   1             0.00            0.87      NaNx
+  rep   2             0.00            0.87      NaNx
+  rep   3             0.00            0.87      NaNx
+
+scan-mixed majfaults_per_op_3t by rep (A first on even reps):
+  rep   1             0.00            0.87      NaNx
+  rep   2             0.00            0.87      NaNx
+  rep   3             0.00            0.87      NaNx
+
+scan-mixed read_bytes_per_op_2t by rep (A first on even reps):
+  rep   1             0.00         3573.16      NaNx
+  rep   2             0.00         3572.43      NaNx
+  rep   3             0.00         3571.48      NaNx
+
+scan-mixed read_bytes_per_op_3t by rep (A first on even reps):
+  rep   1             0.00         3571.00      NaNx
+  rep   2             0.00         3564.71      NaNx
+  rep   3             0.00         3568.58      NaNx
+
+scan-mixed read_us_per_io_2t by rep (A first on even reps):
+  rep   1          1482.01           34.70    0.023x
+  rep   2          1425.80           34.71    0.024x
+
+scan-mixed refaults_per_op_2t by rep (A first on even reps):
+  rep   1             0.00            0.87      NaNx
+  rep   2             0.00            0.87      NaNx
+  rep   3             0.00            0.87      NaNx
+
+scan-mixed refaults_per_op_3t by rep (A first on even reps):
+  rep   1             0.00            0.87      NaNx
+  rep   2             0.00            0.87      NaNx
+  rep   3             0.00            0.87      NaNx
+
+ycsb-A bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1           202.16            0.00    0.000x
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsb-A majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.04      NaNx
+  rep   2             0.00            0.04      NaNx
+  rep   3             0.00            0.04      NaNx
+
+ycsb-A ops_per_s by rep (A first on even reps):
+  rep   1        524571.87        60518.47    0.115x
+  rep   2        554835.11        64826.88    0.117x
+  rep   3        639444.35        69194.62    0.108x
+
+ycsb-A read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00          154.88      NaNx
+  rep   2             0.00          154.21      NaNx
+  rep   3             0.00          153.72      NaNx
+
+ycsb-A read_us_per_io by rep (A first on even reps):
+  rep   1          1214.95           43.16    0.036x
+
+ycsb-A refaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.04      NaNx
+  rep   2             0.00            0.04      NaNx
+  rep   3             0.00            0.04      NaNx
+
+ycsb-B bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1           262.96            0.00    0.000x
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsb-B majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.04      NaNx
+  rep   2             0.00            0.04      NaNx
+  rep   3             0.00            0.04      NaNx
+
+ycsb-B ops_per_s by rep (A first on even reps):
+  rep   1       1032291.56       236521.00    0.229x
+  rep   2       1095743.71       243114.27    0.222x
+  rep   3       1060653.57       231943.58    0.219x
+
+ycsb-B read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.02          172.40  7015.000x
+  rep   2             0.02          170.58  6941.000x
+  rep   3             0.02          171.93  6996.000x
+
+ycsb-B read_us_per_io by rep (A first on even reps):
+  rep   1          6534.88           35.78    0.005x
+  rep   2             0.00           34.29      NaNx
+  rep   3             0.00           37.31      NaNx
+
+ycsb-B refaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.04      NaNx
+  rep   2             0.00            0.04      NaNx
+  rep   3             0.00            0.04      NaNx
+
+ycsb-C bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsb-C majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.05      NaNx
+  rep   2             0.00            0.05      NaNx
+  rep   3             0.00            0.05      NaNx
+
+ycsb-C ops_per_s by rep (A first on even reps):
+  rep   1        981428.23       315633.37    0.322x
+  rep   2       1660474.14       311573.02    0.188x
+  rep   3       1415896.93       296552.31    0.209x
+
+ycsb-C read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00          221.87      NaNx
+  rep   2             0.00          221.06      NaNx
+  rep   3             0.00          224.21      NaNx
+
+ycsb-C refaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.05      NaNx
+  rep   2             0.00            0.05      NaNx
+  rep   3             0.00            0.05      NaNx
+
+ycsb-D bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2            74.51            0.00    0.000x
+  rep   3           131.48            0.00    0.000x
+
+ycsb-D majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.20      NaNx
+  rep   2             0.00            0.20      NaNx
+  rep   3             0.00            0.20      NaNx
+
+ycsb-D ops_per_s by rep (A first on even reps):
+  rep   1        495221.19        95099.21    0.192x
+  rep   2        506765.76        91779.23    0.181x
+  rep   3        549020.24        93720.84    0.171x
+
+ycsb-D read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00          826.91      NaNx
+  rep   2             0.00          819.58      NaNx
+  rep   3             0.00          829.44      NaNx
+
+ycsb-D read_us_per_io by rep (A first on even reps):
+  rep   1          1650.00           31.49    0.019x
+  rep   2          1042.37           32.56    0.031x
+
+ycsb-D refaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.20      NaNx
+  rep   2             0.00            0.20      NaNx
+  rep   3             0.00            0.20      NaNx
+
+ycsb-E bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2           106.39            0.00    0.000x
+  rep   3           298.77            0.00    0.000x
+
+ycsb-E majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.10      NaNx
+  rep   2             0.00            0.10      NaNx
+  rep   3             0.00            0.10      NaNx
+
+ycsb-E ops_per_s by rep (A first on even reps):
+  rep   1        303018.89       156396.90    0.516x
+  rep   2        412219.72       124237.16    0.301x
+  rep   3        400221.73       129667.57    0.324x
+
+ycsb-E read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00          389.73      NaNx
+  rep   2             0.00          390.41      NaNx
+  rep   3             0.00          394.49      NaNx
+
+ycsb-E read_us_per_io by rep (A first on even reps):
+  rep   1          1441.67           33.30    0.023x
+  rep   2          1329.48           36.57    0.028x
+
+ycsb-E refaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.10      NaNx
+  rep   2             0.00            0.10      NaNx
+  rep   3             0.00            0.10      NaNx
+
+ycsb-F bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1           132.44            0.00    0.000x
+  rep   2           441.63            0.00    0.000x
+  rep   3             0.00            0.00      NaNx
+
+ycsb-F majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.04      NaNx
+  rep   2             0.00            0.04      NaNx
+  rep   3             0.00            0.04      NaNx
+
+ycsb-F ops_per_s by rep (A first on even reps):
+  rep   1        392710.39        36816.68    0.094x
+  rep   2        339616.71        64603.58    0.190x
+  rep   3        465938.16        68307.55    0.147x
+
+ycsb-F read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00          145.88      NaNx
+  rep   2             0.00          149.18      NaNx
+  rep   3             0.00          144.38      NaNx
+
+ycsb-F read_us_per_io by rep (A first on even reps):
+  rep   1          2392.86           41.11    0.017x
+  rep   2          1130.27           37.40    0.033x
+
+ycsb-F refaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.04      NaNx
+  rep   2             0.00            0.04  2023.333x
+  rep   3             0.00            0.04      NaNx
+
+ycsbs-A bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsbs-A majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.12      NaNx
+  rep   2             0.00            0.12      NaNx
+  rep   3             0.00            0.13      NaNx
+
+ycsbs-A ops_per_s by rep (A first on even reps):
+  rep   1        466744.94        27014.25    0.058x
+  rep   2        432245.44        37347.71    0.086x
+  rep   3        443897.95        38706.66    0.087x
+
+ycsbs-A read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00          511.01      NaNx
+  rep   2             0.00          511.84      NaNx
+  rep   3             0.00          516.76      NaNx
+
+ycsbs-A refaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.12      NaNx
+  rep   2             0.00            0.12      NaNx
+  rep   3             0.00            0.13      NaNx
+
+ycsbs-B bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsbs-B majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.13      NaNx
+  rep   2             0.00            0.13      NaNx
+  rep   3             0.00            0.13      NaNx
+
+ycsbs-B ops_per_s by rep (A first on even reps):
+  rep   1        643679.14       110132.32    0.171x
+  rep   2        618303.65       110385.72    0.179x
+  rep   3        642011.16       110267.89    0.172x
+
+ycsbs-B read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.02          518.31  21090.000x
+  rep   2             0.00          527.69      NaNx
+  rep   3             0.00          521.62      NaNx
+
+ycsbs-B read_us_per_io by rep (A first on even reps):
+  rep   1          1000.00           32.53    0.033x
+
+ycsbs-B refaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.13      NaNx
+  rep   2             0.00            0.13      NaNx
+  rep   3             0.00            0.13      NaNx
+
+ycsbs-C bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsbs-C majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.14      NaNx
+  rep   2             0.00            0.14      NaNx
+  rep   3             0.00            0.14      NaNx
+
+ycsbs-C ops_per_s by rep (A first on even reps):
+  rep   1        546359.92       143650.92    0.263x
+  rep   2        516794.47       139290.91    0.270x
+  rep   3        700496.56       149492.13    0.213x
+
+ycsbs-C read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00          555.34      NaNx
+  rep   2             0.00          568.02      NaNx
+  rep   3             0.00          553.87      NaNx
+
+ycsbs-C refaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.14      NaNx
+  rep   2             0.00            0.14      NaNx
+  rep   3             0.00            0.14      NaNx
+
+ycsbs-D bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsbs-D majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.06  202.196x
+  rep   2             0.00            0.06  1030.333x
+  rep   3             0.00            0.05   90.208x
+
+ycsbs-D ops_per_s by rep (A first on even reps):
+  rep   1        734481.51       212668.07    0.290x
+  rep   2        846660.86       192038.24    0.227x
+  rep   3        810630.55       204681.29    0.252x
+
+ycsbs-D read_bytes_per_op by rep (A first on even reps):
+  rep   1             1.13          228.58  202.196x
+  rep   2             0.22          227.89  1030.333x
+  rep   3             2.48          223.91   90.208x
+
+ycsbs-D read_us_per_io by rep (A first on even reps):
+  rep   1            86.96           35.27    0.406x
+  rep   2           111.11           41.52    0.374x
+  rep   3            89.11           32.82    0.368x
+
+ycsbs-D refaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.06  202.196x
+  rep   2             0.00            0.06  1030.333x
+  rep   3             0.00            0.05   90.208x
+
+ycsbs-E bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsbs-E majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.35   98.571x
+  rep   2             0.00            0.36  182.645x
+  rep   3             0.01            0.36   63.288x
+
+ycsbs-E ops_per_s by rep (A first on even reps):
+  rep   1        164734.17        28401.72    0.172x
+  rep   2        156492.08        54455.96    0.348x
+  rep   3        162576.49        52635.08    0.324x
+
+ycsbs-E read_bytes_per_op by rep (A first on even reps):
+  rep   1            14.67         1446.22   98.571x
+  rep   2             7.96         1454.33  182.645x
+  rep   3            23.00         1455.83   63.288x
+
+ycsbs-E read_us_per_io by rep (A first on even reps):
+  rep   1            83.75           36.64    0.437x
+  rep   2           101.85           31.26    0.307x
+  rep   3            82.26           31.30    0.380x
+
+ycsbs-E refaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.35   99.072x
+  rep   2             0.00            0.36  185.508x
+  rep   3             0.01            0.36   63.288x
+
+ycsbs-F bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsbs-F majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.13      NaNx
+  rep   2             0.00            0.13      NaNx
+  rep   3             0.00            0.13      NaNx
+
+ycsbs-F ops_per_s by rep (A first on even reps):
+  rep   1        346690.09        29050.98    0.084x
+  rep   2        332733.46        24422.08    0.073x
+  rep   3        354063.26        29149.28    0.082x
+
+ycsbs-F read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00          519.54      NaNx
+  rep   2             0.00          517.03      NaNx
+  rep   3             0.00          516.00      NaNx
+
+ycsbs-F refaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.13      NaNx
+  rep   2             0.00            0.13      NaNx
+  rep   3             0.00            0.13      NaNx

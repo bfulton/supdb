@@ -518,3 +518,25 @@ listed where both of the head's medians lie on one side of both of C0's.
     fourth (1 GiB numbered); the sweep's first-point scans 1.22-1.26x in
     the two sets of ids (LMDB 0.99-1.08x).
   - Stepped and not compared: the mixes, the load's device bytes.
+- **1 GiB, 10M, numbered** (`b1024m-numbered-10000000`), two sittings on the
+  coordinator's word, supdb first in both: H1 07:48:53Z to 09:14:40Z (86
+  minutes), C1 09:14:40Z to 10:34:08Z (79 minutes), both exit 0, no kill,
+  same 2.10GHz boot. (A first H1 under 1.25 GiB was stopped ten minutes in
+  on the coordinator's word, under 1 GiB being the cell clearly out of
+  core; its output was removed.) Read rep by rep by
+  `measure/tools/bsit_pair.py` into `measure/cmp/bsit-b1024m-numbered-10000000.txt`.
+  A pair of one order resolves a factor and nothing under it.
+  - The control leaned: LMDB's cells read 0.77-0.97x in the head's sitting,
+    most near 0.93x, six with every rep apart.
+  - supdb, head over C0, every rep apart: the ordered load 0.83x (LMDB
+    0.77x, reps overlapping); the shuffled load 0.91x (LMDB 0.97x); the
+    bursts at 10% 0.75x and at 100% 0.87x (LMDB 0.94x in both, reps apart);
+    scans on two threads 0.94x (LMDB 0.94x). The burst at 1% 0.68x with
+    reps overlapping (LMDB 0.88x).
+  - One family reads beyond the control: the sweep's bursts, 0.68-0.87x
+    against LMDB's 0.88-0.94x. Their counts on the writer's thread:
+    `read_bytes_per_op` 0.041, 0.036, 0.028 at 1, 10, 100% at the head
+    against 0.082, 0, 0.0096 at C0 (the shuffled load 0.053 against 0.019),
+    the rotation's read the coordinator named and fixed in `5488cd3c`.
+  - No factor: nothing of supdb's reads beyond 0.68x or 1.16x but one cell
+    of two shapes (lag scans at 10%: C0's reps 2.41e6, 1.04e6, 1.16e6 against the head's 2.2-2.7e6).
