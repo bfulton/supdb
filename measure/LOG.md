@@ -322,3 +322,19 @@ Boot of 2026-11-30T19:29Z, 2.10GHz class (checked before each run: same class, u
   and a three-hour row of it would be retaken. Not a kill under the bound.
   Its ledger, partial output and stores were removed; the run's group was removed by `ooc.sh`.
 - The head halves of pairs 1 to 3 stay as rows of `3001060f`: they are the reading of the recovery fix.
+
+## 10. C0's bounded row, 1.25 GiB, numbered (pair 4's C0 half) — cut by a restart, the boot lost
+
+- `cd /home/user/c0/bench && sh scripts/ooc.sh 1342177280 --out /home/user/base/c0rows`,
+  start 2026-11-30T22:45:52Z, on the 2.10GHz boot of 19:29Z. The session's
+  worker and the container were restarted at about 2026-12-01T00:15Z to
+  00:17Z (the run's last write 00:14:48Z; uptime 0 at 00:17:28Z), while the
+  session was inside a foreground wait with its turn open: holding the turn
+  did not keep this boot past 4 h 47 m. In rep 2 of the 10M rung; not a kill
+  under the bound, no pass killed.
+- The container came back as `x86_64/intel-r-xeon-r-processor-2.30ghz/4c/16g/hypervisor`.
+- Kept: the 3M rung whole and rep 1 of 10M, ledger
+  `measure/c0-here/inflight/20261130T224600Z-b3a043d` and the partial row
+  under `measure/c0-here/ooc-cut/` (2.10GHz class; not resumable here).
+- The boot that held C0's halves of pairs 1 to 3 is gone, so a head row
+  taken from here is not of their boot.
