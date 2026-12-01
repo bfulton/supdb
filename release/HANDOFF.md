@@ -421,6 +421,20 @@ listed after.
   divisor that two arms of one binary read up to 1.23x apart here. The
   slow first scans show once at the freeze too, by rep (the roadmap's
   item). The head's long rows are being taken at `5488cd3c`.
+- **The head's first long row of record** (bounded 1.25 GiB, numbered,
+  `5488cd3c`, the measurement's host): banked, no kill, no rate of the
+  default arm among the gate's flags. The flags that are ours: the one
+  rotation's read falling in the 10% burst where the window's rows had it
+  in the 1% burst, and the raw-form arm (`supdb-nozpages`) at ten million
+  keys, its faults, refaults and read bytes an operation in the lag scans
+  at 10% and in E a few percent past the window's top. Paired here, the
+  lag pass alone at ten million keys under 1.25 GiB, the freeze's suite
+  and the head's by turns (`bench ab --arms supdb-nozpages,supdb-nozpages
+  --size 10000000 --bound 1342177280 --passes lag --ops-div 10 --reps 1`,
+  C F F C, two passes a run): major faults a scan at 10% 2.69-2.91 at the
+  freeze and 2.59-2.75 at the head, at 100% 6.05-6.70 and 5.90-6.20, on the
+  settled store 1.05-1.13 and 1.04-1.12. The head faults no more than the
+  freeze; the row's reading is against a window of other days.
 - **The closing flake loops** at `4485d54e`: three whole runs of `test`
   and `stride` beside four busy loops and three beside two, six of six
   green (`release/findings/flake-hunt-1/loop.sh 4 3` and `2 3`). Hunt 1
