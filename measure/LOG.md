@@ -362,7 +362,7 @@ Boot of 2026-12-01T00:17Z, `x86_64/intel-r-xeon-r-processor-2.30ghz/4c/16g/hyper
 
 ## 12. The buffered cipher arm's open, C0 against `4485d54e`, alternated
 
-- 01:30:56Z to about 01:33Z, the two enc binaries C H H C C H H C, each
+- 01:30:56Z to 01:31Z, the two enc binaries C H H C C H H C, each
   `./target-enc/release/bench ab --arms supdb-ingestcipher,supdb-ingest --size 300000 --passes recover --reps 3 --pairs open_ms`
   (`measure/tools/altpair2.sh`; tables `measure/pairs2/encopen44-300k-*`).
 - `supdb-ingestcipher` medians, ms, in run order:
@@ -373,3 +373,14 @@ Boot of 2026-12-01T00:17Z, `x86_64/intel-r-xeon-r-processor-2.30ghz/4c/16g/hyper
   section 8 is gone at `4485d54e`.
 - The plain arm beside it (`supdb-ingest`, the same code path without the
   cipher): `recover` 44.5-57.0 at C0, 46.3-48.7 at the head.
+
+## 13. Quick numbered at `4485d54e`, first attempt — cut by a restart
+
+- Start 2026-12-01T01:31:58Z on the 2.30GHz boot; the worker and container
+  were restarted at 01:37Z (the run's last write 01:37:06Z; uptime 0 at
+  01:37:29Z) inside a foreground wait, 5 minutes in, at the 100,000 rung's
+  warmup. That boot lasted 1 h 20 m. Nothing kept (the quick group clears
+  its ledger at its next run).
+- The container came back as `x86_64/intel-r-xeon-r-processor-2.10ghz/4c/16g/hypervisor`.
+
+Boot of 2026-12-01T01:37Z, 2.10GHz class.
