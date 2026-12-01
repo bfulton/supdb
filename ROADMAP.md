@@ -383,7 +383,7 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   beside four busy loops on four cores the differential fuzz's moves of a
   partition between the forms, each a build, came to none, one or two in
   twenty-four seeds where thirty-two land alone (`release/findings/
-  flakes.md`, its last row). The forms a merge writes at its finish are
+  flakes.md` at `4485d54e`, its last row). The forms a merge writes at its finish are
   still written; what waits is every build the segment work hands the
   builder, a conversion among them, for as long as the machine is full.
   Done when a store beside four busy threads has its form files within a
