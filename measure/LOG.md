@@ -426,3 +426,26 @@ Boot of 2026-12-01T01:37Z, 2.10GHz class.
     comparator; almost all at 10,000 and 30,000, the rungs the head ran
     while the machine read faster. No family is read as the engine's from
     this pair.
+
+## 15. Record pair 2: quick, ids, `4485d54e` and C0
+
+- Head first: `cd /home/user/h44 && KEYS=ids sh scripts/check.sh quick`, 02:23:20Z to
+  02:50:02Z (27 minutes), exit 0, `all checks passed: quick`, no kill. Row
+  `measure/rows-4485d54/quick/20261201T022320Z-4485d54.json`. Gate
+  (`measure/logs/h44-quick-ids-gate.txt`): class `.../kids`, 1 prior row,
+  `no band yet: fewer than 3 prior rows for every quantity (2288 quantities)`.
+- C0: the same from `/home/user/c0`, 02:50:11Z to 03:12:15Z, `all checks passed: quick`.
+  Row `measure/c0-boot3/quick/20261201T025011Z-b3a043d.json`.
+- The pair (`measure/cmp/rec-pair2-quick-ids.txt`, floor `floor-supdb-core-ids`
+  of the 2.30GHz class). One machine across the two sittings: floors, head
+  over C0, mem 0.96x, page 1.01x, scan 0.96x, wal 0.91x; comparators' rate
+  cells median 1.00x, tenth to ninetieth percentile 0.87x to 1.19x, 4 of 456 with every rep apart.
+  - (a) comparators ahead, every rep apart, 54 cells: the 48 of bytes on
+    disk, device bytes and the recovery opens; LMDB without sync over
+    `supdb-ingest` in `ycsbs-E` at 10,000 (1.32x; a roadmap target, the
+    coordinator's pairing); FASTER over the held arm in `ycsbs-B` at 10,000
+    (1.31x), `ycsb-F` at 100,000 (1.22x), and `read-cold`, `ycsbs-D`,
+    `ycsbs-F` at 300,000 (1.10x, 1.25x, 1.23x).
+  - (b) worse: none.
+  - (c) better: 5 single cells (threaded scans at 300,000 on three arms,
+    1.16-1.25x; one `recover first_read_us`): no family.
