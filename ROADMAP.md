@@ -373,6 +373,20 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   instructions a record of the walk of the same stream unpaged, with
   `a_paged_log_walked_where_it_lies_is_its_stream_walked` and the cut and
   damage matrices green.
+- [ ] **A form builder that is given no core.** Over a store in the clear
+  the form builder's thread takes the idle scheduling class, which runs
+  only where nothing else wants the core, and on a machine whose every core
+  is taken by other work at the normal class it builds next to nothing:
+  beside four busy loops on four cores the differential fuzz's moves of a
+  partition between the forms, each a build, came to none, one or two in
+  twenty-four seeds where thirty-two land alone (`release/findings/
+  flakes.md`, its last row). The forms a merge writes at its finish are
+  still written; what waits is every build the segment work hands the
+  builder, a conversion among them, for as long as the machine is full.
+  Done when a store beside four busy threads has its form files within a
+  bound stated here of when it would alone, or the wait is stated in
+  `bench/DESIGN.md` as the price of the class with what the class buys the
+  readers beside it, measured.
 - [ ] **One walk of the log at an open over a run.** Where a run of
   ordered ingest stands beside a log whose page headers name past the
   slot, the open walks the log three times: touching nothing, to hold the

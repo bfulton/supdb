@@ -1106,6 +1106,10 @@ pub struct ZCounts {
     /// on the thread after it chose: 3 idle, 2
     /// best effort, 0 none, which is best effort at the thread's nice.
     pub build_io_class: u64,
+    /// Whether the kernel reported the last build thread in the idle
+    /// scheduling class, read on the thread after it chose: 1 where it
+    /// was, 0 where it kept its store's (`Options::zpages_build_idle`).
+    pub build_cpu_idle: u64,
     /// The raw record bytes the builds asked for ahead of their walks
     /// (`ZBUILD_AHEAD`).
     pub build_ahead_bytes: u64,
@@ -4288,6 +4292,19 @@ pub struct Options {
     /// conversion's file in the cache as it is written.
     #[doc(hidden)]
     pub zpages_convert_drops_output: bool,
+    /// Whether the form builder's thread takes the idle scheduling class
+    /// over a store in the clear (`idle_cpu_priority`), which it does: the
+    /// forms are derived data, built behind the readers' cores. A test's
+    /// seam: false keeps the thread in its store's class, for a test whose
+    /// subject is what the builder makes and not when it is given a core.
+    /// The idle class runs only where nothing else wants the core, and
+    /// beside four busy threads on four cores the differential fuzz's
+    /// conversions, each a build, came to none or one in twenty-four seeds
+    /// where thirty-two land on a quiet machine, and its own check that a
+    /// partition changed form failed four runs of six. The class the
+    /// kernel reports is counted (`ZCounts::build_cpu_idle`).
+    #[doc(hidden)]
+    pub zpages_build_idle: bool,
     /// The stride form takes a partition whose keys are numbers with gaps
     /// between them, and keys of hex digits with it (`zfile::BuildPlan::
     /// stride_sparse`, `zpages::StrideSparse`). The form as it shipped holds
@@ -4734,6 +4751,7 @@ impl Default for Options {
             zpages_stride_trust_built: true,
             zpages_stride_convert: true,
             zpages_convert_drops_output: true,
+            zpages_build_idle: true,
             zpages_stride_sparse: false,
             zpages_stride_sparse_waits: true,
         }
@@ -5294,8 +5312,11 @@ fn wal_lay(out: &mut Vec<u8>, at: u64, bytes: &[u8], id: u64, durable: u64) -> (
     (f, laid)
 }
 
-/// A paged file's bytes as its stream: its own header, then every byte
-/// that is no page header, so that the walk reads it as an unpaged file.
+/// A paged file's bytes as its stream, copied out: its own header, then
+/// every byte that is no page header. What the walks of a paged file where
+/// it lies are held to (`Wal::replay_frames`, `vault::LogStream`), and
+/// what they were before.
+#[cfg(test)]
 fn wal_unlay(file: &[u8], head: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(file.len());
     out.extend_from_slice(&file[..head.min(file.len())]);
@@ -7088,13 +7109,13 @@ impl Wal {
             Sealed::Open(enc, kind) => (enc, kind),
             Sealed::Torn | Sealed::Another => return Ok((from, 0, false)),
         };
+        // A paged file's records read where they lie, around its page
+        // headers (`vault::LogStream`), into the frames they open to.
         let paged = kind & WAL_PAGED != 0;
-        let stream;
-        let buf: &[u8] = if paged {
-            stream = wal_unlay(buf, WAL_SEALED_LEN);
-            &stream
+        let buf = if paged {
+            vault::LogStream::laid(buf, WAL_SEALED_LEN, WAL_PAGE as usize, WAL_PAGE_HEAD)
         } else {
-            buf
+            vault::LogStream::whole(buf)
         };
         let file_end = |s: u64| {
             if paged {
@@ -7104,7 +7125,7 @@ impl Wal {
             }
         };
         let mut frames = wal_header(kind).to_vec();
-        let mut opened = enc.open_records(buf, WAL_SEALED_LEN, &mut frames);
+        let mut opened = enc.open_records(&buf, WAL_SEALED_LEN, &mut frames);
         // A record that fails its tag where the first record of this
         // file's behind it that begins a batch begins it at `from` or
         // below: what failed held only sequences below that one's, which
@@ -7121,6 +7142,14 @@ impl Wal {
         let seed = wal_seed(id);
         let mut budget = WalBudget::of(buf.len());
         loop {
+            // A log that ends where its records do holds nothing past them
+            // to take, and nothing is cut for it: the cut reads every frame
+            // the walk holds, a pass of checksums over the whole log that an
+            // open after a kill paid for a look that found nothing, 14
+            // million instructions of an open of 391 million.
+            if !opened.room_past(&buf) {
+                break;
+            }
             // What the records walked hold cut back to their last whole
             // batch first: where the record that failed was a piece of a
             // write sealed as several, the pieces before it left that
@@ -7133,7 +7162,7 @@ impl Wal {
             frames.truncate(whole);
             opened.ends.retain(|&(plain_end, _)| plain_end <= whole);
             match enc.open_past(
-                buf,
+                &buf,
                 &mut opened,
                 &mut |n| budget.spend(n),
                 &mut frames,
@@ -7498,11 +7527,21 @@ fn wal_whole_batches(pending: &[u8], at: usize, room: usize) -> (usize, usize) {
     (fit, first.unwrap_or(pending.len()))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The cuts `wal_whole_end` made on this thread, each a pass of
+    /// checksums over every frame handed it: what a test of the sealed
+    /// log's open counts.
+    static WHOLE_ENDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Where the last whole batch of a log's frames, `plain` (behind a plain
 /// header, as `replay_frames` reads them), ends under `seed`: past the last
 /// commit frame whose own CRC and whose batch's verify, read along the
 /// frames' lengths from the header to the first that does not.
 fn wal_whole_end(plain: &[u8], seed: u32) -> usize {
+    #[cfg(test)]
+    WHOLE_ENDS.with(|n| n.set(n.get() + 1));
     let (mut q, mut start) = (WAL_MAGIC.len(), WAL_MAGIC.len());
     let mut whole = q.min(plain.len());
     while plain.len().saturating_sub(q) >= FRAME_HEADER {
@@ -31461,6 +31500,7 @@ impl Reader {
             warm_collected: get(&ev.warm_collected),
             job_ends: get(&ev.job_ends),
             build_io_class: get(&ev.build_io_class),
+            build_cpu_idle: get(&ev.build_cpu_idle),
             build_ahead_bytes: get(&ev.build_ahead_bytes),
             build_cancelled: get(&ev.build_cancelled),
             prebuilt: get(&ev.prebuilt),
@@ -52103,6 +52143,20 @@ impl Reader {
     }
 }
 
+/// Whether the kernel reports the calling thread in the idle scheduling
+/// class. Linux only; false elsewhere.
+fn cpu_class_idle() -> bool {
+    #[cfg(target_os = "linux")]
+    // SAFETY: a read of the calling thread's own scheduling policy.
+    unsafe {
+        libc::sched_getscheduler(0) == libc::SCHED_IDLE
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// Put the calling thread in the idle scheduling class, which runs only
 /// when nothing else wants the core. Linux only; elsewhere a no-op, and
 /// a failure is ignored on purpose, as `idle_io_priority` ignores its.
@@ -64750,6 +64804,7 @@ impl Maint {
         // temp name as a build nobody had started.
         zfile::ZEvents::add(&ev.build_starts, 1);
         let io_ev = shared.clone();
+        let build_idle = self.opts.zpages_build_idle;
         let live = shared.life.job();
         let spawned = std::thread::Builder::new()
             .name("supdb-zbuild".into())
@@ -64772,9 +64827,13 @@ impl Maint {
                 // beside four busy threads held the evictor 120 to 400 ms
                 // while the segment work took a merge's outputs in whole,
                 // and the cache held five to nine times its budget.
-                if matches!(file, zfile::SegSrc::File(_)) {
+                if build_idle && matches!(file, zfile::SegSrc::File(_)) {
                     idle_cpu_priority();
                 }
+                io_ev
+                    .z
+                    .build_cpu_idle
+                    .store(u64::from(cpu_class_idle()), AtomicOrdering::Relaxed);
                 let r = if zbuild_hold_wait(&hold, ZHOLD_START, Some(&io_ev.life)) {
                     Ok(zfile::Outcome::Cancelled)
                 } else if fail {
@@ -70120,6 +70179,119 @@ mod wal_frames {
             "premise: {applied} records applied, {cuts} cuts, {damaged} changes that moved \
              the walk ({refused} refused)"
         );
+    }
+
+    /// An open under a cipher cuts the frames it holds back to their last
+    /// whole batch (`wal_whole_end`), a pass of checksums over every one of
+    /// them, only where a record may stand past where the log's records
+    /// stopped: none over a log that ends where its records do, as a
+    /// killed store's does, and one over a log with a record changed
+    /// behind others.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_open_under_a_cipher_cuts_its_frames_only_where_a_record_may_stand_past() {
+        let dir = std::env::temp_dir().join(format!("supdb-next-walcut-{}", std::process::id()));
+        let opts = || Options {
+            encryption: Encryption::Cipher(vault::tests::cipher(3)),
+            direct_ingest: false,
+            ..Options::default()
+        };
+        // The store's files as they stand after a synced commit, which is
+        // what a kill then would leave: a store under a cipher stays this
+        // process's past `Db::crash`, so the killed store is a copy.
+        let copy = |tag: &str| {
+            let to = dir.with_extension(tag);
+            let _ = std::fs::remove_dir_all(&to);
+            std::fs::create_dir_all(&to).unwrap();
+            for e in std::fs::read_dir(&dir).unwrap() {
+                let e = e.unwrap();
+                if e.file_type().unwrap().is_file() {
+                    std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+                }
+            }
+            to
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Db::create(&dir, opts()).unwrap();
+        for i in 0..60u32 {
+            db.put(format!("key-{i:04}").as_bytes(), &[i as u8; 300]);
+            db.commit().unwrap();
+        }
+        let (_, _, written) = db.wal_durable();
+        assert!(
+            written > 3 * WAL_PAGE,
+            "premise: a log past three pages: {written}"
+        );
+        let whole = copy("whole");
+        let changed = copy("changed");
+        drop(db);
+
+        WHOLE_ENDS.with(|n| n.set(0));
+        let db = Db::open(&whole, opts()).unwrap();
+        assert_eq!(
+            WHOLE_ENDS.with(|n| n.get()),
+            0,
+            "a log that ends where its records do, cut for nothing"
+        );
+        let mut held = 0;
+        for i in 0..60u32 {
+            held += db
+                .read_all(format!("key-{i:04}").as_bytes(), |_| {})
+                .unwrap();
+        }
+        assert_eq!(held, 60, "premise: every commit replayed");
+        drop(db);
+
+        // A byte of a record in the middle of the log: records stand past
+        // it, and the open looks for them, whatever it then answers.
+        let log = std::fs::read_dir(&changed)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                let n = p.file_name().unwrap().to_string_lossy().into_owned();
+                n.starts_with("wal-") && !n.contains('.')
+            })
+            .max_by_key(|p| std::fs::metadata(p).unwrap().len())
+            .expect("premise: a log file in the copy");
+        let mut bytes = std::fs::read(&log).unwrap();
+        assert!(
+            bytes.len() as u64 > 3 * WAL_PAGE,
+            "premise: the log on the device past three pages: {}",
+            bytes.len()
+        );
+        // Half way through what was written, and inside a page's records
+        // and not its header.
+        let mut at = (written / 2) as usize;
+        if at % (WAL_PAGE as usize) < WAL_PAGE_HEAD {
+            at += WAL_PAGE_HEAD;
+        }
+        assert!(
+            (at as u64) < written - WAL_PAGE && bytes.len() as u64 >= written,
+            "premise: the changed byte with a page of the log past it: {at} of {written} \
+             written, {} in the file",
+            bytes.len()
+        );
+        bytes[at] ^= 1;
+        std::fs::write(&log, &bytes).unwrap();
+        WHOLE_ENDS.with(|n| n.set(0));
+        let opened = Db::open(&changed, opts());
+        if std::env::var_os("SUPDB_TEST_SAY").is_some() {
+            eprintln!(
+                "walcut: {at} of {written} changed, {} cuts, the open answered {:?}",
+                WHOLE_ENDS.with(|n| n.get()),
+                opened.as_ref().map(|_| ()).map_err(|e| e.to_string())
+            );
+        }
+        assert!(
+            WHOLE_ENDS.with(|n| n.get()) >= 1,
+            "a log with a record changed behind others, not cut before the look past it: \
+             the open answered {:?}",
+            opened.as_ref().map(|_| ()).map_err(|e| e.to_string())
+        );
+        drop(opened);
+        for d in [&dir, &whole, &changed] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 
     /// A record frame written in one reservation (`wal_record`) is the

@@ -2863,6 +2863,115 @@ fn log_aad(id: u64, kind: u8) -> [u8; 13] {
 /// What precedes a record's ciphertext in a log: its length and its nonce.
 pub(crate) const RECORD_HEAD: usize = 4 + NONCE;
 
+/// A sealed log's stream as its records are read: a file's bytes as they
+/// stand, or a file laid in pages, each of `page` bytes and behind a header
+/// of `skip` bytes that is none of the stream's -- in the first page behind
+/// the file's own header of `head` bytes, which is the stream's -- read
+/// where it lies. An offset here is the stream's.
+///
+/// A paged log was first read as a copy of its stream, a buffer the size
+/// of the file ahead of the buffer its records are opened into, and an
+/// open paid a fresh page's fault for every page of it.
+pub(crate) struct LogStream<'a> {
+    file: &'a [u8],
+    /// `(head, page, skip)` of a paged file.
+    paged: Option<(usize, usize, usize)>,
+    len: usize,
+}
+
+impl<'a> LogStream<'a> {
+    /// The stream that is `file`.
+    pub(crate) fn whole(file: &'a [u8]) -> LogStream<'a> {
+        LogStream {
+            file,
+            paged: None,
+            len: file.len(),
+        }
+    }
+
+    /// The stream of `file`, laid in pages.
+    pub(crate) fn laid(file: &'a [u8], head: usize, page: usize, skip: usize) -> LogStream<'a> {
+        let mut len = head.min(file.len());
+        let mut f = head + skip;
+        while f < file.len() {
+            let e = ((f / page + 1) * page).min(file.len());
+            len += e - f;
+            f = e + skip;
+        }
+        LogStream {
+            file,
+            paged: Some((head, page, skip)),
+            len,
+        }
+    }
+
+    /// The stream's length.
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Where in the file the stream's byte at `s` stands.
+    fn spot(&self, s: usize) -> usize {
+        let Some((head, page, skip)) = self.paged else {
+            return s;
+        };
+        let room = page - skip;
+        if s < head {
+            s
+        } else if s < room {
+            s + skip
+        } else {
+            let past = s - room;
+            (past / room + 1) * page + skip + past % room
+        }
+    }
+
+    /// Where the stretch of stream that holds the file's offset `f` ends
+    /// in the file: at the file's own header's end, a page's, or the file's.
+    fn stretch(&self, f: usize) -> usize {
+        match self.paged {
+            None => self.file.len(),
+            Some((head, _, _)) if f < head => head.min(self.file.len()),
+            Some((_, page, _)) => ((f / page + 1) * page).min(self.file.len()),
+        }
+    }
+
+    /// The stream from `a` to `b`, which it holds, appended to `out`.
+    fn extend(&self, a: usize, b: usize, out: &mut Vec<u8>) {
+        let skip = self.paged.map_or(0, |(_, _, skip)| skip);
+        let (mut f, mut n) = (self.spot(a), b - a);
+        while n > 0 {
+            let e = self.stretch(f);
+            let take = n.min(e - f);
+            out.extend_from_slice(&self.file[f..f + take]);
+            n -= take;
+            f = e + skip;
+        }
+    }
+
+    /// `N` bytes of the stream at `s`, which it holds.
+    fn get<const N: usize>(&self, s: usize) -> [u8; N] {
+        let f = self.spot(s);
+        if f + N <= self.stretch(f) {
+            return self.file[f..f + N].try_into().unwrap();
+        }
+        let mut v = Vec::with_capacity(N);
+        self.extend(s, s + N, &mut v);
+        v.try_into().unwrap()
+    }
+
+    /// The stream whole: the file where it is the stream, and a copy of it
+    /// from between its headers where it is paged.
+    fn all(&self) -> std::borrow::Cow<'a, [u8]> {
+        if self.paged.is_none() {
+            return std::borrow::Cow::Borrowed(self.file);
+        }
+        let mut v = Vec::with_capacity(self.len);
+        self.extend(0, self.len, &mut v);
+        std::borrow::Cow::Owned(v)
+    }
+}
+
 /// A log file's cipher: the file's own key, and the nonces of the records
 /// this open of it writes -- eight bytes drawn at the open and a count, so
 /// a file reopened after a crash never meets a nonce its torn tail used.
@@ -2952,7 +3061,12 @@ impl LogCipher {
     /// A file's unwritten tail reads as zeroes, a record of no bytes whose
     /// tag is zeroes, and it is the tag that refuses it: nothing here asks
     /// what a length is.
-    pub(crate) fn open_records(&self, file: &[u8], from: usize, plain: &mut Vec<u8>) -> Opened {
+    pub(crate) fn open_records(
+        &self,
+        file: &LogStream<'_>,
+        from: usize,
+        plain: &mut Vec<u8>,
+    ) -> Opened {
         let mut o = Opened {
             ends: Vec::new(),
             stop: from,
@@ -2964,7 +3078,7 @@ impl LogCipher {
 
     /// `open_records`' walk gone on from `o.stop`, `o` extended to where
     /// it ends.
-    fn open_on_from(&self, file: &[u8], o: &mut Opened, plain: &mut Vec<u8>) {
+    fn open_on_from(&self, file: &LogStream<'_>, o: &mut Opened, plain: &mut Vec<u8>) {
         let mut p = o.stop;
         while let Some(end) = self.open_record(file, p, plain) {
             o.ends.push((plain.len(), end as u64));
@@ -2984,7 +3098,7 @@ impl LogCipher {
     /// unread.
     pub(crate) fn open_past(
         &self,
-        file: &[u8],
+        file: &LogStream<'_>,
         o: &mut Opened,
         spend: &mut dyn FnMut(usize) -> Result<()>,
         plain: &mut Vec<u8>,
@@ -3015,14 +3129,14 @@ impl LogCipher {
     /// The record at `p` of a log file's bytes, decrypted and appended to
     /// `plain`, and where it ends in the file; none, and `plain` as it was,
     /// where it is not whole or fails its check.
-    fn open_record(&self, file: &[u8], p: usize, plain: &mut Vec<u8>) -> Option<usize> {
+    fn open_record(&self, file: &LogStream<'_>, p: usize, plain: &mut Vec<u8>) -> Option<usize> {
         let end = record_end(file, p)?;
         let body = p + RECORD_HEAD;
         let len = (end - TAG - body) as u32;
-        let nonce: [u8; NONCE] = file[p + 4..body].try_into().unwrap();
-        let tag: [u8; TAG] = file[end - TAG..end].try_into().unwrap();
+        let nonce: [u8; NONCE] = file.get(p + 4);
+        let tag: [u8; TAG] = file.get(end - TAG);
         let at = plain.len();
-        plain.extend_from_slice(&file[body..end - TAG]);
+        file.extend(body, end - TAG, plain);
         if !self
             .aead
             .decrypt(&nonce, &self.aad(p as u64, len), &mut plain[at..], &tag)
@@ -3040,7 +3154,7 @@ impl LogCipher {
     /// length runs past the file.
     fn open_on(
         &self,
-        file: &[u8],
+        file: &LogStream<'_>,
         mut p: usize,
         spend: &mut dyn FnMut(usize) -> Result<()>,
         plain: &mut Vec<u8>,
@@ -3061,7 +3175,7 @@ impl LogCipher {
     /// the nonce after its own (`by_nonce`).
     fn record_after(
         &self,
-        file: &[u8],
+        file: &LogStream<'_>,
         o: &Opened,
         spend: &mut dyn FnMut(usize) -> Result<()>,
         plain: &mut Vec<u8>,
@@ -3087,15 +3201,21 @@ impl LogCipher {
     /// its own prefix opens under no key of this file's.
     fn by_nonce(
         &self,
-        file: &[u8],
+        stream: &LogStream<'_>,
         o: &Opened,
         spend: &mut dyn FnMut(usize) -> Result<()>,
         plain: &mut Vec<u8>,
     ) -> Result<Option<usize>> {
         let p = o.stop;
-        if file.len() - p < RECORD_HEAD + TAG {
+        if !o.room_past(stream) {
             return Ok(None);
         }
+        // A search of every offset past the failed record, which the walk
+        // of a log that ends where its records do never reaches: over the
+        // stream whole, copied out where the file is paged.
+        let all = stream.all();
+        let file: &[u8] = &all;
+        let flat = LogStream::whole(file);
         let count =
             |q: usize| u32::from_le_bytes(file[q + 12..q + RECORD_HEAD].try_into().unwrap());
         let mut nonces = vec![(&file[p + 4..p + 12], count(p))];
@@ -3112,9 +3232,9 @@ impl LogCipher {
             let mut q = p + 1;
             while q + RECORD_HEAD + TAG <= file.len() {
                 if &file[q + 4..q + 12] == prefix && count(q) > after {
-                    if let Some(e) = record_end(file, q) {
+                    if let Some(e) = record_end(&flat, q) {
                         spend(e - q)?;
-                        if self.open_record(file, q, plain).is_some() {
+                        if self.open_record(&flat, q, plain).is_some() {
                             return Ok(Some(e));
                         }
                     }
@@ -3134,13 +3254,22 @@ pub(crate) struct Opened {
     last: Option<usize>,
 }
 
+impl Opened {
+    /// Whether the stream holds room for a record where the walk stopped:
+    /// where it does not, the log ends where its records do, and nothing
+    /// stands past them to look for (`LogCipher::open_past`).
+    pub(crate) fn room_past(&self, file: &LogStream<'_>) -> bool {
+        file.len() - self.stop >= RECORD_HEAD + TAG
+    }
+}
+
 /// Where the record whose head is at `p` ends by its length, if the file
 /// holds that much.
-fn record_end(file: &[u8], p: usize) -> Option<usize> {
+fn record_end(file: &LogStream<'_>, p: usize) -> Option<usize> {
     if file.len().checked_sub(p)? < RECORD_HEAD + TAG {
         return None;
     }
-    let len = u32::from_le_bytes(file[p..p + 4].try_into().unwrap());
+    let len = u32::from_le_bytes(file.get(p));
     (p + RECORD_HEAD)
         .checked_add(len as usize)
         .and_then(|e| e.checked_add(TAG))
@@ -6220,7 +6349,9 @@ pub(crate) mod tests {
             "the key wrapped as of the chained kind"
         );
         let mut plain = b"HEAD".to_vec();
-        let got = log.open_records(&file, 68, &mut plain).ends;
+        let got = log
+            .open_records(&LogStream::whole(&file), 68, &mut plain)
+            .ends;
         assert_eq!(plain, b"HEADfirst batchthe second, longer batch3");
         assert_eq!(got, vec![(15, ends[0]), (39, ends[1]), (40, ends[2])]);
         // Any byte of the second record changed: the first alone.
@@ -6228,7 +6359,9 @@ pub(crate) mod tests {
             let mut bad = file.clone();
             bad[at] ^= 1;
             let mut plain = Vec::new();
-            let got = log.open_records(&bad, 68, &mut plain).ends;
+            let got = log
+                .open_records(&LogStream::whole(&bad), 68, &mut plain)
+                .ends;
             assert_eq!(
                 (plain.as_slice(), got.len()),
                 (&b"first batch"[..], 1),
@@ -6238,7 +6371,9 @@ pub(crate) mod tests {
         // Cut anywhere: the records whole before the cut.
         for cut in 68..file.len() {
             let mut plain = Vec::new();
-            let got = log.open_records(&file[..cut], 68, &mut plain).ends;
+            let got = log
+                .open_records(&LogStream::whole(&file[..cut]), 68, &mut plain)
+                .ends;
             assert_eq!(
                 got.len(),
                 ends.iter().filter(|&&e| e as usize <= cut).count()
@@ -6248,7 +6383,7 @@ pub(crate) mod tests {
         let mut moved = file[..68].to_vec();
         moved.extend_from_slice(&file[ends[0] as usize..ends[1] as usize]);
         assert!(log
-            .open_records(&moved, 68, &mut Vec::new())
+            .open_records(&LogStream::whole(&moved), 68, &mut Vec::new())
             .ends
             .is_empty());
         // Another file's cipher, and another file's wrapped key.
@@ -6259,13 +6394,155 @@ pub(crate) mod tests {
         );
         let (other, _) = v.log_begin(4, 5, 4).unwrap();
         assert!(other
-            .open_records(&file, 68, &mut Vec::new())
+            .open_records(&LogStream::whole(&file), 68, &mut Vec::new())
             .ends
             .is_empty());
         // Zeroes, as a file's unwritten tail reads, are not a record.
         let mut zeros = file.clone();
         zeros.extend_from_slice(&[0u8; 64]);
-        assert_eq!(log.open_records(&zeros, 68, &mut Vec::new()).ends.len(), 3);
+        assert_eq!(
+            log.open_records(&LogStream::whole(&zeros), 68, &mut Vec::new())
+                .ends
+                .len(),
+            3
+        );
+    }
+
+    /// A log laid in pages and read where it lies (`LogStream::laid`) is
+    /// its stream copied out: the same length and the same bytes at every
+    /// offset, whole and cut at every length; and it opens to what the
+    /// stream opens to, the same plaintext and the same ends, whole, cut
+    /// at every length, and with a bit of any byte of its records changed,
+    /// the records past the change looked for by both (`open_past`). And a
+    /// record whose length was changed is found past by its nonce, which
+    /// the search of a paged file makes over a copy of its stream.
+    #[test]
+    fn a_log_laid_in_pages_opens_as_its_stream_does() {
+        const HEAD: usize = 68;
+        const PAGE: usize = 128;
+        const SKIP: usize = 16;
+        let real = dir("log-laid");
+        let held = Vault::create(&real, &cipher(1)).unwrap();
+        let v = held.vault();
+        let (mut log, wrapped) = v.log_begin(4, 5, 4).unwrap();
+        // Records of no byte, of a few, of a page's room exactly and of
+        // several pages.
+        let sizes = [11usize, 24, 0, 1, 300, PAGE - SKIP, 97, 5, 513, 40];
+        let mut stream = vec![0x11u8; HEAD];
+        let mut rec = Vec::new();
+        let mut ends = Vec::new();
+        let mut want = Vec::new();
+        for (i, &n) in sizes.iter().enumerate() {
+            let plain: Vec<u8> = (0..n).map(|j| (i * 31 + j) as u8).collect();
+            log.seal_into(stream.len() as u64, &plain, &mut rec)
+                .unwrap();
+            stream.extend_from_slice(&rec);
+            want.extend_from_slice(&plain);
+            ends.push((want.len(), stream.len() as u64));
+        }
+        let log = v.log_resume(4, 5, 4, &wrapped).unwrap().unwrap();
+        // The stream laid: its head, then a header of filler ahead of every
+        // page's bytes; and a file's stream copied back out.
+        let lay = |stream: &[u8]| -> Vec<u8> {
+            let mut file = stream[..HEAD].to_vec();
+            file.extend_from_slice(&[0xEE; SKIP]);
+            for &b in &stream[HEAD..] {
+                if file.len().is_multiple_of(PAGE) {
+                    file.extend_from_slice(&[0xEE; SKIP]);
+                }
+                file.push(b);
+            }
+            file
+        };
+        let unlay = |file: &[u8]| -> Vec<u8> {
+            let mut out = file[..HEAD.min(file.len())].to_vec();
+            let mut f = HEAD + SKIP;
+            while f < file.len() {
+                let e = ((f / PAGE + 1) * PAGE).min(file.len());
+                out.extend_from_slice(&file[f..e]);
+                f = e + SKIP;
+            }
+            out
+        };
+        let file = lay(&stream);
+        assert!(
+            file.len() > 8 * PAGE && unlay(&file) == stream,
+            "premise: a file of several pages that is the stream's"
+        );
+        // What each reader opens a file's records to, and what it finds
+        // past where they stop, every record found taken.
+        let opened = |src: &LogStream<'_>| {
+            let mut plain = Vec::new();
+            let mut o = log.open_records(src, HEAD, &mut plain);
+            let first = (plain.clone(), o.ends.clone());
+            let mut found = 0;
+            while log
+                .open_past(src, &mut o, &mut |_| Ok(()), &mut plain, |_| Some(true))
+                .unwrap()
+            {
+                found += 1;
+            }
+            (first, plain, o.ends, found)
+        };
+        let laid = LogStream::laid(&file, HEAD, PAGE, SKIP);
+        assert_eq!(laid.len(), stream.len());
+        assert_eq!(laid.all().as_ref(), stream.as_slice());
+        for a in 0..stream.len() {
+            for n in [1usize, 4, 12, 16, 150] {
+                let b = (a + n).min(stream.len());
+                let mut got = Vec::new();
+                laid.extend(a, b, &mut got);
+                assert_eq!(got, stream[a..b], "the stream from {a} to {b}");
+            }
+            if a + 16 <= stream.len() {
+                assert_eq!(laid.get::<16>(a), stream[a..a + 16], "sixteen bytes at {a}");
+            }
+        }
+        let whole = opened(&laid);
+        assert_eq!(whole, opened(&LogStream::whole(&stream)));
+        assert_eq!((&whole.0 .0, &whole.0 .1), (&want, &ends), "every record");
+        // Cut at every length.
+        for cut in 0..file.len() {
+            let f = &file[..cut];
+            let flat = unlay(f);
+            let src = LogStream::laid(f, HEAD, PAGE, SKIP);
+            assert_eq!(src.len(), flat.len(), "cut at {cut}: the stream's length");
+            if cut < HEAD {
+                continue;
+            }
+            assert_eq!(src.all().as_ref(), flat.as_slice(), "cut at {cut}");
+            assert_eq!(
+                opened(&src),
+                opened(&LogStream::whole(&flat)),
+                "cut at {cut}"
+            );
+        }
+        // A bit of any byte of the records changed.
+        let mut moved = 0;
+        for at in HEAD..stream.len() {
+            let mut bad = stream.clone();
+            bad[at] ^= 1 << (at % 8);
+            let bad_file = lay(&bad);
+            let got = opened(&LogStream::laid(&bad_file, HEAD, PAGE, SKIP));
+            assert_eq!(got, opened(&LogStream::whole(&bad)), "byte {at}");
+            moved += usize::from(got != whole);
+        }
+        assert_eq!(moved, stream.len() - HEAD, "premise: every change is seen");
+        // The second record's length changed: no chain of lengths leads
+        // on from it, and the third is found by its nonce, with every
+        // record behind it.
+        let mut bad = stream.clone();
+        bad[ends[0].1 as usize + 1] ^= 0x40;
+        let bad_file = lay(&bad);
+        let got = opened(&LogStream::laid(&bad_file, HEAD, PAGE, SKIP));
+        assert_eq!(got.0 .1.len(), 1, "the first record alone opens in order");
+        assert_eq!(got.3, 1, "one look past the changed record finds the rest");
+        assert_eq!(
+            got.2.len(),
+            sizes.len() - 1,
+            "every record but the changed one"
+        );
+        assert_eq!(got.2.last().unwrap().1, stream.len() as u64);
     }
 
     /// Nonces under one key never repeat, across the count's end too.

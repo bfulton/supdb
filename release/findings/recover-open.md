@@ -147,3 +147,91 @@ four names.
   the third is never walked: only its headers say what the cut took. No
   test held that read before; with it left out, every test of the
   run-log binary passed and this store opened without its synced commits.
+
+## The same open under a cipher
+
+Found by the measurement's third pair (the encrypted quick row, `3001060f`
+against the freeze in one boot): the buffered cipher arm's opens after a
+kill read over the freeze's at three hundred thousand keys, the ordered
+store's as much as the shuffled one's, since under a cipher the ordered
+load goes through the log too. `G` is the suite's `bench` at the commit of
+this section, built as the others; "before" is `F`'s open, read in the
+tree `G` was made from.
+
+`B ab --arms supdb-ingestcipher,supdb-ingest --size 300000 --passes
+recover --reps 3`, the cipher arm's column, the two binaries alternated
+and the order turned each round:
+
+| | `recover open_ms` | `recover-shuffled open_ms` |
+|---|---|---|
+| `C`, one run of two reps | 124 | 128 |
+| before, beside it | 160 | 152 |
+| `C`, four runs | 110, 112, 112, 123 | 113, 114, 115, 127 |
+| `G`, beside them | 112, 112, 113, 115 | 110, 110, 111, 112 |
+
+By count, the command of the section above with `--arms
+supdb-ingestcipher,supdb-ingest`, the cipher arm's first dump (its ordered
+store's open):
+
+| the ordered open under a cipher | instructions | libc's copy taken out |
+|---|---|---|
+| `C` | 366,416,898 | 312,467,002 |
+| before | 391,461,660 | 333,443,520 |
+| `G` | 338,210,464 | 319,326,954 |
+
+The totals are read with libc's copy out because the instrument counts it
+two ways. Every open copies the log's 40 MB of records once, into the
+buffer they are opened in. `C` and the open before the fix make it as 300
+copies of a record of 134 KB, which the library does with one repeated
+instruction that callgrind counts a byte a time, 40.2M; `G` makes it as
+10,157 copies of a page's stretch, 4.08M. It is the same copy, read by
+who calls it (`recover-open/cgcallers.py DUMP memcpy_avx`).
+
+What the open had gained over the freeze, by function:
+
+1. **A pass of checksums over every frame, for a look that finds
+   nothing.** Before it looks for a record past the one that failed, the
+   open cuts the frames it holds back to their last whole batch
+   (`wal_whole_end`), which reads every frame. It made the cut at every
+   end, and a log's ordinary end is a record that fails with nothing past
+   it: 14,443,550 instructions, none at `C`, which had neither the look
+   nor the cut.
+2. **The copy of the file out of its pages.** `wal_unlay`, as in the
+   plain open above: 9,860 copies into a buffer the size of the file,
+   4.07M instructions and the faults of 40 MB of fresh memory, which the
+   count does not hold.
+3. **The walk of the frames**, 9.25M, 31 a record: the price of the
+   walk's two shapes in one loop, in `ROADMAP.md` ("The paged log's walk
+   at the plain walk's count").
+
+`G` gives back the first two. What it holds over `C` with the copy out,
+6.9M, is the walk's 9.25M, the headers read behind the walk
+(`Wal::named_in`, 0.43M) and the stream's own steps (`LogStream::extend`,
+0.48M), against 3.6M the memtable's three functions lost between the two
+commits.
+
+### The fixes
+
+- `vault::LogStream`: the vault reads a log's records through a stream of
+  the mapped file, laid in pages or not, and gathers each record's bytes
+  from around the page headers straight into the buffer it opens them in.
+  `wal_unlay` is a test's now.
+- The open cuts its frames only where a record may stand past where the
+  records stopped (`Opened::room_past`).
+
+### Tests, each with its mutants
+
+- `db::vault::tests::a_log_laid_in_pages_opens_as_its_stream_does`: the
+  records of a log opened through a stream laid in pages against the same
+  records opened from the stream itself, whole, at cuts, with a record
+  changed, and with a record looked for past the change. Mutants, each
+  red: the step past a header left out in the first page and in the
+  later ones; a gather that takes a header's bytes; a fixed read made
+  across a header; the stream's length counting headers; and the room
+  past never there.
+- `db::wal_frames::an_open_under_a_cipher_cuts_its_frames_only_where_a_record_may_stand_past`:
+  a store under a cipher opened from copies of its files, no cut where
+  the log ends at its records and one where a byte of a record half way
+  through was changed (that open is refused by the page headers past it).
+  Mutants: the cut made always (1 where 0); never made (0 where 1).
+
