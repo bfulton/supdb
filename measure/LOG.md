@@ -540,3 +540,21 @@ listed where both of the head's medians lie on one side of both of C0's.
     the rotation's read the coordinator named and fixed in `5488cd3c`.
   - No factor: nothing of supdb's reads beyond 0.68x or 1.16x but one cell
     of two shapes (lag scans at 10%: C0's reps 2.41e6, 1.04e6, 1.16e6 against the head's 2.2-2.7e6).
+- **The same cell at `5488cd3c`** (F1: one sitting, supdb first, 10:43:41Z
+  to 12:03:06Z, 79 minutes, exit 0, same boot; `5488cd3c` built in a
+  detached worktree `/home/user/h54`, cargo reported 8m 10s, stamp clean),
+  read against C1 and H1 by rep in `measure/cmp/bsit-b1024m-numbered-10000000-F1.txt`:
+  - The bursts read with C0's: `updates_per_s` at 1% 1.04e6 1.24e6 1.36e6
+    against C1's 1.14e6 1.30e6 1.28e6 (0.97x); at 10% 8.4-9.2e5 against
+    8.1e5-1.0e6 (0.98x); at 100% 3.95-4.05e5 against 3.87-4.04e5 (1.03x).
+    LMDB's in the same sittings 0.93x, 0.99x, 1.00x. The 0.68-0.87x of H1
+    does not repeat.
+  - H1 was the slower sitting throughout: against C1, LMDB's cells read
+    0.77-0.97x in H1 and 1.00-1.11x in F1; supdb's 0.73-0.94x in H1 and 0.97-1.12x in F1.
+  - The count: `read_bytes_per_op` on the writer's thread in the shuffled
+    load 0.02 0.02 0.01 at `5488cd3c` against C0's 0.03 0.02 0.01 and
+    `4485d54e`'s 0.06 0.05 0.05; in the burst at 100% 0.01 against 0.01
+    and 0.03. Back at C0's.
+  - supdb at `5488cd3c` over C0 with every rep apart, unstepped: lag scans
+    at 1% 1.03x, scan-mixed on two and three threads 1.05x and 1.06x
+    (LMDB 1.03x in all three, reps apart too). Nothing worse.
