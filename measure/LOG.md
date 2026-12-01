@@ -449,3 +449,29 @@ Boot of 2026-12-01T01:37Z, 2.10GHz class.
   - (b) worse: none.
   - (c) better: 5 single cells (threaded scans at 300,000 on three arms,
     1.16-1.25x; one `recover first_read_us`): no family.
+
+## 16. Record pair 3: the encrypted roster's quick row, `4485d54e` and C0
+
+- Head first: `cd /home/user/h44/bench && ./target-enc/release/bench run --scale quick --arms enc --out /home/user/base/h44rows-enc`,
+  03:12:35Z to 03:45:38Z (33 minutes), exit 0, no kill. Row
+  `measure/rows-4485d54/enc-quick/20261201T031236Z-4485d54.json`.
+- C0: the same from `/home/user/c0/bench`, 03:45:46Z to 04:12Z, exit 0. Row under `measure/c0-boot3/enc-quick/`.
+- `encrow.py` at the head (`measure/logs/h44-encrow.txt`): supdb-cipher against
+  lmdb3-enc ahead 118, behind 18, unresolved 12; against rocksdb-tuned-enc
+  117/9/22; supdb-ingestcipher against lmdb3-nosync-enc 120/18/18; against
+  rocksdb-tuned-nosync-enc 129/10. C0's row of this boot
+  (`measure/logs/c0-boot3-encrow.txt`): 119/16/9, 118/9/17, 117/17/18, 117/8.
+- (a) where the encrypted comparators lead, every rep apart: bytes on disk
+  and device bytes at every rung, the recovery opens against LMDB, and load
+  rates: `supdb-cipher` at 10,000 and 100,000 against lmdb3-enc (0.72x,
+  0.87x) and at 10,000 against rocksdb-tuned-enc (0.66x);
+  `supdb-ingestcipher` at 10,000 and 100,000 against lmdb3-nosync-enc
+  (0.72x, 0.82x) and against rocksdb-tuned-nosync-enc (0.67x, 0.79x).
+- The pair (`measure/cmp/rec-pair3-enc-quick.txt`). Floors, head over C0: mem
+  0.92x, page 0.93x, scan 1.19x, wal 0.89x; comparators' rate cells median
+  0.95x, tenth to ninetieth percentile 0.83x to 1.07x; 14 of 736 with every rep apart.
+  - (b) worse: bytes on disk a byte stored of both cipher arms, 0.1-0.2% up
+    at every rung (2.489 against 2.486 at 10,000; 2.469 against 2.465 at
+    300,000), a count, the same in every rep, 8 cells. No rate and no open:
+    the buffered cipher arm's recovery opens of section 8 are not in the list.
+  - (c) better: 4 single cells; no family.
