@@ -447,7 +447,14 @@ keys, and the same time, 102-108 ms against 99-105 in the middle four of
 six alternated runs each (`bench ab --arms supdb,lmdb --size 300000
 --passes recover --reps 3`, the suite at `b3a043dc` against `3001060f`, and
 `valgrind --tool=callgrind` toggled on `<supdb::db::Db>::open`;
-`release/findings/recover-open.md` at `3001060f`). No pairing resolves the price in time,
+`release/findings/recover-open.md` at `3001060f`). Under a cipher the open
+reads each record from around the headers into the buffer it is opened in,
+the one copy the log without pages made, and walks what the records open
+to: 319.3M instructions against 312.5M with the library's copy taken out
+of both, and the same time, 112-115 ms against 110-123 in four alternated
+runs each (`bench ab --arms supdb-ingestcipher,supdb-ingest --size 300000
+--passes recover --reps 3`, the suite at `b3a043dc` against `4485d54e`; the same
+file at `4485d54e`). No pairing resolves the price in time,
 the loads, reads and mixes alternated against the log without the headers
 and against the header written in a write of its own, nor in the device's
 bytes (`release/findings/wal-pages.md` at `1c46db23`). The recovery opens

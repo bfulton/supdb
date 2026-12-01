@@ -102,6 +102,7 @@ Rounds run on the merged tree (`release/tools/round.sh`):
 | b29 | `8b86fa62`: b28's head, the record of the day, and the directory sync that fails beside a seal in flight | **all green** | not counted: to be read whole against the freeze | **green, both** |
 | b30 | `76055c7f`: the suite's tests put no run beside the cold reads (tests only) | `bench` and `lint` **green**, the groups its tests run in | not counted: no code a store runs | not run |
 | b31 | `3001060f`: the open's reading of the paged log (the walk ahead not made for an empty temp name, the log walked where it lies, its headers read behind the walk) | **all green** | against `39b7ab52`: every probe level but `merge`, +7.78 an operation, red by `Wal::replay_frames` +20.3, `Laid::gather` +3.3, `Wal::named_in` +1.4 and `Laid::left` +0.8, with libc's copy -12.3 and the old header read and `wal_unlay` gone | **green, both** |
+| b32 | `4485d54e`: an open under a cipher reads its sealed log where it lies and cuts its frames only where a record may stand past; the form builder's class behind a test's seam, which the stride fuzz holds | **all green** | against `1bc5d224`: **green**, every probe within its slack; what moved is the store's clock-driven work (`Reader::sweep_retired_states` -12.4 an operation in `merge`, the allocator and libc's copy +4.6 in `land`) | **green, both** |
 
 ## The coordinator's scratch, and what replaces it
 
@@ -368,6 +369,26 @@ listed after.
   sent with priority "now". What the pairing here left unresolved: the
   ordered recovery open, some 2.5 ms of 70 over the freeze's in 31 of 40
   runs, by the same calls to the kernel and 0.4% more instructions.
+- **And a second, under a cipher, fixed** (`4485d54e`; the same file's
+  section on the cipher). The measurement's third pair (the encrypted
+  quick row) read the buffered cipher arm's opens after a kill over the
+  freeze's; here 160 and 152 ms against 124 and 128. The sealed log's
+  replay still copied the file out of its pages, and cut its frames back
+  by a pass of checksums at every end of a log, its ordinary end among
+  them. Fixed: 112-115 against 110-123 in four alternated runs, and by
+  count 319.3M against 312.5M with the library's copy out of both, the
+  difference the walk's own, a roadmap item. It is an engine change again,
+  so **the rows of record are taken at `4485d54e`**, and what was taken at
+  `3001060f` (three pairs with the freeze and a bounded row stopped) stays
+  in the measurement's log as what found this.
+- **The stride fuzz's check of a conversion, beside four busy loops**
+  (`4485d54e`; `findings/flakes.md`, its last row). The first whole run of
+  `test` and `stride` beside four loops went red in the fuzz: the form
+  builder takes the idle scheduling class over a store in the clear and
+  was given no core. Proven by a probe of the class, held by a seam the
+  fuzz sets (`Options::zpages_build_idle`), six of six green under the
+  same load. The store's own conduct on a full machine is a roadmap item
+  ("A form builder that is given no core").
 - **One session from here** (Bright, 2026-11-30), once the wal-format
   session is archived, but for the measurement, which gets a session and a
   machine of its own from the last code commit.

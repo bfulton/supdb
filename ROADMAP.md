@@ -369,7 +369,10 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   64.4M instructions in the walk against 54.7M before the pages over
   three hundred thousand records, 32 a record, in an open of 222.9M
   against 214.7M (`release/findings/recover-open.md` at `3001060f`, the
-  callgrind command there). Done when the walk of a paged log reads within five
+  callgrind command there). An open under a cipher walks the frames its
+  records open to, which hold no pages, through the same loop and pays the
+  same 31 a record, 69.0M against 59.8M (the same file at `4485d54e`, the
+  section on the cipher). Done when the walk of a paged log reads within five
   instructions a record of the walk of the same stream unpaged, with
   `a_paged_log_walked_where_it_lies_is_its_stream_walked` and the cut and
   damage matrices green.
