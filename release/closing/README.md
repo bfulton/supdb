@@ -1,6 +1,6 @@
 # The closing steps, as they stand
 
-What is done, at `4485d54e` (every commit after it is docs):
+What is done. The last code commit is `5488cd3c` (a rotation's read of the spare, gated and counted, round b34); the items below were run at `4485d54e`, the code commit before it:
 
 - The whole gate and both fuzz ranges past the gate's (round b32).
 - The cost count against main, `b3a043dc` (round b33), with every gained

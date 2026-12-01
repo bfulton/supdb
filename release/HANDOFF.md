@@ -104,6 +104,7 @@ Rounds run on the merged tree (`release/tools/round.sh`):
 | b31 | `3001060f`: the open's reading of the paged log (the walk ahead not made for an empty temp name, the log walked where it lies, its headers read behind the walk) | **all green** | against `39b7ab52`: every probe level but `merge`, +7.78 an operation, red by `Wal::replay_frames` +20.3, `Laid::gather` +3.3, `Wal::named_in` +1.4 and `Laid::left` +0.8, with libc's copy -12.3 and the old header read and `wal_unlay` gone | **green, both** |
 | b32 | `4485d54e`: an open under a cipher reads its sealed log where it lies and cuts its frames only where a record may stand past; the form builder's class behind a test's seam, which the stride fuzz holds | **all green** | against `1bc5d224`: **green**, every probe within its slack; what moved is the store's clock-driven work (`Reader::sweep_retired_states` -12.4 an operation in `merge`, the allocator and libc's copy +4.6 in `land`) | **green, both** |
 | b33 | `4485d54e` counted against main, `b3a043dc` (the closing reading) | the gate of b32 | every probe below main but the shared table's point reads: `read` -74, `read_z` -103, `read_s` -70, `scan` and `scan_long` -357, `scan_z` -423, `scan_long_z` -5,804, `scan_s` and `scan_long_s` -124, `load_durable` -3.8, `load_buffered` -6.3, the commits -4.9, `work` -40, `merge` -51, `land` -33, `seal` -17, `scan_at` -207, `shared_read` +24, `shared_read_mixed` +34, the shared updates level. Red by name, each name accounted for: the length checks (`batch_fits` +3.3, `append_batch` +9.0 its own loop out of the suite's function, `merge_walk::main` +2.0), the pages (`Wal::put_out`, `Wal::replay_frames`, `Laid`, `Wal::named_in`), #49's scans (`Reader::scan` +7.0 and `emit_unsealed` +7.1 in `work`; `pwalk_seek`, `open_group_with` inside falling scan totals), the open's verification moved (`crc32_x4` +128 for `verify_pieces_with` -147 in `merge`), `SegmentWriter::end_with` +64 with `key_hash` -55 and `BigVec::push` -33 inlined into it, and the shared copy (`read_shared_records`). The three prices are stated in `bench/DESIGN.md` and the shared read is a roadmap item | b32's |
+| b34 | `5488cd3c`: a rotation reads one page of the spare it takes (the eight-byte read of a recycled log file's head advised random) | **all green** | against `4485d54e`: **green**, every probe within its slack | **green, both** |
 
 ## The coordinator's scratch, and what replaces it
 
@@ -390,6 +391,18 @@ listed after.
   fuzz sets (`Options::zpages_build_idle`), six of six green under the
   same load. The store's own conduct on a full machine is a roadmap item
   ("A form builder that is given no core").
+- **The measurement's bounded comparison found a count, fixed** (`5488cd3c`;
+  `findings/recycle-read.md`). Sixteen alternated sittings at three
+  million keys, both bounds and both key shapes: no timed cell worse than
+  the freeze, and the writer's thread reading four times the device bytes
+  an operation in the shuffled load and the bursts. By the kernel's trace
+  it was one read a rotation, of the recycled log file's head, sixteen
+  kilobytes where the freeze read four; advised, it reads four. It is an
+  engine change, so **the last code commit is `5488cd3c`**: the head's long
+  rows for the series are taken at it, and the quick pairs and bounded
+  sets taken at `4485d54e` stand as the comparison with the freeze, with
+  one bounded set and the quick rows taken again at it as a second
+  sitting.
 - **The closing flake loops** at `4485d54e`: three whole runs of `test`
   and `stride` beside four busy loops and three beside two, six of six
   green (`release/findings/flake-hunt-1/loop.sh 4 3` and `2 3`). Hunt 1
