@@ -494,7 +494,17 @@ a tenth behind its comparator or behind a shape the engine already reaches.
 - [ ] **Keys that are no run of numbers.** The sparse stride form is not the
   default anywhere, the block form's threaded scans trail LMDB over ids, and
   `supdb-nocache` was killed once. Every ids row is at `a728c4c`, before #28
-  to #35. Done when an ids row is taken again and each has its pairing.
+  to #35. Over ids LMDB without sync leads the buffered arm's scrambled E
+  at ten thousand keys by 1.20x and 1.28x in a pairing's two orders, and at
+  thirty thousand by 1.07x and 1.11x, as it did at the freeze (1.29x and
+  1.34x, 1.07x and 1.15x), where over numbered keys the cell reads level
+  ("The settle's cost a key", above); whether the lead is that cost has
+  not been counted (`bench/scripts/pair.sh supdb-ingest lmdb-nosync 10000
+  --keys ids --passes
+  load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled
+  --reps 10`, and at 30000, at `4485d54e` and with the suite at
+  `b3a043dc`). Done when an ids row is taken again, each has its pairing,
+  and the scrambled E leads over ids under both policies.
   Design: `docs/engine.md`, "Out of core: keys that are no run of numbers".
 - [ ] **A budget read where the load ends.** The selector's buy reads the
   budget with the process at its smallest. Done when it counts what the
