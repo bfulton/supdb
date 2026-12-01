@@ -384,3 +384,45 @@ Boot of 2026-12-01T00:17Z, `x86_64/intel-r-xeon-r-processor-2.30ghz/4c/16g/hyper
 - The container came back as `x86_64/intel-r-xeon-r-processor-2.10ghz/4c/16g/hypervisor`.
 
 Boot of 2026-12-01T01:37Z, 2.10GHz class.
+
+## 14. Record pair 1: quick, numbered keys, `4485d54e` and C0
+
+- Head first: `cd /home/user/h44 && sh scripts/check.sh quick`, 01:37:42Z to
+  02:02:21Z (25 minutes), exit 1 at its gate, no kill. Row
+  `measure/rows-4485d54/quick/20261201T013747Z-4485d54.json`. Gate
+  (`measure/logs/h44-quick-num-gate.txt`), 10 prior rows of the 2.10GHz class:
+  `host: floors within the window (4 of 4), 2 above it`;
+  `REGRESSED: 43 of 2288 quantities are worse than every row in the window`:
+  the load's `device_bytes_per_byte` in 40 cells (the stepped quantity,
+  comparators among them) and `supdb-heldnoframes` `recover-shuffled open_ms`
+  at 30,000, 100,000 and 300,000 (1.3-1.8 ms against the window's 0.5-1.2).
+- C0: `cd /home/user/c0 && sh scripts/check.sh quick`, 02:02:32Z to 02:22:43Z,
+  exit 1 at its gate: `REGRESSED: 3 of 2228`, the same three cells of
+  `supdb-heldnoframes` (1.4-2.4 ms). So that open reads out of the window
+  at the freeze too on this boot: the host's, not the head's. Row
+  `measure/c0-boot3/quick/20261201T020233Z-b3a043d.json`, gate `measure/logs/c0-boot3-quick-num-gate.txt`.
+- The pair (`measure/cmp/rec-pair1-quick-num.txt`; floor of the 2.30GHz class).
+  The two sittings were not the same machine: floors, head over C0, mem
+  1.79x, scan 1.17x, wal 1.14x, page 1.00x; comparators' rate cells median
+  1.07x, tenth to ninetieth percentile 0.96x to 1.34x, 35 of 456 with every
+  rep apart, 21 of them faster in the head's sitting.
+  - The cells the fixes are for, `supdb` at 300,000 by rep, ms:
+    `recover-shuffled open_ms` head 113 107 99.7 115 102, C0 126 107 103 110 104;
+    `recover open_ms` head 71.7 66.8 64 84.9 82.1, C0 66.7 68.4 68.5 87.5 68.5. Level.
+  - `recover first_read_us`, `supdb` at 300,000: head 13 9.75 9.1 21.7 12.8,
+    C0 10.2 10.1 10.5 21.2 10.7 µs: level. The 0.1-0.27x of section 6 does
+    not repeat: there C0's row read 44-99 µs, here 10. That was C0's sitting
+    on that boot and not the head.
+  - (a) comparators ahead, every rep apart, 68 cells: the 48 of bytes on
+    disk, device bytes and the recovery opens; FASTER over the held arm in
+    20: `read-cold` at 10,000 (1.20x); `ycsb-F` at 10,000, 30,000, 100,000
+    (1.59x, 1.54x, 1.47x); `ycsb-A` at 30,000 and 100,000 (1.28x, 1.25x);
+    `ycsb-B` at 30,000 (1.21x); `ycsbs-A`, `-B`, `-C`, `-D`, `-F` at 10,000
+    (1.28x, 1.84x, 1.17x, 1.25x, 1.49x); `ycsbs-A`, `-B`, `-D`, `-F` at
+    30,000 (1.87x, 1.45x, 1.57x, 1.55x); `ycsbs-D`, `-F` at 100,000 (1.33x,
+    1.38x) and at 300,000 (1.13x, 1.17x). No rate cell of LMDB's or RocksDB's.
+  - (b) worse: none that stands (one cell, withheld on its comparator).
+  - (c) better: 71 cells past the floor with reps apart, 29 withheld on a
+    comparator; almost all at 10,000 and 30,000, the rungs the head ran
+    while the machine read faster. No family is read as the engine's from
+    this pair.
