@@ -667,3 +667,14 @@ above (2.10GHz, up since 2026-12-01T01:37Z).
   rung in both groups, and one rate: RocksDB without sync over
   `supdb-ingest` in the burst at 1% at 3M (1.43x, 4.44e5 against 3.11e5 updates/s).
 - No (b) or (c): the baseline's full rows are of the 2.30GHz class.
+
+## 21. Full row, ids, `5488cd3c`, first attempt — cut by a restart, the boot lost
+
+- Start 2026-12-02T01:15:34Z on the 2.10GHz boot; the worker and container
+  were restarted at about 01:30Z (the run's last write 01:29:49Z; uptime 0
+  at 01:30:16Z) inside a foreground wait, 14 minutes in, in rep 5 of the
+  300,000 rung. That boot lasted 23 h 52 m. Not resumed: the container came
+  back as `x86_64/intel-r-xeon-r-processor-2.30ghz/4c/16g/hypervisor`. Its
+  ledger and partial row are kept out of the rows' directory on the machine and not here.
+
+Boot of 2026-12-02T01:30Z, 2.30GHz class.
