@@ -1072,9 +1072,10 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   control rounds read 1,780 and 1,812 ns a get where LMDB's under the
   other policy, the same tree, had read 1,260 a pass before, the reader
   never switched out and its CPU its wall: the control was dear, the cold
-  rounds were not cheap. That row was ended three times so and took a
-  second attempt seven times more, on LMDB under both policies, supdb and
-  RocksDB alike, from thirty thousand keys to three million, where the
+  rounds were not cheap. Of that row's 297 cold passes four were refused
+  so, each ending the run, and eight more took their second attempt, on
+  LMDB under both policies, supdb and RocksDB alike, from thirty thousand
+  keys to three million, where the
   row of numbered keys on a host of another class the day before took
   none. In each refused attempt the control read as dear as the cold
   rounds (2,159 ns against 2,051; 822 against 759) where the attempts

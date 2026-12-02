@@ -451,6 +451,12 @@ listed after.
   the one-percent burst at three million keys (0.70x), is the roadmap's
   "Buffered bursts at a million keys and up", whose text now carries this
   row's reading.
+- **The head's fourth long row** (full, ids, `5488cd3c`, a 2.30GHz host):
+  banked, no kill, five sittings. The suite's cold cell refused four of
+  its 297 passes there and ended the run each time, the row taken up from
+  its ledger at the rep; the roadmap's "The cold reads' premise beside a
+  busy machine" has the counts, the probe of that host and the change the
+  suite wants. No comparator rate leads with reps apart.
 - **The closing flake loops** at `4485d54e`: three whole runs of `test`
   and `stride` beside four busy loops and three beside two, six of six
   green (`release/findings/flake-hunt-1/loop.sh 4 3` and `2 3`). Hunt 1
