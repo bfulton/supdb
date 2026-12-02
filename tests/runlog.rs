@@ -3165,3 +3165,221 @@ fn damage_a_header_names_is_refused_before_a_run_standing_is_taken() {
     );
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Every file of the directory with its bytes, by name.
+fn files_of(d: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(d)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| e.file_type().unwrap().is_file())
+        .map(|e| {
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                std::fs::read(e.path()).unwrap(),
+            )
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// A store that never took a run, three batches in its log, each synced,
+/// and killed: the log past three pages, every byte of it behind a
+/// barrier, and of temp names only the empty one made ahead of the first
+/// run (`Options::run_spare`). Answers the log's file name.
+fn logged_and_killed(d: &Path, opts: &Options) -> String {
+    let mut db = Db::create(d, opts.clone()).unwrap();
+    for b in 0..3 {
+        logged_batch(&mut db, b);
+    }
+    let (path, synced, written) = db.wal_durable();
+    assert!(
+        synced == written && written > 3 * 4096,
+        "premise: a log past three pages, synced: {synced} of {written}"
+    );
+    db.crash();
+    assert!(
+        !run_files(d).is_empty() && begun_runs(d).is_empty(),
+        "premise: the file made ahead of the first run stands, and holds nothing: {:?}",
+        run_files(d)
+    );
+    path.file_name().unwrap().to_string_lossy().into_owned()
+}
+
+/// The walk of the log ahead of the replay (`Db::log_named_past_runs`) is
+/// made where the open acts before its replay, and nowhere else. A store
+/// that never took a run has the empty file made ahead of its first, which
+/// the open leaves as found until it has taken the store: an open over it
+/// and a log of synced commits walks the log once, in its replay, where it
+/// walked it twice. With a run standing beside such a log, the walk ahead
+/// is made.
+#[test]
+fn an_open_walks_its_log_ahead_only_where_a_run_or_a_range_stands() {
+    let opts = Options {
+        sync: SyncPolicy::Always,
+        seal_bytes: 1 << 20,
+        ..common::options()
+    };
+    let d = dir("dry-walk-none");
+    logged_and_killed(&d, &opts);
+    let db = Db::open(&d, opts.clone()).unwrap();
+    assert_eq!(
+        db.seal_waits().log_dry_walks,
+        0,
+        "a log beside an empty temp name alone, walked ahead of its replay"
+    );
+    for b in 0..3 {
+        assert!(logged(&db, b), "batch {b} replayed");
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+
+    // A run standing, and synced frames behind it, as
+    // `damage_a_header_names_is_refused_before_a_run_standing_is_taken`
+    // makes them.
+    let d = dir("dry-walk-run");
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.hold_seal_landing(true);
+    logged_batch(&mut db, 0);
+    db.seal().unwrap();
+    for b in 1_001..1_004 {
+        ordered_batch(&mut db, b);
+    }
+    for b in 1..3 {
+        logged_batch(&mut db, b);
+    }
+    db.crash();
+    assert_eq!(begun_runs(&d).len(), 1, "premise: a run stands");
+    let db = Db::open(&d, opts).unwrap();
+    assert_eq!(
+        db.seal_waits().log_dry_walks,
+        1,
+        "a run standing beside headers that name past the slot"
+    );
+    for b in 0..3 {
+        assert!(logged(&db, b), "batch {b} replayed");
+    }
+    for b in 1_001..1_004 {
+        assert!(holds(&db, b), "the run's batch {b}");
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Damage a page header names, in a store with no run and the empty temp
+/// name alone: refused by the replay itself, in the headers' words, with
+/// no walk ahead of it, and the directory left byte for byte as found, the
+/// empty temp name with the rest.
+#[test]
+fn damage_a_header_names_is_refused_beside_an_empty_temp_name_and_nothing_touched() {
+    let opts = Options {
+        sync: SyncPolicy::Always,
+        seal_bytes: 1 << 20,
+        ..common::options()
+    };
+    let d = dir("named-past-spare");
+    let live = logged_and_killed(&d, &opts);
+    // The middle of three batches much alike in size is the second's,
+    // which the headers of the third's pages name.
+    let mut bad = std::fs::read(d.join(&live)).unwrap();
+    let at = bad.len() / 2;
+    bad[at] ^= 1;
+    std::fs::write(d.join(&live), &bad).unwrap();
+    let found = files_of(&d);
+    match Db::open(&d, opts) {
+        Ok(_) => panic!("damage a page header names opened, beside an empty temp name"),
+        Err(e) => assert!(
+            e.to_string()
+                .contains("a page of the log says every commit below sequence")
+                && e.to_string().contains("a durable commit is missing"),
+            "refused in the headers' words: {e}"
+        ),
+    }
+    let after = files_of(&d);
+    assert!(
+        after == found,
+        "the refused open changed the directory: {:?} -> {:?}",
+        found
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.len()))
+            .collect::<Vec<_>>(),
+        after
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.len()))
+            .collect::<Vec<_>>()
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A synced commit lost from a log file left loose is refused by the page
+/// headers of a file past where the log ends. Three files: the first two
+/// closed by rotations that synced nothing, then a sync with the third
+/// live, which covers all three, and commits after it whose pages name
+/// what the sync covered. With the first file's tail gone the walk ends at
+/// the second file, whose first frame leaves a gap behind a loose
+/// boundary, and the third is never walked: only its headers say the
+/// commits the cut took were on the device. The open reads them, refuses
+/// in their words, and leaves the directory as found.
+#[test]
+fn a_synced_commit_gone_from_a_loose_file_is_refused_by_a_later_files_headers() {
+    let d = dir("named-past-later");
+    let opts = Options {
+        seal_rotates_wal: false,
+        seal_bytes: 1 << 20,
+        seal_max_pct: 0,
+        sync: SyncPolicy::EveryN(u32::MAX),
+        direct_ingest: false,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    // No seal lands: no slot covers a file, and each stays in the log.
+    db.hold_seal_landing(true);
+    let mut i = 0u64;
+    for rotations in 1..=2 {
+        while db.seal_waits().wal_rotations < rotations {
+            db.put(&key(i), &VALUE);
+            i += 1;
+            if i.is_multiple_of(100) {
+                db.commit().unwrap();
+            }
+            assert!(i < 60_000, "the log rotated {rotations} times");
+        }
+    }
+    db.commit().unwrap();
+    assert!(
+        db.seal_waits().rotated_unsynced >= 2,
+        "premise: both rotations left their files loose: {:?}",
+        db.seal_waits().rotated_unsynced
+    );
+    // The sync covers the three files; the commits after it begin pages
+    // of the third, whose headers name what it covered.
+    db.sync().unwrap();
+    for _ in 0..300 {
+        db.put(&key(i), &VALUE);
+        i += 1;
+    }
+    db.commit().unwrap();
+    db.crash();
+    let wals = names(&d, "wal-");
+    assert_eq!(wals.len(), 3, "premise: three log files: {wals:?}");
+
+    // The first file's tail gone, as no crash leaves it once the sync has
+    // answered.
+    let first = std::fs::read(d.join(&wals[0])).unwrap();
+    std::fs::write(d.join(&wals[0]), &first[..first.len() * 2 / 3]).unwrap();
+    let found = files_of(&d);
+    match Db::open(&d, opts) {
+        Ok(_) => panic!("a store opened without commits a sync had covered"),
+        Err(e) => assert!(
+            e.to_string()
+                .contains("a page of the log says every commit below sequence")
+                && e.to_string().contains("a durable commit is missing"),
+            "refused in the headers' words: {e}"
+        ),
+    }
+    assert!(
+        files_of(&d) == found,
+        "the refused open changed the directory"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}

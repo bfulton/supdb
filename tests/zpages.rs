@@ -1947,6 +1947,30 @@ fn the_forms_build_thread_takes_the_idle_io_class_and_records_it() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn the_forms_build_thread_takes_the_idle_scheduling_class_unless_told_to_keep_its_stores() {
+    // The build thread of a store in the clear takes the idle scheduling
+    // class, and reads its class back from the kernel and counts it; told
+    // not to (`Options::zpages_build_idle`, a test's seam), it keeps the
+    // class of the store's threads, which is this test's.
+    for (idle, name) in [(true, "cpuclass-idle"), (false, "cpuclass-kept")] {
+        let dir = scratch(name);
+        // In files of its own: a store in one file is read through the
+        // vault, whose builder keeps its class whatever the option says.
+        let mut db = Db::create(&dir, forced_files(|o| o.zpages_build_idle = idle)).unwrap();
+        let _model = ordered_load(&mut db, 8000, 0xD22);
+        db.zpages_settle().unwrap();
+        let c = db.zpage_counts();
+        assert!(c.build_starts >= 1, "premise: a build ran, idle {idle}");
+        assert_eq!(
+            c.build_cpu_idle,
+            u64::from(idle),
+            "the build thread's scheduling class, as the kernel reports it, idle {idle}"
+        );
+    }
+}
+
 // The page cache is read through `cached_pages` and the regions of a
 // partition file, Linux's alone, like the asks the build makes.
 #[cfg(target_os = "linux")]

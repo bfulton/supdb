@@ -100,6 +100,11 @@ Rounds run on the merged tree (`release/tools/round.sh`):
 | b27 | the tree of pull request #50's merge, `8fd28f27`: `677450a6` (the plan of a read of a key with no value) with the wal-format session's `04c07fae`, which holds #49 by merge | **all green** | against `1ed63f76`, the head before #49 and the pages: red by name. The pages' names as in b24. #49's: `Reader::scan` +7 a scan (+11 under shared tables), `scan_z` +37 and `scan_long_z` +55 a scan; `work` +24 an op (`Reader::scan` +9.9, `Reader::emit_unsealed` +7.1, the memtable's chain accessors +2.9); `merge` +45 an op (`block::crc32_x4` in for the open's verification, `compact_run` +21, `MemTable::chunk_prev` +13); `land` +4.3, `seal` +2.0; point reads level; the shared updates 10 to 13 an op lower, the overwrite counted under `Reader::put`. Each to be read by instruction in the reading against the freeze | **green, both** |
 | b28 | `b8c754e4`: pull request #50 merged (`1c46db23`, tree `8fd28f27`, the tree of b27) and the four fixes from the audits of #49 | **all green** | not counted | **green, both** |
 | b29 | `8b86fa62`: b28's head, the record of the day, and the directory sync that fails beside a seal in flight | **all green** | not counted: to be read whole against the freeze | **green, both** |
+| b30 | `76055c7f`: the suite's tests put no run beside the cold reads (tests only) | `bench` and `lint` **green**, the groups its tests run in | not counted: no code a store runs | not run |
+| b31 | `3001060f`: the open's reading of the paged log (the walk ahead not made for an empty temp name, the log walked where it lies, its headers read behind the walk) | **all green** | against `39b7ab52`: every probe level but `merge`, +7.78 an operation, red by `Wal::replay_frames` +20.3, `Laid::gather` +3.3, `Wal::named_in` +1.4 and `Laid::left` +0.8, with libc's copy -12.3 and the old header read and `wal_unlay` gone | **green, both** |
+| b32 | `4485d54e`: an open under a cipher reads its sealed log where it lies and cuts its frames only where a record may stand past; the form builder's class behind a test's seam, which the stride fuzz holds | **all green** | against `1bc5d224`: **green**, every probe within its slack; what moved is the store's clock-driven work (`Reader::sweep_retired_states` -12.4 an operation in `merge`, the allocator and libc's copy +4.6 in `land`) | **green, both** |
+| b33 | `4485d54e` counted against main, `b3a043dc` (the closing reading) | the gate of b32 | every probe below main but the shared table's point reads: `read` -74, `read_z` -103, `read_s` -70, `scan` and `scan_long` -357, `scan_z` -423, `scan_long_z` -5,804, `scan_s` and `scan_long_s` -124, `load_durable` -3.8, `load_buffered` -6.3, the commits -4.9, `work` -40, `merge` -51, `land` -33, `seal` -17, `scan_at` -207, `shared_read` +24, `shared_read_mixed` +34, the shared updates level. Red by name, each name accounted for: the length checks (`batch_fits` +3.3, `append_batch` +9.0 its own loop out of the suite's function, `merge_walk::main` +2.0), the pages (`Wal::put_out`, `Wal::replay_frames`, `Laid`, `Wal::named_in`), #49's scans (`Reader::scan` +7.0 and `emit_unsealed` +7.1 in `work`; `pwalk_seek`, `open_group_with` inside falling scan totals), the open's verification moved (`crc32_x4` +128 for `verify_pieces_with` -147 in `merge`), `SegmentWriter::end_with` +64 with `key_hash` -55 and `BigVec::push` -33 inlined into it, and the shared copy (`read_shared_records`). The three prices are stated in `bench/DESIGN.md` and the shared read is a roadmap item | b32's |
+| b34 | `5488cd3c`: a rotation reads one page of the spare it takes (the eight-byte read of a recycled log file's head advised random) | **all green** | against `4485d54e`: **green**, every probe within its slack | **green, both** |
 
 ## The coordinator's scratch, and what replaces it
 
@@ -334,14 +339,149 @@ listed after.
   block pools' list growing a word an open (`b8c754e4`); a directory fsync
   that fails at a promotion or the spare's look while a seal is in
   flight, kept for that seal (`8b86fa62`). The rest, low, is two roadmap
-  items (`5bc73e3f`). One flake of #49's is open: `bench/tests/resume.rs`
+  items (`5bc73e3f`). One flake of #49's, closed (`76055c7f`;
+  `findings/flakes.md`, its last row): `bench/tests/resume.rs`
   `a_rep_cut_between_arms_is_taken_again_whole_unless_passes_are_kept`,
   met once by the wal-format session in `bench`, by the cold cell's own
   check ("the cold reads were slower than the unchurned rounds beside them
-  in 14 of 32"). Being counted when this was written: the resume tests
-  whole, in parallel and one at a time. The guess to test is that the
-  suite's own tests, each running bench processes, disturb one another's
-  cold cell, which reads caches every process shares.
+  in 14 of 32"). The suite's own tests ran rows' passes side by side, and
+  a run beside another takes the cell's reader off its core in the control
+  rounds and churns its caches: the cell taken again in 0 of 80 runs
+  alone, 16 of 152 with seven at once. The resume tests run one at a time
+  now and the real cell is in its own binary. What stays is the cell
+  beside a machine loaded from outside the suite, a roadmap item ("The
+  cold reads' premise beside a busy machine"). `bench` and `lint` green on
+  the fix (round b30); the suite's measured code is untouched, tests only.
+- **The measurement found a regression of the pages, fixed** (`3001060f`;
+  `findings/recover-open.md`). Its first row (quick, numbered, at
+  `87b88c05`) read the open after a killed shuffled load at 1.3x to 1.9x
+  the freeze's. Paired here, 98-102 ms at the freeze against 172-183; three
+  causes in the open's reading of the paged log, none a count of
+  instructions showed; with them fixed, level. One test holds a read no
+  test held before: a synced commit gone from a loose log file is refused
+  by a later file's headers. The fix is an engine change, so **the rows of
+  record are taken at `3001060f`** and the measurement's rows of `87b88c05` (three
+  quick rows and a bounded row cut by a restart) stay in its log as what
+  found it. Its container came back from that restart on another host
+  class (2.80GHz), where the freeze has no row: every comparison with the
+  freeze is now the freeze's own row taken on that host in the same boot,
+  the head's first, and a family a pair flags is paired before it is
+  called the engine's. A session that measures holds a run by foreground
+  waits and ends its turn only between runs; a message for it mid-run is
+  sent with priority "now". What the pairing here left unresolved: the
+  ordered recovery open, some 2.5 ms of 70 over the freeze's in 31 of 40
+  runs, by the same calls to the kernel and 0.4% more instructions.
+- **And a second, under a cipher, fixed** (`4485d54e`; the same file's
+  section on the cipher). The measurement's third pair (the encrypted
+  quick row) read the buffered cipher arm's opens after a kill over the
+  freeze's; here 160 and 152 ms against 124 and 128. The sealed log's
+  replay still copied the file out of its pages, and cut its frames back
+  by a pass of checksums at every end of a log, its ordinary end among
+  them. Fixed: 112-115 against 110-123 in four alternated runs, and by
+  count 319.3M against 312.5M with the library's copy out of both, the
+  difference the walk's own, a roadmap item. It is an engine change again,
+  so **the rows of record are taken at `4485d54e`**, and what was taken at
+  `3001060f` (three pairs with the freeze and a bounded row stopped) stays
+  in the measurement's log as what found this.
+- **The stride fuzz's check of a conversion, beside four busy loops**
+  (`4485d54e`; `findings/flakes.md`, its last row). The first whole run of
+  `test` and `stride` beside four loops went red in the fuzz: the form
+  builder takes the idle scheduling class over a store in the clear and
+  was given no core. Proven by a probe of the class, held by a seam the
+  fuzz sets (`Options::zpages_build_idle`), six of six green under the
+  same load. The store's own conduct on a full machine is a roadmap item
+  ("A form builder that is given no core").
+- **The measurement's bounded comparison found a count, fixed** (`5488cd3c`;
+  `findings/recycle-read.md`). Sixteen alternated sittings at three
+  million keys, both bounds and both key shapes: no timed cell worse than
+  the freeze, and the writer's thread reading four times the device bytes
+  an operation in the shuffled load and the bursts. By the kernel's trace
+  it was one read a rotation, of the recycled log file's head, sixteen
+  kilobytes where the freeze read four; advised, it reads four. It is an
+  engine change, so **the last code commit is `5488cd3c`**: the head's long
+  rows for the series are taken at it, and the quick pairs and bounded
+  sets taken at `4485d54e` stand as the comparison with the freeze, with
+  one bounded set and the quick rows taken again at it as a second
+  sitting.
+- **The comparison out of core at ten million keys** (1 GiB, numbered, the
+  measurement's host): one sitting each of `4485d54e`, the freeze and
+  `5488cd3c` in one boot, supdb first, which resolves a factor and nothing
+  under it. No factor anywhere. The sitting of `4485d54e` read the lag
+  sweep's bursts about 0.8x of the freeze's relative to the control, with
+  every count of the bursts level and the device and the control slower
+  across that sitting; `5488cd3c` reads them 0.97x to 1.03x and nothing
+  worse than the freeze with reps apart. Read here as the sitting's
+  (`findings/recycle-read.md`, its last section).
+- **The bounded set at `5488cd3c`** (three million keys, 1.25 GiB,
+  numbered, four alternated sittings against the freeze): the writer's
+  device reads are the freeze's again (0.012-0.014 an operation in the
+  shuffled load, 0.018 in the full rewrite), and every timed cell is
+  within a tenth but the lag sweep's scans after the full rewrite, 0.81x
+  with the control at 0.99x, a pass of some seventeen milliseconds at that
+  divisor that two arms of one binary read up to 1.23x apart here. The
+  slow first scans show once at the freeze too, by rep (the roadmap's
+  item). The head's long rows are being taken at `5488cd3c`.
+- **The head's first long row of record** (bounded 1.25 GiB, numbered,
+  `5488cd3c`, the measurement's host): banked, no kill, no rate of the
+  default arm among the gate's flags. The flags that are ours: the one
+  rotation's read falling in the 10% burst where the window's rows had it
+  in the 1% burst, and the raw-form arm (`supdb-nozpages`) at ten million
+  keys, its faults, refaults and read bytes an operation in the lag scans
+  at 10% and in E a few percent past the window's top. Paired here, the
+  lag pass alone at ten million keys under 1.25 GiB, the freeze's suite
+  and the head's by turns (`bench ab --arms supdb-nozpages,supdb-nozpages
+  --size 10000000 --bound 1342177280 --passes lag --ops-div 10 --reps 1`,
+  C F F C, two passes a run): major faults a scan at 10% 2.69-2.91 at the
+  freeze and 2.59-2.75 at the head, at 100% 6.05-6.70 and 5.90-6.20, on the
+  settled store 1.05-1.13 and 1.04-1.12. The head faults no more than the
+  freeze; the row's reading is against a window of other days.
+- **The head's second long row** (bounded 1 GiB, numbered, `5488cd3c`):
+  banked, no kill, the host out of band on two floors and LMDB below its
+  window, fifteen cells withheld as the machine's, no rate of the default
+  arm flagged. The raw-form arm's E mixes at ten million keys read more
+  faults an operation than their window under both bounds. Paired here
+  with the read-through taken away, which is the freeze's definition of
+  the mixes, the arm faults the same at the freeze and at the head
+  (0.207-0.209 an operation in E, 0.895-0.906 in the scrambled E); with it
+  on, E's rise and A's and C's fall. It is the suite's step under a bound,
+  stated in `bench/DESIGN.md`, and not the engine's.
+- **The head's third long row** (full, numbered, `5488cd3c`): banked, no
+  kill, nothing flagged but the stepped device bytes. Its one comparator
+  rate lead with reps apart, RocksDB without sync over the buffered arm in
+  the one-percent burst at three million keys (0.70x), is the roadmap's
+  "Buffered bursts at a million keys and up", whose text now carries this
+  row's reading.
+- **The head's fourth long row** (full, ids, `5488cd3c`, a 2.30GHz host):
+  banked, no kill, five sittings. The suite's cold cell refused four of
+  its 297 passes there and ended the run each time, the row taken up from
+  its ledger at the rep; the roadmap's "The cold reads' premise beside a
+  busy machine" has the counts, the probe of that host and the change the
+  suite wants. No comparator rate leads with reps apart.
+- **The head's fifth long row** (bounded 1.25 GiB, ids, `5488cd3c`):
+  banked, no kill, one sitting. One comparator rate leads beyond FASTER's
+  standing ones: LMDB over the default arm in the scans after the full
+  rewrite at three million keys, 2.5x, which the freeze's row of the same
+  shape reads too; the arm without the engine's advice reads that pass
+  ahead of LMDB in the same row. It is in the roadmap's "The pass after a
+  full rewrite under a bound".
+- **The head's sixth long row** (bounded 1 GiB, ids, `5488cd3c`): banked,
+  no kill, one sitting. The same lead of LMDB's in the scans after the
+  full rewrite at three million keys, 3x, the freeze's sittings alike; the
+  arm without the engine's advice reads those scans level with LMDB and
+  the rewrite itself at twice the default arm's rate, which the roadmap's
+  item on that pass now says.
+- **The closing flake loops** at `4485d54e`: three whole runs of `test`
+  and `stride` beside four busy loops and three beside two, six of six
+  green (`release/findings/flake-hunt-1/loop.sh 4 3` and `2 3`). Hunt 1
+  never ran the four-loop load; its first run here is what found the
+  fuzz's row above.
+- **The measurement's pairs of record at `4485d54e`**, head then freeze in
+  one boot: quick numbered and quick ids level, nothing worse than the
+  freeze, and the cipher arm's opens after a kill 78-80 ms against 80-104
+  on its host. Its container is restarted every one to five hours even
+  with a run held, so the long rows are compared with the freeze by
+  alternated sittings a rung, which a restart costs one of, and the head's
+  long rows are taken alone for the series.
 - **One session from here** (Bright, 2026-11-30), once the wal-format
   session is archived, but for the measurement, which gets a session and a
   machine of its own from the last code commit.

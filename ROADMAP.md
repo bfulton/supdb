@@ -132,7 +132,12 @@ a tenth behind its comparator or behind a shape the engine already reaches.
 - [ ] **Buffered bursts at a million keys and up.** The full row at
   `a728c4c` reads the buffered arm's lag bursts at 0.62x to 0.84x of
   RocksDB's at one and three million keys, and its one-percent burst below
-  the durable arm's. Done when they read ahead.
+  the durable arm's. The full row of numbered keys at `5488cd3c`, one row
+  on a host of another class, reads them ahead at a million keys, 1.13x to
+  1.68x, and at three million the full rewrite ahead, 1.27x, the
+  ten-percent burst 0.86x with reps overlapping, and the one-percent burst
+  0.70x with every rep apart, still under half the durable arm's. Done
+  when they read ahead at both.
 - [ ] **Scans on a store with unsealed keys spread through it.** A few
   unsealed keys in a partition take every scan of it off the bulk walk, a
   fifth to a quarter slower than the same store folded; over random ids
@@ -142,10 +147,46 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   0.88x of `supdb-nozpages` at ten million keys under both bounds. Done when
   it reads level, or the trade is priced against `supdb-noland` in the
   roster. Design: `docs/engine.md`, "Out of core: the second form".
+- [ ] **A scan pass that reads at a third with every count the same.** In
+  the bounded comparison with the freeze at three million keys, three reps
+  of sixty over twenty sittings read the lag sweep's first scans, on the
+  store just settled, at 0.9e7 to 1.06e7 entries a second where the others
+  read 2.5e7 to 3.9e7: two in one sitting of the head's and one in a
+  sitting of the freeze's, so the shape is not this release's, with no
+  fault, no refault and no byte read in either shape (`bench ab --arms
+  supdb,lmdb-nordahead --size 3000000 --bound 1342177280 --ops-div 10
+  --reps 3 --keys numbered --passes
+  load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag`,
+  the suite at `4485d54e`). Thirty passes read rep by rep here did not
+  show it, ten of the freeze's among them (`--arms supdb,supdb --passes
+  lag --reps 5 --pairs ' '`, and ten of the head's with
+  `SUPDB_LAG_COUNTERS=1 SUPDB_SCAN_OPS=1 SUPDB_LAG_REPEAT=1`), and at
+  that divisor the pass is three thousand scans in ten milliseconds, which
+  one stall of the thread moves by half. `bench/CLAUDE.md` has the same
+  shape from another evening, unnamed ("a sitting that was the machine's").
+  The sweep's scans after the full rewrite are as short: one set of four
+  sittings read them 0.81x of the freeze's with the control level, and two
+  arms of one binary read them 1.08x and 1.23x apart here in the runs
+  above.
+  Done when a rep that shows it is taken with the counters and the repeat
+  on and the count or the stall that separates it is named, or a hundred
+  passes at the row's own length show none.
 - [ ] **The pass after a full rewrite under a bound.** Over random ids at
   ten million keys under 1 GiB it reads 0.6x to 0.9x of LMDB: the merge
-  debt written beside it, and a working set larger than the bound. Done
-  when it is ahead in both orders with the burst no slower. Design:
+  debt written beside it, and a working set larger than the bound. At
+  three million keys under 1.25 GiB, where the store fits, the same pass
+  over ids reads 0.4x of LMDB, at the freeze as at the head (4.3e6 to
+  4.7e6 entries a second, and 3.7e6 to 6.8e6, against 1.1e7 to 1.3e7: the
+  bounded rows of ids at `b3a043dc` and at `5488cd3c`), where over
+  numbered keys it is ahead. In the head's row the arm without the
+  engine's advice (`supdb-noadvice`) reads that pass at 1.5e7 to 2.3e7,
+  ahead of LMDB and three and a half times the default arm, so the advice
+  is the first thing to price there. Under 1 GiB the head's row reads the
+  same: the default arm 2.0e6 to 7.2e6 against LMDB's 1.4e7 to 1.6e7, the
+  arm without advice 6.2e6 to 2.0e7, and that arm's full rewrite itself
+  at 3.7e5 to 4.9e5 updates a second where the default's is 2.3e5 and
+  RocksDB's 2.4e5. Done when it is ahead in both orders at both, with the
+  burst no slower. Design:
   `docs/engine.md`, "Out of core: keys that are no run of numbers".
 - [ ] **The crossing off the landings' thread.** The crossing's asks run
   on the thread every landing goes through, beside the first reads. Done
@@ -357,18 +398,55 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   level; the rest is on `write_shared`'s lines for the reader's leave, an
   atomic access and the chain's match (`release/findings/unsafe.md` at
   `07dec03b`, the third round); beside them `key_cells` looks its block up
-  three times for one header. Done when the commit that added them is named
-  and the update pairs at or above `1701c3f`'s in two sittings.
+  three times for one header. A point read of the table counts 24
+  instructions over main's at the suite's values and 34 at mixed lengths,
+  the copy out under the record's lock made of atomic accesses (`sh
+  scripts/cost.sh b3a043dc shared_read shared_read_mixed` at `4485d54e`).
+  Done when the commit that added them is named, the update pairs at or
+  above `1701c3f`'s in two sittings, and the read counts no more than
+  main's with ThreadSanitizer's group green.
 
 ## Low priority
 
-- [ ] **The log's replay without its copy.** An open copies each log file's
-  frames out from around its page headers before it walks them
-  (`wal_unlay`): 16.5 instructions an operation of the merge probe of the
-  27 the pages cost there (`bench/DESIGN.md`). A walk of the mapped file
-  that steps over the headers where it reads a frame builds no stream.
-  Done when `COST_BASE=40c70e4d sh scripts/check.sh cost` reads `merge`
-  within the headers' own read, with the cut and damage matrices green.
+- [ ] **The paged log's walk at the plain walk's count.** An open walks a
+  paged log where it lies (`Wal::replay_frames`, `Laid`), with no copy of
+  it; what the pages still cost a replayed record is the walk's own
+  bookkeeping, which frame lies whole in its page and which is gathered:
+  64.4M instructions in the walk against 54.7M before the pages over
+  three hundred thousand records, 32 a record, in an open of 222.9M
+  against 214.7M (`release/findings/recover-open.md` at `3001060f`, the
+  callgrind command there). An open under a cipher walks the frames its
+  records open to, which hold no pages, through the same loop and pays the
+  same 31 a record, 69.0M against 59.8M (the same file at `4485d54e`, the
+  section on the cipher). Done when the walk of a paged log reads within five
+  instructions a record of the walk of the same stream unpaged, with
+  `a_paged_log_walked_where_it_lies_is_its_stream_walked` and the cut and
+  damage matrices green.
+- [ ] **A form builder that is given no core.** Over a store in the clear
+  the form builder's thread takes the idle scheduling class, which runs
+  only where nothing else wants the core, and on a machine whose every core
+  is taken by other work at the normal class it builds next to nothing:
+  beside four busy loops on four cores the differential fuzz's moves of a
+  partition between the forms, each a build, came to none, one or two in
+  twenty-four seeds where thirty-two land alone (`release/findings/
+  flakes.md` at `4485d54e`, its last row). The forms a merge writes at its finish are
+  still written; what waits is every build the segment work hands the
+  builder, a conversion among them, for as long as the machine is full.
+  Done when a store beside four busy threads has its form files within a
+  bound stated here of when it would alone, or the wait is stated in
+  `bench/DESIGN.md` as the price of the class with what the class buys the
+  readers beside it, measured.
+- [ ] **One walk of the log at an open over a run.** Where a run of
+  ordered ingest stands beside a log whose page headers name past the
+  slot, the open walks the log three times: touching nothing, to hold the
+  headers to where the history ends before it takes the run
+  (`Db::log_named_past_runs`); to find where the runs lie in the history;
+  and to replay. Each maps the files again. No row of the suite makes the
+  shape, a store killed with a run open and megabytes of log behind it.
+  Done when such an open walks its log once before the replay, counted
+  (`SealWaits::log_dry_walks` beside a count of the runs' walk), and a
+  pairing of the shape reads the open no slower than the same log with no
+  run.
 - [ ] **`src/db.rs` in modules.** The engine is one file of sixty-six
   thousand lines, five thousand of them its unit tests. A split changes
   nothing a store does and was put after the first tag (the owner,
@@ -462,7 +540,17 @@ a tenth behind its comparator or behind a shape the engine already reaches.
 - [ ] **Keys that are no run of numbers.** The sparse stride form is not the
   default anywhere, the block form's threaded scans trail LMDB over ids, and
   `supdb-nocache` was killed once. Every ids row is at `a728c4c`, before #28
-  to #35. Done when an ids row is taken again and each has its pairing.
+  to #35. Over ids LMDB without sync leads the buffered arm's scrambled E
+  at ten thousand keys by 1.20x and 1.28x in a pairing's two orders, and at
+  thirty thousand by 1.07x and 1.11x, as it did at the freeze (1.29x and
+  1.34x, 1.07x and 1.15x), where over numbered keys the cell reads level
+  ("The settle's cost a key", above); whether the lead is that cost has
+  not been counted (`bench/scripts/pair.sh supdb-ingest lmdb-nosync 10000
+  --keys ids --passes
+  load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled
+  --reps 10`, and at 30000, at `4485d54e` and with the suite at
+  `b3a043dc`). Done when an ids row is taken again, each has its pairing,
+  and the scrambled E leads over ids under both policies.
   Design: `docs/engine.md`, "Out of core: keys that are no run of numbers".
 - [ ] **A budget read where the load ends.** The selector's buy reads the
   budget with the process at its smallest. Done when it counts what the
@@ -670,6 +758,21 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   file to finish, and what else the open decrypts is unstamped. Done when
   the open's phases are stamped over both stores and it opens within its
   decryption's cost of the plain one.
+- [ ] **The log a store under a cipher keeps on disk after an ordered
+  load.** Under a cipher the ordered load goes through the log, and when
+  its `sync` answers the log's files stand beside the segment that holds
+  every record of them: 2.47 bytes on disk a byte stored where the plain
+  store holds 1.44, 1.16 of them the log (at ten thousand keys one file of
+  1.35 MB beside a segment of 1.44; at three hundred thousand a file kept
+  for the next rotation, 33.6 MB, and the live one, 6.7, beside 41.7), and
+  the encrypted comparators hold less at every rung of the encrypted quick
+  row. Since the pages, 0.39% of the log's bytes are their headers, which
+  is the 0.14% and 0.19% the cipher arms' bytes on disk rose by against
+  main (`bench/examples/store_size.rs SIZE supdb-ingestcipher,supdb-cipher`
+  at `b3a043dc` and at `4485d54e`, by file). Done when a log file a
+  manifest on the device covers holds no disk past the load's `sync`, with
+  the rotation's recycled file priced against freeing it, and the cipher
+  arms' bytes on disk read against the encrypted comparators' in a row.
 - [ ] **The encrypted roster past the quick scale, and the kernel's side.**
   The encrypted row is the quick scale's, its bounded cells two pairs an
   order at one bound, and encrypted LMDB stops at three hundred thousand
@@ -957,3 +1060,48 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   start, a merge's own fsync of its outputs' names. Done when each seam
   goes through the common one, each comment says what the code does, and
   each step has a test that fails it.
+- [ ] **The cold reads' premise beside a busy machine.** The cell holds its
+  churned rounds to reading slower than the control rounds beside them
+  (`run::cold_reads`), and a control round follows the reader's own walk of
+  its caches where a cold round follows its wait for the churn's threads,
+  so on a machine with other work the scheduler takes the reader inside
+  the control rounds and seldom the cold ones: beside four spinning loops
+  on four cores a first attempt is refused in a tenth of cells, none in 80
+  alone (`sh release/findings/flakes/cold-count.sh B DIR 1 25`, the script
+  at `76055c7f`, `B` the suite's `bench` at `87b88c05`, beside `while :;
+  do :; done` four times; the rounds by `cold-rounds-probe.diff` beside
+  the script). The suite's own
+  tests no longer put a run beside the cell; a second gate or a build on
+  the machine still can, and a test with the real cell then fails by the
+  cell's words. It may be what the forms arm's control read as dear for
+  once in fifty passes, its thread's CPU doubled (the comment in
+  `cold_reads`). Dropping the pairs whose reader was switched out leaves a
+  control not the faster in 6 pairs of 100 where alone it is 2, so the
+  switch is not the whole of it. And alone on a machine, once: in the
+  full row of ids at `5488cd3c`, on a host with nothing beside the run,
+  LMDB's cell at a million keys was refused on both attempts and the run
+  ended there, half an hour in, to be taken up from its ledger. Its
+  control rounds read 1,780 and 1,812 ns a get where LMDB's under the
+  other policy, the same tree, had read 1,260 a pass before, the reader
+  never switched out and its CPU its wall: the control was dear, the cold
+  rounds were not cheap. Of that row's 297 cold passes four were refused
+  so, each ending the run, and eight more took their second attempt, on
+  LMDB under both policies, supdb and RocksDB alike, from thirty thousand
+  keys to three million, where the
+  row of numbered keys on a host of another class the day before took
+  none. In each refused attempt the control read as dear as the cold
+  rounds (2,159 ns against 2,051; 822 against 759) where the attempts
+  that passed read their controls far lower (1,431; 552). The churn is
+  not what fails: on that host a get after it costs 700 to 1,260 ns where
+  the same key read again costs 55 (`bench/examples/cold_curve.rs
+  supdb,lmdb 3000000 256 32`, at `5488cd3c`, the machine otherwise idle).
+  The host reads one last-level cache of 504 MiB for the machine, which
+  the store's lines have to stay in between the read-through and the
+  control's rounds and at times do not; whether other guests of the host
+  take them is not shown. And a refusal ends the run, a rep's work each
+  time, though by the suite's own rule a row does not answer for its
+  machine. Done when a first attempt is refused beside four spinning
+  loops no more often than alone, the liar still refused; what makes a
+  control read as dear as its cold rounds on a quiet machine is named by
+  a count taken in the pass that shows it; and a cell the machine refuses
+  is a recorded absence in its row, with the run going on.

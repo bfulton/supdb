@@ -170,6 +170,19 @@ the scanning arm's threaded cells a fifth higher with the scan passes left
 out, so what the scans leave reaches those cells by something other than
 the store's lines, and the step does not claim them.
 
+Under a bound the read-through is a trade between the mixes of a family,
+since what the reads bring into the page cache something else leaves. For
+the raw form alone at ten million keys under 1 GiB it takes C's major
+faults from 0.25 an operation to 0.10 and A's from 0.056 to 0.034, and
+raises E's from 0.21 to 0.23 and the scrambled E's from 0.90 to 1.1
+(`SUPDB_REWARM=none` against unset, `bench ab --arms
+supdb-nozpages,supdb-nozpages --size 10000000 --bound 1073741824 --passes
+load,mixes,mixes-scrambled --ops-div 10 --reps 1`, at `5488cd3c`). So a
+bounded row's E after the step reads more faults than its window before
+it, and the engine's part is read with the step taken away: without it
+the same arm's E and scrambled E fault 0.207-0.209 and 0.895-0.906 an
+operation at `b3a043dc` and at `5488cd3c` alike, the two suites by turns.
+
 A row carries point reads in two states, and names them apart. The warm
 cell is C (`ycsb-C`, and `ycsbs-C` in the scrambled family): a store read
 through by the arm's own reads before its family, the state FASTER's arm
@@ -438,15 +451,55 @@ instructions against 432 (`probe DIR vda 128 1 3000`), and one of sixteen
 1,578 against 1,612 (`128 16 500`); against the engine without the pages
 (`COST_BASE=40c70e4d sh scripts/check.sh cost` at `ee0ae5fc`) the commit
 probes read 0.16 an operation lower, the round of mixed work 3.74 higher and
-the landing 10.40, the ride and the kept page. An open pays at its replay:
-the merge probe reads 26.95 an operation higher, the log's stream copied out
-from around its headers (16.5) and the headers read (2.9) the most of it. No
-pairing resolves the price in time, the loads, reads and mixes alternated
-against the log without the headers and against the header written in a
-write of its own, nor in the device's bytes
-(`release/findings/wal-pages.md` at `1c46db23`). What could be taken back
-is the replay's copy: a walk of the mapped file that steps over the headers
-where it reads the frames, with no stream built.
+the landing 10.40, the ride and the kept page. An open pays at its replay,
+which walks the mapped file where it lies and steps over the headers: the
+bookkeeping of which frame lies whole in its page and which crosses one is
+32 instructions a replayed record, 222.9M instructions against 214.7M for
+the open of a store killed over a shuffled load of three hundred thousand
+keys, and the same time, 102-108 ms against 99-105 in the middle four of
+six alternated runs each (`bench ab --arms supdb,lmdb --size 300000
+--passes recover --reps 3`, the suite at `b3a043dc` against `3001060f`, and
+`valgrind --tool=callgrind` toggled on `<supdb::db::Db>::open`;
+`release/findings/recover-open.md` at `3001060f`). Under a cipher the open
+reads each record from around the headers into the buffer it is opened in,
+the one copy the log without pages made, and walks what the records open
+to: 319.3M instructions against 312.5M with the library's copy taken out
+of both, and the same time, 112-115 ms against 110-123 in four alternated
+runs each (`bench ab --arms supdb-ingestcipher,supdb-ingest --size 300000
+--passes recover --reps 3`, the suite at `b3a043dc` against `4485d54e`; the same
+file at `4485d54e`). No pairing resolves the price in time,
+the loads, reads and mixes alternated against the log without the headers
+and against the header written in a write of its own, nor in the device's
+bytes (`release/findings/wal-pages.md` at `1c46db23`). On disk the headers
+are sixteen bytes of every 4,096 of a log file, which a store under a
+cipher shows after its ordered load, since its load goes through the log
+and the log stands when the load ends: its bytes on disk per byte stored
+read 2.489 against 2.486 at ten thousand keys and 2.469 against 2.465 at
+three hundred thousand, the segment and its ordered index byte for byte
+the same (`bench/examples/store_size.rs SIZE
+supdb-ingestcipher,supdb-cipher`, at `b3a043dc` and at `4485d54e`). The recovery opens
+were not among those pairings, and paid most: the log walked a second time
+for an empty file every store holds, copied out from around its headers,
+and its headers read through a mapping of their own, 172-183 ms against
+98-102, which no count of instructions showed and the first row taken
+against the freeze did.
+
+Three fixes are paid for in instructions beside it. Counted by function
+against the tree before them (`sh scripts/cost.sh b3a043dc` at
+`4485d54e`), every probe reads fewer instructions an operation than that
+tree (4 fewer on a durable load, 74 on a point read, 357 on a scan), but
+the shared table's point reads; and inside those totals three things
+gained.
+The bound on a key's and a value's length, tested at every write: 3.3 an
+operation of a batch (`batch_fits`) and 2 of a single write, for the
+refusal of a key a release build stored as another key and of a value
+that cut the log. The scans' limit counted in keys that hold a value and
+a page's answer of where the next begins: 7 an operation of the mixed
+round in `Reader::scan` and 7 in `Reader::emit_unsealed`. And the shared
+table's copy under its record's lock (`Options::shared_writers`, an
+experiment), made of atomic accesses so that a read beside a writer is no
+data race: 24 instructions a point read of a hundred-byte value and 34 of
+values of mixed lengths, the one total that rose, with the update level.
 
 Neither follows from the other. Ordered ingest cut supdb's device bytes
 from 2.63 to 1.48 and left its 1.44 on disk exactly where it was, because

@@ -1,13 +1,22 @@
-//! The cold reads' premise, in a binary with no other test in it
-//! (`run::cold_reads`).
+//! The cold reads' premise (`run::cold_reads`) and their way into a row, in
+//! a binary of their own whose tests run one at a time (`alone`).
 //!
 //! The premise is read off the machine's caches, which every process on it
 //! shares: a test beside this one that churns them (any pass with the cold
-//! reads in it, `a_passes_cold_reads_enter_the_row` among them) makes the
-//! liar's unchurned store cold, and the liar's reads then pass for cold
-//! ones -- four copies of the library's tests at once read a liar's rounds
-//! at 437 ns against 366, the churned slower in 13 of 16. A binary of its
-//! own excludes the tests beside it; the machine's other tenants it cannot.
+//! reads in it) makes the liar's unchurned store cold, and the liar's reads
+//! then pass for cold ones -- four copies of the library's tests at once
+//! read a liar's rounds at 437 ns against 366, the churned slower in 13 of
+//! 16. And it is read off the reader's core: beside work that takes the
+//! core in a control round, the control reads as dear as its cold round,
+//! and a cell that ran is refused (`tests/resume.rs`, with the counts). So
+//! every test that runs the cold reads with nothing else its subject is
+//! here, where no test of the suite runs beside it. The machine's other
+//! tenants a binary cannot exclude: beside four loops that spin, on four
+//! cores, the run of `tests/resume.rs` took a cold cell again in 5 of 50
+//! and in 9 of 60, and beside two in none of 50.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
 use supdb_bench::engines::{self, Batch};
 use supdb_bench::run::{
@@ -17,6 +26,12 @@ use supdb_bench::run::{
 use supdb_bench::workload::{Payload, Rng};
 use supdb_bench::Scale;
 
+/// One test of this binary at a time, each holding this to its end.
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ALONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// A cold cell whose churn did not take is refused, by its words, and
 /// one whose churn took is not: the premise held at the fixture with
 /// the churn handed in, a liar's that walks nothing before a cold round against the
@@ -25,6 +40,7 @@ use supdb_bench::Scale;
 /// the rounds is refused before a get.
 #[test]
 fn cold_reads_whose_churn_did_not_take_are_refused() {
+    let _alone = alone();
     // A machine that read no last-level cache has no cold cell
     // (`run::cold_cache_bytes`), which the library's test of the row holds;
     // there is no churn here to hold to its premise.
@@ -121,4 +137,133 @@ fn cold_reads_whose_churn_did_not_take_are_refused() {
     assert!(err.is_some_and(|e| e.contains("need 64 keys")));
     drop(e);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+fn bench() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_bench"))
+}
+
+fn text(o: &Output) -> (String, String) {
+    (
+        String::from_utf8_lossy(&o.stdout).to_string(),
+        String::from_utf8_lossy(&o.stderr).to_string(),
+    )
+}
+
+/// The one entry of `dir`.
+fn only_in(dir: &Path) -> PathBuf {
+    let mut v: Vec<_> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("nothing under {}: {e}", dir.display()))
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(v.len(), 1, "one entry under {}: {v:?}", dir.display());
+    v.remove(0)
+}
+
+/// The cold reads' samples in the one row under `dir`, by arm.
+fn cold_samples(dir: &Path) -> std::collections::BTreeMap<String, Vec<f64>> {
+    let row: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(only_in(dir)).unwrap()).unwrap();
+    row["measurements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["workload"] == "read-cold")
+        .map(|m| {
+            assert_eq!(m["quantity"], "reads_per_s", "the cold reads' one quantity");
+            (
+                m["arm"].as_str().unwrap().to_string(),
+                m["samples"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_f64().unwrap())
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+/// A run's cold reads enter its row, a sample a rep, for an arm that scans
+/// and for one that does not; a pairing carries them under the row's name;
+/// and a run that leaves them out carries none, as no run does on a machine
+/// that read no last-level cache. The runs are this crate's own binary at
+/// the smallest rung of the quick scale, in one process as a row's are.
+#[test]
+fn a_runs_cold_reads_enter_its_row_and_a_pairing_carries_them() {
+    let _alone = alone();
+    let base = std::env::temp_dir().join(format!("supdb-next-coldrun-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let tmp = base.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let has = cold_cache_bytes().is_some();
+    let mut arms = vec!["supdb", "lmdb-nosync"];
+    if engines::ARMS.contains(&"faster") {
+        arms.push("faster");
+    }
+    // A row of some passes, which a run writes under `passes/`.
+    let run = |out: &Path, passes: &str| -> Output {
+        bench()
+            .args([
+                "run", "--scale", "quick", "--top", "10000", "--reps", "2", "--arms",
+            ])
+            .arg(arms.join(","))
+            .args(["--passes", passes, "--out"])
+            .arg(out)
+            .env("TMPDIR", &tmp)
+            .output()
+            .unwrap()
+    };
+    let out = base.join("out");
+    let o = run(&out, "load,read-cold");
+    let (_, err) = text(&o);
+    assert!(o.status.success(), "{err}");
+    assert_eq!(
+        err.contains("coldread supdb 10000:"),
+        has,
+        "the cold reads ran where the machine has the cell: {err}"
+    );
+    let cold = cold_samples(&out.join("passes").join("quick"));
+    if has {
+        for arm in &arms {
+            let s = cold
+                .get(*arm)
+                .unwrap_or_else(|| panic!("{arm}: no cold reads in the row: {cold:?}"));
+            assert_eq!(s.len(), 2, "{arm}: a sample a rep: {s:?}");
+            assert!(s.iter().all(|v| v.is_finite() && *v > 0.0), "{arm}: {s:?}");
+        }
+    }
+    assert_eq!(cold.len(), if has { arms.len() } else { 0 }, "{cold:?}");
+
+    // A pairing carries them, under the row's workload and quantity.
+    let ab = bench()
+        .args([
+            "ab",
+            "--arms",
+            "supdb,lmdb-nosync",
+            "--size",
+            "10000",
+            "--reps",
+            "2",
+            "--passes",
+            "load,read-cold",
+        ])
+        .env("TMPDIR", &tmp)
+        .output()
+        .unwrap();
+    let (stdout, err) = text(&ab);
+    assert!(ab.status.success(), "the pairing: {err}");
+    assert!(stdout.contains("load ops_per_s"), "the table: {stdout}");
+    assert_eq!(
+        stdout.contains("read-cold reads_per_s"),
+        has,
+        "the table's cold reads: {stdout}"
+    );
+
+    // A run that leaves them out.
+    let none = base.join("none");
+    let o = run(&none, "load");
+    assert!(o.status.success(), "{}", text(&o).1);
+    assert!(cold_samples(&none.join("passes").join("quick")).is_empty());
+    let _ = std::fs::remove_dir_all(&base);
 }
