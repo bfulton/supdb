@@ -1072,7 +1072,23 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   control rounds read 1,780 and 1,812 ns a get where LMDB's under the
   other policy, the same tree, had read 1,260 a pass before, the reader
   never switched out and its CPU its wall: the control was dear, the cold
-  rounds were not cheap. Done when a first attempt is refused beside four
-  spinning loops no more often than alone, the liar still refused, and
-  what makes a control read as dear as its cold rounds on a quiet machine
-  is named by a count taken in the pass that shows it.
+  rounds were not cheap. That row was ended three times so and took a
+  second attempt seven times more, on LMDB under both policies, supdb and
+  RocksDB alike, from thirty thousand keys to three million, where the
+  row of numbered keys on a host of another class the day before took
+  none. In each refused attempt the control read as dear as the cold
+  rounds (2,159 ns against 2,051; 822 against 759) where the attempts
+  that passed read their controls far lower (1,431; 552). The churn is
+  not what fails: on that host a get after it costs 700 to 1,260 ns where
+  the same key read again costs 55 (`bench/examples/cold_curve.rs
+  supdb,lmdb 3000000 256 32`, at `5488cd3c`, the machine otherwise idle).
+  The host reads one last-level cache of 504 MiB for the machine, which
+  the store's lines have to stay in between the read-through and the
+  control's rounds and at times do not; whether other guests of the host
+  take them is not shown. And a refusal ends the run, a rep's work each
+  time, though by the suite's own rule a row does not answer for its
+  machine. Done when a first attempt is refused beside four spinning
+  loops no more often than alone, the liar still refused; what makes a
+  control read as dear as its cold rounds on a quiet machine is named by
+  a count taken in the pass that shows it; and a cell the machine refuses
+  is a recorded absence in its row, with the run going on.
