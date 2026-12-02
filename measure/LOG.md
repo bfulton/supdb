@@ -647,3 +647,23 @@ above (2.10GHz, up since 2026-12-01T01:37Z).
   (1.09-1.49x). No rate cell of LMDB's or RocksDB's leads `supdb`. The
   rest of the 191 are bytes on disk, device bytes and counts an operation.
 - First-point lag scans by rep, `supdb`: 3M 2.45e7 3.87e7 3.96e7; 10M 2.8e6 2.2e6 2.35e6.
+
+## 20. Full row, numbered keys, `5488cd3c`
+
+- Command: `cd /home/user/h54/bench && TMPDIR=/home/user/base/tmp/h54-full-num ./target/release/bench run --scale full --reps 7 --top 3000000 --arms supdb,lmdb,rocksdb-tuned,supdb-ingest,lmdb-nosync,rocksdb-tuned-nosync --out /home/user/base/h54rows`
+- Start 2026-12-01T20:06:33Z, row written by 2026-12-02T01:15:12Z; the run's
+  own clock 18,518 s (5 h 09 m), one sitting, no kill, no `read-cold` pass
+  taken again. Same boot (2.10GHz, up since 2026-12-01T01:37Z).
+- Row: `measure/rows-5488cd3/full/20261201T200633Z-5488cd3.json`.
+- Gate (exit 1; `measure/logs/h54-full-num-gate.txt`), 3 prior rows of the
+  2.10GHz class, floors within the window (3 of 4, 1 above):
+  `REGRESSED: 11 of 1372 quantities are worse than every row in the window`;
+  no band yet for 769; 121 flagged better. Every line it names is the
+  load's `device_bytes_per_byte` (the stepped quantity), on `supdb`,
+  `supdb-ingest` and, as comparators below their window, LMDB without sync
+  and RocksDB.
+- (a) comparators ahead, every rep apart (`measure/cmp/rec-full-num.txt`),
+  71 cells: bytes on disk, device bytes and the recovery opens at every
+  rung in both groups, and one rate: RocksDB without sync over
+  `supdb-ingest` in the burst at 1% at 3M (1.43x, 4.44e5 against 3.11e5 updates/s).
+- No (b) or (c): the baseline's full rows are of the 2.30GHz class.
