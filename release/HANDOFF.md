@@ -445,6 +445,12 @@ listed after.
   (0.207-0.209 an operation in E, 0.895-0.906 in the scrambled E); with it
   on, E's rise and A's and C's fall. It is the suite's step under a bound,
   stated in `bench/DESIGN.md`, and not the engine's.
+- **The head's third long row** (full, numbered, `5488cd3c`): banked, no
+  kill, nothing flagged but the stepped device bytes. Its one comparator
+  rate lead with reps apart, RocksDB without sync over the buffered arm in
+  the one-percent burst at three million keys (0.70x), is the roadmap's
+  "Buffered bursts at a million keys and up", whose text now carries this
+  row's reading.
 - **The closing flake loops** at `4485d54e`: three whole runs of `test`
   and `stride` beside four busy loops and three beside two, six of six
   green (`release/findings/flake-hunt-1/loop.sh 4 3` and `2 3`). Hunt 1

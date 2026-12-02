@@ -132,7 +132,12 @@ a tenth behind its comparator or behind a shape the engine already reaches.
 - [ ] **Buffered bursts at a million keys and up.** The full row at
   `a728c4c` reads the buffered arm's lag bursts at 0.62x to 0.84x of
   RocksDB's at one and three million keys, and its one-percent burst below
-  the durable arm's. Done when they read ahead.
+  the durable arm's. The full row of numbered keys at `5488cd3c`, one row
+  on a host of another class, reads them ahead at a million keys, 1.13x to
+  1.68x, and at three million the full rewrite ahead, 1.27x, the
+  ten-percent burst 0.86x with reps overlapping, and the one-percent burst
+  0.70x with every rep apart, still under half the durable arm's. Done
+  when they read ahead at both.
 - [ ] **Scans on a store with unsealed keys spread through it.** A few
   unsealed keys in a partition take every scan of it off the bulk walk, a
   fifth to a quarter slower than the same store folded; over random ids
