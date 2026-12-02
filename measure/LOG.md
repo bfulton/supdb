@@ -709,3 +709,15 @@ Boot of 2026-12-02T01:30Z, 2.30GHz class.
   reads l2 2097152, l3 528482304. The curve's churn is 4 x 504 MiB x 2,
   123 to 135 ms; cold over warm at the first get: supdb 1261/58 ns at 3M
   and 1179/52 at 1M, LMDB 2613/939 and 2571/771.
+- Correction to sitting 3 above: by the run's own numbering the refusal was
+  in rep 4 of 3,000,000 and the ledger then held reps 0 to 3 of that rung
+  (sitting 4's first lines: "rep 4 at 3000000 was cut after
+  supdb,lmdb,rocksdb-tuned,supdb-ingest,rocksdb-tuned-nosync; taken again whole").
+- Sitting 4, 05:08:40Z to 06:28:05Z, exit 1, taken up at rep 4 of
+  3,000,000; reps 4 and 5 landed: refused `lmdb at 3000000` in rep 6, 14 of
+  32 after 6 of 32. Second attempt that passed: `lmdb 3000000`.
+- The coordinator's word of 12:10 AM Eastern: no stop at a third refusal at
+  a rung; resume until the row lands; stop only if one rep is refused three
+  times running.
+- Count so far: four refusals (lmdb 1M; supdb, lmdb-nosync, lmdb at 3M);
+  eight first attempts failed and passed at the second.
