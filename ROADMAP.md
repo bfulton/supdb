@@ -173,8 +173,16 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   passes at the row's own length show none.
 - [ ] **The pass after a full rewrite under a bound.** Over random ids at
   ten million keys under 1 GiB it reads 0.6x to 0.9x of LMDB: the merge
-  debt written beside it, and a working set larger than the bound. Done
-  when it is ahead in both orders with the burst no slower. Design:
+  debt written beside it, and a working set larger than the bound. At
+  three million keys under 1.25 GiB, where the store fits, the same pass
+  over ids reads 0.4x of LMDB, at the freeze as at the head (4.3e6 to
+  4.7e6 entries a second, and 3.7e6 to 6.8e6, against 1.1e7 to 1.3e7: the
+  bounded rows of ids at `b3a043dc` and at `5488cd3c`), where over
+  numbered keys it is ahead. In the head's row the arm without the
+  engine's advice (`supdb-noadvice`) reads that pass at 1.5e7 to 2.3e7,
+  ahead of LMDB and three and a half times the default arm, so the advice
+  is the first thing to price there. Done when it is ahead in both orders
+  at both, with the burst no slower. Design:
   `docs/engine.md`, "Out of core: keys that are no run of numbers".
 - [ ] **The crossing off the landings' thread.** The crossing's asks run
   on the thread every landing goes through, beside the first reads. Done

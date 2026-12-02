@@ -457,6 +457,13 @@ listed after.
   its ledger at the rep; the roadmap's "The cold reads' premise beside a
   busy machine" has the counts, the probe of that host and the change the
   suite wants. No comparator rate leads with reps apart.
+- **The head's fifth long row** (bounded 1.25 GiB, ids, `5488cd3c`):
+  banked, no kill, one sitting. One comparator rate leads beyond FASTER's
+  standing ones: LMDB over the default arm in the scans after the full
+  rewrite at three million keys, 2.5x, which the freeze's row of the same
+  shape reads too; the arm without the engine's advice reads that pass
+  ahead of LMDB in the same row. It is in the roadmap's "The pass after a
+  full rewrite under a bound".
 - **The closing flake loops** at `4485d54e`: three whole runs of `test`
   and `stride` beside four busy loops and three beside two, six of six
   green (`release/findings/flake-hunt-1/loop.sh 4 3` and `2 3`). Hunt 1
