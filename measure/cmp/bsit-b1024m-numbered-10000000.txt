@@ -1,0 +1,33 @@
+b1024m-numbered-10000000: head sitting H1 against C0 sitting C1, supdb first in both, by rep
+  load          bytes_on_disk_per_byte     supdb  1.005x   [1.94 1.93 1.94 | 1.93 1.93 1.95]   lmdb  1.000x 
+  load          device_bytes_per_byte      supdb  1.020x*  [2.01 2.01 2.01 | 1.97 1.97 1.98]   lmdb  0.557x*  stepped
+  load          ops_per_s                  supdb  0.831x*  [1.01e+06 9.44e+05 1.05e+06 | 1.1e+06 1.21e+06 1.34e+06]   lmdb  0.768x 
+  load-shuffled ops_per_s                  supdb  0.905x*  [2.91e+05 2.82e+05 3.09e+05 | 3.21e+05 3.13e+05 3.33e+05]   lmdb  0.969x 
+  read          p99_us                     supdb  1.125x   [58.4 50.7 46.3 | 45 48.6 42.2]   lmdb  1.256x*
+  read          reads_per_s                supdb  0.936x   [3.05e+05 3.27e+05 3.52e+05 | 3.48e+05 3.49e+05 3.83e+05]   lmdb  0.893x 
+  read          reads_per_s_2t             supdb  0.876x   [2.19e+06 2.02e+06 2.63e+06 | 2.5e+06 2.41e+06 2.72e+06]   lmdb  0.938x*
+  read          reads_per_s_3t             supdb  1.014x   [3.27e+06 3.34e+06 3.07e+06 | 3.03e+06 3.23e+06 3.63e+06]   lmdb  0.911x 
+  scan          entries_per_s              supdb  0.732x   [1.83e+07 1.4e+07 1.33e+07 | 1.75e+07 1.93e+07 1.91e+07]   lmdb  0.893x 
+  scan          entries_per_s_2t           supdb  0.943x*  [3.65e+07 3.24e+07 3.56e+07 | 3.73e+07 3.77e+07 4.12e+07]   lmdb  0.938x 
+  scan          entries_per_s_3t           supdb  0.962x   [4.75e+07 4.43e+07 5.06e+07 | 4.69e+07 4.94e+07 5.12e+07]   lmdb  0.925x*
+  scan-lag      entries_per_s_lag0pct      supdb  0.984x   [2.39e+06 2.65e+06 2.58e+06 | 2.62e+06 2.62e+06 2.64e+06]   lmdb  1.003x 
+  scan-lag      entries_per_s_lag100pct    supdb  0.811x   [8.77e+05 8.6e+05 9.05e+05 | 8.6e+05 1.08e+06 1.18e+06]   lmdb  0.908x 
+  scan-lag      entries_per_s_lag10pct     supdb  2.044x   [2.37e+06 2.23e+06 2.68e+06 | 2.41e+06 1.04e+06 1.16e+06]   lmdb  1.046x 
+  scan-lag      entries_per_s_lag1pct      supdb  0.910x   [7.36e+06 7.33e+06 8.33e+06 | 6.31e+06 8.08e+06 8.12e+06]   lmdb  0.975x 
+  scan-lag      updates_per_s_lag100pct    supdb  0.871x*  [3.37e+05 3.22e+05 3.53e+05 | 3.87e+05 3.87e+05 4.04e+05]   lmdb  0.941x*
+  scan-lag      updates_per_s_lag10pct     supdb  0.746x*  [6.74e+05 6.63e+05 7.63e+05 | 8.05e+05 9.03e+05 1e+06]   lmdb  0.937x*
+  scan-lag      updates_per_s_lag1pct      supdb  0.684x   [7.31e+05 8.77e+05 1.24e+06 | 1.14e+06 1.3e+06 1.28e+06]   lmdb  0.880x*
+  scan-mixed    entries_per_s_2t           supdb  0.946x   [2.43e+07 2.29e+07 2.49e+07 | 2.57e+07 2.49e+07 2.63e+07]   lmdb  0.931x*
+  scan-mixed    entries_per_s_3t           supdb  0.938x   [3.61e+07 3.44e+07 3.77e+07 | 3.85e+07 3.73e+07 3.92e+07]   lmdb  0.942x 
+  ycsb-A        ops_per_s                  supdb  0.962x   [5.34e+05 4.22e+05 5.69e+05 | 5.25e+05 5.55e+05 6.39e+05]   lmdb  0.890x*  stepped
+  ycsb-B        ops_per_s                  supdb  1.019x   [1.08e+06 1.02e+06 1.1e+06 | 1.03e+06 1.1e+06 1.06e+06]   lmdb  0.946x*  stepped
+  ycsb-C        ops_per_s                  supdb  1.127x   [1.6e+06 9.64e+05 1.78e+06 | 9.81e+05 1.66e+06 1.42e+06]   lmdb  0.982x   stepped
+  ycsb-D        ops_per_s                  supdb  0.966x   [5.02e+05 3.99e+05 4.9e+05 | 4.95e+05 5.07e+05 5.49e+05]   lmdb  0.897x*  stepped
+  ycsb-E        ops_per_s                  supdb  0.811x   [4.12e+05 3.12e+05 3.25e+05 | 3.03e+05 4.12e+05 4e+05]   lmdb  1.061x   stepped
+  ycsb-F        ops_per_s                  supdb  0.992x   [4.17e+05 3.32e+05 3.9e+05 | 3.93e+05 3.4e+05 4.66e+05]   lmdb  0.883x   stepped
+  ycsbs-A       ops_per_s                  supdb  0.831x*  [3.44e+05 3.69e+05 4.14e+05 | 4.67e+05 4.32e+05 4.44e+05]   lmdb  0.731x   stepped
+  ycsbs-B       ops_per_s                  supdb  0.861x*  [5.28e+05 5.53e+05 6.02e+05 | 6.44e+05 6.18e+05 6.42e+05]   lmdb  0.895x   stepped
+  ycsbs-C       ops_per_s                  supdb  1.158x   [6.33e+05 6.18e+05 6.78e+05 | 5.46e+05 5.17e+05 7e+05]   lmdb  0.891x   stepped
+  ycsbs-D       ops_per_s                  supdb  1.002x   [8.12e+05 7.98e+05 8.64e+05 | 7.34e+05 8.47e+05 8.11e+05]   lmdb  0.983x   stepped
+  ycsbs-E       ops_per_s                  supdb  0.827x   [1.19e+05 1.34e+05 1.69e+05 | 1.65e+05 1.56e+05 1.63e+05]   lmdb  0.775x   stepped
+  ycsbs-F       ops_per_s                  supdb  0.811x*  [2.45e+05 2.81e+05 3e+05 | 3.47e+05 3.33e+05 3.54e+05]   lmdb  1.049x   stepped

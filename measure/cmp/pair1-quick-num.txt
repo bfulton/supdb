@@ -1,0 +1,132 @@
+ours: Intel(R) Xeon(R) Processor @ 2.10GHz, 4 CPUs, 16473316 kB, keys numbered, scale quick, sha 3001060f
+  measure/rows-3001060/quick/20261130T205542Z-3001060.json
+  kills: 0; later sittings: 0
+
+(a) cells where a comparator leads the guarantee's own arm in this row, all reps apart
+    comparator over arm by the medians; each is an open target
+    supdb-ingest       lmdb-nosync                10000 load              bytes_on_disk_per_byte          0.911x  (1.197 against 1.314)
+    supdb-ingest       rocksdb-tuned-nosync       10000 load              bytes_on_disk_per_byte          0.815x  (1.07 against 1.314)
+    supdb-ingest       lmdb-nosync                10000 load              device_bytes_per_byte           0.884x  (1.208 against 1.367)
+    supdb-ingest       rocksdb-tuned-nosync       10000 load              device_bytes_per_byte           0.760x  (1.038 against 1.367)
+    supdb-ingest       lmdb-nosync                10000 recover           open_ms                         0.018x  (0.1805 against 10.18)
+    supdb-ingest       lmdb-nosync                10000 recover-shuffled  open_ms                         0.046x  (0.2045 against 4.481)
+    supdb-ingest       lmdb-nosync                30000 load              bytes_on_disk_per_byte          0.867x  (1.163 against 1.341)
+    supdb-ingest       rocksdb-tuned-nosync       30000 load              bytes_on_disk_per_byte          0.776x  (1.04 against 1.341)
+    supdb-ingest       lmdb-nosync                30000 load              device_bytes_per_byte           0.859x  (1.166 against 1.358)
+    supdb-ingest       rocksdb-tuned-nosync       30000 load              device_bytes_per_byte           0.758x  (1.03 against 1.358)
+    supdb-ingest       lmdb-nosync                30000 recover           open_ms                         0.010x  (0.1458 against 14.83)
+    supdb-ingest       lmdb-nosync                30000 recover-shuffled  open_ms                         0.014x  (0.1597 against 11.04)
+    supdb-ingest       lmdb-nosync               100000 load              bytes_on_disk_per_byte          0.842x  (1.151 against 1.367)
+    supdb-ingest       rocksdb-tuned-nosync      100000 load              bytes_on_disk_per_byte          0.754x  (1.031 against 1.367)
+    supdb-ingest       lmdb-nosync               100000 load              device_bytes_per_byte           0.839x  (1.152 against 1.373)
+    supdb-ingest       rocksdb-tuned-nosync      100000 load              device_bytes_per_byte           0.748x  (1.028 against 1.373)
+    supdb-ingest       lmdb-nosync               100000 recover           open_ms                         0.007x  (0.2351 against 32.98)
+    supdb-ingest       lmdb-nosync               100000 recover-shuffled  open_ms                         0.006x  (0.2012 against 31.97)
+    supdb-ingest       lmdb-nosync               300000 load              bytes_on_disk_per_byte          0.881x  (1.148 against 1.304)
+    supdb-ingest       rocksdb-tuned-nosync      300000 load              bytes_on_disk_per_byte          0.788x  (1.028 against 1.304)
+    supdb-ingest       lmdb-nosync               300000 load              device_bytes_per_byte           0.878x  (1.149 against 1.308)
+    supdb-ingest       rocksdb-tuned-nosync      300000 load              device_bytes_per_byte           0.785x  (1.027 against 1.308)
+    supdb-ingest       lmdb-nosync               300000 recover           open_ms                         0.003x  (0.2481 against 77.51)
+    supdb-ingest       lmdb-nosync               300000 recover-shuffled  open_ms                         0.002x  (0.1836 against 109.5)
+    supdb              lmdb                       10000 load              bytes_on_disk_per_byte          0.914x  (1.197 against 1.31)
+    supdb              rocksdb-tuned              10000 load              bytes_on_disk_per_byte          0.817x  (1.07 against 1.31)
+    supdb              lmdb                       10000 load              device_bytes_per_byte           0.948x  (1.356 against 1.43)
+    supdb              rocksdb-tuned              10000 load              device_bytes_per_byte           0.770x  (1.102 against 1.43)
+    supdb              lmdb                       10000 recover           open_ms                         0.023x  (0.1466 against 6.286)
+    supdb              lmdb                       10000 recover-shuffled  open_ms                         0.037x  (0.1778 against 4.858)
+    supdb              lmdb                       30000 load              bytes_on_disk_per_byte          0.868x  (1.163 against 1.339)
+    supdb              rocksdb-tuned              30000 load              bytes_on_disk_per_byte          0.777x  (1.04 against 1.339)
+    supdb              lmdb                       30000 load              device_bytes_per_byte           0.954x  (1.361 against 1.427)
+    supdb              rocksdb-tuned              30000 load              device_bytes_per_byte           0.770x  (1.098 against 1.427)
+    supdb              lmdb                       30000 recover           open_ms                         0.020x  (0.2206 against 10.91)
+    supdb              lmdb                       30000 recover-shuffled  open_ms                         0.015x  (0.1619 against 10.56)
+    supdb              lmdb                      100000 load              bytes_on_disk_per_byte          0.843x  (1.151 against 1.366)
+    supdb              rocksdb-tuned             100000 load              bytes_on_disk_per_byte          0.754x  (1.031 against 1.366)
+    supdb              lmdb                      100000 load              device_bytes_per_byte           0.947x  (1.364 against 1.441)
+    supdb              rocksdb-tuned             100000 load              device_bytes_per_byte           0.761x  (1.097 against 1.441)
+    supdb              lmdb                      100000 recover           open_ms                         0.007x  (0.1913 against 28.37)
+    supdb              lmdb                      100000 recover-shuffled  open_ms                         0.006x  (0.2195 against 35.17)
+    supdb              lmdb                      300000 load              bytes_on_disk_per_byte          0.881x  (1.148 against 1.304)
+    supdb              rocksdb-tuned             300000 load              bytes_on_disk_per_byte          0.788x  (1.028 against 1.304)
+    supdb              lmdb                      300000 load              device_bytes_per_byte           0.991x  (1.365 against 1.377)
+    supdb              rocksdb-tuned             300000 load              device_bytes_per_byte           0.796x  (1.097 against 1.377)
+    supdb              lmdb                      300000 recover           open_ms                         0.002x  (0.175 against 73.53)
+    supdb              lmdb                      300000 recover-shuffled  open_ms                         0.001x  (0.166 against 110.9)
+    supdb-heldnoframes faster                     10000 ycsb-F            ops_per_s                       1.684x  (4.883e+06 against 2.9e+06)
+    supdb-heldnoframes faster                     10000 ycsbs-A           ops_per_s                       1.755x  (3.808e+06 against 2.169e+06)
+    supdb-heldnoframes faster                     10000 ycsbs-B           ops_per_s                       2.546x  (5.696e+06 against 2.238e+06)
+    supdb-heldnoframes faster                     10000 ycsbs-F           ops_per_s                       1.322x  (3.606e+06 against 2.728e+06)
+    supdb-heldnoframes faster                     30000 ycsbs-A           ops_per_s                       1.746x  (3.71e+06 against 2.125e+06)
+    supdb-heldnoframes faster                     30000 ycsbs-B           ops_per_s                       1.321x  (5.043e+06 against 3.818e+06)
+    supdb-heldnoframes faster                    100000 ycsb-F            ops_per_s                       1.564x  (3.718e+06 against 2.377e+06)
+    supdb-heldnoframes faster                    100000 ycsbs-F           ops_per_s                       1.399x  (2.676e+06 against 1.913e+06)
+    supdb-heldnoframes faster                    300000 ycsb-F            ops_per_s                       1.425x  (3.087e+06 against 2.166e+06)
+    supdb-heldnoframes faster                    300000 ycsbs-F           ops_per_s                       1.134x  (2.178e+06 against 1.921e+06)
+    58 cells
+
+C0:   Intel(R) Xeon(R) Processor @ 2.10GHz, 4 CPUs, 16473316 kB, keys numbered, scale quick, sha b3a043dc
+  measure/c0-here/quick/20261130T192942Z-b3a043d.json
+  same class, scale, key shape and bound: yes
+  floor: release-measure:measure/pairs/floor-supdb-core-numbered, 164 cells
+
+control 1, the floors (ours over C0's by the medians):
+    mem-floor          ops_per_s         1.009x  (5.404e+06 against 5.357e+06)
+    page-floor         pages_per_s       0.953x  (5.793e+05 against 6.081e+05)
+    scan-floor         bytes_per_s       0.929x  (1.161e+10 against 1.25e+10)
+    wal-floor          ops_per_s         1.157x  (1.023e+06 against 8.836e+05)
+
+control 2, the comparators (code no engine change touches), ours over C0's, stepped cells left out:
+    352 comparator rate cells: median 1.018x, tenth to ninetieth percentile 0.876x to 1.164x, least 0.659x, greatest 1.628x
+    7 of 456 comparator cells have every rep on one side of C0's
+
+(b) supdb cells worse than at C0: past the floor, every rep apart (ours over C0's; * marks a comparator cell whose reps are apart too)
+  stands (no comparator of the cell moved the same way with its reps apart): 2 cells
+    supdb-forms              10000 scan-lag          updates_per_s_lag1pct           0.800x  floor W 1.150  (1.316e+05 against 1.644e+05)  comparators: faster 0.80x, lmdb 0.97x, lmdb-nosync 0.92x, rocksdb-tuned 0.89x, rocksdb-tuned-nosync 0.90x
+    supdb-ingest             30000 recover-shuffled  first_read_us                   1.306x  floor W 1.248  (7.602 against 5.823)  comparators: lmdb 1.10x, lmdb-nosync 0.99x, rocksdb-tuned 0.82x, rocksdb-tuned-nosync 1.15x
+  withheld (a comparator of the cell moved the same way, reps apart: the machine's): 0 cells
+    2 cells
+
+(c) supdb cells better than at C0: past the floor, every rep apart
+  stands (no comparator of the cell moved the same way with its reps apart): 20 cells
+    supdb                    30000 scan-lag          updates_per_s_lag10pct          1.135x  floor W 1.126  (7.335e+05 against 6.461e+05)  comparators: faster 0.98x, lmdb 1.05x, lmdb-nosync 0.90x, rocksdb-tuned 0.89x, rocksdb-tuned-nosync 1.02x
+    supdb                   100000 recover           first_read_us                   0.224x  floor W 1.213  (10.41 against 46.55)  comparators: lmdb 0.86x, lmdb-nosync 1.08x, rocksdb-tuned 0.83x, rocksdb-tuned-nosync 1.02x
+    supdb                   100000 scan-mixed        entries_per_s_2t                1.311x  floor W 1.240  (1.218e+08 against 9.289e+07)  comparators: lmdb 1.16x, lmdb-nosync 1.02x, rocksdb-tuned 1.06x, rocksdb-tuned-nosync 1.01x
+    supdb                   300000 recover           first_read_us                   0.253x  floor W 1.267  (11.6 against 45.93)  comparators: lmdb 1.04x, lmdb-nosync 1.02x, rocksdb-tuned 1.24x, rocksdb-tuned-nosync 1.18x
+    supdb-cache256          300000 recover           first_read_us                   0.263x  floor W 1.267  (12.36 against 46.94)  comparators: lmdb 1.04x, lmdb-nosync 1.02x, rocksdb-tuned 1.24x, rocksdb-tuned-nosync 1.18x
+    supdb-forms             100000 recover           first_read_us                   0.261x  floor W 1.213  (11.6 against 44.43)  comparators: lmdb 0.86x, lmdb-nosync 1.08x, rocksdb-tuned 0.83x, rocksdb-tuned-nosync 1.02x
+    supdb-heldnoframes      300000 recover           first_read_us                   0.249x  floor W 1.267  (12.05 against 48.41)  comparators: lmdb 1.04x, lmdb-nosync 1.02x, rocksdb-tuned 1.24x, rocksdb-tuned-nosync 1.18x
+    supdb-heldnoframes      300000 recover           open_ms                         0.861x  floor W 1.138  (72.46 against 84.16)  comparators: lmdb 1.05x, lmdb-nosync 1.29x, rocksdb-tuned 1.01x, rocksdb-tuned-nosync 1.06x
+    supdb-ingest            300000 read              p99_us                          0.938x  floor W 1.056  (0.783 against 0.835)  [under a tenth]  comparators: faster 0.93x, lmdb 0.89x, lmdb-nosync 0.99x, rocksdb-tuned 0.87x, rocksdb-tuned-nosync 0.90x
+    supdb-noadvice          300000 read              reads_per_s_3t                  1.119x  floor W 1.058  (9.293e+06 against 8.308e+06)  comparators: faster 1.09x, lmdb 1.03x, lmdb-nosync 0.94x, rocksdb-tuned 1.06x, rocksdb-tuned-nosync 1.00x
+    supdb-nocache           100000 recover           first_read_us                   0.208x  floor W 1.213  (9.326 against 44.87)  comparators: lmdb 0.86x, lmdb-nosync 1.08x, rocksdb-tuned 0.83x, rocksdb-tuned-nosync 1.02x
+    supdb-nocache           100000 recover           open_ms                         0.887x  floor W 1.101  (26.97 against 30.39)  comparators: lmdb 0.18x, lmdb-nosync 1.27x, rocksdb-tuned 0.97x, rocksdb-tuned-nosync 1.06x
+    supdb-nocache           300000 recover           first_read_us                   0.268x  floor W 1.267  (11.72 against 43.81)  comparators: lmdb 1.04x, lmdb-nosync 1.02x, rocksdb-tuned 1.24x, rocksdb-tuned-nosync 1.18x
+    supdb-nosnap            100000 load-shuffled     ops_per_s                       1.297x  floor W 1.175  (5.583e+05 against 4.304e+05)  comparators: faster 1.05x, lmdb 1.04x, lmdb-nosync 1.06x, rocksdb-tuned 1.10x, rocksdb-tuned-nosync 1.10x
+    supdb-nosnap            100000 recover           first_read_us                   0.115x  floor W 1.213  (9.062 against 78.52)  comparators: lmdb 0.86x, lmdb-nosync 1.08x, rocksdb-tuned 0.83x, rocksdb-tuned-nosync 1.02x
+    supdb-nozpages          100000 recover           first_read_us                   0.205x  floor W 1.213  (9.343 against 45.61)  comparators: lmdb 0.86x, lmdb-nosync 1.08x, rocksdb-tuned 0.83x, rocksdb-tuned-nosync 1.02x
+    supdb-nozpages          300000 recover           first_read_us                   0.113x  floor W 1.267  (11.17 against 98.78)  comparators: lmdb 1.04x, lmdb-nosync 1.02x, rocksdb-tuned 1.24x, rocksdb-tuned-nosync 1.18x
+    supdb-settle             10000 recover           first_read_us                   0.715x  floor W 1.145  (4.867 against 6.804)  comparators: lmdb 0.90x, lmdb-nosync 1.14x, rocksdb-tuned 1.04x, rocksdb-tuned-nosync 0.97x
+    supdb-settle            100000 recover           first_read_us                   0.199x  floor W 1.213  (9.38 against 47.13)  comparators: lmdb 0.86x, lmdb-nosync 1.08x, rocksdb-tuned 0.83x, rocksdb-tuned-nosync 1.02x
+    supdb-settle            300000 recover           first_read_us                   0.251x  floor W 1.267  (11.2 against 44.57)  comparators: lmdb 1.04x, lmdb-nosync 1.02x, rocksdb-tuned 1.24x, rocksdb-tuned-nosync 1.18x
+  withheld (a comparator of the cell moved the same way, reps apart: the machine's): 0 cells
+    20 cells
+
+comparator cells past the floor with every rep apart, worse (the machine's, or the suite's)
+    faster                   30000 load              ops_per_s                       0.775x  floor W 1.112  (1.354e+05 against 1.748e+05)
+    faster                   30000 load-shuffled     ops_per_s                       0.694x  floor W 1.070  (1.434e+05 against 2.068e+05)
+    2 cells
+
+comparator cells past the floor with every rep apart, better
+    lmdb                    300000 read              reads_per_s                     1.154x  floor W 1.116  (1.171e+06 against 1.014e+06)
+    lmdb                    300000 scan-lag          entries_per_s_lag1pct           1.345x  floor W 1.272  (1.81e+07 against 1.346e+07)
+    lmdb-nosync              10000 scan              entries_per_s                   1.603x  floor W 1.034  (6.897e+07 against 4.304e+07)
+    3 cells
+
+cells with no floor of their own whose reps are all apart (read by the reps alone; ours over C0's):
+    faster                   10000 threads-RMW-uniform ops_per_s_1t                    0.851x  worse  (3.805e+06 against 4.472e+06)
+    1 cells
+
+within the floor: 1006 cells; past it by the medians with reps overlapping (not resolved): 319
+stepped by #49 and not compared: 60 cells, read at the device; 712 cells, read-through before each mix family
+cells in ours and not in C0: 60 (read-cold reads_per_s)
+cells in C0 and not in ours: 0 ()

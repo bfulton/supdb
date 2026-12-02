@@ -1,0 +1,288 @@
+ours: Intel(R) Xeon(R) Processor @ 2.10GHz, 4 CPUs, 16473216 kB, bound 1280 MiB, keys numbered, scale ooc, sha 5488cd3c
+  measure/rows-5488cd3/ooc/20261201T124253Z-5488cd3.json
+  kills: 0; later sittings: 0
+
+(a) cells where a comparator leads the guarantee's own arm in this row, all reps apart
+    comparator over arm by the medians; each is an open target
+    supdb              lmdb-nordahead           3000000 lag-burst         bg_read_bytes_per_op_lag100pct    0.000x  (0 against 83.4)
+    supdb              rocksdb-tuned            3000000 lag-burst         bg_read_bytes_per_op_lag100pct    0.000x  (0.003034 against 83.4)
+    supdb              rocksdb-tuned-lz4        3000000 lag-burst         bg_read_bytes_per_op_lag100pct    0.000x  (0 against 83.4)
+    supdb              lmdb-nordahead           3000000 lag-burst         read_bytes_per_op_lag100pct     0.000x  (0 against 0.0182)
+    supdb              rocksdb-tuned            3000000 lag-burst         read_bytes_per_op_lag100pct     0.000x  (0 against 0.0182)
+    supdb              rocksdb-tuned-lz4        3000000 lag-burst         read_bytes_per_op_lag100pct     0.000x  (0 against 0.0182)
+    supdb              lmdb-nordahead           3000000 lag-burst         read_bytes_per_op_lag10pct      0.000x  (0 against 0.01517)
+    supdb              rocksdb-tuned            3000000 lag-burst         read_bytes_per_op_lag10pct      0.000x  (0 against 0.01517)
+    supdb              rocksdb-tuned-lz4        3000000 lag-burst         read_bytes_per_op_lag10pct      0.000x  (0 against 0.01517)
+    supdb              lmdb-nordahead           3000000 lag-burst         read_us_per_io_lag100pct        0.000x  (0 against 127.4)
+    supdb              lmdb-nordahead           3000000 lag-burst         refaults_per_op_lag100pct       0.000x  (0 against 7.407e-07)
+    supdb              rocksdb-tuned            3000000 lag-burst         refaults_per_op_lag100pct       0.000x  (0 against 7.407e-07)
+    supdb              rocksdb-tuned-lz4        3000000 lag-burst         refaults_per_op_lag100pct       0.000x  (0 against 7.407e-07)
+    supdb              lmdb-nordahead           3000000 load              bytes_on_disk_per_byte          0.876x  (1.147 against 1.309)
+    supdb              rocksdb-tuned            3000000 load              bytes_on_disk_per_byte          0.772x  (1.01 against 1.309)
+    supdb              rocksdb-tuned-lz4        3000000 load              bytes_on_disk_per_byte          0.597x  (0.781 against 1.309)
+    supdb              lmdb-nordahead           3000000 load              read_us_per_io                  0.400x  (333.3 against 833.3)
+    supdb              lmdb-nordahead           3000000 load-shuffled     read_bytes_per_op               0.000x  (0 against 0.01365)
+    supdb              rocksdb-tuned            3000000 load-shuffled     read_bytes_per_op               0.000x  (0 against 0.01365)
+    supdb              rocksdb-tuned-lz4        3000000 load-shuffled     read_bytes_per_op               0.000x  (0 against 0.01365)
+    supdb              lmdb-nordahead          10000000 lag-burst         bg_read_bytes_per_op_lag100pct    0.000x  (0 against 605.6)
+    supdb              rocksdb-tuned           10000000 lag-burst         bg_read_bytes_per_op_lag100pct    0.548x  (331.8 against 605.6)
+    supdb              rocksdb-tuned-lz4       10000000 lag-burst         bg_read_bytes_per_op_lag100pct    0.175x  (106.1 against 605.6)
+    supdb              lmdb-nordahead          10000000 lag-burst         bg_read_bytes_per_op_lag10pct    0.000x  (0 against 0.004551)
+    supdb              rocksdb-tuned           10000000 lag-burst         bg_read_bytes_per_op_lag10pct    0.000x  (0 against 0.004551)
+    supdb              rocksdb-tuned-lz4       10000000 lag-burst         bg_read_bytes_per_op_lag10pct    0.000x  (0 against 0.004551)
+    supdb              rocksdb-tuned           10000000 lag-burst         read_bytes_per_op_lag100pct     0.000x  (0 against 0.007282)
+    supdb              rocksdb-tuned-lz4       10000000 lag-burst         read_bytes_per_op_lag100pct     0.062x  (0.0004551 against 0.007282)
+    supdb              rocksdb-tuned           10000000 lag-burst         read_bytes_per_op_lag10pct      0.000x  (0 against 0.009102)
+    supdb              rocksdb-tuned           10000000 lag-burst         read_bytes_per_op_lag1pct       0.000x  (0 against 0.04096)
+    supdb              rocksdb-tuned-lz4       10000000 lag-burst         read_bytes_per_op_lag1pct       0.000x  (0 against 0.04096)
+    supdb              lmdb-nordahead          10000000 lag-burst         read_us_per_io_lag100pct        0.041x  (35.56 against 861.6)
+    supdb              lmdb-nordahead          10000000 load              bg_read_bytes_per_op            0.000x  (0 against 86.69)
+    supdb              rocksdb-tuned           10000000 load              bg_read_bytes_per_op            0.000x  (0.0004096 against 86.69)
+    supdb              rocksdb-tuned-lz4       10000000 load              bg_read_bytes_per_op            0.000x  (0.0004096 against 86.69)
+    supdb              lmdb-nordahead          10000000 load              bytes_on_disk_per_byte          0.562x  (1.146 against 2.041)
+    supdb              rocksdb-tuned           10000000 load              bytes_on_disk_per_byte          0.491x  (1.002 against 2.041)
+    supdb              rocksdb-tuned-lz4       10000000 load              bytes_on_disk_per_byte          0.401x  (0.8188 against 2.041)
+    supdb              lmdb-nordahead          10000000 load              device_bytes_per_byte           0.672x  (1.423 against 2.118)
+    supdb              rocksdb-tuned           10000000 load              device_bytes_per_byte           0.954x  (2.021 against 2.118)
+    supdb              rocksdb-tuned-lz4       10000000 load              device_bytes_per_byte           0.773x  (1.637 against 2.118)
+    supdb              lmdb-nordahead          10000000 load              read_us_per_io                  0.000x  (0 against 353)
+    supdb              rocksdb-tuned-lz4       10000000 load              read_us_per_io                  0.000x  (0 against 353)
+    supdb              lmdb-nordahead          10000000 load              refaults_per_op                 0.000x  (2e-07 against 0.003312)
+    supdb              rocksdb-tuned           10000000 load              refaults_per_op                 0.000x  (0 against 0.003312)
+    supdb              rocksdb-tuned-lz4       10000000 load              refaults_per_op                 0.000x  (0 against 0.003312)
+    supdb              lmdb-nordahead          10000000 load-shuffled     bg_read_bytes_per_op            0.000x  (0 against 377.2)
+    supdb              rocksdb-tuned           10000000 load-shuffled     bg_read_bytes_per_op            0.059x  (22.08 against 377.2)
+    supdb              rocksdb-tuned-lz4       10000000 load-shuffled     bg_read_bytes_per_op            0.081x  (30.66 against 377.2)
+    supdb              rocksdb-tuned           10000000 load-shuffled     read_bytes_per_op               0.000x  (0 against 0.01393)
+    supdb              rocksdb-tuned-lz4       10000000 load-shuffled     read_bytes_per_op               0.000x  (0 against 0.01393)
+    supdb              lmdb-nordahead          10000000 load-shuffled     read_us_per_io                  0.022x  (41.25 against 1896)
+    supdb              rocksdb-tuned-lz4       10000000 load-shuffled     read_us_per_io                  0.182x  (344.8 against 1896)
+    supdb              lmdb-nordahead          10000000 load-shuffled     refaults_per_op                 0.825x  (0.05882 against 0.0713)
+    supdb              rocksdb-tuned           10000000 load-shuffled     refaults_per_op                 0.076x  (0.005391 against 0.0713)
+    supdb              rocksdb-tuned-lz4       10000000 load-shuffled     refaults_per_op                 0.105x  (0.007485 against 0.0713)
+    supdb              lmdb-nordahead          10000000 read              bg_read_bytes_per_op            0.000x  (0 against 1066)
+    supdb              rocksdb-tuned           10000000 read              bg_read_bytes_per_op            0.000x  (0 against 1066)
+    supdb              rocksdb-tuned-lz4       10000000 read              bg_read_bytes_per_op            0.000x  (0 against 1066)
+    supdb              rocksdb-tuned           10000000 read              majfaults_per_op                0.000x  (0 against 0.007857)
+    supdb              rocksdb-tuned-lz4       10000000 read              majfaults_per_op                0.000x  (0 against 0.007857)
+    supdb              lmdb-nordahead          10000000 read              read_us_per_io                  0.020x  (41.6 against 2064)
+    supdb              rocksdb-tuned           10000000 read              read_us_per_io                  0.017x  (34.79 against 2064)
+    supdb              rocksdb-tuned-lz4       10000000 read              read_us_per_io                  0.029x  (59.75 against 2064)
+    supdb              lmdb-nordahead          10000000 read              read_us_per_io_2t               0.566x  (40.1 against 70.8)
+    supdb              rocksdb-tuned           10000000 read              read_us_per_io_2t               0.563x  (39.87 against 70.8)
+    supdb              rocksdb-tuned-lz4       10000000 read              read_us_per_io_2t               0.609x  (43.09 against 70.8)
+    supdb              lmdb-nordahead          10000000 scan-lag          bg_read_bytes_per_op_lag0pct    0.000x  (0 against 1339)
+    supdb              rocksdb-tuned           10000000 scan-lag          bg_read_bytes_per_op_lag0pct    0.000x  (0 against 1339)
+    supdb              rocksdb-tuned-lz4       10000000 scan-lag          bg_read_bytes_per_op_lag0pct    0.000x  (0 against 1339)
+    supdb              lmdb-nordahead          10000000 scan-lag          bg_read_bytes_per_op_lag100pct    0.000x  (0 against 1.66e+04)
+    supdb              rocksdb-tuned           10000000 scan-lag          majfaults_per_op_lag0pct        0.000x  (0 against 0.206)
+    supdb              rocksdb-tuned-lz4       10000000 scan-lag          majfaults_per_op_lag0pct        0.000x  (0 against 0.206)
+    supdb              lmdb-nordahead          10000000 scan-lag          read_us_per_io_lag0pct          0.446x  (33.11 against 74.27)
+    supdb              rocksdb-tuned           10000000 scan-lag          read_us_per_io_lag0pct          0.550x  (40.84 against 74.27)
+    supdb              rocksdb-tuned-lz4       10000000 scan-lag          read_us_per_io_lag0pct          0.451x  (33.48 against 74.27)
+    supdb              lmdb-nordahead          10000000 scan-lag          read_us_per_io_lag100pct        0.001x  (33.24 against 2.245e+04)
+    supdb              rocksdb-tuned           10000000 scan-lag          read_us_per_io_lag100pct        0.003x  (61.76 against 2.245e+04)
+    supdb              rocksdb-tuned-lz4       10000000 scan-lag          read_us_per_io_lag100pct        0.003x  (57.56 against 2.245e+04)
+    supdb              lmdb-nordahead          10000000 scan-lag          read_us_per_io_lag10pct         0.004x  (32.6 against 7531)
+    supdb              rocksdb-tuned           10000000 scan-lag          read_us_per_io_lag10pct         0.011x  (80.92 against 7531)
+    supdb              lmdb-nordahead          10000000 scan-lag          refaults_per_op_lag100pct       0.452x  (1.83 against 4.052)
+    supdb-heldpart     faster                   3000000 lag-burst         read_bytes_per_op_lag100pct     0.000x  (0 against 0.09102)
+    supdb-heldpart     faster                   3000000 load              device_bytes_per_byte           0.957x  (1.254 against 1.31)
+    supdb-heldpart     faster                   3000000 load-shuffled     bg_read_bytes_per_op            0.000x  (0 against 0.006827)
+    supdb-heldpart     faster                   3000000 load-shuffled     ops_per_s                       2.020x  (1.409e+06 against 6.977e+05)
+    supdb-heldpart     faster                   3000000 read              p99_us                          0.402x  (1.055 against 2.623)
+    supdb-heldpart     faster                   3000000 scan-lag          updates_per_s_lag100pct         1.131x  (1.951e+06 against 1.724e+06)
+    supdb-heldpart     faster                   3000000 ycsb-A            ops_per_s                       1.197x  (2.81e+06 against 2.347e+06)
+    supdb-heldpart     faster                   3000000 ycsb-B            ops_per_s                       1.198x  (3.478e+06 against 2.902e+06)
+    supdb-heldpart     faster                   3000000 ycsb-F            ops_per_s                       1.605x  (2.785e+06 against 1.735e+06)
+    supdb-heldpart     faster                   3000000 ycsbs-A           ops_per_s                       1.109x  (2.234e+06 against 2.015e+06)
+    supdb-heldpart     faster                   3000000 ycsbs-B           ops_per_s                       1.095x  (2.627e+06 against 2.4e+06)
+    supdb-heldpart     faster                   3000000 ycsbs-C           ops_per_s                       1.048x  (2.68e+06 against 2.556e+06)
+    supdb-heldpart     faster                   3000000 ycsbs-D           ops_per_s                       1.216x  (3.372e+06 against 2.773e+06)
+    supdb-heldpart     faster                   3000000 ycsbs-F           ops_per_s                       1.402x  (2.188e+06 against 1.561e+06)
+    supdb-heldpart     faster                  10000000 lag-burst         bg_read_bytes_per_op_lag100pct    0.000x  (0 against 64.74)
+    supdb-heldpart     faster                  10000000 lag-burst         bg_read_bytes_per_op_lag10pct    0.000x  (0 against 29.65)
+    supdb-heldpart     faster                  10000000 lag-burst         bg_read_bytes_per_op_lag1pct    0.000x  (0 against 20.11)
+    supdb-heldpart     faster                  10000000 lag-burst         read_bytes_per_op_lag100pct     0.000x  (0 against 0.183)
+    supdb-heldpart     faster                  10000000 lag-burst         read_bytes_per_op_lag10pct      0.000x  (0 against 0.2913)
+    supdb-heldpart     faster                  10000000 lag-burst         refaults_per_op_lag100pct       0.000x  (0 against 0.01516)
+    supdb-heldpart     faster                  10000000 lag-burst         refaults_per_op_lag10pct        0.000x  (0 against 0.00724)
+    supdb-heldpart     faster                  10000000 lag-burst         refaults_per_op_lag1pct         0.000x  (0 against 0.00491)
+    supdb-heldpart     faster                  10000000 load              bg_read_bytes_per_op            0.000x  (0 against 12.86)
+    supdb-heldpart     faster                  10000000 load              device_bytes_per_byte           0.849x  (1.186 against 1.396)
+    supdb-heldpart     faster                  10000000 load              refaults_per_op                 0.000x  (0 against 0.001025)
+    supdb-heldpart     faster                  10000000 load-shuffled     bg_read_bytes_per_op            0.000x  (0 against 493.7)
+    supdb-heldpart     faster                  10000000 load-shuffled     ops_per_s                       2.436x  (1.427e+06 against 5.858e+05)
+    supdb-heldpart     faster                  10000000 load-shuffled     read_bytes_per_op               0.000x  (0 against 0.02499)
+    supdb-heldpart     faster                  10000000 load-shuffled     refaults_per_op                 0.000x  (0 against 0.1205)
+    supdb-heldpart     faster                  10000000 read              bg_read_bytes_per_op            0.000x  (0 against 2511)
+    supdb-heldpart     faster                  10000000 read              majfaults_per_op                0.000x  (0 against 0.03546)
+    supdb-heldpart     faster                  10000000 read              read_us_per_io                  0.014x  (23.94 against 1691)
+    supdb-heldpart     faster                  10000000 read              refaults_per_op                 0.000x  (0 against 0.5922)
+    supdb-heldpart     faster                  10000000 scan-lag          updates_per_s_lag100pct         1.516x  (1.914e+06 against 1.263e+06)
+    supdb-heldpart     faster                  10000000 scan-lag          updates_per_s_lag10pct          1.511x  (2.186e+06 against 1.447e+06)
+    117 cells
+
+C0:   Intel(R) Xeon(R) Processor @ 2.10GHz, 4 CPUs, 16473316 kB, bound 1280 MiB, keys numbered, scale ooc, sha b3a043dc
+  release-measure:measure/rows/ooc/20261128T000943Z-b3a043d.json
+  same class, scale, key shape and bound: NO -- no verdict below is one
+  floor: release-measure:measure/pairs/floor-supdb-b1280m-numbered, 326 cells
+
+control 1, the floors (ours over C0's by the medians):
+    mem-floor          ops_per_s         2.692x  (1.682e+07 against 6.248e+06)
+    page-floor         pages_per_s       0.970x  (5.627e+05 against 5.8e+05)
+    scan-floor         bytes_per_s       1.352x  (2.345e+09 against 1.735e+09)
+    seek-floor         p50_us            0.904x  (35.3 against 39.05)
+    seek-floor         p99_us            0.889x  (73.2 against 82.35)
+    seek-floor-again   p50_us            1.080x  (35.19 against 32.58)
+    seek-floor-again   p99_us            0.979x  (65.11 against 66.53)
+    wal-floor          ops_per_s         1.532x  (1.886e+06 against 1.231e+06)
+
+control 2, the comparators (code no engine change touches), ours over C0's, stepped cells left out:
+    118 comparator rate cells: median 1.050x, tenth to ninetieth percentile 0.908x to 1.399x, least 0.669x, greatest 1.589x
+    86 of 289 comparator cells have every rep on one side of C0's
+
+(b) supdb cells worse than at C0: past the floor, every rep apart (ours over C0's; * marks a comparator cell whose reps are apart too)
+  stands (no comparator of the cell moved the same way with its reps apart): 11 cells
+    supdb                 10000000 load              read_us_per_io                  1.317x  floor W 1.209  (353 against 268.1)
+    supdb                 10000000 scan-lag          entries_per_s_lag10pct          0.815x  floor W 1.129  (3.763e+06 against 4.617e+06)  comparators: lmdb-nordahead 1.00x, rocksdb-tuned 1.01x, rocksdb-tuned-lz4 1.07x
+    supdb-cache256tofit   10000000 load              read_us_per_io                 14.594x  floor W 1.209  (3928 against 269.1)
+    supdb-heldpart         3000000 lag-burst         read_bytes_per_op_lag100pct    30.000x  floor W 1.082  (0.09102 against 0.003034)
+    supdb-heldpart        10000000 lag-burst         read_bytes_per_op_lag100pct    20.100x  floor W 1.110  (0.183 against 0.009102)  comparators: lmdb-nordahead 1.00x, rocksdb-tuned 0.00x, rocksdb-tuned-lz4 infx
+    supdb-heldpart        10000000 lag-burst         refaults_per_op_lag100pct       1.841x  floor W 1.104  (0.01516 against 0.008236)  comparators: lmdb-nordahead 1.00x, rocksdb-tuned 0.95x, rocksdb-tuned-lz4 1.08x
+    supdb-heldpart        10000000 load-shuffled     bg_read_bytes_per_op            1.730x  floor W 1.094  (493.7 against 285.3)  comparators: rocksdb-tuned 1.00x, rocksdb-tuned-lz4 2.23x
+    supdb-heldpart        10000000 load-shuffled     read_bytes_per_op              20.333x  floor W 1.122  (0.02499 against 0.001229)  comparators: lmdb-nordahead 1.00x, rocksdb-tuned 0.00x
+    supdb-heldpart        10000000 load-shuffled     refaults_per_op                 2.348x  floor W 1.297  (0.1205 against 0.05134)  comparators: lmdb-nordahead 1.00x, rocksdb-tuned 1.00x, rocksdb-tuned-lz4 2.23x
+    supdb-heldpart        10000000 scan-lag          entries_per_s_lag10pct          0.756x  floor W 1.129  (8.159e+05 against 1.08e+06)  comparators: lmdb-nordahead 1.00x, rocksdb-tuned 1.01x, rocksdb-tuned-lz4 1.07x
+    supdb-nocache         10000000 load-shuffled     read_bytes_per_op               1.133x  floor W 1.122  (0.01393 against 0.01229)  comparators: lmdb-nordahead 1.00x, rocksdb-tuned 0.00x
+  withheld (a comparator of the cell moved the same way, reps apart: the machine's): 3 cells
+    supdb-heldpart        10000000 scan-lag          read_bytes_per_op_lag0pct       2.209x  floor W 1.219  (6560 against 2970)  comparators: lmdb-nordahead 1.00x, rocksdb-tuned 0.97x, rocksdb-tuned-lz4 3.50x*
+    supdb-heldpart        10000000 scan-lag          refaults_per_op_lag100pct       2.956x  floor W 1.429  (80.26 against 27.15)  comparators: lmdb-nordahead 1.00x, rocksdb-tuned 2.15x*, rocksdb-tuned-lz4 2.23x*
+    supdb-nocache          3000000 load-shuffled     read_bytes_per_op               1.250x  floor W 1.128  (0.01365 against 0.01092)  comparators: faster infx*, lmdb-nordahead 0.00x
+    14 cells
+
+(c) supdb cells better than at C0: past the floor, every rep apart
+  stands (no comparator of the cell moved the same way with its reps apart): 28 cells
+    supdb                  3000000 lag-burst         read_bytes_per_op_lag1pct       0.000x  floor W 1.000  (0 against 0.1365)
+    supdb                  3000000 lag-burst         read_us_per_io_lag100pct        0.636x  floor W 1.302  (127.4 against 200.3)  comparators: rocksdb-tuned 1.16x
+    supdb                  3000000 scan              entries_per_s_2t                1.294x  floor W 1.158  (1.158e+08 against 8.946e+07)  comparators: lmdb-nordahead 1.16x, rocksdb-tuned 0.96x, rocksdb-tuned-lz4 1.02x
+    supdb                  3000000 scan-lag          entries_per_s_lag10pct          1.442x  floor W 1.213  (3.278e+07 against 2.273e+07)  comparators: lmdb-nordahead 0.86x, rocksdb-tuned 1.08x, rocksdb-tuned-lz4 1.13x
+    supdb-cache256tofit    3000000 lag-burst         read_bytes_per_op_lag1pct       0.000x  floor W 1.000  (0 against 0.1365)
+    supdb-cache256tofit   10000000 lag-burst         bg_read_bytes_per_op_lag100pct    0.932x  floor W 1.068  (598.7 against 642.5)  [under a tenth]  comparators: rocksdb-tuned 0.95x, rocksdb-tuned-lz4 1.08x
+    supdb-heldpart         3000000 scan              entries_per_s_2t                1.242x  floor W 1.158  (1.138e+08 against 9.157e+07)  comparators: lmdb-nordahead 1.16x, rocksdb-tuned 0.96x, rocksdb-tuned-lz4 1.02x
+    supdb-heldpart         3000000 scan-mixed        entries_per_s_3t                1.320x  floor W 1.089  (1.517e+08 against 1.149e+08)  comparators: lmdb-nordahead 1.11x, rocksdb-tuned 0.96x, rocksdb-tuned-lz4 1.02x
+    supdb-heldpart        10000000 lag-burst         bg_read_bytes_per_op_lag100pct    0.351x  floor W 1.068  (64.74 against 184.2)  comparators: rocksdb-tuned 0.95x, rocksdb-tuned-lz4 1.08x
+    supdb-heldpart        10000000 lag-burst         read_us_per_io_lag100pct        0.283x  floor W 1.136  (242.6 against 856.6)  comparators: lmdb-nordahead 0.93x, rocksdb-tuned 1.08x, rocksdb-tuned-lz4 0.61x
+    supdb-noadvice         3000000 lag-burst         read_bytes_per_op_lag1pct       0.000x  floor W 1.000  (0 against 0.1365)
+    supdb-noadvice         3000000 lag-burst         read_us_per_io_lag100pct        0.741x  floor W 1.302  (134.5 against 181.6)  comparators: rocksdb-tuned 1.16x
+    supdb-noadvice         3000000 scan              entries_per_s_2t                1.358x  floor W 1.158  (1.17e+08 against 8.61e+07)  comparators: lmdb-nordahead 1.16x, rocksdb-tuned 0.96x, rocksdb-tuned-lz4 1.02x
+    supdb-noadvice         3000000 scan-lag          entries_per_s_lag10pct          1.436x  floor W 1.213  (3.087e+07 against 2.149e+07)  comparators: lmdb-nordahead 0.86x, rocksdb-tuned 1.08x, rocksdb-tuned-lz4 1.13x
+    supdb-noadvice         3000000 scan-mixed        entries_per_s_3t                1.376x  floor W 1.089  (1.495e+08 against 1.086e+08)  comparators: lmdb-nordahead 1.11x, rocksdb-tuned 0.96x, rocksdb-tuned-lz4 1.02x
+    supdb-noadvice        10000000 lag-burst         bg_read_bytes_per_op_lag100pct    0.933x  floor W 1.068  (625.6 against 670.7)  [under a tenth]  comparators: rocksdb-tuned 0.95x, rocksdb-tuned-lz4 1.08x
+    supdb-nocache          3000000 lag-burst         read_bytes_per_op_lag1pct       0.000x  floor W 1.000  (0 against 0.1365)
+    supdb-nocache          3000000 load-shuffled     read_us_per_io                  0.103x  floor W 1.631  (416.7 against 4059)  comparators: rocksdb-tuned-lz4 0.76x
+    supdb-nocache          3000000 scan              entries_per_s                   1.203x  floor W 1.187  (4.491e+07 against 3.735e+07)  comparators: lmdb-nordahead 1.07x, rocksdb-tuned 0.96x, rocksdb-tuned-lz4 0.99x
+    supdb-nocache          3000000 scan              entries_per_s_2t                1.479x  floor W 1.158  (1.167e+08 against 7.894e+07)  comparators: lmdb-nordahead 1.16x, rocksdb-tuned 0.96x, rocksdb-tuned-lz4 1.02x
+    supdb-nocache          3000000 scan-mixed        entries_per_s_3t                1.274x  floor W 1.089  (1.087e+08 against 8.536e+07)  comparators: lmdb-nordahead 1.11x, rocksdb-tuned 0.96x, rocksdb-tuned-lz4 1.02x
+    supdb-nocache         10000000 lag-burst         bg_read_bytes_per_op_lag100pct    0.932x  floor W 1.068  (611.3 against 655.8)  [under a tenth]  comparators: rocksdb-tuned 0.95x, rocksdb-tuned-lz4 1.08x
+    supdb-nocache         10000000 load              bytes_on_disk_per_byte          0.975x  floor W 1.007  (1.935 against 1.984)  [under a tenth]  comparators: faster 1.00x, lmdb-nordahead 1.00x, rocksdb-tuned 1.00x, rocksdb-tuned-lz4 0.98x
+    supdb-nozpages         3000000 lag-burst         read_bytes_per_op_lag1pct       0.000x  floor W 1.000  (0 against 0.1365)
+    supdb-nozpages         3000000 lag-burst         read_us_per_io_lag100pct        0.378x  floor W 1.302  (71.43 against 188.9)  comparators: rocksdb-tuned 1.16x
+    supdb-nozpages         3000000 load-shuffled     read_us_per_io                  0.077x  floor W 1.631  (71.43 against 923.1)  comparators: rocksdb-tuned-lz4 0.76x
+    supdb-nozpages         3000000 scan              entries_per_s_2t                1.345x  floor W 1.158  (1.21e+08 against 8.999e+07)  comparators: lmdb-nordahead 1.16x, rocksdb-tuned 0.96x, rocksdb-tuned-lz4 1.02x
+    supdb-nozpages         3000000 scan-mixed        entries_per_s_3t                1.417x  floor W 1.089  (1.465e+08 against 1.034e+08)  comparators: lmdb-nordahead 1.11x, rocksdb-tuned 0.96x, rocksdb-tuned-lz4 1.02x
+  withheld (a comparator of the cell moved the same way, reps apart: the machine's): 40 cells
+    supdb                  3000000 load              ops_per_s                       1.683x  floor W 1.077  (1.451e+06 against 8.621e+05)  comparators: faster 1.27x, lmdb-nordahead 1.01x, rocksdb-tuned 1.43x*, rocksdb-tuned-lz4 1.34x*
+    supdb                  3000000 read              reads_per_s_2t                  1.433x  floor W 1.130  (4.753e+06 against 3.316e+06)  comparators: faster 1.41x*, lmdb-nordahead 1.17x*, rocksdb-tuned 1.24x*, rocksdb-tuned-lz4 1.35x*
+    supdb                  3000000 read              reads_per_s_3t                  1.289x  floor W 1.101  (6.559e+06 against 5.087e+06)  comparators: faster 1.25x*, lmdb-nordahead 1.29x*, rocksdb-tuned 1.37x*, rocksdb-tuned-lz4 1.43x*
+    supdb                  3000000 scan-lag          updates_per_s_lag100pct         1.259x  floor W 1.241  (6.219e+05 against 4.94e+05)  comparators: faster 1.08x, lmdb-nordahead 1.25x, rocksdb-tuned 1.35x*, rocksdb-tuned-lz4 1.40x*
+    supdb                  3000000 scan-lag          updates_per_s_lag10pct          1.305x  floor W 1.263  (7.127e+05 against 5.461e+05)  comparators: faster 1.22x, lmdb-nordahead 1.11x, rocksdb-tuned 1.44x*, rocksdb-tuned-lz4 1.43x*
+    supdb                  3000000 scan-mixed        entries_per_s_2t                1.304x  floor W 1.178  (8.929e+07 against 6.845e+07)  comparators: lmdb-nordahead 1.21x*, rocksdb-tuned 0.97x, rocksdb-tuned-lz4 1.05x
+    supdb                 10000000 lag-burst         read_bytes_per_op_lag1pct       0.500x  floor W 1.501  (0.04096 against 0.08192)  comparators: lmdb-nordahead 0.99x*
+    supdb-cache256tofit    3000000 load              ops_per_s                       1.273x  floor W 1.077  (1.352e+06 against 1.062e+06)  comparators: faster 1.27x, lmdb-nordahead 1.01x, rocksdb-tuned 1.43x*, rocksdb-tuned-lz4 1.34x*
+    supdb-cache256tofit    3000000 load-shuffled     ops_per_s                       1.112x  floor W 1.079  (5.21e+05 against 4.684e+05)  comparators: faster 1.59x*, lmdb-nordahead 1.26x*, rocksdb-tuned 1.40x*, rocksdb-tuned-lz4 1.45x*
+    supdb-cache256tofit    3000000 scan              entries_per_s_3t                1.309x  floor W 1.286  (1.757e+08 against 1.343e+08)  comparators: lmdb-nordahead 1.12x*, rocksdb-tuned 1.04x, rocksdb-tuned-lz4 0.99x
+    supdb-cache256tofit    3000000 scan-lag          updates_per_s_lag10pct          1.325x  floor W 1.263  (7.517e+05 against 5.675e+05)  comparators: faster 1.22x, lmdb-nordahead 1.11x, rocksdb-tuned 1.44x*, rocksdb-tuned-lz4 1.43x*
+    supdb-cache256tofit    3000000 scan-mixed        entries_per_s_2t                1.330x  floor W 1.178  (8.557e+07 against 6.435e+07)  comparators: lmdb-nordahead 1.21x*, rocksdb-tuned 0.97x, rocksdb-tuned-lz4 1.05x
+    supdb-cache256tofit   10000000 lag-burst         read_bytes_per_op_lag1pct       0.500x  floor W 1.501  (0.04096 against 0.08192)  comparators: lmdb-nordahead 0.99x*
+    supdb-heldpart         3000000 read              reads_per_s_2t                  1.207x  floor W 1.130  (4.099e+06 against 3.395e+06)  comparators: faster 1.41x*, lmdb-nordahead 1.17x*, rocksdb-tuned 1.24x*, rocksdb-tuned-lz4 1.35x*
+    supdb-noadvice         3000000 load              ops_per_s                       1.251x  floor W 1.077  (1.275e+06 against 1.019e+06)  comparators: faster 1.27x, lmdb-nordahead 1.01x, rocksdb-tuned 1.43x*, rocksdb-tuned-lz4 1.34x*
+    supdb-noadvice         3000000 read              reads_per_s_2t                  1.432x  floor W 1.130  (4.69e+06 against 3.275e+06)  comparators: faster 1.41x*, lmdb-nordahead 1.17x*, rocksdb-tuned 1.24x*, rocksdb-tuned-lz4 1.35x*
+    supdb-noadvice         3000000 read              reads_per_s_3t                  1.499x  floor W 1.101  (7.165e+06 against 4.779e+06)  comparators: faster 1.25x*, lmdb-nordahead 1.29x*, rocksdb-tuned 1.37x*, rocksdb-tuned-lz4 1.43x*
+    supdb-noadvice         3000000 scan              entries_per_s_3t                1.302x  floor W 1.286  (1.769e+08 against 1.359e+08)  comparators: lmdb-nordahead 1.12x*, rocksdb-tuned 1.04x, rocksdb-tuned-lz4 0.99x
+    supdb-noadvice         3000000 scan-lag          entries_per_s_lag100pct         1.658x  floor W 1.560  (3.946e+07 against 2.38e+07)  comparators: lmdb-nordahead 1.25x*, rocksdb-tuned 0.82x, rocksdb-tuned-lz4 0.87x
+    supdb-noadvice         3000000 scan-lag          updates_per_s_lag100pct         1.318x  floor W 1.241  (6.195e+05 against 4.702e+05)  comparators: faster 1.08x, lmdb-nordahead 1.25x, rocksdb-tuned 1.35x*, rocksdb-tuned-lz4 1.40x*
+    supdb-noadvice         3000000 scan-mixed        entries_per_s_2t                1.283x  floor W 1.178  (9.688e+07 against 7.55e+07)  comparators: lmdb-nordahead 1.21x*, rocksdb-tuned 0.97x, rocksdb-tuned-lz4 1.05x
+    supdb-noadvice        10000000 lag-burst         read_bytes_per_op_lag1pct       0.500x  floor W 1.501  (0.04096 against 0.08192)  comparators: lmdb-nordahead 0.99x*
+    supdb-nocache          3000000 load              ops_per_s                       1.601x  floor W 1.077  (1.599e+06 against 9.987e+05)  comparators: faster 1.27x, lmdb-nordahead 1.01x, rocksdb-tuned 1.43x*, rocksdb-tuned-lz4 1.34x*
+    supdb-nocache          3000000 load-shuffled     ops_per_s                       1.338x  floor W 1.079  (5.663e+05 against 4.231e+05)  comparators: faster 1.59x*, lmdb-nordahead 1.26x*, rocksdb-tuned 1.40x*, rocksdb-tuned-lz4 1.45x*
+    supdb-nocache          3000000 read              reads_per_s_2t                  1.268x  floor W 1.130  (4.752e+06 against 3.748e+06)  comparators: faster 1.41x*, lmdb-nordahead 1.17x*, rocksdb-tuned 1.24x*, rocksdb-tuned-lz4 1.35x*
+    supdb-nocache          3000000 read              reads_per_s_3t                  1.224x  floor W 1.101  (6.699e+06 against 5.472e+06)  comparators: faster 1.25x*, lmdb-nordahead 1.29x*, rocksdb-tuned 1.37x*, rocksdb-tuned-lz4 1.43x*
+    supdb-nocache          3000000 scan              entries_per_s_3t                1.518x  floor W 1.286  (1.806e+08 against 1.189e+08)  comparators: lmdb-nordahead 1.12x*, rocksdb-tuned 1.04x, rocksdb-tuned-lz4 0.99x
+    supdb-nocache          3000000 scan-lag          updates_per_s_lag10pct          2.016x  floor W 1.263  (1.381e+06 against 6.849e+05)  comparators: faster 1.22x, lmdb-nordahead 1.11x, rocksdb-tuned 1.44x*, rocksdb-tuned-lz4 1.43x*
+    supdb-nocache          3000000 scan-lag          updates_per_s_lag1pct           1.868x  floor W 1.507  (1.541e+06 against 8.249e+05)  comparators: faster 1.06x, lmdb-nordahead 1.31x*, rocksdb-tuned 1.45x*, rocksdb-tuned-lz4 1.37x*
+    supdb-nocache          3000000 scan-mixed        entries_per_s_2t                1.376x  floor W 1.178  (7.437e+07 against 5.404e+07)  comparators: lmdb-nordahead 1.21x*, rocksdb-tuned 0.97x, rocksdb-tuned-lz4 1.05x
+    supdb-nocache         10000000 lag-burst         read_bytes_per_op_lag1pct       0.500x  floor W 1.501  (0.04096 against 0.08192)  comparators: lmdb-nordahead 0.99x*
+    supdb-nozpages         3000000 load              ops_per_s                       1.593x  floor W 1.077  (1.526e+06 against 9.583e+05)  comparators: faster 1.27x, lmdb-nordahead 1.01x, rocksdb-tuned 1.43x*, rocksdb-tuned-lz4 1.34x*
+    supdb-nozpages         3000000 load-shuffled     ops_per_s                       1.305x  floor W 1.079  (5.605e+05 against 4.296e+05)  comparators: faster 1.59x*, lmdb-nordahead 1.26x*, rocksdb-tuned 1.40x*, rocksdb-tuned-lz4 1.45x*
+    supdb-nozpages         3000000 read              reads_per_s_2t                  1.473x  floor W 1.130  (4.809e+06 against 3.265e+06)  comparators: faster 1.41x*, lmdb-nordahead 1.17x*, rocksdb-tuned 1.24x*, rocksdb-tuned-lz4 1.35x*
+    supdb-nozpages         3000000 read              reads_per_s_3t                  1.462x  floor W 1.101  (7.422e+06 against 5.079e+06)  comparators: faster 1.25x*, lmdb-nordahead 1.29x*, rocksdb-tuned 1.37x*, rocksdb-tuned-lz4 1.43x*
+    supdb-nozpages         3000000 scan              entries_per_s_3t                1.373x  floor W 1.286  (1.893e+08 against 1.379e+08)  comparators: lmdb-nordahead 1.12x*, rocksdb-tuned 1.04x, rocksdb-tuned-lz4 0.99x
+    supdb-nozpages         3000000 scan-lag          updates_per_s_lag100pct         1.327x  floor W 1.241  (7.149e+05 against 5.387e+05)  comparators: faster 1.08x, lmdb-nordahead 1.25x, rocksdb-tuned 1.35x*, rocksdb-tuned-lz4 1.40x*
+    supdb-nozpages         3000000 scan-lag          updates_per_s_lag10pct          1.366x  floor W 1.263  (7.289e+05 against 5.337e+05)  comparators: faster 1.22x, lmdb-nordahead 1.11x, rocksdb-tuned 1.44x*, rocksdb-tuned-lz4 1.43x*
+    supdb-nozpages         3000000 scan-mixed        entries_per_s_2t                1.349x  floor W 1.178  (1.016e+08 against 7.531e+07)  comparators: lmdb-nordahead 1.21x*, rocksdb-tuned 0.97x, rocksdb-tuned-lz4 1.05x
+    supdb-nozpages        10000000 lag-burst         read_bytes_per_op_lag1pct       0.500x  floor W 1.501  (0.04096 against 0.08192)  comparators: lmdb-nordahead 0.99x*
+    68 cells
+
+comparator cells past the floor with every rep apart, worse (the machine's, or the suite's)
+    faster                 3000000 load-shuffled     read_bytes_per_op                 infx  floor W 1.128  (0.004096 against 0)
+    rocksdb-tuned         10000000 scan-lag          bg_read_bytes_per_op_lag100pct      infx  floor W 2.015  (2.129e+04 against 0)
+    rocksdb-tuned         10000000 scan-lag          refaults_per_op_lag100pct       2.151x  floor W 1.429  (10.61 against 4.931)
+    rocksdb-tuned-lz4     10000000 scan-lag          bg_read_bytes_per_op_lag100pct      infx  floor W 2.015  (1.423e+04 against 0)
+    rocksdb-tuned-lz4     10000000 scan-lag          entries_per_s_lag0pct           0.669x  floor W 1.321  (9.714e+05 against 1.452e+06)
+    rocksdb-tuned-lz4     10000000 scan-lag          read_bytes_per_op_lag0pct       3.499x  floor W 1.219  (7373 against 2107)
+    rocksdb-tuned-lz4     10000000 scan-lag          refaults_per_op_lag0pct         3.499x  floor W 1.264  (1.8 against 0.5144)
+    rocksdb-tuned-lz4     10000000 scan-lag          refaults_per_op_lag100pct       2.229x  floor W 1.429  (8.563 against 3.842)
+    8 cells
+
+comparator cells past the floor with every rep apart, better
+    faster                 3000000 load-shuffled     ops_per_s                       1.589x  floor W 1.079  (1.409e+06 against 8.869e+05)
+    faster                 3000000 read              reads_per_s_2t                  1.406x  floor W 1.130  (4.716e+06 against 3.355e+06)
+    faster                 3000000 read              reads_per_s_3t                  1.252x  floor W 1.101  (6.658e+06 against 5.319e+06)
+    lmdb-nordahead         3000000 load-shuffled     ops_per_s                       1.255x  floor W 1.079  (3.726e+04 against 2.968e+04)
+    lmdb-nordahead         3000000 read              reads_per_s_2t                  1.166x  floor W 1.130  (1.698e+06 against 1.457e+06)
+    lmdb-nordahead         3000000 read              reads_per_s_3t                  1.289x  floor W 1.101  (2.641e+06 against 2.049e+06)
+    lmdb-nordahead         3000000 scan-mixed        entries_per_s_2t                1.209x  floor W 1.178  (5.295e+07 against 4.379e+07)
+    rocksdb-tuned          3000000 load              ops_per_s                       1.431x  floor W 1.077  (1.009e+06 against 7.053e+05)
+    rocksdb-tuned          3000000 load-shuffled     ops_per_s                       1.399x  floor W 1.079  (3.407e+05 against 2.435e+05)
+    rocksdb-tuned          3000000 read              reads_per_s_2t                  1.236x  floor W 1.130  (4.79e+05 against 3.876e+05)
+    rocksdb-tuned          3000000 read              reads_per_s_3t                  1.372x  floor W 1.101  (6.93e+05 against 5.049e+05)
+    rocksdb-tuned          3000000 scan-lag          updates_per_s_lag100pct         1.352x  floor W 1.241  (2.988e+05 against 2.21e+05)
+    rocksdb-tuned          3000000 scan-lag          updates_per_s_lag10pct          1.439x  floor W 1.263  (3.562e+05 against 2.476e+05)
+    rocksdb-tuned-lz4      3000000 load              ops_per_s                       1.336x  floor W 1.077  (9.977e+05 against 7.468e+05)
+    rocksdb-tuned-lz4      3000000 load-shuffled     ops_per_s                       1.454x  floor W 1.079  (3.529e+05 against 2.427e+05)
+    rocksdb-tuned-lz4      3000000 read              reads_per_s_2t                  1.346x  floor W 1.130  (5.119e+05 against 3.803e+05)
+    rocksdb-tuned-lz4      3000000 read              reads_per_s_3t                  1.428x  floor W 1.101  (7.116e+05 against 4.982e+05)
+    rocksdb-tuned-lz4      3000000 scan-lag          updates_per_s_lag100pct         1.405x  floor W 1.241  (3.18e+05 against 2.264e+05)
+    rocksdb-tuned-lz4      3000000 scan-lag          updates_per_s_lag10pct          1.435x  floor W 1.263  (3.417e+05 against 2.381e+05)
+    rocksdb-tuned-lz4     10000000 load-shuffled     ops_per_s                       1.264x  floor W 1.216  (3.119e+05 against 2.468e+05)
+    rocksdb-tuned-lz4     10000000 scan-lag          updates_per_s_lag100pct         1.304x  floor W 1.189  (3.158e+05 against 2.422e+05)
+    rocksdb-tuned-lz4     10000000 scan-lag          updates_per_s_lag10pct          1.387x  floor W 1.258  (3.665e+05 against 2.642e+05)
+    rocksdb-tuned-lz4     10000000 scan-lag          updates_per_s_lag1pct           1.446x  floor W 1.319  (3.037e+05 against 2.1e+05)
+    23 cells
+
+cells with no floor of their own whose reps are all apart (read by the reps alone; ours over C0's):
+    lmdb-nordahead        10000000 read              read_us_per_io_2t               1.071x  worse  (40.1 against 37.44)
+    rocksdb-tuned-lz4     10000000 read              read_us_per_io_2t               0.368x  better  (43.09 against 116.9)
+    rocksdb-tuned-lz4     10000000 read              read_us_per_io_3t               0.920x  better  (40.67 against 44.2)
+    rocksdb-tuned-lz4     10000000 scan              read_us_per_io_2t               0.895x  better  (37.56 against 41.97)
+    supdb                 10000000 scan-lag          read_us_per_io_lag10pct         1.113x  worse  (7531 against 6765)
+    supdb-cache256tofit    3000000 lag-burst         read_us_per_io_lag10pct         0.000x  better  (0 against 7000)
+    supdb-heldpart        10000000 scan-lag          read_us_per_io_lag10pct         0.238x  better  (47.66 against 200.3)
+    supdb-heldpart        10000000 scan-lag          read_us_per_io_lag1pct          0.003x  better  (28.69 against 1.121e+04)
+    8 cells
+
+within the floor: 1508 cells; past it by the medians with reps overlapping (not resolved): 124
+stepped by #49 and not compared: 20 cells, read at the device; 1243 cells, read-through before each mix family
+cells in ours and not in C0: 16 (lag-burst read_us_per_io_lag10pct, lag-burst read_us_per_io_lag1pct, load read_us_per_io, load-shuffled read_us_per_io, read read_us_per_io_2t, scan-lag read_us_per_io_lag100pct, scan-lag read_us_per_io_lag1pct, scan-mixed read_us_per_io_2t, ycsb-A read_us_per_io)
+cells in C0 and not in ours: 20 (lag-burst read_us_per_io_lag100pct, lag-burst read_us_per_io_lag10pct, lag-burst read_us_per_io_lag1pct, load read_us_per_io, load-shuffled read_us_per_io, scan-lag read_us_per_io_lag0pct, scan-lag read_us_per_io_lag100pct, scan-lag read_us_per_io_lag10pct, scan-lag read_us_per_io_lag1pct, ycsb-E read_us_per_io, ycsbs-C read_us_per_io)
