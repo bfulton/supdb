@@ -811,3 +811,56 @@ Boot of 2026-12-02T01:30Z, 2.30GHz class.
 - Lag scans by rep, every arm: `measure/cmp/ooc-1024-ids-lagscan-by-rep.txt`.
   `supdb` at lag 0: 3M 2.35e7 2.55e7 1.68e7; 10M 2.42e6 3.39e6 3.03e6.
 - No baseline row of this class for (b) and (c).
+
+## 25. What is left, as the coordinator set it at 10:46 AM Eastern, 2 Dec
+
+Remaining runs, at `5488cd3c`, head only, held in the foreground:
+1. The floors (`measure/tools/floor54.sh`, started 2026-12-02T15:43:37Z,
+   tables in `/home/user/base/pairs54`, log `/home/user/base/logs/floor54.log`).
+2. The three quick rows: numbered, ids, encrypted (the enc build with
+   nothing running; `deps.sh openssl` first). A row the cold cell ends is
+   resumed from its ledger; refusals and second attempts counted by arm
+   and rung.
+
+The hand-in, after the last row:
+3. `git fetch origin claude/supdb-pretag-coordination-4qj5t4 && git merge --no-edit FETCH_HEAD`
+   into this branch first. Every commit signed; no `git commit-tree`.
+4. Bank the head's rows of record at `5488cd3c`: each row of
+   `measure/rows-5488cd3/` copied to `bench/runs/<scale>/` under the name
+   the suite gave it (four bounded rows, two full rows, three quick rows;
+   no C0 row, no pairing table, no row of `4485d54e` or earlier). The
+   report says each row's gate line. A row with a kill is not banked.
+5. Redraw the figures once (`sh bench/scripts/figures.sh`), then
+   `sh scripts/check.sh bench lists` green on this branch (`lint` too if a
+   script was touched); `sh scripts/deps.sh` and its `all deps ready` if
+   the container is fresh.
+6. Everything else stays under `measure/` as working notes; the report
+   says which paths are which.
+7. Pull request from `claude/supdb-pretag-measure` into
+   `claude/supdb-pretag-coordination-4qj5t4` (never main), only when step 5
+   is green; description factual, current, simple; the attribution footer.
+8. Report with the request's number: what changed; the command and commit
+   of each figure quoted; the checks and their last lines; the cold cell's
+   final counts (passes, second attempts, refusals, by arm and rung, all
+   rows); every comparator lead with reps apart, by row; what is left open
+   and why.
+9. After the coordinator says it is merged: read that it is, and that the
+   branch is gone (`git ls-remote origin claude/supdb-pretag-measure`), say
+   so if either is not, and archive this session by its own id only.
+
+`SUPDB_AWS_ACCESS_KEY` and `SUPDB_AWS_SECRET_KEY` stay unset for every
+command and are named only. If the boot is lost, take up at the first item
+not whole and tell the coordinator the class.
+
+## 26. Noise floors at `5488cd3c`, 2.30GHz class
+
+- Queue: `measure/tools/floor54.sh` (the run sheet 4.4's loops with the
+  head's binary, one pairing at a time, `RESUME=1`, a TMPDIR per pairing),
+  started 2026-12-02T15:43:37Z, `QUEUE DONE` 19:44:27Z, exit 0. Same boot
+  (up since 2026-12-02T01:30Z). The two `SUPDB_AWS_*` variables unset.
+- Core, each call `NAME=floor-supdb-core-$K sh scripts/pair.sh supdb supdb $SIZE --reps 7 --keys $K --passes load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag,recover --pairs ' '`:
+  numbered 10k to 3M 15:43:37Z to 16:43:15Z, ids to 17:52:19Z.
+- Bounded, each call `NAME=floor-supdb-b$((B >> 20))m-$K sh scripts/pair.sh supdb supdb $SIZE --bound $B --ops-div 10 --reps 3 --keys $K --passes load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag --pairs ' '`,
+  B 1073741824 and 1342177280, numbered and ids, 3M and 10M: 17:52:19Z to 19:44:27Z.
+- All 20 pairings exit 0, 40 tables whole, no kill. Tables and heads:
+  `measure/pairs54/`; times per pairing: `measure/logs/floor54.log`.

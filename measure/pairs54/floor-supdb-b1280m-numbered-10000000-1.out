@@ -1,0 +1,3418 @@
+
+quantity                                   supdb         supdb      B/A B above A   sign p
+bound-start group_bytes             1310720.0000  1310720.0000   1.000x     0/0      1.000
+bound-start process_bytes          13406208.0000 13307904.0000   0.993x     1/3      1.000
+bound-start room_above_bytes       13904379904.0000 13902778368.0000   1.000x     2/3      1.000
+count ahead_built                         0.0000        0.0000     NaNx     0/0      1.000
+count ahead_installed                     0.0000        0.0000     NaNx     0/0      1.000
+count ahead_skip_cold                     0.0000        0.0000     NaNx     0/0      1.000
+count ahead_skip_held                 52748.0000    52748.0000   1.000x     0/0      1.000
+count ahead_skip_overlay             103517.0000   103517.0000   1.000x     0/0      1.000
+count ahead_starts                        1.0000        1.0000   1.000x     0/0      1.000
+count ahead_stops                         0.0000        0.0000     NaNx     0/0      1.000
+count blk_by_engine                  142682.0000   142682.0000   1.000x     0/0      1.000
+count blk_by_reader                       5.0000        5.0000   1.000x     0/0      1.000
+count blk_by_upkeep                   81966.0000    81966.0000   1.000x     0/0      1.000
+count block_willneeds                  1884.0000     1555.0000   0.825x     1/3      1.000
+count bounds_by_head                      0.0000        0.0000     NaNx     0/0      1.000
+count bounds_head_asks                    1.0000        1.0000   1.000x     1/1      1.000
+count bounds_head_submitted               0.0000        0.0000     NaNx     1/1      1.000
+count bounds_records                      0.0000        0.0000     NaNx     0/0      1.000
+count builds_clean                    60716.0000    60716.0000   1.000x     0/0      1.000
+count builds_copy                       656.0000      656.0000   1.000x     0/0      1.000
+count builds_sparse                   81307.0000    81307.0000   1.000x     0/0      1.000
+count builds_wide                         3.0000        3.0000   1.000x     0/0      1.000
+count cache_bindings                      0.0000        0.0000     NaNx     0/0      1.000
+count cache_bytes_at_end           35170516.0000 35167750.0000   1.000x     0/3      0.250
+count cache_copies_grants                 0.0000        0.0000     NaNx     0/0      1.000
+count cache_copies_revokes                0.0000        0.0000     NaNx     0/0      1.000
+count cache_growths                       0.0000        0.0000     NaNx     0/0      1.000
+count canon_hit                     5000000.0000  5000000.0000   1.000x     0/0      1.000
+count canon_tried                  10000000.0000 10000000.0000   1.000x     0/0      1.000
+count cipher_adopted                      0.0000        0.0000     NaNx     0/0      1.000
+count cipher_asked_together               0.0000        0.0000     NaNx     0/0      1.000
+count cipher_breaths                      0.0000        0.0000     NaNx     0/0      1.000
+count cipher_budget_at_end                0.0000        0.0000     NaNx     0/0      1.000
+count cipher_dropped_bytes                0.0000        0.0000     NaNx     0/0      1.000
+count cipher_dropped_units                0.0000        0.0000     NaNx     0/0      1.000
+count cipher_evicted_units                0.0000        0.0000     NaNx     0/0      1.000
+count cipher_evictor_longest_wait_us        0.0000        0.0000     NaNx     0/0      1.000
+count cipher_evictor_passes               0.0000        0.0000     NaNx     0/0      1.000
+count cipher_evictor_waited_us            0.0000        0.0000     NaNx     0/0      1.000
+count cipher_fills                        0.0000        0.0000     NaNx     0/0      1.000
+count cipher_gave_way                     0.0000        0.0000     NaNx     0/0      1.000
+count cipher_held_at_end                  0.0000        0.0000     NaNx     0/0      1.000
+count cipher_left                         0.0000        0.0000     NaNx     0/0      1.000
+count cipher_peak                         0.0000        0.0000     NaNx     0/0      1.000
+count cipher_persisted_bytes              0.0000        0.0000     NaNx     0/0      1.000
+count cipher_rescues                      0.0000        0.0000     NaNx     0/0      1.000
+count cipher_room_readings                0.0000        0.0000     NaNx     0/0      1.000
+count cipher_spared_at_end                0.0000        0.0000     NaNx     0/0      1.000
+count cipher_waits                        0.0000        0.0000     NaNx     0/0      1.000
+count convert_build_us                 7037.0000     7887.0000   1.121x     2/3      1.000
+count convert_total_us                    0.0000        0.0000     NaNx     0/0      1.000
+count copies_packed                     656.0000      656.0000   1.000x     0/0      1.000
+count copies_unpacked                     1.0000        1.0000   1.000x     0/0      1.000
+count cut_asks                            0.0000        0.0000     NaNx     0/0      1.000
+count cut_record_reads                    0.0000        0.0000     NaNx     0/0      1.000
+count deltas_recut                        0.0000        0.0000     NaNx     0/0      1.000
+count dir_asks                            0.0000        0.0000     NaNx     0/0      1.000
+count dir_prefetches                   1884.0000     1555.0000   0.825x     1/3      1.000
+count dir_willneeds                       0.0000        0.0000     NaNx     0/0      1.000
+count drains_beside                       0.0000        0.0000     NaNx     0/0      1.000
+count drains_early                        0.0000        0.0000     NaNx     0/0      1.000
+count fill_cuts                           0.0000        0.0000     NaNx     0/0      1.000
+count fill_deferred                    3207.0000     3216.0000   1.003x     3/3      0.250
+count fill_dense                          0.0000        0.0000     NaNx     0/0      1.000
+count fill_fresh                        640.0000      695.0000   1.086x     1/3      1.000
+count fill_from_form                    653.0000      653.0000   1.000x     0/0      1.000
+count fill_owed_due                       0.0000        0.0000     NaNx     0/0      1.000
+count fill_passes                      3553.0000     3548.0000   0.999x     1/3      1.000
+count fill_walked                  59831012.0000 56081817.0000   0.937x     1/3      1.000
+count form_bytes_at_end            14167384.0000 14166922.0000   1.000x     0/3      0.250
+count form_heads_ahead                94135.0000    95545.0000   1.015x     2/3      1.000
+count form_takes                    8046579.0000  8046579.0000   1.000x     0/0      1.000
+count forms_cloned                    17524.0000    17524.0000   1.000x     0/0      1.000
+count forms_held_at_end               63876.0000    63876.0000   1.000x     0/0      1.000
+count forms_off_entries                   2.0000        2.0000   1.000x     0/0      1.000
+count forms_off_exits                     1.0000        1.0000   1.000x     0/0      1.000
+count forms_off_scans                 47076.0000    47407.0000   1.007x     2/3      1.000
+count forms_off_stale                     1.0000        1.0000   1.000x     0/0      1.000
+count forms_rebased                      72.0000       72.0000   1.000x     1/1      1.000
+count forms_recut                         0.0000        0.0000     NaNx     0/0      1.000
+count forms_trim_looks                    0.0000        0.0000     NaNx     0/0      1.000
+count forms_trim_us                       0.0000        0.0000     NaNx     0/0      1.000
+count forms_trims                         0.0000        0.0000     NaNx     0/0      1.000
+count freeze_ms                          18.2562       18.0797   0.990x     2/3      1.000
+count frozen_ahead0                      75.0000       76.0000   1.013x     2/2      0.500
+count frozen_ahead1                       0.0000        0.0000     NaNx     0/0      1.000
+count frozen_ahead2                       0.0000        0.0000     NaNx     0/0      1.000
+count frozen_byte_wait_ms                 0.0000      243.8037     NaNx     2/2      0.500
+count frozen_byte_waits                   0.0000        1.0000     NaNx     2/2      0.500
+count frozen_sorts                        0.0000        0.0000     NaNx     0/0      1.000
+count head_asks                           0.0000        0.0000     NaNx     0/0      1.000
+count head_submitted                      0.0000        0.0000     NaNx     0/0      1.000
+count heads_beside_copies                 0.0000        0.0000     NaNx     0/0      1.000
+count heads_disowned                      0.0000        0.0000     NaNx     0/1      1.000
+count heads_owned                         0.0000        0.0000     NaNx     0/1      1.000
+count heads_owned_mb                      0.0000        0.0000     NaNx     0/0      1.000
+count heads_past_fill                     0.0000        0.0000     NaNx     0/0      1.000
+count install_gen_drop                    0.0000        0.0000     NaNx     0/0      1.000
+count install_slot_skip                   0.0000        0.0000     NaNx     0/0      1.000
+count join_wait_ms                        0.0000        0.0000     NaNx     0/0      1.000
+count keyseqs_kept                       72.0000       72.0000   1.000x     1/1      1.000
+count land_bound_walks                  155.0000      164.0000   1.058x     1/3      1.000
+count land_bounds_left                    3.0000        3.0000   1.000x     0/0      1.000
+count lazy_cuts_filed                114936.0000   114949.0000   1.000x     3/3      0.250
+count lazy_cuts_resolved                  0.0000        0.0000     NaNx     0/0      1.000
+count maint_cpu_us                  4461930.0000  4649855.0000   1.042x     2/3      1.000
+count merge_ahead_asks                    0.0000        0.0000     NaNx     0/0      1.000
+count merge_ahead_mb                      0.0000        0.0000     NaNx     0/0      1.000
+count merge_head_inputs                 689.0000      704.0000   1.022x     2/3      1.000
+count merge_plans                       331.0000      344.0000   1.039x     2/3      1.000
+count merge_record_inputs                 0.0000        0.0000     NaNx     0/0      1.000
+count merge_syncs                       659.0000      663.0000   1.006x     2/3      1.000
+count merges_beside                      64.0000       65.0000   1.016x     2/2      0.500
+count merges_landed                      97.0000      101.0000   1.041x     2/2      0.500
+count merges_quiet                       44.0000       49.0000   1.114x     2/3      1.000
+count one_end_at_end                      0.0000        0.0000     NaNx     0/0      1.000
+count one_free_at_end                     0.0000        0.0000     NaNx     0/0      1.000
+count one_grown                           0.0000        0.0000     NaNx     0/0      1.000
+count one_growths                         0.0000        0.0000     NaNx     0/0      1.000
+count one_moves                           0.0000        0.0000     NaNx     0/0      1.000
+count one_reused                          0.0000        0.0000     NaNx     0/0      1.000
+count one_syncs                           0.0000        0.0000     NaNx     0/0      1.000
+count ord_point_declined                  0.0000        0.0000     NaNx     0/0      1.000
+count ord_point_declined_threads          0.0000        0.0000     NaNx     0/0      1.000
+count ord_point_reads                     0.0000        0.0000     NaNx     0/0      1.000
+count ord_point_reads_threads             0.0000        0.0000     NaNx     0/0      1.000
+count partitions                         53.0000       53.0000   1.000x     1/1      1.000
+count pass_fillbuild_us                 688.0000      797.0000   1.158x     2/3      1.000
+count pass_fillwalk_us               979491.0000   971126.0000   0.991x     1/3      1.000
+count pass_settle_us                 407412.0000   405363.0000   0.995x     1/3      1.000
+count pass_snap_us                   160378.0000   160832.0000   1.003x     2/3      1.000
+count patch_asks                      79686.0000    79744.0000   1.001x     1/3      1.000
+count patch_at_rank                     317.0000      317.0000   1.000x     0/0      1.000
+count patch_search                      200.0000      200.0000   1.000x     0/0      1.000
+count piece_willneeds                     0.0000        0.0000     NaNx     0/0      1.000
+count pieces                             39.0000       39.0000   1.000x     1/2      1.000
+count pieces_aligned                      2.0000        2.0000   1.000x     0/0      1.000
+count pin_barriers                        0.0000        0.0000     NaNx     0/0      1.000
+count pool_bytes                          0.0000        0.0000     NaNx     0/0      1.000
+count pool_gives                        777.0000      806.0000   1.037x     2/3      1.000
+count pool_takes                        750.0000      775.0000   1.033x     2/3      1.000
+count publish_ms                         43.2685       34.9474   0.808x     1/3      1.000
+count publishes                         180.0000      185.0000   1.028x     2/2      0.500
+count rd_blockpath                 10000000.0000 10000000.0000   1.000x     0/0      1.000
+count rd_scans                     10000000.0000 10000000.0000   1.000x     0/0      1.000
+count reads_layers                        0.0000        0.0000     NaNx     0/0      1.000
+count reads_live_ended                    0.0000        0.0000     NaNx     0/0      1.000
+count reads_lone                       1742.0000     2144.0000   1.231x     2/3      1.000
+count reads_placed                        0.0000        0.0000     NaNx     0/0      1.000
+count recopies                            0.0000        0.0000     NaNx     0/0      1.000
+count scan_ahead_us                       0.0000        0.0000     NaNx     0/0      1.000
+count scan_install_us                     0.0000        0.0000     NaNx     0/0      1.000
+count scan_settle_us                      0.0000        0.0000     NaNx     0/0      1.000
+count scan_snap_us                        0.0000        0.0000     NaNx     0/0      1.000
+count scan_sync_us                        0.0000        0.0000     NaNx     0/0      1.000
+count scan_take_us                        0.0000        0.0000     NaNx     0/0      1.000
+count seal_laid                          16.0000       14.0000   0.875x     2/3      1.000
+count seal_snap_ms                      488.0713      504.3464   1.033x     3/3      0.250
+count seal_sort_ms                     1689.0601     1798.2987   1.065x     2/3      1.000
+count seal_sorts                         46.0000       47.0000   1.022x     2/2      0.500
+count seal_table_copies                   4.0000        4.0000   1.000x     0/0      1.000
+count seals                              75.0000       76.0000   1.013x     2/2      0.500
+count seals_idle                          0.0000        0.0000     NaNx     0/0      1.000
+count seeks_planned                       0.0000        0.0000     NaNx     0/0      1.000
+count segments                           92.0000       92.0000   1.000x     1/2      1.000
+count settle_apply_abandons               0.0000        0.0000     NaNx     0/0      1.000
+count settle_blocks                  272298.0000   272090.0000   0.999x     1/3      1.000
+count settle_built                    80673.0000    80618.0000   0.999x     2/3      1.000
+count settle_converted                  653.0000      653.0000   1.000x     0/0      1.000
+count settle_far                       8413.0000     8515.0000   1.012x     2/3      1.000
+count settle_keys                    346897.0000   346750.0000   1.000x     1/3      1.000
+count settle_noroom                       0.0000        0.0000     NaNx     0/0      1.000
+count settle_notable                    638.0000      695.0000   1.089x     1/3      1.000
+count settle_notdue                       0.0000        0.0000     NaNx     0/0      1.000
+count settle_off                       9984.0000     9960.0000   0.998x     0/2      0.500
+count settle_placed                   82317.0000    82359.0000   1.001x     1/3      1.000
+count settle_runs                      3556.0000     3550.0000   0.998x     1/3      1.000
+count settle_shed                         0.0000        0.0000     NaNx     0/0      1.000
+count settle_sheds_declined               1.0000        1.0000   1.000x     1/2      1.000
+count share_closed                        0.0000        0.0000     NaNx     0/0      1.000
+count share_installs                      0.0000        0.0000     NaNx     0/0      1.000
+count share_leaves                        0.0000        0.0000     NaNx     0/0      1.000
+count share_populated                     0.0000        0.0000     NaNx     0/0      1.000
+count share_settled                       0.0000        0.0000     NaNx     0/0      1.000
+count sheds                               0.0000        0.0000     NaNx     0/0      1.000
+count snap_switches                       0.0000        0.0000     NaNx     0/0      1.000
+count snapshot_builds                     4.0000        4.0000   1.000x     0/0      1.000
+count snapshot_extends                   10.0000       10.0000   1.000x     0/0      1.000
+count snapshot_refreshes                  0.0000        0.0000     NaNx     0/0      1.000
+count snapshots_stood                     0.0000        0.0000     NaNx     0/0      1.000
+count start_at_rank                  103945.0000   103945.0000   1.000x     0/0      1.000
+count start_search                        0.0000        0.0000     NaNx     0/0      1.000
+count sweep_shortcuts                   989.0000      913.0000   0.923x     0/3      0.250
+count table_drops                        48.0000       48.0000   1.000x     0/0      1.000
+count table_lines_ahead              131033.0000   132889.0000   1.014x     2/3      1.000
+count unsealed_keys                  610002.0000   610002.0000   1.000x     0/0      1.000
+count upkeep_abandons                     1.0000        1.0000   1.000x     0/0      1.000
+count upkeep_abandons_pinned              0.0000        0.0000     NaNx     0/0      1.000
+count upkeep_cpu_us                 1615392.0000  1613292.0000   0.999x     1/3      1.000
+count upkeep_hold_us                      0.0000        0.0000     NaNx     0/0      1.000
+count upkeep_holds                        0.0000        0.0000     NaNx     0/0      1.000
+count upkeep_ms                        1683.6340     1642.6950   0.976x     1/3      1.000
+count upkeep_partial                      0.0000        0.0000     NaNx     0/0      1.000
+count upkeep_passes                   23557.0000    23542.0000   0.999x     1/2      1.000
+count upkeep_skipped                      0.0000        0.0000     NaNx     0/0      1.000
+count upkeep_wait_us                   1231.0000     1043.0000   0.847x     1/3      1.000
+count wal_ahead_wait_us               29301.1950    27940.8150   0.954x     1/3      1.000
+count wal_ahead_writes                   60.0000       60.0000   1.000x     0/0      1.000
+count wal_dropped                         0.0000        0.0000     NaNx     0/0      1.000
+count wal_held                            0.0000        0.0000     NaNx     0/0      1.000
+count wal_pages                      755807.0000   755807.0000   1.000x     0/0      1.000
+count wal_rotations                      91.0000       91.0000   1.000x     0/0      1.000
+count wal_spilled                         0.0000        0.0000     NaNx     0/0      1.000
+count wal_spills                          0.0000        0.0000     NaNx     0/0      1.000
+count walk_copy                      162070.0000   162070.0000   1.000x     0/0      1.000
+count walk_other                     112667.0000   112667.0000   1.000x     0/0      1.000
+count walk_sparse                    233567.0000   233567.0000   1.000x     0/0      1.000
+count wide_walks                        367.0000      367.0000   1.000x     0/0      1.000
+count willneed_asks                    1355.0000     1271.0000   0.938x     1/3      1.000
+count zpage_ahead_cold                    1.0000        1.0000   1.000x     1/1      1.000
+count zpage_ahead_paired                 18.0000       17.0000   0.944x     1/3      1.000
+count zpage_ahead_recoded                 0.0000        0.0000     NaNx     0/0      1.000
+count zpage_ask_join_ms                  11.0000      313.0000  28.455x     2/3      1.000
+count zpage_ask_join_reasks               0.0000        1.0000     NaNx     1/1      1.000
+count zpage_ask_joins                     1.0000        1.0000   1.000x     0/0      1.000
+count zpage_attached                    125.0000      125.0000   1.000x     1/2      1.000
+count zpage_auto                          2.0000        2.0000   1.000x     0/0      1.000
+count zpage_auto_inert                    0.0000        0.0000     NaNx     0/0      1.000
+count zpage_bad_pages_at_end              0.0000        0.0000     NaNx     0/0      1.000
+count zpage_build_ahead_bytes      7245190604.0000 7113719604.0000   0.982x     2/3      1.000
+count zpage_build_bytes            4783452160.0000 4877275136.0000   1.020x     3/3      0.250
+count zpage_build_cancelled               0.0000        0.0000     NaNx     0/1      1.000
+count zpage_build_cpu_ms              21989.8000    22812.9330   1.037x     2/3      1.000
+count zpage_build_failed                  0.0000        0.0000     NaNx     0/0      1.000
+count zpage_build_io_class                6.0000        6.0000   1.000x     0/0      1.000
+count zpage_build_majflt                 61.0000       79.0000   1.295x     2/3      1.000
+count zpage_build_nopage                  0.0000        0.0000     NaNx     0/0      1.000
+count zpage_build_orphaned                0.0000        0.0000     NaNx     0/0      1.000
+count zpage_build_pages             1146417.0000  1174113.0000   1.024x     3/3      0.250
+count zpage_build_retries                 0.0000        0.0000     NaNx     0/0      1.000
+count zpage_build_starts                 39.0000       38.0000   0.974x     1/3      1.000
+count zpage_build_stored                  0.0000        0.0000     NaNx     0/0      1.000
+count zpage_build_wall_ms             28407.1740    29256.8940   1.030x     2/3      1.000
+count zpage_builds                      151.0000      147.0000   0.974x     2/3      1.000
+count zpage_builds_raw_tails              0.0000        0.0000     NaNx     0/0      1.000
+count zpage_buy_crosses                   0.0000        0.0000     NaNx     0/0      1.000
+count zpage_census_commit_windows         0.0000        0.0000     NaNx     0/0      1.000
+count zpage_census_mixed                  0.0000        0.0000     NaNx     0/0      1.000
+count zpage_census_moved                  0.0000        0.0000     NaNx     0/0      1.000
+count zpage_census_read_faults         1628.0000     2022.0000   1.242x     2/3      1.000
+count zpage_census_reads            4414453.0000  4500689.0000   1.020x     3/3      0.250
+count zpage_census_scan_faults         1698.0000     2257.0000   1.329x     2/3      1.000
+count zpage_census_scans            9842557.0000  9850393.0000   1.001x     3/3      0.250
+count zpage_census_t_f_ns            336427.0000   261254.0000   0.777x     2/3      1.000
+count zpage_census_t_hit_ns           32673.0000    34267.0000   1.049x     1/3      1.000
+count zpage_census_t_hit_scan_ns      38212.0000    58794.0000   1.539x     2/3      1.000
+count zpage_census_t_z_ns               401.0000      337.0000   0.840x     0/3      0.250
+count zpage_census_t_z_scan_ns         2181.0000     2184.0000   1.001x     1/3      1.000
+count zpage_census_windows              364.0000      375.0000   1.030x     2/3      1.000
+count zpage_coding_picks_block            2.0000        2.0000   1.000x     1/1      1.000
+count zpage_coding_picks_raw              0.0000        0.0000     NaNx     0/0      1.000
+count zpage_coding_repicks                0.0000        0.0000     NaNx     0/0      1.000
+count zpage_coding_unread                 0.0000        0.0000     NaNx     1/1      1.000
+count zpage_counts                        0.0000        0.0000     NaNx     0/0      1.000
+count zpage_cross_raw_asks                3.0000        3.0000   1.000x     2/3      1.000
+count zpage_cursor_steps                  0.0000        0.0000     NaNx     0/0      1.000
+count zpage_damaged_at_end                0.0000        0.0000     NaNx     0/0      1.000
+count zpage_declined_block_backed         0.0000        0.0000     NaNx     0/0      1.000
+count zpage_declined_damage               0.0000        0.0000     NaNx     0/0      1.000
+count zpage_declined_incompressible        0.0000        0.0000     NaNx     0/0      1.000
+count zpage_declined_oversize             0.0000        0.0000     NaNx     0/0      1.000
+count zpage_declined_small                0.0000        0.0000     NaNx     0/0      1.000
+count zpage_declined_small_bytes          0.0000        0.0000     NaNx     0/0      1.000
+count zpage_declined_unplaceable          0.0000        0.0000     NaNx     0/0      1.000
+count zpage_decodes                       0.0000        0.0000     NaNx     0/0      1.000
+count zpage_dropped_ask_mb              121.0000      121.0000   1.000x     0/0      1.000
+count zpage_dropped_asks                  2.0000        2.0000   1.000x     0/0      1.000
+count zpage_fallbacks                     0.0000        0.0000     NaNx     0/0      1.000
+count zpage_file_bytes_at_end      1783713792.0000 1783730176.0000   1.000x     2/3      1.000
+count zpage_finish_builds               112.0000      109.0000   0.973x     2/3      1.000
+count zpage_finish_failed                 0.0000        0.0000     NaNx     0/0      1.000
+count zpage_finish_refused                0.0000        0.0000     NaNx     0/0      1.000
+count zpage_finish_waits              10621.0000    12089.0000   1.138x     2/3      1.000
+count zpage_footprint_bytes               0.0000        0.0000     NaNx     0/0      1.000
+count zpage_footprint_pages               0.0000        0.0000     NaNx     0/0      1.000
+count zpage_forced                        0.0000        0.0000     NaNx     0/0      1.000
+count zpage_form files_at_end            53.0000       53.0000   1.000x     1/1      1.000
+count zpage_gate_at_end                   4.0000        4.0000   1.000x     0/0      1.000
+count zpage_group_aheads             309703.0000   317064.0000   1.024x     2/3      1.000
+count zpage_group_bytes_at_end     2240000000.0000 2240000000.0000   1.000x     0/0      1.000
+count zpage_hot_asks                      0.0000        0.0000     NaNx     0/1      1.000
+count zpage_hot_back                      0.0000        0.0000     NaNx     0/1      1.000
+count zpage_hot_back_asks                 0.0000        0.0000     NaNx     0/1      1.000
+count zpage_hot_dropped                   0.0000        0.0000     NaNx     0/0      1.000
+count zpage_hot_looks                   412.0000      410.0000   0.995x     2/3      1.000
+count zpage_hot_raw                       0.0000        0.0000     NaNx     0/1      1.000
+count zpage_hot_raw_now                   0.0000        0.0000     NaNx     0/0      1.000
+count zpage_inplace_groups                0.0000        0.0000     NaNx     0/0      1.000
+count zpage_job_end_drives              142.0000      152.0000   1.070x     3/3      0.250
+count zpage_memo_hits                  5268.0000     5770.0000   1.095x     2/3      1.000
+count zpage_memo_misses                5554.0000     5351.0000   0.963x     1/3      1.000
+count zpage_nopage_reads                  0.0000        0.0000     NaNx     0/0      1.000
+count zpage_nopage_scans                  0.0000        0.0000     NaNx     0/0      1.000
+count zpage_pages_at_end             430830.0000   430832.0000   1.000x     2/3      1.000
+count zpage_partitions_at_end            53.0000       53.0000   1.000x     1/1      1.000
+count zpage_phase_at_end                  6.0000        6.0000   1.000x     0/0      1.000
+count zpage_point_admits               5036.0000     4831.0000   0.959x     1/3      1.000
+count zpage_point_key_hits                0.0000        0.0000     NaNx     0/0      1.000
+count zpage_point_part_bytes              0.0000        0.0000     NaNx     0/0      1.000
+count zpage_point_part_of                 0.0000        0.0000     NaNx     0/0      1.000
+count zpage_point_parts                   0.0000        0.0000     NaNx     0/0      1.000
+count zpage_prebuilt                    146.0000      142.0000   0.973x     2/3      1.000
+count zpage_prefetches                    0.0000        0.0000     NaNx     0/0      1.000
+count zpage_raw_dropped                 125.0000      125.0000   1.000x     1/2      1.000
+count zpage_raw_dropped_at_install       48.0000       48.0000   1.000x     1/1      1.000
+count zpage_raw_map_ms                   10.0000        0.0000   0.000x     0/2      0.500
+count zpage_raw_maps                     24.0000        0.0000   0.000x     0/2      0.500
+count zpage_raw_redrop_after_kb           0.0000        0.0000     NaNx     0/0      1.000
+count zpage_raw_redrop_before_kb     218101.0000   230040.0000   1.055x     2/3      1.000
+count zpage_raw_redrops                 125.0000      125.0000   1.000x     1/2      1.000
+count zpage_raw_rewarm_bytes       125295741.0000        0.0000   0.000x     0/2      0.500
+count zpage_raw_rewarm_files             20.0000        0.0000   0.000x     0/2      0.500
+count zpage_raw_rewarm_short             23.0000       42.0000   1.826x     2/3      1.000
+count zpage_raw_rewarms                   1.0000        0.0000   0.000x     0/1      1.000
+count zpage_raw_scans                     0.0000        0.0000     NaNx     0/1      1.000
+count zpage_raw_settle_ms                67.0000        0.0000   0.000x     0/2      0.500
+count zpage_raw_settles                   1.0000        0.0000   0.000x     0/1      1.000
+count zpage_rawserves                 88445.0000   130887.0000   1.480x     3/3      0.250
+count zpage_reads                   9029143.0000  8984990.0000   0.995x     0/3      0.250
+count zpage_rebuilds                      0.0000        0.0000     NaNx     0/0      1.000
+count zpage_recode_failed                 0.0000        0.0000     NaNx     0/0      1.000
+count zpage_rejected_damage               0.0000        0.0000     NaNx     0/0      1.000
+count zpage_rejected_identity             0.0000        0.0000     NaNx     0/0      1.000
+count zpage_resident_bytes_at_end  30050443.0000 30050627.0000   1.000x     2/3      1.000
+count zpage_retired                       0.0000        0.0000     NaNx     0/0      1.000
+count zpage_rewarm_files                  8.0000        5.0000   0.625x     2/3      1.000
+count zpage_rewarm_trim_bytes             0.0000        0.0000     NaNx     0/0      1.000
+count zpage_rewarm_trims                  0.0000        0.0000     NaNx     0/0      1.000
+count zpage_rewarms                       2.0000        1.0000   0.500x     0/1      1.000
+count zpage_sample_declined               0.0000        0.0000     NaNx     0/0      1.000
+count zpage_sample_from_files             2.0000        2.0000   1.000x     0/1      1.000
+count zpage_sample_refreshed              1.0000        1.0000   1.000x     1/1      1.000
+count zpage_sample_us                     0.0000        0.0000     NaNx     1/1      1.000
+count zpage_sample_w_z_bytes       1765739913.0000 1765735817.0000   1.000x     1/3      1.000
+count zpage_sample_w_z_raw_bytes   2457915680.0000 2457915680.0000   1.000x     0/1      1.000
+count zpage_sampled                       0.0000        0.0000     NaNx     1/1      1.000
+count zpage_samples                       0.0000        0.0000     NaNx     1/1      1.000
+count zpage_scan_groups              308298.0000   315241.0000   1.023x     2/3      1.000
+count zpage_scan_views               104607.0000   107067.0000   1.024x     2/3      1.000
+count zpage_scans                  10329266.0000 10330526.0000   1.000x     2/3      1.000
+count zpage_sel_builds                    2.0000        2.0000   1.000x     0/0      1.000
+count zpage_sel_c_build_ns         225085807.0000 225085807.0000   1.000x     1/2      1.000
+count zpage_sel_cancelled                 0.0000        0.0000     NaNx     0/0      1.000
+count zpage_sel_excess_ns                 0.0000        0.0000     NaNx     0/0      1.000
+count zpage_sel_exit_e1                   0.0000        0.0000     NaNx     0/0      1.000
+count zpage_sel_exit_e2                   0.0000        0.0000     NaNx     0/0      1.000
+count zpage_sel_exit_e3                   0.0000        0.0000     NaNx     0/0      1.000
+count zpage_sel_installs                  2.0000        2.0000   1.000x     0/0      1.000
+count zpage_sel_mixed                     0.0000        0.0000     NaNx     0/0      1.000
+count zpage_sel_retired                   0.0000        0.0000     NaNx     0/0      1.000
+count zpage_sel_s1                       73.0000       72.0000   0.986x     2/3      1.000
+count zpage_sel_samples                   2.0000        2.0000   1.000x     1/1      1.000
+count zpage_sel_steps                   681.0000      680.0000   0.999x     2/3      1.000
+count zpage_sel_suspended                 0.0000        0.0000     NaNx     0/0      1.000
+count zpage_sel_switches                  2.0000        2.0000   1.000x     0/0      1.000
+count zpage_sel_t_f_ns               336427.0000   261254.0000   0.777x     2/3      1.000
+count zpage_sel_t_hit_ns              32673.0000    34267.0000   1.049x     1/3      1.000
+count zpage_sel_t_hit_scan_ns         38212.0000    58794.0000   1.539x     2/3      1.000
+count zpage_sel_t_z_ns                  401.0000      337.0000   0.840x     0/3      0.250
+count zpage_sel_t_z_scan_ns            2181.0000     2184.0000   1.001x     1/3      1.000
+count zpage_sel_threads                   2.0000        2.0000   1.000x     1/1      1.000
+count zpage_sel_trials                    0.0000        0.0000     NaNx     0/0      1.000
+count zpage_sel_trials_back               0.0000        0.0000     NaNx     0/0      1.000
+count zpage_small_partitions_at_end        0.0000        0.0000     NaNx     0/0      1.000
+count zpage_stride_builds                29.0000       29.0000   1.000x     1/2      1.000
+count zpage_stride_convert_looks        152.0000      155.0000   1.020x     2/3      1.000
+count zpage_stride_converts               0.0000        0.0000     NaNx     0/0      1.000
+count zpage_stride_converts_back          0.0000        0.0000     NaNx     0/0      1.000
+count zpage_stride_cursor_reads    506376368.0000 506376370.0000   1.000x     2/3      1.000
+count zpage_stride_direct_steps           0.0000        0.0000     NaNx     0/0      1.000
+count zpage_stride_files_at_end          29.0000       29.0000   1.000x     0/0      1.000
+count zpage_stride_forced                 2.0000        2.0000   1.000x     0/0      1.000
+count zpage_stride_no_block_backed        0.0000        0.0000     NaNx     0/0      1.000
+count zpage_stride_no_deferred            0.0000        0.0000     NaNx     0/0      1.000
+count zpage_stride_no_holes              26.0000       22.0000   0.846x     2/3      1.000
+count zpage_stride_no_not_one_value        0.0000        0.0000     NaNx     0/0      1.000
+count zpage_stride_no_not_shaped          0.0000        0.0000     NaNx     0/0      1.000
+count zpage_stride_no_room               74.0000       74.0000   1.000x     1/2      1.000
+count zpage_stride_no_self_check          0.0000        0.0000     NaNx     0/0      1.000
+count zpage_stride_no_small               0.0000        0.0000     NaNx     0/0      1.000
+count zpage_stride_no_tomb                0.0000        0.0000     NaNx     0/0      1.000
+count zpage_stride_no_width               0.0000        0.0000     NaNx     0/0      1.000
+count zpage_stride_page_checks        35499.0000    35499.0000   1.000x     0/1      1.000
+count zpage_stride_reads            9029143.0000  8984990.0000   0.995x     0/3      0.250
+count zpage_stride_sparse_builds          0.0000        0.0000     NaNx     0/0      1.000
+count zpage_swept                         0.0000        0.0000     NaNx     0/0      1.000
+count zpage_verified_pages_at_end    270589.0000   270588.0000   1.000x     1/3      1.000
+count zpage_walk_owned               302744.0000   309651.0000   1.023x     2/3      1.000
+count zpage_walk_part_bytes        13256760.0000 14162323.0000   1.068x     2/3      1.000
+count zpage_walk_part_of           24343184.0000 25994616.0000   1.068x     2/3      1.000
+count zpage_walk_parts                13352.0000    14279.0000   1.069x     2/3      1.000
+count zpage_warm_bytes                    0.0000        0.0000     NaNx     0/1      1.000
+count zpage_warm_skipped           4131205120.0000 4131422208.0000   1.000x     1/3      1.000
+count zpage_warm_us                   44764.0000    52445.0000   1.172x     1/3      1.000
+count zpage_warms                       125.0000      125.0000   1.000x     1/1      1.000
+lag-burst bg_read_bytes_per_op_lag100pct      640.2963      633.3490   0.989x     1/3      1.000
+lag-burst bg_read_bytes_per_op_lag10pct        0.1320        0.0137   0.103x     0/2      0.500
+lag-burst bg_read_bytes_per_op_lag1pct        0.0000        0.0000     NaNx     0/0      1.000
+lag-burst majfaults_per_op_lag100pct        0.0000        0.0000     NaNx     0/0      1.000
+lag-burst majfaults_per_op_lag10pct        0.0000        0.0000     NaNx     0/0      1.000
+lag-burst majfaults_per_op_lag1pct        0.0000        0.0000     NaNx     0/0      1.000
+lag-burst read_bytes_per_op_lag100pct        0.0109        0.0109   1.000x     2/2      0.500
+lag-burst read_bytes_per_op_lag10pct        0.0091        0.0137   1.500x     2/3      1.000
+lag-burst read_bytes_per_op_lag1pct        0.0410        0.0410   1.000x     1/1      1.000
+lag-burst read_us_per_io_lag100pct      889.8731      866.9235   0.974x     2/3      1.000
+lag-burst read_us_per_io_lag10pct       142.8571      363.6364   2.545x     1/2      1.000
+lag-burst read_us_per_io_lag1pct          0.0000        0.0000     NaNx     0/0      1.000
+lag-burst refaults_per_op_lag100pct        0.0121        0.0102   0.839x     1/3      1.000
+lag-burst refaults_per_op_lag10pct        0.0000        0.0000   1.000x     2/2      0.500
+lag-burst refaults_per_op_lag1pct         0.0000        0.0000     NaNx     1/1      1.000
+load bg_read_bytes_per_op               172.7357      106.7700   0.618x     1/3      1.000
+load bytes_on_disk_per_byte               2.0413        2.0413   1.000x     1/3      1.000
+load device_bytes_per_byte                2.1242        2.1256   1.001x     2/3      1.000
+load majfaults_per_op                     0.0000        0.0000     NaNx     0/1      1.000
+load ops_per_s                      1016927.5960  1047713.4428   1.030x     1/3      1.000
+load read_bytes_per_op                    0.0037        0.0020   0.556x     1/3      1.000
+load read_us_per_io                    1644.3791      552.5568   0.336x     1/3      1.000
+load refaults_per_op                      0.0053        0.0054   1.020x     2/3      1.000
+load-shuffled bg_read_bytes_per_op      400.5859      472.1770   1.179x     2/3      1.000
+load-shuffled majfaults_per_op            0.0000        0.0000     NaNx     0/0      1.000
+load-shuffled ops_per_s              314726.8008   311582.2059   0.990x     2/3      1.000
+load-shuffled read_bytes_per_op           0.0193        0.0184   0.957x     0/3      0.250
+load-shuffled read_us_per_io            679.9127     1132.0078   1.665x     2/3      1.000
+load-shuffled refaults_per_op             0.0728        0.0832   1.142x     2/3      1.000
+prime us_per_page                         1.2410        1.2727   1.026x     2/3      1.000
+read bg_read_bytes_per_op               208.8141      868.5691   4.160x     2/3      1.000
+read bg_read_bytes_per_op_2t              0.0000        0.0000     NaNx     1/1      1.000
+read bg_read_bytes_per_op_3t              0.0000        0.0000     NaNx     0/0      1.000
+read majfaults_per_op                     0.0058        0.0063   1.084x     2/3      1.000
+read majfaults_per_op_2t                  0.0000        0.0000     NaNx     0/0      1.000
+read majfaults_per_op_3t                  0.0000        0.0000     NaNx     0/0      1.000
+read p99_us                               4.0150        4.5110   1.124x     2/3      1.000
+read read_bytes_per_op                   23.6503       25.6451   1.084x     2/3      1.000
+read read_bytes_per_op_2t                 0.0000        0.0000     NaNx     0/0      1.000
+read read_bytes_per_op_3t                 0.0000        0.0000     NaNx     0/0      1.000
+read read_us_per_io                    1612.7563     3347.4303   2.076x     2/3      1.000
+read reads_per_s                     888127.7082   835805.7128   0.941x     1/3      1.000
+read reads_per_s_2t                 4045411.2379  3653670.3087   0.903x     0/3      0.250
+read reads_per_s_3t                 5601451.0133  6037792.0256   1.078x     2/3      1.000
+read refaults_per_op                      0.0063        0.0065   1.035x     2/3      1.000
+read refaults_per_op_2t                   0.0000        0.0000     NaNx     1/1      1.000
+read refaults_per_op_3t                   0.0000        0.0000     NaNx     0/0      1.000
+scan bg_read_bytes_per_op                 0.0000        0.0000     NaNx     0/0      1.000
+scan bg_read_bytes_per_op_2t              0.0000        0.0000     NaNx     0/0      1.000
+scan bg_read_bytes_per_op_3t              0.0000        0.0000     NaNx     0/0      1.000
+scan entries_per_s                 26251255.5976 31190332.8932   1.188x     2/3      1.000
+scan entries_per_s_2t              70665455.0533 65556445.7287   0.928x     1/3      1.000
+scan entries_per_s_3t              105844385.1033 98240734.9475   0.928x     1/3      1.000
+scan majfaults_per_op                     0.0000        0.0000     NaNx     0/0      1.000
+scan majfaults_per_op_2t                  0.0000        0.0000     NaNx     0/0      1.000
+scan majfaults_per_op_3t                  0.0000        0.0000     NaNx     0/0      1.000
+scan read_bytes_per_op                    0.0000        0.0000     NaNx     0/0      1.000
+scan read_bytes_per_op_2t                 0.0000        0.0000     NaNx     0/0      1.000
+scan read_bytes_per_op_3t                 0.0000        0.0000     NaNx     0/0      1.000
+scan refaults_per_op                      0.0000        0.0000     NaNx     0/0      1.000
+scan refaults_per_op_2t                   0.0000        0.0000     NaNx     0/0      1.000
+scan refaults_per_op_3t                   0.0000        0.0000     NaNx     0/0      1.000
+scan-lag bg_read_bytes_per_op_lag0pct       40.5504       34.4064   0.848x     1/3      1.000
+scan-lag bg_read_bytes_per_op_lag100pct    12607.4880    15704.4736   1.246x     1/3      1.000
+scan-lag bg_read_bytes_per_op_lag10pct     4533.4528        0.0000   0.000x     1/2      1.000
+scan-lag bg_read_bytes_per_op_lag1pct        0.0000        0.0000     NaNx     0/1      1.000
+scan-lag entries_per_s_lag0pct      3278041.9335  3499680.7906   1.068x     2/3      1.000
+scan-lag entries_per_s_lag100pct    2291044.1079  2355767.5210   1.028x     1/3      1.000
+scan-lag entries_per_s_lag10pct     3614565.9373  3522924.3948   0.975x     2/3      1.000
+scan-lag entries_per_s_lag1pct      8635109.0963  8965231.2196   1.038x     2/3      1.000
+scan-lag majfaults_per_op_lag0pct         0.2124        0.2801   1.319x     2/3      1.000
+scan-lag majfaults_per_op_lag100pct        0.0269        0.0454   1.688x     2/3      1.000
+scan-lag majfaults_per_op_lag10pct        0.0124        0.0000   0.000x     1/2      1.000
+scan-lag majfaults_per_op_lag1pct         0.0000        0.0000     NaNx     0/0      1.000
+scan-lag read_bytes_per_op_lag0pct     3128.5248     3260.4160   1.042x     2/3      1.000
+scan-lag read_bytes_per_op_lag100pct      110.1824      185.9584   1.688x     2/3      1.000
+scan-lag read_bytes_per_op_lag10pct       50.7904        0.0000   0.000x     1/2      1.000
+scan-lag read_bytes_per_op_lag1pct        0.0000        0.0000     NaNx     0/0      1.000
+scan-lag read_us_per_io_lag0pct          42.5691       37.5361   0.882x     1/3      1.000
+scan-lag read_us_per_io_lag100pct      9427.3319     9230.3120   0.979x     1/3      1.000
+scan-lag read_us_per_io_lag10pct       3419.0476     6841.3462   2.001x     1/1      1.000
+scan-lag refaults_per_op_lag0pct          0.4755        0.3802   0.800x     1/3      1.000
+scan-lag refaults_per_op_lag100pct        3.1049        3.8795   1.249x     2/3      1.000
+scan-lag refaults_per_op_lag10pct         1.1192        0.0000   0.000x     1/2      1.000
+scan-lag refaults_per_op_lag1pct          0.0000        0.0000     NaNx     0/0      1.000
+scan-lag updates_per_s_lag100pct     350349.5041   338192.4290   0.965x     1/3      1.000
+scan-lag updates_per_s_lag10pct      826350.1558   746614.0406   0.904x     1/3      1.000
+scan-lag updates_per_s_lag1pct      1296399.2136   824557.7847   0.636x     0/3      0.250
+scan-lag weighted_ms_lag100pct        34078.6140    35101.8703   1.030x     2/3      1.000
+scan-lag weighted_ms_lag10pct          6852.2424     6932.5186   1.012x     1/3      1.000
+scan-lag weighted_ms_lag1pct           2393.2627     2385.8964   0.997x     1/3      1.000
+scan-lag weighted_ms_lagall           43468.6499    44463.4982   1.023x     2/3      1.000
+scan-mixed bg_read_bytes_per_op_2t        0.0000        0.0000     NaNx     0/0      1.000
+scan-mixed bg_read_bytes_per_op_3t        0.0000        0.0000     NaNx     0/0      1.000
+scan-mixed entries_per_s_2t        55674196.3710 52380356.0742   0.941x     1/3      1.000
+scan-mixed entries_per_s_3t        67997799.0454 73757970.5595   1.085x     2/3      1.000
+scan-mixed majfaults_per_op_2t            0.0000        0.0000     NaNx     0/0      1.000
+scan-mixed majfaults_per_op_3t            0.0000        0.0000     NaNx     0/0      1.000
+scan-mixed read_bytes_per_op_2t           0.0000        0.0000     NaNx     0/0      1.000
+scan-mixed read_bytes_per_op_3t           0.0000        0.0000     NaNx     0/0      1.000
+scan-mixed refaults_per_op_2t             0.0000        0.0000     NaNx     0/0      1.000
+scan-mixed refaults_per_op_3t             0.0000        0.0000     NaNx     0/0      1.000
+ycsb-A bg_read_bytes_per_op               0.0000        0.0000     NaNx     0/0      1.000
+ycsb-A majfaults_per_op                   0.0000        0.0000     NaNx     0/0      1.000
+ycsb-A ops_per_s                     528012.3582   579801.8402   1.098x     3/3      0.250
+ycsb-A read_bytes_per_op                  0.0000        0.0000     NaNx     0/0      1.000
+ycsb-A refaults_per_op                    0.0000        0.0000     NaNx     0/0      1.000
+ycsb-B bg_read_bytes_per_op               0.0000        0.0000     NaNx     0/0      1.000
+ycsb-B majfaults_per_op                   0.0000        0.0000     NaNx     0/0      1.000
+ycsb-B ops_per_s                    1691367.9639  1474575.9839   0.872x     1/3      1.000
+ycsb-B read_bytes_per_op                  0.0246        0.0246   1.000x     0/0      1.000
+ycsb-B read_us_per_io                     0.0000        0.0000     NaNx     0/1      1.000
+ycsb-B refaults_per_op                    0.0000        0.0000     NaNx     0/0      1.000
+ycsb-C bg_read_bytes_per_op               0.0000        0.0000     NaNx     0/0      1.000
+ycsb-C majfaults_per_op                   0.0000        0.0000     NaNx     0/0      1.000
+ycsb-C ops_per_s                    4451332.0064  4010084.1223   0.901x     2/3      1.000
+ycsb-C read_bytes_per_op                  0.0000        0.0000     NaNx     0/0      1.000
+ycsb-C refaults_per_op                    0.0000        0.0000     NaNx     0/0      1.000
+ycsb-D bg_read_bytes_per_op               0.0000        0.0000     NaNx     0/0      1.000
+ycsb-D majfaults_per_op                   0.0000        0.0000     NaNx     0/0      1.000
+ycsb-D ops_per_s                    1730041.3453  1282003.7099   0.741x     1/3      1.000
+ycsb-D read_bytes_per_op                  0.0000        0.0000     NaNx     0/0      1.000
+ycsb-D refaults_per_op                    0.0000        0.0000     NaNx     0/0      1.000
+ycsb-E bg_read_bytes_per_op               0.0000        0.0000     NaNx     0/0      1.000
+ycsb-E majfaults_per_op                   0.0000        0.0000     NaNx     0/0      1.000
+ycsb-E ops_per_s                     590858.9298   529525.3673   0.896x     1/3      1.000
+ycsb-E read_bytes_per_op                  0.0000        0.0000     NaNx     0/0      1.000
+ycsb-E refaults_per_op                    0.0000        0.0000     NaNx     0/0      1.000
+ycsb-F bg_read_bytes_per_op               0.0000        0.0000     NaNx     0/0      1.000
+ycsb-F majfaults_per_op                   0.0000        0.0000     NaNx     0/0      1.000
+ycsb-F ops_per_s                     483989.2884   463852.2432   0.958x     1/3      1.000
+ycsb-F read_bytes_per_op                  0.0000        0.0000     NaNx     0/0      1.000
+ycsb-F read_us_per_io                  1000.0000     1000.0000   1.000x     0/0      1.000
+ycsb-F refaults_per_op                    0.0000        0.0000     NaNx     0/0      1.000
+ycsbs-A bg_read_bytes_per_op              0.0000        0.0000     NaNx     0/0      1.000
+ycsbs-A majfaults_per_op                  0.0000        0.0000     NaNx     0/0      1.000
+ycsbs-A ops_per_s                    539338.9267   550331.9054   1.020x     1/3      1.000
+ycsbs-A read_bytes_per_op                 0.0000        0.0000     NaNx     0/0      1.000
+ycsbs-A refaults_per_op                   0.0000        0.0000     NaNx     0/0      1.000
+ycsbs-B bg_read_bytes_per_op              0.0000        0.0000     NaNx     0/0      1.000
+ycsbs-B majfaults_per_op                  0.0000        0.0000     NaNx     0/0      1.000
+ycsbs-B ops_per_s                   1589291.3913  1464373.0308   0.921x     0/3      0.250
+ycsbs-B read_bytes_per_op                 0.0000        0.0000     NaNx     0/0      1.000
+ycsbs-B refaults_per_op                   0.0000        0.0000     NaNx     0/0      1.000
+ycsbs-C bg_read_bytes_per_op              0.0000        0.0000     NaNx     0/0      1.000
+ycsbs-C majfaults_per_op                  0.0000        0.0000     NaNx     0/0      1.000
+ycsbs-C ops_per_s                   2872578.5203  2021977.1656   0.704x     0/3      0.250
+ycsbs-C read_bytes_per_op                 0.0000        0.0000     NaNx     0/0      1.000
+ycsbs-C refaults_per_op                   0.0000        0.0000     NaNx     0/0      1.000
+ycsbs-D bg_read_bytes_per_op              0.0000        0.0000     NaNx     0/0      1.000
+ycsbs-D majfaults_per_op                  0.0000        0.0000     NaNx     0/0      1.000
+ycsbs-D ops_per_s                   1828427.2468  1743144.2301   0.953x     2/3      1.000
+ycsbs-D read_bytes_per_op                 0.0000        0.0000     NaNx     0/0      1.000
+ycsbs-D refaults_per_op                   0.0000        0.0000     NaNx     0/0      1.000
+ycsbs-E bg_read_bytes_per_op              0.0000        0.0000     NaNx     0/0      1.000
+ycsbs-E majfaults_per_op                  0.0000        0.0000     NaNx     0/0      1.000
+ycsbs-E ops_per_s                    336349.0796   309871.0822   0.921x     1/3      1.000
+ycsbs-E read_bytes_per_op                 0.0000        0.0000     NaNx     0/0      1.000
+ycsbs-E refaults_per_op                   0.0000        0.0000     NaNx     0/0      1.000
+ycsbs-F bg_read_bytes_per_op              0.0000        0.0000     NaNx     0/0      1.000
+ycsbs-F majfaults_per_op                  0.0000        0.0000     NaNx     0/0      1.000
+ycsbs-F ops_per_s                    453118.0995   496403.5294   1.096x     2/3      1.000
+ycsbs-F read_bytes_per_op                 0.0000        0.0000     NaNx     0/0      1.000
+ycsbs-F read_us_per_io                 1000.0000     1000.0000   1.000x     0/0      1.000
+ycsbs-F refaults_per_op                   0.0000        0.0000     NaNx     0/1      1.000
+
+570 quantities: 0 marked *, where a coin marks about 28.5; 0 marked **, which holds for the table as a whole (Holm)
+
+bound-start group_bytes by rep (A first on even reps):
+  rep   1       1310720.00      1310720.00    1.000x
+  rep   2       1310720.00      1310720.00    1.000x
+  rep   3       1310720.00      1310720.00    1.000x
+
+bound-start process_bytes by rep (A first on even reps):
+  rep   1      13389824.00     13484032.00    1.007x
+  rep   2      13406208.00     13221888.00    0.986x
+  rep   3      13418496.00     13307904.00    0.992x
+
+bound-start room_above_bytes by rep (A first on even reps):
+  rep   1   13905625088.00  13910568960.00    1.000x
+  rep   2   13904379904.00  13902778368.00    1.000x
+  rep   3   13901545472.00  13901922304.00    1.000x
+
+count ahead_built by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count ahead_installed by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count ahead_skip_cold by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count ahead_skip_held by rep (A first on even reps):
+  rep   1         52748.00        52748.00    1.000x
+  rep   2         52748.00        52748.00    1.000x
+  rep   3         52748.00        52748.00    1.000x
+
+count ahead_skip_overlay by rep (A first on even reps):
+  rep   1        103517.00       103517.00    1.000x
+  rep   2        103517.00       103517.00    1.000x
+  rep   3        103517.00       103517.00    1.000x
+
+count ahead_starts by rep (A first on even reps):
+  rep   1             1.00            1.00    1.000x
+  rep   2             1.00            1.00    1.000x
+  rep   3             1.00            1.00    1.000x
+
+count ahead_stops by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count blk_by_engine by rep (A first on even reps):
+  rep   1        142682.00       142682.00    1.000x
+  rep   2        142682.00       142682.00    1.000x
+  rep   3        142682.00       142682.00    1.000x
+
+count blk_by_reader by rep (A first on even reps):
+  rep   1             5.00            5.00    1.000x
+  rep   2             5.00            5.00    1.000x
+  rep   3             5.00            5.00    1.000x
+
+count blk_by_upkeep by rep (A first on even reps):
+  rep   1         81966.00        81966.00    1.000x
+  rep   2         81966.00        81966.00    1.000x
+  rep   3         81966.00        81966.00    1.000x
+
+count block_willneeds by rep (A first on even reps):
+  rep   1          1884.00         1555.00    0.825x
+  rep   2          1491.00         1964.00    1.317x
+  rep   3          2848.00          958.00    0.336x
+
+count bounds_by_head by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count bounds_head_asks by rep (A first on even reps):
+  rep   1             1.00            1.00    1.000x
+  rep   2             1.00           95.00   95.000x
+  rep   3             1.00            1.00    1.000x
+
+count bounds_head_submitted by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00           30.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count bounds_records by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count builds_clean by rep (A first on even reps):
+  rep   1         60716.00        60716.00    1.000x
+  rep   2         60716.00        60716.00    1.000x
+  rep   3         60716.00        60716.00    1.000x
+
+count builds_copy by rep (A first on even reps):
+  rep   1           656.00          656.00    1.000x
+  rep   2           656.00          656.00    1.000x
+  rep   3           656.00          656.00    1.000x
+
+count builds_sparse by rep (A first on even reps):
+  rep   1         81307.00        81307.00    1.000x
+  rep   2         81307.00        81307.00    1.000x
+  rep   3         81307.00        81307.00    1.000x
+
+count builds_wide by rep (A first on even reps):
+  rep   1             3.00            3.00    1.000x
+  rep   2             3.00            3.00    1.000x
+  rep   3             3.00            3.00    1.000x
+
+count cache_bindings by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count cache_bytes_at_end by rep (A first on even reps):
+  rep   1      35171380.00     35169022.00    1.000x
+  rep   2      35170516.00     35167750.00    1.000x
+  rep   3      35168356.00     35167726.00    1.000x
+
+count cache_copies_grants by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count cache_copies_revokes by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count cache_growths by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count canon_hit by rep (A first on even reps):
+  rep   1       5000000.00      5000000.00    1.000x
+  rep   2       5000000.00      5000000.00    1.000x
+  rep   3       5000000.00      5000000.00    1.000x
+
+count canon_tried by rep (A first on even reps):
+  rep   1      10000000.00     10000000.00    1.000x
+  rep   2      10000000.00     10000000.00    1.000x
+  rep   3      10000000.00     10000000.00    1.000x
+
+count cipher_adopted by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count cipher_asked_together by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count cipher_breaths by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count cipher_budget_at_end by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count cipher_dropped_bytes by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count cipher_dropped_units by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count cipher_evicted_units by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count cipher_evictor_longest_wait_us by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count cipher_evictor_passes by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count cipher_evictor_waited_us by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count cipher_fills by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count cipher_gave_way by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count cipher_held_at_end by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count cipher_left by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count cipher_peak by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count cipher_persisted_bytes by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count cipher_rescues by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count cipher_room_readings by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count cipher_spared_at_end by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count cipher_waits by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count convert_build_us by rep (A first on even reps):
+  rep   1          7037.00         6559.00    0.932x
+  rep   2          7557.00         9333.00    1.235x
+  rep   3          6177.00         7887.00    1.277x
+
+count convert_total_us by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count copies_packed by rep (A first on even reps):
+  rep   1           656.00          656.00    1.000x
+  rep   2           656.00          656.00    1.000x
+  rep   3           656.00          656.00    1.000x
+
+count copies_unpacked by rep (A first on even reps):
+  rep   1             1.00            1.00    1.000x
+  rep   2             1.00            1.00    1.000x
+  rep   3             1.00            1.00    1.000x
+
+count cut_asks by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count cut_record_reads by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count deltas_recut by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count dir_asks by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count dir_prefetches by rep (A first on even reps):
+  rep   1          1884.00         1555.00    0.825x
+  rep   2          1492.00         1964.00    1.316x
+  rep   3          2848.00          958.00    0.336x
+
+count dir_willneeds by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count drains_beside by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count drains_early by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count fill_cuts by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count fill_deferred by rep (A first on even reps):
+  rep   1          3207.00         3216.00    1.003x
+  rep   2          3251.00         3278.00    1.008x
+  rep   3          3150.00         3207.00    1.018x
+
+count fill_dense by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count fill_fresh by rep (A first on even reps):
+  rep   1           640.00          576.00    0.900x
+  rep   2           742.00          695.00    0.937x
+  rep   3           639.00          886.00    1.387x
+
+count fill_from_form by rep (A first on even reps):
+  rep   1           653.00          653.00    1.000x
+  rep   2           653.00          653.00    1.000x
+  rep   3           653.00          653.00    1.000x
+
+count fill_owed_due by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count fill_passes by rep (A first on even reps):
+  rep   1          3553.00         3552.00    1.000x
+  rep   2          3588.00         3548.00    0.989x
+  rep   3          3525.00         3540.00    1.004x
+
+count fill_walked by rep (A first on even reps):
+  rep   1      54308035.00     61121086.00    1.125x
+  rep   2      59831012.00     56081817.00    0.937x
+  rep   3      59894386.00     48212562.00    0.805x
+
+count form_bytes_at_end by rep (A first on even reps):
+  rep   1      14167672.00     14167360.00    1.000x
+  rep   2      14167240.00     14166922.00    1.000x
+  rep   3      14167384.00     14166754.00    1.000x
+
+count form_heads_ahead by rep (A first on even reps):
+  rep   1         93020.00        95310.00    1.025x
+  rep   2         94135.00        95693.00    1.017x
+  rep   3         98019.00        95545.00    0.975x
+
+count form_takes by rep (A first on even reps):
+  rep   1       8046579.00      8046579.00    1.000x
+  rep   2       8046579.00      8046579.00    1.000x
+  rep   3       8046579.00      8046579.00    1.000x
+
+count forms_cloned by rep (A first on even reps):
+  rep   1         17524.00        17524.00    1.000x
+  rep   2         17524.00        17524.00    1.000x
+  rep   3         17524.00        17524.00    1.000x
+
+count forms_held_at_end by rep (A first on even reps):
+  rep   1         63876.00        63876.00    1.000x
+  rep   2         63876.00        63876.00    1.000x
+  rep   3         63876.00        63876.00    1.000x
+
+count forms_off_entries by rep (A first on even reps):
+  rep   1             2.00            2.00    1.000x
+  rep   2             2.00            2.00    1.000x
+  rep   3             2.00            2.00    1.000x
+
+count forms_off_exits by rep (A first on even reps):
+  rep   1             1.00            1.00    1.000x
+  rep   2             1.00            1.00    1.000x
+  rep   3             1.00            1.00    1.000x
+
+count forms_off_scans by rep (A first on even reps):
+  rep   1         47076.00        47407.00    1.007x
+  rep   2         47468.00        46993.00    0.990x
+  rep   3         46114.00        48001.00    1.041x
+
+count forms_off_stale by rep (A first on even reps):
+  rep   1             1.00            1.00    1.000x
+  rep   2             1.00            1.00    1.000x
+  rep   3             1.00            1.00    1.000x
+
+count forms_rebased by rep (A first on even reps):
+  rep   1            72.00           72.00    1.000x
+  rep   2            72.00           90.00    1.250x
+  rep   3            72.00           72.00    1.000x
+
+count forms_recut by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count forms_trim_looks by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count forms_trim_us by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count forms_trims by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count freeze_ms by rep (A first on even reps):
+  rep   1            18.26           24.61    1.348x
+  rep   2            17.35           17.59    1.014x
+  rep   3            18.76           18.08    0.964x
+
+count frozen_ahead0 by rep (A first on even reps):
+  rep   1            75.00           76.00    1.013x
+  rep   2            74.00           75.00    1.014x
+  rep   3            76.00           76.00    1.000x
+
+count frozen_ahead1 by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count frozen_ahead2 by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count frozen_byte_wait_ms by rep (A first on even reps):
+  rep   1             0.00          345.35      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00          243.80      NaNx
+
+count frozen_byte_waits by rep (A first on even reps):
+  rep   1             0.00            1.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            1.00      NaNx
+
+count frozen_sorts by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count head_asks by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count head_submitted by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count heads_beside_copies by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count heads_disowned by rep (A first on even reps):
+  rep   1             3.00            0.00    0.000x
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count heads_owned by rep (A first on even reps):
+  rep   1             3.00            0.00    0.000x
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count heads_owned_mb by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count heads_past_fill by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count install_gen_drop by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count install_slot_skip by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count join_wait_ms by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count keyseqs_kept by rep (A first on even reps):
+  rep   1            72.00           72.00    1.000x
+  rep   2            72.00           90.00    1.250x
+  rep   3            72.00           72.00    1.000x
+
+count land_bound_walks by rep (A first on even reps):
+  rep   1           176.00          170.00    0.966x
+  rep   2           155.00           95.00    0.613x
+  rep   3           144.00          164.00    1.139x
+
+count land_bounds_left by rep (A first on even reps):
+  rep   1             3.00            3.00    1.000x
+  rep   2             3.00            3.00    1.000x
+  rep   3             3.00            3.00    1.000x
+
+count lazy_cuts_filed by rep (A first on even reps):
+  rep   1        114936.00       114945.00    1.000x
+  rep   2        114936.00       114949.00    1.000x
+  rep   3        114944.00       114955.00    1.000x
+
+count lazy_cuts_resolved by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count maint_cpu_us by rep (A first on even reps):
+  rep   1       4424557.00      4910071.00    1.110x
+  rep   2       4617261.00      4649855.00    1.007x
+  rep   3       4461930.00      4385909.00    0.983x
+
+count merge_ahead_asks by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count merge_ahead_mb by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count merge_head_inputs by rep (A first on even reps):
+  rep   1           708.00          704.00    0.994x
+  rep   2           689.00          844.00    1.225x
+  rep   3           668.00          688.00    1.030x
+
+count merge_plans by rep (A first on even reps):
+  rep   1           344.00          342.00    0.994x
+  rep   2           328.00          359.00    1.095x
+  rep   3           331.00          344.00    1.039x
+
+count merge_record_inputs by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count merge_syncs by rep (A first on even reps):
+  rep   1           705.00          663.00    0.940x
+  rep   2           659.00          789.00    1.197x
+  rep   3           651.00          659.00    1.012x
+
+count merges_beside by rep (A first on even reps):
+  rep   1            64.00           65.00    1.016x
+  rep   2            64.00           92.00    1.438x
+  rep   3            65.00           65.00    1.000x
+
+count merges_landed by rep (A first on even reps):
+  rep   1            97.00          101.00    1.041x
+  rep   2            96.00          130.00    1.354x
+  rep   3            99.00           99.00    1.000x
+
+count merges_quiet by rep (A first on even reps):
+  rep   1            48.00           39.00    0.812x
+  rep   2            42.00           61.00    1.452x
+  rep   3            44.00           49.00    1.114x
+
+count one_end_at_end by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count one_free_at_end by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count one_grown by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count one_growths by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count one_moves by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count one_reused by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count one_syncs by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count ord_point_declined by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count ord_point_declined_threads by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count ord_point_reads by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count ord_point_reads_threads by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count partitions by rep (A first on even reps):
+  rep   1            53.00           53.00    1.000x
+  rep   2            53.00           59.00    1.113x
+  rep   3            53.00           53.00    1.000x
+
+count pass_fillbuild_us by rep (A first on even reps):
+  rep   1           650.00          571.00    0.878x
+  rep   2           701.00          797.00    1.137x
+  rep   3           688.00         1011.00    1.469x
+
+count pass_fillwalk_us by rep (A first on even reps):
+  rep   1        972532.00      1056792.00    1.087x
+  rep   2       1003876.00       971126.00    0.967x
+  rep   3        979491.00       913452.00    0.933x
+
+count pass_settle_us by rep (A first on even reps):
+  rep   1        394457.00       380256.00    0.964x
+  rep   2        409126.00       405363.00    0.991x
+  rep   3        407412.00       427072.00    1.048x
+
+count pass_snap_us by rep (A first on even reps):
+  rep   1        162063.00       158739.00    0.979x
+  rep   2        160378.00       160832.00    1.003x
+  rep   3        151960.00       175395.00    1.154x
+
+count patch_asks by rep (A first on even reps):
+  rep   1         79096.00        79824.00    1.009x
+  rep   2         79686.00        79464.00    0.997x
+  rep   3         80231.00        79744.00    0.994x
+
+count patch_at_rank by rep (A first on even reps):
+  rep   1           317.00          317.00    1.000x
+  rep   2           317.00          317.00    1.000x
+  rep   3           317.00          317.00    1.000x
+
+count patch_search by rep (A first on even reps):
+  rep   1           200.00          200.00    1.000x
+  rep   2           200.00          200.00    1.000x
+  rep   3           200.00          200.00    1.000x
+
+count piece_willneeds by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count pieces by rep (A first on even reps):
+  rep   1            40.00           36.00    0.900x
+  rep   2            39.00           43.00    1.103x
+  rep   3            39.00           39.00    1.000x
+
+count pieces_aligned by rep (A first on even reps):
+  rep   1             2.00            2.00    1.000x
+  rep   2             2.00            2.00    1.000x
+  rep   3             2.00            2.00    1.000x
+
+count pin_barriers by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count pool_bytes by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count pool_gives by rep (A first on even reps):
+  rep   1           770.00          806.00    1.047x
+  rep   2           777.00          737.00    0.949x
+  rep   3           790.00          806.00    1.020x
+
+count pool_takes by rep (A first on even reps):
+  rep   1           745.00          777.00    1.043x
+  rep   2           750.00          708.00    0.944x
+  rep   3           766.00          775.00    1.012x
+
+count publish_ms by rep (A first on even reps):
+  rep   1            43.27           36.24    0.838x
+  rep   2            33.73           34.01    1.008x
+  rep   3            43.80           34.95    0.798x
+
+count publishes by rep (A first on even reps):
+  rep   1           180.00          185.00    1.028x
+  rep   2           178.00          213.00    1.197x
+  rep   3           183.00          183.00    1.000x
+
+count rd_blockpath by rep (A first on even reps):
+  rep   1      10000000.00     10000000.00    1.000x
+  rep   2      10000000.00     10000000.00    1.000x
+  rep   3      10000000.00     10000000.00    1.000x
+
+count rd_scans by rep (A first on even reps):
+  rep   1      10000000.00     10000000.00    1.000x
+  rep   2      10000000.00     10000000.00    1.000x
+  rep   3      10000000.00     10000000.00    1.000x
+
+count reads_layers by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count reads_live_ended by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count reads_lone by rep (A first on even reps):
+  rep   1          1493.00         2144.00    1.436x
+  rep   2          1979.00         3204.00    1.619x
+  rep   3          1742.00         1405.00    0.807x
+
+count reads_placed by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count recopies by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count scan_ahead_us by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count scan_install_us by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count scan_settle_us by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count scan_snap_us by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count scan_sync_us by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count scan_take_us by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count seal_laid by rep (A first on even reps):
+  rep   1            17.00           14.00    0.824x
+  rep   2            16.00           30.00    1.875x
+  rep   3            13.00           14.00    1.077x
+
+count seal_snap_ms by rep (A first on even reps):
+  rep   1           492.47          504.35    1.024x
+  rep   2           488.07          515.29    1.056x
+  rep   3           454.86          482.06    1.060x
+
+count seal_sort_ms by rep (A first on even reps):
+  rep   1          1644.50         1798.30    1.094x
+  rep   2          1689.06         1638.39    0.970x
+  rep   3          1764.72         1837.12    1.041x
+
+count seal_sorts by rep (A first on even reps):
+  rep   1            46.00           47.00    1.022x
+  rep   2            45.00           46.00    1.022x
+  rep   3            47.00           47.00    1.000x
+
+count seal_table_copies by rep (A first on even reps):
+  rep   1             4.00            4.00    1.000x
+  rep   2             4.00            4.00    1.000x
+  rep   3             4.00            4.00    1.000x
+
+count seals by rep (A first on even reps):
+  rep   1            75.00           76.00    1.013x
+  rep   2            74.00           75.00    1.014x
+  rep   3            76.00           76.00    1.000x
+
+count seals_idle by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count seeks_planned by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count segments by rep (A first on even reps):
+  rep   1            93.00           89.00    0.957x
+  rep   2            92.00          102.00    1.109x
+  rep   3            92.00           92.00    1.000x
+
+count settle_apply_abandons by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count settle_blocks by rep (A first on even reps):
+  rep   1        272298.00       272311.00    1.000x
+  rep   2        272645.00       271749.00    0.997x
+  rep   3        272133.00       272090.00    1.000x
+
+count settle_built by rep (A first on even reps):
+  rep   1         80673.00        80737.00    1.001x
+  rep   2         80571.00        80618.00    1.001x
+  rep   3         80674.00        80427.00    0.997x
+
+count settle_converted by rep (A first on even reps):
+  rep   1           653.00          653.00    1.000x
+  rep   2           653.00          653.00    1.000x
+  rep   3           653.00          653.00    1.000x
+
+count settle_far by rep (A first on even reps):
+  rep   1          8413.00         8515.00    1.012x
+  rep   2          8388.00         8575.00    1.022x
+  rep   3          8484.00         8476.00    0.999x
+
+count settle_keys by rep (A first on even reps):
+  rep   1        346897.00       346953.00    1.000x
+  rep   2        347278.00       346440.00    0.998x
+  rep   3        346822.00       346750.00    1.000x
+
+count settle_noroom by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count settle_notable by rep (A first on even reps):
+  rep   1           638.00          575.00    0.901x
+  rep   2           740.00          695.00    0.939x
+  rep   3           638.00          890.00    1.395x
+
+count settle_notdue by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count settle_off by rep (A first on even reps):
+  rep   1          9970.00         9960.00    0.999x
+  rep   2          9984.00         9960.00    0.998x
+  rep   3          9985.00         9985.00    1.000x
+
+count settle_placed by rep (A first on even reps):
+  rep   1         81689.00        82449.00    1.009x
+  rep   2         82317.00        82063.00    0.997x
+  rep   3         82856.00        82359.00    0.994x
+
+count settle_runs by rep (A first on even reps):
+  rep   1          3556.00         3555.00    1.000x
+  rep   2          3592.00         3550.00    0.988x
+  rep   3          3531.00         3545.00    1.004x
+
+count settle_shed by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count settle_sheds_declined by rep (A first on even reps):
+  rep   1             2.00            0.00    0.000x
+  rep   2             1.00            1.00    1.000x
+  rep   3             0.00            1.00      NaNx
+
+count share_closed by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count share_installs by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count share_leaves by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count share_populated by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count share_settled by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count sheds by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count snap_switches by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count snapshot_builds by rep (A first on even reps):
+  rep   1             4.00            4.00    1.000x
+  rep   2             4.00            4.00    1.000x
+  rep   3             4.00            4.00    1.000x
+
+count snapshot_extends by rep (A first on even reps):
+  rep   1            10.00           10.00    1.000x
+  rep   2            10.00           10.00    1.000x
+  rep   3            10.00           10.00    1.000x
+
+count snapshot_refreshes by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count snapshots_stood by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count start_at_rank by rep (A first on even reps):
+  rep   1        103945.00       103945.00    1.000x
+  rep   2        103945.00       103945.00    1.000x
+  rep   3        103945.00       103945.00    1.000x
+
+count start_search by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count sweep_shortcuts by rep (A first on even reps):
+  rep   1           816.00          803.00    0.984x
+  rep   2          1127.00         1033.00    0.917x
+  rep   3           989.00          913.00    0.923x
+
+count table_drops by rep (A first on even reps):
+  rep   1            48.00           48.00    1.000x
+  rep   2            48.00           48.00    1.000x
+  rep   3            48.00           48.00    1.000x
+
+count table_lines_ahead by rep (A first on even reps):
+  rep   1        129942.00       132889.00    1.023x
+  rep   2        131033.00       133423.00    1.018x
+  rep   3        134751.00       132840.00    0.986x
+
+count unsealed_keys by rep (A first on even reps):
+  rep   1        610002.00       610002.00    1.000x
+  rep   2        610002.00       610002.00    1.000x
+  rep   3        610002.00       610002.00    1.000x
+
+count upkeep_abandons by rep (A first on even reps):
+  rep   1             1.00            1.00    1.000x
+  rep   2             1.00            1.00    1.000x
+  rep   3             1.00            1.00    1.000x
+
+count upkeep_abandons_pinned by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count upkeep_cpu_us by rep (A first on even reps):
+  rep   1       1611628.00      1679923.00    1.042x
+  rep   2       1664859.00      1613292.00    0.969x
+  rep   3       1615392.00      1602670.00    0.992x
+
+count upkeep_hold_us by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count upkeep_holds by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count upkeep_ms by rep (A first on even reps):
+  rep   1          1684.73         1711.24    1.016x
+  rep   2          1683.63         1642.70    0.976x
+  rep   3          1661.47         1627.91    0.980x
+
+count upkeep_partial by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count upkeep_passes by rep (A first on even reps):
+  rep   1         23527.00        23527.00    1.000x
+  rep   2         23589.00        23542.00    0.998x
+  rep   3         23557.00        23564.00    1.000x
+
+count upkeep_skipped by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count upkeep_wait_us by rep (A first on even reps):
+  rep   1          1656.00         1218.00    0.736x
+  rep   2           681.00          746.00    1.095x
+  rep   3          1231.00         1043.00    0.847x
+
+count wal_ahead_wait_us by rep (A first on even reps):
+  rep   1         27428.73        32240.41    1.175x
+  rep   2         29301.19        27307.09    0.932x
+  rep   3         29382.97        27940.81    0.951x
+
+count wal_ahead_writes by rep (A first on even reps):
+  rep   1            60.00           60.00    1.000x
+  rep   2            60.00           60.00    1.000x
+  rep   3            60.00           60.00    1.000x
+
+count wal_dropped by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count wal_held by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count wal_pages by rep (A first on even reps):
+  rep   1        755807.00       755807.00    1.000x
+  rep   2        755807.00       755807.00    1.000x
+  rep   3        755807.00       755807.00    1.000x
+
+count wal_rotations by rep (A first on even reps):
+  rep   1            91.00           91.00    1.000x
+  rep   2            91.00           91.00    1.000x
+  rep   3            91.00           91.00    1.000x
+
+count wal_spilled by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count wal_spills by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count walk_copy by rep (A first on even reps):
+  rep   1        162070.00       162070.00    1.000x
+  rep   2        162070.00       162070.00    1.000x
+  rep   3        162070.00       162070.00    1.000x
+
+count walk_other by rep (A first on even reps):
+  rep   1        112667.00       112667.00    1.000x
+  rep   2        112667.00       112667.00    1.000x
+  rep   3        112667.00       112667.00    1.000x
+
+count walk_sparse by rep (A first on even reps):
+  rep   1        233567.00       233567.00    1.000x
+  rep   2        233567.00       233567.00    1.000x
+  rep   3        233567.00       233567.00    1.000x
+
+count wide_walks by rep (A first on even reps):
+  rep   1           367.00          367.00    1.000x
+  rep   2           367.00          367.00    1.000x
+  rep   3           367.00          367.00    1.000x
+
+count willneed_asks by rep (A first on even reps):
+  rep   1          1355.00         1271.00    0.938x
+  rep   2          1211.00         1368.00    1.130x
+  rep   3          2134.00          702.00    0.329x
+
+count zpage_ahead_cold by rep (A first on even reps):
+  rep   1             1.00            1.00    1.000x
+  rep   2             1.00            2.00    2.000x
+  rep   3             1.00            1.00    1.000x
+
+count zpage_ahead_paired by rep (A first on even reps):
+  rep   1            17.00           18.00    1.059x
+  rep   2            18.00           16.00    0.889x
+  rep   3            19.00           17.00    0.895x
+
+count zpage_ahead_recoded by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_ask_join_ms by rep (A first on even reps):
+  rep   1            11.00          457.00   41.545x
+  rep   2           486.00          313.00    0.644x
+  rep   3             8.00           12.00    1.500x
+
+count zpage_ask_join_reasks by rep (A first on even reps):
+  rep   1             0.00            1.00      NaNx
+  rep   2             1.00            1.00    1.000x
+  rep   3             0.00            0.00      NaNx
+
+count zpage_ask_joins by rep (A first on even reps):
+  rep   1             1.00            1.00    1.000x
+  rep   2             1.00            1.00    1.000x
+  rep   3             1.00            1.00    1.000x
+
+count zpage_attached by rep (A first on even reps):
+  rep   1           128.00          125.00    0.977x
+  rep   2           125.00          149.00    1.192x
+  rep   3           125.00          125.00    1.000x
+
+count zpage_auto by rep (A first on even reps):
+  rep   1             2.00            2.00    1.000x
+  rep   2             2.00            2.00    1.000x
+  rep   3             2.00            2.00    1.000x
+
+count zpage_auto_inert by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_bad_pages_at_end by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_build_ahead_bytes by rep (A first on even reps):
+  rep   1    7245190604.00   7048780680.00    0.973x
+  rep   2    7263792464.00   7969018780.00    1.097x
+  rep   3    7026655236.00   7113719604.00    1.012x
+
+count zpage_build_bytes by rep (A first on even reps):
+  rep   1    4783452160.00   4877275136.00    1.020x
+  rep   2    5013348352.00   5242933248.00    1.046x
+  rep   3    4644892672.00   4700692480.00    1.012x
+
+count zpage_build_cancelled by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             1.00            0.00    0.000x
+
+count zpage_build_cpu_ms by rep (A first on even reps):
+  rep   1         23050.68        20706.96    0.898x
+  rep   2         20636.76        25936.49    1.257x
+  rep   3         21989.80        22812.93    1.037x
+
+count zpage_build_failed by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_build_io_class by rep (A first on even reps):
+  rep   1             6.00            6.00    1.000x
+  rep   2             6.00            6.00    1.000x
+  rep   3             6.00            6.00    1.000x
+
+count zpage_build_majflt by rep (A first on even reps):
+  rep   1            61.00          112.00    1.836x
+  rep   2           114.00           79.00    0.693x
+  rep   3            58.00           69.00    1.190x
+
+count zpage_build_nopage by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_build_orphaned by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_build_pages by rep (A first on even reps):
+  rep   1       1146417.00      1174113.00    1.024x
+  rep   2       1206583.00      1255987.00    1.041x
+  rep   3       1113354.00      1126670.00    1.012x
+
+count zpage_build_retries by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_build_starts by rep (A first on even reps):
+  rep   1            38.00           41.00    1.079x
+  rep   2            39.00           35.00    0.897x
+  rep   3            41.00           38.00    0.927x
+
+count zpage_build_stored by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_build_wall_ms by rep (A first on even reps):
+  rep   1         29501.10        28334.79    0.960x
+  rep   2         27404.72        33339.04    1.217x
+  rep   3         28407.17        29256.89    1.030x
+
+count zpage_builds by rep (A first on even reps):
+  rep   1           152.00          146.00    0.961x
+  rep   2           151.00          193.00    1.278x
+  rep   3           145.00          147.00    1.014x
+
+count zpage_builds_raw_tails by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_buy_crosses by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_census_commit_windows by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_census_mixed by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_census_moved by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_census_read_faults by rep (A first on even reps):
+  rep   1            55.00         2686.00   48.836x
+  rep   2          2275.00         1490.00    0.655x
+  rep   3          1628.00         2022.00    1.242x
+
+count zpage_census_reads by rep (A first on even reps):
+  rep   1       4574586.00      4605194.00    1.007x
+  rep   2       4222954.00      4381355.00    1.038x
+  rep   3       4414453.00      4500689.00    1.020x
+
+count zpage_census_scan_faults by rep (A first on even reps):
+  rep   1          1298.00         2257.00    1.739x
+  rep   2          2199.00         2366.00    1.076x
+  rep   3          1698.00          650.00    0.383x
+
+count zpage_census_scans by rep (A first on even reps):
+  rep   1       9842557.00      9850393.00    1.001x
+  rep   2       9774522.00      9849098.00    1.008x
+  rep   3       9873172.00      9873437.00    1.000x
+
+count zpage_census_t_f_ns by rep (A first on even reps):
+  rep   1       8001708.00       259444.00    0.032x
+  rep   2        198391.00       261254.00    1.317x
+  rep   3        336427.00       366540.00    1.090x
+
+count zpage_census_t_hit_ns by rep (A first on even reps):
+  rep   1         27894.00        34267.00    1.228x
+  rep   2         32673.00        18847.00    0.577x
+  rep   3         38521.00        36936.00    0.959x
+
+count zpage_census_t_hit_scan_ns by rep (A first on even reps):
+  rep   1         38212.00        60622.00    1.586x
+  rep   2         54943.00        44653.00    0.813x
+  rep   3         31270.00        58794.00    1.880x
+
+count zpage_census_t_z_ns by rep (A first on even reps):
+  rep   1           417.00          337.00    0.808x
+  rep   2           336.00          332.00    0.988x
+  rep   3           401.00          344.00    0.858x
+
+count zpage_census_t_z_scan_ns by rep (A first on even reps):
+  rep   1          2400.00         2335.00    0.973x
+  rep   2          2125.00         2113.00    0.994x
+  rep   3          2181.00         2184.00    1.001x
+
+count zpage_census_windows by rep (A first on even reps):
+  rep   1           364.00          385.00    1.058x
+  rep   2           349.00          375.00    1.074x
+  rep   3           406.00          366.00    0.901x
+
+count zpage_coding_picks_block by rep (A first on even reps):
+  rep   1             2.00            2.00    1.000x
+  rep   2             2.00            9.00    4.500x
+  rep   3             2.00            2.00    1.000x
+
+count zpage_coding_picks_raw by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_coding_repicks by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_coding_unread by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            8.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_counts by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_cross_raw_asks by rep (A first on even reps):
+  rep   1             5.00            3.00    0.600x
+  rep   2             3.00            6.00    2.000x
+  rep   3             2.00            3.00    1.500x
+
+count zpage_cursor_steps by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_damaged_at_end by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_declined_block_backed by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_declined_damage by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_declined_incompressible by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_declined_oversize by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_declined_small by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_declined_small_bytes by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_declined_unplaceable by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_decodes by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_dropped_ask_mb by rep (A first on even reps):
+  rep   1           121.00          121.00    1.000x
+  rep   2           121.00          121.00    1.000x
+  rep   3           121.00          121.00    1.000x
+
+count zpage_dropped_asks by rep (A first on even reps):
+  rep   1             2.00            2.00    1.000x
+  rep   2             2.00            2.00    1.000x
+  rep   3             2.00            2.00    1.000x
+
+count zpage_fallbacks by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_file_bytes_at_end by rep (A first on even reps):
+  rep   1    1783713792.00   1783730176.00    1.000x
+  rep   2    1783709696.00   1783775232.00    1.000x
+  rep   3    1783730176.00   1783721984.00    1.000x
+
+count zpage_finish_builds by rep (A first on even reps):
+  rep   1           114.00          105.00    0.921x
+  rep   2           112.00          158.00    1.411x
+  rep   3           105.00          109.00    1.038x
+
+count zpage_finish_failed by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_finish_refused by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_finish_waits by rep (A first on even reps):
+  rep   1         10621.00        12936.00    1.218x
+  rep   2         10272.00        12089.00    1.177x
+  rep   3         12033.00         8977.00    0.746x
+
+count zpage_footprint_bytes by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_footprint_pages by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_forced by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_form files_at_end by rep (A first on even reps):
+  rep   1            53.00           53.00    1.000x
+  rep   2            53.00           59.00    1.113x
+  rep   3            53.00           53.00    1.000x
+
+count zpage_gate_at_end by rep (A first on even reps):
+  rep   1             4.00            4.00    1.000x
+  rep   2             4.00            4.00    1.000x
+  rep   3             4.00            4.00    1.000x
+
+count zpage_group_aheads by rep (A first on even reps):
+  rep   1        310502.00        83923.00    0.270x
+  rep   2         83915.00       317064.00    3.778x
+  rep   3        309703.00       325720.00    1.052x
+
+count zpage_group_bytes_at_end by rep (A first on even reps):
+  rep   1    2240000000.00   2240000000.00    1.000x
+  rep   2    2240000000.00   2240000000.00    1.000x
+  rep   3    2240000000.00   2240000000.00    1.000x
+
+count zpage_hot_asks by rep (A first on even reps):
+  rep   1             3.00            0.00    0.000x
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_hot_back by rep (A first on even reps):
+  rep   1             3.00            0.00    0.000x
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_hot_back_asks by rep (A first on even reps):
+  rep   1             3.00            0.00    0.000x
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_hot_dropped by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_hot_looks by rep (A first on even reps):
+  rep   1           412.00          437.00    1.061x
+  rep   2           376.00          398.00    1.059x
+  rep   3           413.00          410.00    0.993x
+
+count zpage_hot_raw by rep (A first on even reps):
+  rep   1             3.00            0.00    0.000x
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_hot_raw_now by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_inplace_groups by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_job_end_drives by rep (A first on even reps):
+  rep   1           142.00          152.00    1.070x
+  rep   2           144.00          168.00    1.167x
+  rep   3           137.00          139.00    1.015x
+
+count zpage_memo_hits by rep (A first on even reps):
+  rep   1          5268.00           63.00    0.012x
+  rep   2            69.00         5770.00   83.623x
+  rep   3          5316.00         5859.00    1.102x
+
+count zpage_memo_misses by rep (A first on even reps):
+  rep   1          5648.00         1467.00    0.260x
+  rep   2          1505.00         5590.00    3.714x
+  rep   3          5554.00         5351.00    0.963x
+
+count zpage_nopage_reads by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_nopage_scans by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_pages_at_end by rep (A first on even reps):
+  rep   1        430830.00       430832.00    1.000x
+  rep   2        430829.00       430832.00    1.000x
+  rep   3        430832.00       430830.00    1.000x
+
+count zpage_partitions_at_end by rep (A first on even reps):
+  rep   1            53.00           53.00    1.000x
+  rep   2            53.00           59.00    1.113x
+  rep   3            53.00           53.00    1.000x
+
+count zpage_phase_at_end by rep (A first on even reps):
+  rep   1             6.00            6.00    1.000x
+  rep   2             6.00            6.00    1.000x
+  rep   3             6.00            6.00    1.000x
+
+count zpage_point_admits by rep (A first on even reps):
+  rep   1          5128.00         1467.00    0.286x
+  rep   2          1505.00         5067.00    3.367x
+  rep   3          5036.00         4831.00    0.959x
+
+count zpage_point_key_hits by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_point_part_bytes by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_point_part_of by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_point_parts by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_prebuilt by rep (A first on even reps):
+  rep   1           147.00          141.00    0.959x
+  rep   2           146.00          188.00    1.288x
+  rep   3           140.00          142.00    1.014x
+
+count zpage_prefetches by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_raw_dropped by rep (A first on even reps):
+  rep   1           128.00          125.00    0.977x
+  rep   2           125.00          149.00    1.192x
+  rep   3           125.00          125.00    1.000x
+
+count zpage_raw_dropped_at_install by rep (A first on even reps):
+  rep   1            48.00           48.00    1.000x
+  rep   2            48.00           54.00    1.125x
+  rep   3            48.00           48.00    1.000x
+
+count zpage_raw_map_ms by rep (A first on even reps):
+  rep   1            10.00            0.00    0.000x
+  rep   2             0.00            0.00      NaNx
+  rep   3            13.00           10.00    0.769x
+
+count zpage_raw_maps by rep (A first on even reps):
+  rep   1            24.00            0.00    0.000x
+  rep   2             0.00            0.00      NaNx
+  rep   3            24.00            8.00    0.333x
+
+count zpage_raw_redrop_after_kb by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_raw_redrop_before_kb by rep (A first on even reps):
+  rep   1        218101.00       227866.00    1.045x
+  rep   2        211605.00       230040.00    1.087x
+  rep   3        234379.00       231124.00    0.986x
+
+count zpage_raw_redrops by rep (A first on even reps):
+  rep   1           125.00          124.00    0.992x
+  rep   2           125.00          147.00    1.176x
+  rep   3           125.00          125.00    1.000x
+
+count zpage_raw_rewarm_bytes by rep (A first on even reps):
+  rep   1     141959538.00            0.00    0.000x
+  rep   2             0.00            0.00      NaNx
+  rep   3     125295741.00      3333132.00    0.027x
+
+count zpage_raw_rewarm_files by rep (A first on even reps):
+  rep   1            25.00            0.00    0.000x
+  rep   2             0.00            0.00      NaNx
+  rep   3            20.00            1.00    0.050x
+
+count zpage_raw_rewarm_short by rep (A first on even reps):
+  rep   1            23.00           48.00    2.087x
+  rep   2            48.00           42.00    0.875x
+  rep   3            18.00           34.00    1.889x
+
+count zpage_raw_rewarms by rep (A first on even reps):
+  rep   1             1.00            0.00    0.000x
+  rep   2             0.00            0.00      NaNx
+  rep   3             1.00            1.00    1.000x
+
+count zpage_raw_scans by rep (A first on even reps):
+  rep   1           860.00            0.00    0.000x
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_raw_settle_ms by rep (A first on even reps):
+  rep   1           100.00            0.00    0.000x
+  rep   2             0.00            0.00      NaNx
+  rep   3            67.00            0.00    0.000x
+
+count zpage_raw_settles by rep (A first on even reps):
+  rep   1             1.00            0.00    0.000x
+  rep   2             0.00            0.00      NaNx
+  rep   3             1.00            1.00    1.000x
+
+count zpage_rawserves by rep (A first on even reps):
+  rep   1         88445.00       110135.00    1.245x
+  rep   2         96853.00       130887.00    1.351x
+  rep   3         47692.00       172407.00    3.615x
+
+count zpage_reads by rep (A first on even reps):
+  rep   1       9029143.00      9006802.00    0.998x
+  rep   2       9020249.00      8984990.00    0.996x
+  rep   3       9069647.00      8945269.00    0.986x
+
+count zpage_rebuilds by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_recode_failed by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_rejected_damage by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_rejected_identity by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_resident_bytes_at_end by rep (A first on even reps):
+  rep   1      30050443.00     30050627.00    1.000x
+  rep   2      30050415.00     25326935.00    0.843x
+  rep   3      30050691.00     30050763.00    1.000x
+
+count zpage_retired by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_rewarm_files by rep (A first on even reps):
+  rep   1             8.00           10.00    1.250x
+  rep   2             8.00            1.00    0.125x
+  rep   3             4.00            5.00    1.250x
+
+count zpage_rewarm_trim_bytes by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_rewarm_trims by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_rewarms by rep (A first on even reps):
+  rep   1             2.00            2.00    1.000x
+  rep   2             2.00            1.00    0.500x
+  rep   3             1.00            1.00    1.000x
+
+count zpage_sample_declined by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_sample_from_files by rep (A first on even reps):
+  rep   1             2.00            2.00    1.000x
+  rep   2             2.00            1.00    0.500x
+  rep   3             2.00            2.00    1.000x
+
+count zpage_sample_refreshed by rep (A first on even reps):
+  rep   1             1.00            1.00    1.000x
+  rep   2             1.00            6.00    6.000x
+  rep   3             1.00            1.00    1.000x
+
+count zpage_sample_us by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00      1989238.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_sample_w_z_bytes by rep (A first on even reps):
+  rep   1    1765727625.00   1984368009.00    1.124x
+  rep   2    1984372105.00   1545198487.00    0.779x
+  rep   3    1765739913.00   1765735817.00    1.000x
+
+count zpage_sample_w_z_raw_bytes by rep (A first on even reps):
+  rep   1    2457915680.00   2457915680.00    1.000x
+  rep   2    2457915680.00   2090765432.00    0.851x
+  rep   3    2457915680.00   2457915680.00    1.000x
+
+count zpage_sampled by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00          141.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_samples by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            8.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_scan_groups by rep (A first on even reps):
+  rep   1        309158.00        83864.00    0.271x
+  rep   2         83847.00       315241.00    3.760x
+  rep   3        308298.00       323814.00    1.050x
+
+count zpage_scan_views by rep (A first on even reps):
+  rep   1        104855.00        28500.00    0.272x
+  rep   2         28484.00       107067.00    3.759x
+  rep   3        104607.00       110100.00    1.053x
+
+count zpage_scans by rep (A first on even reps):
+  rep   1      10329266.00     10330526.00    1.000x
+  rep   2      10330412.00     10329996.00    1.000x
+  rep   3      10329158.00     10330937.00    1.000x
+
+count zpage_sel_builds by rep (A first on even reps):
+  rep   1             2.00            2.00    1.000x
+  rep   2             2.00            2.00    1.000x
+  rep   3             2.00            2.00    1.000x
+
+count zpage_sel_c_build_ns by rep (A first on even reps):
+  rep   1    2935029204.00     54811307.00    0.019x
+  rep   2      54811307.00    416178712.00    7.593x
+  rep   3     225085807.00    225085807.00    1.000x
+
+count zpage_sel_cancelled by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_sel_excess_ns by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_sel_exit_e1 by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_sel_exit_e2 by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_sel_exit_e3 by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_sel_installs by rep (A first on even reps):
+  rep   1             2.00            2.00    1.000x
+  rep   2             2.00            2.00    1.000x
+  rep   3             2.00            2.00    1.000x
+
+count zpage_sel_mixed by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_sel_retired by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_sel_s1 by rep (A first on even reps):
+  rep   1            73.00           77.00    1.055x
+  rep   2            71.00           72.00    1.014x
+  rep   3            76.00           72.00    0.947x
+
+count zpage_sel_samples by rep (A first on even reps):
+  rep   1             2.00            2.00    1.000x
+  rep   2             2.00            6.00    3.000x
+  rep   3             2.00            2.00    1.000x
+
+count zpage_sel_steps by rep (A first on even reps):
+  rep   1           681.00          714.00    1.048x
+  rep   2           640.00          680.00    1.062x
+  rep   3           694.00          666.00    0.960x
+
+count zpage_sel_suspended by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_sel_switches by rep (A first on even reps):
+  rep   1             2.00            2.00    1.000x
+  rep   2             2.00            2.00    1.000x
+  rep   3             2.00            2.00    1.000x
+
+count zpage_sel_t_f_ns by rep (A first on even reps):
+  rep   1       8001708.00       259444.00    0.032x
+  rep   2        198391.00       261254.00    1.317x
+  rep   3        336427.00       366540.00    1.090x
+
+count zpage_sel_t_hit_ns by rep (A first on even reps):
+  rep   1         27894.00        34267.00    1.228x
+  rep   2         32673.00        18847.00    0.577x
+  rep   3         38521.00        36936.00    0.959x
+
+count zpage_sel_t_hit_scan_ns by rep (A first on even reps):
+  rep   1         38212.00        60622.00    1.586x
+  rep   2         54943.00        44653.00    0.813x
+  rep   3         31270.00        58794.00    1.880x
+
+count zpage_sel_t_z_ns by rep (A first on even reps):
+  rep   1           417.00          337.00    0.808x
+  rep   2           336.00          332.00    0.988x
+  rep   3           401.00          344.00    0.858x
+
+count zpage_sel_t_z_scan_ns by rep (A first on even reps):
+  rep   1          2400.00         2335.00    0.973x
+  rep   2          2125.00         2113.00    0.994x
+  rep   3          2181.00         2184.00    1.001x
+
+count zpage_sel_threads by rep (A first on even reps):
+  rep   1             2.00            2.00    1.000x
+  rep   2             2.00            3.00    1.500x
+  rep   3             2.00            2.00    1.000x
+
+count zpage_sel_trials by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_sel_trials_back by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_small_partitions_at_end by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_stride_builds by rep (A first on even reps):
+  rep   1            29.00           53.00    1.828x
+  rep   2            53.00           29.00    0.547x
+  rep   3            29.00           29.00    1.000x
+
+count zpage_stride_convert_looks by rep (A first on even reps):
+  rep   1           152.00          162.00    1.066x
+  rep   2           141.00          146.00    1.035x
+  rep   3           158.00          155.00    0.981x
+
+count zpage_stride_converts by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_stride_converts_back by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_stride_cursor_reads by rep (A first on even reps):
+  rep   1     506376368.00    509063625.00    1.005x
+  rep   2     509069722.00    506376362.00    0.995x
+  rep   3     506376363.00    506376370.00    1.000x
+
+count zpage_stride_direct_steps by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_stride_files_at_end by rep (A first on even reps):
+  rep   1            29.00           29.00    1.000x
+  rep   2            29.00           29.00    1.000x
+  rep   3            29.00           29.00    1.000x
+
+count zpage_stride_forced by rep (A first on even reps):
+  rep   1             2.00            2.00    1.000x
+  rep   2             2.00            2.00    1.000x
+  rep   3             2.00            2.00    1.000x
+
+count zpage_stride_no_block_backed by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_stride_no_deferred by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_stride_no_holes by rep (A first on even reps):
+  rep   1            27.00           21.00    0.778x
+  rep   2            26.00           43.00    1.654x
+  rep   3            20.00           22.00    1.100x
+
+count zpage_stride_no_not_one_value by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_stride_no_not_shaped by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_stride_no_room by rep (A first on even reps):
+  rep   1            74.00           72.00    0.973x
+  rep   2            72.00           93.00    1.292x
+  rep   3            74.00           74.00    1.000x
+
+count zpage_stride_no_self_check by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_stride_no_small by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_stride_no_tomb by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_stride_no_width by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_stride_page_checks by rep (A first on even reps):
+  rep   1         35499.00        35499.00    1.000x
+  rep   2         35500.00        35499.00    1.000x
+  rep   3         35499.00        35499.00    1.000x
+
+count zpage_stride_reads by rep (A first on even reps):
+  rep   1       9029143.00      9006802.00    0.998x
+  rep   2       9020249.00      8984990.00    0.996x
+  rep   3       9069647.00      8945269.00    0.986x
+
+count zpage_stride_sparse_builds by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_swept by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_verified_pages_at_end by rep (A first on even reps):
+  rep   1        270589.00       270588.00    1.000x
+  rep   2        270581.00       270574.00    1.000x
+  rep   3        270613.00       270619.00    1.000x
+
+count zpage_walk_owned by rep (A first on even reps):
+  rep   1        303510.00        82397.00    0.271x
+  rep   2         82342.00       309651.00    3.761x
+  rep   3        302744.00       318463.00    1.052x
+
+count zpage_walk_part_bytes by rep (A first on even reps):
+  rep   1      14182879.00            0.00    0.000x
+  rep   2             0.00     14162323.00      NaNx
+  rep   3      13256760.00     15150803.00    1.143x
+
+count zpage_walk_part_of by rep (A first on even reps):
+  rep   1      25939932.00            0.00    0.000x
+  rep   2             0.00     25994616.00      NaNx
+  rep   3      24343184.00     27725532.00    1.139x
+
+count zpage_walk_parts by rep (A first on even reps):
+  rep   1         14241.00            0.00    0.000x
+  rep   2             0.00        14279.00      NaNx
+  rep   3         13352.00        15162.00    1.136x
+
+count zpage_warm_bytes by rep (A first on even reps):
+  rep   1      98115584.00            0.00    0.000x
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+count zpage_warm_skipped by rep (A first on even reps):
+  rep   1    4016644096.00   4349865984.00    1.083x
+  rep   2    4349812736.00   4131422208.00    0.950x
+  rep   3    4131205120.00   4131196928.00    1.000x
+
+count zpage_warm_us by rep (A first on even reps):
+  rep   1        140858.00        67978.00    0.483x
+  rep   2         42825.00        52445.00    1.225x
+  rep   3         44764.00        44466.00    0.993x
+
+count zpage_warms by rep (A first on even reps):
+  rep   1           125.00          125.00    1.000x
+  rep   2           125.00          149.00    1.192x
+  rep   3           125.00          125.00    1.000x
+
+lag-burst bg_read_bytes_per_op_lag100pct by rep (A first on even reps):
+  rep   1           640.30          633.35    0.989x
+  rep   2           672.15          592.23    0.881x
+  rep   3           639.45          646.81    1.012x
+
+lag-burst bg_read_bytes_per_op_lag10pct by rep (A first on even reps):
+  rep   1            36.31            0.21    0.006x
+  rep   2             0.13            0.01    0.103x
+  rep   3             0.00            0.00    1.000x
+
+lag-burst bg_read_bytes_per_op_lag1pct by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+lag-burst majfaults_per_op_lag100pct by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+lag-burst majfaults_per_op_lag10pct by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+lag-burst majfaults_per_op_lag1pct by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+lag-burst read_bytes_per_op_lag100pct by rep (A first on even reps):
+  rep   1             0.01            0.01    1.042x
+  rep   2             0.01            0.01    1.000x
+  rep   3             0.01            0.01    1.222x
+
+lag-burst read_bytes_per_op_lag10pct by rep (A first on even reps):
+  rep   1             0.01            0.02    2.500x
+  rep   2             0.01            0.01    0.667x
+  rep   3             0.01            0.01    1.500x
+
+lag-burst read_bytes_per_op_lag1pct by rep (A first on even reps):
+  rep   1             0.04            0.08    2.000x
+  rep   2             0.04            0.04    1.000x
+  rep   3             0.04            0.04    1.000x
+
+lag-burst read_us_per_io_lag100pct by rep (A first on even reps):
+  rep   1           889.87          902.27    1.014x
+  rep   2           779.33          866.92    1.112x
+  rep   3           900.32          861.40    0.957x
+
+lag-burst read_us_per_io_lag10pct by rep (A first on even reps):
+  rep   1         12105.26          363.64    0.030x
+  rep   2           142.86          600.00    4.200x
+  rep   3             0.00            0.00      NaNx
+
+lag-burst read_us_per_io_lag1pct by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2          1000.00         1000.00    1.000x
+  rep   3             0.00            0.00      NaNx
+
+lag-burst refaults_per_op_lag100pct by rep (A first on even reps):
+  rep   1             0.01            0.02    1.373x
+  rep   2             0.02            0.01    0.298x
+  rep   3             0.01            0.01    0.839x
+
+lag-burst refaults_per_op_lag10pct by rep (A first on even reps):
+  rep   1             0.00            0.00   19.333x
+  rep   2             0.00            0.00    1.000x
+  rep   3             0.00            0.00      NaNx
+
+lag-burst refaults_per_op_lag1pct by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+load bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1            73.27          110.57    1.509x
+  rep   2           172.74           73.22    0.424x
+  rep   3           173.18          106.77    0.617x
+
+load bytes_on_disk_per_byte by rep (A first on even reps):
+  rep   1             1.98            2.04    1.032x
+  rep   2             2.04            1.96    0.960x
+  rep   3             2.04            2.04    1.000x
+
+load device_bytes_per_byte by rep (A first on even reps):
+  rep   1             2.06            2.13    1.033x
+  rep   2             2.12            2.04    0.961x
+  rep   3             2.12            2.13    1.001x
+
+load majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00    0.000x
+
+load ops_per_s by rep (A first on even reps):
+  rep   1       1016927.60       994117.17    0.978x
+  rep   2       1141572.21      1047713.44    0.918x
+  rep   3       1016859.03      1123449.62    1.105x
+
+load read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00    2.400x
+  rep   2             0.00            0.00    0.556x
+  rep   3             2.20            0.00    0.000x
+
+load read_us_per_io by rep (A first on even reps):
+  rep   1           256.02          552.56    2.158x
+  rep   2          1644.38          297.13    0.181x
+  rep   3          5270.54          863.59    0.164x
+
+load refaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.01   50.135x
+  rep   2             0.01            0.00    0.019x
+  rep   3             0.01            0.01    1.020x
+
+load-shuffled bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1           400.59          484.98    1.211x
+  rep   2           493.37          472.18    0.957x
+  rep   3           376.59          418.93    1.112x
+
+load-shuffled majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+load-shuffled ops_per_s by rep (A first on even reps):
+  rep   1        291519.56       296728.71    1.018x
+  rep   2        320852.14       325757.61    1.015x
+  rep   3        314726.80       311582.21    0.990x
+
+load-shuffled read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.03            0.02    0.922x
+  rep   2             0.02            0.02    0.957x
+  rep   3             0.01            0.01    0.939x
+
+load-shuffled read_us_per_io by rep (A first on even reps):
+  rep   1           679.91         2055.23    3.023x
+  rep   2          1619.89         1128.18    0.696x
+  rep   3           586.09         1132.01    1.931x
+
+load-shuffled refaults_per_op by rep (A first on even reps):
+  rep   1             0.08            0.07    0.883x
+  rep   2             0.07            0.09    1.304x
+  rep   3             0.07            0.08    1.142x
+
+prime us_per_page by rep (A first on even reps):
+  rep   1             1.24            1.24    0.998x
+  rep   2             1.25            1.41    1.131x
+  rep   3             1.22            1.27    1.040x
+
+read bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1          1288.26          825.14    0.641x
+  rep   2           208.81         1235.40    5.916x
+  rep   3           177.00          868.57    4.907x
+
+read bg_read_bytes_per_op_2t by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.03      NaNx
+
+read bg_read_bytes_per_op_3t by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+read majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.01    3.279x
+  rep   2             0.01            0.00    0.654x
+  rep   3             0.01            0.01    1.084x
+
+read majfaults_per_op_2t by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+read majfaults_per_op_3t by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+read p99_us by rep (A first on even reps):
+  rep   1             4.01            5.09    1.267x
+  rep   2             3.89            3.95    1.016x
+  rep   3             5.05            4.51    0.892x
+
+read read_bytes_per_op by rep (A first on even reps):
+  rep   1             9.12           29.92    3.280x
+  rep   2            28.95           18.93    0.654x
+  rep   3            23.65           25.65    1.084x
+
+read read_bytes_per_op_2t by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+read read_bytes_per_op_3t by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+read read_us_per_io by rep (A first on even reps):
+  rep   1          6462.32         3347.43    0.518x
+  rep   2          1612.76         4461.01    2.766x
+  rep   3           304.62         2889.77    9.486x
+
+read reads_per_s by rep (A first on even reps):
+  rep   1        732351.01       640597.41    0.875x
+  rep   2       1016973.97       835805.71    0.822x
+  rep   3        888127.71       899578.00    1.013x
+
+read reads_per_s_2t by rep (A first on even reps):
+  rep   1       4045411.24      3653670.31    0.903x
+  rep   2       5038952.79      4453392.13    0.884x
+  rep   3       3697290.88      3571264.03    0.966x
+
+read reads_per_s_3t by rep (A first on even reps):
+  rep   1       5501073.95      6220063.75    1.131x
+  rep   2       7096139.61      6037792.03    0.851x
+  rep   3       5601451.01      5691442.45    1.016x
+
+read refaults_per_op by rep (A first on even reps):
+  rep   1             0.08            0.01    0.085x
+  rep   2             0.01            0.07   10.494x
+  rep   3             0.01            0.01    1.262x
+
+read refaults_per_op_2t by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+read refaults_per_op_3t by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+scan bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+scan bg_read_bytes_per_op_2t by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+scan bg_read_bytes_per_op_3t by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+scan entries_per_s by rep (A first on even reps):
+  rep   1      22113762.08     31190332.89    1.410x
+  rep   2      33825205.95     35075530.24    1.037x
+  rep   3      26251255.60     20933178.93    0.797x
+
+scan entries_per_s_2t by rep (A first on even reps):
+  rep   1      70665455.05     63820502.19    0.903x
+  rep   2      81147978.38     65556445.73    0.808x
+  rep   3      60216864.21     67537144.02    1.122x
+
+scan entries_per_s_3t by rep (A first on even reps):
+  rep   1     105844385.10     98240734.95    0.928x
+  rep   2     121857607.90     95474394.55    0.783x
+  rep   3      92806391.85    102166471.04    1.101x
+
+scan majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+scan majfaults_per_op_2t by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+scan majfaults_per_op_3t by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+scan read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+scan read_bytes_per_op_2t by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+scan read_bytes_per_op_3t by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+scan refaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+scan refaults_per_op_2t by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+scan refaults_per_op_3t by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+scan-lag bg_read_bytes_per_op_lag0pct by rep (A first on even reps):
+  rep   1          9764.86           34.41    0.004x
+  rep   2            40.55           49.56    1.222x
+  rep   3             2.05            0.00    0.000x
+
+scan-lag bg_read_bytes_per_op_lag100pct by rep (A first on even reps):
+  rep   1         17509.17        17297.82    0.988x
+  rep   2         12607.49         1234.53    0.098x
+  rep   3         12134.40        15704.47    1.294x
+
+scan-lag bg_read_bytes_per_op_lag10pct by rep (A first on even reps):
+  rep   1          4533.45        13850.62    3.055x
+  rep   2         13515.16            0.00    0.000x
+  rep   3             0.00            0.00      NaNx
+
+scan-lag bg_read_bytes_per_op_lag1pct by rep (A first on even reps):
+  rep   1         19616.15            0.00    0.000x
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+scan-lag entries_per_s_lag0pct by rep (A first on even reps):
+  rep   1       2520244.79      3674090.36    1.458x
+  rep   2       3903083.06      2563107.22    0.657x
+  rep   3       3278041.93      3499680.79    1.068x
+
+scan-lag entries_per_s_lag100pct by rep (A first on even reps):
+  rep   1       2036636.72      1997254.80    0.981x
+  rep   2       2291044.11      3676979.85    1.605x
+  rep   3       2383795.77      2355767.52    0.988x
+
+scan-lag entries_per_s_lag10pct by rep (A first on even reps):
+  rep   1       3614565.94      3492183.15    0.966x
+  rep   2       4037311.35      4815457.63    1.193x
+  rep   3       3367096.50      3522924.39    1.046x
+
+scan-lag entries_per_s_lag1pct by rep (A first on even reps):
+  rep   1       6750983.34     12883635.20    1.908x
+  rep   2      17969500.37      8079152.36    0.450x
+  rep   3       8635109.10      8965231.22    1.038x
+
+scan-lag majfaults_per_op_lag0pct by rep (A first on even reps):
+  rep   1             0.15            0.28    1.900x
+  rep   2             0.27            0.29    1.078x
+  rep   3             0.21            0.14    0.665x
+
+scan-lag majfaults_per_op_lag100pct by rep (A first on even reps):
+  rep   1             0.01            0.06    6.977x
+  rep   2             0.03            0.01    0.216x
+  rep   3             0.04            0.05    1.192x
+
+scan-lag majfaults_per_op_lag10pct by rep (A first on even reps):
+  rep   1             0.01            0.04    3.452x
+  rep   2             0.07            0.00    0.000x
+  rep   3             0.00            0.00      NaNx
+
+scan-lag majfaults_per_op_lag1pct by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+scan-lag read_bytes_per_op_lag0pct by rep (A first on even reps):
+  rep   1          2864.74         3260.42    1.138x
+  rep   2          3128.52         3469.31    1.109x
+  rep   3          4417.54         1755.96    0.397x
+
+scan-lag read_bytes_per_op_lag100pct by rep (A first on even reps):
+  rep   1            36.04          251.49    6.977x
+  rep   2           110.18           23.76    0.216x
+  rep   3           156.06          185.96    1.192x
+
+scan-lag read_bytes_per_op_lag10pct by rep (A first on even reps):
+  rep   1            50.79          175.31    3.452x
+  rep   2           285.90            0.00    0.000x
+  rep   3             0.00            0.00      NaNx
+
+scan-lag read_bytes_per_op_lag1pct by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+scan-lag read_us_per_io_lag0pct by rep (A first on even reps):
+  rep   1           231.18           37.54    0.162x
+  rep   2            42.57           37.22    0.874x
+  rep   3            38.44           51.54    1.341x
+
+scan-lag read_us_per_io_lag100pct by rep (A first on even reps):
+  rep   1         15593.50        10281.18    0.659x
+  rep   2          9427.33         1000.00    0.106x
+  rep   3          7289.93         9230.31    1.266x
+
+scan-lag read_us_per_io_lag10pct by rep (A first on even reps):
+  rep   1          3419.05         6841.35    2.001x
+
+scan-lag refaults_per_op_lag0pct by rep (A first on even reps):
+  rep   1             2.64            0.38    0.144x
+  rep   2             0.30            0.59    1.960x
+  rep   3             0.48            0.26    0.536x
+
+scan-lag refaults_per_op_lag100pct by rep (A first on even reps):
+  rep   1             4.28            4.28    1.000x
+  rep   2             3.10            0.31    0.099x
+  rep   3             3.00            3.88    1.293x
+
+scan-lag refaults_per_op_lag10pct by rep (A first on even reps):
+  rep   1             1.12            3.42    3.060x
+  rep   2             3.37            0.00    0.000x
+  rep   3             0.00            0.00      NaNx
+
+scan-lag refaults_per_op_lag1pct by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+scan-lag updates_per_s_lag100pct by rep (A first on even reps):
+  rep   1        347515.04       330725.52    0.952x
+  rep   2        368196.29       385134.92    1.046x
+  rep   3        350349.50       338192.43    0.965x
+
+scan-lag updates_per_s_lag10pct by rep (A first on even reps):
+  rep   1        682296.53       746614.04    1.094x
+  rep   2        826350.16       779781.27    0.944x
+  rep   3        851516.69       693038.13    0.814x
+
+scan-lag updates_per_s_lag1pct by rep (A first on even reps):
+  rep   1        957134.24       824557.78    0.861x
+  rep   2       1463915.36      1020769.43    0.697x
+  rep   3       1296399.21       644928.42    0.497x
+
+scan-lag weighted_ms_lag100pct by rep (A first on even reps):
+  rep   1         35718.27        37226.64    1.042x
+  rep   2         33173.13        28807.68    0.868x
+  rep   3         34078.61        35101.87    1.030x
+
+scan-lag weighted_ms_lag10pct by rep (A first on even reps):
+  rep   1          6852.24         6932.52    1.012x
+  rep   2          6042.92         5307.46    0.878x
+  rep   3          6996.77         6975.73    0.997x
+
+scan-lag weighted_ms_lag1pct by rep (A first on even reps):
+  rep   1          3067.01         1673.63    0.546x
+  rep   2          1181.31         2573.47    2.178x
+  rep   3          2393.26         2385.90    0.997x
+
+scan-lag weighted_ms_lagall by rep (A first on even reps):
+  rep   1         45637.52        45832.80    1.004x
+  rep   2         40397.35        36688.61    0.908x
+  rep   3         43468.65        44463.50    1.023x
+
+scan-mixed bg_read_bytes_per_op_2t by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+scan-mixed bg_read_bytes_per_op_3t by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+scan-mixed entries_per_s_2t by rep (A first on even reps):
+  rep   1      49792453.79     53732456.34    1.079x
+  rep   2      56939589.27     52380356.07    0.920x
+  rep   3      55674196.37     50918389.46    0.915x
+
+scan-mixed entries_per_s_3t by rep (A first on even reps):
+  rep   1      79897839.00     63127106.16    0.790x
+  rep   2      67997799.05     73757970.56    1.085x
+  rep   3      57442305.46     80279219.35    1.398x
+
+scan-mixed majfaults_per_op_2t by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+scan-mixed majfaults_per_op_3t by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+scan-mixed read_bytes_per_op_2t by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+scan-mixed read_bytes_per_op_3t by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+scan-mixed refaults_per_op_2t by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+scan-mixed refaults_per_op_3t by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsb-A bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsb-A majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsb-A ops_per_s by rep (A first on even reps):
+  rep   1        528012.36       579801.84    1.098x
+  rep   2        554881.29       571123.10    1.029x
+  rep   3        490800.94       595676.88    1.214x
+
+ycsb-A read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsb-A refaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsb-B bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsb-B majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsb-B ops_per_s by rep (A first on even reps):
+  rep   1       1662346.12      1474575.98    0.887x
+  rep   2       1823545.56      1333693.40    0.731x
+  rep   3       1691367.96      2189432.33    1.294x
+
+ycsb-B read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.02            0.02    1.000x
+  rep   2             0.02            0.02    1.000x
+  rep   3             0.02            0.02    1.000x
+
+ycsb-B read_us_per_io by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2          1000.00            0.00    0.000x
+  rep   3             0.00            0.00      NaNx
+
+ycsb-B refaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsb-C bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsb-C majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsb-C ops_per_s by rep (A first on even reps):
+  rep   1       3021914.54      4010084.12    1.327x
+  rep   2       4451332.01      4506520.38    1.012x
+  rep   3       4554299.89      3526610.31    0.774x
+
+ycsb-C read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsb-C refaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsb-D bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsb-D majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsb-D ops_per_s by rep (A first on even reps):
+  rep   1       1764174.35      1145169.55    0.649x
+  rep   2       1274931.32      1847408.35    1.449x
+  rep   3       1730041.35      1282003.71    0.741x
+
+ycsb-D read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsb-D refaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsb-E bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsb-E majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsb-E ops_per_s by rep (A first on even reps):
+  rep   1        590858.93       529525.37    0.896x
+  rep   2        555157.25       642072.67    1.157x
+  rep   3        731557.82       497521.33    0.680x
+
+ycsb-E read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsb-E refaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsb-F bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsb-F majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsb-F ops_per_s by rep (A first on even reps):
+  rep   1        483989.29       404314.48    0.835x
+  rep   2        392783.70       572156.19    1.457x
+  rep   3        516683.65       463852.24    0.898x
+
+ycsb-F read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.02            0.02    1.000x
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsb-F read_us_per_io by rep (A first on even reps):
+  rep   1          1000.00         1000.00    1.000x
+
+ycsb-F refaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsbs-A bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsbs-A majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsbs-A ops_per_s by rep (A first on even reps):
+  rep   1        539338.93       468696.59    0.869x
+  rep   2        576592.46       564250.55    0.979x
+  rep   3        452688.00       550331.91    1.216x
+
+ycsbs-A read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsbs-A refaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsbs-B bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsbs-B majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsbs-B ops_per_s by rep (A first on even reps):
+  rep   1       1748263.78      1464373.03    0.838x
+  rep   2       1507787.09      1279008.69    0.848x
+  rep   3       1589291.39      1464462.52    0.921x
+
+ycsbs-B read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsbs-B refaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsbs-C bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsbs-C majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsbs-C ops_per_s by rep (A first on even reps):
+  rep   1       3038613.95      1721243.97    0.566x
+  rep   2       2678824.26      2021977.17    0.755x
+  rep   3       2872578.52      2597957.16    0.904x
+
+ycsbs-C read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsbs-C refaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsbs-D bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsbs-D majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsbs-D ops_per_s by rep (A first on even reps):
+  rep   1       1328618.68      1743144.23    1.312x
+  rep   2       1941139.00      1714354.43    0.883x
+  rep   3       1828427.25      1848930.98    1.011x
+
+ycsbs-D read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsbs-D refaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsbs-E bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsbs-E majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsbs-E ops_per_s by rep (A first on even reps):
+  rep   1        393446.08       310968.20    0.790x
+  rep   2        288991.95       304059.41    1.052x
+  rep   3        336349.08       309871.08    0.921x
+
+ycsbs-E read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsbs-E refaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsbs-F bg_read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsbs-F majfaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00      NaNx
+  rep   3             0.00            0.00      NaNx
+
+ycsbs-F ops_per_s by rep (A first on even reps):
+  rep   1        453118.10       523546.22    1.155x
+  rep   2        423653.54       496403.53    1.172x
+  rep   3        492732.05       450468.90    0.914x
+
+ycsbs-F read_bytes_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.02            0.02    1.000x
+  rep   3             0.00            0.00      NaNx
+
+ycsbs-F read_us_per_io by rep (A first on even reps):
+  rep   1          1000.00         1000.00    1.000x
+
+ycsbs-F refaults_per_op by rep (A first on even reps):
+  rep   1             0.00            0.00      NaNx
+  rep   2             0.00            0.00    0.000x
+  rep   3             0.00            0.00      NaNx
