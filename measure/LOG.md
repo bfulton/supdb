@@ -955,3 +955,9 @@ not whole and tell the coordinator the class.
   read against [6962337, 21764407] and [725732, 882657]:
   1. 21:00:40Z: mem-floor 6,470,641, page-floor 684,007. Out.
   2. 21:30:22Z: mem-floor 5,411,850, page-floor 642,994. Out.
+- Corrected by the coordinator at 4:43 PM Eastern: the gate's
+  `host: OUT OF BAND` withholds verdicts and does not decide banking; what
+  is not banked is a row from a disturbed machine (the two quick rows of
+  this afternoon). The bounded 1 GiB numbered row `20261201T154958Z` is
+  banked, with its gate line in the report. Banked: four bounded rows and
+  two full rows.
