@@ -181,8 +181,12 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   numbered keys it is ahead. In the head's row the arm without the
   engine's advice (`supdb-noadvice`) reads that pass at 1.5e7 to 2.3e7,
   ahead of LMDB and three and a half times the default arm, so the advice
-  is the first thing to price there. Done when it is ahead in both orders
-  at both, with the burst no slower. Design:
+  is the first thing to price there. Under 1 GiB the head's row reads the
+  same: the default arm 2.0e6 to 7.2e6 against LMDB's 1.4e7 to 1.6e7, the
+  arm without advice 6.2e6 to 2.0e7, and that arm's full rewrite itself
+  at 3.7e5 to 4.9e5 updates a second where the default's is 2.3e5 and
+  RocksDB's 2.4e5. Done when it is ahead in both orders at both, with the
+  burst no slower. Design:
   `docs/engine.md`, "Out of core: keys that are no run of numbers".
 - [ ] **The crossing off the landings' thread.** The crossing's asks run
   on the thread every landing goes through, beside the first reads. Done

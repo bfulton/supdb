@@ -464,6 +464,12 @@ listed after.
   shape reads too; the arm without the engine's advice reads that pass
   ahead of LMDB in the same row. It is in the roadmap's "The pass after a
   full rewrite under a bound".
+- **The head's sixth long row** (bounded 1 GiB, ids, `5488cd3c`): banked,
+  no kill, one sitting. The same lead of LMDB's in the scans after the
+  full rewrite at three million keys, 3x, the freeze's sittings alike; the
+  arm without the engine's advice reads those scans level with LMDB and
+  the rewrite itself at twice the default arm's rate, which the roadmap's
+  item on that pass now says.
 - **The closing flake loops** at `4485d54e`: three whole runs of `test`
   and `stride` beside four busy loops and three beside two, six of six
   green (`release/findings/flake-hunt-1/loop.sh 4 3` and `2 3`). Hunt 1
