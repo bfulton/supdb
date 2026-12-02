@@ -678,3 +678,34 @@ above (2.10GHz, up since 2026-12-01T01:37Z).
   ledger and partial row are kept out of the rows' directory on the machine and not here.
 
 Boot of 2026-12-02T01:30Z, 2.30GHz class.
+
+## 22. Full row, ids, `5488cd3c`, on the 2.30GHz boot — sittings and refusals
+
+- Command (sitting 1): `cd /home/user/h54/bench && ./target/release/bench run --scale full --reps 7 --top 3000000 --arms supdb,lmdb,rocksdb-tuned,supdb-ingest,lmdb-nosync,rocksdb-tuned-nosync --keys ids --out /home/user/base/h54rows`;
+  later sittings `./target/release/bench run --resume /home/user/base/h54rows/inflight/20261202T013032Z-5488cd3`.
+  `SUPDB_AWS_ACCESS_KEY` and `SUPDB_AWS_SECRET_KEY` unset for each; the
+  check inside the environment printed nothing.
+- Each sitting's whole stderr and status: `measure/logs/full-ids-5488cd3/`.
+- Sitting 1, 01:30:31Z to 02:01:45Z, exit 1: refused `lmdb at 1000000`
+  (rep 2), 12 of 32 after 16 of 32. Second attempts that passed before it:
+  `supdb 30000`, `lmdb 100000`, `lmdb-nosync 1000000`.
+- Sitting 2, 02:01:54Z to 03:09:49Z, exit 1, taken up at rep 2 of
+  1,000,000: refused `supdb at 3000000` (warm-up), 8 of 32 after 15 of 32.
+  Second attempt that passed: `lmdb 3000000`.
+- Sitting 3, 03:10:03Z to 04:58:42Z, exit 1, taken up at rep 1 of
+  3,000,000; reps 1 to 4 of that rung are in the ledger: refused
+  `lmdb-nosync at 3000000` (rep 5), 16 of 32 after 18 of 32. Second
+  attempts that passed: `supdb 3000000` twice, `rocksdb-tuned 3000000`.
+- Count so far: three refusals in the row, one at 1,000,000 and two at
+  3,000,000; seven first attempts failed and passed at the second.
+- Probe with no run in flight, 05:07Z, uptime 3 h 37 m
+  (`measure/probe/machine-20261202T0507Z.txt`,
+  `measure/probe/cold_curve-20261202T0507Z.txt`):
+  `./target/release/bench machine`, `lscpu | grep -i -E "model name|cache|^CPU\(s\)"`,
+  then `cargo build --release --example cold_curve` (a target directory of
+  its own, 7 m 23 s by cargo's line) and
+  `cold_curve supdb,lmdb 3000000 256 32` and the same at `1000000`.
+  lscpu: L2 8 MiB (4 instances), L3 504 MiB (1 instance); `bench machine`
+  reads l2 2097152, l3 528482304. The curve's churn is 4 x 504 MiB x 2,
+  123 to 135 ms; cold over warm at the first get: supdb 1261/58 ns at 3M
+  and 1179/52 at 1M, LMDB 2613/939 and 2571/771.
