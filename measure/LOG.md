@@ -909,3 +909,35 @@ not whole and tell the coordinator the class.
   10,000 (1.23x), `ycsbs-B` at 10,000 (2.10x), `threads-A` at 30,000 (1.14x
   at 1t, 1.29x at 3t), `ycsb-F` at 300,000 (1.49x). The rest are bytes on
   disk, device bytes and the recovery opens.
+- NOT BANKED (the coordinator's word of 3:32 PM Eastern, 2 Dec): a row
+  whose gate says `host: OUT OF BAND` is kept under `measure/` as a record
+  and not copied to `bench/runs`. For the rows to come: quick ids finishes
+  and banks only if its floors are in the window; before the encrypted row
+  and before any retake, a probe with nothing running
+  (`bench run --scale quick --top 10000 --bottom 10000 --reps 1 --arms supdb,lmdb --out DIR`),
+  its mem-floor and page-floor read against the window's medians
+  ([6962337, 21764407] and [725732, 882657]); in: take the row; out: wait
+  thirty minutes and probe again; after three probes out in a row, stop
+  waiting and hand in with the rows that banked, naming the missing quick
+  rows and why. If the boot is lost and the new host is in the window, the
+  three quick rows are taken there.
+
+## 28. Quick row, ids, `5488cd3c`
+
+- Command: `cd /home/user/h54 && KEYS=ids sh scripts/check.sh quick`,
+  2026-12-02T20:30:39Z to 21:00:15Z, one sitting, exit 0
+  (`all checks passed: quick`), no kill, no refusal. Same boot.
+- Row: `measure/rows-5488cd3/quick/20261202T203040Z-5488cd3.json`.
+- Gate, from the group's own output (`measure/logs/h54-quick-ids-gate.txt`):
+  class `.../2.30ghz/4c/16g/hypervisor/kids`, 0 prior rows;
+  `host: no floor in band yet (4 floor quantities); the verdict stands on the engine's alone`;
+  `ok: nothing worse than the window (0 flagged)`.
+- The row's floors by the median: mem-floor 6,710,129 ops/s, page-floor
+  699,775 pages/s, wal-floor 1,651,271, scan-floor 1.58e10. The ids class
+  has no window; against the numbered class's window medians the gate of
+  section 27 printed ([6962337, 21764407] and [725732, 882657]) both read
+  below the bottom, by 4%.
+- Cold cells: 360 passes said cold, 7 at the second attempt (faster 300k;
+  rocksdb-tuned 100k, 300k; rocksdb-tuned-nosync 100k, 300k; supdb-forms
+  300k; supdb-settle 300k); none refused.
+- (a) comparators ahead, every rep apart: `measure/cmp/rec-quick-ids.txt`.
