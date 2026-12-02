@@ -961,3 +961,7 @@ not whole and tell the coordinator the class.
   this afternoon). The bounded 1 GiB numbered row `20261201T154958Z` is
   banked, with its gate line in the report. Banked: four bounded rows and
   two full rows.
+- Probe 3, 22:00:28Z: mem-floor 4,690,963, page-floor 594,541. Out. Three
+  out in a row: the waiting stops here. Not taken at `5488cd3c`: the
+  encrypted quick row and the retakes of quick numbered and quick ids. The
+  probes' rows: `measure/probe/floors/`.
