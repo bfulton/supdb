@@ -941,3 +941,17 @@ not whole and tell the coordinator the class.
   rocksdb-tuned 100k, 300k; rocksdb-tuned-nosync 100k, 300k; supdb-forms
   300k; supdb-settle 300k); none refused.
 - (a) comparators ahead, every rep apart: `measure/cmp/rec-quick-ids.txt`.
+
+## 29. What banks, by the rule of 3:32 PM Eastern, 2 Dec
+
+- Merged `claude/supdb-pretag-coordination-4qj5t4` into this branch (`43d8b19`).
+- In `bench/runs` at `5488cd3c`: full numbered `20261201T200633Z`, full ids
+  `20261202T013032Z`, bounded 1.25 GiB numbered `20261201T124253Z`, bounded
+  1.25 GiB ids `20261202T072813Z`, bounded 1 GiB ids `20261202T110956Z`.
+- Records only, under `measure/rows-5488cd3/`: bounded 1 GiB numbered
+  `20261201T154958Z` (its gate: `host: OUT OF BAND -- page-floor pages_per_s median 535124 against the window's medians [538399, 633095]; seek-floor p99_us median 70.46 against the window's medians [74.59, 124.81]`,
+  section 19); quick numbered and quick ids (sections 27, 28).
+- Floors probes with nothing running, `bench run --scale quick --top 10000 --bottom 10000 --reps 1 --arms supdb,lmdb`,
+  read against [6962337, 21764407] and [725732, 882657]:
+  1. 21:00:40Z: mem-floor 6,470,641, page-floor 684,007. Out.
+  2. 21:30:22Z: mem-floor 5,411,850, page-floor 642,994. Out.
