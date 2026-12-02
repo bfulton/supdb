@@ -1,0 +1,54 @@
+bench run: resuming runs-ci/inflight/20261202T195320Z-5488cd3 (quick scale, 5 reps, arms supdb,supdb-nozpages,supdb-forms,supdb-settle,supdb-nosnap,supdb-noadvice,supdb-nocache,supdb-cache256,lmdb,rocksdb-tuned,supdb-ingest,lmdb-nosync,rocksdb-tuned-nosync,supdb-heldnoframes,faster, 2 earlier sittings)
+rep 0 at 300000 was cut after supdb,supdb-nozpages,supdb-forms,supdb-settle,supdb-nosnap,supdb-noadvice,supdb-nocache,supdb-cache256,lmdb,rocksdb-tuned,supdb-ingest,lmdb-nosync,rocksdb-tuned-nosync; taken again whole
+      0s  taken up at rep 0 of 300000, sitting 3
+      0s  floors rep 0 (warmup)  wal    1799110 ops/s  mmap    15.01 GB/s  chase   5445673/s  page  1.55 us
+      0s  floors rep 1  wal    1174664 ops/s  mmap    11.76 GB/s  chase   5536067/s  page  1.49 us
+      1s  floors rep 2  wal    1846459 ops/s  mmap    11.73 GB/s  chase   4889864/s  page  1.59 us
+      1s  floors rep 3  wal    1397134 ops/s  mmap     8.53 GB/s  chase   4576631/s  page  1.63 us
+      2s  floors rep 4  wal    1290660 ops/s  mmap    10.19 GB/s  chase   4784332/s  page  2.40 us
+      2s  floors rep 5  wal    1215842 ops/s  mmap    14.33 GB/s  chase   6095410/s  page  1.56 us
+      2s  reclaimed the scan floor's file, 0.0 GB
+      2s  banked rungs through 10000 to runs-ci/quick/20261202T195320Z-5488cd3.json
+      2s  banked rungs through 30000 to runs-ci/quick/20261202T195320Z-5488cd3.json
+      2s  banked rungs through 100000 to runs-ci/quick/20261202T195320Z-5488cd3.json
+coldread supdb 300000: 805 ns a get cold, 561 unchurned, cold slower in 31 of 32 rounds of 256 gets; unchurned: wall 5885 us, own cpu 5468, others' cpu 88, preempted 0; cold: wall 9944 us, own cpu 9187, others' cpu 23186, preempted 0
+     10s  size    300000  rep 0 (warmup)  supdb           load     992211 ops/s  read    1860708/s  3t    7413285/s  scan    30850803/s  3t   168853364/s  ycsb-A    532794/s  prime  1.35 us/pg  rss 0.06 GB
+coldread supdb-nozpages 300000: 860 ns a get cold, 573 unchurned, cold slower in 32 of 32 rounds of 256 gets; unchurned: wall 6063 us, own cpu 5551, others' cpu 42, preempted 0; cold: wall 10457 us, own cpu 9915, others' cpu 59294, preempted 0
+     17s  size    300000  rep 0 (warmup)  supdb-nozpages  load    1072091 ops/s  read    2073457/s  3t    9072933/s  scan    42113503/s  3t   241134869/s  ycsb-A    501974/s  prime  1.21 us/pg  rss 0.06 GB
+coldread supdb-forms 300000: 760 ns a get cold, 508 unchurned, cold slower in 30 of 32 rounds of 256 gets; unchurned: wall 5396 us, own cpu 4922, others' cpu 26, preempted 0; cold: wall 9504 us, own cpu 8767, others' cpu 27549, preempted 0
+     24s  size    300000  rep 0 (warmup)  supdb-forms     load    1079240 ops/s  read    2346262/s  3t    9300882/s  scan    50090070/s  3t   236809456/s  ycsb-A    632080/s  prime  1.03 us/pg  rss 0.06 GB
+coldread supdb-settle 300000: 821 ns a get cold, 596 unchurned, cold slower in 31 of 32 rounds of 256 gets; unchurned: wall 6161 us, own cpu 5756, others' cpu 40, preempted 0; cold: wall 9989 us, own cpu 9435, others' cpu 54031, preempted 0
+     32s  size    300000  rep 0 (warmup)  supdb-settle    load    1295393 ops/s  read    1962812/s  3t   10448181/s  scan    48131233/s  3t   260523336/s  ycsb-A    625697/s  prime  1.00 us/pg  rss 0.07 GB
+coldread supdb-nosnap 300000: 726 ns a get cold, 464 unchurned, cold slower in 30 of 32 rounds of 256 gets; unchurned: wall 4727 us, own cpu 4379, others' cpu 2, preempted 0; cold: wall 9083 us, own cpu 8434, others' cpu 36659, preempted 0
+     39s  size    300000  rep 0 (warmup)  supdb-nosnap    load    1223760 ops/s  read    1948446/s  3t    7782670/s  scan    51279536/s  3t   155289462/s  ycsb-A    498034/s  prime  1.11 us/pg  rss 0.06 GB
+coldread supdb-noadvice 300000: 836 ns a get cold, 465 unchurned, cold slower in 31 of 32 rounds of 256 gets; unchurned: wall 4665 us, own cpu 4371, others' cpu 37, preempted 0; cold: wall 10596 us, own cpu 9823, others' cpu 24795, preempted 0
+     47s  size    300000  rep 0 (warmup)  supdb-noadvice  load    1415803 ops/s  read    1714770/s  3t    6756333/s  scan    49527720/s  3t   174275934/s  ycsb-A    705416/s  prime  1.25 us/pg  rss 0.06 GB
+coldread supdb-nocache 300000: 991 ns a get cold, 616 unchurned, cold slower in 32 of 32 rounds of 256 gets; unchurned: wall 6275 us, own cpu 5887, others' cpu 95, preempted 0; cold: wall 12721 us, own cpu 11502, others' cpu 355, preempted 0
+     59s  size    300000  rep 0 (warmup)  supdb-nocache   load    1186768 ops/s  read    1956028/s  3t    8206540/s  scan    38436850/s  3t   281019259/s  ycsb-A    439300/s  prime  1.46 us/pg  rss 0.06 GB
+coldread supdb-cache256 300000: 711 ns a get cold, 460 unchurned, cold slower in 32 of 32 rounds of 256 gets; unchurned: wall 4679 us, own cpu 4400, others' cpu 1, preempted 0; cold: wall 8577 us, own cpu 8056, others' cpu 52610, preempted 0
+     66s  size    300000  rep 0 (warmup)  supdb-cache256  load    1106422 ops/s  read    1834251/s  3t    8429660/s  scan    40182541/s  3t   170884670/s  ycsb-A    614985/s  prime  1.20 us/pg  rss 0.06 GB
+coldread lmdb 300000: 1362 ns a get cold, 988 unchurned, cold slower in 32 of 32 rounds of 256 gets; unchurned: wall 9898 us, own cpu 9096, others' cpu 7, preempted 0; cold: wall 14848 us, own cpu 13757, others' cpu 58236, preempted 0
+     89s  size    300000  rep 0 (warmup)  lmdb            load     928992 ops/s  read    1420082/s  3t    5546966/s  scan    47313254/s  3t   219445829/s  ycsb-A    109816/s  prime  1.02 us/pg  rss 0.06 GB
+coldread rocksdb-tuned 300000: 5108 ns a get cold, 2810 unchurned, cold slower in 31 of 32 rounds of 256 gets; unchurned: wall 24718 us, own cpu 23917, others' cpu 8, preempted 0; cold: wall 46620 us, own cpu 39925, others' cpu 36754, preempted 0
+    116s  size    300000  rep 0 (warmup)  rocksdb-tuned   load    1129856 ops/s  read     540369/s  3t    1771864/s  scan    12595018/s  3t    30116551/s  ycsb-A    369725/s  prime  1.11 us/pg  rss 0.06 GB
+coldread supdb-ingest 300000: 751 ns a get cold, 450 unchurned, cold slower in 32 of 32 rounds of 256 gets; unchurned: wall 4822 us, own cpu 4426, others' cpu 1, preempted 0; cold: wall 8835 us, own cpu 8290, others' cpu 31489, preempted 0
+    122s  size    300000  rep 0 (warmup)  supdb-ingest    load    3061289 ops/s  read    2017037/s  3t    7780360/s  scan    49328507/s  3t   158824382/s  ycsb-A   2635309/s  prime  1.15 us/pg  rss 0.06 GB
+coldread lmdb-nosync 300000: 1572 ns a get cold, 903 unchurned, cold slower in 32 of 32 rounds of 256 gets; unchurned: wall 8838 us, own cpu 8244, others' cpu 3, preempted 0; cold: wall 17199 us, own cpu 15195, others' cpu 30168, preempted 0
+    131s  size    300000  rep 0 (warmup)  lmdb-nosync     load    1666238 ops/s  read     947656/s  3t    4915677/s  scan    48299604/s  3t   135303367/s  ycsb-A   1019734/s  prime  1.12 us/pg  rss 0.06 GB
+coldread rocksdb-tuned-nosync 300000: 4178 ns a get cold, 2717 unchurned, cold slower in 32 of 32 rounds of 256 gets; unchurned: wall 23896 us, own cpu 23191, others' cpu 8, preempted 0; cold: wall 40550 us, own cpu 36230, others' cpu 44073, preempted 0
+    156s  size    300000  rep 0 (warmup)  rocksdb-tuned-nosync load    2184245 ops/s  read     552189/s  3t    2093813/s  scan     6816365/s  3t    34397479/s  ycsb-A    812656/s  prime  1.11 us/pg  rss 0.06 GB
+coldread supdb-heldnoframes 300000: 758 ns a get cold, 987 unchurned, cold slower in 28 of 32 rounds of 256 gets; unchurned: wall 9749 us, own cpu 6107, others' cpu 38, preempted 0; cold: wall 8914 us, own cpu 8272, others' cpu 41482, preempted 0
+    163s  size    300000  rep 0 (warmup)  supdb-heldnoframes load    3296540 ops/s  read    2595891/s  3t    9737897/s  scan    55754724/s  3t   230726423/s  ycsb-A   2759972/s  prime  1.03 us/pg  rss 0.06 GB
+coldread faster 300000: 835 ns a get cold, 699 unchurned, cold slower in 28 of 32 rounds of 256 gets; unchurned: wall 7259 us, own cpu 6832, others' cpu 4, preempted 0; cold: wall 9864 us, own cpu 9318, others' cpu 31845, preempted 0
+    172s  size    300000  rep 0 (warmup)  faster          load     422203 ops/s  read    1756151/s  3t    6027396/s  scan         NaN/s  3t           0/s  ycsb-A   2043384/s  prime  1.26 us/pg  rss 0.06 GB
+coldread supdb 300000: 855 ns a get cold, 537 unchurned, cold slower in 31 of 32 rounds of 256 gets; unchurned: wall 5712 us, own cpu 5283, others' cpu 14, preempted 0; cold: wall 10667 us, own cpu 10029, others' cpu 35819, preempted 0
+    180s  size    300000  rep 1  supdb           load    1251763 ops/s  read    1989163/s  3t    7187186/s  scan    28663307/s  3t   288272850/s  ycsb-A    648079/s  prime  1.05 us/pg  rss 0.09 GB
+coldread supdb-nozpages 300000: 780 ns a get cold, 693 unchurned, cold slower in 29 of 32 rounds of 256 gets; unchurned: wall 7949 us, own cpu 6414, others' cpu 38, preempted 0; cold: wall 9495 us, own cpu 8879, others' cpu 39583, preempted 0
+    187s  size    300000  rep 1  supdb-nozpages  load    1235080 ops/s  read    1941469/s  3t    7509989/s  scan    26424028/s  3t   204080206/s  ycsb-A    518298/s  prime  1.04 us/pg  rss 0.08 GB
+coldread supdb-forms 300000: 691 ns a get cold, 400 unchurned, cold slower in 31 of 32 rounds of 256 gets; unchurned: wall 4229 us, own cpu 3884, others' cpu 2, preempted 0; cold: wall 8083 us, own cpu 7499, others' cpu 41605, preempted 0
+    193s  size    300000  rep 1  supdb-forms     load    1143082 ops/s  read    2528467/s  3t   11083449/s  scan    48916508/s  3t   237537264/s  ycsb-A    710045/s  prime  1.20 us/pg  rss 0.11 GB
+coldread supdb-settle 300000: 780 ns a get cold, 524 unchurned, cold slower in 32 of 32 rounds of 256 gets; unchurned: wall 5559 us, own cpu 5105, others' cpu 2, preempted 0; cold: wall 11455 us, own cpu 9061, others' cpu 37779, preempted 0
+    200s  size    300000  rep 1  supdb-settle    load    1203128 ops/s  read    1962217/s  3t   10766124/s  scan    41758687/s  3t   261355482/s  ycsb-A    622131/s  prime  1.12 us/pg  rss 0.12 GB
+coldread supdb-nosnap 300000: 739 ns a get cold, 542 unchurned, cold slower in 31 of 32 rounds of 256 gets; unchurned: wall 5767 us, own cpu 5323, others' cpu 92, preempted 0; cold: wall 8762 us, own cpu 8239, others' cpu 47673, preempted 0
+    207s  size    300000  rep 1  supdb-nosnap    load    1439025 ops/s  read    2337396/s  3t   10430632/s  scan    55657150/s  3t   173806348/s  ycsb-A    674546/s  prime  0.97 us/pg  rss 0.11 GB
+run failed: supdb-noadvice at 300000: the cold reads were slower than the unchurned rounds beside them in 14 of 32, 750 ns a get against 755 (unchurned: wall 8657 us, own cpu 7823, others' cpu 249, preempted 0; cold: wall 9377 us, own cpu 8672, others' cpu 42468, preempted 0); the attempt before it slower in 12 of 32, 701 ns against 731: the cell cannot say its reads were cold, and a cold cell that cannot say so is the warm one

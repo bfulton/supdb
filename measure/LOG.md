@@ -864,3 +864,48 @@ not whole and tell the coordinator the class.
   B 1073741824 and 1342177280, numbered and ids, 3M and 10M: 17:52:19Z to 19:44:27Z.
 - All 20 pairings exit 0, 40 tables whole, no kill. Tables and heads:
   `measure/pairs54/`; times per pairing: `measure/logs/floor54.log`.
+
+## 27. Quick row, numbered keys, `5488cd3c`
+
+- Command: `cd /home/user/h54 && sh scripts/check.sh quick` (sitting 1), then
+  `cd /home/user/h54/bench && ./target/release/bench run --resume runs-ci/inflight/20261202T195320Z-5488cd3`
+  (the group's own command would remove `runs-ci` and the ledger with it);
+  the gate run by hand after. The two `SUPDB_AWS_*` variables unset. Same
+  boot (2.30GHz, up since 2026-12-02T01:30Z).
+- Four sittings, each one's whole stderr in `measure/logs/quick-num-5488cd3/`:
+  1. 19:53:18Z to 20:06:51Z, refused `lmdb at 100000` (rep 5), 21 of 32
+     after 20 of 32; 12 second attempts passed before it.
+  2. 20:07:08Z to 20:11:13Z, refused `supdb-heldnoframes at 300000` (rep 0,
+     the warm-up), 18 of 32 after 19 of 32; 2 second attempts passed.
+  3. 20:11:18Z to 20:14:53Z, rep 0 landed; refused `supdb-noadvice at 300000`
+     (rep 1), 14 of 32 after 12 of 32.
+  4. 20:15:00Z to 20:29:45Z, exit 0, 13 second attempts passed; row written.
+- Row: `measure/rows-5488cd3/quick/20261202T195320Z-5488cd3.json`.
+- Cold cells: 383 passes said cold, 27 of them at the second attempt
+  (lmdb 300k x2; lmdb-nosync 30k; rocksdb-tuned 100k, 300k x2;
+  rocksdb-tuned-nosync 10k, 100k x2; supdb 300k; supdb-cache256 300k;
+  supdb-forms 300k; supdb-heldnoframes 300k x4; supdb-ingest 10k, 100k;
+  supdb-noadvice 100k; supdb-nosnap 30k x2; supdb-nozpages 300k;
+  supdb-settle 30k x2, 100k, 300k x2); 3 refused (lmdb 100k;
+  supdb-heldnoframes 300k; supdb-noadvice 300k). No rep refused twice.
+- Gate `bench gate runs-ci/quick/<row> --runs runs` (exit 1;
+  `measure/logs/h54-quick-num-gate.txt`), 10 prior rows of the class:
+  `host: OUT OF BAND -- mem-floor ops_per_s median 5460762 against the window's medians [6962337, 21764407]; page-floor pages_per_s median 645300 against the window's medians [725732, 882657]`;
+  `comparators: 18 below their window`;
+  `REGRESSED: 40 of 2288 quantities are worse than every row in the window; 7 withheld from the machine`.
+  The 40 are the load's `device_bytes_per_byte` on the ten supdb arms at
+  the four rungs (the stepped quantity). The other lines it prints are the
+  two floors and comparators' cells (FASTER, RocksDB).
+- The host read slower in this row than in the baseline's quick row of
+  the class (`20261128T110128Z-b3a043d`): mem-floor 0.53x, wal-floor
+  0.72x, page-floor 0.84x; the comparators' rate cells 0.80x by the median
+  (tenth to ninetieth percentile 0.58x to 1.02x), 94 of 456 with every rep
+  apart. The full row of ids earlier on this boot read the comparators at
+  1.16x of the baseline's. So the reading against the baseline
+  (`measure/cmp/rec-quick-num-vs-baseline.txt`) is no verdict in either
+  direction and its lists are not quoted.
+- (a) comparators ahead, every rep apart (`measure/cmp/rec-quick-num.txt`),
+  53 cells; the rates: FASTER over `supdb-heldnoframes` in `read-cold` at
+  10,000 (1.23x), `ycsbs-B` at 10,000 (2.10x), `threads-A` at 30,000 (1.14x
+  at 1t, 1.29x at 3t), `ycsb-F` at 300,000 (1.49x). The rest are bytes on
+  disk, device bytes and the recovery opens.
