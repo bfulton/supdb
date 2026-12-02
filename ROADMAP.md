@@ -1065,6 +1065,14 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   once in fifty passes, its thread's CPU doubled (the comment in
   `cold_reads`). Dropping the pairs whose reader was switched out leaves a
   control not the faster in 6 pairs of 100 where alone it is 2, so the
-  switch is not the whole of it. Done when a first attempt is refused
-  beside four spinning loops no more often than alone, the liar still
-  refused.
+  switch is not the whole of it. And alone on a machine, once: in the
+  full row of ids at `5488cd3c`, on a host with nothing beside the run,
+  LMDB's cell at a million keys was refused on both attempts and the run
+  ended there, half an hour in, to be taken up from its ledger. Its
+  control rounds read 1,780 and 1,812 ns a get where LMDB's under the
+  other policy, the same tree, had read 1,260 a pass before, the reader
+  never switched out and its CPU its wall: the control was dear, the cold
+  rounds were not cheap. Done when a first attempt is refused beside four
+  spinning loops no more often than alone, the liar still refused, and
+  what makes a control read as dear as its cold rounds on a quiet machine
+  is named by a count taken in the pass that shows it.
