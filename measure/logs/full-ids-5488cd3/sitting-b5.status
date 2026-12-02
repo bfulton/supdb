@@ -1,0 +1,9 @@
+name h54-full-ids-b5
+dir /home/user/h54/bench
+cmd ./target/release/bench run --resume /home/user/base/h54rows/inflight/20261202T013032Z-5488cd3
+tmpdir /home/user/base/tmp/h54-full-ids-b5
+/dev/vda        252G   56G   13G  82% /
+env-check: (end)
+start 2026-12-02T06:28:21Z
+end 2026-12-02T07:27:09Z
+exit 0

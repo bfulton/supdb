@@ -721,3 +721,31 @@ Boot of 2026-12-02T01:30Z, 2.30GHz class.
   times running.
 - Count so far: four refusals (lmdb 1M; supdb, lmdb-nosync, lmdb at 3M);
   eight first attempts failed and passed at the second.
+- Sitting 5, 06:28:21Z to 07:27:09Z, exit 0, taken up at rep 6 of
+  3,000,000 (taken again whole); reps 6 and 7 landed with no second
+  attempt and the row was written: "banked rungs through 3000000". The
+  run's own clock at the end of sitting 5: 3,527 s.
+- Row: `measure/rows-5488cd3/full/20261202T013032Z-5488cd3.json` (kills 0,
+  later sittings 4). One boot, 2.30GHz, up since 2026-12-02T01:30Z.
+- Cold cells in this row, from the five sittings' `coldread` lines: 297
+  passes said their reads were cold (8 a rung and arm below 3,000,000; at
+  3,000,000 nine for `supdb`, `lmdb`, `lmdb-nosync` and ten for the other
+  three, the cut reps' passes taken again among them); 8 of those at the
+  second attempt (supdb 30k; lmdb 100k; lmdb-nosync 1M; lmdb 3M twice;
+  supdb 3M twice; rocksdb-tuned 3M); 4 passes refused after two attempts
+  (lmdb 1M; supdb, lmdb-nosync, lmdb at 3M). No rep was refused twice.
+- Gate `bench gate <row> --runs runs` (exit 0; `measure/logs/h54-full-ids-gate.txt`):
+  0 prior rows of the class with ids in the checkout's `runs`, no band for
+  any of 1372 quantities: `ok: nothing worse than the window (0 flagged)`.
+- (a) comparators ahead, every rep apart (`measure/cmp/rec-full-ids.txt`),
+  70 cells: bytes on disk, device bytes and the recovery opens; no rate.
+- A reading, not a verdict, against the baseline's full ids row of this
+  class (`20261128T193807Z-b3a043d`, another boot; floor
+  `floor-supdb-core-ids`; `measure/cmp/rec-full-ids-vs-baseline.txt`): the
+  comparators' rates here are 1.157x the baseline's by the median (tenth to
+  ninetieth percentile 0.998x to 1.463x). (b) none. (c) past the floor
+  with every rep apart, 9 cells, 5 of them with a comparator moved the same
+  way; the four that stand: `supdb` 30k scan-lag updates at 10% 1.26x, 100k
+  reads 2t 1.66x, 3M recover open 0.69x; `supdb-ingest` 30k scan 3t 1.74x.
+  The mixes, `read-cold` and the load's device bytes are stepped by #49 and
+  not compared (468 cells).
