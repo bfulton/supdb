@@ -1,0 +1,418 @@
+
+=== bench ===
+
+== build ==
+   Compiling supdb-bench v0.2.0 (/home/user/supdb/bench)
+    Finished `release` profile [optimized + debuginfo] target(s) in 1m 37s
+
+== test ==
+   Compiling libc v0.2.189
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.24
+   Compiling find-msvc-tools v0.1.12
+   Compiling shlex v2.0.1
+   Compiling glob v0.3.4
+   Compiling rand_core v0.6.4
+   Compiling siphasher v1.0.3
+   Compiling syn v2.0.119
+   Compiling phf_shared v0.11.3
+   Compiling jobserver v0.1.35
+   Compiling rand v0.8.8
+   Compiling cc v1.4.5
+   Compiling clang-sys v1.9.1
+   Compiling serde_core v1.0.229
+   Compiling phf_generator v0.11.3
+   Compiling minimal-lexical v0.2.1
+   Compiling regex-syntax v0.8.11
+   Compiling memchr v2.8.3
+   Compiling cfg-if v1.0.4
+   Compiling regex-automata v0.4.18
+   Compiling libloading v0.8.9
+   Compiling nom v7.1.3
+   Compiling bindgen v0.72.1
+   Compiling either v1.18.0
+   Compiling cexpr v0.6.0
+   Compiling itertools v0.13.0
+   Compiling regex v1.13.1
+   Compiling lz4-sys v1.11.1+lz4-1.10.0
+   Compiling syn v3.0.5
+   Compiling zmij v1.0.23
+   Compiling serde v1.0.229
+   Compiling phf_macros v0.11.3
+   Compiling bitflags v2.13.1
+   Compiling shlex v1.3.0
+   Compiling rustc-hash v2.1.3
+   Compiling crossbeam-utils v0.8.23
+   Compiling phf v0.11.3
+   Compiling doxygen-rs v0.4.2
+   Compiling serde_json v1.0.151
+   Compiling lmdb-master-sys v0.2.6
+   Compiling serde_derive v1.0.229
+   Compiling ring v0.17.14
+   Compiling itoa v1.0.18
+   Compiling bincode v1.3.3
+   Compiling librocksdb-sys v0.17.3+10.4.2
+   Compiling crossbeam-queue v0.3.14
+   Compiling twox-hash v2.1.4
+   Compiling byteorder v1.5.0
+   Compiling heed-traits v0.20.0
+   Compiling heed-types v0.20.1
+   Compiling lz4_flex v0.11.7
+   Compiling getrandom v0.2.17
+   Compiling synchronoise v1.0.1
+   Compiling supdb-bench v0.2.0 (/home/user/supdb/bench)
+   Compiling page_size v0.6.0
+   Compiling memmap2 v0.9.11
+   Compiling untrusted v0.9.0
+   Compiling once_cell v1.21.4
+   Compiling supdb v0.1.0 (/home/user/supdb)
+   Compiling heed v0.20.5
+   Compiling rocksdb v0.23.0
+    Finished `checked` profile [optimized + debuginfo] target(s) in 7m 16s
+     Running unittests src/lib.rs (target/checked/build/supdb-bench/bede2b7740fc42b0/out/supdb_bench-bede2b7740fc42b0)
+
+running 158 tests
+test bound::attached::a_deserialized_bound_is_attached_and_its_drop_touches_nothing ... ok
+test bound::tests::a_controller_without_the_process_group_refuses_naming_it ... ok
+test bound::room::a_squeeze_puts_the_limit_back ... ok
+test bound::tests::a_delegated_v2_group_puts_the_run_in_a_leaf_and_each_pass_in_one_of_its_own ... ok
+test bound::tests::a_stale_sibling_with_contents_is_reported_not_removed ... ok
+test bound::tests::a_pass_process_writes_its_own_pid_into_its_group_before_the_exec ... ok
+test bound::tests::stat_takes_the_groups_own_keys_and_not_the_totals ... ok
+test bound::tests::the_controllers_mount_is_the_cgroup_mount_with_memory_in_its_options ... ok
+test bound::tests::the_memory_controllers_path_is_read_off_its_own_line ... ok
+test bound::tests::the_unified_path_is_the_zero_line_and_its_mount_the_cgroup2_one ... ok
+test bound::tests::the_v2_stat_is_read_under_v1s_names_and_the_events_max_is_the_failcnt ... ok
+test bound::tests::a_v2_group_that_is_not_delegated_is_shared_at_its_bound_and_refused_at_any_other ... ok
+test bound::tests::a_v1_run_group_holds_no_process_and_each_pass_gets_its_own ... ok
+test engines::tests::a_consumed_value_is_copied_into_the_threads_buffer ... ok
+test bound::room::the_room_above_a_group_is_the_tightest_limit_above_it ... ok
+test engines::dense::tests::the_dense_probe_reads_back_what_it_was_given_across_a_reopen ... ok
+test engines::dense::tests::a_shuffled_load_fills_its_slots_out_of_order ... ok
+test engines::tests::durability_is_an_axis_the_matching_checks ... ok
+test engines::tests::a_one_writer_rmw_lands_over_a_write_that_came_between ... ok
+test engines::tests::a_segment_reads_the_same_plain_and_through_an_envelope ... ok
+test engines::tests::each_auto_arm_is_its_base_and_the_nozpages_arm_differs_in_the_form_alone ... ok
+test engines::tests::faster_divides_a_bound_between_its_index_and_its_log ... ok
+test engines::tests::each_single_option_arm_differs_from_the_zpages_arm_in_that_option_alone ... ok
+test engines::tests::the_auto_drop_arm_differs_from_its_base_in_the_drop_alone ... ok
+test engines::tests::each_stride_arm_is_its_sibling_and_the_one_option_its_name_says ... ok
+test engines::tests::the_auto_shift_arms_differ_from_their_bases_in_their_option_alone ... ok
+test engines::tests::the_arms_state_says_what_a_damaged_form_file_did ... ok
+test engines::tests::the_buffered_comparators_differ_from_the_durable_ones_in_the_sync ... ok
+test engines::tests::the_controller_arms_differ_from_the_controllers_in_their_option_alone ... ok
+test engines::tests::the_dirkey_arm_asks_the_kernel_and_the_cipher_arms_a_cipher ... ok
+test engines::tests::the_compressing_rocksdb_is_the_tuned_arm_with_lz4 ... ok
+test engines::tests::the_cipher_arms_differ_from_supdb_cipher_in_their_one_option ... ok
+test engines::tests::the_held_arm_writes_no_commit_and_sits_in_fasters_row ... ok
+test engines::tests::the_nodrop_arm_differs_from_the_zpages_arm_in_the_drop_alone ... ok
+test engines::tests::the_memory_arms_differ_from_supdb_in_their_option_alone ... ok
+test engines::tests::the_ordread_arm_differs_from_nocache_in_the_partition_read_path_alone ... ok
+test engines::tests::the_readahead_arm_differs_from_lmdb_in_one_flag ... ok
+test engines::tests::the_raw_cache_arm_differs_from_the_combined_arm_in_the_cache_reads_alone ... ok
+test engines::tests::the_removal_arms_differ_from_their_default_in_the_one_option ... ok
+test engines::tests::the_matching_check_excuses_what_one_arm_cannot_have_and_nothing_else ... ok
+test engines::tests::the_shared_arm_is_the_inline_held_arm_with_its_table_shared ... ok
+test engines::tests::the_tofit_arms_differ_from_their_defaults_in_the_one_option ... ok
+test engines::tests::a_store_reopened_where_its_predecessor_was_is_a_fresh_store ... ok
+test env::tests::a_mapped_volume_is_ram_backed_only_where_what_it_maps_is ... ok
+test env::tests::a_virtual_block_device_is_told_from_a_disk_by_its_link ... ok
+test figures::tests::a_row_keeps_the_arms_the_rosters_no_longer_name ... ok
+test figures::tests::every_roster_arm_has_a_legend_name ... ok
+test figures::tests::nice_axes_end_on_a_round_number_above_the_max ... ok
+test figures::tests::power_labels ... ok
+test figures::tests::si_suffixes ... ok
+test figures::tests::the_curves_order_does_not_depend_on_which_arms_this_host_builds ... ok
+test figures::tests::the_latest_copy_is_the_newest_rows_class_and_the_drawing_is_a_function_of_the_rows ... ok
+test figures::tests::the_memory_groups_figures_are_the_pairs_and_no_arms_alone ... ok
+test gate::tests::a_byte_ratio_is_judged_whatever_the_floors_say ... ok
+test gate::tests::a_comparator_alone_never_fails_the_gate ... ok
+test gate::tests::a_comparator_below_its_window_withholds_the_arms_verdict_there ... ok
+test gate::tests::a_floor_alone_never_fails_the_gate ... ok
+test engines::tests::the_zpages_arm_differs_from_nocache_in_the_option_alone ... ok
+test gate::tests::a_missing_runs_directory_is_no_history ... ok
+test gate::tests::a_floor_below_the_window_withholds_every_machine_verdict ... ok
+test gate::tests::a_regression_on_a_machine_in_band_still_fails ... ok
+test gate::tests::a_row_within_the_band_passes ... ok
+test gate::tests::a_row_with_a_kill_fails_the_gate_a_retaken_reps_included ... ok
+test gate::tests::a_window_without_floors_says_it_has_no_control ... ok
+test gate::tests::an_unknown_quantity_is_an_error_not_a_guess ... ok
+test gate::tests::another_class_is_not_history ... ok
+test gate::tests::another_key_shape_is_not_history ... ok
+test gate::tests::better_than_every_prior_is_flagged_not_failed ... ok
+test gate::tests::every_arm_is_named_as_engine_or_comparator ... ok
+test gate::tests::every_count_per_op_is_a_cost_whatever_its_suffix ... ok
+test gate::tests::every_threaded_quantity_is_named ... ok
+test gate::tests::a_seek_floor_faster_than_its_window_withholds_as_a_slow_one_does ... ok
+test gate::tests::slower_reads_regress_and_higher_p99_regresses ... ok
+test gate::tests::two_prior_rows_is_not_a_band ... ok
+test engines::tests::thread_writers_write_the_store_the_arm_reads ... ok
+test hist::boundary_tests::every_reported_percentile_is_monotonic ... ok
+test hist::tests::a_rare_stall_shows_in_the_tail_and_not_the_mean ... ok
+test hist::boundary_tests::exact_percentile_boundaries_do_not_skip_a_bucket ... ok
+test hist::tests::empty_histogram_is_not_a_panic ... ok
+test hist::tests::merge_preserves_total_and_extremes ... ok
+test hist::tests::percentiles_are_within_precision ... ok
+test hist::tests::small_values_are_exact ... ok
+test ledger::tests::a_rep_is_whole_by_its_file_and_a_cut_rep_names_what_it_holds ... ok
+test ledger::tests::a_resume_is_refused_by_stamp_build_or_class_and_names_which ... ok
+test ledger::tests::a_cut_rep_taken_again_keeps_its_kills_and_drops_its_passes ... ok
+test machine::tests::detects_something_sane ... ok
+test gate::tests::the_window_is_the_last_ten ... ok
+test proto::tests::a_key_reads_back_the_value_it_was_last_written_with ... ok
+test proto::tests::the_packed_layout_reads_back_values_of_any_length ... ok
+test ledger::tests::floors_and_head_round_trip_and_a_headless_directory_is_not_a_ledger ... ok
+test proto::tests::the_shared_table_reads_the_last_write_of_each_key_over_its_base ... ok
+test row::tests::a_bound_is_its_own_class ... ok
+test row::tests::a_key_shape_is_its_own_class ... ok
+test row::tests::a_row_round_trips ... ok
+test row::tests::civil_dates ... ok
+test row::tests::a_rows_build_is_absent_before_the_field_and_kept_after ... ok
+test row::tests::slugs ... ok
+test run::tests::a_blockwatch_line_carries_the_census ... ok
+test engines::tests::the_stride_arms_count_the_files_they_built_and_the_reads_those_served ... ok
+test run::tests::a_count_is_named_under_every_suffix_a_rate_carries ... ok
+test run::tests::a_forced_form_that_is_not_in_use_is_refused ... ok
+test run::tests::a_forced_form_with_a_form_file_out_of_service_or_reads_gone_raw_is_refused ... ok
+test proto::tests::writers_on_threads_make_one_entry_a_key_and_nobody_reads_a_torn_value ... ok
+test row::tests::every_banked_row_keeps_its_class ... ok
+test run::tests::a_pass_short_of_room_above_its_bound_is_reported ... ok
+test run::tests::a_quantity_the_gate_cannot_judge_is_refused_where_it_is_recorded - should panic ... ok
+test run::tests::a_reopened_store_is_held_to_what_was_acknowledged ... ok
+test run::tests::a_reps_order_gives_no_arm_one_predecessor ... ok
+test run::tests::a_row_is_of_its_plans_keys_and_its_build ... ok
+test run::tests::a_stride_arm_with_no_stride_file_after_the_load_is_refused ... ok
+test run::tests::a_threaded_quantity_names_its_count_and_nothing_else_does ... ok
+test run::tests::every_quantity_the_runner_records_has_a_direction ... ok
+test run::tests::holm_holds_what_the_family_supports_and_stops_at_the_first_miss ... ok
+test run::tests::shares_sum_to_the_work_and_differ_by_at_most_one ... ok
+test run::tests::the_cold_reads_run_in_core_where_asked_and_read_better_the_higher ... ok
+test run::tests::the_devices_read_ios_and_ticks_are_its_first_and_fourth_fields ... ok
+test run::tests::the_divisor_floors_at_a_thousand_and_divides_nothing_at_quick_and_full ... ok
+test run::tests::a_bounded_passes_start_enters_the_row ... ok
+test run::tests::the_major_faults_are_the_tenth_field_past_the_comm ... ok
+test run::tests::the_latest_mix_reads_the_keys_it_has_committed_and_no_others ... ok
+test run::tests::the_ordered_load_asks_whether_a_stride_arm_built_the_stride_form ... ok
+test run::tests::the_passes_parse_by_name_and_refuse_a_name_they_lack ... ok
+test run::tests::the_prime_under_a_bound_is_at_most_an_eighth_of_it ... ok
+test run::tests::the_read_phase_asks_whether_a_forced_arm_read_through_its_form ... ok
+test run::tests::the_read_throughs_places_are_the_families_unless_named ... ok
+test run::tests::the_recovery_workloads_run_in_core_rows_and_elsewhere_by_name ... ok
+test run::tests::the_scrambled_mixes_read_existing_keys_from_a_spread_head ... ok
+test run::tests::a_pairing_carries_every_quantity_a_row_carries ... ok
+test run::tests::the_seek_floor_reads_the_same_offsets_each_time ... ok
+test run::tests::the_shuffled_load_asks_whether_a_forced_arm_covers_the_second_store ... ok
+test run::tests::the_stop_seam_names_a_rep_or_an_arm_of_it ... ok
+test run::tests::the_thread_counts_stop_one_short_of_the_cores ... ok
+test run::tests::the_warmup_rep_is_run_only_where_the_arms_share_the_process ... ok
+test run::tests::the_second_mix_family_reports_six_rates_under_its_pass ... ok
+test stats::tests::ci_is_deterministic_and_inside_the_range ... ok
+test stats::tests::median_of_odd_and_even ... ok
+test tests::a_bottom_drops_the_rungs_below_it ... ok
+test tests::every_scale_round_trips_by_name_and_has_its_reps ... ok
+test tests::ladder_is_one_three_ten ... ok
+test tests::the_ooc_ladder_is_the_two_rungs_either_side_of_the_bound ... ok
+test workload::perm_tests::is_a_permutation ... ok
+test workload::perm_tests::is_not_the_identity ... ok
+test workload::tests::a_grown_zipfian_is_the_zipfian_over_the_grown_space ... ok
+test run::tests::the_pass_refuses_a_forced_arm_that_covers_nothing_and_runs_one_that_does ... ok
+test workload::tests::every_generator_stays_in_range ... ok
+test workload::tests::keys_are_sixteen_digits_and_distinct ... ok
+test workload::tests::sequential_covers_the_space_in_order ... ok
+test workload::tests::the_hash_is_ycsbs_fnv ... ok
+test workload::tests::compressibility_is_actually_a_dial ... ok
+test workload::tests::the_ids_are_spread_as_independent_draws_are ... ok
+test workload::tests::the_latest_distribution_follows_the_newest_key ... ok
+test workload::tests::the_scrambled_zipfian_spreads_the_hot_keys_it_keeps ... ok
+test workload::tests::the_scrambled_zipfians_constant_is_ycsbs_sum ... ok
+test workload::tests::values_do_not_share_an_identical_prefix ... ok
+test workload::tests::zipfian_is_skewed_and_uniform_is_not ... ok
+test workload::tests::the_ids_ascend_with_the_index_and_an_insert_falls_among_them ... ok
+test run::tests::threaded_readers_read_the_loaded_store ... ok
+test run::tests::a_pass_reads_its_store_through_before_each_phase_an_arm_reaches_by_another_road ... ok
+
+test result: ok. 158 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.63s
+
+     Running unittests src/main.rs (target/checked/build/supdb-bench/b16fc0f79ccbe3d6/out/bench-b16fc0f79ccbe3d6)
+
+running 1 test
+test tests::a_bound_not_in_whole_mebibytes_is_refused ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/bound_isolation.rs (target/checked/build/supdb-bench/c831bbf6c2ec9ea9/out/bound_isolation-c831bbf6c2ec9ea9)
+
+running 1 test
+test a_pass_bound_sees_nothing_the_run_holds ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s
+
+     Running tests/cold.rs (target/checked/build/supdb-bench/f62d2e71dd824300/out/cold-f62d2e71dd824300)
+
+running 2 tests
+test cold_reads_whose_churn_did_not_take_are_refused ... ok
+test a_runs_cold_reads_enter_its_row_and_a_pairing_carries_them ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 47.22s
+
+     Running tests/devbytes.rs (target/checked/build/supdb-bench/e560bc7e443b4baa/out/devbytes-e560bc7e443b4baa)
+
+running 1 test
+test the_devices_counter_takes_what_reached_the_device_and_nothing_dropped_before_it ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running tests/fresh_process.rs (target/checked/build/supdb-bench/f35b5bb562481d60/out/fresh_process-f35b5bb562481d60)
+
+running 2 tests
+one-pass SPEC: the spec file `run` wrote is required
+one-pass failed: the pass's spec /nonexistent/supdb-next-no-such-spec.json: No such file or directory (os error 2)
+test the_pass_command_without_its_spec_is_refused ... ok
+bench run: scale quick on Intel(R) Xeon(R) Processor @ 2.30GHz (1 reps, rungs 10000, arms supdb)
+      0s  floors rep 0 (warmup)  wal    1782057 ops/s  mmap    19.92 GB/s  chase   5926360/s  page  1.49 us
+      0s  floors rep 1  wal    1657292 ops/s  mmap    14.89 GB/s  chase   5770570/s  page  1.54 us
+      0s  reclaimed the scan floor's file, 0.0 GB
+coldread supdb 10000: 734 ns a get cold, 272 unchurned, cold slower in 32 of 32 rounds of 156 gets; unchurned: wall 2291 us, own cpu 2002, others' cpu 349, preempted 0; cold: wall 6776 us, own cpu 6299, others' cpu 51196, preempted 0
+      2s  size     10000  rep 1  supdb           load    1082186 ops/s  read    4011624/s  3t   21330770/s  scan    53799018/s  3t   292794732/s  ycsb-A    462410/s  prime  1.09 us/pg  rss 0.04 GB
+      2s  banked rungs through 10000 to /home/user/base/tmp/handin/supdb-next-freshproc-11590/fresh/quick/20261202T221858Z-004e5c5.json
+/home/user/base/tmp/handin/supdb-next-freshproc-11590/fresh/quick/20261202T221858Z-004e5c5.json
+bench run: scale quick on Intel(R) Xeon(R) Processor @ 2.30GHz (1 reps, rungs 10000, arms supdb)
+      0s  floors rep 0 (warmup)  wal    1220160 ops/s  mmap    11.25 GB/s  chase   4469627/s  page  1.59 us
+      0s  floors rep 1  wal    1336980 ops/s  mmap    10.74 GB/s  chase   4759434/s  page  1.65 us
+      0s  reclaimed the scan floor's file, 0.0 GB
+coldread supdb 10000: 823 ns a get cold, 444 unchurned, cold slower in 31 of 32 rounds of 156 gets; unchurned: wall 3351 us, own cpu 3017, others' cpu 212, preempted 0; cold: wall 7407 us, own cpu 6838, others' cpu 38475, preempted 0
+      2s  size     10000  rep 0 (warmup)  supdb           load     668310 ops/s  read    3107766/s  3t   14791419/s  scan    55402583/s  3t   278455533/s  ycsb-A    358483/s  prime  1.17 us/pg  rss 0.04 GB
+coldread supdb 10000: 636 ns a get cold, 469 unchurned, cold slower in 29 of 32 rounds of 156 gets; unchurned: wall 3525 us, own cpu 3194, others' cpu 377, preempted 0; cold: wall 5862 us, own cpu 5513, others' cpu 55312, preempted 0
+      4s  size     10000  rep 1  supdb           load     896442 ops/s  read    5208358/s  3t   24147784/s  scan    59536922/s  3t   247529307/s  ycsb-A    300093/s  prime  1.01 us/pg  rss 0.04 GB
+      4s  banked rungs through 10000 to /home/user/base/tmp/handin/supdb-next-freshproc-11590/one/quick/20261202T221900Z-004e5c5.json
+/home/user/base/tmp/handin/supdb-next-freshproc-11590/one/quick/20261202T221900Z-004e5c5.json
+test a_pass_in_its_own_process_answers_the_row_the_pass_in_this_one_does ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.73s
+
+     Running tests/recover.rs (target/checked/build/supdb-bench/ee353f08531fa99d/out/recover-ee353f08531fa99d)
+
+running 2 tests
+crash-load SPEC: the spec file a pass wrote is required
+bench run: scale quick on Intel(R) Xeon(R) Processor @ 2.30GHz (1 reps, rungs 10000, arms supdb,lmdb,rocksdb-tuned,supdb-ingest,lmdb-nosync,rocksdb-tuned-nosync,supdb-heldnoframes)
+crash-load failed: the crash load's spec /nonexistent/supdb-next-no-such-crash-spec.json: No such file or directory (os error 2)
+test a_crash_load_with_no_spec_or_no_store_is_refused ... ok
+      0s  floors rep 0 (warmup)  wal    1441527 ops/s  mmap    10.22 GB/s  chase   4782111/s  page  1.58 us
+      0s  floors rep 1  wal    1978904 ops/s  mmap    11.78 GB/s  chase   5176335/s  page  1.48 us
+      0s  reclaimed the scan floor's file, 0.0 GB
+coldread supdb 10000: 745 ns a get cold, 370 unchurned, cold slower in 32 of 32 rounds of 156 gets; unchurned: wall 3015 us, own cpu 2654, others' cpu 244, preempted 0; cold: wall 6743 us, own cpu 6292, others' cpu 45447, preempted 0
+      2s  size     10000  rep 0 (warmup)  supdb           load    1195551 ops/s  read    5111037/s  3t   13587467/s  scan    41735008/s  3t   276424730/s  ycsb-A    673827/s  prime  1.06 us/pg  rss 0.04 GB
+coldread lmdb 10000: 851 ns a get cold, 568 unchurned, cold slower in 29 of 32 rounds of 156 gets; unchurned: wall 4512 us, own cpu 3866, others' cpu 4, preempted 0; cold: wall 7250 us, own cpu 6823, others' cpu 40348, preempted 0
+      4s  size     10000  rep 0 (warmup)  lmdb            load     933790 ops/s  read    3189949/s  3t   10590229/s  scan    57961942/s  3t   151331711/s  ycsb-A    231282/s  prime  1.09 us/pg  rss 0.04 GB
+coldread rocksdb-tuned 10000: 2455 ns a get cold, 2133 unchurned, cold slower in 31 of 32 rounds of 156 gets; unchurned: wall 12461 us, own cpu 9028, others' cpu 7, preempted 0; cold: wall 16725 us, own cpu 15770, others' cpu 39618, preempted 0
+      6s  size     10000  rep 0 (warmup)  rocksdb-tuned   load     643759 ops/s  read     678020/s  3t    5169383/s  scan     6586374/s  3t    21542139/s  ycsb-A    338827/s  prime  1.73 us/pg  rss 0.04 GB
+coldread supdb-ingest 10000: 727 ns a get cold, 416 unchurned, cold slower in 29 of 32 rounds of 156 gets; unchurned: wall 3317 us, own cpu 2965, others' cpu 125, preempted 0; cold: wall 6925 us, own cpu 6308, others' cpu 59663, preempted 0
+      8s  size     10000  rep 0 (warmup)  supdb-ingest    load    1151711 ops/s  read    2928563/s  3t   14204081/s  scan    80774139/s  3t   236055977/s  ycsb-A   3176928/s  prime  1.14 us/pg  rss 0.04 GB
+coldread lmdb-nosync 10000: 1054 ns a get cold, 535 unchurned, cold slower in 31 of 32 rounds of 156 gets; unchurned: wall 4286 us, own cpu 3711, others' cpu 0, preempted 0; cold: wall 9303 us, own cpu 8205, others' cpu 29184, preempted 0
+     10s  size     10000  rep 0 (warmup)  lmdb-nosync     load    1893305 ops/s  read    3038319/s  3t    8083678/s  scan    51156914/s  3t   131361665/s  ycsb-A   1566212/s  prime  1.10 us/pg  rss 0.04 GB
+coldread rocksdb-tuned-nosync 10000: 2605 ns a get cold, 1639 unchurned, cold slower in 32 of 32 rounds of 156 gets; unchurned: wall 10012 us, own cpu 9510, others' cpu 2, preempted 0; cold: wall 17635 us, own cpu 16342, others' cpu 50325, preempted 0
+     13s  size     10000  rep 0 (warmup)  rocksdb-tuned-nosync load    1072785 ops/s  read    1161402/s  3t    3049807/s  scan    14226836/s  3t    28128924/s  ycsb-A   1624634/s  prime  1.15 us/pg  rss 0.04 GB
+coldread supdb-heldnoframes 10000: 749 ns a get cold, 475 unchurned, cold slower in 30 of 32 rounds of 156 gets; unchurned: wall 3249 us, own cpu 2955, others' cpu 2, preempted 0; cold: wall 7272 us, own cpu 6543, others' cpu 50764, preempted 0; taken again, the attempt before it slower in 15, 747 ns against 745, unchurned: wall 6395 us, own cpu 5608, others' cpu 232, preempted 0
+     16s  size     10000  rep 0 (warmup)  supdb-heldnoframes load    1307503 ops/s  read    4356881/s  3t   15920161/s  scan    52086317/s  3t   255897193/s  ycsb-A   2418720/s  prime  1.29 us/pg  rss 0.04 GB
+coldread supdb 10000: 866 ns a get cold, 728 unchurned, cold slower in 25 of 32 rounds of 156 gets; unchurned: wall 5719 us, own cpu 5109, others' cpu 240, preempted 0; cold: wall 8003 us, own cpu 7434, others' cpu 49760, preempted 0
+     18s  size     10000  rep 1  supdb           load    1075297 ops/s  read    3535567/s  3t   23794718/s  scan    50027265/s  3t   393750859/s  ycsb-A    473972/s  prime  1.26 us/pg  rss 0.04 GB
+coldread lmdb 10000: 706 ns a get cold, 374 unchurned, cold slower in 31 of 32 rounds of 156 gets; unchurned: wall 2735 us, own cpu 2425, others' cpu 0, preempted 0; cold: wall 6276 us, own cpu 5851, others' cpu 50957, preempted 0
+     19s  size     10000  rep 1  lmdb            load     906907 ops/s  read    2977166/s  3t    6562364/s  scan    45961797/s  3t   182826019/s  ycsb-A    191300/s  prime  1.12 us/pg  rss 0.04 GB
+coldread rocksdb-tuned 10000: 2086 ns a get cold, 1209 unchurned, cold slower in 32 of 32 rounds of 156 gets; unchurned: wall 7945 us, own cpu 7200, others' cpu 5, preempted 0; cold: wall 14153 us, own cpu 13321, others' cpu 41468, preempted 0
+     22s  size     10000  rep 1  rocksdb-tuned   load    1124512 ops/s  read    1933615/s  3t    5396161/s  scan    14199140/s  3t    30943416/s  ycsb-A    231271/s  prime  1.00 us/pg  rss 0.04 GB
+coldread supdb-ingest 10000: 725 ns a get cold, 430 unchurned, cold slower in 32 of 32 rounds of 156 gets; unchurned: wall 3428 us, own cpu 3084, others' cpu 515, preempted 0; cold: wall 6842 us, own cpu 6318, others' cpu 37858, preempted 0
+     23s  size     10000  rep 1  supdb-ingest    load    1510877 ops/s  read    4138413/s  3t   14656310/s  scan    60589536/s  3t   198423853/s  ycsb-A   2879598/s  prime  1.36 us/pg  rss 0.05 GB
+coldread lmdb-nosync 10000: 849 ns a get cold, 410 unchurned, cold slower in 32 of 32 rounds of 156 gets; unchurned: wall 3198 us, own cpu 2763, others' cpu 3, preempted 0; cold: wall 7720 us, own cpu 7072, others' cpu 23756, preempted 0
+     25s  size     10000  rep 1  lmdb-nosync     load    1793043 ops/s  read    2484894/s  3t    8885461/s  scan    41645323/s  3t   103949629/s  ycsb-A   1102320/s  prime  1.14 us/pg  rss 0.05 GB
+coldread rocksdb-tuned-nosync 10000: 2401 ns a get cold, 1355 unchurned, cold slower in 32 of 32 rounds of 156 gets; unchurned: wall 8380 us, own cpu 7863, others' cpu 5, preempted 1; cold: wall 15616 us, own cpu 14888, others' cpu 46050, preempted 0
+     27s  size     10000  rep 1  rocksdb-tuned-nosync load    1210903 ops/s  read    1248460/s  3t    6260311/s  scan     9378277/s  3t    39411923/s  ycsb-A   1095975/s  prime  1.47 us/pg  rss 0.05 GB
+coldread supdb-heldnoframes 10000: 768 ns a get cold, 552 unchurned, cold slower in 30 of 32 rounds of 156 gets; unchurned: wall 4402 us, own cpu 3973, others' cpu 464, preempted 0; cold: wall 7287 us, own cpu 6710, others' cpu 44236, preempted 0
+     29s  size     10000  rep 1  supdb-heldnoframes load    1238246 ops/s  read    3835465/s  3t   17494843/s  scan    54715071/s  3t   260719708/s  ycsb-A   3755196/s  prime  1.36 us/pg  rss 0.05 GB
+     29s  banked rungs through 10000 to /home/user/base/tmp/handin/supdb-next-recover-12074/quick/20261202T221904Z-004e5c5.json
+/home/user/base/tmp/handin/supdb-next-recover-12074/quick/20261202T221904Z-004e5c5.json
+test a_row_carries_both_recoveries_for_every_arm ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 29.54s
+
+     Running tests/resume.rs (target/checked/build/supdb-bench/12669900771e63ae/out/resume-12669900771e63ae)
+
+running 7 tests
+test a_kill_in_a_rep_cut_and_taken_again_stays_the_rows_and_fails_the_gate ... ok
+test a_killed_pass_is_a_cell_of_the_row_and_the_run_goes_on ... ok
+test a_pairing_loses_a_killed_reps_pair_and_goes_on ... ok
+test a_rep_cut_between_arms_is_taken_again_whole_unless_passes_are_kept ... ok
+test a_rep_runs_its_arms_in_its_own_order ... ok
+test a_resume_refuses_another_binary_and_a_plan_of_its_own ... ok
+test a_run_cut_between_reps_is_taken_up_at_the_next_and_composes_the_row ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 33.87s
+
+     Running tests/trim.rs (target/checked/build/supdb-bench/ff6e47a97326e123/out/trim-ff6e47a97326e123)
+
+running 1 test
+test a_dropped_stores_freed_memory_is_returned_before_the_next_pass ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.40s
+
+
+== lint ==
+    Checking libc v0.2.189
+    Checking serde_core v1.0.229
+    Checking crossbeam-utils v0.8.23
+    Checking zmij v1.0.23
+    Checking memchr v2.8.3
+    Checking itoa v1.0.18
+    Checking crossbeam-queue v0.3.14
+    Checking heed-traits v0.20.0
+    Checking twox-hash v2.1.4
+    Checking byteorder v1.5.0
+    Checking cfg-if v1.0.4
+    Checking lz4_flex v0.11.7
+    Checking synchronoise v1.0.1
+   Compiling supdb-bench v0.2.0 (/home/user/supdb/bench)
+    Checking once_cell v1.21.4
+    Checking lz4-sys v1.11.1+lz4-1.10.0
+    Checking getrandom v0.2.17
+    Checking librocksdb-sys v0.17.3+10.4.2
+    Checking lmdb-master-sys v0.2.6
+    Checking page_size v0.6.0
+    Checking serde v1.0.229
+    Checking serde_json v1.0.151
+    Checking bitflags v2.13.1
+    Checking memmap2 v0.9.11
+    Checking untrusted v0.9.0
+    Checking bincode v1.3.3
+    Checking ring v0.17.14
+    Checking supdb v0.1.0 (/home/user/supdb)
+    Checking heed-types v0.20.1
+    Checking heed v0.20.5
+    Checking rocksdb v0.23.0
+    Finished `release` profile [optimized + debuginfo] target(s) in 18.62s
+workflows: every run block parses, none interpolates (73 blocks); every Linux job names its image; every cache's target is a workspace's (11); the suite's build alone is one cache (6 steps)
+policy_defaults: 57 fields follow the engine
+
+== figures ==
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.06s
+figures: docs/figures is what runs/ draws
+
+all checks passed: build test lint figures
+
+=== lists ===
+ratchet-red: G: the group exited 1 where ratchet.sh failed
+    
+    === lists ===
+    ratchet-red: 17 cases, each as it must be
+    ratchet-red: green
+    base: this clone is shallow, so a merge-base in it may be wrong: fetch the whole history (git fetch --unshallow; in CI, actions/checkout with fetch-depth: 0)
+    ratchet: no base (above)
+    ratchet: RED
+ratchet-red: G: the cost group's base is not COST_BASE's (3c1a3bd5e69e92a17dc676099c8588db7ff48410), exit 1
+    
+    === cost ===
+    cost-red: A ok
+    cost-red: ok
+    base: this clone is shallow, so a merge-base in it may be wrong: fetch the whole history (git fetch --unshallow; in CI, actions/checkout with fetch-depth: 0)
+ratchet-red: 2 of the cases' checks failed (66 cases)
+ratchet-red: RED
+exit 1

@@ -881,7 +881,7 @@ not whole and tell the coordinator the class.
      (rep 1), 14 of 32 after 12 of 32.
   4. 20:15:00Z to 20:29:45Z, exit 0, 13 second attempts passed; row written.
 - Row: `measure/rows-5488cd3/quick/20261202T195320Z-5488cd3.json`.
-- Cold cells: 383 passes said cold, 27 of them at the second attempt
+- Cold cells: 386 passes said cold, 27 of them at the second attempt
   (lmdb 300k x2; lmdb-nosync 30k; rocksdb-tuned 100k, 300k x2;
   rocksdb-tuned-nosync 10k, 100k x2; supdb 300k; supdb-cache256 300k;
   supdb-forms 300k; supdb-heldnoframes 300k x4; supdb-ingest 10k, 100k;
@@ -965,3 +965,45 @@ not whole and tell the coordinator the class.
   out in a row: the waiting stops here. Not taken at `5488cd3c`: the
   encrypted quick row and the retakes of quick numbered and quick ids. The
   probes' rows: `measure/probe/floors/`.
+
+## 30. The end of this log
+
+Banked in `bench/runs` at `5488cd3c` (six rows, none with a kill):
+- full numbered `full/20261201T200633Z` (2.10GHz), section 20;
+- full ids `full/20261202T013032Z` (2.30GHz, five sittings), section 22;
+- bounded 1.25 GiB numbered `ooc/20261201T124253Z` (2.10GHz), section 18;
+- bounded 1 GiB numbered `ooc/20261201T154958Z` (2.10GHz), section 19;
+- bounded 1.25 GiB ids `ooc/20261202T072813Z` (2.30GHz), section 23;
+- bounded 1 GiB ids `ooc/20261202T110956Z` (2.30GHz), section 24.
+
+Records, not in the series: quick numbered `20261202T195320Z` and quick
+ids `20261202T203040Z` at `5488cd3c` (`measure/rows-5488cd3/quick/`),
+taken while the host read its floors below the numbered class's window
+(sections 27 to 29).
+
+Not run at `5488cd3c`, and why: the encrypted roster's quick row and the
+retakes of the two quick rows. Three floors probes thirty minutes apart
+(21:00Z, 21:30Z, 22:00Z on 2 Dec) each read the host out of the window,
+and the coordinator's bound on the waiting ended there. No C0 long row was
+taken at any commit (the comparison with the freeze is the alternated
+sittings of section 17 and the quick pairs at `4485d54e`, sections 14 to
+16). A cost count was never this session's.
+
+Also here: the noise floors at `5488cd3c` (`measure/pairs54/`, section
+26); the cold cell's counts by row, arm and rung
+(`measure/cmp/coldcell-counts.txt`): full numbered 288 passes, none taken
+again; full ids 297 passes, 8 at the second attempt, 4 refused; quick
+numbered 386, 27, 3; quick ids 360, 7, 0.
+
+The hand-in: the coordination branch merged in (`43d8b19`); figures redrawn
+once (`sh bench/scripts/figures.sh`: `figures: drawn into ../docs/figures (3117 figures)`);
+`sh scripts/check.sh bench lists`: the `bench` group `all checks passed: build test lint figures`,
+`lists` red on a shallow clone (`base: this clone is shallow`), then after
+`git fetch --unshallow` `sh scripts/check.sh lists`:
+`signed: the 677 commits after the base each carry a signature`,
+`all checks passed: lists` (`measure/logs/handin-check-*.txt`). Pull
+request 51 into `claude/supdb-pretag-coordination-4qj5t4`.
+
+What stays on main and what is working notes: `bench/runs/full/*-5488cd3.json`,
+`bench/runs/ooc/*-5488cd3.json` and `docs/figures/` stay; everything under
+`measure/` is working notes.
