@@ -1,0 +1,2 @@
+room.sh: page cache dropped; the group this shell is in holds 394 MB of a limit of 13674 MB (/sys/fs/cgroup/memory/process_api/01a2345f-9511-76e1-851b-48df173dce3f/claude-code-bash)
+ooc.sh: bounded run under 1342177280 bytes banked

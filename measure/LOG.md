@@ -749,3 +749,38 @@ Boot of 2026-12-02T01:30Z, 2.30GHz class.
   reads 2t 1.66x, 3M recover open 0.69x; `supdb-ingest` 30k scan 3t 1.74x.
   The mixes, `read-cold` and the load's device bytes are stepped by #49 and
   not compared (468 cells).
+
+## 23. Bounded row, 1.25 GiB, ids, `5488cd3c`
+
+- Command: `cd /home/user/h54/bench && TMPDIR=/home/user/base/tmp/h54-ooc-1280-ids sh scripts/ooc.sh 1342177280 --keys ids --out /home/user/base/h54rows`
+  (the two `SUPDB_AWS_*` variables unset; the check printed nothing).
+- Start 2026-12-02T07:28:05Z, verdict `ooc.sh: bounded run under 1342177280 bytes banked`,
+  end 11:08:54Z; the run's own clock 13,240 s. One sitting, no kill. Same
+  boot as section 22 (2.30GHz, up since 2026-12-02T01:30Z). No cold cell in
+  a bounded row.
+- Row: `measure/rows-5488cd3/ooc/20261202T072813Z-5488cd3.json`.
+- Gate `bench gate <row> --runs runs` (exit 0; `measure/logs/h54-ooc-1280-ids-gate.txt`):
+  0 prior rows of class `.../2.30ghz/.../b1280m/kids`, no band for any of
+  3129 quantities: `ok: nothing worse than the window (0 flagged)`.
+- (a) comparators ahead, every rep apart (`measure/cmp/rec-ooc-1280-ids.txt`),
+  167 cells; the rates: LMDB (no readahead) over `supdb` in the scan at
+  100% lag at 3M, 2.53x (1.148e7 against 4.539e6 entries/s; by rep LMDB
+  1.13e7 1.15e7 1.27e7, `supdb` 6.77e6 3.69e6 4.54e6, `supdb-noadvice`
+  2.27e7 1.5e7 1.62e7); FASTER over `supdb-heldpart` in the shuffled load
+  (1.38x at 3M, 1.74x at 10M), `ycsb-A` at 3M (1.42x), the burst at 100% at
+  10M (1.56x) and the read's p99 at both rungs. The rest are bytes on
+  disk, device bytes and the counts an operation.
+- The LMDB cell is not the head's alone. The same cell at C0: the
+  baseline's row of this bound and key shape
+  (`release-measure:measure/rows/ooc/20261128T072548Z-b3a043d.json`,
+  2.10GHz) reads `supdb` 4.27e6 4.73e6 4.29e6 against LMDB 1.27e7 1.3e7
+  1.28e7; the alternated sittings of section 17 at 3M ids
+  (`measure/bsit/b1280m-ids-3000000-*.out`) read `supdb` 5.37e6 and 3.15e6
+  at `4485d54e` and 2.09e6 and 4.24e6 at C0, LMDB 1.37e7 to 1.41e7. With
+  numbered keys (section 18) the cell reads `supdb` ahead.
+- First-point lag scans by rep and the 100% point, every arm:
+  `measure/cmp/ooc-1280-ids-lagscan-by-rep.txt`. `supdb` at lag 0: 3M
+  2.52e7 3.07e7 3.08e7; 10M 2.45e6 4.06e6 2.92e6. No rep of a supdb arm at
+  3M below 1.97e7.
+- No baseline row of this class for (b) and (c): the baseline's bounded
+  ids rows are of the 2.10GHz class.
