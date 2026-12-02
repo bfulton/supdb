@@ -784,3 +784,30 @@ Boot of 2026-12-02T01:30Z, 2.30GHz class.
   3M below 1.97e7.
 - No baseline row of this class for (b) and (c): the baseline's bounded
   ids rows are of the 2.10GHz class.
+
+## 24. Bounded row, 1 GiB, ids, `5488cd3c`
+
+- Command: `cd /home/user/h54/bench && TMPDIR=/home/user/base/tmp/h54-ooc-1024-ids sh scripts/ooc.sh 1073741824 --keys ids --out /home/user/base/h54rows`
+  (the two `SUPDB_AWS_*` variables unset; the check printed nothing).
+- Start 2026-12-02T11:09:54Z, verdict `ooc.sh: bounded run under 1073741824 bytes banked`,
+  end 15:42:39Z. One sitting, no kill. Same boot (2.30GHz, up since
+  2026-12-02T01:30Z).
+- Row: `measure/rows-5488cd3/ooc/20261202T110956Z-5488cd3.json`.
+- Gate (exit 0; `measure/logs/h54-ooc-1024-ids-gate.txt`): 0 prior rows of
+  class `.../2.30ghz/.../b1024m/kids`, no band for any of 3122 quantities:
+  `ok: nothing worse than the window (0 flagged)`.
+- (a) comparators ahead, every rep apart (`measure/cmp/rec-ooc-1024-ids.txt`),
+  198 cells; the rates: LMDB (no readahead) over `supdb` in the scan at
+  100% lag at 3M, 3.03x (by rep LMDB 1.58e7 1.43e7 1.44e7, `supdb` 4.74e6
+  7.23e6 2.02e6, `supdb-noadvice` 1.97e7 6.21e6 1.4e7), the cell of
+  section 23, which the alternated sittings of section 17 under this bound
+  (`measure/bsit/b1024m-ids-3000000-*.out`) read at C0 as well (`supdb`
+  5.17e6 and 5.27e6 at C0, 4.62e6 and 5.05e6 at `4485d54e`); RocksDB over
+  `supdb` in the burst at 100% at 3M, 1.03x and with lz4 1.13x (by rep
+  `supdb` 2.35e5 2.33e5 2.38e5, RocksDB 2.43e5 2.39e5 2.43e5, lz4 2.86e5
+  2.66e5 2.5e5; `supdb-noadvice` 4.89e5 3.73e5 4.59e5); FASTER over
+  `supdb-heldpart` in the shuffled load at 10M (1.62x), the burst at 100%
+  (1.35x at 3M, 1.70x at 10M), `ycsb-F` at 3M (1.45x) and the read's p99.
+- Lag scans by rep, every arm: `measure/cmp/ooc-1024-ids-lagscan-by-rep.txt`.
+  `supdb` at lag 0: 3M 2.35e7 2.55e7 1.68e7; 10M 2.42e6 3.39e6 3.03e6.
+- No baseline row of this class for (b) and (c).
