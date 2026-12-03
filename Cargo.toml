@@ -2,9 +2,6 @@
 name = "supdb"
 version = "0.1.0"
 edition = "2021"
-# The newest thing the code asks of the standard library is the atomics'
-# `try_update`; clippy holds the code to this floor (`incompatible_msrv`).
-rust-version = "1.95"
 description = "A read-optimized embedded key-multivalue store"
 license = "MIT"
 repository = "https://github.com/bfulton/supdb"
@@ -28,15 +25,6 @@ lz4_flex = { version = "0.11", default-features = false, features = ["std", "fra
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 memmap2 = "0.9"
 libc = "0.2"
-
-# The tests' and the examples' cipher, and nothing a build of the crate
-# links: `supdb::crypt` defines the envelope and takes the cipher from its
-# caller, and this is a caller. `ring`, because an envelope's first read of
-# a chunk runs at the cipher's rate and nothing else: AES-GCM through the
-# CPU's wide AES instructions, several times a portable implementation's
-# (`examples/crypt_cost.rs` prints the rate of the one linked).
-[dev-dependencies]
-ring = "0.17"
 
 # `supdb_emulated` is set by the CI job that runs the unit tests under
 # qemu-user (`.github/workflows/ci.yml`, cross-arm), which takes `madvise`
