@@ -1344,3 +1344,33 @@ its unified mount, so it is held by its parsers' tests and an attach
 against a directory of plain files, and the job's first run is its first
 exercise. A hosted bounded row is a class of its own, the bound in it, and
 is read against nothing from here.
+
+**A proposal nobody could take, ten times.** The repository did not let
+Actions open a pull request, so each of `bank-row`'s first ten runs left
+its rows on a branch and no request, and none was merged: thirty hosted
+rows stood on branches while the series held none. The eleventh branch was
+the first read for a request, and it could not be one as pushed. Its
+commit was the job's own, made with git on a runner that holds no key, and
+`lists` refuses a pull request's commit that carries no signature
+(`scripts/signed.sh`): the workflow had never been taken through the gate
+its output is for. And its three gates read "0 prior rows", so nothing in
+them could say what the unmerged rows said: against the six of its class
+among them, the x86 row's memory floor read 0.60 of their median and its
+log floor 0.85, its five chase samples 9.6M to 19.1M a second, with the
+comparators' rates at a median of 1.02, a disturbed machine by the entry
+on a red gate's control, where the ARM row's floors sat within its ten and
+the macOS row's above its two. The commit is GitHub's to make now
+(`scripts/bank_commit.py`, whose self-test `lint` runs): the job pushes
+the branch at the commit the rows were measured at and sends what it
+staged as one `createCommitOnBranch`, which GitHub's reference says it
+signs, then holds the commit that comes back to the staged tree and to a
+signature, and removes the branch where it is neither. The step was run
+against a scratch remote with a stand-in for `gh` that made the commit
+signed, unsigned, of another tree, at another id and not at all, and kept
+the branch in the first case alone; no hosted run of it could be started
+from the session that wrote it, so its first run after a merge is its
+first against GitHub, and a failure there is a red job and no branch. The
+rules: a job that writes for a gate is taken through that gate before its
+output is wanted; and a proposed row is merged or refused while it is the
+newest, since it is the control of the one after it, and a class whose
+rows wait on branches has no band however many runs it has had.
