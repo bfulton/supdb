@@ -175,7 +175,10 @@
 //!   the form is served as it stands.
 //!
 //! The model's arithmetic (S1) is here too, as pure functions of byte counts:
-//! [`model_raw`], [`model_z`] and [`ski_rental_price`].
+//! [`model_raw`], [`model_z`] and [`ski_rental_price`]. [`model_populations`]
+//! is the first of them over any populations of pages, each read at its own
+//! rate, which is what a choice of form a partition would be priced by; the
+//! selector reads it for the raw form's two regions and nothing else yet.
 
 use std::time::Duration;
 
@@ -353,41 +356,51 @@ pub const PRIOR_T_Z_SCAN: f64 = 11.3e-6;
 
 // ---- S1's arithmetic ----------------------------------------------------
 
-/// The raw form's faults a point read, by Che's approximation to LRU over the
-/// two populations a read touches uniformly: one page of the hash region and
-/// one page of the record region.
+/// A population of pages read uniformly: its bytes, and the touches a page
+/// of it takes in whatever unit the caller counts in -- one a read for a
+/// region every read touches a page of, a partition's reads in a window for
+/// that partition's part of a form.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Population {
+    pub bytes: u64,
+    pub touches: f64,
+}
+
+/// The faults of a cache of `budget` bytes over populations each read
+/// uniformly at its own rate, by Che's approximation to LRU, in the unit the
+/// touches are counted in.
 ///
-/// `T` solves `n_h (1 - e^(-T/n_h)) + n_r (1 - e^(-T/n_r)) = B / 4096` for
-/// `n_h = hash / 4096` and `n_r = records / 4096`, and the rate is
-/// `e^(-T/n_h) + e^(-T/n_r)`. It is 0 while both fit, and it exceeds 1 once
-/// the hash stops fitting: a model with one population saturates at one fault
-/// a read, and a store far past its cache would then look as if the compact
-/// form saved nothing, when the raw form is taking two faults a read.
-pub fn model_raw(budget: u64, hash: u64, records: u64) -> f64 {
+/// `T` solves `sum n_i (1 - e^(-r_i T / n_i)) = B / 4096` for `n_i` the
+/// population's pages and `r_i` its touches, and the faults are
+/// `sum r_i e^(-r_i T / n_i)`: a page is in the cache while it was touched
+/// within `T`, the time in which the touched pages fill it. It is 0 while
+/// the populations that are touched at all fit, and a population nobody
+/// touches takes no room. What it does not see is skew inside a population,
+/// which it reads as uniform and so over-counts, and what the cache held
+/// before the rates were what they are: it is the steady state's rate
+/// (`bench/examples/formfit.rs` holds it to an exact cache over the suite's
+/// passes).
+pub fn model_populations(budget: u64, pops: &[Population]) -> f64 {
     let page = PAGE as f64;
-    let (c, nh, nr) = (
-        budget as f64 / page,
-        hash as f64 / page,
-        records as f64 / page,
-    );
-    if nh + nr <= c {
+    let c = budget as f64 / page;
+    let live = || {
+        pops.iter()
+            .filter(|p| p.bytes > 0 && p.touches > 0.0)
+            .map(|p| (p.bytes as f64 / page, p.touches))
+    };
+    if live().map(|p| p.0).sum::<f64>() <= c {
         return 0.0;
     }
-    let populations = f64::from(u8::from(nh > 0.0)) + f64::from(u8::from(nr > 0.0));
+    let all: f64 = live().map(|p| p.1).sum();
     if c <= 0.0 {
-        return populations;
+        return all;
     }
     let filled = |t: f64| {
-        let part = |n: f64| {
-            if n > 0.0 {
-                n * (1.0 - (-t / n).exp())
-            } else {
-                0.0
-            }
-        };
-        part(nh) + part(nr)
+        live()
+            .map(|(n, r)| n * (1.0 - (-r * t / n).exp()))
+            .sum::<f64>()
     };
-    // The bracket: `filled` rises from 0 to nh + nr, which is over `c`.
+    // The bracket: `filled` rises from 0 to the live pages, which are over `c`.
     let (mut lo, mut hi) = (0.0f64, c.max(1.0));
     for _ in 0..200 {
         if filled(hi) >= c {
@@ -405,8 +418,26 @@ pub fn model_raw(budget: u64, hash: u64, records: u64) -> f64 {
         }
     }
     let t = 0.5 * (lo + hi);
-    let miss = |n: f64| if n > 0.0 { (-t / n).exp() } else { 0.0 };
-    (miss(nh) + miss(nr)).clamp(0.0, populations)
+    live()
+        .map(|(n, r)| r * (-r * t / n).exp())
+        .sum::<f64>()
+        .clamp(0.0, all)
+}
+
+/// The raw form's faults a point read: [`model_populations`] over the two
+/// populations a read touches a page of uniformly, the hash region and the
+/// record region.
+///
+/// It is 0 while both fit, and it exceeds 1 once the hash stops fitting: a
+/// model with one population saturates at one fault a read, and a store far
+/// past its cache would then look as if the compact form saved nothing, when
+/// the raw form is taking two faults a read.
+pub fn model_raw(budget: u64, hash: u64, records: u64) -> f64 {
+    let region = |bytes| Population {
+        bytes,
+        touches: 1.0,
+    };
+    model_populations(budget, &[region(hash), region(records)])
 }
 
 /// The compact form's faults a point read: one population read uniformly,
@@ -441,22 +472,58 @@ pub struct FormSize {
     pub resident: u64,
 }
 
+/// The share of the budget a form the selector builds may fill, the rest
+/// left to the page cache's other tenants -- the partitions the form does
+/// not cover yet, the files a write mix lands, the indexes -- and to the
+/// budget's own fall through a mix as the process's memory grows, which
+/// the next sample subtracts and the pick's sample cannot: at ten million
+/// keys under 1.25 GiB the budget read 1.2 GB at the load's end and 0.87
+/// through E. One line for the coding's pick ([`choose_coding`]) and the
+/// re-code policy's fill (`Options::zpages_recode_auto`).
+pub const FORM_FILL: f64 = 0.85;
+
+/// [`FORM_FILL`] of a budget, in bytes.
+pub fn form_fill(budget: u64) -> u64 {
+    (budget as f64 * FORM_FILL) as u64
+}
+
 /// The coding to build in, with the raw-tail form sized: the raw tails where
-/// [`model_z`] predicts that form faults nothing against the budget, the
-/// block coding otherwise. The line is at no predicted fault at all, since a
-/// form that faults a little loses more than it wins: at five million keys
-/// under 640 MiB the raw-tail form's 556 MB against a budget of about 490 MiB
-/// (the limit less the process's 90 and the margin's 64) predicts about a
-/// tenth of a fault a read and took 0.02-0.03, with D and E 1.4-1.5x slower
-/// for them where the point-read mixes read 1.3x faster, and the block
-/// form's 360 MB predicts none and took none. A size of zero is a form the
-/// sampler declined, and the block coding stands for it.
+/// [`model_z`] predicts that form faults nothing against [`FORM_FILL`] of
+/// the budget, the block coding otherwise. The line is at no predicted
+/// fault at all, since a form that faults a little loses more than it wins:
+/// at five million keys under 640 MiB the raw-tail form's 556 MB against a
+/// budget of about 490 MiB (the limit less the process's 90 and the
+/// margin's 64) predicts about a tenth of a fault a read and took
+/// 0.02-0.03, with D and E 1.4-1.5x slower for them where the point-read
+/// mixes read 1.3x faster, and the block form's 360 MB predicts none and
+/// took none. And it is drawn at the fill share and not at the budget
+/// itself, since a pick holds for the builds after it while the budget
+/// moves: at ten million keys under 1.25 GiB the raw-tail form sat at
+/// 97-99% of the budget, the sampler counted 28 partitions with one in
+/// flight in one pass of four and 29 in the others, and a line at the
+/// budget flipped with the count -- the pass that bought the raw tails
+/// refaulted through every mix, C and E at 2.6-2.8 and 2.0-2.3 times the
+/// others' (`docs/engine.md`). A size of zero is a form the sampler
+/// declined, and the block coding stands for it.
 pub fn choose_coding(budget: u64, raw_tails: FormSize) -> Coding {
-    if raw_tails.w_z > 0 && model_z(budget, raw_tails.resident, raw_tails.w_z) <= 0.0 {
+    let fill = form_fill(budget);
+    if raw_tails.w_z > 0 && model_z(fill, raw_tails.resident, raw_tails.w_z) <= 0.0 {
         Coding::RawTails
     } else {
         Coding::Block
     }
+}
+
+/// Whether a store whose partitions' values alone are `stride` bytes, the
+/// stride form's size, fits `budget` beside `other`, the bytes of what its
+/// reads touch that is no form's: the level-0 pieces a scan reads a page of
+/// in every block. The whole store and not the partition a build is of,
+/// since a partition's stride form fits or does not with the rest of the
+/// store's, and the budget as it is where the question is asked, since a
+/// rewriting burst's pieces and the process's own memory take from it what
+/// they hold then (`Options::zpages_stride_room`).
+pub fn stride_fits(budget: u64, stride: u64, other: u64) -> bool {
+    stride.saturating_add(other) <= budget
 }
 
 /// `C_build`, seconds: what buying the form costs, the CPU the build is
@@ -650,6 +717,23 @@ impl Sampler {
     fn sanitized(self) -> Option<Sampler> {
         (self.c_build.is_finite() && self.c_build >= 0.0).then_some(self)
     }
+}
+
+/// What the build clause reads at a step, for the trace
+/// ([`ZSelect::buy_state`]): the rent, the sampler's reading as (price,
+/// attach, generation) where one stands, whether the partitions have stood
+/// for the settle, whether the eager purchase is spent, whether building is
+/// suspended, and whether a switch is allowed. The suspension is what the
+/// first line of it named: a store with a file beside every partition read
+/// raw through a sweep with `suspended` true from its load's end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BuyState {
+    pub excess: f64,
+    pub reading: Option<(f64, bool, u64)>,
+    pub stood: bool,
+    pub eager_spent: bool,
+    pub suspended: bool,
+    pub switch_allowed: bool,
 }
 
 /// One census interval: S2, summed over the handles' valid windows.
@@ -1129,6 +1213,14 @@ pub struct ZSelect {
     /// that could buy again after every exit would buy a form that does not
     /// pay once a dwell, forever, where the rent asks the evidence each time.
     eager_spent: bool,
+    /// Whether the purchase under way is an attach: the sampler's reading
+    /// said the form files on disk cover the keys ([`Sampler::attach`]),
+    /// so what it builds is at most the rest. The wasted-build budget holds
+    /// off builds and never an attach, which wastes no build: the
+    /// suspension a load's merge chain set, a dwell long, kept a store with
+    /// a file beside every partition reading raw through a sweep of scans
+    /// (`Options::zpages_build_at_finish`).
+    attach_bought: bool,
     /// When the generation last changed, for the settle.
     gen_changed_at: Duration,
     /// The wall time of the last build or cancelled build; the dwell and the
@@ -1189,6 +1281,7 @@ impl ZSelect {
             attach_on_reads: false,
             reads_now: false,
             eager_spent: false,
+            attach_bought: false,
             gen_changed_at: Duration::ZERO,
             last_build_wall: Duration::ZERO,
             build_started: Duration::ZERO,
@@ -1243,6 +1336,18 @@ impl ZSelect {
             self.footprint,
             self.dwell(),
         )
+    }
+
+    /// For the trace: what the build clause reads at `now`.
+    pub fn buy_state(&self, now: Duration) -> BuyState {
+        BuyState {
+            excess: self.excess,
+            reading: self.sampler.map(|s| (s.c_build, s.attach, s.generation)),
+            stood: now.saturating_sub(self.gen_changed_at) >= EAGER_SETTLE,
+            eager_spent: self.eager_spent,
+            suspended: self.suspended(now),
+            switch_allowed: self.switch_allowed(now),
+        }
     }
 
     /// For the trace: the last interval's evidence, the measured saving by
@@ -1336,6 +1441,11 @@ impl ZSelect {
     /// the settle after an ordered load's drain came two seconds into the
     /// reads it was for. Work in flight still holds it, as it holds the
     /// settle, and every other clause of the buy stands.
+    /// The attach flag of the sampler's reading, where one stands.
+    pub fn sampler_attach(&self) -> Option<bool> {
+        self.sampler.map(|s| s.attach)
+    }
+
     pub fn set_attach_on_reads(&mut self, on: bool) {
         self.attach_on_reads = on;
     }
@@ -1786,6 +1896,7 @@ impl ZSelect {
             self.vanished = 0;
             self.retain_until = None;
             self.counts.builds += 1;
+            self.attach_bought = self.sampler.is_some_and(|s| s.attach);
             return Some(Event::BuildStart);
         }
         None
@@ -1796,8 +1907,11 @@ impl ZSelect {
         let (Some(m), Some(s)) = (self.model, self.sampler) else {
             return false;
         };
-        // (e), and the budget: the sampler declined, or building is held off.
-        if s.declined || self.suspended(now) {
+        // (e), and the budget: the sampler declined, or building is held
+        // off -- and an attach is not a build: with the files on disk the
+        // purchase builds at most a tenth of the keys, and the suspension
+        // is for the builder's wasted CPU.
+        if s.declined || (self.suspended(now) && !s.attach) {
             return false;
         }
         // (d)
@@ -1871,6 +1985,12 @@ impl ZSelect {
             return Some(installed);
         }
         if tripped {
+            if self.attach_bought {
+                // The files are on disk and nothing of theirs is wasted:
+                // what the budget holds off is the building of the rest.
+                self.suspend(now);
+                return Some(Event::BuildsSuspended);
+            }
             return Some(self.cancel(now, Cancel::Budget));
         }
         if ev.any() {
@@ -1892,6 +2012,7 @@ impl ZSelect {
     fn install(&mut self, now: Duration) -> Event {
         self.last_build_wall = now.saturating_sub(self.build_started);
         self.phase = Phase::Compact;
+        self.attach_bought = false;
         self.last_switch = Some(now);
         self.retain_until = None;
         self.z_realized = None;
@@ -1912,6 +2033,7 @@ impl ZSelect {
     /// the partitions (and the build clause refuses them until it does not).
     fn cancel(&mut self, now: Duration, why: Cancel) -> Event {
         self.eager_spent = true;
+        self.attach_bought = false;
         self.last_build_wall = now.saturating_sub(self.build_started);
         self.last_switch = Some(now);
         self.counts.switches += 1;
@@ -2227,6 +2349,9 @@ pub struct Budget {
     pub anon: u64,
     pub refaults: Option<u64>,
     pub budget: u64,
+    /// The file pages the group holds now, `None` where the platform does
+    /// not say: what `slack` is read from.
+    pub cache: Option<u64>,
 }
 
 /// A twentieth of the limit, and sixty-four mebibytes at least: what the
@@ -2242,7 +2367,28 @@ impl Budget {
             anon,
             refaults,
             budget: limit.saturating_sub(anon).saturating_sub(margin(limit)),
+            cache: None,
         }
+    }
+
+    /// The budget with the group's file pages read beside it.
+    pub fn with_cache(self, cache: Option<u64>) -> Budget {
+        Budget { cache, ..self }
+    }
+
+    /// The group's unused memory less the margin: its limit less its
+    /// anonymous memory, its page cache and the margin, `None` where the
+    /// cache is not known. The budget's shares price what the form files
+    /// and the raw partitions would hold against a model of the rest; this
+    /// is what the group has not got, which is what a partition released to
+    /// the raw form brings in (`Options::zpages_hot_raw_slack`).
+    pub fn slack(&self) -> Option<u64> {
+        self.cache.map(|c| {
+            self.limit
+                .saturating_sub(self.anon)
+                .saturating_sub(c)
+                .saturating_sub(margin(self.limit))
+        })
     }
 
     /// The budget held under the machine's `MemAvailable` less the margin:
@@ -2321,6 +2467,8 @@ pub struct StatV1 {
     pub rss: u64,
     pub rss_huge: u64,
     pub refaults: Option<u64>,
+    /// The page cache the group holds (`cache`), `None` where absent.
+    pub cache: Option<u64>,
 }
 
 pub fn parse_stat_v1(text: &str) -> StatV1 {
@@ -2335,6 +2483,7 @@ pub fn parse_stat_v1(text: &str) -> StatV1 {
             "hierarchical_memory_limit" => s.limit = Some(v),
             "rss" => s.rss = v,
             "rss_huge" => s.rss_huge = v,
+            "cache" => s.cache = Some(v),
             "workingset_refault_file" | "workingset_refault" => s.refaults = Some(v),
             _ => {}
         }
@@ -2348,6 +2497,8 @@ pub fn parse_stat_v1(text: &str) -> StatV1 {
 pub struct StatV2 {
     pub anon: u64,
     pub refaults: Option<u64>,
+    /// The file-backed pages the group holds (`file`), `None` where absent.
+    pub file: Option<u64>,
 }
 
 pub fn parse_stat_v2(text: &str) -> StatV2 {
@@ -2360,6 +2511,7 @@ pub fn parse_stat_v2(text: &str) -> StatV2 {
         let Ok(v) = v.parse::<u64>() else { continue };
         match k {
             "anon" => s.anon = v,
+            "file" => s.file = Some(v),
             "workingset_refault_file" | "workingset_refault" => s.refaults = Some(v),
             _ => {}
         }
@@ -2408,14 +2560,23 @@ mod tests {
     use super::*;
 
     /// The coding the selector chooses is the raw tails exactly where the
-    /// model predicts that form faults nothing, and the block coding
-    /// otherwise: the two measured points (five million keys under 640 MiB,
-    /// where the raw-tail form missed and the block form fit, and three
-    /// million under the same bound, where both fit), the line itself, a
-    /// budget of nothing, and a form the sampler declined.
+    /// model predicts that form faults nothing against `FORM_FILL` of the
+    /// budget, and the block coding otherwise: the measured points (five
+    /// million keys under 640 MiB, where the raw-tail form missed and the
+    /// block form fit; three million under the same bound, where both fit;
+    /// ten million under 1.25 GiB at the two partition counts the sampler
+    /// read, where the raw-tail form sat within the budget at one count and
+    /// a hair over it at the other, and over the fill share at both), the
+    /// line itself, the share the docs name, a budget of nothing, and a
+    /// form the sampler declined.
     #[test]
-    fn the_coding_is_the_raw_tails_only_where_that_form_is_predicted_to_fault_nothing() {
+    fn the_coding_is_the_raw_tails_only_where_that_form_fits_the_fill_share_of_the_budget() {
         let mb = |n: u64| n << 20;
+        let fill = form_fill(mb(1000));
+        assert!(
+            fill.abs_diff(mb(850)) <= 1,
+            "the fill share the docs name, 85% (`docs/engine.md`): {fill}"
+        );
         let budget = Budget::of(mb(640), mb(90), None).budget;
         let raw = FormSize {
             w_z: mb(530),
@@ -2439,8 +2600,9 @@ mod tests {
             w_z: mb(318),
             resident: mb(6),
         };
+        assert!(smaller.w_z + smaller.resident <= form_fill(budget));
         assert_eq!(choose_coding(budget, smaller), Coding::RawTails);
-        let room = budget - raw.resident;
+        let room = form_fill(budget) - raw.resident;
         assert_eq!(
             choose_coding(
                 budget,
@@ -2450,7 +2612,7 @@ mod tests {
                 }
             ),
             Coding::RawTails,
-            "the line: the form exactly the room"
+            "the line: the form exactly the fill share"
         );
         assert_eq!(
             choose_coding(
@@ -2461,8 +2623,40 @@ mod tests {
                 }
             ),
             Coding::Block,
-            "one byte over the room"
+            "one byte over the fill share"
         );
+        // Ten million keys under 1.25 GiB, the sampler's two readings: 28
+        // partitions with one in flight, 1168 MB within a budget of 1199,
+        // and 29, 1190 MB a hair over a budget of 1198. A line at the
+        // budget itself picked them apart; the fill share picks the block
+        // coding for both, so a partition in flight moves no pick.
+        let at_28 = (
+            1_199_144_960u64,
+            FormSize {
+                w_z: 1_168_282_048,
+                resident: 19_009_984,
+            },
+        );
+        let at_29 = (
+            1_197_764_608u64,
+            FormSize {
+                w_z: 1_189_696_232,
+                resident: 16_979_608,
+            },
+        );
+        assert_eq!(
+            model_z(at_28.0, at_28.1.resident, at_28.1.w_z),
+            0.0,
+            "within the budget whole"
+        );
+        assert!(
+            model_z(at_29.0, at_29.1.resident, at_29.1.w_z) > 0.0,
+            "a hair over it"
+        );
+        for (budget, form) in [at_28, at_29] {
+            assert!(form.w_z > form_fill(budget), "over the fill share");
+            assert_eq!(choose_coding(budget, form), Coding::Block);
+        }
         assert_eq!(
             choose_coding(0, raw),
             Coding::Block,
@@ -2515,6 +2709,7 @@ mod tests {
                 rss: 2048,
                 rss_huge: 4096,
                 refaults: Some(99),
+                cache: Some(1024),
             }
         );
         assert_eq!(parse_stat_v1("rss 5\n").refaults, None);
@@ -2522,7 +2717,8 @@ mod tests {
             parse_stat_v2("anon 123\nfile 9\nworkingset_refault_file 4\n"),
             StatV2 {
                 anon: 123,
-                refaults: Some(4)
+                refaults: Some(4),
+                file: Some(9),
             }
         );
         assert_eq!(parse_limit("max\n"), None);
@@ -3320,6 +3516,65 @@ mod tests {
         assert_eq!(model_z(0, 0, 0), 0.0);
         assert_eq!(model_z(10, 20, 100), 1.0);
         assert_eq!(model_z(u64::MAX, 0, 1 << 30), 0.0);
+    }
+
+    /// The model over any populations: one population is the compact form's
+    /// line, the faults are the cold population's where a hot one shares the
+    /// cache, a population nobody reads takes no room, and the faults are in
+    /// the unit the touches are counted in.
+    #[test]
+    fn the_stride_form_fits_with_what_stands_beside_it() {
+        // The whole budget and no more, and the pieces beside the form are
+        // counted against it as the form's own bytes are.
+        assert!(stride_fits(1000, 1000, 0));
+        assert!(!stride_fits(1000, 1001, 0));
+        assert!(stride_fits(1000, 700, 300));
+        assert!(!stride_fits(1000, 700, 301));
+        // No budget holds nothing but nothing, and a sum past the type's
+        // range does not wrap into fitting.
+        assert!(stride_fits(0, 0, 0));
+        assert!(!stride_fits(0, 1, 0));
+        assert!(!stride_fits(u64::MAX - 1, u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn the_model_over_populations_charges_the_cold_one() {
+        let pop = |bytes, touches| Population { bytes, touches };
+        let gb = 1u64 << 30;
+        // One population read uniformly misses on the share that is out.
+        for cache in [gb / 4, gb / 2, gb * 3 / 4] {
+            let one = model_populations(cache, &[pop(gb, 1.0)]);
+            assert!((one - model_z(cache, 0, gb)).abs() < 1e-9, "{cache}: {one}");
+        }
+        // A tenth of the pages taking nine tenths of the touches, in a cache
+        // of half the pages: the hot tenth stays, and the misses are the cold
+        // population's, under its share of the touches and far under the
+        // half a uniform read of the same pages would miss on.
+        let (hot, cold) = (pop(gb / 10, 0.9), pop(gb * 9 / 10, 0.1));
+        let skewed = model_populations(gb / 2, &[hot, cold]);
+        let hot_alone = model_populations(gb / 2, &[hot]);
+        assert_eq!(hot_alone, 0.0, "the hot population alone fits");
+        assert!(skewed > 0.04 && skewed < 0.1, "{skewed}");
+        assert!(skewed < 0.2 * model_populations(gb / 2, &[pop(gb, 1.0)]));
+        // The order the populations come in is nothing.
+        assert!((skewed - model_populations(gb / 2, &[cold, hot])).abs() < 1e-12);
+        // A population nobody reads is not in the cache: the one that is
+        // read fits beside it, whatever its size.
+        assert_eq!(
+            model_populations(gb / 2, &[pop(gb / 4, 1.0), pop(8 * gb, 0.0)]),
+            0.0
+        );
+        // Touches a second or touches a window: the faults scale with them.
+        let per_s = model_populations(gb / 2, &[pop(gb / 10, 900.0), pop(gb * 9 / 10, 100.0)]);
+        assert!((per_s - 1000.0 * skewed).abs() < 1e-6 * per_s, "{per_s}");
+        // Nothing fits in no cache, and nothing misses with nothing read.
+        assert!((model_populations(0, &[hot, cold]) - 1.0).abs() < 1e-12);
+        assert_eq!(model_populations(gb, &[]), 0.0);
+        // The raw form's model is this one over its two regions.
+        assert_eq!(
+            model_raw(gb / 2, gb / 10, gb),
+            model_populations(gb / 2, &[pop(gb / 10, 1.0), pop(gb, 1.0)])
+        );
     }
 
     #[test]
@@ -6432,6 +6687,74 @@ mod tests {
         assert_eq!(kinds(&drive(&mut calm, 5, |_| (0.0, 0.0))), [Event::Relax]);
         let mut hot = sel.clone();
         assert!(drive(&mut hot, 60, |_| (1.1 * floor_sus, 0.0)).is_empty());
+    }
+
+    /// The wasted-build budget's suspension holds off a build and never an
+    /// attach: under it a reading that says the form files on disk cover
+    /// the keys is bought, and one that says they do not waits it out. The
+    /// suspension a load's merge chain set kept a store with a file beside
+    /// every partition reading raw through a sweep of scans.
+    #[test]
+    fn a_suspension_holds_off_a_build_and_not_an_attach() {
+        for attach in [true, false] {
+            let (mut sel, step) = suspect_by_hand();
+            sel.set_attach_eager(true);
+            sel.suspend(DT * step as u32);
+            assert!(sel.suspended(DT * step as u32));
+            let mut s = reading(0.2, false, 0);
+            s.attach = attach;
+            let bought = (1..=60)
+                .any(|i| hand(&mut sel, step + i, 0, Some(s)).event == Some(Event::BuildStart));
+            assert_eq!(bought, attach, "attach {attach}: {:?}", sel.phase());
+            assert_eq!(sel.phase() == Phase::Building, attach);
+        }
+    }
+
+    /// The budget tripped while a purchase is under way: an attach keeps
+    /// going, with building suspended behind it, where a build is cancelled.
+    #[test]
+    fn a_trip_during_an_attach_suspends_building_and_keeps_the_attach() {
+        for attach in [true, false] {
+            let (mut sel, step) = suspect_by_hand();
+            if attach {
+                sel.set_attach_eager(true);
+            } else {
+                sel.set_eager(true);
+            }
+            let mut s = reading(0.2, false, 0);
+            s.attach = attach;
+            let at = (1..=60)
+                .find(|&i| hand(&mut sel, step + i, 0, Some(s)).event == Some(Event::BuildStart))
+                .map(|i| step + i)
+                .expect("the purchase made");
+            let d = sel.step(&Input {
+                now: DT * (at + 1) as u32,
+                census: Census {
+                    reads: Window {
+                        ops: 5000,
+                        faults: 2000,
+                    },
+                    refaults: Some(2000),
+                    ..Census::default()
+                },
+                build: Build {
+                    coverage: 0.5,
+                    superseded: BUDGET_SUPERSEDED + 1,
+                    ..Build::default()
+                },
+                sampler: Some(s),
+                generation: 0,
+                ..Input::default()
+            });
+            if attach {
+                assert_eq!(d.event, Some(Event::BuildsSuspended), "attach {attach}");
+                assert_eq!(sel.phase(), Phase::Building);
+            } else {
+                assert_eq!(d.event, Some(Event::BuildAbandoned), "attach {attach}");
+                assert_ne!(sel.phase(), Phase::Building);
+            }
+            assert!(sel.suspended(DT * (at + 1) as u32));
+        }
     }
 
     /// A selector fed by hand in SUSPECT with a hot model, a census that has
