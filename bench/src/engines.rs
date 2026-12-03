@@ -40,6 +40,14 @@
 
 use std::path::{Path, PathBuf};
 
+#[path = "dense.rs"]
+mod dense;
+
+/// The encrypted comparators, a build of their own (feature `enc`).
+#[cfg(feature = "enc")]
+#[path = "enc.rs"]
+mod enc;
+
 /// What an engine actually guarantees. Reported beside every number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Features {
@@ -81,6 +89,20 @@ impl Features {
             v.push("reopen_for_write");
         }
         v
+    }
+
+    /// Whether the engine has the feature `unmatched` names `axis`: what
+    /// `check_matched` asks to learn which of two arms that differ on an
+    /// axis is the one without it (`ALLOWED_GAPS`).
+    fn has(&self, axis: &str) -> bool {
+        match axis {
+            "durable_commit" => self.durable_commit,
+            "checksums" => self.checksums,
+            "read_your_writes" => self.read_your_writes,
+            "ordered_scan" => self.ordered_scan,
+            "reopen_for_write" => self.reopen_for_write,
+            other => unreachable!("`unmatched` names no axis {other:?}"),
+        }
     }
 
     /// The asymmetry that cannot be equalized, and which way it leans.
@@ -171,6 +193,46 @@ impl Batch {
         Ok(())
     }
 
+    /// As `flush`, through `Engine::stage_batch`: the batch handed to the
+    /// engine and never committed.
+    pub fn stage(&mut self, e: &mut dyn Engine) -> Res<()> {
+        if self.ends.is_empty() {
+            return Ok(());
+        }
+        let mut pairs: Vec<(&[u8], &[u8])> = Vec::with_capacity(self.ends.len());
+        let (mut ks, mut vs) = (0usize, 0usize);
+        for &(ke, ve) in &self.ends {
+            pairs.push((&self.keys[ks..ke as usize], &self.vals[vs..ve as usize]));
+            ks = ke as usize;
+            vs = ve as usize;
+        }
+        e.stage_batch(&pairs)?;
+        self.keys.clear();
+        self.vals.clear();
+        self.ends.clear();
+        Ok(())
+    }
+
+    /// As `flush_updates`, through a thread's writer
+    /// (`ThreadWriter::update_batch`).
+    pub fn flush_updates_to(&mut self, w: &mut dyn ThreadWriter) -> Res<()> {
+        if self.ends.is_empty() {
+            return Ok(());
+        }
+        let mut pairs: Vec<(&[u8], &[u8])> = Vec::with_capacity(self.ends.len());
+        let (mut ks, mut vs) = (0usize, 0usize);
+        for &(ke, ve) in &self.ends {
+            pairs.push((&self.keys[ks..ke as usize], &self.vals[vs..ve as usize]));
+            ks = ke as usize;
+            vs = ve as usize;
+        }
+        w.update_batch(&pairs)?;
+        self.keys.clear();
+        self.vals.clear();
+        self.ends.clear();
+        Ok(())
+    }
+
     /// As `flush`, through `Engine::update_batch`: the keys may exist and
     /// the values replace.
     pub fn flush_updates(&mut self, e: &mut dyn Engine) -> Res<()> {
@@ -224,6 +286,12 @@ pub struct ZState {
     /// the row's `bytes_on_disk_per_byte` counts.
     pub files: u64,
     pub stray: u64,
+    /// Every build asks for the stride form (`supdb::ZStride::Forced`), as
+    /// the engine's own options say, and the live partitions whose form
+    /// file is a stride file: a stride arm whose store holds none has
+    /// measured the block form under the stride form's name.
+    pub stride: bool,
+    pub stride_files: u64,
 }
 
 pub trait Engine {
@@ -246,6 +314,15 @@ pub trait Engine {
     fn update_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
         self.write_batch(items)
     }
+    /// Stage a batch and do not commit it: the uncommitted tail the
+    /// recovery workload's crash finds (`run::crash_load_child`). Nothing,
+    /// for an engine whose uncommitted batch never leaves the caller's
+    /// memory -- LMDB's write transaction and RocksDB's write batch hold
+    /// theirs until the commit -- and for supdb the appends with no commit
+    /// behind them.
+    fn stage_batch(&mut self, _items: &[(&[u8], &[u8])]) -> Res<()> {
+        Ok(())
+    }
     /// Bytes returned for the key; 0 for a miss.
     fn get(&mut self, key: &[u8]) -> Res<usize>;
     /// Bytes visited scanning `n` entries from `from`.
@@ -261,6 +338,15 @@ pub trait Engine {
     fn settle(&mut self) -> Res<()> {
         Ok(())
     }
+    /// A probe's step and never the suite's (`SUPDB_MIX_FOLD`): what the
+    /// writes since the load left over the store folded into it -- for
+    /// supdb the memtable sealed, the merges joined and the compact form
+    /// covering the partitions they rewrote again -- so that a mix after it
+    /// reads the same data with nothing overlaid. Outside every timed
+    /// window. Nothing, for an engine that applies its writes in place.
+    fn fold(&mut self) -> Res<()> {
+        Ok(())
+    }
     fn size_bytes(&self) -> u64;
     /// A reader for a thread of its own, made here on the thread that
     /// owns the engine and opened on the thread that reads through it.
@@ -274,6 +360,22 @@ pub trait Engine {
     /// the transaction on the thread. The runner times the reads, never
     /// the opening.
     fn thread_reader(&self) -> Res<ReaderOpener>;
+
+    /// `n` handles that read and write the store from a thread each, at
+    /// once: made here, opened on their threads, as `thread_reader`'s
+    /// are. Each engine takes writes from several threads the way a user
+    /// of it would. FASTER's store is written by every thread through a
+    /// session of its own, which is what it is built for. RocksDB's
+    /// handle is shared and groups the threads' batches itself. LMDB's
+    /// environment is shared and a write transaction is one thread's at a
+    /// time, the others waiting on its writer lock. supdb is
+    /// single-writer (`Db`'s writes take `&mut`), so its threads read
+    /// through a `Reader` each and take turns at the one writer behind a
+    /// mutex, a batch a turn. `&mut self`, since the handles together are
+    /// the engine's writer while they live.
+    fn thread_writers(&mut self, _n: usize) -> Res<Vec<WriterOpener<'_>>> {
+        Err(format!("{} takes no writes from threads here", self.name()))
+    }
 
     /// What the engine did to get here, rather than how fast: the counts
     /// a mechanism is made of. Throughput over a whole pass is the noisy
@@ -297,6 +399,20 @@ pub trait Engine {
     /// nothing to say.
     fn memory_census(&self) -> Vec<(String, u64)> {
         Vec::new()
+    }
+
+    /// The block cache by partition (`Db::forms_by_partition`), a probe
+    /// read under `SUPDB_LAG_FORMS` at the lag sweep's points; empty for an
+    /// engine with nothing to say.
+    fn forms_by_partition(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The writer's tables dropped whole by the site that asked, and the
+    /// rebase's refusals by check (`Db::forms_drop_reasons`), one line, for
+    /// the same probe; empty for an engine with nothing to say.
+    fn forms_drop_reasons(&self) -> String {
+        String::new()
     }
 
     /// Each form file's keys, megabytes and decodes, by partition in key
@@ -331,6 +447,38 @@ pub trait ThreadReader {
 /// Becomes a `ThreadReader` on the thread that calls it; see
 /// `Engine::thread_reader`.
 pub type ReaderOpener = Box<dyn FnOnce() -> Res<Box<dyn ThreadReader>> + Send>;
+
+/// What a thread of the threaded mixes reads and writes through
+/// (`run::threaded_mix`): point reads, and updates to keys that exist,
+/// from several threads at once over one store. Not `Send`, as a
+/// `ThreadReader` is not.
+pub trait ThreadWriter {
+    /// Bytes returned for the key; 0 for a miss.
+    fn get(&mut self, key: &[u8]) -> Res<usize>;
+    /// A batch of updates to keys that exist, committed as the engine
+    /// commits a batch: `Engine::update_batch`, from this thread.
+    fn update_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()>;
+    /// Read the key's value and replace it, as one operation of the
+    /// engine's own where it has one, returning the bytes read: FASTER's
+    /// `Rmw`, the operation its own benchmark runs. `None` for an engine
+    /// whose read-modify-write is a read and then a write, which the mix
+    /// then makes of `get` and `update_batch` as YCSB's F does.
+    fn rmw(&mut self, _key: &[u8], _value: &[u8]) -> Option<Res<usize>> {
+        None
+    }
+    /// What this handle counted of its own operations, read on its thread
+    /// once its share is done and outside the clock: the threaded mixes'
+    /// `threadcounters` line (`SUPDB_THREADED_COUNTERS`). Nothing for an
+    /// engine that counts nothing a thread.
+    fn counters(&self) -> Vec<(&'static str, u64)> {
+        Vec::new()
+    }
+}
+
+/// Becomes a `ThreadWriter` on the thread that calls it; see
+/// `Engine::thread_writers`. It borrows the engine, which the threads
+/// write through for as long as their handles live.
+pub type WriterOpener<'a> = Box<dyn FnOnce() -> Res<Box<dyn ThreadWriter + 'a>> + Send + 'a>;
 
 /// Every file under `p` at any depth, in the blocks the filesystem has
 /// given them rather than their lengths: a file's length can run past what
@@ -376,8 +524,33 @@ fn dir_size_into(p: &Path, seen: &mut std::collections::HashSet<(u64, u64)>) -> 
 /// (every segment contributes candidates) until range-partitioned compaction
 /// lands; that cost is the arm's to show, not to hide.
 pub struct Supdb {
+    /// `supdb-heldhandle`'s handle, claimed at its first update; ahead of
+    /// the store, so that it goes first.
+    own: Option<supdb::Reader>,
     db: Option<supdb::Db>,
     path: PathBuf,
+    /// The store's directory is under a key (`Policy::dir_key`).
+    dirkey: bool,
+    /// The store is under a cipher of the caller's (`Policy::cipher`).
+    cipher: bool,
+    /// `Policy::cipher_auto`: what the arm pins, which names it.
+    cipher_auto: Option<bool>,
+    /// `Policy::cipher_cache`.
+    cipher_cache: u64,
+    /// `Policy::cipher_log`.
+    cipher_log: bool,
+    /// `Policy::cipher_apart`.
+    cipher_apart: bool,
+    /// `Policy::cipher_half`.
+    cipher_half: bool,
+    /// `Policy::cipher_land_model`.
+    cipher_land_model: bool,
+    /// `Policy::cipher_merge_apart`.
+    cipher_merge_apart: bool,
+    /// `Policy::cipher_merge_stream`.
+    cipher_merge_stream: bool,
+    /// `Policy::cipher_drops_keep`.
+    cipher_drops_keep: bool,
     /// False for the ingest-first arm: a flush stops partitioning what it
     /// sealed and leaves that to the background -- promotion at once, a
     /// merge for the rest (`Options::flush_schedules`). Both arms exist so
@@ -396,7 +569,13 @@ pub struct Supdb {
     /// because the option is on by default; the arm that turns it off
     /// runs interleaved with it, which is the only way to price it, and
     /// with LMDB, whose in-place tree is what the cache is measured
-    /// against on the scan mixes.
+    /// against on the scan mixes. Off under the held log with no frames,
+    /// `supdb-heldnfnocache`: what the upkeep's filing costs the write
+    /// mixes beside FASTER, which keeps nothing for a scan; and the same
+    /// arm with its upkeep thread backed off as before
+    /// `Options::upkeep_alert` (`supdb-heldnoalert`) or with no thread
+    /// (`Upkeep::Inline`, `supdb-heldinline`), which say whether the
+    /// writer pays for the filing's work or for working beside it.
     block_cache: bool,
     /// A read advice pinned against the engine's own default, or `None` to
     /// take whatever the default is.
@@ -472,12 +651,22 @@ pub struct Supdb {
     /// and `supdb-lendbursts` durable, where the commits sync and so
     /// lend either way.
     lendbursts: bool,
-    /// A buffered commit near reads files every large batch itself, as
-    /// before the batches after the first were lent a batch behind the
-    /// thread (`Options::upkeep_pace_pct` at zero). `supdb-ingestnopace`;
-    /// a durable store's commits lend either way, so it has no durable
+    /// A buffered commit near reads lends the batches of a burst after
+    /// its first, each at most a hundredth of the store's keys, and holds
+    /// until the thread has filed each, where the engine files them in
+    /// the commit (`Options::upkeep_pace_pct` at one).
+    /// `supdb-ingestpaced`, and `supdb-heldpaced` under the held log; a
+    /// durable store's commits lend either way, so it has no durable
     /// twin.
-    nopace: bool,
+    paced: bool,
+    /// With `paced`, a paced batch lent within the share and not held
+    /// for (`Options::upkeep_pace_holds` off). `supdb-ingestpacelends`,
+    /// `supdb-heldpacelends`.
+    pacelends: bool,
+    /// Under the held log, a burst's batches filed by their commits as
+    /// under any other policy, where the engine lends them
+    /// (`Options::held_bursts_lend` off). `supdb-heldfiles`.
+    heldfiles: bool,
     /// A buffered commit near reads files any batch itself, however
     /// small (`Options::upkeep_inline_min` at one). `supdb-ingestinlineall`,
     /// and `supdb-inlineall` durable, where the commits sync and so lend
@@ -558,10 +747,10 @@ pub struct Supdb {
     /// (`Options::merge_bytes_cap` at zero). `supdb-ingestmergeuncapped`,
     /// and `supdb-mergeuncapped` durable.
     mergeuncapped: bool,
-    /// Two partition merges in flight at once over disjoint ranges, where
-    /// the default runs one (`Options::merge_parallel` at two).
-    /// `supdb-ingestmergepar2`, and `supdb-mergepar2` durable.
-    mergepar2: bool,
+    /// One partition merge in flight at a time, where the default runs two
+    /// over disjoint ranges (`Options::merge_parallel` at one).
+    /// `supdb-ingestmergeone`, and `supdb-mergeone` durable.
+    mergeone: bool,
     /// The seal held at its floor while the store is out of core, where the
     /// default grows it with the store (`Options::seal_floor_out_of_core`).
     /// `supdb-sealfloorooc`, durable.
@@ -588,6 +777,29 @@ pub struct Supdb {
     /// (`Options::zpages_cover_resident`, `Options::zpages_suspect_at_crossing`
     /// off). `supdb-zinstallwaits`, durable.
     zinstallwaits: bool,
+    /// The controller's re-code of its hottest partitions to the raw tails
+    /// once the form is installed (`Options::zpages_recode_auto`).
+    /// `supdb-zrecodeauto`, durable.
+    zrecodeauto: bool,
+    /// The controller's re-parse of its hottest block-coded partitions once
+    /// the form is installed (`Options::zpages_reparse`).
+    /// `supdb-zreparse`, durable.
+    zreparse: bool,
+    /// The builds ahead run beside scans past the selector's line, and a
+    /// landing that covers the keys has the selector's reading refreshed
+    /// (`Options::zpages_ahead_past_scans`). `supdb-zaheadscans`, durable.
+    zaheadscans: bool,
+    /// A merge's outputs given their form files as each is finished
+    /// (`Options::zpages_build_at_finish` off). `supdb-nozfinish`, durable.
+    nozfinish: bool,
+    /// The seal and merge threads at the block layer's idle I/O class
+    /// (`Options::background_io` Idle), so the readers' faults are served
+    /// before the merges' reads and writes. `supdb-bgidle`, durable.
+    bgidle: bool,
+    /// The merge's second pass asks the kernel for its inputs' records a
+    /// window ahead of its walk (`Options::merge_read_ahead` at
+    /// `MERGE_AHEAD_WINDOW`). `supdb-mergeahead`, durable.
+    mergeahead: bool,
     /// The block cache reads a block boundary's key off the ordered index's
     /// top level in memory, where the default reads the partition's record
     /// (`Options::boundary_keys_from_top`). `supdb-ingestboundarytop`, and
@@ -602,15 +814,131 @@ pub struct Supdb {
     /// `supdb-ingestnoboundsheadwillneed`, and `supdb-noboundsheadwillneed`
     /// durable.
     noboundsheadwillneed: bool,
-    /// The builder ahead runs out of core too, where the default starts it
-    /// in core alone (`Options::ahead_out_of_core`). `supdb-ingestaheadooc`,
-    /// and `supdb-aheadooc` durable.
-    aheadooc: bool,
-    /// Out of core a merge's landing chains the next merge through a
-    /// write-only stretch too, where the default chains only while reads
-    /// are around (`Options::merge_chains_writes`).
-    /// `supdb-ingestchainwrites`, and `supdb-chainwrites` durable.
-    chainwrites: bool,
+    /// The builder ahead starts in core alone, the shape before it ran out
+    /// of core for the partitions in memory (`Options::ahead_out_of_core`
+    /// off). `supdb-ingestaheadincore`, and `supdb-aheadincore` durable.
+    aheadincore: bool,
+    /// The builder ahead out of core builds a partition whatever share of
+    /// its pages the cache holds (`Options::ahead_resident_pct` zero): the
+    /// shape refuted on the lag sweep. `supdb-aheadcold`.
+    aheadcold: bool,
+    /// The builder ahead out of core starting at a state's first scan
+    /// (`Options::ahead_out_of_core_scans` zero), the shape the lag sweep
+    /// priced against: `supdb-aheadeager`.
+    aheadeager: bool,
+    /// The builder ahead in core starting at a state's first scan
+    /// (`Options::ahead_in_core_scans_div` zero), the shape before it
+    /// waited for a state that is being scanned: `supdb-aheadfirst`.
+    aheadfirst: bool,
+    /// A sparse form dropped at the look that carries its table across a
+    /// partition's rewrite, where the default resolves its cuts again and
+    /// keeps it (`Options::rebase_recuts_sparse` off): `supdb-rebasedrops`.
+    rebasedrops: bool,
+    /// The fills' forms shed where their room goes while the cache's
+    /// budget is not bound, for the commit's fill to build again
+    /// (`Options::forms_settle_sheds_unbound`): `supdb-settleshedunbound`,
+    /// and with the drop above `supdb-rebasedropsshed`.
+    settleshedunbound: bool,
+    /// The settle's patch loop asking for the next block form's buffers
+    /// alone, its header read cold (`Options::settle_form_ahead` zero):
+    /// `supdb-settleformnear`.
+    settleformnear: bool,
+    /// The settle's raw resolves each a gallop over the heads from the
+    /// rank the key before reached, no stride planned ahead
+    /// (`Options::settle_seek_ahead` zero): `supdb-settlegallop`.
+    settlegallop: bool,
+    /// The settle's patch loop asking for every form whole, a copy patched
+    /// by its rank among them (`Options::settle_patch_at_cut` off):
+    /// `supdb-settlepatchwhole`.
+    settlepatchwhole: bool,
+    /// The settle's resolve reading each key's write from the pending list
+    /// and its bytes from the table (`Options::settle_gathers` off):
+    /// `supdb-settleloads`.
+    settleloads: bool,
+    /// The settle's batch sorted by key offset ahead of its sort by prefix
+    /// (`Options::settle_sorts_once` off): `supdb-settlesortstwice`.
+    settlesortstwice: bool,
+    /// Every patch of the settle through `patch_block`
+    /// (`Options::settle_patch_in_place` off): `supdb-settlepatchstaged`.
+    settlestaged: bool,
+    /// A form the settle grew dense left for the fill to convert
+    /// (`Options::settle_converts` off): `supdb-settlenoconvert`.
+    settlenoconvert: bool,
+    /// A settle's conversion that leaves the fill no walk
+    /// (`Options::settle_convert_fills` off): `supdb-settleconvertquiet`,
+    /// and `supdb-ingestsettleconvertquiet` on the buffered arm.
+    settleconvertquiet: bool,
+    /// The settle asking for a written chunk's header alone
+    /// (`Options::settle_value_ahead` zero): `supdb-settlevaluenear`.
+    settlevaluenear: bool,
+    /// The settle asking for none of the block table's own lines ahead
+    /// (`Options::settle_table_ahead` zero): `supdb-settletablenear`.
+    settletablenear: bool,
+    /// One look at a partition's heads' residency standing in for a
+    /// settle's asks for a hundred milliseconds (`Options::heads_look_ms`):
+    /// `supdb-headslook`.
+    headslook: bool,
+    /// The ordered indexes' heads read through their mappings throughout,
+    /// no copy of them held in memory out of core
+    /// (`Options::heads_owned` off): `supdb-headsmapped`.
+    headsmapped: bool,
+    /// A point read through a form file decodes its group whole into the
+    /// memo at every miss, no partial decode of a first touch and no
+    /// admission at the second (`Options::zpages_point_part` off):
+    /// `supdb-zpointwhole`.
+    zpointwhole: bool,
+    /// No table of where the keys read through the memo lie
+    /// (`Options::zpages_point_keys` off): `supdb-znopointkeys`.
+    znopointkeys: bool,
+    /// A point read through a form file asks no filter
+    /// (`Options::zpages_point_filter` off): `supdb-nocachezpagesnofilter`.
+    znopointfilter: bool,
+    /// The filter's block asked for at a point read's start, the fence
+    /// searched while it comes in (`Options::zpages_filter_ahead` on):
+    /// `supdb-zfilterahead`.
+    zfilterahead: bool,
+    /// The hot partitions' skew read over the shortest run of looks that
+    /// reaches the floor, and a resident ask released at once
+    /// (`Options::zpages_hot_raw_evidence`,
+    /// `Options::zpages_hot_release_resident`): `supdb-zhotfast`.
+    zhotfast: bool,
+    /// Every decode of a walk through a form file put in the memo, no
+    /// first touch decoded into the cursor's own buffer
+    /// (`Options::zpages_scan_admit` off): `supdb-zscanputs`.
+    zscanputs: bool,
+    /// Every group a walk opens through a form file decoded whole, none
+    /// only as far as the walk reads (`Options::zpages_walk_part` off):
+    /// `supdb-zwalkwhole`.
+    zwalkwhole: bool,
+    /// The bulk walk through a form file puts every decode in the memo,
+    /// no first touch decoded into the thread's own buffer
+    /// (`Options::zpages_bulk_admit` off): `supdb-zbulkmemo`.
+    zbulkmemo: bool,
+    /// The bulk walk asks for no group's lines ahead of its open
+    /// (`Options::zpages_bulk_ahead` off): `supdb-zbulknoahead`.
+    zbulknoahead: bool,
+    /// The bulk walk decodes the group it ends inside only as far as it
+    /// reads (`Options::zpages_bulk_part` on): `supdb-zbulkpart`.
+    zbulkpart: bool,
+    /// The bulk walk asks for the next group of a page as well as the next
+    /// page's head (`Options::zpages_bulk_ahead_within`): `supdb-zbulkaheadwithin`.
+    zbulkaheadwithin: bool,
+    /// The bulk walk searches the fence at every page and asks the memo
+    /// twice a group (`Options::zpages_bulk_steps` off): `supdb-zbulksearch`.
+    zbulksearch: bool,
+    /// The flat decoder lent the fast loop's slack alone
+    /// (`Options::zpages_flat_slack` off): `supdb-zflatshort`.
+    zflatshort: bool,
+    /// The scans started in a block before its scans hold the blocks they
+    /// walk as copies under the form (`Options::promote_starts`), `None`
+    /// for the engine's: `supdb-zhotstarts2`, `supdb-zhotstarts3`,
+    /// `supdb-nohotstarts`.
+    zhotstarts: Option<u32>,
+    /// Out of core a merge's landing chains the next merge only while
+    /// reads are around, where the default chains through a write-only
+    /// stretch too (`Options::merge_chains_writes` off).
+    /// `supdb-ingestnochainwrites`, and `supdb-nochainwrites` durable.
+    nochainwrites: bool,
     /// The controller builds nothing ahead at a landing, where the default
     /// builds a partition's form file from memory once the raw form passes
     /// a share of the page cache's budget (`Options::zpages_land_pct` at
@@ -739,6 +1067,188 @@ pub struct Supdb {
     /// No budget of the cache's own, `Options::scan_cache_auto` off.
     /// `supdb-cachenoauto`.
     cachenoauto: bool,
+    /// The cache's own budget an eighth of the limit, binding where the
+    /// cache passes it whatever room the partitions leave, the shape
+    /// before `Options::scan_cache_auto_room`. `supdb-cacheeighth`.
+    cacheeighth: bool,
+    /// A raw partition's settle filing a written key by the ordered index's
+    /// samples, its cut left for the build (`Options::settle_lazy_raw` on).
+    /// `supdb-settlelazyraw`.
+    settlelazyraw: bool,
+    /// A merge's writers syncing behind them every megabyte
+    /// (`Options::merge_sync_ahead` 1 MB). `supdb-mergesync1m`.
+    mergesync1m: bool,
+    /// The hot-raw policy's way back attaching the form file at the look
+    /// that decides it, its pages unasked (`Options::zpages_hot_back_ask`
+    /// off). `supdb-zbacknow`.
+    zbacknow: bool,
+    /// No cold form file asked for where scans come back after a stretch
+    /// without one (`Options::zpages_rewarm_scans` off). `supdb-norewarm`.
+    norewarm: bool,
+    /// The rewarm trimming the allocator before it asks for the cold form
+    /// files (`Options::zpages_rewarm_trims`). `supdb-rewarmtrim`.
+    rewarmtrim: bool,
+    /// The rewarm asking for the raw form's files as well
+    /// (`Options::zpages_rewarm_raw`), `None` for the engine's default.
+    /// `supdb-norewarmraw` asks for nothing.
+    rewarmraw: Option<bool>,
+    /// With it, the raw form's files asked for where scans come back too
+    /// (`Options::zpages_rewarm_raw_scans`), `None` for the engine's
+    /// default. `supdb-zrewarmrawscans`.
+    rewarmrawscans: Option<bool>,
+    /// With `rewarmraw`, what the settle's ask brought back mapped into the
+    /// page tables (`Options::zpages_rewarm_raw_maps`), `None` for the
+    /// engine's default. `supdb-rewarmrawnomap` asks and maps nothing.
+    rewarmrawmaps: Option<bool>,
+    /// The rewarm's look at every turn of the segment work's loop
+    /// (`Options::zpages_rewarm_every_turn`), `None` for the engine's
+    /// default: `supdb-zrewarmturn` looks at every turn, `supdb-zrewarmtick`
+    /// at the controller's step alone.
+    zrewarmturn: Option<bool>,
+    /// The snapshot's extension pushing its batch without the fold's
+    /// compare (`Options::snapshot_extend_unfolded`), `None` for the
+    /// engine's default: `supdb-snapfolded` compares each key with the
+    /// one before it.
+    snapunfolded: Option<bool>,
+    /// The snapshot's build and extension keeping a key's place as an
+    /// offset word and copying the keys in the table's order
+    /// (`Options::snapshot_build_lean`), `None` for the engine's default:
+    /// `supdb-snapfat` is the shape before, and `supdb-snapold` the shape
+    /// before of both.
+    snaplean: Option<bool>,
+    /// The partitions' heads copied at the controller's census while the
+    /// block cache holds the raw records' place, whatever the model says
+    /// of the raw form (`Options::heads_owned_beside_copies`), `None` for
+    /// the engine's default. `supdb-headsmodel` copies them by the model's
+    /// word alone.
+    headscopies: Option<bool>,
+    /// The merge path's scan snapshot kept to the commit by the commit's
+    /// maintenance while the writer's forms are given up
+    /// (`Options::forms_off_snapshot_kept`), `None` for the engine's
+    /// default. `supdb-snapkept` keeps it.
+    snapkept: Option<bool>,
+    /// The selector's first buy makes the crossing where the land look
+    /// has not (`Options::zpages_buy_crosses`), `None` for the engine's
+    /// default: `supdb-zbuycross`, and beside the jobs' mapped arrays
+    /// `supdb-jobsmappedbuycross` and `supdb-jobspooledbuycross`.
+    zbuycross: Option<bool>,
+    /// The block cache granted the raw records' place where its own budget
+    /// would bind and no point read is near
+    /// (`Options::scan_cache_copies_fit`), `None` for the engine's default.
+    /// `supdb-nocopiesfit` is the budget that binds beside the raw form.
+    copiesfit: Option<bool>,
+    /// The chain through a write-only stretch only where the writer's
+    /// forms do not cover the store
+    /// (`Options::merge_chains_writes_uncovered`), `None` for the engine's
+    /// default. `supdb-chaincovered` chains through a covered burst, and
+    /// `supdb-nocopiesfitchain` is both shapes before.
+    chainuncovered: Option<bool>,
+    /// A flush whose writes were all durable before it answered once its
+    /// seal is readable, the seal's fsync and its manifest left to the
+    /// segment work's loop (`Options::drain_answers_readable`), `None` for
+    /// the engine's default: `supdb-drainreadable` answers so and
+    /// `supdb-drainstrict` waits for the seal's fsync.
+    drainreadable: Option<bool>,
+    /// A flush over writes no sync has covered pays the sync it owes
+    /// beside its seal and is answered at the seal's readable landing
+    /// (`Options::drain_syncs_beside`), `None` for the engine's default:
+    /// `supdb-ingestsyncbeside` and `supdb-syncbeside` pin it on, and
+    /// `supdb-ingestsyncafter` is the buffered drain that waits for its
+    /// slot, the shape before.
+    syncbeside: Option<bool>,
+    /// A direct run's append and commit without the per-record work the
+    /// records no longer need (`Options::direct_lean_append`), `None` for
+    /// the engine's default: `supdb-directfull` and
+    /// `supdb-ingestdirectfull` are the walk, the shape before.
+    directlean: Option<bool>,
+    /// A drain's close of a synced direct run on the writer up to the
+    /// segment being readable (`Options::close_readable_inline`), `None`
+    /// for the engine's default: `supdb-closeseal` and
+    /// `supdb-ingestcloseseal` leave it to the seal thread.
+    closereadable: Option<bool>,
+    /// A seal's Bloom composed only where it may be named a piece
+    /// (`Options::bloom_pieces_only`), `None` for the engine's default:
+    /// `supdb-bloomalways` and `supdb-ingestbloomalways` compose it for
+    /// every seal.
+    bloompieces: Option<bool>,
+    /// A landing's empty live table made only where the table it retires
+    /// is still live (`Options::land_fresh_lazy`), `None` for the
+    /// engine's default: `supdb-landfresh` and `supdb-ingestlandfresh`
+    /// make it at every landing that retires a table.
+    landfresh: Option<bool>,
+    /// A run of ordered ingest begun in a file made ahead of it
+    /// (`Options::run_spare`), `None` for the engine's default:
+    /// `supdb-runcreate` and `supdb-ingestruncreate` make the file at the
+    /// run's first commit.
+    runspare: Option<bool>,
+    /// A scan that starts in a block the writer holds a form for counted
+    /// as a reuse by the forms-off rule
+    /// (`Options::scan_forms_off_counts_built`), `None` for the engine's
+    /// default. `supdb-formsoffbuilt`.
+    formsoffbuilt: Option<bool>,
+    /// The writer's block forms kept out of core whatever its scans meet,
+    /// the shape before `Options::scan_forms_off_unreused`.
+    /// `supdb-formson`.
+    formson: bool,
+    /// The forms a reading of the scans gave up kept off until a scan,
+    /// whatever the writer commits meanwhile
+    /// (`Options::scan_forms_off_stale_writes` zero). `supdb-formsoffkept`.
+    formsoffkept: bool,
+    /// A handle's scan snapshot dropped at every publish, where its look
+    /// has no tables to carry (`Options::snapshot_stands` off).
+    /// `supdb-snapdrops`.
+    snapdrops: bool,
+    /// A merge drops behind it the raw records of an input partition its
+    /// form file serves (`Options::merge_drops_covered`).
+    /// `supdb-mergedropscovered`.
+    mergedropscovered: bool,
+    /// The landing's same-blocks check read from the records whatever the
+    /// indexes hold (`Options::same_blocks_from_index` off).
+    /// `supdb-sameblocksrecords`.
+    sameblocksrecords: bool,
+    /// The fills' room closed for a second by any growth of the group's
+    /// refaults since the last reading, however old the reading
+    /// (`Options::forms_settle_room_pressure` off). `supdb-settleroomstill`.
+    settleroomstill: bool,
+    /// A covered partition's settle filing a key by the form's span alone,
+    /// the shape before the ordered index's samples
+    /// (`Options::settle_covered_samples` off). `supdb-settlespan`.
+    settlespan: bool,
+    /// A syncing commit's batches of a burst lent unpaced, the shape before
+    /// `Options::upkeep_pace_syncs_bp`. `supdb-nopacesyncs`.
+    nopacesyncs: bool,
+    /// The syncing pace stopped at any gate but the raw form's, the shape
+    /// before `Options::upkeep_pace_syncs_census`. `supdb-pacesyncsraw`.
+    pacesyncsraw: bool,
+    /// The syncing pace at five basis points of the store's keys where
+    /// `Options::upkeep_pace_syncs_bp` ships 25. `supdb-pacesyncs5`.
+    pacesyncs5: bool,
+    /// The mechanisms for a store out of core read it so where the compact
+    /// form is installed alone (`Options::out_of_core_installed`).
+    /// `supdb-oocz`.
+    oocz: bool,
+    /// The upkeep thread's fill run whatever the writer has posted, the
+    /// shape before `Options::upkeep_fill_skips_posted`. `supdb-fillposted`.
+    fillposted: bool,
+    /// The WAL grown by its appends and a retired file removed, the shape
+    /// before `Options::recycle_wal`. `supdb-walappend`.
+    walappend: bool,
+    /// The WAL pre-written whole when it is made, a live file and a spare
+    /// at create, the shape `Options::wal_ahead_bytes` replaced (zero).
+    /// `supdb-walprefill`.
+    walprefill: bool,
+    /// The WAL pre-written its whole reach ahead of every commit,
+    /// whatever the commit's size, from a file's first
+    /// (`Options::wal_ahead_small_runs` off). `supdb-walaheadflat`.
+    walaheadflat: bool,
+    /// The WAL's pre-write made on a helper beside the commit that buys
+    /// it, once the commit has synced (`Options::wal_ahead_beside`,
+    /// refuted). `supdb-walaheadbeside`.
+    walaheadbeside: bool,
+    /// A settle that returns without waiting for the form files the store
+    /// asked the kernel for (`Options::zpages_settle_joins_asks` off).
+    /// `supdb-zsettleloose`.
+    zsettleloose: bool,
     /// A direct run's record stream kept whole in the arena, the shape
     /// before `Options::direct_recycle`. `supdb-norecycle`, and
     /// `supdb-ingestnorecycle` buffered.
@@ -747,6 +1257,10 @@ pub struct Supdb {
     /// before `Options::blocks_mapped`. `supdb-heapblocks`, and
     /// `supdb-ingestheapblocks` buffered.
     heapblocks: bool,
+    /// No pool of the blocks a store's tables gave back, every one
+    /// unmapped at its drop (`Options::blocks_pool_bytes` of zero):
+    /// `supdb-nopool`, and `supdb-ingestnopool` buffered.
+    nopool: bool,
     /// A streamed table keeping a copy of every key, the shape before
     /// `Options::direct_keys_in_stream`. `supdb-keysarena`, and
     /// `supdb-ingestkeysarena` buffered.
@@ -881,6 +1395,229 @@ pub struct Supdb {
     /// off), the shape before. `supdb-noyield`, and `supdb-ingestnoyield`
     /// buffered.
     noyield: bool,
+    /// The upkeep thread's complete-table fill holding the writer's
+    /// upkeep until the fill is done (`Options::upkeep_fill_yields` off),
+    /// the shape before the fill gave it back at a block.
+    /// `supdb-fillholds`, and `supdb-ingestfillholds` buffered.
+    fillholds: bool,
+    /// A form file's fence searched over its keys, the shape before the
+    /// flat words (`Options::zpages_fence_words` off): `supdb-fencekeys`.
+    fencekeys: bool,
+    /// The controller's reading at the crossing taken by a fill sample of
+    /// every partition however many form files are on disk, the shape
+    /// before the reading from the files (`Options::zpages_reading_from_files`
+    /// off): `supdb-zsamplefills`.
+    zsamplefills: bool,
+    /// Every covered partition served from its form file, the shape before
+    /// the hot-raw policy (`Options::zpages_hot_raw` off): `supdb-znohotraw`.
+    znohotraw: bool,
+    /// Every operation's wall stamped onto the census window, the shape
+    /// before the stamps of one operation in sixteen
+    /// (`Options::zpages_census_sample` off): `supdb-zbusyevery`.
+    zbusyevery: bool,
+    /// The hot-raw policy's release asked where the form files and the raw
+    /// partitions would stay within the fill line of the budget, the shape
+    /// before the ask into the group's unused memory
+    /// (`Options::zpages_hot_raw_slack` off): `supdb-zhotline`.
+    zhotline: bool,
+    /// The hot-raw policy's ask for a partition's raw pages under the idle
+    /// I/O class, held for the call (`Options::zpages_hot_ask_idle` on):
+    /// `supdb-zhotaskidle`.
+    zhotaskidle: bool,
+    /// The hot-raw room's growth share at five percent of the budget
+    /// (`Options::zpages_hot_growth_pct` 5): `supdb-zhotgrowth5`.
+    zhotgrowth5: bool,
+    /// The fill's quiet looks take the growth share too
+    /// (`Options::zpages_hot_fill_quiet`): `supdb-zhotfillquiet`.
+    zhotfillquiet: bool,
+    /// A raw walk's records asked for ahead of it on every store, within
+    /// the cache or past it (`Options::scan_raw_ahead_past_llc` off):
+    /// `supdb-scanrawahead`.
+    scanrawahead: bool,
+    /// A raw walk asks for nothing ahead of it (`Options::scan_raw_ahead`
+    /// off): `supdb-noscanrawahead`.
+    noscanrawahead: bool,
+    /// The same records asked for paced through the walk, a kilobyte ahead
+    /// (`Options::scan_raw_ahead_lead`): `supdb-scanrawpaced`.
+    scanrawpaced: bool,
+    /// A covered scan's start placed once, the seek's cursor kept as the
+    /// partition's reader's (`Options::zpages_seek_seeds` on):
+    /// `supdb-zseekseed`.
+    zseekseed: bool,
+    /// The compressed form files in the record coding, each record decoded
+    /// alone, where the controller picks a compressed coding
+    /// (`Options::zpages_record_coding` on): `supdb-zrecord`.
+    zrecorddefault: bool,
+    /// A raw partition sent back to its form file once its reads a key fall
+    /// under the median partition's (`Options::zpages_hot_cold_back` on):
+    /// `supdb-zhotcoldback`.
+    zhotcoldback: bool,
+    /// The sweep at an operation's end walking the reader table at every
+    /// end a pin holds it, the shape before the sweep remembered the pin
+    /// (`Options::sweep_remembers_pin` off): `supdb-sweepwalks`.
+    sweepwalks: bool,
+    /// A copy block's prefetch asking for the whole of its values
+    /// (`Options::copy_prefetch_whole` on): `supdb-copyprefetchwhole`.
+    copyprefetchwhole: bool,
+    /// The hot-raw policy's skew bar relaxed to the median where the
+    /// candidate fits the room (`Options::zpages_hot_skew_room` on):
+    /// `supdb-zhotskewroom`.
+    zhotskewroom: bool,
+    /// The room's bar with its releases five percent of the budget under
+    /// the fill line (`Options::zpages_hot_skew_room` on,
+    /// `Options::zpages_hot_room_margin_pct` 5): `supdb-zhotskewroomhyst`.
+    zhotskewroomhyst: bool,
+    /// The rewarm waiting for a second without a scan where the default
+    /// waits a quarter (`Options::zpages_rewarm_quiet_ms` 1000), the merges
+    /// in flight waited for as by default: `supdb-zrewarmwait`.
+    zrewarmwait: bool,
+    /// The rewarm made beside merges in flight, the shape before
+    /// (`Options::zpages_rewarm_beside_merges` on): `supdb-zrewarmbeside`.
+    zrewarmbeside: bool,
+    /// A merge's asks ahead in one window for every input and over its
+    /// records alone, the shape before (`Options::merge_ahead_shares`
+    /// off): `supdb-cipherautoaheadflat`.
+    aheadflat: bool,
+    /// The controller's install makes a rewarm due
+    /// (`Options::zpages_rewarm_at_install`): `supdb-zrewarminstall`.
+    zrewarminstall: bool,
+    /// The fill's unskewed candidates asked for by their records' residency
+    /// (`Options::zpages_hot_fill_resident_first`): `supdb-zhotresident`.
+    zhotresident: bool,
+    /// Write-time filing only past the last-level cache
+    /// (`Options::forms_settle_past_llc`): `supdb-settlegated` and
+    /// `supdb-ingestsettlegated`.
+    settlegated: bool,
+    /// A point read hashing its key in each source, the shape before one
+    /// hash a read (`Options::read_hash_once` off): `supdb-readhashes` and
+    /// `supdb-ingestreadhashes`.
+    readhashes: bool,
+    /// A point read asking for the memtable's slot alone ahead of its
+    /// probes (`Options::read_lines_ahead` off): `supdb-readnoahead` and
+    /// `supdb-ingestreadnoahead`.
+    readnoahead: bool,
+    /// The seek asking for the first two blocks' form headers
+    /// (`Options::scan_form_ahead`): `supdb-formahead` and
+    /// `supdb-ingestformahead`.
+    formahead: bool,
+    /// A sparse form asked for over the walk's share of it
+    /// (`Options::scan_prefetch_sparse_span`): `supdb-sparsespan` and
+    /// `supdb-ingestsparsespan`.
+    sparsespan: bool,
+    /// A partition walk's runs through one raw walker
+    /// (`Options::scan_runs_held`): `supdb-runsheld` and
+    /// `supdb-ingestrunsheld`.
+    runsheld: bool,
+    /// A copy asked for over the entries its walk reads
+    /// (`Options::copy_prefetch_span`): `supdb-copyspan` and
+    /// `supdb-ingestcopyspan`.
+    copyspan: bool,
+    /// A copy's claim to its entries' ranks is of the file its build read
+    /// and lost at every merge of its partition (`Options::identity_by_keys`
+    /// off): `supdb-identityblob` and `supdb-ingestidentityblob`.
+    identityblob: bool,
+    /// Every copy held as its three buffers (`Options::copy_packed`
+    /// off): `supdb-copythree` and `supdb-ingestcopythree`.
+    copythree: bool,
+    /// The raw gate's heads left to the page cache whatever the store's
+    /// files have outgrown (`Options::heads_owned_past_fill` off):
+    /// `supdb-headsgate`.
+    headsgate: bool,
+    /// The frozen tables bounded by their count alone
+    /// (`Options::frozen_bytes` at `usize::MAX`): `supdb-frozencount`, and
+    /// `supdb-heldpartfrozencount` under the held log.
+    frozencount: bool,
+    /// A settle's patch searches a copy for a key above its last entry
+    /// (`Options::settle_append_last` off): `supdb-settlesearch` and
+    /// `supdb-ingestsettlesearch`.
+    settlesearch: bool,
+    /// A settle's patch walks the sources for a key only its chain holds
+    /// (`Options::settle_lone_chain` off): `supdb-settlesources` and
+    /// `supdb-ingestsettlesources`.
+    settlesources: bool,
+    /// The three scan levers together: `supdb-scanlevers` and
+    /// `supdb-ingestscanlevers`.
+    scanlevers: bool,
+    /// The fills' conversion to a copy at the dense count alone, the shape
+    /// before light forms converted (`Options::forms_convert_from`):
+    /// `supdb-convert16` and `supdb-ingestconvert16`.
+    convert16: bool,
+    /// A wide block's overlay merged from every source in full for a scan
+    /// (`Options::scan_wide_capped` off): `supdb-widefull` and
+    /// `supdb-ingestwidefull`.
+    widefull: bool,
+    /// The tombstone search for every overlay key, a lone source's too
+    /// (`Options::emit_lone_unsearched` off): `supdb-lonetombs` and
+    /// `supdb-ingestlonetombs`.
+    lonetombs: bool,
+    /// A block wide by its count walked wide for as long as it is
+    /// (`Options::forms_copy_hot_wide` off): `supdb-widewalks` and
+    /// `supdb-ingestwidewalks`.
+    widewalks: bool,
+    /// A hot wide block copied at the walk the fixed ratio of a walk to a
+    /// hundred copied keys names (`Options::forms_copy_wide_priced` off):
+    /// `supdb-widecopyfixed` and `supdb-ingestwidecopyfixed`.
+    widecopyfixed: bool,
+    /// A syncing commit's paced batch held within the share or the batch,
+    /// the larger (`Options::upkeep_pace_syncs_model` and
+    /// `upkeep_pace_syncs_to_share` off): `supdb-pacesyncsbatch`.
+    pacesyncsbatch: bool,
+    /// A syncing commit's pace by the cut-offs on the batch and the store
+    /// (`Options::upkeep_pace_syncs_model` off):
+    /// `supdb-pacesyncsthresholds`.
+    pacesyncsthresholds: bool,
+    /// A point read over a store with tombstones probing every source
+    /// again after its tombstone pass (`Options::read_probes_once` off):
+    /// `supdb-probestwice` and `supdb-ingestprobestwice`.
+    probestwice: bool,
+    /// A point read of every record through its extents, the common
+    /// record rebuilt as one too (`Options::point_fixed` off, which takes
+    /// the reads that stand on it with it): `supdb-pointexts` and
+    /// `supdb-ingestpointexts`.
+    pointexts: bool,
+    /// A point read of every store by the general read of its sources,
+    /// the two-source and the layered reads off (`Options::point_lone`
+    /// off): `supdb-pointsources` and `supdb-ingestpointsources`.
+    pointsources: bool,
+    /// A store with pieces read by the layered read that sets up for every
+    /// source before it asks one (`Options::point_layers_lean` off):
+    /// `supdb-layersasone` and `supdb-ingestlayersasone`.
+    layersasone: bool,
+    /// EXPERIMENT: the deltas from which the upkeep thread converts a sparse
+    /// form the walks have read `CONVREADS` entries of to a copy
+    /// (`Options::forms_convert_from`, `forms_convert_reads`), from
+    /// `DENSEFROM`: `supdb-densefrom` and `supdb-ingestdensefrom`.
+    densefrom: usize,
+    /// A burst's batch filed in the commit building the forms its settle
+    /// filed into (`Options::forms_settle_builds_filed` on):
+    /// `supdb-settlebuildsfiled` and `supdb-ingestsettlebuildsfiled`.
+    settlebuildsfiled: bool,
+    /// A cursor's walk decoding the groups after its first into its own
+    /// buffer (`Options::zpages_walk_owns_decodes` on): `supdb-zwalkowns`.
+    zwalkowns: bool,
+    /// The block path's cursor building a page view at every group open,
+    /// the shape before the view held across the page's groups
+    /// (`Options::zpages_cursor_view` off): `supdb-zviewperopen`.
+    zviewperopen: bool,
+    /// The cursor asking for no lines ahead of a group's walk, the shape
+    /// before the next group's were asked for at the open
+    /// (`Options::zpages_group_ahead` off): `supdb-znogroupahead`.
+    znogroupahead: bool,
+    /// The block walk's clean run stopping at a block no walk has built,
+    /// the shape before the run built the blocks it reaches
+    /// (`Options::scan_run_builds` off): `supdb-norunbuilds`.
+    norunbuilds: bool,
+    /// A cursor placed for each block's walk and each block's build, and
+    /// a clean run dispatched afresh, the shape before a scan's blocks over
+    /// a covered partition read through one cursor
+    /// (`Options::zpages_scan_cursor` off): `supdb-blockcursors`.
+    blockcursors: bool,
+    /// A copy prefetched from the entry its walk starts at and not whole
+    /// (`Options::copy_prefetch_from_start`): `supdb-leancopyprefetch`.
+    leancopyprefetch: bool,
+    /// The next copy block's prefetch paced through the walk before it
+    /// (`Options::scan_prefetch_paced` on): `supdb-pacedprefetch`.
+    pacedprefetch: bool,
     /// The fill yielding its conversions at any posted commit
     /// (`Options::forms_convert_behind` zero), the shape before it
     /// converted in the thread's slack. `supdb-postedyield`, and
@@ -1085,6 +1822,22 @@ pub struct Supdb {
     /// `supdb-cache64tofitautozpagesparse` against
     /// `supdb-cache64tofitautozpages`.
     zparse: bool,
+    /// The lazy parse at the controller's builds alone, a merge's finish
+    /// builds kept greedy (`Options::zpages_parse_finish` off,
+    /// `Options::zpages_parse_chains` at zero): `supdb-zparsestart` against
+    /// `supdb-zparse` and `supdb`.
+    zparsestart: bool,
+    /// Every group written by `lz4_flex`'s greedy encoder
+    /// (`Options::zpages_parse` off): `supdb-zgreedy`, the shape before the
+    /// parse over four chain positions at the controller's builds.
+    zgreedy: bool,
+    /// The engine's own decoder without its flat loop, the fast loop
+    /// alone (`Options::zpages_flat_decode` off): `supdb-znoflat` against
+    /// `supdb`.
+    znoflat: bool,
+    /// The hot-raw policy without its fill (`Options::zpages_hot_fill`
+    /// off), the shape before it: `supdb-znohotfill` against `supdb`.
+    znohotfill: bool,
     /// The form's groups decoded by `lz4_flex` and not the engine's own
     /// decoder (`Options::zpages_own_decoder` off), the shape before it:
     /// `supdb-cache64tofitzpagesdropflexdec` against
@@ -1146,15 +1899,19 @@ pub struct Supdb {
     /// `supdb-cache64tofitzpagesrecodedrop`.
     zrecodekeep: bool,
     /// Every commit near reads settling its batch into the forms
-    /// (`Options::forms_settle_every`): `supdb-cache64tofitzpageshot8dropsettleevery`
-    /// against `supdb-cache64tofitzpageshot8drop`.
-    settleevery: bool,
+    /// (`Options::forms_settle_every`), the engine's where this is `None`:
+    /// `supdb-cache64tofitzpageshot8dropsettleevery` against
+    /// `supdb-cache64tofitzpageshot8drop`, which pins it off.
+    settleevery: Option<bool>,
     /// And the commit's fill building a form for every block its settle
-    /// filed into that held none (`Options::forms_settle_builds`):
-    /// `supdb-cache64tofitzpageshot8dropsettlebuilds`, and on the shipping
-    /// arms `supdb-settlebuilds`, `supdb-ingestsettlebuilds` and
-    /// `supdb-cache64tofitautozpagessettlebuilds`.
-    settlebuilds: bool,
+    /// filed into that held none (`Options::forms_settle_builds`), the
+    /// engine's where this is `None`:
+    /// `supdb-cache64tofitzpageshot8dropsettlebuilds` and
+    /// `supdb-cache64tofitautozpagessettlebuilds` against bases that pin
+    /// both off, and both off on the shipping arms as `supdb-settlelate`
+    /// and `supdb-ingestsettlelate`, the shape before they were the
+    /// default.
+    settlebuilds: Option<bool>,
     /// Both codings of every partition built at write time and kept, the
     /// policy only exchanging them (`Options::zpages_both`):
     /// `supdb-cache64tofitzpagesbothdrop`.
@@ -1189,6 +1946,232 @@ pub struct Supdb {
     /// the pair against `supdb-cache64tofitautozpages`. Zero is the engine's
     /// cap.
     zmemo_mib: usize,
+    /// A partition's form file the stride form where the partition
+    /// qualifies and the block form where it does not
+    /// (`Options::zpages_stride` at `ZStride::Forced`), the engine's where
+    /// `None`: `supdb-nocachezstride` against `supdb-nocachezpages`, and
+    /// `supdb-cache64tofitzstride` against `supdb-cache64tofitzpages`, the
+    /// forced form beside the block cache, whose reads of a stride
+    /// partition go through the form file's cursor. An arm that forces the
+    /// compact form and pins nothing here is the block form's, and so is
+    /// one that starts a re-code (`with_policy`); every other arm that
+    /// pins nothing follows the engine. `supdb-zblock` pins `Off`.
+    zstride: Option<supdb::ZStride>,
+    /// The key number from which the partitions are not asked for the
+    /// stride form (`Options::zpages_stride_below`), or none where every
+    /// partition is asked: `supdb-cache64tofitzstridedrop2m` to `...7m`.
+    zstride_first: Option<u64>,
+    /// The stride form asked for only where the store in it fits the room
+    /// (`Options::zpages_stride_room`), the engine's where `None`:
+    /// `supdb-zstrideroom` pins it on over `supdb-zblock`.
+    zstride_room: Option<bool>,
+    /// A served partition converted between the block and the stride forms
+    /// (`Options::zpages_stride_convert`), the engine's where `None`:
+    /// `supdb-zstrideconv`, `supdb-zstrideroomconv`.
+    zstride_convert: Option<bool>,
+    /// A form file its build dropped asked back whole where the build is
+    /// taken in past the line (`Options::zpages_ask_dropped`), the engine's
+    /// where `None`: `supdb-zaskdropped`, `supdb-zstrideroomconvask`.
+    zaskdropped: Option<bool>,
+    /// The hot-raw policy beside the stride form
+    /// (`Options::zpages_hot_raw_beside_stride`), the engine's where
+    /// `None`: `supdb-zstrideroomconvaskhot`.
+    zhotbeside: Option<bool>,
+    /// The builder's turn at a job's end
+    /// (`Options::zpages_drive_at_job_end`), the engine's where `None`:
+    /// `supdb-zdriveend`, `supdb-zloadend`, `supdb-zstrideall`.
+    zdriveend: Option<bool>,
+    /// The crossing's ask for the raw pages of the partitions with no
+    /// form file (`Options::zpages_cross_asks_raw`), the engine's where
+    /// `None`: `supdb-zcrossraw`, `supdb-zloadend`, `supdb-zstrideall`.
+    zcrossraw: Option<bool>,
+    /// A served partition's ordered index dropped a second time
+    /// (`Options::zpages_drop_again`): `supdb-zdropagain`,
+    /// `supdb-zstridealldropagain`; the engine's where `None`.
+    zdropagain: Option<bool>,
+    /// A conversion's file dropped as it is built and asked back
+    /// (`Options::zpages_convert_drops_output`): `supdb-zstrideallcdrop`,
+    /// `supdb-zstridealldropagaincdrop`; the engine's where `None`.
+    zconvdrop: Option<bool>,
+    /// The stride form takes keys that are numbers with gaps between them
+    /// (`Options::zpages_stride_sparse`): `supdb-zsparse`; the engine's
+    /// where `None`.
+    zsparse: Option<bool>,
+    /// The sparse form's ask waits for a reader
+    /// (`Options::zpages_stride_sparse_waits`); `Some(false)` asks at the
+    /// build, `supdb-zsparsebuild`; the engine's where `None`.
+    zsparsewaits: Option<bool>,
+    /// The block path's cursor steps the fence to the next entry
+    /// (`Options::zpages_cursor_steps`): `supdb-zcursorsteps`; the engine's
+    /// where `None`.
+    zcursorsteps: Option<bool>,
+    /// A bounds walk places a block boundary by its head
+    /// (`Options::bounds_by_heads`): `Some(false)` reads every boundary's
+    /// record, `supdb-boundsbyrecord`, and with `landboundsread` off too
+    /// `supdb-boundsold`; the engine's where `None`.
+    boundsheads: Option<bool>,
+    /// A landing leaves its pieces' bounds where no table stands to read
+    /// them (`Options::land_bounds_read`): `Some(false)` walks them at
+    /// every landing near reads, `supdb-landboundsalways`; the engine's
+    /// where `None`.
+    landboundsread: Option<bool>,
+    /// The partition merges in flight at once (`Options::merge_parallel`):
+    /// three, `supdb-merge3`; the engine's where `None`.
+    mergepar: Option<usize>,
+    /// The partition merges in flight in a stretch of writes nobody reads
+    /// (`Options::merge_parallel_quiet`): zero, the shape before,
+    /// `supdb-quiet0`; the engine's where `None`.
+    mergequiet: Option<usize>,
+    /// That room at any gate of the controller and not only where the
+    /// compact form is installed (`Options::merge_quiet_any_gate`):
+    /// `supdb-quietany`; the engine's where `None`.
+    mergequietany: Option<bool>,
+    /// A sparse stride walk steps its key by the field
+    /// (`Options::zpages_stride_step_direct`): `supdb-zsparsebuildstep`;
+    /// the engine's where `None`.
+    zstridestep: Option<bool>,
+    /// A job's large per-key arrays mapped by the engine and unmapped at
+    /// the job's end (`Options::jobs_mapped`): `supdb-jobsmapped`,
+    /// `supdb-zstridealldropagainjobs`.
+    jobsmapped: bool,
+    /// The jobs' arrays mapped only while the store is short of memory
+    /// (`Options::jobs_mapped_when_short`, with `jobsmapped`):
+    /// `supdb-jobsshort`, `supdb-zslabjobs`, `supdb-zstrideallslabjobs`.
+    jobsshort: bool,
+    /// The jobs' arrays from the allocator, the engine's shape before
+    /// (`Options::jobs_mapped` off): `supdb-jobsheap`.
+    jobsheap: bool,
+    /// The store's segments, their ordered indexes and their form files
+    /// kept in one data file (`Options::one_file`): `supdb-onefile`, and
+    /// `supdb-ingestonefile` buffered.
+    onefile: bool,
+    /// The jobs' mapped arrays kept in a pool between jobs while the
+    /// store has room and given back where it reads short
+    /// (`Options::jobs_pooled`, with `jobsmapped`): `supdb-jobspooled`.
+    jobspooled: bool,
+    /// A handle's memo of decoded groups in a slab of its own, mapped by
+    /// the engine and unmapped with the handle
+    /// (`Options::zpages_memo_slab`): `supdb-zmemoslab`,
+    /// `supdb-zstrideallslab`.
+    zmemoslab: bool,
+    /// The log held in the process, with nothing written or synced at a
+    /// commit (`SyncPolicy::Explicit`): what FASTER promises between two
+    /// checkpoints, and the one supdb arm of its guarantee, `supdb-held`;
+    /// and the cap its log spills at where the arm pins one
+    /// (`Options::wal_hold_bytes`), `supdb-held1m` and `supdb-held8m`;
+    /// and the held log that leaves a drop where it lay whenever much is
+    /// held behind it (`Options::wal_hold_reuses` off), `supdb-heldmarch`;
+    /// and the held log that builds no frames (`Options::held_frames`
+    /// off), `supdb-heldnoframes`.
+    held: bool,
+    holdcap: Option<usize>,
+    holdmarch: bool,
+    noframes: bool,
+    /// A point read that reads a segment's record as it reaches it, no
+    /// line asked ahead of the header (`Options::point_record_ahead`
+    /// off): `supdb-norecordahead`, and `supdb-heldnorecordahead` under
+    /// the held log with no frames.
+    norecordahead: bool,
+    /// A memtable's hash index left to fault as it is probed, its pages'
+    /// first touches loads of the zero page (`Options::index_populated`
+    /// off): `supdb-indexzeropage`, and `supdb-heldindexzeropage` under
+    /// the held log with no frames.
+    indexzeropage: bool,
+    /// The placed read's live table asked before its partition is found
+    /// and its lines asked for (`Options::point_live_first` on):
+    /// `supdb-livefirst`, and `supdb-heldlivefirst` under the held log
+    /// with no frames.
+    livefirst: bool,
+    /// Every memtable key hashed by its FNV word and a finish, sixteen
+    /// bytes or not (`Options::mem_hash_fold` off): `supdb-memfnv`, and
+    /// `supdb-heldmemfnv` under the held log with no frames.
+    memfnv: bool,
+    /// A put of a value of the length it replaces overwritten in place
+    /// (`Options::put_in_place`), under the held log with no frames, the
+    /// block cache off and the upkeep the writer's: `supdb-heldinplace`,
+    /// beside `supdb-heldnfinline`, which differs in the overwrite alone.
+    inplace: bool,
+    /// The placed read bounded by the pieces over a range and not by the
+    /// records it keeps (`Options::point_placed_runs` off), the in-place
+    /// arm's shape otherwise: `supdb-heldinplacepieces`.
+    placedpieces: bool,
+    /// The upkeep thread's passes batched to this percentage of the
+    /// store's keys (`Options::upkeep_batch_pct`) under the held log with
+    /// no frames: `supdb-heldbatch1`.
+    upkeepbatch: Option<usize>,
+    /// EXPERIMENT: the live table written by every thread's handle at once
+    /// (`Options::shared_writers`), under the held log with no frames, the
+    /// block cache off, the upkeep the writer's and ordered ingest off,
+    /// which the option needs: `supdb-heldshared`, beside
+    /// `supdb-heldnfinline`, which differs in the sharing and the ordered
+    /// ingest. Its writer threads write through their own handles and
+    /// take the one writer only to freeze a table they found full.
+    shared: bool,
+    /// The shared table's puts appending, nothing reused
+    /// (`Options::shared_recycles` off): `supdb-heldsharednorecycle`.
+    sharednorecycle: bool,
+    /// The shared table sized from the store's keys, as FASTER's log is
+    /// (`Options::shared_table_bytes`, `faster_sizes`): four times its
+    /// records, where the engine's own cap is the seal's share of the
+    /// store: `supdb-heldsharedbig`.
+    sharedbig: bool,
+    /// The big shared table's probe reading the chain's head only once the
+    /// key has compared (`Options::shared_chunk_ahead` off):
+    /// `supdb-heldsharedbignoahead`.
+    sharednoahead: bool,
+    /// The big shared table's index sized from its cap and not from the
+    /// store's keys (`Options::shared_index_slots` zero):
+    /// `supdb-heldsharedbigcapindex`.
+    sharedcapindex: bool,
+    /// The big shared table's keys as entries and chunks apart, not as
+    /// records (`Options::shared_records` off): `supdb-heldsharedbignorecords`.
+    sharednorecords: bool,
+    /// The big shared table's puts laying their values down where they
+    /// replace one of their length, nothing overwritten in place
+    /// (`Options::shared_in_place` off): `supdb-heldsharedbignoinplace`.
+    sharednoinplace: bool,
+    /// The big shared table's operations all through the layered path,
+    /// none through the record's address (`Options::shared_lean` off):
+    /// `supdb-heldsharedbignolean`.
+    sharednolean: bool,
+    /// The big shared table's value arena and index on small pages
+    /// (`Options::shared_huge` off): `supdb-heldsharedbignohuge`.
+    sharednohuge: bool,
+    /// The big shared table's inserts each carrying the slab's length
+    /// (`Options::shared_len_lazy` off): `supdb-heldsharedbigeagerlen`.
+    sharedeagerlen: bool,
+    /// The big shared table's point reads placing their partition by the
+    /// fences' bytes (`Options::point_fence_words` off):
+    /// `supdb-heldsharedbignowords`.
+    sharednowords: bool,
+    /// The big shared table's reads the lean probe found absent from the
+    /// table taking the placed read (`Options::point_lone_absent` off):
+    /// `supdb-heldsharedbignolone`.
+    sharednolone: bool,
+    /// The big shared table's reads asking for their partition's slot only
+    /// once the live table has said it lacks the key
+    /// (`Options::shared_fall_ahead` off): `supdb-heldsharedbignofall`.
+    sharednofall: bool,
+    /// The big shared table's reads all asking for their partition's slot
+    /// ahead of the live table's probe (`Options::shared_fall_always`):
+    /// `supdb-heldsharedbigfallalways`.
+    sharedfallalways: bool,
+    /// The big shared table's read-modify-writes of a key the table lacks
+    /// probing it again before they read below it
+    /// (`Options::shared_rmw_absent` off): `supdb-heldsharedbigrmwprobes`.
+    sharedrmwprobes: bool,
+    /// The live table never shared with a handle's writes
+    /// (`Options::share_on_write` off): `supdb-heldnoshare`.
+    noshare: bool,
+    /// The shared table the writer installs for its handles made as its
+    /// writers reach it (`Options::shared_populates` off):
+    /// `supdb-heldnopopulate`.
+    nopopulate: bool,
+    /// EXPERIMENT: the arm's own updates and reads made through a handle
+    /// claimed to write (`Db::writer`), a write at a time with no batch
+    /// behind a commit, as FASTER's session makes them:
+    /// `supdb-heldhandle`.
+    ownhandle: bool,
     /// What the reader handles this store gave its threads answered
     /// through the ordered index, summed as each is dropped
     /// (`OrdTally`); only the arm that reads that way hands out handles
@@ -1226,7 +2209,79 @@ impl Drop for TallyReader {
 
 /// What an arm differs from `supdb` by. One struct rather than a row of
 /// positional flags, which reached seven and could not take the eighth.
+/// Compared whole in the tests that hold an arm to its sibling's policy and
+/// one field more.
+#[derive(Clone, Debug, PartialEq)]
 struct Policy {
+    /// The store's directory encrypted by the kernel under a key
+    /// (`Encryption::Kernel`): `supdb-dirkey` and `supdb-ingestdirkey`, the
+    /// default and the buffered arm with nothing else changed. The store
+    /// has to stand on a filesystem that can encrypt
+    /// (`scripts/fscrypt.sh`), and so has the arm it is paired with.
+    dir_key: bool,
+    /// The store under a cipher the caller supplies (`Encryption::Cipher`),
+    /// here AES-256-GCM: `supdb-cipher` and `supdb-ingestcipher`. Its
+    /// directory holds its files' envelopes and it reads them through a
+    /// cache of plaintext of its own. Its pair is `supdb`, or
+    /// `supdb-ingest`, itself: it differs by the cipher alone.
+    cipher: bool,
+    /// The plaintext the store under a cipher may hold, bytes
+    /// (`StoreCipher::cache_bytes`), or zero for the engine's own choice,
+    /// half of what the process may use: `supdb-cipher64` is the store
+    /// under sixty-four mebibytes, which from a million keys up is a
+    /// store several times its cache, read by the chunk it decrypts.
+    cipher_cache: u64,
+    /// The store under a cipher with ordered ingest off
+    /// (`Options::direct_ingest`), so an ordered load goes through the log
+    /// and a hash table to a seal, as every load under a cipher did before
+    /// a run's commits were sealed into the log beside its segment:
+    /// `supdb-cipherlog` and `supdb-ingestcipherlog`, what the run is
+    /// priced against under the cipher.
+    cipher_log: bool,
+    /// The compact form's controller under a cipher
+    /// (`Options::zpages_under_cipher`), where an arm pins it, and the
+    /// engine's otherwise: on in `supdb-cipherauto` and
+    /// `supdb-ingestcipherauto`, the arms that priced it before it was
+    /// shipped on, and off in `supdb-ciphernoauto` and
+    /// `supdb-ingestciphernoauto`, the shape before, a store under a
+    /// cipher left in the raw form.
+    cipher_auto: Option<bool>,
+    /// The store under a cipher with each chunk's ciphertext left to its
+    /// own read of the device (`StoreCipher::chunks_apart`), where the
+    /// store as shipped asks for the ciphertext of an ask's chunks
+    /// together: `supdb-cipherzstrideapart`, beside `supdb-cipherzstride`,
+    /// whose every page is two chunks.
+    cipher_apart: bool,
+    /// The store under a cipher with its cache of plaintext half of what
+    /// the process may use as the store opens, read once
+    /// (`StoreCipher::cache_half_at_open`), where the store as shipped
+    /// follows the room as the process runs: `supdb-cipherzstridehalf`,
+    /// beside `supdb-cipherzstride`.
+    cipher_half: bool,
+    /// The store under a cipher with the controller on and its builds
+    /// ahead at landing started by the controller's budget alone
+    /// (`Options::zpages_land_cache_pct` at zero), where the engine starts
+    /// them past a share of the store's own cache as well:
+    /// `supdb-cipherautolandmodel`, beside `supdb-cipherauto`, the shape
+    /// before.
+    cipher_land_model: bool,
+    /// The store under a cipher with the controller on and its merges
+    /// asking nothing ahead of their walks of their inputs
+    /// (`Options::merge_read_ahead_cipher` at zero), where the engine asks
+    /// a window ahead, a window whole: `supdb-cipherautomergeapart`, beside
+    /// `supdb-cipherauto`, the shape before.
+    cipher_merge_apart: bool,
+    /// The store under a cipher with the controller on and its merges
+    /// reading their inputs beside the store's cache
+    /// (`StoreCipher::merges_beside_cache`): `supdb-cipherautomergestream`,
+    /// beside `supdb-cipherauto`, which reads them through it.
+    cipher_merge_stream: bool,
+    /// The store under a cipher with the controller on and a drop of a
+    /// file's pages leaving the plaintext it covers in the store's cache
+    /// (`StoreCipher::drops_keep_plaintext`), where the store as shipped
+    /// gives the units it covers back: `supdb-cipherautodropskeep`, beside
+    /// `supdb-cipherauto`, the shape before.
+    cipher_drops_keep: bool,
     partition: bool,
     drain: bool,
     advice: Option<supdb::ReadAdvice>,
@@ -1284,12 +2339,22 @@ struct Policy {
     /// and `supdb-lendbursts` durable, where the commits sync and so
     /// lend either way.
     lendbursts: bool,
-    /// A buffered commit near reads files every large batch itself, as
-    /// before the batches after the first were lent a batch behind the
-    /// thread (`Options::upkeep_pace_pct` at zero). `supdb-ingestnopace`;
-    /// a durable store's commits lend either way, so it has no durable
+    /// A buffered commit near reads lends the batches of a burst after
+    /// its first, each at most a hundredth of the store's keys, and holds
+    /// until the thread has filed each, where the engine files them in
+    /// the commit (`Options::upkeep_pace_pct` at one).
+    /// `supdb-ingestpaced`, and `supdb-heldpaced` under the held log; a
+    /// durable store's commits lend either way, so it has no durable
     /// twin.
-    nopace: bool,
+    paced: bool,
+    /// With `paced`, a paced batch lent within the share and not held
+    /// for (`Options::upkeep_pace_holds` off). `supdb-ingestpacelends`,
+    /// `supdb-heldpacelends`.
+    pacelends: bool,
+    /// Under the held log, a burst's batches filed by their commits as
+    /// under any other policy, where the engine lends them
+    /// (`Options::held_bursts_lend` off). `supdb-heldfiles`.
+    heldfiles: bool,
     /// A buffered commit near reads files any batch itself, however
     /// small (`Options::upkeep_inline_min` at one). `supdb-ingestinlineall`,
     /// and `supdb-inlineall` durable, where the commits sync and so lend
@@ -1370,10 +2435,10 @@ struct Policy {
     /// (`Options::merge_bytes_cap` at zero). `supdb-ingestmergeuncapped`,
     /// and `supdb-mergeuncapped` durable.
     mergeuncapped: bool,
-    /// Two partition merges in flight at once over disjoint ranges, where
-    /// the default runs one (`Options::merge_parallel` at two).
-    /// `supdb-ingestmergepar2`, and `supdb-mergepar2` durable.
-    mergepar2: bool,
+    /// One partition merge in flight at a time, where the default runs two
+    /// over disjoint ranges (`Options::merge_parallel` at one).
+    /// `supdb-ingestmergeone`, and `supdb-mergeone` durable.
+    mergeone: bool,
     /// The seal held at its floor while the store is out of core, where the
     /// default grows it with the store (`Options::seal_floor_out_of_core`).
     /// `supdb-sealfloorooc`, durable.
@@ -1400,6 +2465,29 @@ struct Policy {
     /// (`Options::zpages_cover_resident`, `Options::zpages_suspect_at_crossing`
     /// off). `supdb-zinstallwaits`, durable.
     zinstallwaits: bool,
+    /// The controller's re-code of its hottest partitions to the raw tails
+    /// once the form is installed (`Options::zpages_recode_auto`).
+    /// `supdb-zrecodeauto`, durable.
+    zrecodeauto: bool,
+    /// The controller's re-parse of its hottest block-coded partitions once
+    /// the form is installed (`Options::zpages_reparse`).
+    /// `supdb-zreparse`, durable.
+    zreparse: bool,
+    /// The builds ahead run beside scans past the selector's line, and a
+    /// landing that covers the keys has the selector's reading refreshed
+    /// (`Options::zpages_ahead_past_scans`). `supdb-zaheadscans`, durable.
+    zaheadscans: bool,
+    /// A merge's outputs given their form files as each is finished
+    /// (`Options::zpages_build_at_finish` off). `supdb-nozfinish`, durable.
+    nozfinish: bool,
+    /// The seal and merge threads at the block layer's idle I/O class
+    /// (`Options::background_io` Idle), so the readers' faults are served
+    /// before the merges' reads and writes. `supdb-bgidle`, durable.
+    bgidle: bool,
+    /// The merge's second pass asks the kernel for its inputs' records a
+    /// window ahead of its walk (`Options::merge_read_ahead` at
+    /// `MERGE_AHEAD_WINDOW`). `supdb-mergeahead`, durable.
+    mergeahead: bool,
     /// The block cache reads a block boundary's key off the ordered index's
     /// top level in memory, where the default reads the partition's record
     /// (`Options::boundary_keys_from_top`). `supdb-ingestboundarytop`, and
@@ -1414,15 +2502,131 @@ struct Policy {
     /// `supdb-ingestnoboundsheadwillneed`, and `supdb-noboundsheadwillneed`
     /// durable.
     noboundsheadwillneed: bool,
-    /// The builder ahead runs out of core too, where the default starts it
-    /// in core alone (`Options::ahead_out_of_core`). `supdb-ingestaheadooc`,
-    /// and `supdb-aheadooc` durable.
-    aheadooc: bool,
-    /// Out of core a merge's landing chains the next merge through a
-    /// write-only stretch too, where the default chains only while reads
-    /// are around (`Options::merge_chains_writes`).
-    /// `supdb-ingestchainwrites`, and `supdb-chainwrites` durable.
-    chainwrites: bool,
+    /// The builder ahead starts in core alone, the shape before it ran out
+    /// of core for the partitions in memory (`Options::ahead_out_of_core`
+    /// off). `supdb-ingestaheadincore`, and `supdb-aheadincore` durable.
+    aheadincore: bool,
+    /// The builder ahead out of core builds a partition whatever share of
+    /// its pages the cache holds (`Options::ahead_resident_pct` zero): the
+    /// shape refuted on the lag sweep. `supdb-aheadcold`.
+    aheadcold: bool,
+    /// The builder ahead out of core starting at a state's first scan
+    /// (`Options::ahead_out_of_core_scans` zero), the shape the lag sweep
+    /// priced against: `supdb-aheadeager`.
+    aheadeager: bool,
+    /// The builder ahead in core starting at a state's first scan
+    /// (`Options::ahead_in_core_scans_div` zero), the shape before it
+    /// waited for a state that is being scanned: `supdb-aheadfirst`.
+    aheadfirst: bool,
+    /// A sparse form dropped at the look that carries its table across a
+    /// partition's rewrite, where the default resolves its cuts again and
+    /// keeps it (`Options::rebase_recuts_sparse` off): `supdb-rebasedrops`.
+    rebasedrops: bool,
+    /// The fills' forms shed where their room goes while the cache's
+    /// budget is not bound, for the commit's fill to build again
+    /// (`Options::forms_settle_sheds_unbound`): `supdb-settleshedunbound`,
+    /// and with the drop above `supdb-rebasedropsshed`.
+    settleshedunbound: bool,
+    /// The settle's patch loop asking for the next block form's buffers
+    /// alone, its header read cold (`Options::settle_form_ahead` zero):
+    /// `supdb-settleformnear`.
+    settleformnear: bool,
+    /// The settle's raw resolves each a gallop over the heads from the
+    /// rank the key before reached, no stride planned ahead
+    /// (`Options::settle_seek_ahead` zero): `supdb-settlegallop`.
+    settlegallop: bool,
+    /// The settle's patch loop asking for every form whole, a copy patched
+    /// by its rank among them (`Options::settle_patch_at_cut` off):
+    /// `supdb-settlepatchwhole`.
+    settlepatchwhole: bool,
+    /// The settle's resolve reading each key's write from the pending list
+    /// and its bytes from the table (`Options::settle_gathers` off):
+    /// `supdb-settleloads`.
+    settleloads: bool,
+    /// The settle's batch sorted by key offset ahead of its sort by prefix
+    /// (`Options::settle_sorts_once` off): `supdb-settlesortstwice`.
+    settlesortstwice: bool,
+    /// Every patch of the settle through `patch_block`
+    /// (`Options::settle_patch_in_place` off): `supdb-settlepatchstaged`.
+    settlestaged: bool,
+    /// A form the settle grew dense left for the fill to convert
+    /// (`Options::settle_converts` off): `supdb-settlenoconvert`.
+    settlenoconvert: bool,
+    /// A settle's conversion that leaves the fill no walk
+    /// (`Options::settle_convert_fills` off): `supdb-settleconvertquiet`,
+    /// and `supdb-ingestsettleconvertquiet` on the buffered arm.
+    settleconvertquiet: bool,
+    /// The settle asking for a written chunk's header alone
+    /// (`Options::settle_value_ahead` zero): `supdb-settlevaluenear`.
+    settlevaluenear: bool,
+    /// The settle asking for none of the block table's own lines ahead
+    /// (`Options::settle_table_ahead` zero): `supdb-settletablenear`.
+    settletablenear: bool,
+    /// One look at a partition's heads' residency standing in for a
+    /// settle's asks for a hundred milliseconds (`Options::heads_look_ms`):
+    /// `supdb-headslook`.
+    headslook: bool,
+    /// The ordered indexes' heads read through their mappings throughout,
+    /// no copy of them held in memory out of core
+    /// (`Options::heads_owned` off): `supdb-headsmapped`.
+    headsmapped: bool,
+    /// A point read through a form file decodes its group whole into the
+    /// memo at every miss, no partial decode of a first touch and no
+    /// admission at the second (`Options::zpages_point_part` off):
+    /// `supdb-zpointwhole`.
+    zpointwhole: bool,
+    /// No table of where the keys read through the memo lie
+    /// (`Options::zpages_point_keys` off): `supdb-znopointkeys`.
+    znopointkeys: bool,
+    /// A point read through a form file asks no filter
+    /// (`Options::zpages_point_filter` off): `supdb-nocachezpagesnofilter`.
+    znopointfilter: bool,
+    /// The filter's block asked for at a point read's start, the fence
+    /// searched while it comes in (`Options::zpages_filter_ahead` on):
+    /// `supdb-zfilterahead`.
+    zfilterahead: bool,
+    /// The hot partitions' skew read over the shortest run of looks that
+    /// reaches the floor, and a resident ask released at once
+    /// (`Options::zpages_hot_raw_evidence`,
+    /// `Options::zpages_hot_release_resident`): `supdb-zhotfast`.
+    zhotfast: bool,
+    /// Every decode of a walk through a form file put in the memo, no
+    /// first touch decoded into the cursor's own buffer
+    /// (`Options::zpages_scan_admit` off): `supdb-zscanputs`.
+    zscanputs: bool,
+    /// Every group a walk opens through a form file decoded whole, none
+    /// only as far as the walk reads (`Options::zpages_walk_part` off):
+    /// `supdb-zwalkwhole`.
+    zwalkwhole: bool,
+    /// The bulk walk through a form file puts every decode in the memo,
+    /// no first touch decoded into the thread's own buffer
+    /// (`Options::zpages_bulk_admit` off): `supdb-zbulkmemo`.
+    zbulkmemo: bool,
+    /// The bulk walk asks for no group's lines ahead of its open
+    /// (`Options::zpages_bulk_ahead` off): `supdb-zbulknoahead`.
+    zbulknoahead: bool,
+    /// The bulk walk decodes the group it ends inside only as far as it
+    /// reads (`Options::zpages_bulk_part` on): `supdb-zbulkpart`.
+    zbulkpart: bool,
+    /// The bulk walk asks for the next group of a page as well as the next
+    /// page's head (`Options::zpages_bulk_ahead_within`): `supdb-zbulkaheadwithin`.
+    zbulkaheadwithin: bool,
+    /// The bulk walk searches the fence at every page and asks the memo
+    /// twice a group (`Options::zpages_bulk_steps` off): `supdb-zbulksearch`.
+    zbulksearch: bool,
+    /// The flat decoder lent the fast loop's slack alone
+    /// (`Options::zpages_flat_slack` off): `supdb-zflatshort`.
+    zflatshort: bool,
+    /// The scans started in a block before its scans hold the blocks they
+    /// walk as copies under the form (`Options::promote_starts`), `None`
+    /// for the engine's: `supdb-zhotstarts2`, `supdb-zhotstarts3`,
+    /// `supdb-nohotstarts`.
+    zhotstarts: Option<u32>,
+    /// Out of core a merge's landing chains the next merge only while
+    /// reads are around, where the default chains through a write-only
+    /// stretch too (`Options::merge_chains_writes` off).
+    /// `supdb-ingestnochainwrites`, and `supdb-nochainwrites` durable.
+    nochainwrites: bool,
     /// The controller builds nothing ahead at a landing, where the default
     /// builds a partition's form file from memory once the raw form passes
     /// a share of the page cache's budget (`Options::zpages_land_pct` at
@@ -1551,6 +2755,188 @@ struct Policy {
     /// No budget of the cache's own, `Options::scan_cache_auto` off.
     /// `supdb-cachenoauto`.
     cachenoauto: bool,
+    /// The cache's own budget an eighth of the limit, binding where the
+    /// cache passes it whatever room the partitions leave, the shape
+    /// before `Options::scan_cache_auto_room`. `supdb-cacheeighth`.
+    cacheeighth: bool,
+    /// A raw partition's settle filing a written key by the ordered index's
+    /// samples, its cut left for the build (`Options::settle_lazy_raw` on).
+    /// `supdb-settlelazyraw`.
+    settlelazyraw: bool,
+    /// A merge's writers syncing behind them every megabyte
+    /// (`Options::merge_sync_ahead` 1 MB). `supdb-mergesync1m`.
+    mergesync1m: bool,
+    /// The hot-raw policy's way back attaching the form file at the look
+    /// that decides it, its pages unasked (`Options::zpages_hot_back_ask`
+    /// off). `supdb-zbacknow`.
+    zbacknow: bool,
+    /// No cold form file asked for where scans come back after a stretch
+    /// without one (`Options::zpages_rewarm_scans` off). `supdb-norewarm`.
+    norewarm: bool,
+    /// The rewarm trimming the allocator before it asks for the cold form
+    /// files (`Options::zpages_rewarm_trims`). `supdb-rewarmtrim`.
+    rewarmtrim: bool,
+    /// The rewarm asking for the raw form's files as well
+    /// (`Options::zpages_rewarm_raw`), `None` for the engine's default.
+    /// `supdb-norewarmraw` asks for nothing.
+    rewarmraw: Option<bool>,
+    /// With it, the raw form's files asked for where scans come back too
+    /// (`Options::zpages_rewarm_raw_scans`), `None` for the engine's
+    /// default. `supdb-zrewarmrawscans`.
+    rewarmrawscans: Option<bool>,
+    /// With `rewarmraw`, what the settle's ask brought back mapped into the
+    /// page tables (`Options::zpages_rewarm_raw_maps`), `None` for the
+    /// engine's default. `supdb-rewarmrawnomap` asks and maps nothing.
+    rewarmrawmaps: Option<bool>,
+    /// The rewarm's look at every turn of the segment work's loop
+    /// (`Options::zpages_rewarm_every_turn`), `None` for the engine's
+    /// default: `supdb-zrewarmturn` looks at every turn, `supdb-zrewarmtick`
+    /// at the controller's step alone.
+    zrewarmturn: Option<bool>,
+    /// The snapshot's extension pushing its batch without the fold's
+    /// compare (`Options::snapshot_extend_unfolded`), `None` for the
+    /// engine's default: `supdb-snapfolded` compares each key with the
+    /// one before it.
+    snapunfolded: Option<bool>,
+    /// The snapshot's build and extension keeping a key's place as an
+    /// offset word and copying the keys in the table's order
+    /// (`Options::snapshot_build_lean`), `None` for the engine's default:
+    /// `supdb-snapfat` is the shape before, and `supdb-snapold` the shape
+    /// before of both.
+    snaplean: Option<bool>,
+    /// The partitions' heads copied at the controller's census while the
+    /// block cache holds the raw records' place, whatever the model says
+    /// of the raw form (`Options::heads_owned_beside_copies`), `None` for
+    /// the engine's default. `supdb-headsmodel` copies them by the model's
+    /// word alone.
+    headscopies: Option<bool>,
+    /// The merge path's scan snapshot kept to the commit by the commit's
+    /// maintenance while the writer's forms are given up
+    /// (`Options::forms_off_snapshot_kept`), `None` for the engine's
+    /// default. `supdb-snapkept` keeps it.
+    snapkept: Option<bool>,
+    /// The selector's first buy makes the crossing where the land look
+    /// has not (`Options::zpages_buy_crosses`), `None` for the engine's
+    /// default: `supdb-zbuycross`, and beside the jobs' mapped arrays
+    /// `supdb-jobsmappedbuycross` and `supdb-jobspooledbuycross`.
+    zbuycross: Option<bool>,
+    /// The block cache granted the raw records' place where its own budget
+    /// would bind and no point read is near
+    /// (`Options::scan_cache_copies_fit`), `None` for the engine's default.
+    /// `supdb-nocopiesfit` is the budget that binds beside the raw form.
+    copiesfit: Option<bool>,
+    /// The chain through a write-only stretch only where the writer's
+    /// forms do not cover the store
+    /// (`Options::merge_chains_writes_uncovered`), `None` for the engine's
+    /// default. `supdb-chaincovered` chains through a covered burst, and
+    /// `supdb-nocopiesfitchain` is both shapes before.
+    chainuncovered: Option<bool>,
+    /// A flush whose writes were all durable before it answered once its
+    /// seal is readable, the seal's fsync and its manifest left to the
+    /// segment work's loop (`Options::drain_answers_readable`), `None` for
+    /// the engine's default: `supdb-drainreadable` answers so and
+    /// `supdb-drainstrict` waits for the seal's fsync.
+    drainreadable: Option<bool>,
+    /// A flush over writes no sync has covered pays the sync it owes
+    /// beside its seal and is answered at the seal's readable landing
+    /// (`Options::drain_syncs_beside`), `None` for the engine's default:
+    /// `supdb-ingestsyncbeside` and `supdb-syncbeside` pin it on, and
+    /// `supdb-ingestsyncafter` is the buffered drain that waits for its
+    /// slot, the shape before.
+    syncbeside: Option<bool>,
+    /// A direct run's append and commit without the per-record work the
+    /// records no longer need (`Options::direct_lean_append`), `None` for
+    /// the engine's default: `supdb-directfull` and
+    /// `supdb-ingestdirectfull` are the walk, the shape before.
+    directlean: Option<bool>,
+    /// A drain's close of a synced direct run on the writer up to the
+    /// segment being readable (`Options::close_readable_inline`), `None`
+    /// for the engine's default: `supdb-closeseal` and
+    /// `supdb-ingestcloseseal` leave it to the seal thread.
+    closereadable: Option<bool>,
+    /// A seal's Bloom composed only where it may be named a piece
+    /// (`Options::bloom_pieces_only`), `None` for the engine's default:
+    /// `supdb-bloomalways` and `supdb-ingestbloomalways` compose it for
+    /// every seal.
+    bloompieces: Option<bool>,
+    /// A landing's empty live table made only where the table it retires
+    /// is still live (`Options::land_fresh_lazy`), `None` for the
+    /// engine's default: `supdb-landfresh` and `supdb-ingestlandfresh`
+    /// make it at every landing that retires a table.
+    landfresh: Option<bool>,
+    /// A run of ordered ingest begun in a file made ahead of it
+    /// (`Options::run_spare`), `None` for the engine's default:
+    /// `supdb-runcreate` and `supdb-ingestruncreate` make the file at the
+    /// run's first commit.
+    runspare: Option<bool>,
+    /// A scan that starts in a block the writer holds a form for counted
+    /// as a reuse by the forms-off rule
+    /// (`Options::scan_forms_off_counts_built`), `None` for the engine's
+    /// default. `supdb-formsoffbuilt`.
+    formsoffbuilt: Option<bool>,
+    /// The writer's block forms kept out of core whatever its scans meet,
+    /// the shape before `Options::scan_forms_off_unreused`.
+    /// `supdb-formson`.
+    formson: bool,
+    /// The forms a reading of the scans gave up kept off until a scan,
+    /// whatever the writer commits meanwhile
+    /// (`Options::scan_forms_off_stale_writes` zero). `supdb-formsoffkept`.
+    formsoffkept: bool,
+    /// A handle's scan snapshot dropped at every publish, where its look
+    /// has no tables to carry (`Options::snapshot_stands` off).
+    /// `supdb-snapdrops`.
+    snapdrops: bool,
+    /// A merge drops behind it the raw records of an input partition its
+    /// form file serves (`Options::merge_drops_covered`).
+    /// `supdb-mergedropscovered`.
+    mergedropscovered: bool,
+    /// The landing's same-blocks check read from the records whatever the
+    /// indexes hold (`Options::same_blocks_from_index` off).
+    /// `supdb-sameblocksrecords`.
+    sameblocksrecords: bool,
+    /// The fills' room closed for a second by any growth of the group's
+    /// refaults since the last reading, however old the reading
+    /// (`Options::forms_settle_room_pressure` off). `supdb-settleroomstill`.
+    settleroomstill: bool,
+    /// A covered partition's settle filing a key by the form's span alone,
+    /// the shape before the ordered index's samples
+    /// (`Options::settle_covered_samples` off). `supdb-settlespan`.
+    settlespan: bool,
+    /// A syncing commit's batches of a burst lent unpaced, the shape before
+    /// `Options::upkeep_pace_syncs_bp`. `supdb-nopacesyncs`.
+    nopacesyncs: bool,
+    /// The syncing pace stopped at any gate but the raw form's, the shape
+    /// before `Options::upkeep_pace_syncs_census`. `supdb-pacesyncsraw`.
+    pacesyncsraw: bool,
+    /// The syncing pace at five basis points of the store's keys where
+    /// `Options::upkeep_pace_syncs_bp` ships 25. `supdb-pacesyncs5`.
+    pacesyncs5: bool,
+    /// The mechanisms for a store out of core read it so where the compact
+    /// form is installed alone (`Options::out_of_core_installed`).
+    /// `supdb-oocz`.
+    oocz: bool,
+    /// The upkeep thread's fill run whatever the writer has posted, the
+    /// shape before `Options::upkeep_fill_skips_posted`. `supdb-fillposted`.
+    fillposted: bool,
+    /// The WAL grown by its appends and a retired file removed, the shape
+    /// before `Options::recycle_wal`. `supdb-walappend`.
+    walappend: bool,
+    /// The WAL pre-written whole when it is made, a live file and a spare
+    /// at create, the shape `Options::wal_ahead_bytes` replaced (zero).
+    /// `supdb-walprefill`.
+    walprefill: bool,
+    /// The WAL pre-written its whole reach ahead of every commit,
+    /// whatever the commit's size, from a file's first
+    /// (`Options::wal_ahead_small_runs` off). `supdb-walaheadflat`.
+    walaheadflat: bool,
+    /// The WAL's pre-write made on a helper beside the commit that buys
+    /// it, once the commit has synced (`Options::wal_ahead_beside`,
+    /// refuted). `supdb-walaheadbeside`.
+    walaheadbeside: bool,
+    /// A settle that returns without waiting for the form files the store
+    /// asked the kernel for (`Options::zpages_settle_joins_asks` off).
+    /// `supdb-zsettleloose`.
+    zsettleloose: bool,
     /// A direct run's record stream kept whole in the arena, the shape
     /// before `Options::direct_recycle`. `supdb-norecycle`, and
     /// `supdb-ingestnorecycle` buffered.
@@ -1559,6 +2945,10 @@ struct Policy {
     /// before `Options::blocks_mapped`. `supdb-heapblocks`, and
     /// `supdb-ingestheapblocks` buffered.
     heapblocks: bool,
+    /// No pool of the blocks a store's tables gave back, every one
+    /// unmapped at its drop (`Options::blocks_pool_bytes` of zero):
+    /// `supdb-nopool`, and `supdb-ingestnopool` buffered.
+    nopool: bool,
     /// A streamed table keeping a copy of every key, the shape before
     /// `Options::direct_keys_in_stream`. `supdb-keysarena`, and
     /// `supdb-ingestkeysarena` buffered.
@@ -1710,6 +3100,127 @@ struct Policy {
     /// The upkeep thread's fill never yielding its conversions:
     /// `supdb-noyield`, and `supdb-ingestnoyield` buffered.
     noyield: bool,
+    /// The complete-table fill holding the writer until it is done:
+    /// `supdb-fillholds`, and `supdb-ingestfillholds` buffered.
+    fillholds: bool,
+    /// The fence searched over its keys: `supdb-fencekeys`.
+    fencekeys: bool,
+    /// The reading at the crossing by a fill sample: `supdb-zsamplefills`.
+    zsamplefills: bool,
+    /// No hot-raw policy: `supdb-znohotraw`.
+    znohotraw: bool,
+    /// Every operation's wall stamped onto the census window:
+    /// `supdb-zbusyevery`.
+    zbusyevery: bool,
+    /// The release's room by the fill line: `supdb-zhotline`.
+    zhotline: bool,
+    /// The ask under the idle I/O class: `supdb-zhotaskidle`.
+    zhotaskidle: bool,
+    /// The growth share at five percent: `supdb-zhotgrowth5`.
+    zhotgrowth5: bool,
+    /// The fill's quiet looks with the growth share in their room:
+    /// `supdb-zhotfillquiet`.
+    zhotfillquiet: bool,
+    /// A raw walk's records asked for ahead of it on every store:
+    /// `supdb-scanrawahead`.
+    scanrawahead: bool,
+    /// A raw walk asks for nothing ahead of it: `supdb-noscanrawahead`.
+    noscanrawahead: bool,
+    /// Asked for paced through the walk: `supdb-scanrawpaced`.
+    scanrawpaced: bool,
+    /// The start placed once: `supdb-zseekseed`.
+    zseekseed: bool,
+    /// The record coding where a compressed form is picked: `supdb-zrecord`.
+    zrecorddefault: bool,
+    /// The cold way back: `supdb-zhotcoldback`.
+    zhotcoldback: bool,
+    /// The reader table walked at every end: `supdb-sweepwalks`.
+    sweepwalks: bool,
+    /// The values prefetched whole: `supdb-copyprefetchwhole`.
+    copyprefetchwhole: bool,
+    /// The skew bar relaxed where the room fits: `supdb-zhotskewroom`.
+    zhotskewroom: bool,
+    /// The room's bar under a margin: `supdb-zhotskewroomhyst`.
+    zhotskewroomhyst: bool,
+    /// The rewarm that waits: `supdb-zrewarmwait`.
+    zrewarmwait: bool,
+    /// The rewarm beside merges: `supdb-zrewarmbeside`.
+    zrewarmbeside: bool,
+    /// A merge's asks in one window, records alone:
+    /// `supdb-cipherautoaheadflat`.
+    aheadflat: bool,
+    /// A rewarm at the install: `supdb-zrewarminstall`.
+    zrewarminstall: bool,
+    /// The fill's resident records first: `supdb-zhotresident`.
+    zhotresident: bool,
+    /// Write-time filing past the cache alone: `...settlegated`.
+    settlegated: bool,
+    /// A hash a source in the point read: `...readhashes`.
+    readhashes: bool,
+    /// No sources' lines asked ahead of the point read: `...readnoahead`.
+    readnoahead: bool,
+    /// The seek's ask for the first forms: `...formahead`.
+    formahead: bool,
+    /// The sparse form's ask over the walk's share: `...sparsespan`.
+    sparsespan: bool,
+    /// The runs through one raw walker: `...runsheld`.
+    runsheld: bool,
+    /// A copy's ask over its walk's entries: `...copyspan`.
+    copyspan: bool,
+    /// A copy's identity by its file: `...identityblob`.
+    identityblob: bool,
+    /// Every copy as its three buffers: `...copythree`.
+    copythree: bool,
+    /// The raw gate's heads left to the page cache: `...headsgate`.
+    headsgate: bool,
+    /// The frozen tables bounded by their count alone: `...frozencount`.
+    frozencount: bool,
+    /// The patch's search for an appended key: `...settlesearch`.
+    settlesearch: bool,
+    /// The patch's walk of the sources for a lone key: `...settlesources`.
+    settlesources: bool,
+    /// The three scan levers together: `...scanlevers`.
+    scanlevers: bool,
+    /// The writer's copy line from `DENSEFROM`: `...densefrom`.
+    densefrom: usize,
+    /// Conversions at the dense count alone: `...convert16`.
+    convert16: bool,
+    /// A wide block's overlay merged in full: `...widefull`.
+    widefull: bool,
+    /// Every overlay key's tombstone search: `...lonetombs`.
+    lonetombs: bool,
+    /// A hot wide block walked wide: `...widewalks`.
+    widewalks: bool,
+    /// A hot wide block copied by the fixed ratio: `...widecopyfixed`.
+    widecopyfixed: bool,
+    /// Syncing batches held within the batch: `supdb-pacesyncsbatch`.
+    pacesyncsbatch: bool,
+    /// The syncing pace by cut-offs: `supdb-pacesyncsthresholds`.
+    pacesyncsthresholds: bool,
+    /// Every source probed again after the tombstone pass: `...probestwice`.
+    probestwice: bool,
+    /// Every record read through its extents: `...pointexts`.
+    pointexts: bool,
+    /// Every point read the general one: `...pointsources`.
+    pointsources: bool,
+    /// The layered read as one pass over every source: `...layersasone`.
+    layersasone: bool,
+    /// A filed burst's builds in the commit: `...settlebuildsfiled`.
+    settlebuildsfiled: bool,
+    /// The walk's own decodes: `supdb-zwalkowns`.
+    zwalkowns: bool,
+    /// A page view an open: `supdb-zviewperopen`.
+    zviewperopen: bool,
+    /// No group's lines asked ahead: `supdb-znogroupahead`.
+    znogroupahead: bool,
+    /// The clean run stopping at an unbuilt block: `supdb-norunbuilds`.
+    norunbuilds: bool,
+    /// A cursor a block: `supdb-blockcursors`.
+    blockcursors: bool,
+    /// A copy prefetched from its start entry: `supdb-leancopyprefetch`.
+    leancopyprefetch: bool,
+    /// The next block's prefetch paced through the walk: `supdb-pacedprefetch`.
+    pacedprefetch: bool,
     /// The fill yielding at any posted commit: `supdb-postedyield`, and
     /// `supdb-ingestpostedyield` buffered.
     postedyield: bool,
@@ -1834,6 +3345,19 @@ struct Policy {
     /// Its block-coded groups the parsing encoder's (`Options::zpages_parse`):
     /// `supdb-cache64tofitzpagesdropparse`, `supdb-cache64tofitautozpagesparse`.
     zparse: bool,
+    /// The lazy parse at the controller's builds alone
+    /// (`Options::zpages_parse_finish` off, the chains at zero):
+    /// `supdb-zparsestart`.
+    zparsestart: bool,
+    /// The greedy encoder everywhere (`Options::zpages_parse` off):
+    /// `supdb-zgreedy`.
+    zgreedy: bool,
+    /// The fast decode loop alone (`Options::zpages_flat_decode` off):
+    /// `supdb-znoflat`.
+    znoflat: bool,
+    /// The hot-raw policy without its fill (`Options::zpages_hot_fill`
+    /// off): `supdb-znohotfill`.
+    znohotfill: bool,
     /// Its groups decoded by `lz4_flex` (`Options::zpages_own_decoder`
     /// off): `supdb-cache64tofitzpagesdropflexdec`,
     /// `supdb-cache64tofitautozpagesflexdec`.
@@ -1878,13 +3402,13 @@ struct Policy {
     /// (`Options::zpages_recode_keep`): `supdb-cache64tofitzpagesrecodekeepdrop`.
     zrecodekeep: bool,
     /// Every commit near reads settles its batch
-    /// (`Options::forms_settle_every`):
+    /// (`Options::forms_settle_every`), the engine's where `None`:
     /// `supdb-cache64tofitzpageshot8dropsettleevery`.
-    settleevery: bool,
-    /// Its settles' blocks built by the fill (`Options::forms_settle_builds`):
-    /// `supdb-cache64tofitzpageshot8dropsettlebuilds` and the shipping arms'
-    /// `...settlebuilds`.
-    settlebuilds: bool,
+    settleevery: Option<bool>,
+    /// Its settles' blocks built by the fill (`Options::forms_settle_builds`),
+    /// the engine's where `None`: `...settlebuilds` on the pinned families,
+    /// and both off as the shipping arms' `...settlelate`.
+    settlebuilds: Option<bool>,
     /// Both codings kept (`Options::zpages_both`): `supdb-cache64tofitzpagesbothdrop`.
     zboth: bool,
     /// (`Options::zpages_memo_first`): `supdb-cache64tofitautozpagesmemofirst`.
@@ -1906,6 +3430,236 @@ struct Policy {
     /// (`Options::zpages_memo_bytes`): `supdb-cache64tofitautozpagesmemo4`,
     /// `...memo16`, `...memo32`.
     zmemo_mib: usize,
+    /// The stride form (`Options::zpages_stride`), the engine's where
+    /// `None`, but for an arm that forces the compact form or starts a
+    /// re-code, which is the block form's unless it says otherwise
+    /// (`with_policy`): `supdb-nocachezstride`,
+    /// `supdb-cache64tofitzstride`, and `supdb-zblock`, which pins `Off`.
+    zstride: Option<supdb::ZStride>,
+    /// Under the forced stride form, the store's first keys alone asked for
+    /// it, by number: a partition whose first key is this key number or
+    /// above is built in the block form (`Options::zpages_stride_below`),
+    /// so the store is in two forms by its keys' place. `None` asks every
+    /// partition. A number and not a share, since a policy is made before
+    /// its store has a size: `supdb-cache64tofitzstridedrop2m`, `...3m`,
+    /// `...5m` and `...7m` are the first two, three, five and seven million
+    /// keys, shares of the ten-million rung they are for and every key of a
+    /// rung under them.
+    zstride_first: Option<u64>,
+    /// A build asks for the stride form only where the store in that form
+    /// fits the room at the build (`Options::zpages_stride_room`), the
+    /// engine's where `None`, and off for an arm that forces the compact
+    /// form and pins nothing: `supdb-zstrideroom`, beside `supdb-zstride`,
+    /// which asks at every build.
+    zstride_room: Option<bool>,
+    /// A served partition is converted between the block and the stride
+    /// forms where its reads and the room pay for the build
+    /// (`Options::zpages_stride_convert`), the engine's where `None`:
+    /// `supdb-zstrideconv` under `ZStride::Chosen`, whose load is built in
+    /// the block form, and `supdb-zstrideroomconv` beside
+    /// `supdb-zstrideroom`.
+    zstride_convert: Option<bool>,
+    /// A form file whose build dropped it from the page cache as it wrote
+    /// it is asked back whole where the build is taken in with the store
+    /// past the selector's line (`Options::zpages_ask_dropped`), the
+    /// engine's where `None`: `supdb-zaskdropped` beside `supdb-zblock`,
+    /// and `supdb-zstrideroomconvask` beside `supdb-zstrideroomconv`.
+    zaskdropped: Option<bool>,
+    /// The hot-raw policy runs beside the stride form, over the partitions
+    /// a block file serves (`Options::zpages_hot_raw_beside_stride`), the
+    /// engine's where `None`: `supdb-zstrideroomconvaskhot` beside
+    /// `supdb-zstrideroomconvask`.
+    zhotbeside: Option<bool>,
+    /// The builder takes a finished job in and starts the next at the turn
+    /// the job ends in, between the controller's steps
+    /// (`Options::zpages_drive_at_job_end`), the engine's where `None`:
+    /// `supdb-zdriveend` beside `supdb-zblock`, and in `supdb-zloadend`
+    /// and `supdb-zstrideall`.
+    zdriveend: Option<bool>,
+    /// The crossing asks for the raw pages of the partitions it has no
+    /// form file for, ahead of the form files
+    /// (`Options::zpages_cross_asks_raw`), the engine's where `None`:
+    /// `supdb-zcrossraw` beside `supdb-zblock`, and in `supdb-zloadend`
+    /// and `supdb-zstrideall`.
+    zcrossraw: Option<bool>,
+    /// The drop of a served partition's ordered index from the page cache
+    /// made again a second later, for the pages that were dirty at the
+    /// first (`Options::zpages_drop_again`): `supdb-zdropagain` beside
+    /// `supdb`, and `supdb-zstridealldropagain` beside `supdb-zstrideall`.
+    zdropagain: Option<bool>,
+    /// A conversion's file written back and dropped as it is built and
+    /// asked back where it is taken in, so that its pages carry no buffer
+    /// heads (`Options::zpages_convert_drops_output`):
+    /// `supdb-zstrideallcdrop` beside `supdb-zstrideall`, and
+    /// `supdb-zstridealldropagaincdrop` beside `supdb-zstridealldropagain`.
+    zconvdrop: Option<bool>,
+    /// The stride form's sparse variant, for partitions whose keys are
+    /// numbers with gaps between them -- random ids, a sequence with holes
+    /// -- which the form declined and the block form served
+    /// (`Options::zpages_stride_sparse`): `supdb-zsparse` beside `supdb`.
+    zsparse: Option<bool>,
+    /// Whether a build made before any reader leaves its ask of the sparse
+    /// form for later (`Options::zpages_stride_sparse_waits`):
+    /// `supdb-zsparsebuild` asks at the build, beside `supdb-zsparse`.
+    zsparsewaits: Option<bool>,
+    /// The block path's cursor over a form file steps the fence to the
+    /// next entry where its walk ran off the end of one
+    /// (`Options::zpages_cursor_steps`): `supdb-zcursorsteps` beside
+    /// `supdb`.
+    zcursorsteps: Option<bool>,
+    /// A bounds walk places a block boundary by its head and reads its
+    /// record only on a tie (`Options::bounds_by_heads`), and a landing
+    /// leaves its pieces' bounds where no table stands to read them
+    /// (`Options::land_bounds_read`), the engine's: `supdb-boundsbyrecord`
+    /// and `supdb-landboundsalways` turn each off, `supdb-boundsold` both.
+    boundsheads: Option<bool>,
+    landboundsread: Option<bool>,
+    /// The partition merges in flight at once (`Options::merge_parallel`):
+    /// three, `supdb-merge3`.
+    mergepar: Option<usize>,
+    /// The partition merges in flight in a stretch of writes nobody reads
+    /// (`Options::merge_parallel_quiet`): zero, `supdb-quiet0`.
+    mergequiet: Option<usize>,
+    /// That room at any gate (`Options::merge_quiet_any_gate`):
+    /// `supdb-quietany`.
+    mergequietany: Option<bool>,
+    /// A sparse stride form's walk writes the next key's field where it
+    /// lies (`Options::zpages_stride_step_direct`):
+    /// `supdb-zsparsebuildstep` beside `supdb-zsparsebuild`.
+    zstridestep: Option<bool>,
+    /// The seals', merges' and closes' large per-key arrays as the
+    /// engine's own mappings (`Options::jobs_mapped`): `supdb-jobsmapped`
+    /// beside `supdb`, and `supdb-zstridealldropagainjobs` beside
+    /// `supdb-zstridealldropagain`.
+    jobsmapped: bool,
+    /// The jobs' arrays mapped only while the store is short of memory
+    /// (`Options::jobs_mapped_when_short`): `supdb-jobsshort` beside
+    /// `supdb-jobsmapped`, and with the memos' slabs in `supdb-zslabjobs`
+    /// and `supdb-zstrideallslabjobs`.
+    jobsshort: bool,
+    /// The jobs' arrays from the allocator (`Options::jobs_mapped` off):
+    /// `supdb-jobsheap` beside `supdb`.
+    jobsheap: bool,
+    /// The store kept in one file (`Options::one_file`): `supdb-onefile`
+    /// beside `supdb`, `supdb-ingestonefile` beside `supdb-ingest`.
+    onefile: bool,
+    /// The jobs' mapped arrays from a pool that keeps them between jobs
+    /// while the store has room and gives them back where it reads short
+    /// of memory (`Options::jobs_pooled`): `supdb-jobspooled` beside
+    /// `supdb-jobsmapped` and `supdb`.
+    jobspooled: bool,
+    /// The handles' memos in slabs of their own
+    /// (`Options::zpages_memo_slab`): `supdb-zmemoslab` beside `supdb`, and
+    /// `supdb-zstrideallslab` beside `supdb-zstridealldropagain`.
+    zmemoslab: bool,
+    /// The log held in the process and no commit written
+    /// (`SyncPolicy::Explicit`), of an arm that is not durable:
+    /// `supdb-held` beside `supdb-ingest`.
+    held: bool,
+    /// The bytes the held log spills at (`Options::wal_hold_bytes`), the
+    /// engine's where the arm pins none: `supdb-held1m`, `supdb-held8m`.
+    holdcap: Option<usize>,
+    /// The held log's dropped bytes left where they lay whenever much is
+    /// held behind them (`Options::wal_hold_reuses` off):
+    /// `supdb-heldmarch`.
+    holdmarch: bool,
+    /// The held log with no frames (`Options::held_frames` off): a commit
+    /// builds none, and the arm's `sync`, its drain, is the store's.
+    /// `supdb-heldnoframes`.
+    noframes: bool,
+    /// No record asked ahead of its header (`Options::point_record_ahead`
+    /// off): `supdb-norecordahead`, `supdb-heldnorecordahead`.
+    norecordahead: bool,
+    /// The hash index left to its zero-page faults
+    /// (`Options::index_populated` off): `supdb-indexzeropage`,
+    /// `supdb-heldindexzeropage`.
+    indexzeropage: bool,
+    /// The live table before the partition in the placed read
+    /// (`Options::point_live_first` on): `supdb-livefirst`,
+    /// `supdb-heldlivefirst`.
+    livefirst: bool,
+    /// The memtable's hash taken from FNV for every key
+    /// (`Options::mem_hash_fold` off): `supdb-memfnv`, `supdb-heldmemfnv`.
+    memfnv: bool,
+    /// Puts overwritten in place (`Options::put_in_place`):
+    /// `supdb-heldinplace`.
+    inplace: bool,
+    /// The placed read bounded by the pieces (`Options::point_placed_runs`
+    /// off): `supdb-heldinplacepieces`.
+    placedpieces: bool,
+    /// The upkeep's passes batched (`Options::upkeep_batch_pct`):
+    /// `supdb-heldbatch1`.
+    upkeepbatch: Option<usize>,
+    /// Every thread's handle writing the live table
+    /// (`Options::shared_writers`): `supdb-heldshared`.
+    shared: bool,
+    /// Its puts appending (`Options::shared_recycles` off):
+    /// `supdb-heldsharednorecycle`.
+    sharednorecycle: bool,
+    /// Its table sized as FASTER's log (`Options::shared_table_bytes`):
+    /// `supdb-heldsharedbig`.
+    sharedbig: bool,
+    /// Its probe asking nothing ahead (`Options::shared_chunk_ahead` off):
+    /// `supdb-heldsharedbignoahead`.
+    sharednoahead: bool,
+    /// The big shared table's index sized from its cap and not from the
+    /// store's keys (`Options::shared_index_slots` zero):
+    /// `supdb-heldsharedbigcapindex`.
+    sharedcapindex: bool,
+    /// The big shared table's keys as entries and chunks apart, not as
+    /// records (`Options::shared_records` off): `supdb-heldsharedbignorecords`.
+    sharednorecords: bool,
+    /// The big shared table's puts laying their values down where they
+    /// replace one of their length, nothing overwritten in place
+    /// (`Options::shared_in_place` off): `supdb-heldsharedbignoinplace`.
+    sharednoinplace: bool,
+    /// The big shared table's operations all through the layered path,
+    /// none through the record's address (`Options::shared_lean` off):
+    /// `supdb-heldsharedbignolean`.
+    sharednolean: bool,
+    /// The big shared table's value arena and index on small pages
+    /// (`Options::shared_huge` off): `supdb-heldsharedbignohuge`.
+    sharednohuge: bool,
+    /// The big shared table's inserts each carrying the slab's length
+    /// (`Options::shared_len_lazy` off): `supdb-heldsharedbigeagerlen`.
+    sharedeagerlen: bool,
+    /// The big shared table's point reads placing their partition by the
+    /// fences' bytes (`Options::point_fence_words` off):
+    /// `supdb-heldsharedbignowords`.
+    sharednowords: bool,
+    /// The big shared table's reads the lean probe found absent from the
+    /// table taking the placed read (`Options::point_lone_absent` off):
+    /// `supdb-heldsharedbignolone`.
+    sharednolone: bool,
+    /// The big shared table's reads asking for their partition's slot only
+    /// once the live table has said it lacks the key
+    /// (`Options::shared_fall_ahead` off): `supdb-heldsharedbignofall`.
+    sharednofall: bool,
+    /// The big shared table's reads all asking for their partition's slot
+    /// ahead of the live table's probe (`Options::shared_fall_always`):
+    /// `supdb-heldsharedbigfallalways`.
+    sharedfallalways: bool,
+    /// The big shared table's read-modify-writes of a key the table lacks
+    /// probing it again before they read below it
+    /// (`Options::shared_rmw_absent` off): `supdb-heldsharedbigrmwprobes`.
+    sharedrmwprobes: bool,
+    /// The live table the one writer's whoever writes, a handle's write
+    /// refused (`Options::share_on_write` off), under the held log with no
+    /// frames: `supdb-heldnoshare`, `supdb-heldnoframes` as it was before
+    /// its table followed its writers, whose threads take the one writer
+    /// in turn. The engine shares on demand, and `supdb-heldnoframes` with
+    /// it: that arm is itself until a thread's handle writes and
+    /// `supdb-heldsharedbig` while one does, its shared table sized from
+    /// the store's keys as that arm's is.
+    noshare: bool,
+    /// `supdb-heldnopopulate`: `supdb-heldnoframes` with the table it
+    /// installs for its handles made as they write it
+    /// (`Options::shared_populates` off), its first touches the writers'.
+    nopopulate: bool,
+    /// EXPERIMENT, `supdb-heldhandle`: `supdb-heldnoframes` with its own
+    /// updates and reads through a handle claimed to write, a write at a
+    /// time and no batch behind a commit, which is FASTER's one level.
+    ownhandle: bool,
 }
 
 /// The conversions a fill makes at most in `supdb-convertcap`: the first
@@ -1922,6 +3676,17 @@ impl Default for Policy {
     /// `supdb`: the shipping configuration.
     fn default() -> Policy {
         Policy {
+            dir_key: false,
+            cipher: false,
+            cipher_auto: None,
+            cipher_cache: 0,
+            cipher_log: false,
+            cipher_apart: false,
+            cipher_half: false,
+            cipher_land_model: false,
+            cipher_merge_apart: false,
+            cipher_merge_stream: false,
+            cipher_drops_keep: false,
             partition: true,
             drain: true,
             advice: None,
@@ -1950,7 +3715,9 @@ impl Default for Policy {
             refvals: false,
             rowatclose: false,
             lendbursts: false,
-            nopace: false,
+            paced: false,
+            pacelends: false,
+            heldfiles: false,
             inlineall: false,
             lazysettle: false,
             walsync: false,
@@ -1968,18 +3735,55 @@ impl Default for Policy {
             noheadwillneed: false,
             nomergechain: false,
             mergeuncapped: false,
-            mergepar2: false,
+            mergeone: false,
             sealfloorooc: false,
             nofitshort: false,
             walkeep: false,
             zahead1: false,
             zsamplegap: false,
             zinstallwaits: false,
+            zrecodeauto: false,
+            zreparse: false,
+            zaheadscans: false,
+            nozfinish: false,
+            bgidle: false,
+            mergeahead: false,
             boundarytop: false,
             nodirwillneed: false,
             noboundsheadwillneed: false,
-            aheadooc: false,
-            chainwrites: false,
+            aheadincore: false,
+            aheadcold: false,
+            aheadeager: false,
+            aheadfirst: false,
+            rebasedrops: false,
+            settleshedunbound: false,
+            settleformnear: false,
+            settlegallop: false,
+            settlepatchwhole: false,
+            settleloads: false,
+            settlesortstwice: false,
+            settlestaged: false,
+            settlenoconvert: false,
+            settleconvertquiet: false,
+            settlevaluenear: false,
+            settletablenear: false,
+            headslook: false,
+            headsmapped: false,
+            zpointwhole: false,
+            znopointkeys: false,
+            znopointfilter: false,
+            zfilterahead: false,
+            zhotfast: false,
+            zscanputs: false,
+            zwalkwhole: false,
+            zbulkmemo: false,
+            zbulknoahead: false,
+            zbulkpart: false,
+            zbulkaheadwithin: false,
+            zbulksearch: false,
+            zflatshort: false,
+            zhotstarts: None,
+            nochainwrites: false,
             noland: false,
             landnearscans: false,
             noidleplan: false,
@@ -2010,8 +3814,51 @@ impl Default for Policy {
             deferbursts: false,
             passyield: false,
             cachenoauto: false,
+            cacheeighth: false,
+            settlelazyraw: false,
+            mergesync1m: false,
+            zbacknow: false,
+            norewarm: false,
+            rewarmtrim: false,
+            rewarmraw: None,
+            rewarmrawscans: None,
+            rewarmrawmaps: None,
+            zrewarmturn: None,
+            snapunfolded: None,
+            snaplean: None,
+            headscopies: None,
+            snapkept: None,
+            zbuycross: None,
+            copiesfit: None,
+            chainuncovered: None,
+            drainreadable: None,
+            syncbeside: None,
+            directlean: None,
+            closereadable: None,
+            bloompieces: None,
+            landfresh: None,
+            runspare: None,
+            formsoffbuilt: None,
+            formson: false,
+            formsoffkept: false,
+            snapdrops: false,
+            mergedropscovered: false,
+            sameblocksrecords: false,
+            settleroomstill: false,
+            settlespan: false,
+            nopacesyncs: false,
+            pacesyncsraw: false,
+            pacesyncs5: false,
+            oocz: false,
+            fillposted: false,
+            walappend: false,
+            walprefill: false,
+            walaheadflat: false,
+            walaheadbeside: false,
+            zsettleloose: false,
             norecycle: false,
             heapblocks: false,
+            nopool: false,
             keysarena: false,
             noalert: false,
             ordlog: false,
@@ -2029,6 +3876,64 @@ impl Default for Policy {
             convertcap: false,
             shortpass: false,
             noyield: false,
+            fillholds: false,
+            fencekeys: false,
+            zsamplefills: false,
+            znohotraw: false,
+            zbusyevery: false,
+            zhotline: false,
+            zhotaskidle: false,
+            zhotgrowth5: false,
+            zhotfillquiet: false,
+            scanrawahead: false,
+            noscanrawahead: false,
+            scanrawpaced: false,
+            zseekseed: false,
+            zrecorddefault: false,
+            zhotcoldback: false,
+            sweepwalks: false,
+            copyprefetchwhole: false,
+            zhotskewroom: false,
+            zhotskewroomhyst: false,
+            zrewarmwait: false,
+            zrewarmbeside: false,
+            aheadflat: false,
+            zrewarminstall: false,
+            zhotresident: false,
+            settlegated: false,
+            readhashes: false,
+            readnoahead: false,
+            formahead: false,
+            sparsespan: false,
+            runsheld: false,
+            copyspan: false,
+            identityblob: false,
+            copythree: false,
+            headsgate: false,
+            frozencount: false,
+            settlesearch: false,
+            settlesources: false,
+            scanlevers: false,
+            densefrom: 0,
+            convert16: false,
+            widefull: false,
+            lonetombs: false,
+            widewalks: false,
+            widecopyfixed: false,
+            pacesyncsbatch: false,
+            pacesyncsthresholds: false,
+            probestwice: false,
+            pointexts: false,
+            pointsources: false,
+            layersasone: false,
+            settlebuildsfiled: false,
+            zwalkowns: false,
+            zviewperopen: false,
+            znogroupahead: false,
+            norunbuilds: false,
+            blockcursors: false,
+            leancopyprefetch: false,
+            pacedprefetch: false,
             postedyield: false,
             behindyield: false,
             bg: false,
@@ -2050,6 +3955,10 @@ impl Default for Policy {
             zcacheraw: false,
             zcodingfixed: false,
             zparse: false,
+            zparsestart: false,
+            zgreedy: false,
+            znoflat: false,
+            znohotfill: false,
             zflexdec: false,
             zdropattach: false,
             zlandpct: None,
@@ -2078,8 +3987,8 @@ impl Default for Policy {
             zdropraw: None,
             zrecode: false,
             zrecodekeep: false,
-            settleevery: false,
-            settlebuilds: false,
+            settleevery: None,
+            settlebuilds: None,
             zboth: false,
             zmemofirst: false,
             zfencetree: false,
@@ -2087,6 +3996,60 @@ impl Default for Policy {
             zstartcache: false,
             zperrun: false,
             zmemo_mib: 0,
+            zstride: None,
+            zstride_first: None,
+            zstride_room: None,
+            zstride_convert: None,
+            zaskdropped: None,
+            zhotbeside: None,
+            zdriveend: None,
+            zcrossraw: None,
+            zdropagain: None,
+            zconvdrop: None,
+            zsparse: None,
+            zsparsewaits: None,
+            zcursorsteps: None,
+            boundsheads: None,
+            landboundsread: None,
+            mergepar: None,
+            mergequiet: None,
+            mergequietany: None,
+            zstridestep: None,
+            jobsmapped: false,
+            jobsshort: false,
+            jobsheap: false,
+            onefile: false,
+            jobspooled: false,
+            zmemoslab: false,
+            held: false,
+            holdcap: None,
+            holdmarch: false,
+            noframes: false,
+            norecordahead: false,
+            indexzeropage: false,
+            livefirst: false,
+            memfnv: false,
+            inplace: false,
+            placedpieces: false,
+            upkeepbatch: None,
+            shared: false,
+            sharednorecycle: false,
+            sharedbig: false,
+            sharednoahead: false,
+            sharedcapindex: false,
+            sharednorecords: false,
+            sharednoinplace: false,
+            sharednolean: false,
+            sharednohuge: false,
+            sharedeagerlen: false,
+            sharednowords: false,
+            sharednolone: false,
+            sharednofall: false,
+            sharedfallalways: false,
+            sharedrmwprobes: false,
+            noshare: false,
+            nopopulate: false,
+            ownhandle: false,
             defer: false,
             firstfloor: false,
             aheadmin: None,
@@ -2112,6 +4075,167 @@ impl Default for Policy {
     }
 }
 
+/// The forced form's arms that are another arm's policy and one field more,
+/// each written as that arm's policy with the field moved, so that the pair
+/// differs in the field the name says and in nothing a later edit of one
+/// side leaves behind on the other.
+impl Policy {
+    /// `supdb-zblock`: the block form alone under the controller, the nine
+    /// options the stride form's arms move each pinned off -- no build asks
+    /// for the stride form, nothing is converted and no conversion's file
+    /// is dropped, the hot-raw policy stands down beside a stride file, the
+    /// ordered indexes are dropped once, and at the load's end no dropped
+    /// form file is asked back, the builder's turn waits for the
+    /// controller's step and the crossing asks for no raw pages. The engine
+    /// before any of the nine, which it ships every one of now:
+    /// `supdb-zloadend` is this policy with the three about the load's end,
+    /// the engine before the stride form, and
+    /// `supdb-zstridealldropagaincdrop` is it with all nine, which is
+    /// `supdb`. The arms priced over that engine are this policy with the
+    /// options they name, so each stays the shape it was priced in.
+    fn zblock() -> Policy {
+        Policy {
+            zstride: Some(supdb::ZStride::Off),
+            zstride_room: Some(false),
+            zstride_convert: Some(false),
+            zaskdropped: Some(false),
+            zhotbeside: Some(false),
+            zdriveend: Some(false),
+            zcrossraw: Some(false),
+            zdropagain: Some(false),
+            zconvdrop: Some(false),
+            zsparse: Some(false),
+            ..Policy::default()
+        }
+    }
+
+    /// `supdb-nocachezpages`: the nocache policy with the form forced.
+    fn nocache_zpages() -> Policy {
+        Policy {
+            block_cache: false,
+            zpages: true,
+            ..Policy::default()
+        }
+    }
+
+    /// `supdb-nocachezpagesprefetch`: a walk's pages asked for ahead.
+    fn nocache_zpages_prefetch() -> Policy {
+        Policy {
+            zpages_prefetch: true,
+            ..Policy::nocache_zpages()
+        }
+    }
+
+    /// `supdb-nocachezstride`: the stride form forced beside the block form.
+    fn nocache_zstride() -> Policy {
+        Policy {
+            zstride: Some(supdb::ZStride::Forced),
+            ..Policy::nocache_zpages()
+        }
+    }
+
+    /// `supdb-nocachezstrideprefetch`: `supdb-nocachezpagesprefetch` with the
+    /// stride form forced, and so `supdb-nocachezstride` with the ask.
+    fn nocache_zstride_prefetch() -> Policy {
+        Policy {
+            zstride: Some(supdb::ZStride::Forced),
+            ..Policy::nocache_zpages_prefetch()
+        }
+    }
+
+    /// `supdb-cache64tofitzpages`: the forced form beside the block cache.
+    fn cache64_tofit_zpages() -> Policy {
+        Policy {
+            budget: 64 << 20,
+            tofit: true,
+            zpages: true,
+            zdropraw: Some(false),
+            ..Policy::default()
+        }
+    }
+
+    /// `supdb-cache64tofitzstride`: the stride form forced beside it.
+    fn cache64_tofit_zstride() -> Policy {
+        Policy {
+            zstride: Some(supdb::ZStride::Forced),
+            ..Policy::cache64_tofit_zpages()
+        }
+    }
+
+    /// `supdb-cache64tofitzstrideprefetch`: and a walk's pages asked ahead.
+    fn cache64_tofit_zstride_prefetch() -> Policy {
+        Policy {
+            zpages_prefetch: true,
+            ..Policy::cache64_tofit_zstride()
+        }
+    }
+
+    /// `supdb-cache64tofitzpagesdrop`: `supdb-cache64tofitzpages` with the
+    /// raw pages a form file serves dropped from the page cache.
+    fn cache64_tofit_zpages_drop() -> Policy {
+        Policy {
+            zdropraw: Some(true),
+            ..Policy::cache64_tofit_zpages()
+        }
+    }
+
+    /// `supdb-cache64tofitzstridedrop`: the stride form forced beside it.
+    fn cache64_tofit_zstride_drop() -> Policy {
+        Policy {
+            zstride: Some(supdb::ZStride::Forced),
+            ..Policy::cache64_tofit_zpages_drop()
+        }
+    }
+
+    /// `supdb-cache64tofitzstridedrop2m`, `...3m`, `...5m` and `...7m`: that
+    /// arm with the
+    /// stride form for the partitions under key number `first` alone and
+    /// the block form from it up.
+    fn cache64_tofit_zstride_drop_first(first: u64) -> Policy {
+        Policy {
+            zstride_first: Some(first),
+            ..Policy::cache64_tofit_zstride_drop()
+        }
+    }
+}
+
+/// The shapes before a cipher arm keeps of the cipher's own knobs
+/// (`StoreCipher`), each the policy's field of the same name.
+#[derive(Clone, Copy, Default)]
+struct CipherShape {
+    apart: bool,
+    half: bool,
+    merge_stream: bool,
+    drops_keep: bool,
+}
+
+/// The encryption an arm's store is under: the kernel's key for the arm
+/// that asks for it, a cipher of the suite's for the cipher arms (with the
+/// cache the arm bounds it to), and none for the rest. One way or neither:
+/// the engine takes one choice, and no arm is under both.
+fn encryption_of(
+    dir_key: bool,
+    cipher: bool,
+    cipher_cache: u64,
+    shape: CipherShape,
+) -> supdb::Encryption {
+    match (dir_key, cipher) {
+        (true, _) => supdb::Encryption::Kernel(supdb::DirKey::new([0x5a; 32])),
+        (false, true) => {
+            let c = supdb::StoreCipher::new(Gcm::new(), Gcm::of)
+                .chunks_apart(shape.apart)
+                .cache_half_at_open(shape.half)
+                .merges_beside_cache(shape.merge_stream)
+                .drops_keep_plaintext(shape.drops_keep);
+            supdb::Encryption::Cipher(match cipher_cache {
+                0 => c,
+                bytes => c.cache_bytes(bytes),
+            })
+        }
+        (false, false) => supdb::Encryption::None,
+    }
+}
+
 impl Supdb {
     pub fn create(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(path, Policy::default())
@@ -2123,6 +4247,422 @@ impl Supdb {
             Policy {
                 partition: false,
                 durable: false,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` with its directory under a key: every file the store writes
+    /// encrypted by the kernel (`Encryption::Kernel`). The pair against
+    /// `supdb`, both on a filesystem that can encrypt, differs by the key
+    /// and prices what the kernel's encryption costs a store: nothing
+    /// where a pass reads the page cache, which holds plaintext, and the
+    /// cipher where a page is written back or read in.
+    pub fn create_dirkey(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                dir_key: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` under a cipher the caller supplies (`Encryption::Cipher`).
+    pub fn create_cipher(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                cipher: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-cipher` with a cache of sixty-four mebibytes
+    /// (`Policy::cipher_cache`).
+    pub fn create_cipher64(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                cipher: true,
+                cipher_cache: 64 << 20,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-cipher` and `supdb-ingestcipher` with an ordered load
+    /// through the log (`Policy::cipher_log`).
+    pub fn create_cipherlog(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                cipher: true,
+                cipher_log: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    pub fn create_ingest_cipherlog(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                cipher: true,
+                cipher_log: true,
+                partition: false,
+                durable: false,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-ingest` with its log held in the process
+    /// (`SyncPolicy::Explicit`): no commit is written, and nothing is
+    /// promised of one until the arm's `sync`, which is its drain, as
+    /// FASTER's is its checkpoint. The frames a seal makes durable are
+    /// dropped unwritten, so a pass that ends in `sync` writes its log to
+    /// no file; what the log holds past `cap` it writes, unsynced, the
+    /// engine's cap where `None` (`Options::wal_hold_bytes`).
+    pub fn create_held(path: &Path, cap: Option<usize>) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                partition: false,
+                durable: false,
+                held: true,
+                holdcap: cap,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-cipher` and `supdb-ingestcipher` with the compact form's
+    /// controller under a cipher left out (`Policy::cipher_auto`), the
+    /// shape before it shipped on: the raw form whatever the store
+    /// measures.
+    pub fn create_ciphernoauto(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                cipher: true,
+                cipher_auto: Some(false),
+                ..Policy::default()
+            },
+        )
+    }
+
+    pub fn create_ingest_ciphernoauto(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                cipher: true,
+                cipher_auto: Some(false),
+                partition: false,
+                durable: false,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-cipher` and `supdb-ingestcipher` with the compact form's
+    /// controller pinned on (`Policy::cipher_auto`), the arms that priced
+    /// it before it shipped on.
+    pub fn create_cipherauto(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                cipher: true,
+                cipher_auto: Some(true),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-cipherauto` with its builds ahead at landing started by the
+    /// controller's budget alone (`Policy::cipher_land_model`):
+    /// `supdb-cipherautolandmodel`.
+    pub fn create_cipherauto_landmodel(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                cipher: true,
+                cipher_auto: Some(true),
+                cipher_land_model: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-cipherauto` with its merges reading their inputs beside the
+    /// store's cache (`Policy::cipher_merge_stream`):
+    /// `supdb-cipherautomergestream`.
+    pub fn create_cipherauto_mergestream(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                cipher: true,
+                cipher_auto: Some(true),
+                cipher_merge_stream: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-cipherauto` with a drop of a file's pages leaving its
+    /// plaintext in the store's cache (`Policy::cipher_drops_keep`):
+    /// `supdb-cipherautodropskeep`.
+    pub fn create_cipherauto_dropskeep(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                cipher: true,
+                cipher_auto: Some(true),
+                cipher_drops_keep: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-cipherauto` whose rewarm is made beside merges in flight
+    /// (`Options::zpages_rewarm_beside_merges` on, `Policy::zrewarmbeside`):
+    /// `supdb-cipherautorewarmbeside`.
+    pub fn create_cipherauto_rewarmbeside(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                cipher: true,
+                cipher_auto: Some(true),
+                zrewarmbeside: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-cipherauto` with its merges asking ahead in one window for
+    /// every input and over their records alone (`Policy::aheadflat`,
+    /// `Options::merge_ahead_shares` off): `supdb-cipherautoaheadflat`.
+    pub fn create_cipherauto_aheadflat(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                cipher: true,
+                cipher_auto: Some(true),
+                aheadflat: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-cipherauto` with its merges asking nothing ahead of their
+    /// walks (`Policy::cipher_merge_apart`): `supdb-cipherautomergeapart`.
+    pub fn create_cipherauto_mergeapart(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                cipher: true,
+                cipher_auto: Some(true),
+                cipher_merge_apart: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-cipher` with the compact form forced in its block coding
+    /// (`ZPages::Always`, the stride form off): `supdb-cipherzpages`, every
+    /// partition's form file built at its landing and every read of a
+    /// covered partition through it, which is the form priced by itself
+    /// under a cipher where `supdb-cipherauto` prices the controller's
+    /// choice of it.
+    pub fn create_cipher_zpages(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                cipher: true,
+                zpages: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-cipherzpages` with every build asking for the stride form
+    /// (`ZStride::Forced`): `supdb-cipherzstride`, a partition's values
+    /// alone at their stride, read through the store's cache by the page
+    /// each read asks for. The pair against `supdb-cipher` prices the form
+    /// against the raw form under a cipher, and against `supdb-cipherzpages`
+    /// against the block coding there; read by the stride counts
+    /// (`zpage_stride_*`) and the cache's before its rates.
+    pub fn create_cipher_zstride(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                cipher: true,
+                zpages: true,
+                zstride: Some(supdb::ZStride::Forced),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-cipherzstride` with each chunk's ciphertext left to its own
+    /// read (`StoreCipher::chunks_apart`): `supdb-cipherzstrideapart`. A
+    /// stride page lies across two chunks of its envelope, so the pair
+    /// prices the one read of both against two, read by the cache's count
+    /// of asks made together (`cipher_asked_together`) and the passes'
+    /// major faults before their rates.
+    pub fn create_cipher_zstride_apart(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                cipher: true,
+                cipher_apart: true,
+                zpages: true,
+                zstride: Some(supdb::ZStride::Forced),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-cipherzstride` with its cache half of what the process may
+    /// use at the open (`StoreCipher::cache_half_at_open`):
+    /// `supdb-cipherzstridehalf`, the cache as it was before it followed
+    /// the room, read by the cache's budget and its readings of the room
+    /// (`cipher_budget_at_end`, `cipher_room_readings`) before its rates.
+    pub fn create_cipher_zstride_half(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                cipher: true,
+                cipher_half: true,
+                zpages: true,
+                zstride: Some(supdb::ZStride::Forced),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-cipher` with its cache half of what the process may use at
+    /// the open (`StoreCipher::cache_half_at_open`): `supdb-cipherhalf`,
+    /// the store under a cipher as it was before its cache followed the
+    /// room.
+    pub fn create_cipher_half(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                cipher: true,
+                cipher_half: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    pub fn create_ingest_cipherauto(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                cipher: true,
+                cipher_auto: Some(true),
+                partition: false,
+                durable: false,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-ingest` under a cipher.
+    pub fn create_ingest_cipher(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                cipher: true,
+                partition: false,
+                durable: false,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-ingest` with its directory under a key, as `supdb-dirkey` is
+    /// `supdb` with one: the buffered arm's pair.
+    pub fn create_ingest_dirkey(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                dir_key: true,
+                partition: false,
+                durable: false,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` with its log held in the process, as `supdb-held` holds
+    /// `supdb-ingest`'s: the engine's shape in the bounded roster under
+    /// FASTER's promise, a flush partitioning what it sealed. The held arm
+    /// leaves that to the background, which no bounded row had run: paired
+    /// at ten million keys under 1 GiB it read the lag sweep's scans three
+    /// to six times slower than `supdb` with several times its faults, and
+    /// a bound killed it at the full rewrite in one of two runs
+    /// (`bench ab --arms supdb-held,supdb --size 10000000 --bound
+    /// 1073741824 --ops-div 10 --reps 1 --passes load,lag`).
+    pub fn create_held_part(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                durable: false,
+                held: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-heldnfinline` with its live table written by every thread's
+    /// handle (`Options::shared_writers`), in the shape `shape` names
+    /// (`SharedShape`).
+    pub fn create_held_shared(path: &Path, shape: SharedShape) -> Res<Supdb> {
+        let SharedShape {
+            norecycle,
+            big,
+            noahead,
+            capindex,
+            norecords,
+            noinplace,
+            nolean,
+            asym,
+            nohuge,
+            eagerlen,
+            nowords,
+            nolone,
+            nofall,
+            fallalways,
+            rmwprobes,
+        } = shape;
+        Supdb::with_policy(
+            path,
+            Policy {
+                partition: false,
+                durable: false,
+                held: true,
+                noframes: true,
+                block_cache: false,
+                upkeep: Some(supdb::Upkeep::Inline),
+                shared: true,
+                sharednorecycle: norecycle,
+                sharedbig: big,
+                sharednoahead: noahead,
+                sharedcapindex: capindex,
+                sharednorecords: norecords,
+                sharednoinplace: noinplace,
+                sharednolean: nolean,
+                sharednohuge: nohuge,
+                sharedeagerlen: eagerlen,
+                sharednowords: nowords,
+                sharednolone: nolone,
+                sharednofall: nofall,
+                sharedfallalways: fallalways,
+                sharedrmwprobes: rmwprobes,
+                asympin: asym,
                 ..Policy::default()
             },
         )
@@ -2430,6 +4970,1104 @@ impl Supdb {
                 partition: false,
                 durable: false,
                 noyield: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose upkeep thread's complete-table fill holds the writer's
+    /// upkeep until the fill is done (`Options::upkeep_fill_yields` off):
+    /// the shape before the fill gave it back at a block.
+    pub fn create_fillholds(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                fillholds: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// DIAGNOSTIC: `supdb` with no trim thread (`Options::forms_trim_bytes`
+    /// zero), so the forms the block cache sheds stay with the allocator and
+    /// the builds after them fault no fresh page -- the bound on what the
+    /// churn's faults cost, not a shape to ship, since what the allocator
+    /// keeps is page cache the store cannot have.
+    pub fn create_notrim(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                notrim: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose controller takes its reading at the crossing by a fill
+    /// sample of every partition, the form files on disk notwithstanding
+    /// (`Options::zpages_reading_from_files` off): the shape before the
+    /// reading from the files.
+    pub fn create_zsamplefills(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zsamplefills: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose controller serves every covered partition from its
+    /// form file (`Options::zpages_hot_raw` off): the shape before the
+    /// hot-raw policy, which serves the hottest partitions raw while their
+    /// pages fit beside the form files of the rest.
+    pub fn create_znohotraw(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                znohotraw: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose census stamps every operation's wall onto its window
+    /// (`Options::zpages_census_sample` off): the shape before the stamps
+    /// of one operation in sixteen where a window is a thousand operations
+    /// or longer.
+    pub fn create_zbusyevery(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zbusyevery: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose hot-raw policy asks for a release where the form files
+    /// and the raw partitions together would stay within the fill line of
+    /// the budget (`Options::zpages_hot_raw_slack` off): the shape before
+    /// the ask into the group's unused memory.
+    pub fn create_zhotline(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zhotline: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` with the memo of decoded groups at sixty-four mebibytes
+    /// (`Options::zpages_memo_bytes`) against the engine's eight: room for
+    /// the hottest partition's groups decoded, so its point reads through
+    /// the form file before the hot-raw policy releases it hit the memo.
+    pub fn create_memo64(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zmemo_mib: 64,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose hot-raw policy asks for a partition's raw pages under
+    /// the idle I/O class, the segment work's thread lowered for the call
+    /// (`Options::zpages_hot_ask_idle` on).
+    pub fn create_zhotaskidle(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zhotaskidle: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose hot-raw room leaves five percent of the budget for
+    /// the process's growth instead of ten (`Options::zpages_hot_growth_pct`).
+    pub fn create_zhotgrowth5(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zhotgrowth5: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose point reads through a form file ask for the filter's
+    /// block at their start and search the fence while it comes in
+    /// (`Options::zpages_filter_ahead` on).
+    pub fn create_zfilterahead(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zfilterahead: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose hot-raw policy reads a partition's skew over the
+    /// shortest run of looks that reaches its floor and releases an ask
+    /// whose raw records are resident at once
+    /// (`Options::zpages_hot_raw_evidence`,
+    /// `Options::zpages_hot_release_resident`).
+    pub fn create_zhotfast(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zhotfast: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-nocachezpages` with the filter asked ahead of the fence
+    /// (`Options::zpages_filter_ahead` on).
+    pub fn create_nocache_zpages_filterahead(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                block_cache: false,
+                zpages: true,
+                zfilterahead: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose point reads through a form file ask no filter
+    /// (`Options::zpages_point_filter` off).
+    pub fn create_znofilter(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                znopointfilter: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose compressed form files are built in the record coding,
+    /// each record decodable alone, so a point read decodes one record and
+    /// not its group (`Options::zpages_record_coding` on; the controller's
+    /// pick of the raw tails is unchanged).
+    pub fn create_zrecord(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zrecorddefault: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose covered scans place their start once, the seek's
+    /// cursor kept as the partition's reader's (`Options::zpages_seek_seeds`
+    /// on).
+    pub fn create_zseekseed(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zseekseed: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose hot-raw policy sends a raw partition back to its form
+    /// file once its reads a key fall under the median partition's
+    /// (`Options::zpages_hot_cold_back` on), with the fill off as it was
+    /// priced: the fill takes back into the room what the cold way back
+    /// sends back from it, so the two together move a partition each way
+    /// at every look.
+    pub fn create_zhotcoldback(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zhotcoldback: true,
+                znohotfill: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose sweep at an operation's end walks the reader table at
+    /// every end a pin holds it (`Options::sweep_remembers_pin` off): the
+    /// shape before the sweep remembered the pin.
+    pub fn create_sweepwalks(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                sweepwalks: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose copy blocks' prefetch asks for the whole of the
+    /// values (`Options::copy_prefetch_whole` on).
+    pub fn create_copyprefetchwhole(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                copyprefetchwhole: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose hot-raw policy relaxes its skew bar to the median
+    /// where the candidate fits the room (`Options::zpages_hot_skew_room`
+    /// on).
+    pub fn create_zhotskewroom(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zhotskewroom: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose hot-raw policy relaxes its skew bar where the room
+    /// fits and stops those releases five percent of the budget under the
+    /// fill line (`Options::zpages_hot_skew_room`,
+    /// `Options::zpages_hot_room_margin_pct` 5).
+    pub fn create_zhotskewroomhyst(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zhotskewroomhyst: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose rewarm waits for a second without a scan where the
+    /// default waits a quarter (`Options::zpages_rewarm_quiet_ms` 1000).
+    pub fn create_zrewarmwait(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zrewarmwait: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-zblock` with every build of a form file asking for the stride
+    /// form (`Options::zpages_stride` at `Forced`) and nothing else moved:
+    /// `supdb-zstride`, the stride form under the controller, which buys,
+    /// drops, syncs, asks back and rewarms its files as it does the block
+    /// form's. The forced stride arms have none of that lifecycle, so this
+    /// is the arm that says what the form reads where the controller owns
+    /// it.
+    pub fn create_zstride(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zstride: Some(supdb::ZStride::Forced),
+                ..Policy::zblock()
+            },
+        )
+    }
+
+    /// The block form alone under the controller, the stride form's seven
+    /// options pinned off (`Policy::zblock`): `supdb-zblock`, the engine
+    /// before the three about the load's end that it ships now, and the
+    /// arm the stride form's arms are priced over.
+    pub fn create_zblock(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(path, Policy::zblock())
+    }
+
+    /// `supdb-zblock` whose drop of a served partition's ordered index is
+    /// made again a second later (`Options::zpages_drop_again`):
+    /// `supdb-zdropagain`, the second drop on the block form's engine,
+    /// where it was priced, without the options about the load's end.
+    pub fn create_zdropagain(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zdropagain: Some(true),
+                ..Policy::zblock()
+            },
+        )
+    }
+
+    /// `supdb` whose jobs' large per-key arrays are the engine's own
+    /// mappings, unmapped as each job ends (`Options::jobs_mapped`):
+    /// `supdb-jobsmapped`.
+    pub fn create_jobsmapped(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                jobsmapped: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose handles keep their memos of decoded groups in slabs
+    /// of their own, a cell a group, unmapped as each handle drops
+    /// (`Options::zpages_memo_slab`): `supdb-zmemoslab`.
+    pub fn create_zmemoslab(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zmemoslab: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-jobsmapped` only while the store is short of memory
+    /// (`Options::jobs_mapped_when_short`): `supdb-jobsshort`.
+    pub fn create_jobsshort(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                jobsmapped: true,
+                jobsshort: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose jobs' large per-key arrays come from the allocator,
+    /// the engine's shape before (`Options::jobs_mapped` off): the arenas
+    /// of the jobs' threads keep what the jobs held, a hundred megabytes
+    /// and more under a bound. `supdb-jobsheap`.
+    pub fn create_jobsheap(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                jobsheap: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` kept in one file (`Options::one_file`): its segments, their
+    /// ordered indexes and their form files extents of one data file,
+    /// which a merge's retired inputs are room in where a store of files
+    /// frees them. `supdb-onefile`.
+    pub fn create_onefile(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                onefile: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-cipher` kept in one file (`Options::one_file` beside
+    /// `Encryption::Cipher`): its envelopes extents of one data file,
+    /// which a merge's retired inputs are room in where a store of files
+    /// frees them. `supdb-cipheronefile`.
+    pub fn create_cipher_onefile(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                cipher: true,
+                onefile: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-cipherauto` kept in one file: `supdb-cipherautoonefile`.
+    pub fn create_cipherauto_onefile(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                cipher: true,
+                cipher_auto: Some(true),
+                onefile: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-ingestcipherauto` kept in one file:
+    /// `supdb-ingestcipherautoonefile`.
+    pub fn create_ingest_cipherauto_onefile(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                cipher: true,
+                cipher_auto: Some(true),
+                onefile: true,
+                partition: false,
+                durable: false,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-ingest` as `supdb-onefile`.
+    pub fn create_ingest_onefile(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                partition: false,
+                durable: false,
+                onefile: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose crossing is left to the land look
+    /// (`Options::zpages_buy_crosses` off): a store bought under the
+    /// look's line has its form files attached cold. `supdb-nobuycross`.
+    pub fn create_nobuycross(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zbuycross: Some(false),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-jobsmapped` with the mappings kept in a pool between jobs
+    /// while the store has room, and the pool emptied and held off where
+    /// it reads short of memory (`Options::jobs_pooled`):
+    /// `supdb-jobspooled`.
+    pub fn create_jobspooled(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                jobsmapped: true,
+                jobspooled: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` with both of what its threads leave in the allocator given
+    /// back: the handles' memos in slabs (`Options::zpages_memo_slab`) and
+    /// the jobs' arrays mapped while the store is short of memory
+    /// (`Options::jobs_mapped`, `Options::jobs_mapped_when_short`):
+    /// `supdb-zslabjobs`. An arena a seal's sort filled and one a reader's
+    /// memo filled stay resident alike, and each option gives back one.
+    pub fn create_zslabjobs(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zmemoslab: true,
+                jobsmapped: true,
+                jobsshort: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-zstridealldropagain` with the same two:
+    /// `supdb-zstrideallslabjobs`.
+    pub fn create_zstride_all_slab_jobs(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zstride: Some(supdb::ZStride::Forced),
+                zstride_room: Some(true),
+                zstride_convert: Some(true),
+                zaskdropped: Some(true),
+                zhotbeside: Some(true),
+                zdriveend: Some(true),
+                zcrossraw: Some(true),
+                zdropagain: Some(true),
+                zmemoslab: true,
+                jobsmapped: true,
+                jobsshort: true,
+                ..Policy::zblock()
+            },
+        )
+    }
+
+    /// `supdb-zstridealldropagain` with the same
+    /// (`Options::zpages_memo_slab`): `supdb-zstrideallslab`, the stride
+    /// form's arm with what its readers' handles held given back as they
+    /// drop, under a bound where that is the room its files are short of.
+    pub fn create_zstride_all_slab(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zstride: Some(supdb::ZStride::Forced),
+                zstride_room: Some(true),
+                zstride_convert: Some(true),
+                zaskdropped: Some(true),
+                zhotbeside: Some(true),
+                zdriveend: Some(true),
+                zcrossraw: Some(true),
+                zdropagain: Some(true),
+                zmemoslab: true,
+                ..Policy::zblock()
+            },
+        )
+    }
+
+    /// `supdb-zstridealldropagain` with the same (`Options::jobs_mapped`):
+    /// `supdb-zstridealldropagainjobs`, the stride form's arm with what
+    /// its jobs' threads held given back, under a bound where that is the
+    /// room its files are short of.
+    pub fn create_zstride_all_dropagain_jobs(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zstride: Some(supdb::ZStride::Forced),
+                zstride_room: Some(true),
+                zstride_convert: Some(true),
+                zaskdropped: Some(true),
+                zhotbeside: Some(true),
+                zdriveend: Some(true),
+                zcrossraw: Some(true),
+                zdropagain: Some(true),
+                jobsmapped: true,
+                ..Policy::zblock()
+            },
+        )
+    }
+
+    /// The engine with the stride form's sparse variant
+    /// (`Options::zpages_stride_sparse`): `supdb-zsparse`, where a partition
+    /// whose keys are numbers with gaps between them is held with its
+    /// keys' numbers beside its values and read by a search of them, and
+    /// one whose keys are a whole run as `supdb` holds it.
+    pub fn create_zsparse(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zsparse: Some(true),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-zsparse` whose builds ask for the sparse form where they are
+    /// made, before any reader (`Options::zpages_stride_sparse_waits`
+    /// off): `supdb-zsparsebuild`, the ask as the stride form's own is
+    /// made, which leaves no conversion to the first readers where the
+    /// store whole comes to fit the form and a conversion back for every
+    /// partition where it does not.
+    pub fn create_zsparse_build(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zsparse: Some(true),
+                zsparsewaits: Some(false),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-zsparsebuild` whose walks of a sparse form step a key by
+    /// writing the next key's field where it lies
+    /// (`Options::zpages_stride_step_direct`): `supdb-zsparsebuildstep`,
+    /// the one option more, priced where every partition is in the form.
+    pub fn create_zsparse_build_step(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zsparse: Some(true),
+                zsparsewaits: Some(false),
+                zstridestep: Some(true),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// The engine whose block-path cursor over a form file steps the fence
+    /// to the next entry where its walk ran off the end of one
+    /// (`Options::zpages_cursor_steps`): `supdb-zcursorsteps`, beside
+    /// `supdb`, whose cursor searches the fence by rank at every page.
+    pub fn create_zcursor_steps(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zcursorsteps: Some(true),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// The engine whose bounds walks read the record at every boundary
+    /// whose head is not the whole of its key (`Options::bounds_by_heads`
+    /// off): `supdb-boundsbyrecord`, beside `supdb`, whose walks place a
+    /// boundary by its head and read the record only on a tie.
+    pub fn create_bounds_by_record(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                boundsheads: Some(false),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// The engine whose landings near reads walk their pieces' bounds
+    /// whoever stands to read them (`Options::land_bounds_read` off):
+    /// `supdb-landboundsalways`, beside `supdb`, whose landings leave them
+    /// while the writer keeps no block forms and no handle is live.
+    pub fn create_land_bounds_always(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                landboundsread: Some(false),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// Three partition merges in flight at all times
+    /// (`Options::merge_parallel`): `supdb-merge3`, beside `supdb`, whose
+    /// third merge runs only in a stretch of writes nobody reads.
+    pub fn create_merge3(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                mergepar: Some(3),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// The engine with no third merge in a stretch of writes nobody reads
+    /// (`Options::merge_parallel_quiet` zero): `supdb-quiet0`, beside
+    /// `supdb`.
+    pub fn create_quiet0(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                mergequiet: Some(0),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// The engine with its third merge at any gate of the controller
+    /// (`Options::merge_quiet_any_gate`), the shape before the room was
+    /// kept to where the compact form is installed: `supdb-quietany`.
+    pub fn create_quiet_any(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                mergequietany: Some(true),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// Both of the bounds' options off (`Options::bounds_by_heads`,
+    /// `Options::land_bounds_read`): `supdb-boundsold`, beside `supdb`.
+    pub fn create_bounds_old(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                boundsheads: Some(false),
+                landboundsread: Some(false),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-zstrideall` whose conversions drop their files as they
+    /// write them and have them asked back
+    /// (`Options::zpages_convert_drops_output`): `supdb-zstrideallcdrop`,
+    /// the stride form's arm without the buffer heads its conversions'
+    /// files carried under a bound where it converts.
+    pub fn create_zstride_all_cdrop(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zstride: Some(supdb::ZStride::Forced),
+                zstride_room: Some(true),
+                zstride_convert: Some(true),
+                zaskdropped: Some(true),
+                zhotbeside: Some(true),
+                zdriveend: Some(true),
+                zcrossraw: Some(true),
+                zconvdrop: Some(true),
+                ..Policy::zblock()
+            },
+        )
+    }
+
+    /// `supdb-zstridealldropagain` with the same:
+    /// `supdb-zstridealldropagaincdrop`.
+    pub fn create_zstride_all_dropagain_cdrop(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zstride: Some(supdb::ZStride::Forced),
+                zstride_room: Some(true),
+                zstride_convert: Some(true),
+                zaskdropped: Some(true),
+                zhotbeside: Some(true),
+                zdriveend: Some(true),
+                zcrossraw: Some(true),
+                zdropagain: Some(true),
+                zconvdrop: Some(true),
+                ..Policy::zblock()
+            },
+        )
+    }
+
+    /// `supdb-zstrideall` with the same (`Options::zpages_drop_again`):
+    /// `supdb-zstridealldropagain`, the second drop where the load is
+    /// built in the stride form and the group is under its limit until
+    /// late, which is where the indexes dirty at their first drop stayed.
+    pub fn create_zstride_all_dropagain(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zstride: Some(supdb::ZStride::Forced),
+                zstride_room: Some(true),
+                zstride_convert: Some(true),
+                zaskdropped: Some(true),
+                zhotbeside: Some(true),
+                zdriveend: Some(true),
+                zcrossraw: Some(true),
+                zdropagain: Some(true),
+                ..Policy::zblock()
+            },
+        )
+    }
+
+    /// `supdb-zstride` whose builds ask for the stride form only where the
+    /// store in it fits the room at the build
+    /// (`Options::zpages_stride_room`): `supdb-zstrideroom`. A rewriting
+    /// burst's pieces and the process's own growth take from the room, so
+    /// the outputs built while they stand come out in the block form.
+    pub fn create_zstride_room(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zstride: Some(supdb::ZStride::Forced),
+                zstride_room: Some(true),
+                ..Policy::zblock()
+            },
+        )
+    }
+
+    /// `supdb-zblock` whose partitions are built in the block form as they
+    /// are and converted to the stride form, and back, while they serve
+    /// (`Options::zpages_stride` at `Chosen` with
+    /// `Options::zpages_stride_convert`): `supdb-zstrideconv`. The moves
+    /// are the ones the reads and the room pay for, by the engine's model
+    /// of what each form costs.
+    pub fn create_zstride_conv(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zstride: Some(supdb::ZStride::Chosen),
+                zstride_convert: Some(true),
+                ..Policy::zblock()
+            },
+        )
+    }
+
+    /// `supdb-zstrideroom` with the conversion
+    /// (`Options::zpages_stride_convert`): `supdb-zstrideroomconv`. The
+    /// builds ask for the stride form where the store in it fits the room,
+    /// and a served partition is moved between the forms as the room and
+    /// its reads move.
+    pub fn create_zstride_room_conv(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zstride: Some(supdb::ZStride::Forced),
+                zstride_room: Some(true),
+                zstride_convert: Some(true),
+                ..Policy::zblock()
+            },
+        )
+    }
+
+    /// `supdb-zblock` with a form file its build dropped asked back whole
+    /// where the build is taken in past the selector's line
+    /// (`Options::zpages_ask_dropped`): `supdb-zaskdropped`.
+    pub fn create_zaskdropped(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zaskdropped: Some(true),
+                ..Policy::zblock()
+            },
+        )
+    }
+
+    /// `supdb-zstrideroomconv` with a form file its build dropped asked
+    /// back whole (`Options::zpages_ask_dropped`):
+    /// `supdb-zstrideroomconvask`.
+    pub fn create_zstride_room_conv_ask(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zstride: Some(supdb::ZStride::Forced),
+                zstride_room: Some(true),
+                zstride_convert: Some(true),
+                zaskdropped: Some(true),
+                ..Policy::zblock()
+            },
+        )
+    }
+
+    /// `supdb-zstrideroomconvask` with the hot-raw policy beside the
+    /// stride form (`Options::zpages_hot_raw_beside_stride`):
+    /// `supdb-zstrideroomconvaskhot`.
+    pub fn create_zstride_room_conv_ask_hot(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zstride: Some(supdb::ZStride::Forced),
+                zstride_room: Some(true),
+                zstride_convert: Some(true),
+                zaskdropped: Some(true),
+                zhotbeside: Some(true),
+                ..Policy::zblock()
+            },
+        )
+    }
+
+    /// `supdb-zblock` with the builder's turn at a job's end
+    /// (`Options::zpages_drive_at_job_end`): `supdb-zdriveend`.
+    pub fn create_zdriveend(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zdriveend: Some(true),
+                ..Policy::zblock()
+            },
+        )
+    }
+
+    /// `supdb-zblock` with the crossing's ask for the raw pages of the
+    /// partitions it has no form file for (`Options::zpages_cross_asks_raw`):
+    /// `supdb-zcrossraw`.
+    pub fn create_zcrossraw(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zcrossraw: Some(true),
+                ..Policy::zblock()
+            },
+        )
+    }
+
+    /// The engine with a form file its build dropped left to its faults
+    /// (`Options::zpages_ask_dropped` off, the two options beside it as
+    /// shipped): `supdb-znoaskdropped`, the shape before for that one.
+    pub fn create_znoaskdropped(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zaskdropped: Some(false),
+                zdriveend: Some(true),
+                zcrossraw: Some(true),
+                ..Policy::zblock()
+            },
+        )
+    }
+
+    /// The engine with the builder's turn at the controller's step alone
+    /// (`Options::zpages_drive_at_job_end` off): `supdb-znodriveend`.
+    pub fn create_znodriveend(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zaskdropped: Some(true),
+                zdriveend: Some(false),
+                zcrossraw: Some(true),
+                ..Policy::zblock()
+            },
+        )
+    }
+
+    /// The engine whose crossing asks for the form files alone
+    /// (`Options::zpages_cross_asks_raw` off): `supdb-znocrossraw`.
+    pub fn create_znocrossraw(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zaskdropped: Some(true),
+                zdriveend: Some(true),
+                zcrossraw: Some(false),
+                ..Policy::zblock()
+            },
+        )
+    }
+
+    /// `supdb-zblock` with the three options that are about the form at
+    /// the load's end, none of them the stride form's: a dropped form file
+    /// asked back (`Options::zpages_ask_dropped`), the builder's turn at a
+    /// job's end (`Options::zpages_drive_at_job_end`) and the crossing's
+    /// ask for raw pages (`Options::zpages_cross_asks_raw`):
+    /// `supdb-zloadend`.
+    pub fn create_zloadend(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zaskdropped: Some(true),
+                zdriveend: Some(true),
+                zcrossraw: Some(true),
+                ..Policy::zblock()
+            },
+        )
+    }
+
+    /// `supdb-zstrideroomconvaskhot` with the builder's turn at a job's
+    /// end and the crossing's ask for raw pages
+    /// (`Options::zpages_drive_at_job_end`,
+    /// `Options::zpages_cross_asks_raw`): the stride form by the room, its
+    /// conversion, the hot-raw policy beside it and `supdb-zloadend`'s
+    /// three, `supdb-zstrideall`: every one of the seven pinned on.
+    pub fn create_zstride_all(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zstride: Some(supdb::ZStride::Forced),
+                zstride_room: Some(true),
+                zstride_convert: Some(true),
+                zaskdropped: Some(true),
+                zhotbeside: Some(true),
+                zdriveend: Some(true),
+                zcrossraw: Some(true),
+                ..Policy::zblock()
+            },
+        )
+    }
+
+    /// `supdb` whose rewarm is made beside merges in flight, the shape
+    /// before (`Options::zpages_rewarm_beside_merges` on).
+    pub fn create_zrewarmbeside(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zrewarmbeside: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose cursors' walks decode the groups after their first
+    /// into their own buffers (`Options::zpages_walk_owns_decodes` on).
+    pub fn create_zwalkowns(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zwalkowns: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose block-path cursor builds a page view at every group
+    /// open (`Options::zpages_cursor_view` off): the shape before the view
+    /// held across the page's groups.
+    pub fn create_zviewperopen(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zviewperopen: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose cursor asks for no lines ahead of a group's walk
+    /// (`Options::zpages_group_ahead` off): the shape before the next
+    /// group's lines were asked for at the open.
+    pub fn create_znogroupahead(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                znogroupahead: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose block walk's clean run stops at a block no walk of
+    /// the handle's has built (`Options::scan_run_builds` off): the shape
+    /// before the run built the blocks it reaches and took the clean ones.
+    pub fn create_norunbuilds(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                norunbuilds: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose scans place a cursor for each block's walk and each
+    /// block's build over a covered partition, and dispatch each clean run
+    /// afresh (`Options::zpages_scan_cursor` off): the shape before a scan's
+    /// blocks read through one cursor held across the partition.
+    pub fn create_blockcursors(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                blockcursors: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose identity copies are prefetched from the entry the
+    /// walk starts at, eight lines, and not whole
+    /// (`Options::copy_prefetch_from_start`).
+    pub fn create_leancopyprefetch(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                leancopyprefetch: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose copy walks pace the next copy block's prefetch through
+    /// themselves (`Options::scan_prefetch_paced` on), against the burst at
+    /// a block's start.
+    pub fn create_pacedprefetch(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                pacedprefetch: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose form files' fences are searched over their keys
+    /// (`Options::zpages_fence_words` off): the shape before the flat
+    /// words.
+    pub fn create_fencekeys(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                fencekeys: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-ingest` whose fill holds the writer, as `supdb-fillholds`.
+    pub fn create_ingest_fillholds(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                partition: false,
+                durable: false,
+                fillholds: true,
                 ..Policy::default()
             },
         )
@@ -3351,19 +6989,32 @@ impl Supdb {
         )
     }
 
-    /// `supdb-ingest` with every large batch near reads filed in the
-    /// commit, as before the batches after a scan's first were lent a
-    /// batch behind the thread (`Options::upkeep_pace_pct` at zero):
-    /// against `supdb-ingest` it prices the pace, and against
-    /// `supdb-ingestlendbursts` the pace is read between the two shapes
-    /// it sits between.
-    pub fn create_ingest_nopace(path: &Path) -> Res<Supdb> {
+    /// `supdb-ingest` with the batches of a burst after its first lent to
+    /// the upkeep thread and held for until it has filed each
+    /// (`Options::upkeep_pace_pct` at one), where the engine files them
+    /// in the commit: against `supdb-ingest` it prices the hand-over.
+    pub fn create_ingest_paced(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
             path,
             Policy {
                 partition: false,
                 durable: false,
-                nopace: true,
+                paced: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-ingestpaced` lending a paced batch within the share, the
+    /// thread left to trail by it (`Options::upkeep_pace_holds` off).
+    pub fn create_ingest_pacelends(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                partition: false,
+                durable: false,
+                paced: true,
+                pacelends: true,
                 ..Policy::default()
             },
         )
@@ -3789,14 +7440,15 @@ impl Supdb {
         )
     }
 
-    /// `supdb` with two partition merges in flight at once over disjoint
-    /// ranges (`Options::merge_parallel` at two): against `supdb` under a
-    /// bound it prices a burst's merge debt drained two merges at a time.
-    pub fn create_mergepar2(path: &Path) -> Res<Supdb> {
+    /// `supdb` with one partition merge in flight at a time
+    /// (`Options::merge_parallel` at one), the shape before two: against
+    /// `supdb` under a bound it prices a burst's merge debt drained one
+    /// merge at a time.
+    pub fn create_mergeone(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
             path,
             Policy {
-                mergepar2: true,
+                mergeone: true,
                 ..Policy::default()
             },
         )
@@ -3867,6 +7519,150 @@ impl Supdb {
         )
     }
 
+    /// `supdb` whose controller re-codes its hottest partitions to the raw
+    /// tails once the form is installed (`Options::zpages_recode_auto`):
+    /// against `supdb` it prices the re-code under the controller.
+    pub fn create_zrecodeauto(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zrecodeauto: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose controller re-parses its hottest block-coded
+    /// partitions once the form is installed and the builder is free
+    /// (`Options::zpages_reparse`), `supdb-zreparse`: the parse's cheaper
+    /// decodes without its CPU in the builds the install waits for.
+    pub fn create_zreparse(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zreparse: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose builds ahead run beside scans once the store is past
+    /// the selector's line, the attach sampled again as their files land
+    /// (`Options::zpages_ahead_past_scans`), `supdb-zaheadscans`: against
+    /// `supdb` it prices the install for a store that is scanned and never
+    /// point-read, on the lag sweep under a bound.
+    pub fn create_zaheadscans(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zaheadscans: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose merges give no output partition a form file at its
+    /// finish (`Options::zpages_build_at_finish` off), `supdb-nozfinish`:
+    /// against `supdb` it prices the builds at finish for a store whose
+    /// partitions a merge just rewrote, on the lag sweep and the mixes
+    /// under a bound.
+    pub fn create_nozfinish(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                nozfinish: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` with its seal and merge threads at the block layer's idle
+    /// I/O class (`Options::background_io` Idle), `supdb-bgidle`: against
+    /// `supdb` it prices the class on the lag sweep under a bound, where
+    /// the full rewrite's merges read and write gigabytes at the device
+    /// inside the pass whose scans fault behind them, and on the loads,
+    /// whose seals the class would hold behind the commits' own I/O.
+    pub fn create_bgidle(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                bgidle: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose merges ask the kernel for their inputs' records four
+    /// mebibytes ahead of their second pass (`Options::merge_read_ahead`),
+    /// `supdb-mergeahead`: against `supdb` it prices the ask where the
+    /// full rewrite's chain reads its inputs behind the scans' faults one
+    /// readahead window a wait, and in core, where every window is resident
+    /// and the ask is a residency probe.
+    pub fn create_mergeahead(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                mergeahead: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` with its block-coded groups written by the parsing encoder
+    /// (`Options::zpages_parse`), `supdb-zparse`: the same block format in
+    /// fewer sequences, a faster cold decode for the builders' CPU, priced
+    /// where the builds ahead carry the build beside the load.
+    pub fn create_zparse(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zparse: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-zparse` whose merges' finish builds keep the greedy encoder
+    /// (`Options::zpages_parse_finish` off), `supdb-zparsestart`: the parse
+    /// at the controller's builds, which carry the load's partitions, and
+    /// not on the merge chain's path.
+    pub fn create_zparsestart(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zparsestart: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose hot-raw policy releases partitions by their skew alone
+    /// and leaves the rest of the room the group measures empty
+    /// (`Options::zpages_hot_fill` off), the shape before the fill:
+    /// `supdb-znohotfill`.
+    pub fn create_znohotfill(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                znohotfill: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose form's groups are decoded by the fast loop alone, the
+    /// shape before the flat loop (`Options::zpages_flat_decode` off),
+    /// `supdb-znoflat`.
+    pub fn create_znoflat(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                znoflat: true,
+                ..Policy::default()
+            },
+        )
+    }
+
     /// `supdb` whose WAL keeps its synced frames in the page cache
     /// (`Options::wal_drop_bytes` zero): against `supdb` it prices the
     /// log's pages given back to the reads under a bound.
@@ -3912,28 +7708,28 @@ impl Supdb {
         )
     }
 
-    /// `supdb-nozpages` with two merges in flight, as `supdb-mergepar2`:
+    /// `supdb-nozpages` with one merge in flight, as `supdb-mergeone`:
     /// the pair with `supdb-nozpages` prices the merges with no controller
     /// in either arm, whose buy moves a lag pass by more than the merges do.
-    pub fn create_nozpages_mergepar2(path: &Path) -> Res<Supdb> {
+    pub fn create_nozpages_mergeone(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
             path,
             Policy {
                 zpages_off: true,
-                mergepar2: true,
+                mergeone: true,
                 ..Policy::default()
             },
         )
     }
 
-    /// `supdb-ingest` with two merges in flight, as `supdb-mergepar2`.
-    pub fn create_ingest_mergepar2(path: &Path) -> Res<Supdb> {
+    /// `supdb-ingest` with one merge in flight, as `supdb-mergeone`.
+    pub fn create_ingest_mergeone(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
             path,
             Policy {
                 partition: false,
                 durable: false,
-                mergepar2: true,
+                mergeone: true,
                 ..Policy::default()
             },
         )
@@ -4246,6 +8042,10 @@ impl Supdb {
                 zpages_auto: true,
                 zdropraw: Some(false),
                 zlandpct: Some(0),
+                // The settle left to the backlog bound, the shape its
+                // `...settlebuilds` pair was priced against.
+                settleevery: Some(false),
+                settlebuilds: Some(false),
                 ..Policy::default()
             },
         )
@@ -4312,8 +8112,8 @@ impl Supdb {
     /// `supdb-cache64tofitautozpagescodingfixed`: the block coding wherever
     /// the controller builds, the shape before the gear. The pair against
     /// the combined arm prices the gear, which picks the raw-tail record
-    /// coding where the model predicts that form fits the budget and the
-    /// block coding otherwise.
+    /// coding where the model predicts that form fits the fill share of the
+    /// budget (`zselect::FORM_FILL`) and the block coding otherwise.
     pub fn create_cache64_tofit_auto_zpages_codingfixed(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
             path,
@@ -5008,6 +8808,791 @@ impl Supdb {
         )
     }
 
+    /// `supdb` whose own cache budget is the eighth of the limit as it
+    /// was, binding where the cache passes it
+    /// (`Options::scan_cache_auto_room` off).
+    pub fn create_cacheeighth(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                cacheeighth: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose settle files a raw partition's written key by the
+    /// ordered index's samples (`Options::settle_lazy_raw` on).
+    pub fn create_settlelazyraw(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                settlelazyraw: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose merges' writers sync behind them every megabyte
+    /// (`Options::merge_sync_ahead` 1 MB).
+    pub fn create_mergesync1m(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                mergesync1m: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose hot-raw policy's way back attaches the form file at
+    /// the look that decides it, its pages unasked
+    /// (`Options::zpages_hot_back_ask` off).
+    pub fn create_zbacknow(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zbacknow: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` that asks for no cold form file where scans come back after a
+    /// stretch without one (`Options::zpages_rewarm_scans` off).
+    pub fn create_norewarm(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                norewarm: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose rewarm trims the allocator before it asks for the cold
+    /// form files (`Options::zpages_rewarm_trims`).
+    pub fn create_rewarmtrim(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                rewarmtrim: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` with no settle asking for the raw form's files
+    /// (`Options::zpages_rewarm_raw` off), the shape before: the partitions
+    /// the raw form serves, the pieces and their ordered indexes are read
+    /// back by whichever scan first wants them.
+    pub fn create_norewarmraw(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                rewarmraw: Some(false),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// A probe's arm: `supdb-nozpages` with a job's arrays mapped
+    /// (`Options::zpages` off and `Options::jobs_mapped`), for what the
+    /// store reads at three million keys under 1 GiB with neither the
+    /// controller's preparations for the compact form nor the arenas the
+    /// jobs' threads leave. `supdb-nozjobs`.
+    pub fn create_nozjobs(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zpages_off: true,
+                jobsmapped: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-nozjobs` with a settle asking the raw form's files back
+    /// (`Options::zpages_rewarm_raw`). `supdb-nozjobsrewarm`.
+    pub fn create_nozjobsrewarm(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zpages_off: true,
+                jobsmapped: true,
+                rewarmraw: Some(true),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` with the forms-off rule counting a start in a built form as
+    /// a reuse (`Options::scan_forms_off_counts_built`).
+    pub fn create_formsoffbuilt(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                formsoffbuilt: Some(true),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-zrewarmraw` asking for the raw form's files where scans come
+    /// back as well as at a settle (`Options::zpages_rewarm_raw_scans`), the
+    /// shape refuted at ten million keys under 1 GiB.
+    pub fn create_zrewarmrawscans(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                rewarmraw: Some(true),
+                rewarmrawscans: Some(true),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` with its block cache's own budget binding where there is no
+    /// room for it beside the raw form, whatever the store's reads
+    /// (`Options::scan_cache_copies_fit` off), the shape before. The pair
+    /// against `supdb` differs by that one option.
+    pub fn create_nocopiesfit(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                copiesfit: Some(false),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` chaining its merges through every write-only stretch out of
+    /// core, a burst its forms cover among them
+    /// (`Options::merge_chains_writes_uncovered` off), the shape before.
+    /// The pair against `supdb` differs by that one option.
+    pub fn create_chaincovered(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                chainuncovered: Some(false),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` answering a flush whose writes were all durable before it
+    /// once its seal's segments are published, the option pinned on
+    /// (`Options::drain_answers_readable`, the engine's default): the
+    /// directory's fsync, the seal's fsyncs and its manifest slot follow in
+    /// the segment work's loop. `supdb-drainreadable`, the arm it was
+    /// priced as.
+    pub fn create_drainreadable(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                drainreadable: Some(true),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose flush pays the sync it owes beside its seal and is
+    /// answered at the seal's readable landing, the option pinned on
+    /// (`Options::drain_syncs_beside`, the engine's default): a durable
+    /// store owes nothing, so against `supdb-syncafter` it prices the
+    /// option's cost where it does nothing. `supdb-syncbeside`.
+    pub fn create_syncbeside(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                syncbeside: Some(true),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-ingest` as `supdb-syncbeside`: the buffered drain, whose
+    /// writes no sync has covered, pays its log's sync beside its seal
+    /// and is answered at the readable landing, where it waited for its
+    /// slot's fdatasync. `supdb-ingestsyncbeside`, the arm it was priced
+    /// as.
+    pub fn create_ingest_syncbeside(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                partition: false,
+                durable: false,
+                syncbeside: Some(true),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose drain never pays a sync beside its seal
+    /// (`Options::drain_syncs_beside` off), the shape before.
+    /// `supdb-syncafter`.
+    pub fn create_syncafter(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                syncbeside: Some(false),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-ingest` whose buffered drain waits for its slot's fdatasync
+    /// (`Options::drain_syncs_beside` off), the shape before.
+    /// `supdb-ingestsyncafter`.
+    pub fn create_ingest_syncafter(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                partition: false,
+                durable: false,
+                syncbeside: Some(false),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose direct runs walk every record of a batch at the
+    /// commit and take the memtable hash of every key
+    /// (`Options::direct_lean_append` off), the shape before.
+    /// `supdb-directfull`.
+    pub fn create_directfull(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                directlean: Some(false),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose drain leaves a direct run's close to the seal thread
+    /// (`Options::close_readable_inline` off), the shape before.
+    /// `supdb-closeseal`.
+    pub fn create_closeseal(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                closereadable: Some(false),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-ingest` as `supdb-closeseal`. `supdb-ingestcloseseal`.
+    pub fn create_ingest_closeseal(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                partition: false,
+                durable: false,
+                closereadable: Some(false),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose every seal composes the Bloom a piece's open takes
+    /// (`Options::bloom_pieces_only` off), the shape before.
+    /// `supdb-bloomalways`.
+    pub fn create_bloomalways(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                bloompieces: Some(false),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-ingest` as `supdb-bloomalways`. `supdb-ingestbloomalways`.
+    pub fn create_ingest_bloomalways(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                partition: false,
+                durable: false,
+                bloompieces: Some(false),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose every landing that retires a table makes an empty
+    /// live one, installed or not (`Options::land_fresh_lazy` off), the
+    /// shape before. `supdb-landfresh`.
+    pub fn create_landfresh(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                landfresh: Some(false),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-ingest` as `supdb-landfresh`. `supdb-ingestlandfresh`.
+    pub fn create_ingest_landfresh(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                partition: false,
+                durable: false,
+                landfresh: Some(false),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose runs of ordered ingest make their file at their
+    /// first commit (`Options::run_spare` off), the shape before: the
+    /// first fdatasync carries the new inode and the first sync that
+    /// acknowledges anything fsyncs the directory for the name.
+    /// `supdb-runcreate`.
+    pub fn create_runcreate(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                runspare: Some(false),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-ingest` as `supdb-runcreate`. `supdb-ingestruncreate`.
+    pub fn create_ingest_runcreate(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                partition: false,
+                durable: false,
+                runspare: Some(false),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-ingest` as `supdb-directfull`. `supdb-ingestdirectfull`.
+    pub fn create_ingest_directfull(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                partition: false,
+                durable: false,
+                directlean: Some(false),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose every flush waits for its seal's fsyncs and slot
+    /// (`Options::drain_answers_readable` off), the shape before.
+    /// `supdb-drainstrict`.
+    pub fn create_drainstrict(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                drainreadable: Some(false),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-nocopiesfit` and `supdb-chaincovered` together, the shape
+    /// before both: the budget that binds beside the raw form, and the
+    /// chain through a burst the forms cover.
+    pub fn create_nocopiesfitchain(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                copiesfit: Some(false),
+                chainuncovered: Some(false),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` with the settle's ask for the raw form's files and nothing
+    /// of them mapped at its return (`Options::zpages_rewarm_raw_maps`
+    /// off): resident and unmapped, each first touch a fault.
+    pub fn create_rewarmrawnomap(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                rewarmrawmaps: Some(false),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` with the rewarm's look taken at every turn of the segment
+    /// work's loop (`Options::zpages_rewarm_every_turn` on): the scans
+    /// that end a quiet stretch have their cold form files asked for at
+    /// the next turn, not the controller's next step.
+    pub fn create_zrewarmturn(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zrewarmturn: Some(true),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` with the rewarm's look at the controller's step alone, once
+    /// a census interval (`Options::zpages_rewarm_every_turn` off).
+    pub fn create_zrewarmtick(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zrewarmturn: Some(false),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` with the snapshot's extension comparing each batch key with
+    /// the one before it for a fold (`Options::snapshot_extend_unfolded`
+    /// off).
+    pub fn create_snapfolded(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                snapunfolded: Some(false),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` with the snapshot's build and extension as they were
+    /// (`Options::snapshot_build_lean` off).
+    pub fn create_snapfat(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                snaplean: Some(false),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` with the snapshot's build and extension both as they were
+    /// (`Options::snapshot_build_lean` and
+    /// `Options::snapshot_extend_unfolded` off).
+    pub fn create_snapold(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                snaplean: Some(false),
+                snapunfolded: Some(false),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` with the merge path's scan snapshot kept to the commit by
+    /// the upkeep thread while the writer's forms are given up
+    /// (`Options::forms_off_snapshot_kept`): the first scan after a burst
+    /// files the thread's trail, where the default sorts every unsealed
+    /// key.
+    pub fn create_snapkept(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                snapkept: Some(true),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose selector makes the crossing at its first buy where
+    /// the land look has not by then (`Options::zpages_buy_crosses`): the
+    /// form files built ahead are asked back before they are attached,
+    /// where the default attaches them cold in a store bought under the
+    /// look's line.
+    pub fn create_zbuycross(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zbuycross: Some(true),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-jobsmapped` with the crossing made at the buy
+    /// (`Options::zpages_buy_crosses`): `supdb-jobsmappedbuycross`.
+    pub fn create_jobsmapped_buycross(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                jobsmapped: true,
+                zbuycross: Some(true),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-jobspooled` with the crossing made at the buy
+    /// (`Options::zpages_buy_crosses`): `supdb-jobspooledbuycross`.
+    pub fn create_jobspooled_buycross(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                jobsmapped: true,
+                jobspooled: true,
+                zbuycross: Some(true),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` with the partitions' heads copied at the controller's census
+    /// by the model's word alone (`Options::heads_owned_beside_copies`
+    /// off): a partition a merge lands after the block cache was granted
+    /// the raw records' place keeps its heads in a mapping, which the
+    /// burst's writes push out and the scans after it read back a page a
+    /// fault.
+    pub fn create_headsmodel(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                headscopies: Some(false),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` with the form's pages cut into groups of a kibibyte of
+    /// records where the default cuts at two (`Options::zpages_group_bytes`
+    /// 1024): half the decode for a point read's first touch of a group,
+    /// for more of the form's bytes in directories and less for the
+    /// compressor to match against.
+    pub fn create_zgroup1k(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zgroup: Some(1024),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose fills' room is closed by any growth of the group's
+    /// refaults (`Options::forms_settle_room_pressure` off).
+    pub fn create_settleroomstill(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                settleroomstill: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose handles drop their scan snapshot at every publish
+    /// their look has no tables to carry across
+    /// (`Options::snapshot_stands` off).
+    pub fn create_snapdrops(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                snapdrops: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose landings ask the records whether a rewritten
+    /// partition cuts the same blocks, whatever the ordered indexes hold
+    /// (`Options::same_blocks_from_index` off).
+    pub fn create_sameblocksrecords(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                sameblocksrecords: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose merges drop behind them the raw records of an input
+    /// partition its form file serves (`Options::merge_drops_covered`)
+    /// with the landing's same-blocks question asked of the records
+    /// (`Options::same_blocks_from_index` off): the shape that first priced
+    /// the drop, whose landings read back the pages the merge had dropped.
+    pub fn create_mergedropsrecords(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                mergedropscovered: true,
+                sameblocksrecords: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose merges drop behind them the raw records of an input
+    /// partition its form file serves (`Options::merge_drops_covered`).
+    pub fn create_mergedropscovered(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                mergedropscovered: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose writer, its forms given up on a reading of its scans,
+    /// keeps them off until its next scan whatever it commits meanwhile
+    /// (`Options::scan_forms_off_stale_writes` zero).
+    pub fn create_formsoffkept(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                formsoffkept: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose writer keeps its block forms out of core whatever its
+    /// scans meet (`Options::scan_forms_off_unreused` off).
+    pub fn create_formson(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                formson: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose syncing commits' burst batches are lent unpaced
+    /// (`Options::upkeep_pace_syncs_bp` at zero).
+    pub fn create_nopacesyncs(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                nopacesyncs: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose WAL grows by its appends (`Options::recycle_wal` off).
+    pub fn create_walappend(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                walappend: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose WAL is pre-written whole when it is made
+    /// (`Options::wal_ahead_bytes` zero).
+    pub fn create_walprefill(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                walprefill: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose WAL is pre-written its whole reach ahead of every
+    /// commit, whatever the commit's size, from a file's first
+    /// (`Options::wal_ahead_small_runs` off).
+    pub fn create_walaheadflat(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                walaheadflat: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose settle does not wait for the form files the store
+    /// asked the kernel for (`Options::zpages_settle_joins_asks` off).
+    pub fn create_zsettleloose(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                zsettleloose: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose upkeep thread fills whatever the writer has posted
+    /// (`Options::upkeep_fill_skips_posted` off).
+    pub fn create_fillposted(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                fillposted: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose mechanisms for a store out of core read it so where the
+    /// compact form is installed (`Options::out_of_core_installed` on).
+    pub fn create_oocz(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                oocz: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose syncing pace holds the upkeep thread within five basis
+    /// points of the store's keys (`Options::upkeep_pace_syncs_bp` at 5).
+    pub fn create_pacesyncs5(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                pacesyncs5: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose syncing pace stops at any gate but the raw form's
+    /// (`Options::upkeep_pace_syncs_census` off).
+    pub fn create_pacesyncsraw(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                pacesyncsraw: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose covered partitions' settle files a key by the form's
+    /// span alone (`Options::settle_covered_samples` off).
+    pub fn create_settlespan(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                settlespan: true,
+                ..Policy::default()
+            },
+        )
+    }
+
     /// `supdb-ingest` as `supdb-latesync`.
     pub fn create_ingest_latesync(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
@@ -5408,14 +9993,7 @@ impl Supdb {
     /// read with the load's phases beside it (`SUPDB_LOAD_PHASES`), where the
     /// sync is a column of its own.
     pub fn create_nocache_zpages(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                block_cache: false,
-                zpages: true,
-                ..Policy::default()
-            },
-        )
+        Supdb::with_policy(path, Policy::nocache_zpages())
     }
 
     /// `supdb-nocachezpages` whose build leaves the raw records it read in
@@ -5531,16 +10109,26 @@ impl Supdb {
     /// that a coding the controller's size model would refuse can be
     /// priced beside it.
     pub fn create_cache64_tofit_zpages(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                budget: 64 << 20,
-                tofit: true,
-                zpages: true,
-                zdropraw: Some(false),
-                ..Policy::default()
-            },
-        )
+        Supdb::with_policy(path, Policy::cache64_tofit_zpages())
+    }
+
+    /// `supdb-cache64tofitzpages` with the stride form forced beside the
+    /// block form (`Options::zpages_stride` at `ZStride::Forced`),
+    /// `supdb-cache64tofitzstride`: the block cache's reads of a stride
+    /// partition, and the merge path's walks over it, go through the form
+    /// file's cursor, which stands at a rank there, so the pair against
+    /// `supdb-cache64tofitzpages` prices the form under the cache where
+    /// `supdb-nocachezstride` prices it under none.
+    pub fn create_cache64_tofit_zstride(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(path, Policy::cache64_tofit_zstride())
+    }
+
+    /// `supdb-cache64tofitzstride` with a walk's pages asked for ahead
+    /// (`Options::zpages_scan_prefetch` on), `supdb-cache64tofitzstrideprefetch`:
+    /// the pair against `supdb-cache64tofitzstride`, the ask priced under the
+    /// cache as `supdb-nocachezstrideprefetch` prices it under none.
+    pub fn create_cache64_tofit_zstride_prefetch(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(path, Policy::cache64_tofit_zstride_prefetch())
     }
 
     /// `supdb-cache64tofitzpages` with every group stored verbatim,
@@ -5708,16 +10296,44 @@ impl Supdb {
     /// files' page cache at five million keys under 640 MiB, given to the
     /// form.
     pub fn create_cache64_tofit_zpages_drop(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                budget: 64 << 20,
-                tofit: true,
-                zpages: true,
-                zdropraw: Some(true),
-                ..Policy::default()
-            },
-        )
+        Supdb::with_policy(path, Policy::cache64_tofit_zpages_drop())
+    }
+
+    /// `supdb-cache64tofitzpagesdrop` with every build of a form file asking
+    /// for the stride form (`Options::zpages_stride` at `Forced`),
+    /// `supdb-cache64tofitzstridedrop`: the block cache's reads of a stride
+    /// partition where the stride files have the room the raw records held.
+    /// `supdb-cache64tofitzstride` keeps those records in the page cache, as
+    /// its sibling does, and under a bound the stride files fault for the
+    /// want of the room.
+    pub fn create_cache64_tofit_zstride_drop(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(path, Policy::cache64_tofit_zstride_drop())
+    }
+
+    /// `supdb-cache64tofitzstridedrop5m`: `supdb-cache64tofitzstridedrop`
+    /// with the stride form for the store's first five million keys and the
+    /// block form for the rest (`Options::zpages_stride_below`), a store in
+    /// two forms by its keys' place. The pair against the stride arm and
+    /// against `supdb-cache64tofitzpagesdrop` at ten million keys under a
+    /// bound the stride form does not fit whole measures what
+    /// `examples/formfit.rs` models: as much of the stride form as fits.
+    pub fn create_cache64_tofit_zstride_drop_5m(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(path, Policy::cache64_tofit_zstride_drop_first(5_000_000))
+    }
+
+    /// `supdb-cache64tofitzstridedrop7m`: the first seven million keys.
+    pub fn create_cache64_tofit_zstride_drop_7m(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(path, Policy::cache64_tofit_zstride_drop_first(7_000_000))
+    }
+
+    /// `supdb-cache64tofitzstridedrop2m`: the first two million keys.
+    pub fn create_cache64_tofit_zstride_drop_2m(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(path, Policy::cache64_tofit_zstride_drop_first(2_000_000))
+    }
+
+    /// `supdb-cache64tofitzstridedrop3m`: the first three million keys.
+    pub fn create_cache64_tofit_zstride_drop_3m(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(path, Policy::cache64_tofit_zstride_drop_first(3_000_000))
     }
 
     /// `supdb-cache64tofitzpagesdrop` with its block-coded groups written by
@@ -6018,6 +10634,11 @@ impl Supdb {
                 zpages: true,
                 zhotfirst: 8,
                 zdropraw: Some(true),
+                // The settle left to the backlog bound, the shape its
+                // `...settleevery` and `...settlebuilds` pairs were priced
+                // against.
+                settleevery: Some(false),
+                settlebuilds: Some(false),
                 ..Policy::default()
             },
         )
@@ -6038,7 +10659,8 @@ impl Supdb {
                 zpages: true,
                 zhotfirst: 8,
                 zdropraw: Some(true),
-                settleevery: true,
+                settleevery: Some(true),
+                settlebuilds: Some(false),
                 ..Policy::default()
             },
         )
@@ -6059,8 +10681,8 @@ impl Supdb {
                 zpages: true,
                 zhotfirst: 8,
                 zdropraw: Some(true),
-                settleevery: true,
-                settlebuilds: true,
+                settleevery: Some(true),
+                settlebuilds: Some(true),
                 ..Policy::default()
             },
         )
@@ -6088,30 +10710,31 @@ impl Supdb {
         )
     }
 
-    /// `supdb` with every commit near reads filing its batch and its fill
-    /// building the blocks it filed into (`Options::forms_settle_every`,
-    /// `forms_settle_builds`), `supdb-settlebuilds`: the out-of-core arm's
-    /// win on ycsb-E priced where the store fits.
-    pub fn create_settlebuilds(path: &Path) -> Res<Supdb> {
+    /// `supdb` whose commits leave their batches to the backlog bound and
+    /// the first scans after them, and whose fill builds no block of its
+    /// own (`Options::forms_settle_every` and `forms_settle_builds` off),
+    /// `supdb-settlelate`: the shape before a commit near reads filed and
+    /// built its own.
+    pub fn create_settlelate(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
             path,
             Policy {
-                settleevery: true,
-                settlebuilds: true,
+                settleevery: Some(false),
+                settlebuilds: Some(false),
                 ..Policy::default()
             },
         )
     }
 
-    /// `supdb-ingest` with the same, `supdb-ingestsettlebuilds`.
-    pub fn create_ingest_settlebuilds(path: &Path) -> Res<Supdb> {
+    /// `supdb-ingest` with the same, `supdb-ingestsettlelate`.
+    pub fn create_ingest_settlelate(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
             path,
             Policy {
                 partition: false,
                 durable: false,
-                settleevery: true,
-                settlebuilds: true,
+                settleevery: Some(false),
+                settlebuilds: Some(false),
                 ..Policy::default()
             },
         )
@@ -6128,8 +10751,8 @@ impl Supdb {
                 budget: 64 << 20,
                 tofit: true,
                 zpages_auto: true,
-                settleevery: true,
-                settlebuilds: true,
+                settleevery: Some(true),
+                settlebuilds: Some(true),
                 zdropraw: Some(false),
                 zlandpct: Some(0),
                 ..Policy::default()
@@ -6239,15 +10862,32 @@ impl Supdb {
     /// hand, as `ab --arms supdb-nocachezpages,supdb-nocachezpagesprefetch`,
     /// on the scan passes and the E mix under a bound.
     pub fn create_nocache_zpages_prefetch(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                block_cache: false,
-                zpages: true,
-                zpages_prefetch: true,
-                ..Policy::default()
-            },
-        )
+        Supdb::with_policy(path, Policy::nocache_zpages_prefetch())
+    }
+
+    /// `supdb-nocachezpages` with every form file a build makes the stride
+    /// form where the partition qualifies -- its keys one run of numbers at
+    /// one width, every record one inline value of one width -- and the
+    /// block form in the same call where it does not
+    /// (`Options::zpages_stride` at `ZStride::Forced`): the pair against
+    /// `supdb-nocachezpages` differs by that one option and prices the
+    /// values-only file against the block coding, on C and E at ten million
+    /// keys under a bound, read by the stride counts (`zpage_stride_*`)
+    /// before its rates. The suite's keys and values are the shape the form
+    /// is for, so every partition over the floor is a stride file after the
+    /// load, and the pass refuses the arm where none is.
+    pub fn create_nocache_zstride(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(path, Policy::nocache_zstride())
+    }
+
+    /// `supdb-nocachezstride` with a walk's pages asked for ahead
+    /// (`Options::zpages_scan_prefetch` on), `supdb-nocachezstrideprefetch`:
+    /// a stride walk asks only behind the block walk's gate, off by default,
+    /// so without it a covered scan faults its value pages one at a time.
+    /// The pair against `supdb-nocachezstride` prices the ask on the stride
+    /// form as `supdb-nocachezpagesprefetch` prices it on the block form.
+    pub fn create_nocache_zstride_prefetch(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(path, Policy::nocache_zstride_prefetch())
     }
 
     /// `supdb-nocachezpages` with the overlay walk of a covered partition
@@ -6285,6 +10925,53 @@ impl Supdb {
                 block_cache: false,
                 zpages: true,
                 zgroup: Some(0),
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-nocachezpages` with no key table
+    /// (`Options::zpages_point_keys` off): what the table costs a read of a
+    /// key never read before, in core where nothing else moves.
+    pub fn create_nocache_zpages_nopointkeys(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                block_cache: false,
+                zpages: true,
+                znopointkeys: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-nocachezpages` whose point reads ask no filter
+    /// (`Options::zpages_point_filter` off): what the filter's probe costs a
+    /// read of a key the partition holds.
+    pub fn create_nocache_zpages_nofilter(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                block_cache: false,
+                zpages: true,
+                znopointfilter: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-nocachezpages` with the page cut at a kibibyte of records
+    /// (`Options::zpages_group_bytes` 1024) where the default cuts at two:
+    /// with `supdb-nocachezpagesonegroup` at the other side, the cold point
+    /// read's cost a byte decoded, read off the forced form in core where
+    /// nothing else moves with the cut.
+    pub fn create_nocache_zpages_group1k(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                block_cache: false,
+                zpages: true,
+                zgroup: Some(1024),
                 ..Policy::default()
             },
         )
@@ -6434,6 +11121,17 @@ impl Supdb {
 
     fn with_policy(path: &Path, policy: Policy) -> Res<Supdb> {
         let Policy {
+            dir_key,
+            cipher,
+            cipher_auto,
+            cipher_cache,
+            cipher_log,
+            cipher_apart,
+            cipher_half,
+            cipher_land_model,
+            cipher_merge_apart,
+            cipher_merge_stream,
+            cipher_drops_keep,
             partition,
             drain,
             advice,
@@ -6462,7 +11160,9 @@ impl Supdb {
             refvals,
             rowatclose,
             lendbursts,
-            nopace,
+            paced,
+            pacelends,
+            heldfiles,
             inlineall,
             lazysettle,
             walsync,
@@ -6480,18 +11180,55 @@ impl Supdb {
             noheadwillneed,
             nomergechain,
             mergeuncapped,
-            mergepar2,
+            mergeone,
             sealfloorooc,
             nofitshort,
             walkeep,
             zahead1,
             zsamplegap,
             zinstallwaits,
+            zrecodeauto,
+            zreparse,
+            zaheadscans,
+            nozfinish,
+            bgidle,
+            mergeahead,
             boundarytop,
             nodirwillneed,
             noboundsheadwillneed,
-            aheadooc,
-            chainwrites,
+            aheadincore,
+            aheadcold,
+            aheadeager,
+            aheadfirst,
+            rebasedrops,
+            settleshedunbound,
+            settleformnear,
+            settlegallop,
+            settlepatchwhole,
+            settleloads,
+            settlesortstwice,
+            settlestaged,
+            settlenoconvert,
+            settleconvertquiet,
+            settlevaluenear,
+            settletablenear,
+            headslook,
+            headsmapped,
+            zpointwhole,
+            znopointkeys,
+            znopointfilter,
+            zfilterahead,
+            zhotfast,
+            zscanputs,
+            zwalkwhole,
+            zbulkmemo,
+            zbulknoahead,
+            zbulkpart,
+            zbulkaheadwithin,
+            zbulksearch,
+            zflatshort,
+            zhotstarts,
+            nochainwrites,
             noland,
             landnearscans,
             noidleplan,
@@ -6522,8 +11259,51 @@ impl Supdb {
             deferbursts,
             passyield,
             cachenoauto,
+            cacheeighth,
+            settlelazyraw,
+            mergesync1m,
+            zbacknow,
+            norewarm,
+            rewarmtrim,
+            rewarmraw,
+            rewarmrawscans,
+            rewarmrawmaps,
+            zrewarmturn,
+            snapunfolded,
+            snaplean,
+            headscopies,
+            snapkept,
+            zbuycross,
+            copiesfit,
+            chainuncovered,
+            drainreadable,
+            syncbeside,
+            directlean,
+            closereadable,
+            bloompieces,
+            landfresh,
+            runspare,
+            formsoffbuilt,
+            formson,
+            formsoffkept,
+            snapdrops,
+            mergedropscovered,
+            sameblocksrecords,
+            settleroomstill,
+            settlespan,
+            nopacesyncs,
+            pacesyncsraw,
+            pacesyncs5,
+            oocz,
+            fillposted,
+            walappend,
+            walprefill,
+            walaheadflat,
+            walaheadbeside,
+            zsettleloose,
             norecycle,
             heapblocks,
+            nopool,
             keysarena,
             noalert,
             ordlog,
@@ -6562,6 +11342,64 @@ impl Supdb {
             convertcap,
             shortpass,
             noyield,
+            fillholds,
+            fencekeys,
+            zsamplefills,
+            znohotraw,
+            zbusyevery,
+            zhotline,
+            zhotaskidle,
+            zhotgrowth5,
+            zhotfillquiet,
+            scanrawahead,
+            noscanrawahead,
+            scanrawpaced,
+            zseekseed,
+            zrecorddefault,
+            zhotcoldback,
+            sweepwalks,
+            copyprefetchwhole,
+            zhotskewroom,
+            zhotskewroomhyst,
+            zrewarmwait,
+            zrewarmbeside,
+            aheadflat,
+            zrewarminstall,
+            zhotresident,
+            settlegated,
+            readhashes,
+            readnoahead,
+            formahead,
+            sparsespan,
+            runsheld,
+            copyspan,
+            identityblob,
+            copythree,
+            headsgate,
+            frozencount,
+            settlesearch,
+            settlesources,
+            scanlevers,
+            densefrom,
+            convert16,
+            widefull,
+            lonetombs,
+            widewalks,
+            widecopyfixed,
+            pacesyncsbatch,
+            pacesyncsthresholds,
+            probestwice,
+            pointexts,
+            pointsources,
+            layersasone,
+            settlebuildsfiled,
+            zwalkowns,
+            zviewperopen,
+            znogroupahead,
+            norunbuilds,
+            blockcursors,
+            leancopyprefetch,
+            pacedprefetch,
             postedyield,
             behindyield,
             bg,
@@ -6599,6 +11437,10 @@ impl Supdb {
             zhotfirst,
             zdropraw,
             zparse,
+            zparsestart,
+            zgreedy,
+            znoflat,
+            znohotfill,
             zflexdec,
             zdropattach,
             zlandpct,
@@ -6620,7 +11462,66 @@ impl Supdb {
             zstartcache,
             zperrun,
             zmemo_mib,
+            zstride,
+            zstride_first,
+            zstride_room,
+            zstride_convert,
+            zaskdropped,
+            zhotbeside,
+            zdriveend,
+            zcrossraw,
+            zdropagain,
+            zconvdrop,
+            zsparse,
+            zsparsewaits,
+            zcursorsteps,
+            boundsheads,
+            landboundsread,
+            mergepar,
+            mergequiet,
+            mergequietany,
+            zstridestep,
+            jobsmapped,
+            jobsshort,
+            jobsheap,
+            onefile,
+            jobspooled,
+            zmemoslab,
+            held,
+            holdcap,
+            holdmarch,
+            noframes,
+            norecordahead,
+            indexzeropage,
+            livefirst,
+            memfnv,
+            inplace,
+            placedpieces,
+            upkeepbatch,
+            shared,
+            sharednorecycle,
+            sharedbig,
+            sharednoahead,
+            sharedcapindex,
+            sharednorecords,
+            sharednoinplace,
+            sharednolean,
+            sharednohuge,
+            sharedeagerlen,
+            sharednowords,
+            sharednolone,
+            sharednofall,
+            sharedfallalways,
+            sharedrmwprobes,
+            noshare,
+            nopopulate,
+            ownhandle,
         } = policy;
+        // The table a held store with no frames makes for its handles'
+        // writes (`Options::share_on_write`) is sized as the big shared
+        // arm's is, from the store's keys, so that it holds the store as
+        // FASTER's log does.
+        let shares_big = held && noframes && !shared && !noshare && !inplace;
         // What the engine ships, so an arm that pins nothing inherits it
         // rather than restating it and drifting from it.
         let base_seal_max_pct = supdb::Options::default().seal_max_pct;
@@ -6748,7 +11649,11 @@ impl Supdb {
             // a twelfth: the bound and the batch of the cost model, as
             // the shares the sweep at a hundred thousand keys settled on.
             upkeep_lag_pct: if bglag { 16 } else { 0 },
-            upkeep_batch_pct: if bglag { 8 } else { 0 },
+            upkeep_batch_pct: if bglag {
+                8
+            } else {
+                upkeepbatch.unwrap_or(supdb::Options::default().upkeep_batch_pct)
+            },
             forms_rebase: !norebase,
             // The seal sized by the file, as it was before the store's
             // payload was recorded.
@@ -6758,11 +11663,13 @@ impl Supdb {
             // The upkeep where the arm puts it, or where the engine does.
             upkeep: upkeep.unwrap_or(supdb::Options::default().upkeep),
             upkeep_inline_bursts: !lendbursts,
-            upkeep_pace_pct: if nopace {
-                0
+            upkeep_pace_pct: if paced {
+                1
             } else {
                 supdb::Options::default().upkeep_pace_pct
             },
+            upkeep_pace_holds: !pacelends,
+            held_bursts_lend: !heldfiles,
             upkeep_inline_min: if inlineall {
                 1
             } else {
@@ -6781,6 +11688,8 @@ impl Supdb {
             merge_verifies_inputs: !mergenoverify,
             malloc_mmap_threshold: if mmapthr { 128 << 10 } else { 0 },
             merge_drop_behind: mergedropbehind,
+            merge_drops_covered: mergedropscovered,
+            same_blocks_from_index: !sameblocksrecords,
             heads_willneed: !noheadwillneed,
             merge_chains: !nomergechain,
             merge_bytes_cap: if mergeuncapped {
@@ -6788,10 +11697,10 @@ impl Supdb {
             } else {
                 supdb::Options::default().merge_bytes_cap
             },
-            merge_parallel: if mergepar2 {
-                2
+            merge_parallel: if mergeone {
+                1
             } else {
-                supdb::Options::default().merge_parallel
+                mergepar.unwrap_or(supdb::Options::default().merge_parallel)
             },
             seal_floor_out_of_core: sealfloorooc,
             forms_fit_when_short: !nofitshort,
@@ -6803,6 +11712,20 @@ impl Supdb {
             zpages_sample_between: zsamplegap,
             zpages_cover_resident: !zinstallwaits,
             zpages_suspect_at_crossing: !zinstallwaits,
+            zpages_recode_auto: zrecodeauto,
+            zpages_reparse: zreparse,
+            zpages_ahead_past_scans: zaheadscans,
+            zpages_build_at_finish: !nozfinish,
+            background_io: if bgidle {
+                supdb::BackgroundIo::Idle
+            } else {
+                supdb::BackgroundIo::Normal
+            },
+            merge_read_ahead: if mergeahead {
+                supdb::MERGE_AHEAD_WINDOW
+            } else {
+                0
+            },
             wal_drop_bytes: if walkeep {
                 0
             } else {
@@ -6811,8 +11734,72 @@ impl Supdb {
             boundary_keys_from_top: boundarytop,
             pieces_dir_willneed: !nodirwillneed,
             bounds_heads_willneed: !noboundsheadwillneed,
-            ahead_out_of_core: aheadooc,
-            merge_chains_writes: chainwrites,
+            ahead_out_of_core: !aheadincore,
+            ahead_resident_pct: if aheadcold {
+                0
+            } else {
+                supdb::Options::default().ahead_resident_pct
+            },
+            ahead_out_of_core_scans: if aheadeager {
+                0
+            } else {
+                supdb::Options::default().ahead_out_of_core_scans
+            },
+            ahead_in_core_scans_div: if aheadfirst {
+                0
+            } else {
+                supdb::Options::default().ahead_in_core_scans_div
+            },
+            rebase_recuts_sparse: !rebasedrops,
+            forms_settle_sheds_unbound: settleshedunbound,
+            settle_form_ahead: if settleformnear {
+                0
+            } else {
+                supdb::Options::default().settle_form_ahead
+            },
+            settle_seek_ahead: if settlegallop {
+                0
+            } else {
+                supdb::Options::default().settle_seek_ahead
+            },
+            settle_patch_at_cut: !settlepatchwhole,
+            settle_gathers: !settleloads,
+            settle_sorts_once: !settlesortstwice,
+            settle_patch_in_place: !settlestaged,
+            settle_converts: !settlenoconvert,
+            settle_convert_fills: !settleconvertquiet,
+            settle_value_ahead: if settlevaluenear {
+                0
+            } else {
+                supdb::Options::default().settle_value_ahead
+            },
+            settle_table_ahead: if settletablenear {
+                0
+            } else {
+                supdb::Options::default().settle_table_ahead
+            },
+            heads_look_ms: if headslook {
+                100
+            } else {
+                supdb::Options::default().heads_look_ms
+            },
+            heads_owned: !headsmapped,
+            zpages_point_part: !zpointwhole,
+            zpages_point_keys: !znopointkeys,
+            zpages_point_filter: !znopointfilter,
+            zpages_filter_ahead: zfilterahead,
+            zpages_hot_raw_evidence: zhotfast,
+            zpages_hot_release_resident: zhotfast,
+            zpages_scan_admit: !zscanputs,
+            zpages_walk_part: !zwalkwhole,
+            zpages_bulk_admit: !zbulkmemo,
+            zpages_bulk_ahead: !zbulknoahead,
+            zpages_bulk_part: zbulkpart,
+            zpages_bulk_ahead_within: zbulkaheadwithin,
+            zpages_bulk_steps: !zbulksearch,
+            zpages_flat_slack: !zflatshort,
+            promote_starts: zhotstarts.unwrap_or(supdb::Options::default().promote_starts),
+            merge_chains_writes: !nochainwrites,
             zpages_land_scans_far: !landnearscans,
             merge_plan_idle: !noidleplan,
             seal_put_one: !sealrun,
@@ -6844,13 +11831,78 @@ impl Supdb {
             upkeep_abandons: !noabandon,
             upkeep_files_bursts: !deferbursts,
             upkeep_yields: passyield,
+            upkeep_fill_yields: !fillholds,
             scan_cache_auto: !cachenoauto,
+            scan_cache_auto_room: !cacheeighth,
+            settle_lazy_raw: settlelazyraw,
+            merge_sync_ahead: if mergesync1m { 1 << 20 } else { 0 },
+            zpages_hot_back_ask: !zbacknow,
+            zpages_rewarm_scans: !norewarm,
+            zpages_rewarm_trims: rewarmtrim,
+            zpages_rewarm_raw: rewarmraw.unwrap_or(supdb::Options::default().zpages_rewarm_raw),
+            zpages_rewarm_raw_scans: rewarmrawscans
+                .unwrap_or(supdb::Options::default().zpages_rewarm_raw_scans),
+            zpages_rewarm_raw_maps: rewarmrawmaps
+                .unwrap_or(supdb::Options::default().zpages_rewarm_raw_maps),
+            zpages_rewarm_every_turn: zrewarmturn
+                .unwrap_or(supdb::Options::default().zpages_rewarm_every_turn),
+            snapshot_extend_unfolded: snapunfolded
+                .unwrap_or(supdb::Options::default().snapshot_extend_unfolded),
+            snapshot_build_lean: snaplean.unwrap_or(supdb::Options::default().snapshot_build_lean),
+            heads_owned_beside_copies: headscopies
+                .unwrap_or(supdb::Options::default().heads_owned_beside_copies),
+            zpages_buy_crosses: zbuycross.unwrap_or(supdb::Options::default().zpages_buy_crosses),
+            forms_off_snapshot_kept: snapkept
+                .unwrap_or(supdb::Options::default().forms_off_snapshot_kept),
+            scan_cache_copies_fit: copiesfit
+                .unwrap_or(supdb::Options::default().scan_cache_copies_fit),
+            merge_chains_writes_uncovered: chainuncovered
+                .unwrap_or(supdb::Options::default().merge_chains_writes_uncovered),
+            drain_answers_readable: drainreadable
+                .unwrap_or(supdb::Options::default().drain_answers_readable),
+            drain_syncs_beside: syncbeside.unwrap_or(supdb::Options::default().drain_syncs_beside),
+            direct_lean_append: directlean.unwrap_or(supdb::Options::default().direct_lean_append),
+            close_readable_inline: closereadable
+                .unwrap_or(supdb::Options::default().close_readable_inline),
+            bloom_pieces_only: bloompieces.unwrap_or(supdb::Options::default().bloom_pieces_only),
+            land_fresh_lazy: landfresh.unwrap_or(supdb::Options::default().land_fresh_lazy),
+            run_spare: runspare.unwrap_or(supdb::Options::default().run_spare),
+            scan_forms_off_counts_built: formsoffbuilt
+                .unwrap_or(supdb::Options::default().scan_forms_off_counts_built),
+            scan_forms_off_unreused: !formson,
+            forms_settle_room_pressure: !settleroomstill,
+            scan_forms_off_stale_writes: if formsoffkept {
+                0
+            } else {
+                supdb::Options::default().scan_forms_off_stale_writes
+            },
+            settle_covered_samples: !settlespan,
+            upkeep_pace_syncs_bp: if nopacesyncs {
+                0
+            } else if pacesyncs5 {
+                5
+            } else {
+                supdb::Options::default().upkeep_pace_syncs_bp
+            },
+            upkeep_pace_syncs_census: !pacesyncsraw,
+            out_of_core_installed: oocz,
+            upkeep_fill_skips_posted: !fillposted,
+            recycle_wal: !walappend,
+            wal_ahead_bytes: if walprefill { 0 } else { 1 << 20 },
+            wal_ahead_small_runs: !walaheadflat,
+            wal_ahead_beside: walaheadbeside,
+            zpages_settle_joins_asks: !zsettleloose,
             prefault: populate,
             direct_put_one: !recordsteps,
             direct_stream: !copyvals && !refvals,
             direct_derive_keys: !keycopies,
             direct_recycle: !norecycle,
             blocks_mapped: !heapblocks,
+            blocks_pool_bytes: if nopool {
+                0
+            } else {
+                supdb::Options::default().blocks_pool_bytes
+            },
             direct_keys_in_stream: !keysarena,
             upkeep_alert: !noalert,
             direct_log_range: !ordlog,
@@ -6862,6 +11914,7 @@ impl Supdb {
                 || std::env::var_os("SUPDB_MIX_COUNTERS").is_some(),
             forms_settle_rebuild_from: rebuild,
             snapshot_carry: snapcarry,
+            snapshot_stands: !snapdrops,
             scan_lazy_snapshot: lazysnap,
             // The pieces over a range merged into one piece beside the
             // partition merge, or left for it as the engine has it.
@@ -6926,7 +11979,17 @@ impl Supdb {
             zpages_build_eager: zpages_buildeager,
             zpages_block_cache: !zcacheraw,
             zpages_coding_auto: !zcodingfixed,
-            zpages_parse: zparse,
+            // The re-parse arm's builds keep the greedy encoder, as it was
+            // priced: the parse is bought there after the install.
+            zpages_parse: !(zgreedy || zreparse),
+            zpages_parse_finish: zparse,
+            zpages_parse_chains: if zparse || zparsestart {
+                0
+            } else {
+                supdb::Options::default().zpages_parse_chains
+            },
+            zpages_flat_decode: !znoflat,
+            zpages_hot_fill: !znohotfill,
             zpages_own_decoder: !zflexdec,
             promote_entries: zpromote,
             zpages_promote_copies: zpromote > 0,
@@ -6959,12 +12022,87 @@ impl Supdb {
             zpages_land_cold_past: !zcoldskip,
             zpages_recode: zrecode,
             zpages_recode_keep: zrecodekeep,
-            forms_settle_every: settleevery,
-            forms_settle_builds: settlebuilds,
+            forms_settle_every: settleevery.unwrap_or(supdb::Options::default().forms_settle_every),
+            forms_settle_builds: settlebuilds
+                .unwrap_or(supdb::Options::default().forms_settle_builds),
             zpages_both: zboth,
-            zpages_record_coding: zrecord || zrawtails,
+            zpages_record_coding: zrecord || zrawtails || zrecorddefault,
             zpages_memo_first: zmemofirst,
             zpages_fence_tree: zfencetree,
+            zpages_fence_words: !fencekeys,
+            zpages_reading_from_files: !zsamplefills,
+            zpages_hot_raw: !znohotraw,
+            zpages_census_sample: !zbusyevery,
+            zpages_hot_raw_slack: !zhotline,
+            zpages_hot_ask_idle: zhotaskidle,
+            zpages_hot_growth_pct: if zhotgrowth5 { 5 } else { 10 },
+            zpages_hot_fill_quiet: zhotfillquiet,
+            scan_raw_ahead: !noscanrawahead,
+            scan_raw_ahead_past_llc: !(scanrawahead || scanrawpaced),
+            scan_raw_ahead_lead: if scanrawpaced {
+                1024
+            } else {
+                supdb::Options::default().scan_raw_ahead_lead
+            },
+            zpages_seek_seeds: zseekseed,
+            zpages_hot_cold_back: zhotcoldback,
+            sweep_remembers_pin: !sweepwalks,
+            copy_prefetch_whole: copyprefetchwhole,
+            zpages_hot_skew_room: zhotskewroom || zhotskewroomhyst,
+            zpages_hot_room_margin_pct: if zhotskewroomhyst { 5 } else { 0 },
+            zpages_rewarm_beside_merges: zrewarmbeside,
+            merge_ahead_shares: !aheadflat,
+            zpages_rewarm_at_install: zrewarminstall,
+            zpages_hot_fill_resident_first: zhotresident,
+            forms_settle_past_llc: settlegated,
+            read_hash_once: !readhashes,
+            read_lines_ahead: !readnoahead,
+            scan_form_ahead: formahead || scanlevers,
+            scan_prefetch_sparse_span: sparsespan || scanlevers,
+            scan_runs_held: runsheld || scanlevers,
+            copy_prefetch_span: copyspan,
+            identity_by_keys: !identityblob,
+            copy_packed: !copythree,
+            heads_owned_past_fill: !headsgate,
+            frozen_bytes: if frozencount { usize::MAX } else { 0 },
+            settle_append_last: !settlesearch,
+            settle_lone_chain: !settlesources,
+            forms_convert_from: if densefrom > 0 {
+                densefrom
+            } else if convert16 {
+                0
+            } else {
+                supdb::Options::default().forms_convert_from
+            },
+            forms_convert_reads: if densefrom > 0 { conv_reads_env() } else { 0 },
+            forms_convert_at_walk: densefrom > 0 && std::env::var("CONVWALK").as_deref() == Ok("1"),
+            forms_convert_light_writer: densefrom > 0
+                && std::env::var("CONVWRITER").as_deref() == Ok("1"),
+            forms_convert_light_yields: densefrom > 0
+                && std::env::var("CONVSTRICT").as_deref() == Ok("1"),
+            scan_wide_capped: !widefull,
+            emit_lone_unsearched: !lonetombs,
+            forms_copy_hot_wide: !widewalks,
+            forms_copy_wide_priced: !widecopyfixed,
+            upkeep_pace_syncs_to_share: !pacesyncsbatch,
+            upkeep_pace_syncs_model: !pacesyncsbatch && !pacesyncsthresholds,
+            read_probes_once: !probestwice,
+            point_fixed: !pointexts,
+            point_lone: !pointsources,
+            point_layers_lean: !layersasone,
+            forms_settle_builds_filed: settlebuildsfiled,
+            zpages_rewarm_quiet_ms: if zrewarmwait {
+                supdb::db::REWARM_QUIET_BEFORE_MS
+            } else {
+                supdb::Options::default().zpages_rewarm_quiet_ms
+            },
+            zpages_walk_owns_decodes: zwalkowns,
+            zpages_cursor_view: !zviewperopen,
+            zpages_group_ahead: !znogroupahead,
+            scan_run_builds: !norunbuilds,
+            zpages_scan_cursor: !blockcursors,
+            copy_prefetch_from_start: leancopyprefetch,
+            scan_prefetch_paced: pacedprefetch,
             zpages_memo_ahead: !zmemonoahead,
             scan_start_cache: if zstartcache { 4096 } else { 0 },
             zpages_block_cursor: !zperrun,
@@ -6973,6 +12111,54 @@ impl Supdb {
             } else {
                 supdb::Options::default().zpages_memo_bytes
             },
+            // The stride form follows the engine, but for an arm that
+            // forces the compact form, which prices a form by itself -- the
+            // block form unless it names the other, and then that form at
+            // every build -- and an arm that starts a re-code, which the
+            // engine refuses beside the stride form: both keep their shape
+            // whichever way the engine's default stands.
+            zpages_stride: zstride.unwrap_or(if zpages || zrecode || zrecodeauto || zreparse {
+                supdb::ZStride::Off
+            } else {
+                supdb::Options::default().zpages_stride
+            }),
+            zpages_stride_below: zstride_first.map(|n| {
+                let mut key = [0u8; 16];
+                crate::workload::db_key_into(n, &mut key);
+                std::sync::Arc::from(&key[..])
+            }),
+            zpages_stride_room: zstride_room
+                .unwrap_or(!zpages && supdb::Options::default().zpages_stride_room),
+            zpages_stride_convert: zstride_convert
+                .unwrap_or(supdb::Options::default().zpages_stride_convert),
+            zpages_ask_dropped: zaskdropped.unwrap_or(supdb::Options::default().zpages_ask_dropped),
+            zpages_hot_raw_beside_stride: zhotbeside
+                .unwrap_or(supdb::Options::default().zpages_hot_raw_beside_stride),
+            zpages_drive_at_job_end: zdriveend
+                .unwrap_or(supdb::Options::default().zpages_drive_at_job_end),
+            zpages_cross_asks_raw: zcrossraw
+                .unwrap_or(supdb::Options::default().zpages_cross_asks_raw),
+            zpages_drop_again: zdropagain.unwrap_or(supdb::Options::default().zpages_drop_again),
+            zpages_convert_drops_output: zconvdrop
+                .unwrap_or(supdb::Options::default().zpages_convert_drops_output),
+            zpages_stride_sparse: zsparse.unwrap_or(supdb::Options::default().zpages_stride_sparse),
+            zpages_stride_sparse_waits: zsparsewaits
+                .unwrap_or(supdb::Options::default().zpages_stride_sparse_waits),
+            zpages_cursor_steps: zcursorsteps
+                .unwrap_or(supdb::Options::default().zpages_cursor_steps),
+            bounds_by_heads: boundsheads.unwrap_or(supdb::Options::default().bounds_by_heads),
+            land_bounds_read: landboundsread.unwrap_or(supdb::Options::default().land_bounds_read),
+            merge_parallel_quiet: mergequiet
+                .unwrap_or(supdb::Options::default().merge_parallel_quiet),
+            merge_quiet_any_gate: mergequietany
+                .unwrap_or(supdb::Options::default().merge_quiet_any_gate),
+            zpages_stride_step_direct: zstridestep
+                .unwrap_or(supdb::Options::default().zpages_stride_step_direct),
+            jobs_mapped: !jobsheap && (jobsmapped || supdb::Options::default().jobs_mapped),
+            one_file: onefile,
+            jobs_mapped_when_short: jobsshort,
+            jobs_pooled: jobspooled,
+            zpages_memo_slab: zmemoslab,
             zpages_seek_ord: if zpages_heads {
                 true
             } else {
@@ -7020,9 +12206,53 @@ impl Supdb {
             // buffer.
             sync: if durable {
                 supdb::SyncPolicy::Always
+            } else if held {
+                // Nothing written at a commit: the guarantee is FASTER's
+                // and the arm sits in its row (`Guarantee::Memory`).
+                supdb::SyncPolicy::Explicit
             } else {
                 supdb::SyncPolicy::EveryN(u32::MAX)
             },
+            wal_hold_bytes: holdcap.unwrap_or(supdb::Options::default().wal_hold_bytes),
+            wal_hold_reuses: !holdmarch,
+            held_frames: !noframes,
+            point_record_ahead: !norecordahead,
+            index_populated: !indexzeropage,
+            point_live_first: livefirst,
+            mem_hash_fold: !memfnv,
+            put_in_place: inplace,
+            point_placed_runs: !placedpieces,
+            shared_writers: shared,
+            share_on_write: !noshare,
+            shared_populates: !nopopulate,
+            shared_recycles: !sharednorecycle,
+            // The big table's sizing for the table a held store with no
+            // frames shares on demand too, which holds the store as
+            // FASTER's log does: `shares_big`.
+            shared_table_bytes: if sharedbig || shares_big {
+                shared_table_bytes()
+            } else {
+                0
+            },
+            shared_chunk_ahead: !sharednoahead,
+            shared_records: !sharednorecords,
+            shared_in_place: !sharednoinplace,
+            shared_lean: !sharednolean,
+            shared_huge: !sharednohuge,
+            shared_len_lazy: !sharedeagerlen,
+            point_fence_words: !sharednowords,
+            point_lone_absent: !sharednolone,
+            shared_fall_ahead: !sharednofall,
+            shared_fall_always: sharedfallalways,
+            shared_rmw_absent: !sharedrmwprobes,
+            shared_index_slots: if (sharedbig && !sharedcapindex) || shares_big {
+                shared_index_slots()
+            } else {
+                0
+            },
+            // A run of ordered ingest is the one writer's table, which the
+            // shared mode has none of.
+            direct_ingest: !shared,
             ..Default::default()
         };
         let opts = match advice {
@@ -7032,10 +12262,57 @@ impl Supdb {
             },
             None => opts,
         };
-        let db = supdb::Db::create(path, opts).map_err(|e| e.to_string())?;
+        // From here each field is set on its own, behind the flags that ask
+        // for it.
+        let mut opts = opts;
+        // The shapes a store under a cipher is priced against itself in:
+        // an ordered load through the log with no run, the shape before,
+        // and the compact form's controller on, the shape not shipped.
+        if cipher {
+            if let Some(on) = cipher_auto {
+                opts.zpages_under_cipher = on;
+            }
+            if cipher_land_model {
+                opts.zpages_land_cache_pct = 0;
+            }
+            if cipher_merge_apart {
+                opts.merge_read_ahead_cipher = 0;
+            }
+            if cipher_log {
+                opts.direct_ingest = false;
+            }
+        }
+        opts.encryption = encryption_of(
+            dir_key,
+            cipher,
+            cipher_cache,
+            CipherShape {
+                apart: cipher_apart,
+                half: cipher_half,
+                merge_stream: cipher_merge_stream,
+                drops_keep: cipher_drops_keep,
+            },
+        );
+        let db = if REOPEN.with(|r| r.get()) {
+            supdb::Db::open(path, opts)
+        } else {
+            supdb::Db::create(path, opts)
+        }
+        .map_err(|e| e.to_string())?;
         Ok(Supdb {
             db: Some(db),
             path: path.to_path_buf(),
+            dirkey: dir_key,
+            cipher,
+            cipher_auto,
+            cipher_cache,
+            cipher_log,
+            cipher_apart,
+            cipher_half,
+            cipher_land_model,
+            cipher_merge_apart,
+            cipher_merge_stream,
+            cipher_drops_keep,
             partition,
             drain,
             advice,
@@ -7064,7 +12341,9 @@ impl Supdb {
             refvals,
             rowatclose,
             lendbursts,
-            nopace,
+            paced,
+            pacelends,
+            heldfiles,
             inlineall,
             lazysettle,
             walsync,
@@ -7082,18 +12361,55 @@ impl Supdb {
             noheadwillneed,
             nomergechain,
             mergeuncapped,
-            mergepar2,
+            mergeone,
             sealfloorooc,
             nofitshort,
             walkeep,
             zahead1,
             zsamplegap,
             zinstallwaits,
+            zrecodeauto,
+            zreparse,
+            zaheadscans,
+            nozfinish,
+            bgidle,
+            mergeahead,
             boundarytop,
             nodirwillneed,
             noboundsheadwillneed,
-            aheadooc,
-            chainwrites,
+            aheadincore,
+            aheadcold,
+            aheadeager,
+            aheadfirst,
+            rebasedrops,
+            settleshedunbound,
+            settleformnear,
+            settlegallop,
+            settlepatchwhole,
+            settleloads,
+            settlesortstwice,
+            settlestaged,
+            settlenoconvert,
+            settleconvertquiet,
+            settlevaluenear,
+            settletablenear,
+            headslook,
+            headsmapped,
+            zpointwhole,
+            znopointkeys,
+            znopointfilter,
+            zfilterahead,
+            zhotfast,
+            zscanputs,
+            zwalkwhole,
+            zbulkmemo,
+            zbulknoahead,
+            zbulkpart,
+            zbulkaheadwithin,
+            zbulksearch,
+            zflatshort,
+            zhotstarts,
+            nochainwrites,
             noland,
             landnearscans,
             noidleplan,
@@ -7124,8 +12440,51 @@ impl Supdb {
             deferbursts,
             passyield,
             cachenoauto,
+            cacheeighth,
+            settlelazyraw,
+            mergesync1m,
+            zbacknow,
+            norewarm,
+            rewarmtrim,
+            rewarmraw,
+            rewarmrawscans,
+            rewarmrawmaps,
+            zrewarmturn,
+            snapunfolded,
+            snaplean,
+            headscopies,
+            snapkept,
+            zbuycross,
+            copiesfit,
+            chainuncovered,
+            drainreadable,
+            syncbeside,
+            directlean,
+            closereadable,
+            bloompieces,
+            landfresh,
+            runspare,
+            formsoffbuilt,
+            formson,
+            formsoffkept,
+            snapdrops,
+            mergedropscovered,
+            sameblocksrecords,
+            settleroomstill,
+            settlespan,
+            nopacesyncs,
+            pacesyncsraw,
+            pacesyncs5,
+            oocz,
+            fillposted,
+            walappend,
+            walprefill,
+            walaheadflat,
+            walaheadbeside,
+            zsettleloose,
             norecycle,
             heapblocks,
+            nopool,
             keysarena,
             noalert,
             ordlog,
@@ -7164,6 +12523,64 @@ impl Supdb {
             convertcap,
             shortpass,
             noyield,
+            fillholds,
+            fencekeys,
+            zsamplefills,
+            znohotraw,
+            zbusyevery,
+            zhotline,
+            zhotaskidle,
+            zhotgrowth5,
+            zhotfillquiet,
+            scanrawahead,
+            noscanrawahead,
+            scanrawpaced,
+            zseekseed,
+            zrecorddefault,
+            zhotcoldback,
+            sweepwalks,
+            copyprefetchwhole,
+            zhotskewroom,
+            zhotskewroomhyst,
+            zrewarmwait,
+            zrewarmbeside,
+            aheadflat,
+            zrewarminstall,
+            zhotresident,
+            settlegated,
+            readhashes,
+            readnoahead,
+            formahead,
+            sparsespan,
+            runsheld,
+            copyspan,
+            identityblob,
+            copythree,
+            headsgate,
+            frozencount,
+            settlesearch,
+            settlesources,
+            scanlevers,
+            densefrom,
+            convert16,
+            widefull,
+            lonetombs,
+            widewalks,
+            widecopyfixed,
+            pacesyncsbatch,
+            pacesyncsthresholds,
+            probestwice,
+            pointexts,
+            pointsources,
+            layersasone,
+            settlebuildsfiled,
+            zwalkowns,
+            zviewperopen,
+            znogroupahead,
+            norunbuilds,
+            blockcursors,
+            leancopyprefetch,
+            pacedprefetch,
             postedyield,
             behindyield,
             bg,
@@ -7201,6 +12618,10 @@ impl Supdb {
             zhotfirst,
             zdropraw,
             zparse,
+            zparsestart,
+            zgreedy,
+            znoflat,
+            znohotfill,
             zflexdec,
             zdropattach,
             zlandpct,
@@ -7222,15 +12643,79 @@ impl Supdb {
             zstartcache,
             zperrun,
             zmemo_mib,
+            zstride,
+            zstride_first,
+            zstride_room,
+            zstride_convert,
+            zaskdropped,
+            zhotbeside,
+            zdriveend,
+            zcrossraw,
+            zdropagain,
+            zconvdrop,
+            zsparse,
+            zsparsewaits,
+            zcursorsteps,
+            boundsheads,
+            landboundsread,
+            mergepar,
+            mergequiet,
+            mergequietany,
+            zstridestep,
+            jobsmapped,
+            jobsshort,
+            jobsheap,
+            onefile,
+            jobspooled,
+            zmemoslab,
+            held,
+            holdcap,
+            holdmarch,
+            noframes,
+            norecordahead,
+            indexzeropage,
+            livefirst,
+            memfnv,
+            inplace,
+            placedpieces,
+            upkeepbatch,
+            shared,
+            sharednorecycle,
+            sharedbig,
+            sharednoahead,
+            sharedcapindex,
+            sharednorecords,
+            sharednoinplace,
+            sharednolean,
+            sharednohuge,
+            sharedeagerlen,
+            sharednowords,
+            sharednolone,
+            sharednofall,
+            sharedfallalways,
+            sharedrmwprobes,
+            noshare,
+            nopopulate,
+            ownhandle,
+            own: None,
             ord_threads: Default::default(),
         })
     }
 }
 
+/// The longest value `consume` copies into its fixed buffer; a longer one
+/// goes through the thread's vector.
+const SINK_FIXED: usize = 256;
+const _: () = assert!(crate::run::VALUE_SIZE <= SINK_FIXED);
+
 thread_local! {
-    /// Where a read puts the value it consumes: one per thread, reused
-    /// across calls, so a threaded pass copies into buffers no other
-    /// thread writes and no call allocates once the first has grown it.
+    /// Where a read puts the value it consumes: one per thread, so a
+    /// threaded pass copies into buffers no other thread writes, and a
+    /// fixed array, with nothing to grow, to borrow or to drop.
+    static SINK_BUF: std::cell::UnsafeCell<[u8; SINK_FIXED]> =
+        const { std::cell::UnsafeCell::new([0u8; SINK_FIXED]) };
+    /// The same for a value longer than `SINK_FIXED`: reused across calls,
+    /// so no call allocates once the first has grown it.
     static SINK: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -7248,15 +12733,73 @@ thread_local! {
 /// point read that consumed the value at a hundred bytes read 1.6x of
 /// LMDB where the row's read said 2x. The copy is the same bytes on every
 /// arm, so what it adds to one arm and not another is where they lay.
+///
+/// A value of the suite's size (`run::VALUE_SIZE`) is copied at that
+/// size, a constant the compiler lays out as a few moves, into a fixed
+/// array: the copy and nothing around it. It went into a `Vec` behind a
+/// `RefCell` before, a borrow flag, the vector's length and capacity and
+/// a call into libc's copy with a run-time length on every value, 25
+/// instructions of a point read's 539, which FASTER's arm, copying a
+/// constant hundred bytes into an array of its own, never paid
+/// (`bench/CLAUDE.md`).
 #[inline]
 fn consume(v: &[u8]) -> usize {
-    SINK.with(|s| {
-        let mut s = s.borrow_mut();
-        s.clear();
-        s.extend_from_slice(v);
-        std::hint::black_box(s.as_slice());
-    });
+    const N: usize = crate::run::VALUE_SIZE;
+    if v.len() == N {
+        SINK_BUF.with(|s| {
+            let p = s.get().cast::<u8>();
+            // SAFETY: the buffer is this thread's, `N` bytes of it are in
+            // bounds by the assertion beside `SINK_FIXED`, and no borrow
+            // of it outlives a call of this module; `v` is a slice an
+            // engine lent, never this buffer, so the two cannot overlap.
+            unsafe {
+                std::ptr::copy_nonoverlapping(v.as_ptr(), p, N);
+                std::hint::black_box(std::slice::from_raw_parts(p, N));
+            }
+        });
+    } else {
+        consume_any(v);
+    }
     v.len()
+}
+
+/// `consume` for a value that is not the suite's size: at its own length
+/// into the fixed buffer where it fits, and into the thread's vector past
+/// that. Apart from the suite's case, so that one stays a branch and a few
+/// moves where it is inlined.
+#[inline(never)]
+fn consume_any(v: &[u8]) {
+    if v.len() <= SINK_FIXED {
+        SINK_BUF.with(|s| {
+            let p = s.get().cast::<u8>();
+            // SAFETY: as in `consume`, with `v.len()` bytes in bounds by
+            // the test above.
+            unsafe {
+                std::ptr::copy_nonoverlapping(v.as_ptr(), p, v.len());
+                std::hint::black_box(std::slice::from_raw_parts(p, v.len()));
+            }
+        });
+    } else {
+        SINK.with(|s| {
+            let mut s = s.borrow_mut();
+            s.clear();
+            s.extend_from_slice(v);
+            std::hint::black_box(s.as_slice());
+        });
+    }
+}
+
+/// A test's: whether this thread's buffer holds `v`, as the `consume` of
+/// it leaves it.
+#[cfg(test)]
+fn sink_holds(v: &[u8]) -> bool {
+    if v.len() <= SINK_FIXED {
+        // SAFETY: read on the thread that owns the buffer, with no call
+        // of `consume` in flight.
+        SINK_BUF.with(|s| unsafe { (&(*s.get()))[..v.len()] == *v })
+    } else {
+        SINK.with(|s| s.borrow().as_slice() == v)
+    }
 }
 
 /// One read, whichever handle answers it: the writer's own in `Engine`,
@@ -7284,6 +12827,115 @@ impl ThreadReader for supdb::Reader {
     }
 }
 
+/// A thread handle's own counts of how its point reads were answered
+/// (`Reader::point_lean_reads`, `point_placed_reads`).
+fn handle_counters(r: &supdb::Reader) -> Vec<(&'static str, u64)> {
+    let (lone, layers) = r.point_lean_reads();
+    vec![
+        ("lone", lone),
+        ("layers", layers),
+        ("placed", r.point_placed_reads()),
+    ]
+}
+
+/// A writer thread's supdb: a `Reader` of its own for the reads, and the
+/// store's one writer, shared with the other threads, for the batches.
+struct SupdbWriter<'a> {
+    db: std::sync::Arc<std::sync::Mutex<&'a mut supdb::Db>>,
+    r: supdb::Reader,
+}
+
+impl ThreadWriter for SupdbWriter<'_> {
+    fn get(&mut self, key: &[u8]) -> Res<usize> {
+        supdb_get(&self.r, key)
+    }
+    fn counters(&self) -> Vec<(&'static str, u64)> {
+        handle_counters(&self.r)
+    }
+    fn update_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| "a writer thread panicked holding the store".to_string())?;
+        db.put_batch(items);
+        db.commit().map_err(|e| e.to_string())
+    }
+}
+
+/// A writer thread's supdb under the shared live table
+/// (`Options::shared_writers`): its `Reader` reads and writes, and the
+/// store's one writer, behind a mutex, is taken only to freeze a table the
+/// handle found full -- the commit that freezes it, after which the write
+/// goes to the fresh table. A batch is its puts: what one put of it
+/// writes, every handle's next read sees, as a commit of the one writer's
+/// shows.
+struct SupdbSharedWriter<'a> {
+    db: std::sync::Arc<std::sync::Mutex<&'a mut supdb::Db>>,
+    r: supdb::Reader,
+    /// The tables this thread found full and froze (`freeze`).
+    freezes: std::cell::Cell<u64>,
+    /// The time those commits took, in microseconds.
+    freeze_us: std::cell::Cell<u64>,
+}
+
+impl ThreadWriter for SupdbSharedWriter<'_> {
+    fn get(&mut self, key: &[u8]) -> Res<usize> {
+        supdb_get(&self.r, key)
+    }
+    fn counters(&self) -> Vec<(&'static str, u64)> {
+        let mut c = handle_counters(&self.r);
+        c.push(("lean", self.r.shared_lean_ops()));
+        c.push(("rmw_below", self.r.shared_rmw_below()));
+        c.push(("fall_asks", self.r.shared_fall_asks()));
+        c.push(("freezes", self.freezes.get()));
+        c.push(("freeze_us", self.freeze_us.get()));
+        c
+    }
+    fn update_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
+        for (k, v) in items {
+            while !self.r.put(k, v).map_err(|e| e.to_string())? {
+                self.freeze()?;
+            }
+        }
+        Ok(())
+    }
+    /// The handle's own read-modify-write (`Reader::rmw`): one probe of
+    /// the live table where it holds the key's whole read, as FASTER's
+    /// `Rmw` is one operation.
+    fn rmw(&mut self, key: &[u8], value: &[u8]) -> Option<Res<usize>> {
+        Some((|| loop {
+            // Counted afresh at each try: a try that read through the older
+            // sources before its put was refused reads them again.
+            let mut n = 0usize;
+            if self
+                .r
+                .rmw(key, value, |v| n += consume(v))
+                .map_err(|e| e.to_string())?
+            {
+                return Ok(n);
+            }
+            self.freeze()?;
+        })())
+    }
+}
+
+impl SupdbSharedWriter<'_> {
+    /// The commit that freezes the table this thread's write found full.
+    fn freeze(&self) -> Res<()> {
+        self.freezes.set(self.freezes.get() + 1);
+        let t = std::time::Instant::now();
+        let r = self
+            .db
+            .lock()
+            .map_err(|_| "a writer thread panicked holding the store".to_string())?
+            .commit()
+            .map_err(|e| e.to_string());
+        self.freeze_us
+            .set(self.freeze_us.get() + t.elapsed().as_micros() as u64);
+        r
+    }
+}
+
 impl ThreadReader for TallyReader {
     fn get(&mut self, key: &[u8]) -> Res<usize> {
         supdb_get(&self.r, key)
@@ -7295,10 +12947,199 @@ impl ThreadReader for TallyReader {
 
 impl Engine for Supdb {
     fn name(&self) -> &'static str {
+        // A store under a key is the default or the buffered arm with
+        // nothing else changed.
+        if self.dirkey {
+            return if self.durable {
+                "supdb-dirkey"
+            } else {
+                "supdb-ingestdirkey"
+            };
+        }
+        if self.cipher {
+            let zstride = self.zstride == Some(supdb::ZStride::Forced);
+            return match self.durable {
+                true if self.onefile && self.cipher_auto == Some(true) => "supdb-cipherautoonefile",
+                false if self.onefile && self.cipher_auto == Some(true) => {
+                    "supdb-ingestcipherautoonefile"
+                }
+                true if self.onefile => "supdb-cipheronefile",
+                true if self.zpages && zstride && self.cipher_apart => "supdb-cipherzstrideapart",
+                true if self.zpages && zstride && self.cipher_half => "supdb-cipherzstridehalf",
+                true if self.cipher_half => "supdb-cipherhalf",
+                true if self.zpages && zstride => "supdb-cipherzstride",
+                true if self.zpages => "supdb-cipherzpages",
+                true if self.cipher_log => "supdb-cipherlog",
+                false if self.cipher_log => "supdb-ingestcipherlog",
+                true if self.cipher_auto == Some(true) && self.cipher_land_model => {
+                    "supdb-cipherautolandmodel"
+                }
+                true if self.cipher_auto == Some(true) && self.cipher_merge_apart => {
+                    "supdb-cipherautomergeapart"
+                }
+                true if self.cipher_auto == Some(true) && self.cipher_merge_stream => {
+                    "supdb-cipherautomergestream"
+                }
+                true if self.cipher_auto == Some(true) && self.cipher_drops_keep => {
+                    "supdb-cipherautodropskeep"
+                }
+                true if self.cipher_auto == Some(true) && self.zrewarmbeside => {
+                    "supdb-cipherautorewarmbeside"
+                }
+                true if self.cipher_auto == Some(true) && self.aheadflat => {
+                    "supdb-cipherautoaheadflat"
+                }
+                true if self.cipher_auto == Some(true) => "supdb-cipherauto",
+                false if self.cipher_auto == Some(true) => "supdb-ingestcipherauto",
+                true if self.cipher_auto == Some(false) => "supdb-ciphernoauto",
+                false if self.cipher_auto == Some(false) => "supdb-ingestciphernoauto",
+                true if self.cipher_cache != 0 => "supdb-cipher64",
+                true => "supdb-cipher",
+                false => "supdb-ingestcipher",
+            };
+        }
         // The pinned shapes alone name an arm; a field that follows the
         // engine names nothing.
         let zdropraw = self.zdropraw == Some(true);
         let zlandpct = self.zlandpct.unwrap_or(0);
+        let zstride = self.zstride == Some(supdb::ZStride::Forced);
+        // The guarantee first: an arm that holds its log is no shape of
+        // `supdb-ingest`, whose name the fields below would give it.
+        if self.held {
+            if self.holdmarch {
+                return "supdb-heldmarch";
+            }
+            if self.settleconvertquiet {
+                return if self.partition {
+                    "supdb-heldpartsettleconvertquiet"
+                } else {
+                    "supdb-heldnfsettleconvertquiet"
+                };
+            }
+            if self.noframes
+                && (self.settleloads
+                    || self.settlesortstwice
+                    || self.settlestaged
+                    || self.settlenoconvert)
+            {
+                return match (
+                    self.settleloads,
+                    self.settlesortstwice,
+                    self.settlestaged,
+                    self.settlenoconvert,
+                ) {
+                    (true, false, false, false) => "supdb-heldsettleloads",
+                    (false, true, false, false) => "supdb-heldsettlesortstwice",
+                    (false, false, true, false) => "supdb-heldsettlestaged",
+                    (false, false, false, true) => "supdb-heldsettlenoconvert",
+                    _ => "supdb-heldsettlefat",
+                };
+            }
+            if self.noframes {
+                return if self.noshare {
+                    "supdb-heldnoshare"
+                } else if self.nopopulate {
+                    "supdb-heldnopopulate"
+                } else if self.heldfiles && self.pacelends {
+                    "supdb-heldpacelends"
+                } else if self.heldfiles && self.paced {
+                    "supdb-heldpaced"
+                } else if self.heldfiles {
+                    "supdb-heldfiles"
+                } else if self.ownhandle {
+                    "supdb-heldhandle"
+                } else if self.shared && self.sharednorecycle {
+                    "supdb-heldsharednorecycle"
+                } else if self.shared && self.sharedbig && self.sharednoahead {
+                    "supdb-heldsharedbignoahead"
+                } else if self.shared && self.sharedbig && self.sharedcapindex {
+                    "supdb-heldsharedbigcapindex"
+                } else if self.shared && self.sharedbig && self.sharednorecords {
+                    "supdb-heldsharedbignorecords"
+                } else if self.shared && self.sharedbig && self.sharednoinplace {
+                    "supdb-heldsharedbignoinplace"
+                } else if self.shared && self.sharedbig && self.sharednolean {
+                    "supdb-heldsharedbignolean"
+                } else if self.shared && self.sharedbig && self.asympin {
+                    "supdb-heldsharedbigasym"
+                } else if self.shared && self.sharedbig && self.sharednohuge {
+                    "supdb-heldsharedbignohuge"
+                } else if self.shared && self.sharedbig && self.sharedeagerlen {
+                    "supdb-heldsharedbigeagerlen"
+                } else if self.shared && self.sharedbig && self.sharednowords {
+                    "supdb-heldsharedbignowords"
+                } else if self.shared && self.sharedbig && self.sharednolone {
+                    "supdb-heldsharedbignolone"
+                } else if self.shared && self.sharedbig && self.sharednofall {
+                    "supdb-heldsharedbignofall"
+                } else if self.shared && self.sharedbig && self.sharedfallalways {
+                    "supdb-heldsharedbigfallalways"
+                } else if self.shared && self.sharedbig && self.sharedrmwprobes {
+                    "supdb-heldsharedbigrmwprobes"
+                } else if self.shared && self.sharedbig {
+                    "supdb-heldsharedbig"
+                } else if self.shared {
+                    "supdb-heldshared"
+                } else if self.inplace && self.placedpieces {
+                    "supdb-heldinplacepieces"
+                } else if self.inplace {
+                    "supdb-heldinplace"
+                } else if !self.block_cache && self.upkeep == Some(supdb::Upkeep::Inline) {
+                    "supdb-heldnfinline"
+                } else if !self.block_cache {
+                    "supdb-heldnfnocache"
+                } else if self.norecordahead {
+                    "supdb-heldnorecordahead"
+                } else if self.indexzeropage {
+                    "supdb-heldindexzeropage"
+                } else if self.livefirst {
+                    "supdb-heldlivefirst"
+                } else if self.memfnv {
+                    "supdb-heldmemfnv"
+                } else if self.upkeepbatch.is_some() {
+                    "supdb-heldbatch1"
+                } else if self.noalert {
+                    "supdb-heldnoalert"
+                } else if self.upkeep == Some(supdb::Upkeep::Inline) {
+                    "supdb-heldinline"
+                } else {
+                    "supdb-heldnoframes"
+                };
+            }
+            if self.partition {
+                return if self.frozencount {
+                    "supdb-heldpartfrozencount"
+                } else {
+                    "supdb-heldpart"
+                };
+            }
+            return match self.holdcap {
+                None => "supdb-held",
+                Some(c) if c <= 1 << 20 => "supdb-held1m",
+                Some(_) => "supdb-held8m",
+            };
+        }
+        if self.norecordahead {
+            return "supdb-norecordahead";
+        }
+        if self.indexzeropage {
+            return "supdb-indexzeropage";
+        }
+        if self.livefirst {
+            return "supdb-livefirst";
+        }
+        if self.memfnv {
+            return "supdb-memfnv";
+        }
+        // The probe's combinations first, which the single fields below
+        // would name by one of their parts.
+        if self.zpages_off && self.jobsmapped {
+            return if self.rewarmraw == Some(true) {
+                "supdb-nozjobsrewarm"
+            } else {
+                "supdb-nozjobs"
+            };
+        }
         // Before the budget branch, which would name the policy the cache
         // arm whatever else it carries.
         if self.budget > 0 && self.tofit && self.zpages_auto {
@@ -7308,7 +13149,7 @@ impl Engine for Supdb {
             if self.budget == 256 << 20 {
                 return "supdb-cache256tofitautozpages";
             }
-            return if self.settlebuilds {
+            return if self.settlebuilds == Some(true) {
                 "supdb-cache64tofitautozpagessettlebuilds"
             } else if self.zparse {
                 "supdb-cache64tofitautozpagesparse"
@@ -7382,6 +13223,25 @@ impl Engine for Supdb {
                 }
             };
         }
+        // The stride form's before every other forced shape, since each of
+        // them would also match a store that forces the stride form.
+        if self.budget == 64 << 20 && self.tofit && self.zpages && zstride {
+            return if zdropraw && self.zstride_first == Some(2_000_000) {
+                "supdb-cache64tofitzstridedrop2m"
+            } else if zdropraw && self.zstride_first == Some(3_000_000) {
+                "supdb-cache64tofitzstridedrop3m"
+            } else if zdropraw && self.zstride_first == Some(5_000_000) {
+                "supdb-cache64tofitzstridedrop5m"
+            } else if zdropraw && self.zstride_first == Some(7_000_000) {
+                "supdb-cache64tofitzstridedrop7m"
+            } else if zdropraw {
+                "supdb-cache64tofitzstridedrop"
+            } else if self.zpages_prefetch {
+                "supdb-cache64tofitzstrideprefetch"
+            } else {
+                "supdb-cache64tofitzstride"
+            };
+        }
         if self.budget == 64 << 20 && self.tofit && self.zpages {
             return if self.zstored {
                 "supdb-cache64tofitzpagesstored"
@@ -7391,9 +13251,9 @@ impl Engine for Supdb {
                 "supdb-cache64tofitzpagesrecodekeepdrop"
             } else if self.zrecode && zdropraw {
                 "supdb-cache64tofitzpagesrecodedrop"
-            } else if self.zhotfirst == 8 && zdropraw && self.settlebuilds {
+            } else if self.zhotfirst == 8 && zdropraw && self.settlebuilds == Some(true) {
                 "supdb-cache64tofitzpageshot8dropsettlebuilds"
-            } else if self.zhotfirst == 8 && zdropraw && self.settleevery {
+            } else if self.zhotfirst == 8 && zdropraw && self.settleevery == Some(true) {
                 "supdb-cache64tofitzpageshot8dropsettleevery"
             } else if self.zhotfirst == 8 && zdropraw {
                 "supdb-cache64tofitzpageshot8drop"
@@ -7493,6 +13353,239 @@ impl Engine for Supdb {
             } else {
                 "supdb-ingestnoyield"
             };
+        }
+        if self.fillholds {
+            return if self.partition {
+                "supdb-fillholds"
+            } else {
+                "supdb-ingestfillholds"
+            };
+        }
+        if self.notrim {
+            return "supdb-notrim";
+        }
+        if self.fencekeys {
+            return "supdb-fencekeys";
+        }
+        if self.zsamplefills {
+            return "supdb-zsamplefills";
+        }
+        if self.znohotraw {
+            return "supdb-znohotraw";
+        }
+        if self.zbusyevery {
+            return "supdb-zbusyevery";
+        }
+        if self.zhotline {
+            return "supdb-zhotline";
+        }
+        if self.zmemo_mib == 64 && !self.zpages_auto {
+            return "supdb-memo64";
+        }
+        if self.zhotaskidle {
+            return "supdb-zhotaskidle";
+        }
+        if self.zhotgrowth5 {
+            return "supdb-zhotgrowth5";
+        }
+        if self.zhotfillquiet {
+            return "supdb-zhotfillquiet";
+        }
+        if self.scanrawahead {
+            return "supdb-scanrawahead";
+        }
+        if self.noscanrawahead {
+            return "supdb-noscanrawahead";
+        }
+        if self.scanrawpaced {
+            return "supdb-scanrawpaced";
+        }
+        if self.zseekseed {
+            return "supdb-zseekseed";
+        }
+        if self.zrecorddefault {
+            return "supdb-zrecord";
+        }
+        if self.zhotcoldback {
+            return "supdb-zhotcoldback";
+        }
+        if self.sweepwalks {
+            return "supdb-sweepwalks";
+        }
+        if self.copyprefetchwhole {
+            return "supdb-copyprefetchwhole";
+        }
+        if self.zhotskewroom {
+            return "supdb-zhotskewroom";
+        }
+        if self.zhotskewroomhyst {
+            return "supdb-zhotskewroomhyst";
+        }
+        if self.zrewarmwait {
+            return "supdb-zrewarmwait";
+        }
+        if self.zrewarminstall {
+            return "supdb-zrewarminstall";
+        }
+        if self.zhotresident {
+            return "supdb-zhotresident";
+        }
+        if self.zrewarmbeside {
+            return "supdb-zrewarmbeside";
+        }
+        if self.zcursorsteps == Some(true) {
+            return "supdb-zcursorsteps";
+        }
+        match (
+            self.boundsheads == Some(false),
+            self.landboundsread == Some(false),
+        ) {
+            (true, true) => return "supdb-boundsold",
+            (true, false) => return "supdb-boundsbyrecord",
+            (false, true) => return "supdb-landboundsalways",
+            (false, false) => {}
+        }
+        if self.mergepar == Some(3) {
+            return "supdb-merge3";
+        }
+        if self.mergequiet == Some(0) {
+            return "supdb-quiet0";
+        }
+        if self.mergequietany == Some(true) {
+            return "supdb-quietany";
+        }
+        if self.zsparse == Some(true) {
+            return match (
+                self.zsparsewaits == Some(false),
+                self.zstridestep == Some(true),
+            ) {
+                (true, true) => "supdb-zsparsebuildstep",
+                (true, false) => "supdb-zsparsebuild",
+                (false, _) => "supdb-zsparse",
+            };
+        }
+        if self.zconvdrop == Some(true) {
+            return if self.zdropagain == Some(true) {
+                "supdb-zstridealldropagaincdrop"
+            } else {
+                "supdb-zstrideallcdrop"
+            };
+        }
+        if self.zmemoslab && self.jobsmapped {
+            return if self.zstride == Some(supdb::ZStride::Forced) {
+                "supdb-zstrideallslabjobs"
+            } else {
+                "supdb-zslabjobs"
+            };
+        }
+        if self.zmemoslab {
+            return if self.zstride == Some(supdb::ZStride::Forced) {
+                "supdb-zstrideallslab"
+            } else {
+                "supdb-zmemoslab"
+            };
+        }
+        if self.jobsheap {
+            return "supdb-jobsheap";
+        }
+        if self.onefile {
+            return if self.partition {
+                "supdb-onefile"
+            } else {
+                "supdb-ingestonefile"
+            };
+        }
+        if self.jobsshort {
+            return "supdb-jobsshort";
+        }
+        if self.jobspooled {
+            return if self.zbuycross == Some(true) {
+                "supdb-jobspooledbuycross"
+            } else {
+                "supdb-jobspooled"
+            };
+        }
+        if self.jobsmapped
+            && self.zbuycross == Some(true)
+            && self.zstride != Some(supdb::ZStride::Forced)
+        {
+            return "supdb-jobsmappedbuycross";
+        }
+        if self.jobsmapped {
+            return if self.zstride == Some(supdb::ZStride::Forced) {
+                "supdb-zstridealldropagainjobs"
+            } else {
+                "supdb-jobsmapped"
+            };
+        }
+        if self.zdropagain == Some(true) {
+            return if self.zstride == Some(supdb::ZStride::Forced) {
+                "supdb-zstridealldropagain"
+            } else {
+                "supdb-zdropagain"
+            };
+        }
+        // The engine before the stride form's default and the arms priced
+        // over it, each pinning what it names (`Policy::zblock`).
+        let on = |o: Option<bool>| o == Some(true);
+        if self.zstride == Some(supdb::ZStride::Off) && !self.zpages {
+            match (on(self.zaskdropped), on(self.zdriveend), on(self.zcrossraw)) {
+                (true, true, true) => return "supdb-zloadend",
+                (true, false, false) => return "supdb-zaskdropped",
+                (false, true, false) => return "supdb-zdriveend",
+                (false, false, true) => return "supdb-zcrossraw",
+                (false, false, false) => return "supdb-zblock",
+                // The engine with one of the three it ships taken back.
+                (false, true, true) => return "supdb-znoaskdropped",
+                (true, false, true) => return "supdb-znodriveend",
+                (true, true, false) => return "supdb-znocrossraw",
+            }
+        }
+        // The stride form under the controller: the forced shapes that also
+        // ask for it are named above and below by what they force.
+        if self.zstride == Some(supdb::ZStride::Chosen) && on(self.zstride_convert) && !self.zpages
+        {
+            return "supdb-zstrideconv";
+        }
+        if zstride && !self.zpages && self.zstride_first.is_none() {
+            return match (on(self.zstride_room), on(self.zstride_convert)) {
+                (true, true)
+                    if on(self.zaskdropped)
+                        && on(self.zhotbeside)
+                        && on(self.zdriveend)
+                        && on(self.zcrossraw) =>
+                {
+                    "supdb-zstrideall"
+                }
+                (true, true) if on(self.zaskdropped) && on(self.zhotbeside) => {
+                    "supdb-zstrideroomconvaskhot"
+                }
+                (true, true) if on(self.zaskdropped) => "supdb-zstrideroomconvask",
+                (true, true) => "supdb-zstrideroomconv",
+                (true, false) => "supdb-zstrideroom",
+                (false, _) => "supdb-zstride",
+            };
+        }
+        if self.zwalkowns {
+            return "supdb-zwalkowns";
+        }
+        if self.zviewperopen {
+            return "supdb-zviewperopen";
+        }
+        if self.znogroupahead {
+            return "supdb-znogroupahead";
+        }
+        if self.norunbuilds {
+            return "supdb-norunbuilds";
+        }
+        if self.blockcursors {
+            return "supdb-blockcursors";
+        }
+        if self.leancopyprefetch {
+            return "supdb-leancopyprefetch";
+        }
+        if self.pacedprefetch {
+            return "supdb-pacedprefetch";
         }
         if self.postedyield {
             return if self.partition {
@@ -7705,8 +13798,11 @@ impl Engine for Supdb {
                 "supdb-ingestlendbursts"
             };
         }
-        if self.nopace {
-            return "supdb-ingestnopace";
+        if self.pacelends {
+            return "supdb-ingestpacelends";
+        }
+        if self.paced {
+            return "supdb-ingestpaced";
         }
         if self.inlineall {
             return if self.partition {
@@ -7722,11 +13818,184 @@ impl Engine for Supdb {
                 "supdb-ingestlazysettle"
             };
         }
-        if self.settlebuilds {
+        if self.settlebuilds == Some(false) {
             return if self.partition {
-                "supdb-settlebuilds"
+                "supdb-settlelate"
             } else {
-                "supdb-ingestsettlebuilds"
+                "supdb-ingestsettlelate"
+            };
+        }
+        if self.settlegated {
+            return if self.partition {
+                "supdb-settlegated"
+            } else {
+                "supdb-ingestsettlegated"
+            };
+        }
+        if self.readhashes {
+            return if self.partition {
+                "supdb-readhashes"
+            } else {
+                "supdb-ingestreadhashes"
+            };
+        }
+        if self.readnoahead {
+            return if self.partition {
+                "supdb-readnoahead"
+            } else {
+                "supdb-ingestreadnoahead"
+            };
+        }
+        if self.widefull {
+            return if self.partition {
+                "supdb-widefull"
+            } else {
+                "supdb-ingestwidefull"
+            };
+        }
+        if self.pacesyncsbatch {
+            return "supdb-pacesyncsbatch";
+        }
+        if self.pacesyncsthresholds {
+            return "supdb-pacesyncsthresholds";
+        }
+        if self.probestwice {
+            return if self.partition {
+                "supdb-probestwice"
+            } else {
+                "supdb-ingestprobestwice"
+            };
+        }
+        if self.pointexts {
+            return if self.partition {
+                "supdb-pointexts"
+            } else {
+                "supdb-ingestpointexts"
+            };
+        }
+        if self.pointsources {
+            return if self.partition {
+                "supdb-pointsources"
+            } else {
+                "supdb-ingestpointsources"
+            };
+        }
+        if self.layersasone {
+            return if self.partition {
+                "supdb-layersasone"
+            } else {
+                "supdb-ingestlayersasone"
+            };
+        }
+        if self.widewalks {
+            return if self.partition {
+                "supdb-widewalks"
+            } else {
+                "supdb-ingestwidewalks"
+            };
+        }
+        if self.widecopyfixed {
+            return if self.partition {
+                "supdb-widecopyfixed"
+            } else {
+                "supdb-ingestwidecopyfixed"
+            };
+        }
+        if self.lonetombs {
+            return if self.partition {
+                "supdb-lonetombs"
+            } else {
+                "supdb-ingestlonetombs"
+            };
+        }
+        if self.convert16 {
+            return if self.partition {
+                "supdb-convert16"
+            } else {
+                "supdb-ingestconvert16"
+            };
+        }
+        if self.densefrom > 0 {
+            return if self.partition {
+                "supdb-densefrom"
+            } else {
+                "supdb-ingestdensefrom"
+            };
+        }
+        if self.scanlevers {
+            return if self.partition {
+                "supdb-scanlevers"
+            } else {
+                "supdb-ingestscanlevers"
+            };
+        }
+        if self.formahead {
+            return if self.partition {
+                "supdb-formahead"
+            } else {
+                "supdb-ingestformahead"
+            };
+        }
+        if self.sparsespan {
+            return if self.partition {
+                "supdb-sparsespan"
+            } else {
+                "supdb-ingestsparsespan"
+            };
+        }
+        if self.runsheld {
+            return if self.partition {
+                "supdb-runsheld"
+            } else {
+                "supdb-ingestrunsheld"
+            };
+        }
+        if self.copyspan {
+            return if self.partition {
+                "supdb-copyspan"
+            } else {
+                "supdb-ingestcopyspan"
+            };
+        }
+        if self.headsgate {
+            return "supdb-headsgate";
+        }
+        if self.frozencount {
+            return "supdb-frozencount";
+        }
+        if self.copythree {
+            return if self.partition {
+                "supdb-copythree"
+            } else {
+                "supdb-ingestcopythree"
+            };
+        }
+        if self.identityblob {
+            return if self.partition {
+                "supdb-identityblob"
+            } else {
+                "supdb-ingestidentityblob"
+            };
+        }
+        if self.settlesearch {
+            return if self.partition {
+                "supdb-settlesearch"
+            } else {
+                "supdb-ingestsettlesearch"
+            };
+        }
+        if self.settlesources {
+            return if self.partition {
+                "supdb-settlesources"
+            } else {
+                "supdb-ingestsettlesources"
+            };
+        }
+        if self.settlebuildsfiled {
+            return if self.partition {
+                "supdb-settlebuildsfiled"
+            } else {
+                "supdb-ingestsettlebuildsfiled"
             };
         }
         if self.walsync {
@@ -7846,6 +14115,39 @@ impl Engine for Supdb {
         if self.zinstallwaits {
             return "supdb-zinstallwaits";
         }
+        if self.zrecodeauto {
+            return "supdb-zrecodeauto";
+        }
+        if self.zreparse {
+            return "supdb-zreparse";
+        }
+        if self.zaheadscans {
+            return "supdb-zaheadscans";
+        }
+        if self.nozfinish {
+            return "supdb-nozfinish";
+        }
+        if self.bgidle {
+            return "supdb-bgidle";
+        }
+        if self.mergeahead {
+            return "supdb-mergeahead";
+        }
+        if self.zparse && self.budget == 0 {
+            return "supdb-zparse";
+        }
+        if self.zparsestart {
+            return "supdb-zparsestart";
+        }
+        if self.zgreedy {
+            return "supdb-zgreedy";
+        }
+        if self.znoflat {
+            return "supdb-znoflat";
+        }
+        if self.znohotfill {
+            return "supdb-znohotfill";
+        }
         if self.zsamplegap {
             return "supdb-zsamplegap";
         }
@@ -7859,13 +14161,13 @@ impl Engine for Supdb {
         if self.zcacheraw && !self.zpages_auto && !self.tofit && self.budget == 0 {
             return "supdb-cacheraw";
         }
-        if self.mergepar2 {
+        if self.mergeone {
             return if self.zpages_off {
-                "supdb-nozpagesmergepar2"
+                "supdb-nozpagesmergeone"
             } else if self.partition {
-                "supdb-mergepar2"
+                "supdb-mergeone"
             } else {
-                "supdb-ingestmergepar2"
+                "supdb-ingestmergeone"
             };
         }
         if self.boundarytop {
@@ -7889,18 +14191,163 @@ impl Engine for Supdb {
                 "supdb-ingestnoboundsheadwillneed"
             };
         }
-        if self.aheadooc {
+        if self.aheadincore {
             return if self.partition {
-                "supdb-aheadooc"
+                "supdb-aheadincore"
             } else {
-                "supdb-ingestaheadooc"
+                "supdb-ingestaheadincore"
             };
         }
-        if self.chainwrites {
+        if self.aheadcold {
+            return "supdb-aheadcold";
+        }
+        if self.aheadeager {
+            return "supdb-aheadeager";
+        }
+        if self.aheadfirst {
+            return "supdb-aheadfirst";
+        }
+        if self.rebasedrops && self.settleshedunbound {
+            return "supdb-rebasedropsshed";
+        }
+        if self.rebasedrops {
+            return "supdb-rebasedrops";
+        }
+        if self.settleshedunbound {
+            return "supdb-settleshedunbound";
+        }
+        if self.settleconvertquiet {
             return if self.partition {
-                "supdb-chainwrites"
+                "supdb-settleconvertquiet"
             } else {
-                "supdb-ingestchainwrites"
+                "supdb-ingestsettleconvertquiet"
+            };
+        }
+        if self.settleloads || self.settlesortstwice || self.settlestaged || self.settlenoconvert {
+            return match (
+                self.partition,
+                self.settleloads,
+                self.settlesortstwice,
+                self.settlestaged,
+                self.settlenoconvert,
+            ) {
+                (true, true, false, false, false) => "supdb-settleloads",
+                (true, false, true, false, false) => "supdb-settlesortstwice",
+                (true, false, false, true, false) => "supdb-settlepatchstaged",
+                (true, false, false, false, true) => "supdb-settlenoconvert",
+                (true, ..) => "supdb-settlefat",
+                (false, true, false, false, false) => "supdb-ingestsettleloads",
+                (false, false, true, false, false) => "supdb-ingestsettlesortstwice",
+                (false, false, false, true, false) => "supdb-ingestsettlestaged",
+                (false, false, false, false, true) => "supdb-ingestsettlenoconvert",
+                (false, ..) => "supdb-ingestsettlefat",
+            };
+        }
+        if self.settleformnear
+            && self.settlegallop
+            && self.settlepatchwhole
+            && self.settlevaluenear
+            && self.settletablenear
+        {
+            return "supdb-settlenoahead";
+        }
+        if self.settleformnear {
+            return "supdb-settleformnear";
+        }
+        if self.settlegallop {
+            return "supdb-settlegallop";
+        }
+        if self.settlepatchwhole {
+            return "supdb-settlepatchwhole";
+        }
+        if self.settlevaluenear {
+            return "supdb-settlevaluenear";
+        }
+        if self.settletablenear {
+            return "supdb-settletablenear";
+        }
+        if self.headslook {
+            return "supdb-headslook";
+        }
+        if self.headsmapped {
+            return "supdb-headsmapped";
+        }
+        if self.zpages && !self.block_cache && self.znopointkeys {
+            return "supdb-nocachezpagesnopointkeys";
+        }
+        if self.zpages && !self.block_cache && self.znopointfilter {
+            return "supdb-nocachezpagesnofilter";
+        }
+        if self.zpages && !self.block_cache && self.zfilterahead {
+            return "supdb-nocachezpagesfilterahead";
+        }
+        if self.znopointfilter {
+            return "supdb-znofilter";
+        }
+        if self.zfilterahead {
+            return "supdb-zfilterahead";
+        }
+        if self.zhotfast {
+            return "supdb-zhotfast";
+        }
+        if self.zpointwhole && self.znopointkeys && self.zscanputs {
+            return "supdb-zmemoplain";
+        }
+        if self.zpointwhole && self.znopointkeys {
+            return "supdb-zpointplain";
+        }
+        if self.zpointwhole {
+            return "supdb-zpointwhole";
+        }
+        if self.znopointkeys {
+            return "supdb-znopointkeys";
+        }
+        if self.zscanputs {
+            return "supdb-zscanputs";
+        }
+        if self.zpromote > 0 && !self.partition && !self.zpages_auto {
+            return "supdb-ingestpromote";
+        }
+        if self.zpromote > 0 && !self.zpages_auto {
+            return if self.zstartcache {
+                "supdb-zpromotestarts"
+            } else {
+                "supdb-zpromote"
+            };
+        }
+        if self.zwalkwhole {
+            return "supdb-zwalkwhole";
+        }
+        if self.zbulkmemo {
+            return "supdb-zbulkmemo";
+        }
+        if self.zbulknoahead {
+            return "supdb-zbulknoahead";
+        }
+        if self.zbulkpart {
+            return "supdb-zbulkpart";
+        }
+        if self.zbulkaheadwithin {
+            return "supdb-zbulkaheadwithin";
+        }
+        if self.zbulksearch {
+            return "supdb-zbulksearch";
+        }
+        if self.zflatshort {
+            return "supdb-zflatshort";
+        }
+        if let Some(n) = self.zhotstarts {
+            return match n {
+                0 => "supdb-nohotstarts",
+                2 => "supdb-zhotstarts2",
+                _ => "supdb-zhotstarts3",
+            };
+        }
+        if self.nochainwrites {
+            return if self.partition {
+                "supdb-nochainwrites"
+            } else {
+                "supdb-ingestnochainwrites"
             };
         }
         if self.noland {
@@ -8065,6 +14512,184 @@ impl Engine for Supdb {
         if self.cachenoauto {
             return "supdb-cachenoauto";
         }
+        if self.cacheeighth {
+            return "supdb-cacheeighth";
+        }
+        if self.settlelazyraw {
+            return "supdb-settlelazyraw";
+        }
+        if self.mergesync1m {
+            return "supdb-mergesync1m";
+        }
+        if self.zbacknow {
+            return "supdb-zbacknow";
+        }
+        if self.norewarm {
+            return "supdb-norewarm";
+        }
+        if self.rewarmtrim {
+            return "supdb-rewarmtrim";
+        }
+        if self.rewarmrawscans == Some(true) {
+            return "supdb-zrewarmrawscans";
+        }
+        if self.rewarmrawmaps == Some(false) {
+            return "supdb-rewarmrawnomap";
+        }
+        if self.zrewarmturn == Some(true) {
+            return "supdb-zrewarmturn";
+        }
+        if self.zrewarmturn == Some(false) {
+            return "supdb-zrewarmtick";
+        }
+        if self.snaplean == Some(false) && self.snapunfolded == Some(false) {
+            return "supdb-snapold";
+        }
+        if self.snapunfolded == Some(false) {
+            return "supdb-snapfolded";
+        }
+        if self.snaplean == Some(false) {
+            return "supdb-snapfat";
+        }
+        if self.headscopies == Some(false) {
+            return "supdb-headsmodel";
+        }
+        if self.snapkept == Some(true) {
+            return "supdb-snapkept";
+        }
+        if self.zbuycross == Some(true) {
+            return "supdb-zbuycross";
+        }
+        if self.zbuycross == Some(false) {
+            return "supdb-nobuycross";
+        }
+        if self.drainreadable == Some(true) {
+            return "supdb-drainreadable";
+        }
+        if self.drainreadable == Some(false) {
+            return "supdb-drainstrict";
+        }
+        if self.syncbeside == Some(true) {
+            return if self.partition {
+                "supdb-syncbeside"
+            } else {
+                "supdb-ingestsyncbeside"
+            };
+        }
+        if self.syncbeside == Some(false) {
+            return if self.partition {
+                "supdb-syncafter"
+            } else {
+                "supdb-ingestsyncafter"
+            };
+        }
+        if self.directlean == Some(false) {
+            return if self.partition {
+                "supdb-directfull"
+            } else {
+                "supdb-ingestdirectfull"
+            };
+        }
+        if self.closereadable == Some(false) {
+            return if self.partition {
+                "supdb-closeseal"
+            } else {
+                "supdb-ingestcloseseal"
+            };
+        }
+        if self.bloompieces == Some(false) {
+            return if self.partition {
+                "supdb-bloomalways"
+            } else {
+                "supdb-ingestbloomalways"
+            };
+        }
+        if self.landfresh == Some(false) {
+            return if self.partition {
+                "supdb-landfresh"
+            } else {
+                "supdb-ingestlandfresh"
+            };
+        }
+        if self.runspare == Some(false) {
+            return if self.partition {
+                "supdb-runcreate"
+            } else {
+                "supdb-ingestruncreate"
+            };
+        }
+        match (
+            self.copiesfit == Some(false),
+            self.chainuncovered == Some(false),
+        ) {
+            (true, true) => return "supdb-nocopiesfitchain",
+            (true, false) => return "supdb-nocopiesfit",
+            (false, true) => return "supdb-chaincovered",
+            (false, false) => {}
+        }
+        if self.formsoffbuilt == Some(true) {
+            return "supdb-formsoffbuilt";
+        }
+        if self.rewarmraw == Some(false) {
+            return "supdb-norewarmraw";
+        }
+        if self.formson {
+            return "supdb-formson";
+        }
+        if self.formsoffkept {
+            return "supdb-formsoffkept";
+        }
+        if self.snapdrops {
+            return "supdb-snapdrops";
+        }
+        if self.mergedropscovered && self.sameblocksrecords {
+            return "supdb-mergedropsrecords";
+        }
+        if self.mergedropscovered {
+            return "supdb-mergedropscovered";
+        }
+        if self.sameblocksrecords {
+            return "supdb-sameblocksrecords";
+        }
+        if self.settleroomstill {
+            return "supdb-settleroomstill";
+        }
+        if self.zgroup == Some(1024) && !(self.zpages && !self.block_cache) {
+            return "supdb-zgroup1k";
+        }
+        if self.settlespan {
+            return "supdb-settlespan";
+        }
+        if self.nopacesyncs {
+            return "supdb-nopacesyncs";
+        }
+        if self.pacesyncsraw {
+            return "supdb-pacesyncsraw";
+        }
+        if self.pacesyncs5 {
+            return "supdb-pacesyncs5";
+        }
+        if self.fillposted {
+            return "supdb-fillposted";
+        }
+        if self.walappend {
+            return "supdb-walappend";
+        }
+        if self.walprefill {
+            return "supdb-walprefill";
+        }
+        if self.walaheadbeside {
+            return "supdb-walaheadbeside";
+        }
+        if self.walaheadflat {
+            return "supdb-walaheadflat";
+        }
+        if self.zsettleloose {
+            return "supdb-zsettleloose";
+        }
+        if self.oocz {
+            return "supdb-oocz";
+        }
         if self.norecycle {
             return if self.partition {
                 "supdb-norecycle"
@@ -8077,6 +14702,13 @@ impl Engine for Supdb {
                 "supdb-heapblocks"
             } else {
                 "supdb-ingestheapblocks"
+            };
+        }
+        if self.nopool {
+            return if self.partition {
+                "supdb-nopool"
+            } else {
+                "supdb-ingestnopool"
             };
         }
         if self.keysarena {
@@ -8189,6 +14821,13 @@ impl Engine for Supdb {
                 "supdb-nocacheautozpages"
             };
         }
+        if self.zpages && zstride {
+            return if self.zpages_prefetch {
+                "supdb-nocachezstrideprefetch"
+            } else {
+                "supdb-nocachezstride"
+            };
+        }
         if self.zpages {
             return if self.zpages_nodrop {
                 "supdb-nocachezpagesnodrop"
@@ -8214,6 +14853,8 @@ impl Engine for Supdb {
                 "supdb-nocachezpagesrecordraw"
             } else if self.zgroup == Some(0) {
                 "supdb-nocachezpagesonegroup"
+            } else if self.zgroup == Some(1024) {
+                "supdb-nocachezpagesgroup1k"
             } else {
                 "supdb-nocachezpages"
             };
@@ -8243,7 +14884,9 @@ impl Engine for Supdb {
             // with reads that borrow it, so nothing observes a batch
             // half-applied. That is the axis LMDB held over every Supdb arm
             // and the residual every matched comparison carried.
-            transactions: true,
+            // But for the arm whose writes go a write at a time through a
+            // handle, each visible as it is made: FASTER's one level.
+            transactions: !self.ownhandle,
             // Equalized off, matching lmdb -- see create().
             checksums: false,
             reopen_for_write: true,
@@ -8258,12 +14901,35 @@ impl Engine for Supdb {
     }
     fn update_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
         let db = self.db.as_mut().ok_or("db closed")?;
-        for &(k, v) in items {
-            db.put(k, v);
+        if self.ownhandle {
+            // A write at a time through the handle, claimed at the first
+            // of them; a refused write commits and is made again, which
+            // freezes a table that is full.
+            let own = match &self.own {
+                Some(o) => o,
+                None => self.own.insert(db.writer().map_err(|e| e.to_string())?),
+            };
+            for (k, v) in items {
+                while !own.put(k, v).map_err(|e| e.to_string())? {
+                    db.commit().map_err(|e| e.to_string())?;
+                }
+            }
+            return Ok(());
         }
+        // One call for the batch, as `write_batch` makes of a load's: the
+        // store pins once for all of it (`Db::put_batch`).
+        db.put_batch(items);
         db.commit().map_err(|e| e.to_string())
     }
+    fn stage_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
+        let db = self.db.as_mut().ok_or("db closed")?;
+        db.append_batch(items);
+        Ok(())
+    }
     fn get(&mut self, key: &[u8]) -> Res<usize> {
+        if let Some(own) = &self.own {
+            return supdb_get(own, key);
+        }
         let db = self.db.as_ref().ok_or("db closed")?;
         supdb_get(db, key)
     }
@@ -8282,19 +14948,48 @@ impl Engine for Supdb {
         // seal and be read as the pass's. The pass's takes come from the
         // store's own life instead.
         let (forms, form_bytes, _, _) = db.canonical_forms();
+        // The cache a store under a cipher reads its files through, and
+        // zeroes for a store under none: a cell out of that cache is read
+        // beside what was decrypted and given back in it, and beside what
+        // its reads waited for a crowded cache.
+        let cc = db.cipher_counts().unwrap_or_default();
+        let pc = cc.cache;
+        // The table of a store kept in one file, zeroes for a store of
+        // files: the files moved for outgrowing their room, each a copy of
+        // what was written of it, the growths in place, the data file's
+        // syncs and its room used again.
+        let oc = db.one_counts();
+        let one = |f: fn(&supdb::OneCounts) -> u64| oc.as_ref().map_or(0, f) as f64;
         let ev = db.forms_events();
         let sd = db.settle_density();
         let bk = db.build_kinds();
         let wk = db.forms_walks();
         let cs = db.copy_starts();
+        let ss = db.seek_seeds();
+        let hs = db.hot_starts();
         let ph = db.scan_phases();
         let uk = db.upkeep_counts();
         let ord = db.ord_point_reads();
         let z = db.zpage_counts();
+        // The stride form's declines by reason, in the slots
+        // `ZCounts::stride_declines` documents. Bound by a pattern of its
+        // length, so a reason the engine adds is a build that fails here
+        // and not a slot this list leaves unnamed or names as another.
+        let [not_shaped, holes, not_one_value, width, tomb, block_backed, small, self_check, deferred] =
+            z.stride_declines;
         vec![
+            // What a log held in the process holds, has dropped unwritten
+            // behind a durable seal and has written at a spill
+            // (`SyncPolicy::Explicit`); zeros for every other arm.
+            ("wal_held", db.wal_held().held as f64),
+            ("wal_dropped", db.wal_held().dropped as f64),
+            ("wal_spilled", db.wal_held().spilled as f64),
+            ("wal_spills", db.wal_held().spills as f64),
             ("snapshot_builds", db.snapshot_builds() as f64),
+            ("snapshots_stood", db.snapshots_stood() as f64),
             ("snapshot_extends", db.snapshot_extends() as f64),
             ("snapshot_refreshes", db.snapshot_refreshes() as f64),
+            ("snapshots_kept", db.snapshots_kept() as f64),
             ("form_takes", db.form_takes() as f64),
             ("blk_by_reader", db.blocks_built().0 as f64),
             ("blk_by_engine", db.blocks_built().1 as f64),
@@ -8309,15 +15004,64 @@ impl Engine for Supdb {
             // above: the pair a memory decomposition holds against the
             // process's resident bytes (`lagmem`).
             ("cache_bytes_at_end", db.block_cache_bytes() as f64),
+            ("cipher_held_at_end", pc.held as f64),
+            ("cipher_peak", pc.peak as f64),
+            ("cipher_fills", pc.fills as f64),
+            ("cipher_evicted_units", pc.evicted_units as f64),
+            ("cipher_rescues", pc.rescues as f64),
+            ("cipher_waits", pc.waits as f64),
+            ("cipher_breaths", pc.breaths as f64),
+            ("cipher_evictor_waited_us", pc.waited_us as f64),
+            ("cipher_evictor_longest_wait_us", pc.longest_wait_us as f64),
+            ("cipher_asked_together", pc.together as f64),
+            ("cipher_budget_at_end", pc.budget as f64),
+            ("cipher_room_readings", pc.rooms as f64),
+            ("cipher_gave_way", pc.gave_way as f64),
+            ("cipher_spared_at_end", pc.spared as f64),
+            // What the cache took whole from a file's writer at its
+            // envelope, and what it left to be read from the envelope, by
+            // file, and the plaintext the envelopes were written from.
+            ("cipher_adopted", cc.adopted as f64),
+            ("cipher_left", cc.left as f64),
+            ("cipher_persisted_bytes", cc.persisted_bytes as f64),
+            ("cipher_evictor_passes", pc.passes as f64),
+            ("cipher_dropped_units", pc.dropped_units as f64),
+            ("cipher_dropped_bytes", pc.dropped_bytes as f64),
+            ("one_moves", one(|c| c.moves)),
+            ("one_grown", one(|c| c.grown)),
+            ("one_growths", one(|c| c.growths)),
+            ("one_syncs", one(|c| c.syncs)),
+            ("one_reused", one(|c| c.reused)),
+            ("one_end_at_end", one(|c| c.end)),
+            ("one_free_at_end", one(|c| c.free)),
             ("lazy_scans_done", db.lazy_scans().0 as f64),
             ("lazy_scans_resumed", db.lazy_scans().1 as f64),
             ("seals", db.seal_waits().joins as f64),
             ("publishes", db.seal_waits().publishes as f64),
             ("seals_deferred", db.seal_waits().deferred as f64),
             ("seals_idle", db.seal_waits().idle_seals as f64),
+            // Flushes answered at their seal's readable landing
+            // (`Options::drain_answers_readable`).
+            ("drains_early", db.seal_waits().drains_early as f64),
+            // Of them, the drains that paid the sync they owed beside their
+            // seal (`Options::drain_syncs_beside`).
+            ("drains_beside", db.seal_waits().drains_beside as f64),
             ("wal_rotations", db.seal_waits().wal_rotations as f64),
             ("freeze_ms", db.seal_waits().freeze_ns as f64 / 1e6),
             ("join_wait_ms", db.seal_waits().join_wait_ns as f64 / 1e6),
+            // Freezes by the tables frozen ahead of them, and the waits for
+            // room the frozen tables' bytes made (`Options::frozen_bytes`).
+            ("frozen_ahead0", db.seal_waits().frozen_ahead[0] as f64),
+            ("frozen_ahead1", db.seal_waits().frozen_ahead[1] as f64),
+            ("frozen_ahead2", db.seal_waits().frozen_ahead[2] as f64),
+            (
+                "frozen_byte_waits",
+                db.seal_waits().frozen_byte_waits as f64,
+            ),
+            (
+                "frozen_byte_wait_ms",
+                db.seal_waits().frozen_byte_wait_ns as f64 / 1e6,
+            ),
             // The manifest publishes' time on the segment work's thread:
             // the slot's write and fdatasync, a device round trip each.
             ("publish_ms", db.seal_waits().publish_ns as f64 / 1e6),
@@ -8343,6 +15087,10 @@ impl Engine for Supdb {
             // The times the cache's own budget bound
             // (`Options::scan_cache_auto`).
             ("cache_bindings", db.cache_bindings() as f64),
+            ("cache_growths", db.cache_growths() as f64),
+            ("cache_copies_grants", db.cache_copies_grants().0 as f64),
+            ("cache_copies_revokes", db.cache_copies_grants().1 as f64),
+            ("merge_syncs", db.merge_syncs() as f64),
             ("snap_switches", db.snapshot_switches() as f64),
             // The store's shape as it stands: what a read has to consult.
             ("segments", db.segments() as f64),
@@ -8350,15 +15098,40 @@ impl Engine for Supdb {
             ("pieces", db.levels().1 as f64),
             ("merge_head_inputs", db.merge_key_sources().0 as f64),
             ("merge_record_inputs", db.merge_key_sources().1 as f64),
+            ("merge_ahead_asks", db.merge_ahead().0 as f64),
+            ("merge_ahead_mb", db.merge_ahead().1 as f64 / 1048576.0),
             (
                 "merge_dropped_mb",
                 db.merge_dropped_bytes() as f64 / 1048576.0,
             ),
             ("unsealed_keys", db.unsealed_keys() as f64),
+            // The writer's point reads by the path that answered them: the
+            // partition and the live table alone, and the layered read of
+            // every source (`Reader::point_lean_reads`); the rest took the
+            // general read or a form's.
+            ("pool_bytes", db.block_pool_counts().0 as f64),
+            ("pool_takes", db.block_pool_counts().1 as f64),
+            ("pool_gives", db.block_pool_counts().2 as f64),
+            ("reads_lone", db.point_lean_reads().0 as f64),
+            ("reads_layers", db.point_lean_reads().1 as f64),
+            ("reads_placed", db.point_placed_reads() as f64),
+            ("reads_live_ended", db.point_live_ended_reads() as f64),
             ("merges_landed", db.seal_waits().merges as f64),
             ("merge_plans", db.seal_waits().plans as f64),
             ("merges_beside", db.seal_waits().merges_beside as f64),
+            ("merges_quiet", db.seal_waits().merges_quiet as f64),
+            ("keyseqs_kept", db.seal_waits().keyseqs_kept as f64),
             ("pieces_aligned", db.pieces_aligned() as u8 as f64),
+            // The shared tables installed for handles' writes and left
+            // again, at a commit and at a seal (`Db::share_counts`).
+            ("share_installs", db.share_counts()[0] as f64),
+            (
+                "share_leaves",
+                (db.share_counts()[1] + db.share_counts()[2]) as f64,
+            ),
+            // The bytes of those tables made whole at their install
+            // (`Options::shared_populates`).
+            ("share_populated", db.share_populated() as f64),
             // What the forms' upkeep did: see `Db::forms_events`.
             ("blk_by_upkeep", ev[0] as f64),
             ("table_drops", ev[1] as f64),
@@ -8378,6 +15151,30 @@ impl Engine for Supdb {
             ("walk_copy", wk[0] as f64),
             ("start_at_rank", cs[0] as f64),
             ("start_search", cs[1] as f64),
+            ("patch_at_rank", db.copy_patches()[0] as f64),
+            ("patch_search", db.copy_patches()[1] as f64),
+            ("copies_packed", db.copy_packs()[0] as f64),
+            ("copies_unpacked", db.copy_packs()[1] as f64),
+            // The writer's scans whose start seek seeded the partition's
+            // reader with its cursor (`Options::zpages_seek_seeds`).
+            ("seek_seeds", ss as f64),
+            // The writer's scans that started in a block its scans keep
+            // starting in, and on a copy with no seek
+            // (`Options::promote_starts`).
+            ("hot_starts", hs[0] as f64),
+            ("hot_copy_starts", hs[1] as f64),
+            // The sweeps answered from the remembered pin without a walk
+            // of the reader table (`Options::sweep_remembers_pin`).
+            ("sweep_shortcuts", db.sweep_shortcuts() as f64),
+            // The groups the walks decoded into their cursors' own buffers
+            // (`Options::zpages_walk_owns_decodes`), over every form file.
+            ("zpage_walk_owned", z.walk_owned as f64),
+            // Of those, the groups decoded only as far as their walks read
+            // (`Options::zpages_walk_part`), the bytes decoded of them and
+            // the bytes they hold.
+            ("zpage_walk_parts", z.walk_parts as f64),
+            ("zpage_walk_part_bytes", z.walk_part_bytes as f64),
+            ("zpage_walk_part_of", z.walk_part_of as f64),
             // The writer's builds by kind, the covered blocks copied on
             // their second touch and the budget's sheds: see
             // `Db::build_kinds`.
@@ -8386,6 +15183,11 @@ impl Engine for Supdb {
             ("builds_wide", bk.0[2] as f64),
             ("builds_clean", bk.0[3] as f64),
             ("recopies", bk.1 as f64),
+            ("wide_walks", db.wide_walks() as f64),
+            // The log's pre-writes and the writer's time on them
+            // (`Options::wal_ahead_beside`).
+            ("wal_ahead_writes", db.wal_ahead_counts().0 as f64),
+            ("wal_ahead_wait_us", db.wal_ahead_counts().1 as f64 / 1e3),
             ("sheds", bk.2 as f64),
             ("span_starts", db.span_starts() as f64),
             // The scans' start blocks the start cache named, and the
@@ -8394,13 +15196,35 @@ impl Engine for Supdb {
             ("start_cache_puts", db.start_cache_counts().1 as f64),
             ("lazy_cuts_filed", db.lazy_cuts()[0] as f64),
             ("lazy_cuts_resolved", db.lazy_cuts()[1] as f64),
+            ("seeks_planned", db.seeks_planned() as f64),
+            ("patch_asks", db.patch_asks() as f64),
+            ("heads_owned", db.heads_owned_counts().0 as f64),
+            ("heads_disowned", db.heads_owned_counts().1 as f64),
+            ("heads_owned_mb", (db.heads_owned_counts().2 >> 20) as f64),
+            ("heads_beside_copies", db.heads_beside_copies() as f64),
+            ("heads_past_fill", db.heads_past_fill() as f64),
+            // The jobs' pool, process-wide and ever (`Options::jobs_pooled`).
+            ("job_pool_takes", supdb::Db::job_pool_counts()[0] as f64),
+            ("job_pool_keeps", supdb::Db::job_pool_counts()[1] as f64),
+            ("job_pool_unmaps", supdb::Db::job_pool_counts()[2] as f64),
+            (
+                "job_pool_mb",
+                (supdb::Db::job_pool_counts()[3] >> 20) as f64,
+            ),
+            ("form_heads_ahead", db.settle_ahead_asks()[0] as f64),
+            ("table_lines_ahead", db.settle_ahead_asks()[1] as f64),
             // The writer's settles: see `Db::settle_density`.
             ("settle_runs", sd[0] as f64),
+            ("settle_off", db.settle_refusals()[0] as f64),
+            ("settle_far", db.settle_refusals()[1] as f64),
+            ("settle_noroom", db.settle_refusals()[2] as f64),
+            ("settle_notdue", db.settle_refusals()[3] as f64),
             ("settle_keys", sd[1] as f64),
             ("settle_blocks", sd[2] as f64),
             ("settle_rebuilds", sd[3] as f64),
             ("settle_built", db.settle_built() as f64),
             ("settle_shed", db.settle_shed() as f64),
+            ("settle_sheds_declined", db.settle_sheds_declined() as f64),
             ("walk_sparse", wk[1] as f64),
             ("walk_other", wk[2] as f64),
             // Seeks that hinted their stride window's directory: see
@@ -8420,11 +15244,26 @@ impl Engine for Supdb {
             ("maint_cpu_us", db.maint_cpu_us() as f64),
             ("convert_build_us", db.convert_us().0 as f64),
             ("convert_total_us", db.convert_us().1 as f64),
+            // The maintenance pass's steps: see `Db::pass_steps`.
+            ("pass_settle_us", db.pass_steps().0[0] as f64),
+            ("pass_snap_us", db.pass_steps().0[1] as f64),
+            ("pass_fillwalk_us", db.pass_steps().0[2] as f64),
+            ("pass_fillbuild_us", db.pass_steps().0[3] as f64),
+            ("fill_walked", db.pass_steps().1 as f64),
+            ("fill_passes", db.pass_steps().2 as f64),
+            ("fill_cuts", db.pass_steps().3 as f64),
+            ("fill_deferred", db.fill_deferred() as f64),
+            ("fill_owed_due", db.fill_owed_due() as f64),
+            ("ahead_skip_cold", db.ahead_cold() as f64),
             ("forms_cloned", db.forms_cloned() as f64),
+            ("settle_placed", db.settle_lean().0 as f64),
+            ("settle_converted", db.settle_lean().1 as f64),
             ("forms_trims", db.forms_trims() as f64),
             ("forms_trim_looks", db.forms_trim_looks() as f64),
             ("forms_trim_us", db.forms_trim_us() as f64),
             ("forms_rebased", db.forms_rebased() as f64),
+            ("forms_recut", db.forms_recut().0 as f64),
+            ("deltas_recut", db.forms_recut().1 as f64),
             ("pin_barriers", uk[10] as f64),
             // Point reads of a partition answered through its ordered
             // index, and the ones that left it for the hash: the writer's
@@ -8461,6 +15300,35 @@ impl Engine for Supdb {
                 (db.options().zpages == supdb::ZPages::Auto) as u8 as f64,
             ),
             ("zpage_reads", z.reads as f64),
+            // The stride form's (`Options::zpages_stride`): whether the
+            // store forces it, as its options say; of `zpage_reads`, the
+            // point reads a stride file answered; the value pages checked
+            // against a stride file's row at their first touch; the values
+            // the form file cursor's stride position handed over, the
+            // block cache's and the merge path's walks among them; the
+            // stride files built, and the builds that asked for the form
+            // and found the partition does not qualify, a quantity a
+            // reason, each named for its `zfile::StrideNo`. Summed over the
+            // reader table's slots as `zpage_reads` is.
+            (
+                "zpage_stride_forced",
+                (db.options().zpages_stride == supdb::ZStride::Forced) as u8 as f64,
+            ),
+            ("zpage_stride_reads", z.stride_reads as f64),
+            ("zpage_stride_page_checks", z.stride_page_checks as f64),
+            ("zpage_stride_cursor_reads", z.stride_cursor_reads as f64),
+            ("zpage_stride_direct_steps", z.stride_direct_steps as f64),
+            ("zpage_stride_builds", z.stride_builds as f64),
+            ("zpage_stride_sparse_builds", z.stride_sparse_builds as f64),
+            ("zpage_stride_no_not_shaped", not_shaped as f64),
+            ("zpage_stride_no_holes", holes as f64),
+            ("zpage_stride_no_not_one_value", not_one_value as f64),
+            ("zpage_stride_no_width", width as f64),
+            ("zpage_stride_no_tomb", tomb as f64),
+            ("zpage_stride_no_block_backed", block_backed as f64),
+            ("zpage_stride_no_small", small as f64),
+            ("zpage_stride_no_self_check", self_check as f64),
+            ("zpage_stride_no_deferred", deferred as f64),
             ("zpage_counts", z.counts as f64),
             ("zpage_decodes", z.decodes as f64),
             ("zpage_inplace_groups", z.inplace_groups as f64),
@@ -8472,6 +15340,7 @@ impl Engine for Supdb {
             ("block_willneeds", z.block_willneeds as f64),
             ("willneed_asks", z.willneed_asks as f64),
             ("head_asks", z.head_asks as f64),
+            ("head_looks", z.head_looks as f64),
             ("head_submitted", z.head_submitted as f64),
             ("top_keys", z.top_keys as f64),
             ("dir_willneeds", z.dir_willneeds as f64),
@@ -8495,6 +15364,11 @@ impl Engine for Supdb {
             ("zpage_build_starts", z.build_starts as f64),
             ("zpage_build_cancelled", z.build_cancelled as f64),
             ("zpage_prebuilt", z.prebuilt as f64),
+            ("zpage_finish_builds", z.finish_builds as f64),
+            ("zpage_finish_failed", z.finish_failed as f64),
+            ("zpage_finish_waits", z.finish_waits as f64),
+            ("zpage_sample_refreshed", z.sample_refreshed as f64),
+            ("zpage_sample_from_files", z.sample_from_files as f64),
             ("zpage_ahead_paired", z.ahead_paired as f64),
             ("zpage_ahead_cold", z.ahead_cold as f64),
             ("zpage_ahead_recoded", z.ahead_recoded as f64),
@@ -8507,7 +15381,19 @@ impl Engine for Supdb {
             ("zpage_warm_us", z.warm_us as f64),
             ("zpage_memo_hits", z.memo_hits as f64),
             ("zpage_memo_misses", z.memo_misses as f64),
+            ("zpage_point_parts", z.point_parts as f64),
+            ("zpage_point_part_bytes", z.point_part_bytes as f64),
+            ("zpage_point_part_of", z.point_part_of as f64),
+            ("zpage_point_admits", z.point_admits as f64),
+            ("zpage_point_key_hits", z.point_key_hits as f64),
             ("zpage_prefetches", z.prefetches as f64),
+            ("zpage_scan_views", z.scan_views as f64),
+            ("zpage_cursor_steps", z.cursor_steps as f64),
+            ("bounds_by_head", z.bounds_by_head as f64),
+            ("bounds_records", z.bounds_records as f64),
+            ("land_bound_walks", z.land_bound_walks as f64),
+            ("land_bounds_left", z.land_bounds_left as f64),
+            ("zpage_group_aheads", z.group_aheads as f64),
             ("zpage_declined_small", z.declined_small as f64),
             ("zpage_declined_small_bytes", z.declined_small_bytes as f64),
             (
@@ -8563,6 +15449,27 @@ impl Engine for Supdb {
             ("zpage_sample_w_z_raw_bytes", z.sample_w_z_raw_bytes as f64),
             ("zpage_coding_picks_block", z.coding_picks_block as f64),
             ("zpage_coding_picks_raw", z.coding_picks_raw as f64),
+            ("zpage_coding_repicks", z.coding_repicks as f64),
+            ("zpage_finish_refused", z.finish_refused as f64),
+            ("zpage_coding_unread", z.coding_unread as f64),
+            ("zpage_stride_no_room", z.stride_no_room as f64),
+            ("zpage_stride_converts", z.stride_converts as f64),
+            ("zpage_stride_converts_back", z.stride_converts_back as f64),
+            ("zpage_stride_convert_looks", z.stride_convert_looks as f64),
+            ("zpage_dropped_asks", z.dropped_asks as f64),
+            ("zpage_job_end_drives", z.job_end_drives as f64),
+            ("zpage_cross_raw_asks", z.cross_raw_asks as f64),
+            ("zpage_buy_crosses", z.buy_crosses as f64),
+            ("zpage_raw_redrops", z.raw_redrops as f64),
+            (
+                "zpage_raw_redrop_before_kb",
+                (z.raw_redrop_before >> 10) as f64,
+            ),
+            (
+                "zpage_raw_redrop_after_kb",
+                (z.raw_redrop_after >> 10) as f64,
+            ),
+            ("zpage_dropped_ask_mb", (z.dropped_ask_bytes >> 20) as f64),
             ("zpage_builds_raw_tails", z.builds_raw_tails as f64),
             ("zpage_raw_dropped", z.raw_dropped as f64),
             (
@@ -8574,8 +15481,35 @@ impl Engine for Supdb {
             ("zpage_build_majflt", z.build_majflt as f64),
             ("zpage_recodes", z.recodes as f64),
             ("zpage_recodes_back", z.recodes_back as f64),
+            ("zpage_reparses", z.reparses as f64),
             ("zpage_recode_failed", z.recode_failed as f64),
             ("zpage_recode_flips", z.recode_flips as f64),
+            ("zpage_hot_raw", z.hot_raw as f64),
+            ("zpage_hot_back", z.hot_back as f64),
+            ("zpage_hot_looks", z.hot_looks as f64),
+            ("zpage_hot_raw_now", z.hot_raw_now as f64),
+            ("zpage_hot_asks", z.hot_asks as f64),
+            ("zpage_hot_dropped", z.hot_dropped as f64),
+            ("zpage_hot_back_asks", z.hot_back_asks as f64),
+            ("zpage_rewarms", z.rewarms as f64),
+            ("zpage_rewarm_files", z.rewarm_files as f64),
+            ("zpage_ask_joins", z.ask_joins as f64),
+            ("zpage_ask_join_reasks", z.ask_join_reasks as f64),
+            ("zpage_ask_join_ms", z.ask_join_ms as f64),
+            ("zpage_rewarm_trims", z.rewarm_trims as f64),
+            ("zpage_rewarm_trim_bytes", z.rewarm_trim_bytes as f64),
+            ("zpage_raw_rewarms", z.raw_rewarms as f64),
+            ("zpage_raw_rewarm_files", z.raw_rewarm_files as f64),
+            ("zpage_raw_rewarm_bytes", z.raw_rewarm_bytes as f64),
+            ("zpage_raw_rewarm_short", z.raw_rewarm_short as f64),
+            ("zpage_raw_settles", z.raw_settles as f64),
+            ("zpage_raw_settle_ms", z.raw_settle_ms as f64),
+            ("zpage_raw_maps", z.raw_maps as f64),
+            ("zpage_raw_map_ms", z.raw_map_ms as f64),
+            ("forms_off_entries", db.forms_off_counts()[0] as f64),
+            ("forms_off_exits", db.forms_off_counts()[1] as f64),
+            ("forms_off_scans", db.forms_off_counts()[2] as f64),
+            ("forms_off_stale", db.forms_off_stale_exits() as f64),
             ("zpage_spare_files", z.spare_files as f64),
             ("zpage_spare_builds", z.spare_builds as f64),
             ("zpage_spare_failed", z.spare_failed as f64),
@@ -8595,6 +15529,7 @@ impl Engine for Supdb {
             ("zpage_retired", z.retired as f64),
             ("zpage_partitions_at_end", z.partitions as f64),
             ("zpage_form files_at_end", z.form_files as f64),
+            ("zpage_stride_files_at_end", z.stride_files as f64),
             ("zpage_small_partitions_at_end", z.small_partitions as f64),
             ("zpage_damaged_at_end", z.damaged as f64),
             ("zpage_pages_at_end", z.pages as f64),
@@ -8619,11 +15554,42 @@ impl Engine for Supdb {
             .join(" ")
     }
 
-    fn memory_census(&self) -> Vec<(String, u64)> {
+    fn forms_by_partition(&self) -> Vec<String> {
         self.db
             .as_ref()
-            .map(|db| db.memory_census())
-            .unwrap_or_default()
+            .map_or(Vec::new(), |db| db.forms_by_partition())
+    }
+
+    fn forms_drop_reasons(&self) -> String {
+        self.db.as_ref().map_or(String::new(), |db| {
+            let (drops, refusals) = db.forms_drop_reasons();
+            let f = |a: &[u64; 16]| {
+                a.iter()
+                    .enumerate()
+                    .filter(|(_, n)| **n > 0)
+                    .map(|(i, n)| format!("{i}:{n}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            format!("drops {} refusals {}", f(&drops), f(&refusals))
+        })
+    }
+
+    fn memory_census(&self) -> Vec<(String, u64)> {
+        let Some(db) = self.db.as_ref() else {
+            return Vec::new();
+        };
+        let mut c = db.memory_census();
+        // Where the tables `State::replaced` keeps are kept from: the live
+        // tables over the store's life, the writer's upkeep's last look
+        // among them, and how many the state holds for it -- a table held
+        // past the look is the trim's to make at the next publish, which a
+        // store that is only read may never make.
+        let (_, kept, lives, look) = db.upkeep_abandon_state();
+        c.push(("look_lives_n".into(), lives));
+        c.push(("look_at_n".into(), if look == u64::MAX { 0 } else { look }));
+        c.push(("replaced_kept_n".into(), kept as u64));
+        c
     }
     fn zpages_state(&self) -> Option<ZState> {
         let db = self.db.as_ref()?;
@@ -8635,6 +15601,17 @@ impl Engine for Supdb {
             .flatten()
         {
             let name = e.file_name().to_string_lossy().into_owned();
+            // Under a cipher a form file is an envelope under its
+            // segment's token (`x-<token>.z`), written first under that
+            // name and `.tmp`, which is the stray one.
+            if self.cipher {
+                if name.starts_with("x-") && name.ends_with(".z") {
+                    files += 1;
+                } else if name.starts_with("x-") && name.ends_with(".z.tmp") {
+                    stray += 1;
+                }
+                continue;
+            }
             if name.starts_with("zpg-") {
                 if name.ends_with(".zpg") {
                     files += 1;
@@ -8654,6 +15631,8 @@ impl Engine for Supdb {
             damaged: c.damaged,
             files,
             stray,
+            stride: db.options().zpages_stride == supdb::ZStride::Forced,
+            stride_files: c.stride_files,
         })
     }
     fn thread_reader(&self) -> Res<ReaderOpener> {
@@ -8669,6 +15648,49 @@ impl Engine for Supdb {
             }));
         }
         Ok(Box::new(move || Ok(Box::new(r) as Box<dyn ThreadReader>)))
+    }
+    fn thread_writers(&mut self, n: usize) -> Res<Vec<WriterOpener<'_>>> {
+        let db = self.db.as_mut().ok_or("db closed")?;
+        // The readers claimed here, as `thread_reader` claims them, and
+        // the one writer lent to the threads behind a mutex: supdb takes
+        // writes from one handle, so a thread's batch is the handle held
+        // for the batch's puts and its commit. The reads take no lock:
+        // a `Reader` under `Latest` sees every commit before a read.
+        // A store that shares on demand takes a thread's writes through
+        // its handle as a shared one does, and its handles are claimed as
+        // handles that write (`Db::writer`): the first claim installs the
+        // shared table (`Options::share_on_write`), here, where the
+        // threads are given their handles, as FASTER's log stands from its
+        // open. A refused write still commits and writes again
+        // (`SupdbSharedWriter::freeze`): a table that fills is frozen so.
+        let shared = self.shared || db.shares();
+        let mut readers = Vec::with_capacity(n);
+        for _ in 0..n {
+            readers.push(if db.shares() {
+                db.writer().map_err(|e| e.to_string())?
+            } else {
+                db.reader().map_err(|e| e.to_string())?
+            });
+        }
+        let db = std::sync::Arc::new(std::sync::Mutex::new(db));
+        Ok(readers
+            .into_iter()
+            .map(|r| {
+                let db = db.clone();
+                Box::new(move || {
+                    Ok(if shared {
+                        Box::new(SupdbSharedWriter {
+                            db,
+                            r,
+                            freezes: std::cell::Cell::new(0),
+                            freeze_us: std::cell::Cell::new(0),
+                        }) as Box<dyn ThreadWriter + '_>
+                    } else {
+                        Box::new(SupdbWriter { db, r }) as Box<dyn ThreadWriter + '_>
+                    })
+                }) as WriterOpener<'_>
+            })
+            .collect())
     }
     fn sync(&mut self) -> Res<()> {
         if let Some(db) = self.db.as_mut() {
@@ -8708,6 +15730,26 @@ impl Engine for Supdb {
         }
         Ok(())
     }
+    fn fold(&mut self) -> Res<()> {
+        if let Some(db) = self.db.as_mut() {
+            db.flush().map_err(|e| e.to_string())?;
+            db.settle().map_err(|e| e.to_string())?;
+            // Under the controller the partitions a merge rewrote are built
+            // again by the segment work in its own time: waited for here, a
+            // two-minute cap on the wait.
+            if db.options().zpages != supdb::db::ZPages::Off {
+                let t = std::time::Instant::now();
+                loop {
+                    let c = db.zpage_counts();
+                    if c.form_files >= c.partitions || t.elapsed().as_secs() >= 120 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+        Ok(())
+    }
     fn size_bytes(&self) -> u64 {
         dir_size(&self.path)
     }
@@ -8726,16 +15768,27 @@ pub struct Rocks {
     path: PathBuf,
     sync: bool,
     tuned: bool,
+    /// Whether the SSTs are LZ4-compressed (`rocksdb-tuned-lz4`): the tuned
+    /// arm with the one compression a deployment would turn on, for the
+    /// bounded roster, where what the device holds is what a read costs.
+    /// Off, every block is stored uncompressed, as every arm's was.
+    lz4: bool,
     /// Whether `sync` flushes the memtable and compacts everything, so the
     /// load window carries the same drain the engine's default does
     /// and the reads run against a fully compacted tree.
     drain: bool,
+    /// Whether the store's files are encrypted (`rocksdb-tuned-enc`,
+    /// feature `enc`): the tuned arm on RocksDB's encrypted Env under
+    /// AES-256-CTR (`enc.rs`, `shim/rocks_enc.cc`), the WAL and the
+    /// manifest with the tables. Its pair is `rocksdb-tuned`, which it
+    /// differs from in the Env alone.
+    enc: bool,
     read: rocksdb::ReadOptions,
 }
 
 impl Rocks {
     pub fn create(path: &Path, sync: bool) -> Res<Rocks> {
-        Rocks::with(path, sync, false, false)
+        Rocks::with(path, sync, false, false, false, false)
     }
 
     /// The deployed shape rather than the shipped one, stated in full so the
@@ -8747,7 +15800,7 @@ impl Rocks {
     /// load (see `with`). Not a tuning contest: one stated configuration a
     /// reader can recognise as a deployment.
     pub fn create_tuned(path: &Path) -> Res<Rocks> {
-        Rocks::with(path, true, true, false)
+        Rocks::with(path, true, true, false, false, false)
     }
 
     /// The tuned configuration with commits that do not reach the device:
@@ -8758,21 +15811,51 @@ impl Rocks {
     /// would choose; this is the one stated configuration in both groups,
     /// differing from `rocksdb-tuned` in the sync alone.
     pub fn create_tuned_nosync(path: &Path) -> Res<Rocks> {
-        Rocks::with(path, false, true, false)
+        Rocks::with(path, false, true, false, false, false)
+    }
+
+    /// The tuned configuration with its SSTs LZ4-compressed, the one
+    /// compression a deployment would turn on, `rocksdb-tuned-lz4`: for
+    /// the bounded roster, where a comparison against an uncompressed
+    /// RocksDB measured a shape no deployment past memory would run. The
+    /// suite's own values are a hundred bytes of the payload generator's,
+    /// so what LZ4 makes of them is the row's `bytes_on_disk_per_byte`.
+    pub fn create_tuned_lz4(path: &Path) -> Res<Rocks> {
+        Rocks::with(path, true, true, false, true, false)
     }
 
     /// Tuned, and drained at `sync`: memtable flushed, every level
     /// compacted into one, inside the window -- the engine's default
     /// shape, charged to RocksDB.
     pub fn create_tuned_drain(path: &Path) -> Res<Rocks> {
-        Rocks::with(path, true, true, true)
+        Rocks::with(path, true, true, true, false, false)
     }
 
-    fn with(path: &Path, sync: bool, tuned: bool, drain: bool) -> Res<Rocks> {
+    /// The tuned configuration on the encrypted Env, durable
+    /// (`rocksdb-tuned-enc`) or buffered (`rocksdb-tuned-nosync-enc`).
+    #[cfg(feature = "enc")]
+    pub fn create_tuned_enc(path: &Path, sync: bool) -> Res<Rocks> {
+        Rocks::with(path, sync, true, false, false, true)
+    }
+
+    fn with(path: &Path, sync: bool, tuned: bool, drain: bool, lz4: bool, enc: bool) -> Res<Rocks> {
         std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
         let mut o = rocksdb::Options::default();
         o.create_if_missing(true);
-        o.set_compression_type(rocksdb::DBCompressionType::None);
+        // The options keep the Env alive for the store they open.
+        #[cfg(feature = "enc")]
+        if enc {
+            o.set_env(&enc::rocks_env());
+        }
+        #[cfg(not(feature = "enc"))]
+        if enc {
+            return Err(NO_ENC.to_string());
+        }
+        o.set_compression_type(if lz4 {
+            rocksdb::DBCompressionType::Lz4
+        } else {
+            rocksdb::DBCompressionType::None
+        });
         if tuned {
             let mut bbo = rocksdb::BlockBasedOptions::default();
             let cache = rocksdb::Cache::new_lru_cache(256 << 20);
@@ -8801,7 +15884,9 @@ impl Rocks {
             path: path.to_path_buf(),
             sync,
             tuned,
+            lz4,
             drain,
+            enc,
             read,
         })
     }
@@ -8853,8 +15938,40 @@ impl ThreadReader for RocksReader {
     }
 }
 
+/// A writer thread's RocksDB: the shared handle, read options of the
+/// thread's own, and the arm's write options.
+struct RocksWriter {
+    db: std::sync::Arc<rocksdb::DB>,
+    read: rocksdb::ReadOptions,
+    sync: bool,
+}
+
+impl ThreadWriter for RocksWriter {
+    fn get(&mut self, key: &[u8]) -> Res<usize> {
+        rocks_get(&self.db, &self.read, key)
+    }
+    fn update_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
+        let mut b = rocksdb::WriteBatch::default();
+        for &(k, v) in items {
+            b.put(k, v);
+        }
+        let mut wo = rocksdb::WriteOptions::default();
+        wo.set_sync(self.sync);
+        self.db.write_opt(b, &wo).map_err(|e| e.to_string())
+    }
+}
+
 impl Engine for Rocks {
     fn name(&self) -> &'static str {
+        if self.lz4 {
+            return "rocksdb-tuned-lz4";
+        }
+        if self.enc {
+            return match self.sync {
+                true => "rocksdb-tuned-enc",
+                false => "rocksdb-tuned-nosync-enc",
+            };
+        }
         match (self.sync, self.tuned, self.drain) {
             (_, true, true) => "rocksdb-tuned-drain",
             (true, true, false) => "rocksdb-tuned",
@@ -8903,6 +16020,21 @@ impl Engine for Rocks {
             Ok(Box::new(RocksReader { db, read }) as Box<dyn ThreadReader>)
         }))
     }
+    fn thread_writers(&mut self, n: usize) -> Res<Vec<WriterOpener<'_>>> {
+        // The handle is shared for writes as for reads: RocksDB queues the
+        // threads' batches and writes them as a group.
+        let sync = self.sync;
+        Ok((0..n)
+            .map(|_| {
+                let db = self.db.clone();
+                Box::new(move || {
+                    let mut read = rocksdb::ReadOptions::default();
+                    read.set_verify_checksums(false);
+                    Ok(Box::new(RocksWriter { db, read, sync }) as Box<dyn ThreadWriter>)
+                }) as WriterOpener<'_>
+            })
+            .collect())
+    }
     fn sync(&mut self) -> Res<()> {
         // Everything written reaches the device: the WAL is fsynced, which
         // is what the nosync arm has been deferring. The memtable stays a
@@ -8923,6 +16055,7 @@ impl Engine for Rocks {
 
 // ------------------------------------------------------------------- lmdb --
 
+#[cfg(feature = "lmdb")]
 /// LMDB through heed.
 ///
 /// The engine the design document names as the one Supdb had to beat for the
@@ -8961,6 +16094,7 @@ pub struct Lmdb {
     nordahead: bool,
 }
 
+#[cfg(feature = "lmdb")]
 impl Lmdb {
     pub fn create(path: &Path, map_gb: usize) -> Res<Lmdb> {
         Lmdb::with_flags(path, map_gb, true, false)
@@ -9034,6 +16168,7 @@ impl Lmdb {
     }
 }
 
+#[cfg(feature = "lmdb")]
 /// heed keeps every environment it opens in a registry of its own, and an
 /// environment closes only once `prepare_for_closing` has taken the
 /// registry's handle and every other handle is gone. Dropping the arm alone
@@ -9049,8 +16184,10 @@ impl Drop for Lmdb {
     }
 }
 
+#[cfg(feature = "lmdb")]
 type LmdbDb = heed::Database<heed::types::Bytes, heed::types::Bytes>;
 
+#[cfg(feature = "lmdb")]
 /// One read under whichever transaction: the arm's held one or a thread's.
 fn lmdb_get(db: LmdbDb, r: &heed::RoTxn<'_>, key: &[u8]) -> Res<usize> {
     // Lent from the mapping; the caller's copy is `consume`.
@@ -9061,6 +16198,7 @@ fn lmdb_get(db: LmdbDb, r: &heed::RoTxn<'_>, key: &[u8]) -> Res<usize> {
         .unwrap_or(0))
 }
 
+#[cfg(feature = "lmdb")]
 fn lmdb_range(db: LmdbDb, r: &heed::RoTxn<'_>, from: &[u8], n: usize) -> Res<usize> {
     let mut bytes = 0usize;
     let range = (std::ops::Bound::Included(from), std::ops::Bound::Unbounded);
@@ -9071,6 +16209,7 @@ fn lmdb_range(db: LmdbDb, r: &heed::RoTxn<'_>, from: &[u8], n: usize) -> Res<usi
     Ok(bytes)
 }
 
+#[cfg(feature = "lmdb")]
 /// A reader thread's LMDB: a read transaction begun on the thread, over
 /// the shared environment it holds a handle to.
 struct LmdbReader {
@@ -9078,6 +16217,7 @@ struct LmdbReader {
     txn: heed::RoTxn<'static>,
 }
 
+#[cfg(feature = "lmdb")]
 impl ThreadReader for LmdbReader {
     fn get(&mut self, key: &[u8]) -> Res<usize> {
         lmdb_get(self.db, &self.txn, key)
@@ -9087,6 +16227,42 @@ impl ThreadReader for LmdbReader {
     }
 }
 
+/// A writer thread's LMDB, as the arm itself runs on its one thread: a read
+/// transaction held across the thread's reads and dropped at its next
+/// write, which is a write transaction of the thread's own. LMDB admits
+/// one write transaction at a time, so a thread's batch waits for the
+/// others'.
+#[cfg(feature = "lmdb")]
+struct LmdbWriter {
+    env: heed::Env,
+    db: LmdbDb,
+    txn: Option<heed::RoTxn<'static>>,
+}
+
+#[cfg(feature = "lmdb")]
+impl ThreadWriter for LmdbWriter {
+    fn get(&mut self, key: &[u8]) -> Res<usize> {
+        if self.txn.is_none() {
+            self.txn = Some(
+                self.env
+                    .clone()
+                    .static_read_txn()
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        lmdb_get(self.db, self.txn.as_ref().expect("just filled"), key)
+    }
+    fn update_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
+        self.txn = None;
+        let mut w = self.env.write_txn().map_err(|e| e.to_string())?;
+        for &(k, v) in items {
+            self.db.put(&mut w, k, v).map_err(|e| e.to_string())?;
+        }
+        w.commit().map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(feature = "lmdb")]
 impl Engine for Lmdb {
     fn name(&self) -> &'static str {
         match (self.nosync, self.nordahead) {
@@ -9138,12 +16314,742 @@ impl Engine for Lmdb {
             Ok(Box::new(LmdbReader { db, txn }) as Box<dyn ThreadReader>)
         }))
     }
+    fn thread_writers(&mut self, n: usize) -> Res<Vec<WriterOpener<'_>>> {
+        // The arm's own held read transaction goes first: it would pin the
+        // pages of the store as it stood for as long as the threads write.
+        self.txn = None;
+        Ok((0..n)
+            .map(|_| {
+                let env = self.env.clone();
+                let db = self.db;
+                Box::new(move || {
+                    Ok(Box::new(LmdbWriter { env, db, txn: None }) as Box<dyn ThreadWriter>)
+                }) as WriterOpener<'_>
+            })
+            .collect())
+    }
     fn sync(&mut self) -> Res<()> {
         self.txn = None;
         self.env.force_sync().map_err(|e| e.to_string())
     }
     fn size_bytes(&self) -> u64 {
         dir_size(&self.path)
+    }
+}
+
+// ----------------------------------------------------------------- faster --
+
+/// The keys a store is about to hold, set by the pass before it opens one,
+/// for an engine that sizes a table up front: FASTER's hash index takes its
+/// bucket count at open and does not grow it on its own. Zero: not said.
+static STORE_KEYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Said by the pass before each store it opens (`run.rs`).
+pub fn set_store_keys(n: u64) {
+    STORE_KEYS.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The memory bound the store is about to be opened under, set by the pass
+/// beside the keys, for an engine that sizes its own memory up front:
+/// FASTER's index and the in-memory part of its log are allocated at open
+/// and read nothing of the group they run in, where supdb reads its budget
+/// from the group itself. Zero: no bound.
+static STORE_BOUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Said by the pass before each store it opens (`run.rs`), `None` in core.
+pub fn set_store_bound(bytes: Option<u64>) {
+    STORE_BOUND.store(bytes.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// FASTER's sizes for a store of `keys` keys: its hash index's buckets, the
+/// bytes of its log held in memory, and the fraction of those pages it
+/// updates in place, the rest read-only and copied to the tail on update.
+///
+/// In core, what its own benchmark does (`cc/benchmark-dir/benchmark.cc`):
+/// half as many 64-byte buckets as keys, rounded up to the power of two the
+/// index requires, and a log four times the records' bytes, so the whole
+/// store is in memory and in its mutable region, at the default fraction of
+/// 0.9 -- which needs four read-only pages of 32 MiB beside the mutable
+/// ones, so a log of at least 1 GiB.
+///
+/// Under a bound, the division a user of it would make, since FASTER
+/// allocates both at open, reads its log's files with `O_DIRECT` and so has
+/// no page cache to lean on, and is killed past the bound: the index at the
+/// same ratio rounded down instead, so it never takes the half of a bound a
+/// rounding up gives it at ten million keys (512 MiB); the page of overflow
+/// buckets the index allocates and zeroes at open, 2^20 of them at 64 bytes
+/// (`MallocFixedPageSize`), 64 MiB whatever the keys; a quarter of the bound
+/// left for the process around it; and the rest to the log, in whole pages,
+/// at the default fraction or less, to keep the four read-only pages the
+/// log needs. The quarter is measured, not chosen: sized with an eighth and
+/// no overflow page, the arm was killed seven seconds into its load at ten
+/// million keys under 1 GiB, and the probe's own process held 1,034-1,066
+/// MiB through the same load where the index and the log were 896
+/// (`POINT_OPS_BOUND`). A bound too small for that is refused rather than
+/// sized into a store that cannot hold its own minimum.
+/// A shared arm's shape beside `supdb-heldshared`'s
+/// (`Supdb::create_held_shared`): its puts appending,
+/// `supdb-heldsharednorecycle`; its table sized as FASTER's log,
+/// `supdb-heldsharedbig`, and that with its probe asking nothing ahead,
+/// `supdb-heldsharedbignoahead`, or its index sized from its cap,
+/// `supdb-heldsharedbigcapindex`, or its keys apart from their chains,
+/// `supdb-heldsharedbignorecords`, or its puts overwriting nothing in
+/// place, `supdb-heldsharedbignoinplace`, or its operations all through
+/// the layered path, `supdb-heldsharedbignolean`; and the big arm with its
+/// pins plain stores the sweep fences for (`Options::asym_pins`),
+/// `supdb-heldsharedbigasym`, or its table on small pages,
+/// `supdb-heldsharedbignohuge`, or its inserts each carrying the slab's
+/// length, `supdb-heldsharedbigeagerlen`, or its point reads placing their
+/// partition by the fences' bytes, `supdb-heldsharedbignowords`, or its
+/// reads the lean probe found absent from the table taking the placed
+/// read, `supdb-heldsharedbignolone`, or its reads asking for their
+/// partition's slot only once the live table lacks the key,
+/// `supdb-heldsharedbignofall`, or all of them asking for it ahead of the
+/// table's probe, `supdb-heldsharedbigfallalways`, or its read-modify-writes
+/// of a key the table lacks probing it again before they read below it,
+/// `supdb-heldsharedbigrmwprobes`.
+#[derive(Clone, Copy, Default)]
+pub struct SharedShape {
+    pub norecycle: bool,
+    pub big: bool,
+    pub noahead: bool,
+    pub capindex: bool,
+    pub norecords: bool,
+    pub noinplace: bool,
+    pub nolean: bool,
+    pub asym: bool,
+    pub nohuge: bool,
+    pub eagerlen: bool,
+    pub nowords: bool,
+    pub nolone: bool,
+    pub nofall: bool,
+    pub fallalways: bool,
+    pub rmwprobes: bool,
+}
+
+/// The slots `supdb-heldsharedbig`'s shared index takes
+/// (`Options::shared_index_slots`): three for each key of the store, which
+/// rounds up to a power of two at most a third loaded once every key is
+/// in, where two a key would put a store of a power of two keys at the
+/// half its table is full at. At three hundred thousand keys it is a
+/// million slots, 8 MiB, half of FASTER's index for the same store.
+fn shared_index_slots() -> usize {
+    let keys = match STORE_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => 1 << 20,
+        n => n,
+    };
+    3 * keys as usize
+}
+
+/// The bytes of values `supdb-heldsharedbig`'s shared live table takes
+/// (`Options::shared_table_bytes`): twice the store's records as FASTER's
+/// log counts them (`faster_sizes`), so that a table whose puts reuse what
+/// they replace holds every key of the store, as FASTER's mutable region
+/// does, with room for the ranges its writers have replaced and not yet
+/// reused. Twice and not FASTER's four times, since the table's index is
+/// sized from its cap, a slot of eight bytes for each thirty-two bytes of
+/// values: at twice the records it is twice the bytes of FASTER's index for
+/// the same store (32 MiB against 16 at three hundred thousand keys), and
+/// at four times it would be four. A store whose size the pass did not say
+/// takes the default of a million keys, as FASTER's arm does.
+fn shared_table_bytes() -> usize {
+    let keys = match STORE_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => 1 << 20,
+        n => n,
+    };
+    let record = (8 + 16 + 8 + FASTER_VALUE as u64).div_ceil(8) * 8;
+    (keys * record * 2) as usize
+}
+
+pub fn faster_sizes(keys: u64, bound: Option<u64>) -> Res<(u64, u64, f64)> {
+    const BUCKET: u64 = 64;
+    const PAGE: u64 = 32 << 20;
+    const HEAD_PAGES: u64 = 4;
+    const FRACTION: f64 = 0.9;
+    let Some(bound) = bound else {
+        let table = (keys / 2).max(1024).next_power_of_two();
+        // A record is an 8-byte header, the key, the generation word and the
+        // value, rounded to eight: 136 bytes.
+        let record = (8 + 16 + 8 + FASTER_VALUE as u64).div_ceil(8) * 8;
+        let gib = 1u64 << 30;
+        let log = (keys * record * 4).div_ceil(gib).max(1) * gib;
+        return Ok((table, log, FRACTION));
+    };
+    let half = (keys / 2).max(1024);
+    let table = if half.is_power_of_two() {
+        half
+    } else {
+        half.next_power_of_two() / 2
+    };
+    const OVERFLOW_PAGE: u64 = (1 << 20) * BUCKET;
+    let left = bound
+        .checked_sub(table * BUCKET + OVERFLOW_PAGE + bound / 4)
+        .ok_or_else(|| format!("a bound of {bound} bytes leaves FASTER no log beside its index"))?;
+    let pages = left / PAGE;
+    // At least two mutable pages beside the read-only ones.
+    if pages < HEAD_PAGES + 2 {
+        return Err(format!(
+            "a bound of {bound} bytes leaves FASTER {pages} log pages beside its index of \
+             {table} buckets, short of the {} it needs",
+            HEAD_PAGES + 2
+        ));
+    }
+    // FASTER takes the mutable pages as the fraction times the pages,
+    // truncated: half a page over leaves exactly the four read-only ones.
+    let mutable = FRACTION.min((pages - HEAD_PAGES) as f64 / pages as f64 + 0.5 / pages as f64);
+    Ok((table, pages * PAGE, mutable))
+}
+
+#[cfg(faster)]
+mod faster_ffi {
+    use std::os::raw::{c_char, c_int, c_void};
+    extern "C" {
+        pub fn fkv_open(
+            dir: *const c_char,
+            table_size: u64,
+            log_bytes: u64,
+            mutable_fraction: f64,
+        ) -> *mut c_void;
+        pub fn fkv_close(h: *mut c_void);
+        pub fn fkv_start_session(h: *mut c_void);
+        pub fn fkv_stop_session(h: *mut c_void);
+        pub fn fkv_upsert(h: *mut c_void, key: *const u8, value: *const u8) -> c_int;
+        pub fn fkv_read(h: *mut c_void, key: *const u8, out: *mut u8) -> c_int;
+        pub fn fkv_rmw(h: *mut c_void, key: *const u8, value: *const u8, out: *mut u8) -> c_int;
+        pub fn fkv_checkpoint(h: *mut c_void) -> c_int;
+        pub fn fkv_checkpoint_index(h: *mut c_void) -> c_int;
+    }
+}
+
+/// FASTER's key-value store (Microsoft's, its C++ store; the sources are
+/// fetched to `vendor/faster/src` at a pinned commit by `scripts/faster.sh`
+/// and called through the shim `vendor/faster/shim.cc`), the store the
+/// conventional advice names for unordered point gets and puts at the
+/// most throughput the cores give: a hash index over a hybrid log that
+/// updates in place while a record is in its mutable region.
+///
+/// Its guarantee is its own, `Guarantee::Memory`: a write is in the
+/// process's memory when it returns and FASTER has no setting that makes
+/// it more, so it sits in neither the durable group nor the buffered one,
+/// whose every commit is in the kernel. Its durability point is a
+/// checkpoint, as CPR runs it: the index checkpointed once on the store as
+/// opened, outside every timed window, and the hybrid log at each `sync`
+/// (waited for), which is where the buffered arms reach the device too.
+/// The log goes to the device by FASTER's own direct, asynchronous writes,
+/// in whole pages of 32 MiB, so a load's window, which ends at `sync`,
+/// carries one such write at the least. It has no ordered scan, so it runs
+/// every workload made of point operations and the harness leaves its scan
+/// workloads out (`Features::ordered_scan`); the arm does not recover a
+/// store, so it runs no recovery workload (`Features::reopen_for_write`);
+/// and it has no atomic batch: `write_batch` is its records upserted one
+/// by one.
+///
+/// Sized as FASTER's own benchmark sizes it: a hash index of half the
+/// store's keys in buckets, rounded up to a power of two, and the hybrid
+/// log's memory at four times the store's records, so every rung the
+/// in-memory scales run stays in memory and updates in place.
+#[cfg(faster)]
+pub struct Faster {
+    h: FasterHandle,
+    path: PathBuf,
+}
+
+/// The store's handle, which every session's thread uses: FASTER's store is
+/// thread-safe, and each thread runs a session of its own on it.
+#[cfg(faster)]
+#[derive(Clone, Copy)]
+struct FasterHandle(*mut std::os::raw::c_void);
+#[cfg(faster)]
+unsafe impl Send for FasterHandle {}
+#[cfg(faster)]
+unsafe impl Sync for FasterHandle {}
+
+const FASTER_VALUE: usize = 100;
+
+#[cfg(faster)]
+thread_local! {
+    /// Where a read's value lands: FASTER copies a value out under its
+    /// epoch and cannot lend it, so that copy is the caller's copy the
+    /// other engines make with `consume`, and no second one is made.
+    static FASTER_OUT: std::cell::RefCell<[u8; FASTER_VALUE]> =
+        const { std::cell::RefCell::new([0u8; FASTER_VALUE]) };
+}
+
+#[cfg(faster)]
+impl Faster {
+    pub fn create(path: &Path) -> Res<Faster> {
+        std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
+        let keys = match STORE_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => 1 << 20,
+            n => n,
+        };
+        let bound = STORE_BOUND.load(std::sync::atomic::Ordering::Relaxed);
+        let (table, log, mutable) = faster_sizes(keys, (bound > 0).then_some(bound))?;
+        let dir =
+            std::ffi::CString::new(path.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
+        let h = unsafe { faster_ffi::fkv_open(dir.as_ptr(), table, log, mutable) };
+        if h.is_null() {
+            return Err(format!(
+                "FASTER would not open a store at {}",
+                path.display()
+            ));
+        }
+        unsafe { faster_ffi::fkv_start_session(h) };
+        let f = Faster {
+            h: FasterHandle(h),
+            path: path.to_path_buf(),
+        };
+        if unsafe { faster_ffi::fkv_checkpoint_index(h) } != 0 {
+            return Err("FASTER's index checkpoint failed".to_string());
+        }
+        Ok(f)
+    }
+}
+
+#[cfg(faster)]
+fn faster_get(h: FasterHandle, key: &[u8]) -> Res<usize> {
+    if key.len() != 16 {
+        return Err(format!(
+            "FASTER's arm takes 16-byte keys, not {}",
+            key.len()
+        ));
+    }
+    FASTER_OUT.with(|o| {
+        let mut o = o.borrow_mut();
+        match unsafe { faster_ffi::fkv_read(h.0, key.as_ptr(), o.as_mut_ptr()) } {
+            1 => {
+                std::hint::black_box(o.as_slice());
+                Ok(FASTER_VALUE)
+            }
+            0 => Ok(0),
+            _ => Err("FASTER failed a read".to_string()),
+        }
+    })
+}
+
+#[cfg(faster)]
+impl Drop for Faster {
+    fn drop(&mut self) {
+        unsafe {
+            faster_ffi::fkv_stop_session(self.h.0);
+            faster_ffi::fkv_close(self.h.0);
+        }
+    }
+}
+
+/// A reader thread's FASTER: a session begun on the thread over the shared
+/// store, stopped when the reader goes.
+#[cfg(faster)]
+struct FasterReader {
+    h: FasterHandle,
+}
+
+#[cfg(faster)]
+impl ThreadReader for FasterReader {
+    fn get(&mut self, key: &[u8]) -> Res<usize> {
+        faster_get(self.h, key)
+    }
+    fn range(&mut self, _from: &[u8], _n: usize) -> Res<usize> {
+        Err("FASTER has no ordered scan".to_string())
+    }
+}
+
+#[cfg(faster)]
+impl Drop for FasterReader {
+    fn drop(&mut self) {
+        unsafe { faster_ffi::fkv_stop_session(self.h.0) };
+    }
+}
+
+/// One batch as FASTER takes it: its records upserted one by one.
+#[cfg(faster)]
+fn faster_upserts(h: FasterHandle, items: &[(&[u8], &[u8])]) -> Res<()> {
+    for &(k, v) in items {
+        if k.len() != 16 || v.len() != FASTER_VALUE {
+            return Err(format!(
+                "FASTER's arm takes 16-byte keys and {FASTER_VALUE}-byte values, not {} and {}",
+                k.len(),
+                v.len()
+            ));
+        }
+        if unsafe { faster_ffi::fkv_upsert(h.0, k.as_ptr(), v.as_ptr()) } != 0 {
+            return Err("FASTER refused a write".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// A writer thread's FASTER: a session begun on the thread over the shared
+/// store, stopped when the writer goes. Reads, upserts and FASTER's own
+/// read-modify-write, each as the store takes it from any thread.
+#[cfg(faster)]
+struct FasterWriter {
+    h: FasterHandle,
+}
+
+#[cfg(faster)]
+impl ThreadWriter for FasterWriter {
+    fn get(&mut self, key: &[u8]) -> Res<usize> {
+        faster_get(self.h, key)
+    }
+    fn update_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
+        faster_upserts(self.h, items)
+    }
+    fn rmw(&mut self, key: &[u8], value: &[u8]) -> Option<Res<usize>> {
+        if key.len() != 16 || value.len() != FASTER_VALUE {
+            return Some(Err(format!(
+                "FASTER's arm takes 16-byte keys and {FASTER_VALUE}-byte values, not {} and {}",
+                key.len(),
+                value.len()
+            )));
+        }
+        Some(FASTER_OUT.with(|o| {
+            let mut o = o.borrow_mut();
+            match unsafe {
+                faster_ffi::fkv_rmw(self.h.0, key.as_ptr(), value.as_ptr(), o.as_mut_ptr())
+            } {
+                1 => {
+                    std::hint::black_box(o.as_slice());
+                    Ok(FASTER_VALUE)
+                }
+                0 => Ok(0),
+                _ => Err("FASTER failed a read-modify-write".to_string()),
+            }
+        }))
+    }
+}
+
+#[cfg(faster)]
+impl Drop for FasterWriter {
+    fn drop(&mut self) {
+        unsafe { faster_ffi::fkv_stop_session(self.h.0) };
+    }
+}
+
+#[cfg(faster)]
+impl Engine for Faster {
+    fn name(&self) -> &'static str {
+        "faster"
+    }
+    fn features(&self) -> Features {
+        Features {
+            durable_commit: false,
+            transactions: false,
+            checksums: false,
+            reopen_for_write: false,
+            read_your_writes: true,
+            ordered_scan: false,
+        }
+    }
+    fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
+        faster_upserts(self.h, items)
+    }
+    fn get(&mut self, key: &[u8]) -> Res<usize> {
+        faster_get(self.h, key)
+    }
+    fn range(&mut self, _from: &[u8], _n: usize) -> Res<usize> {
+        Err("FASTER has no ordered scan".to_string())
+    }
+    fn thread_reader(&self) -> Res<ReaderOpener> {
+        let h = self.h;
+        Ok(Box::new(move || {
+            unsafe { faster_ffi::fkv_start_session(h.0) };
+            Ok(Box::new(FasterReader { h }) as Box<dyn ThreadReader>)
+        }))
+    }
+    fn thread_writers(&mut self, n: usize) -> Res<Vec<WriterOpener<'_>>> {
+        let h = self.h;
+        Ok((0..n)
+            .map(|_| {
+                Box::new(move || {
+                    unsafe { faster_ffi::fkv_start_session(h.0) };
+                    Ok(Box::new(FasterWriter { h }) as Box<dyn ThreadWriter>)
+                }) as WriterOpener<'_>
+            })
+            .collect())
+    }
+    fn sync(&mut self) -> Res<()> {
+        match unsafe { faster_ffi::fkv_checkpoint(self.h.0) } {
+            0 => Ok(()),
+            _ => Err("FASTER's checkpoint failed".to_string()),
+        }
+    }
+    fn size_bytes(&self) -> u64 {
+        dir_size(&self.path)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A write-once segment, plain and through an envelope.
+
+/// AES-256-GCM for the envelope arms: `ring`'s, behind the hook
+/// `supdb::crypt` takes its cipher through. The engine ships no cipher, so
+/// this is what a caller writes, as `examples/crypt.rs` has it.
+struct Gcm(ring::aead::LessSafeKey);
+
+impl Gcm {
+    fn new() -> Gcm {
+        Gcm::of(&[0x5a; 32])
+    }
+
+    /// The cipher under `key`: what a store under a cipher makes one of for
+    /// each key it draws (`supdb::StoreCipher`).
+    fn of(key: &[u8; 32]) -> Gcm {
+        let key =
+            ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, key).expect("a 32-byte key");
+        Gcm(ring::aead::LessSafeKey::new(key))
+    }
+}
+
+impl supdb::crypt::Aead for Gcm {
+    fn encrypt(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> [u8; 16] {
+        let nonce = ring::aead::Nonce::assume_unique_for_key(*nonce);
+        let tag = self
+            .0
+            .seal_in_place_separate_tag(nonce, ring::aead::Aad::from(aad), buf)
+            .expect("a chunk is far under the cipher's limit");
+        tag.as_ref().try_into().expect("a sixteen-byte tag")
+    }
+    fn decrypt(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8], tag: &[u8; 16]) -> bool {
+        let nonce = ring::aead::Nonce::assume_unique_for_key(*nonce);
+        self.0
+            .open_in_place_separate_tag(nonce, ring::aead::Aad::from(aad), (*tag).into(), buf, 0..)
+            .is_ok()
+    }
+}
+
+/// How a segment arm publishes its file and reads it back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Envelope {
+    /// The segment as it is written, read through a mapping.
+    None,
+    /// Encrypted at the load's `sync`, read through a reader that keeps
+    /// what it decrypts: `supdb::crypt`'s default.
+    Kept,
+    /// The same envelope through a reader that keeps nothing and decrypts
+    /// at each read (`ReadOptions::keep_bytes` of zero).
+    Bounded,
+}
+
+/// A finished segment behind one of its readers. Boxed alike, so that a
+/// read through either reaches its reader by the same steps: the reader
+/// that keeps what it decrypts is three times the plain one's size, and one
+/// boxed beside one not is a load the other arm does not make.
+enum SegBlob {
+    Plain(Box<supdb::Blob<supdb::MmapBytes>>),
+    Enc(Box<supdb::Blob<supdb::crypt::Encrypted<supdb::MmapBytes, Gcm>>>),
+}
+
+fn blob_get<B: supdb::Bytes>(b: &supdb::Blob<B>, key: &[u8]) -> Res<usize> {
+    let mut n = 0usize;
+    b.read_all(key, |v| n += consume(v))
+        .map_err(|e| e.to_string())?;
+    Ok(n)
+}
+
+fn blob_range<B: supdb::Bytes>(b: &supdb::Blob<B>, from: &[u8], n: usize) -> Res<usize> {
+    let mut bytes = 0usize;
+    b.scan(from, n, |_k, v| bytes += consume(v))
+        .map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+impl SegBlob {
+    fn get(&self, key: &[u8]) -> Res<usize> {
+        match self {
+            SegBlob::Plain(b) => blob_get(b, key),
+            SegBlob::Enc(b) => blob_get(b, key),
+        }
+    }
+    fn range(&self, from: &[u8], n: usize) -> Res<usize> {
+        match self {
+            SegBlob::Plain(b) => blob_range(b, from, n),
+            SegBlob::Enc(b) => blob_range(b, from, n),
+        }
+    }
+}
+
+/// A write-once segment: the load's keys through `SegmentWriter` as they
+/// arrive, the file finished at `sync` and read by `Blob` from then on.
+///
+/// The other producer of the format, and the one a published index is made
+/// by: sorted input in, one immutable file out. It takes the ordered load
+/// and nothing after it that writes -- a shuffled load, an update and a mix
+/// with writes are refused by name -- so its passes are `load`, `read` and
+/// `scan`, threaded or not, and it is an arm for a pairing, never the
+/// roster's. What it is here for is the envelope: the same file published
+/// encrypted (`supdb::crypt`) and read through each of the two readers,
+/// beside itself read plain, in one process.
+///
+/// `sync` is where the file is finished and, for an envelope, encrypted,
+/// the plain file removed and the envelope synced, so the load's rate has
+/// the encryption in it; the readers are opened there too, outside every
+/// read pass, as a store's are. An envelope arm writes its plain file to
+/// memory (`/dev/shm`, where there is one) and only the envelope to the
+/// store's directory: a plain file written beside the envelope is the
+/// segment written to the device twice, half the load's rate in the first
+/// pairing of these arms, and it is the plaintext on the device, which is
+/// what the envelope was for. `blocks` writes every value into a block
+/// where the engine's own shape keeps a hundred bytes inline in the index
+/// record: inline, a read touches the index alone, which any reader holds
+/// after its open, and the envelope's cost at a read shows only where the
+/// read reaches a block.
+pub struct Segment {
+    dir: PathBuf,
+    /// Where the writer writes: the store's directory, or memory for a
+    /// segment that is published as an envelope.
+    plain: PathBuf,
+    envelope: Envelope,
+    blocks: bool,
+    writer: Option<supdb::SegmentWriter>,
+    blob: Option<std::sync::Arc<SegBlob>>,
+}
+
+/// Plain files in memory, one a segment, named apart.
+static SEGMENT_TEMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl Segment {
+    fn create(dir: &Path, envelope: Envelope, blocks: bool) -> Res<Segment> {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let shm = Path::new("/dev/shm");
+        let plain = if envelope != Envelope::None && shm.is_dir() {
+            let n = SEGMENT_TEMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            shm.join(format!(
+                "supdb-bench-segment-{}-{n}.sup",
+                std::process::id()
+            ))
+        } else {
+            dir.join("segment.sup")
+        };
+        let mut writer =
+            supdb::SegmentWriter::create(&plain, &Default::default()).map_err(|e| e.to_string())?;
+        // The engine's own bound on an inline run, or none.
+        let inline = supdb::Options::default().inline_bytes;
+        writer.set_inline_max(if blocks { 0 } else { inline });
+        Ok(Segment {
+            dir: dir.to_path_buf(),
+            plain,
+            envelope,
+            blocks,
+            writer: Some(writer),
+            blob: None,
+        })
+    }
+
+    fn reader(&self) -> Res<&std::sync::Arc<SegBlob>> {
+        self.blob
+            .as_ref()
+            .ok_or_else(|| "a write-once segment is read after its sync".to_string())
+    }
+}
+
+struct SegmentReader(std::sync::Arc<SegBlob>);
+
+impl ThreadReader for SegmentReader {
+    fn get(&mut self, key: &[u8]) -> Res<usize> {
+        self.0.get(key)
+    }
+    fn range(&mut self, from: &[u8], n: usize) -> Res<usize> {
+        self.0.range(from, n)
+    }
+}
+
+impl Engine for Segment {
+    fn name(&self) -> &'static str {
+        match (self.blocks, self.envelope) {
+            (false, Envelope::None) => "supdb-segment",
+            (false, Envelope::Kept) => "supdb-segment-enc",
+            (false, Envelope::Bounded) => "supdb-segment-encbounded",
+            (true, Envelope::None) => "supdb-segmentblocks",
+            (true, Envelope::Kept) => "supdb-segmentblocks-enc",
+            (true, Envelope::Bounded) => "supdb-segmentblocks-encbounded",
+        }
+    }
+    fn features(&self) -> Features {
+        Features {
+            // Nothing is durable, or readable, before the one `sync`.
+            durable_commit: false,
+            transactions: false,
+            checksums: true,
+            reopen_for_write: false,
+            read_your_writes: false,
+            ordered_scan: true,
+        }
+    }
+    fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
+        let w = self
+            .writer
+            .as_mut()
+            .ok_or("a write-once segment takes no write after its sync")?;
+        for &(k, v) in items {
+            // The writer refuses a key out of order, which is what a
+            // shuffled load hands it.
+            w.begin(k).map_err(|e| e.to_string())?;
+            w.value(v);
+            w.end().map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+    fn update_batch(&mut self, _items: &[(&[u8], &[u8])]) -> Res<()> {
+        Err("a write-once segment takes no update".into())
+    }
+    fn get(&mut self, key: &[u8]) -> Res<usize> {
+        self.reader()?.get(key)
+    }
+    fn range(&mut self, from: &[u8], n: usize) -> Res<usize> {
+        self.reader()?.range(from, n)
+    }
+    fn thread_reader(&self) -> Res<ReaderOpener> {
+        // One reader, shared: a `Blob` is, and a kept chunk is every
+        // thread's once any of them has decrypted it.
+        let blob = self.reader()?.clone();
+        Ok(Box::new(move || {
+            Ok(Box::new(SegmentReader(blob)) as Box<dyn ThreadReader>)
+        }))
+    }
+    fn sync(&mut self) -> Res<()> {
+        let Some(w) = self.writer.take() else {
+            return Ok(());
+        };
+        let e = |e: std::io::Error| e.to_string();
+        let plain = self.plain.clone();
+        w.finish(1).map_err(e)?;
+        if self.envelope == Envelope::None {
+            let src = supdb::MmapBytes::open(&plain).map_err(e)?;
+            let blob = Box::new(supdb::Blob::open(src).map_err(e)?);
+            self.blob = Some(SegBlob::Plain(blob).into());
+            return Ok(());
+        }
+        let stored = self.dir.join("segment.sup.enc");
+        {
+            let src = supdb::MmapBytes::open(&plain).map_err(e)?;
+            let mut out = std::fs::File::create(&stored).map_err(e)?;
+            supdb::crypt::encrypt(&src, &mut out, &Gcm::new(), &Default::default()).map_err(e)?;
+            out.sync_all().map_err(e)?;
+        }
+        std::fs::remove_file(&plain).map_err(e)?;
+        let mut opts = supdb::crypt::ReadOptions::default();
+        if self.envelope == Envelope::Bounded {
+            opts.keep_bytes = 0;
+        }
+        let src = supdb::MmapBytes::open(&stored).map_err(e)?;
+        let src = supdb::crypt::Encrypted::open_with(src, Gcm::new(), &opts).map_err(e)?;
+        let blob = Box::new(supdb::Blob::open(src).map_err(e)?);
+        self.blob = Some(SegBlob::Enc(blob).into());
+        Ok(())
+    }
+    fn size_bytes(&self) -> u64 {
+        dir_size(&self.dir)
+    }
+}
+
+impl Drop for Segment {
+    fn drop(&mut self) {
+        // A segment dropped before its sync leaves its plain file, and one
+        // in memory is under nobody's directory to be removed with it.
+        if self.writer.take().is_some() {
+            let _ = std::fs::remove_file(&self.plain);
+        }
     }
 }
 
@@ -9154,21 +17060,43 @@ use crate::row::Guarantee;
 /// Every arm a run measures, in the order they are interleaved. Each is a
 /// shipping supdb configuration or the comparator a user would otherwise
 /// pick. Comparisons are made within a guarantee, never across one.
-pub const ARMS: [&str; 13] = [
-    "supdb",
-    "supdb-nozpages",
-    "supdb-forms",
-    "supdb-settle",
-    "supdb-nosnap",
-    "supdb-noadvice",
-    "supdb-nocache",
-    "supdb-cache256",
-    "lmdb",
-    "rocksdb-tuned",
-    "supdb-ingest",
-    "lmdb-nosync",
-    "rocksdb-tuned-nosync",
-];
+///
+/// `faster` is last, and in the roster where it is built (`cfg(faster)`,
+/// Linux x86-64): the store a user would otherwise pick for point gets and
+/// puts alone. Its guarantee is its own (`Guarantee::Memory`): a write is
+/// in the process until a checkpoint. `supdb-held` is ahead of it, the one
+/// supdb arm of that guarantee (`SyncPolicy::Explicit`), and in the roster
+/// where `faster` is and nowhere else, since the pair is what it is
+/// measured for. The two differ on what FASTER has no setting for, which
+/// the matching check is told by name (`ALLOWED_GAPS`).
+macro_rules! roster {
+    ($($also:literal),*) => {
+        [
+            "supdb",
+            "supdb-nozpages",
+            "supdb-forms",
+            "supdb-settle",
+            "supdb-nosnap",
+            "supdb-noadvice",
+            "supdb-nocache",
+            "supdb-cache256",
+            "lmdb",
+            "rocksdb-tuned",
+            "supdb-ingest",
+            "lmdb-nosync",
+            "rocksdb-tuned-nosync",
+            $($also),*
+        ]
+    };
+}
+#[cfg(faster)]
+pub const ARMS: [&str; 15] = ARMS_EVERYWHERE;
+#[cfg(not(faster))]
+pub const ARMS: [&str; 13] = roster!();
+/// `ARMS` as a host that builds FASTER has it, named on every host: the
+/// order the figures draw a row's curves in (`drawn_order`), since a row is
+/// drawn wherever it is read and not only where it was measured.
+pub const ARMS_EVERYWHERE: [&str; 15] = roster!("supdb-heldnoframes", "faster");
 
 /// The arms a bounded run (`Scale::Ooc`) measures by default: the default
 /// and the three shipping options whose difference is what a read past
@@ -9190,16 +17118,85 @@ pub const ARMS: [&str; 13] = [
 /// while, a second comparison that read the same question against a
 /// weaker configuration. The buffered group is not here: a bounded row is
 /// about reads from the device, and a buffered load reads nothing a
-/// durable one does not. `--arms` overrides it as it does `ARMS`.
-pub const OOC_ARMS: [&str; 7] = [
+/// durable one does not. FASTER's group is, where FASTER is built, with
+/// `supdb-heldpart` beside it -- `supdb` under FASTER's promise, the
+/// bounded roster's own shape, where the in-core roster's `supdb-held` is
+/// the buffered arm's (`Supdb::create_held_part`): a store larger than
+/// memory is what FASTER's log
+/// is made for, its tail in memory and the rest read from the device past
+/// the page cache, so its reads past the bound are a different engine's
+/// answer to the same question, with its index and the in-memory part of
+/// its log divided from the bound as a user of it would divide them
+/// (`faster_sizes`). `--arms` overrides it as it does `ARMS`.
+macro_rules! ooc_roster {
+    ($($also:literal),*) => {
+        [
+            "supdb",
+            "supdb-nocache",
+            "supdb-cache256tofit",
+            "supdb-noadvice",
+            "supdb-nozpages",
+            "lmdb-nordahead",
+            "rocksdb-tuned",
+            "rocksdb-tuned-lz4",
+            $($also),*
+        ]
+    };
+}
+#[cfg(faster)]
+pub const OOC_ARMS: [&str; 10] = OOC_ARMS_EVERYWHERE;
+#[cfg(not(faster))]
+pub const OOC_ARMS: [&str; 8] = ooc_roster!();
+/// `OOC_ARMS` as a host that builds FASTER has it, as `ARMS_EVERYWHERE` is
+/// `ARMS`.
+pub const OOC_ARMS_EVERYWHERE: [&str; 10] = ooc_roster!("supdb-heldpart", "faster");
+
+/// The stores encrypted at rest, each beside the plain store it is the
+/// encryption of: the engine under a cipher of the caller's
+/// (`supdb-cipher`), and the two comparators under theirs (`enc.rs`) --
+/// LMDB's 1.0 line behind its page hook and RocksDB on its encrypted Env.
+/// Never the roster's: they are a build of their own (feature `enc`), and
+/// what they are for is one question, whether the engine under a cipher
+/// reads and writes ahead of what a user who needs a store encrypted would
+/// otherwise pick. `bench run --arms` with this list, in that build, is the
+/// row that answers it; the buffered group is `ENC_BUFFERED_ARMS`.
+pub const ENC_ARMS: [&str; 6] = [
     "supdb",
-    "supdb-nocache",
-    "supdb-cache256tofit",
-    "supdb-noadvice",
-    "supdb-nozpages",
-    "lmdb-nordahead",
+    "supdb-cipher",
+    "lmdb3",
+    "lmdb3-enc",
     "rocksdb-tuned",
+    "rocksdb-tuned-enc",
 ];
+
+/// `ENC_ARMS`' buffered group.
+pub const ENC_BUFFERED_ARMS: [&str; 6] = [
+    "supdb-ingest",
+    "supdb-ingestcipher",
+    "lmdb3-nosync",
+    "lmdb3-nosync-enc",
+    "rocksdb-tuned-nosync",
+    "rocksdb-tuned-nosync-enc",
+];
+
+/// What an encrypted comparator's name answers in a build without them.
+#[cfg(not(feature = "enc"))]
+const NO_ENC: &str = "the encrypted comparators are a build of their own: \
+    cargo build --release --no-default-features --features enc --bin bench";
+
+/// What an `lmdb` arm's name answers in the build of the encrypted
+/// comparators, where LMDB's 1.0 line stands in the released one's place.
+#[cfg(not(feature = "lmdb"))]
+const NO_LMDB: &str = "this build holds LMDB's 1.0 line in the released one's place \
+    (feature enc): lmdb3, lmdb3-nosync, lmdb3-enc, lmdb3-nosync-enc";
+
+/// Whether the arm writes one file, once, from keys in order: the segment
+/// arms. Such an arm has the ordered load and the reads over it and
+/// nothing else, so the runner makes it no second store for a shuffled
+/// load (`run::one_pass`).
+pub fn write_once(arm: &str) -> bool {
+    arm.starts_with("supdb-segment")
+}
 
 pub fn guarantee(arm: &str) -> Option<Guarantee> {
     Some(match arm {
@@ -9232,7 +17229,30 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-nosnap"
         | "supdb-noadvice"
         | "supdb-advicerandom"
+        | "supdb-norecordahead"
+        | "supdb-indexzeropage"
+        | "supdb-livefirst"
+        | "supdb-memfnv"
         | "supdb-nocache"
+        | "supdb-dirkey"
+        | "supdb-cipher"
+        | "supdb-cipher64"
+        | "supdb-cipherlog"
+        | "supdb-cipherauto"
+        | "supdb-ciphernoauto"
+        | "supdb-cipheronefile"
+        | "supdb-cipherautoonefile"
+        | "supdb-cipherautolandmodel"
+        | "supdb-cipherautomergeapart"
+        | "supdb-cipherautomergestream"
+        | "supdb-cipherautodropskeep"
+        | "supdb-cipherautorewarmbeside"
+        | "supdb-cipherautoaheadflat"
+        | "supdb-cipherzpages"
+        | "supdb-cipherzstride"
+        | "supdb-cipherzstrideapart"
+        | "supdb-cipherzstridehalf"
+        | "supdb-cipherhalf"
         | "supdb-nocacheordread"
         | "supdb-nocachezpages"
         | "supdb-nocachezpagesnodrop"
@@ -9264,8 +17284,24 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-cache64tofitzpagesrecordrawdecode"
         | "supdb-nocachezpagesheads"
         | "supdb-nocachezpagesprefetch"
+        | "supdb-nocachezstride"
+        | "supdb-nocachezstrideprefetch"
+        | "supdb-cache64tofitzstride"
+        | "supdb-cache64tofitzstrideprefetch"
+        | "supdb-cache64tofitzstridedrop"
+        | "supdb-cache64tofitzstridedrop2m"
+        | "supdb-cache64tofitzstridedrop3m"
+        | "supdb-cache64tofitzstridedrop5m"
+        | "supdb-cache64tofitzstridedrop7m"
         | "supdb-nocachezpagesrankwalk"
         | "supdb-nocachezpagesonegroup"
+        | "supdb-nocachezpagesgroup1k"
+        | "supdb-nocachezpagesnopointkeys"
+        | "supdb-nocachezpagesnofilter"
+        | "supdb-znofilter"
+        | "supdb-zfilterahead"
+        | "supdb-zhotfast"
+        | "supdb-nocachezpagesfilterahead"
         | "supdb-nocachezpagessettle"
         | "supdb-autozpages"
         | "supdb-nozpages"
@@ -9329,7 +17365,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-lendbursts"
         | "supdb-inlineall"
         | "supdb-lazysettle"
-        | "supdb-settlebuilds"
+        | "supdb-settlelate"
         | "supdb-walsync"
         | "supdb-nodrainsnap"
         | "supdb-sealcopyfar"
@@ -9345,7 +17381,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-noheadwillneed"
         | "supdb-nomergechain"
         | "supdb-mergeuncapped"
-        | "supdb-mergepar2"
+        | "supdb-mergeone"
         | "supdb-sealfloorooc"
         | "supdb-cacheraw"
         | "supdb-nofitshort"
@@ -9353,13 +17389,57 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-zahead1"
         | "supdb-zsamplegap"
         | "supdb-zinstallwaits"
+        | "supdb-zrecodeauto"
+        | "supdb-zreparse"
+        | "supdb-zaheadscans"
+        | "supdb-nozfinish"
+        | "supdb-bgidle"
+        | "supdb-mergeahead"
+        | "supdb-zparse"
         | "supdb-nozpagesnofitshort"
-        | "supdb-nozpagesmergepar2"
+        | "supdb-nozpagesmergeone"
         | "supdb-boundarytop"
         | "supdb-nodirwillneed"
         | "supdb-noboundsheadwillneed"
-        | "supdb-aheadooc"
-        | "supdb-chainwrites"
+        | "supdb-aheadincore"
+        | "supdb-aheadcold"
+        | "supdb-aheadeager"
+        | "supdb-aheadfirst"
+        | "supdb-rebasedrops"
+        | "supdb-settleshedunbound"
+        | "supdb-rebasedropsshed"
+        | "supdb-settleformnear"
+        | "supdb-settlegallop"
+        | "supdb-settlepatchwhole"
+        | "supdb-settleloads"
+        | "supdb-settlesortstwice"
+        | "supdb-settlepatchstaged"
+        | "supdb-settlenoconvert"
+        | "supdb-settleconvertquiet"
+        | "supdb-settlefat"
+        | "supdb-settlevaluenear"
+        | "supdb-settlenoahead"
+        | "supdb-settletablenear"
+        | "supdb-headslook"
+        | "supdb-headsmapped"
+        | "supdb-zpointwhole"
+        | "supdb-znopointkeys"
+        | "supdb-zpointplain"
+        | "supdb-zscanputs"
+        | "supdb-zpromote"
+        | "supdb-zpromotestarts"
+        | "supdb-zwalkwhole"
+        | "supdb-zbulkmemo"
+        | "supdb-zbulknoahead"
+        | "supdb-zbulkpart"
+        | "supdb-zbulkaheadwithin"
+        | "supdb-zbulksearch"
+        | "supdb-zflatshort"
+        | "supdb-zhotstarts2"
+        | "supdb-zhotstarts3"
+        | "supdb-nohotstarts"
+        | "supdb-zmemoplain"
+        | "supdb-nochainwrites"
         | "supdb-noland"
         | "supdb-landnearscans"
         | "supdb-noidleplan"
@@ -9390,8 +17470,53 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-deferbursts"
         | "supdb-passyield"
         | "supdb-cachenoauto"
+        | "supdb-cacheeighth"
+        | "supdb-settlelazyraw"
+        | "supdb-mergesync1m"
+        | "supdb-zbacknow"
+        | "supdb-norewarm"
+        | "supdb-rewarmtrim"
+        | "supdb-norewarmraw"
+        | "supdb-zrewarmrawscans"
+        | "supdb-rewarmrawnomap"
+        | "supdb-zrewarmturn"
+        | "supdb-zrewarmtick"
+        | "supdb-snapfolded"
+        | "supdb-snapfat"
+        | "supdb-snapold"
+        | "supdb-headsmodel"
+        | "supdb-snapkept"
+        | "supdb-zbuycross"
+        | "supdb-jobsmappedbuycross"
+        | "supdb-jobspooledbuycross"
+        | "supdb-nocopiesfit"
+        | "supdb-chaincovered"
+        | "supdb-nocopiesfitchain"
+        | "supdb-formsoffbuilt"
+        | "supdb-nozjobs"
+        | "supdb-nozjobsrewarm"
+        | "supdb-formson"
+        | "supdb-formsoffkept"
+        | "supdb-snapdrops"
+        | "supdb-mergedropscovered"
+        | "supdb-mergedropsrecords"
+        | "supdb-sameblocksrecords"
+        | "supdb-settleroomstill"
+        | "supdb-zgroup1k"
+        | "supdb-settlespan"
+        | "supdb-nopacesyncs"
+        | "supdb-pacesyncsraw"
+        | "supdb-pacesyncs5"
+        | "supdb-oocz"
+        | "supdb-fillposted"
+        | "supdb-walappend"
+        | "supdb-walprefill"
+        | "supdb-walaheadflat"
+        | "supdb-walaheadbeside"
+        | "supdb-zsettleloose"
         | "supdb-norecycle"
         | "supdb-heapblocks"
+        | "supdb-nopool"
         | "supdb-keysarena"
         | "supdb-noalert"
         | "supdb-ordlog"
@@ -9411,12 +17536,154 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-convertcap"
         | "supdb-shortpass"
         | "supdb-noyield"
+        | "supdb-fillholds"
+        | "supdb-notrim"
+        | "supdb-fencekeys"
+        | "supdb-zsamplefills"
+        | "supdb-znohotraw"
+        | "supdb-zbusyevery"
+        | "supdb-zhotline"
+        | "supdb-memo64"
+        | "supdb-zhotaskidle"
+        | "supdb-zhotgrowth5"
+        | "supdb-zhotfillquiet"
+        | "supdb-scanrawahead"
+        | "supdb-zrewarminstall"
+        | "supdb-zhotresident"
+        | "supdb-settlegated"
+        | "supdb-ingestsettlegated"
+        | "supdb-readhashes"
+        | "supdb-ingestreadhashes"
+        | "supdb-readnoahead"
+        | "supdb-ingestreadnoahead"
+        | "supdb-formahead"
+        | "supdb-ingestformahead"
+        | "supdb-sparsespan"
+        | "supdb-ingestsparsespan"
+        | "supdb-runsheld"
+        | "supdb-ingestrunsheld"
+        | "supdb-copyspan"
+        | "supdb-ingestcopyspan"
+        | "supdb-identityblob"
+        | "supdb-ingestidentityblob"
+        | "supdb-copythree"
+        | "supdb-ingestcopythree"
+        | "supdb-headsgate"
+        | "supdb-frozencount"
+        | "supdb-settlesearch"
+        | "supdb-ingestsettlesearch"
+        | "supdb-settlesources"
+        | "supdb-ingestsettlesources"
+        | "supdb-scanlevers"
+        | "supdb-ingestscanlevers"
+        | "supdb-densefrom"
+        | "supdb-ingestdensefrom"
+        | "supdb-convert16"
+        | "supdb-ingestconvert16"
+        | "supdb-widefull"
+        | "supdb-ingestwidefull"
+        | "supdb-lonetombs"
+        | "supdb-ingestlonetombs"
+        | "supdb-widewalks"
+        | "supdb-ingestwidewalks"
+        | "supdb-widecopyfixed"
+        | "supdb-ingestwidecopyfixed"
+        | "supdb-pacesyncsbatch"
+        | "supdb-pacesyncsthresholds"
+        | "supdb-probestwice"
+        | "supdb-ingestprobestwice"
+        | "supdb-pointexts"
+        | "supdb-ingestpointexts"
+        | "supdb-pointsources"
+        | "supdb-ingestpointsources"
+        | "supdb-layersasone"
+        | "supdb-ingestlayersasone"
+        | "supdb-settlebuildsfiled"
+        | "supdb-ingestsettlebuildsfiled"
+        | "supdb-ingestpromote"
+        | "supdb-scanrawpaced"
+        | "supdb-noscanrawahead"
+        | "supdb-zseekseed"
+        | "supdb-zrecord"
+        | "supdb-zhotcoldback"
+        | "supdb-sweepwalks"
+        | "supdb-copyprefetchwhole"
+        | "supdb-zhotskewroom"
+        | "supdb-zhotskewroomhyst"
+        | "supdb-zrewarmwait"
+        | "supdb-zrewarmbeside"
+        | "supdb-zstride"
+        | "supdb-zstrideroom"
+        | "supdb-zstrideconv"
+        | "supdb-zstrideroomconv"
+        | "supdb-zstrideroomconvask"
+        | "supdb-zstrideroomconvaskhot"
+        | "supdb-zstrideall"
+        | "supdb-zblock"
+        | "supdb-zdropagain"
+        | "supdb-zstridealldropagain"
+        | "supdb-zstrideallcdrop"
+        | "supdb-zstridealldropagaincdrop"
+        | "supdb-zsparse"
+        | "supdb-zsparsebuild"
+        | "supdb-zsparsebuildstep"
+        | "supdb-zcursorsteps"
+        | "supdb-boundsbyrecord"
+        | "supdb-landboundsalways"
+        | "supdb-boundsold"
+        | "supdb-merge3"
+        | "supdb-quiet0"
+        | "supdb-quietany"
+        | "supdb-jobsmapped"
+        | "supdb-zstridealldropagainjobs"
+        | "supdb-zmemoslab"
+        | "supdb-zstrideallslab"
+        | "supdb-jobsshort"
+        | "supdb-jobsheap"
+        | "supdb-onefile"
+        | "supdb-ingestonefile"
+        | "supdb-nobuycross"
+        | "supdb-drainreadable"
+        | "supdb-drainstrict"
+        | "supdb-syncbeside"
+        | "supdb-syncafter"
+        | "supdb-directfull"
+        | "supdb-closeseal"
+        | "supdb-bloomalways"
+        | "supdb-landfresh"
+        | "supdb-runcreate"
+        | "supdb-jobspooled"
+        | "supdb-zslabjobs"
+        | "supdb-zstrideallslabjobs"
+        | "supdb-zdriveend"
+        | "supdb-zcrossraw"
+        | "supdb-zloadend"
+        | "supdb-znoaskdropped"
+        | "supdb-znodriveend"
+        | "supdb-znocrossraw"
+        | "supdb-zaskdropped"
+        | "supdb-zparsestart"
+        | "supdb-zgreedy"
+        | "supdb-znoflat"
+        | "supdb-znohotfill"
+        | "supdb-zwalkowns"
+        | "supdb-zviewperopen"
+        | "supdb-znogroupahead"
+        | "supdb-norunbuilds"
+        | "supdb-blockcursors"
+        | "supdb-leancopyprefetch"
+        | "supdb-pacedprefetch"
         | "supdb-postedyield"
         | "supdb-behindyield"
         | "supdb-bg"
         | "supdb-bglag"
         | "lmdb"
         | "lmdb-nordahead"
+        | "lmdb3"
+        | "lmdb3-enc"
+        | "dense"
+        | "rocksdb-tuned-lz4"
+        | "rocksdb-tuned-enc"
         | "rocksdb-tuned" => Guarantee::Durable,
         "supdb-ingest"
         | "supdb-ingestleave"
@@ -9438,6 +17705,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestconvertcap"
         | "supdb-ingestshortpass"
         | "supdb-ingestnoyield"
+        | "supdb-ingestfillholds"
         | "supdb-ingestpostedyield"
         | "supdb-ingestbehindyield"
         | "supdb-ingestpiecesonly"
@@ -9451,10 +17719,17 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestrefvals"
         | "supdb-ingestrowatclose"
         | "supdb-ingestlendbursts"
-        | "supdb-ingestnopace"
+        | "supdb-ingestpaced"
+        | "supdb-ingestsettleloads"
+        | "supdb-ingestsettlesortstwice"
+        | "supdb-ingestsettlestaged"
+        | "supdb-ingestsettlenoconvert"
+        | "supdb-ingestsettleconvertquiet"
+        | "supdb-ingestsettlefat"
+        | "supdb-ingestpacelends"
         | "supdb-ingestinlineall"
         | "supdb-ingestlazysettle"
-        | "supdb-ingestsettlebuilds"
+        | "supdb-ingestsettlelate"
         | "supdb-ingestwalsync"
         | "supdb-ingestnodrainsnap"
         | "supdb-ingestsealcopyfar"
@@ -9470,12 +17745,12 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestnoheadwillneed"
         | "supdb-ingestnomergechain"
         | "supdb-ingestmergeuncapped"
-        | "supdb-ingestmergepar2"
+        | "supdb-ingestmergeone"
         | "supdb-ingestboundarytop"
         | "supdb-ingestnodirwillneed"
         | "supdb-ingestnoboundsheadwillneed"
-        | "supdb-ingestaheadooc"
-        | "supdb-ingestchainwrites"
+        | "supdb-ingestaheadincore"
+        | "supdb-ingestnochainwrites"
         | "supdb-ingestnoland"
         | "supdb-ingestlandnearscans"
         | "supdb-ingestnoidleplan"
@@ -9485,6 +17760,13 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestwake"
         | "supdb-ingestnoprefetch"
         | "supdb-ingestdirplain"
+        | "supdb-ingestsyncbeside"
+        | "supdb-ingestsyncafter"
+        | "supdb-ingestdirectfull"
+        | "supdb-ingestcloseseal"
+        | "supdb-ingestbloomalways"
+        | "supdb-ingestlandfresh"
+        | "supdb-ingestruncreate"
         | "supdb-ingestsettlefar"
         | "supdb-ingesttofit"
         | "supdb-ingestprefetch1k"
@@ -9499,6 +17781,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestlatesync"
         | "supdb-ingestnorecycle"
         | "supdb-ingestheapblocks"
+        | "supdb-ingestnopool"
         | "supdb-ingestkeysarena"
         | "supdb-ingestnoalert"
         | "supdb-ingestordlog"
@@ -9511,14 +17794,98 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestbglag"
         | "supdb-ingesthold"
         | "lmdb-nosync"
+        | "lmdb3-nosync"
+        | "lmdb3-nosync-enc"
         | "rocksdb-nosync"
-        | "rocksdb-tuned-nosync" => Guarantee::Buffered,
+        | "rocksdb-tuned-nosync"
+        | "rocksdb-tuned-nosync-enc"
+        | "supdb-ingestdirkey"
+        | "supdb-ingestcipher"
+        | "supdb-ingestcipherlog"
+        | "supdb-ingestcipherauto"
+        | "supdb-ingestciphernoauto"
+        | "supdb-ingestcipherautoonefile"
+        // A write-once segment makes nothing durable before its one sync.
+        | "supdb-segment"
+        | "supdb-segment-enc"
+        | "supdb-segment-encbounded"
+        | "supdb-segmentblocks"
+        | "supdb-segmentblocks-enc"
+        | "supdb-segmentblocks-encbounded" => Guarantee::Buffered,
+        // FASTER's promise and no stronger one: a commit is in the process
+        // when the call returns and on the device at the next `sync`.
+        "supdb-held"
+        | "supdb-held1m"
+        | "supdb-held8m"
+        | "supdb-heldmarch"
+        | "supdb-heldpart"
+        | "supdb-heldpartfrozencount"
+        | "supdb-heldpartsettleconvertquiet"
+        | "supdb-heldnfsettleconvertquiet"
+        | "supdb-heldnoframes"
+        | "supdb-heldnfnocache"
+        | "supdb-heldnorecordahead"
+        | "supdb-heldnoalert"
+        | "supdb-heldinline"
+        | "supdb-heldindexzeropage"
+        | "supdb-heldlivefirst"
+        | "supdb-heldmemfnv"
+        | "supdb-heldinplace"
+        | "supdb-heldinplacepieces"
+        | "supdb-heldnfinline"
+        | "supdb-heldshared"
+        | "supdb-heldsharednorecycle"
+        | "supdb-heldsharedbig"
+        | "supdb-heldsharedbignoahead"
+        | "supdb-heldsharedbigcapindex"
+        | "supdb-heldsharedbignorecords"
+        | "supdb-heldsharedbignoinplace"
+        | "supdb-heldsharedbignolean"
+        | "supdb-heldsharedbigasym"
+        | "supdb-heldsharedbignohuge"
+        | "supdb-heldsharedbigeagerlen"
+        | "supdb-heldsharedbignowords"
+        | "supdb-heldsharedbignolone"
+        | "supdb-heldsharedbignofall"
+        | "supdb-heldsharedbigfallalways"
+        | "supdb-heldsharedbigrmwprobes"
+        | "supdb-heldnoshare"
+        | "supdb-heldnopopulate"
+        | "supdb-heldhandle"
+        | "supdb-heldfiles"
+        | "supdb-heldsettleloads"
+        | "supdb-heldsettlesortstwice"
+        | "supdb-heldsettlestaged"
+        | "supdb-heldsettlenoconvert"
+        | "supdb-heldsettlefat"
+        | "supdb-heldpaced"
+        | "supdb-heldpacelends"
+        | "supdb-heldbatch1"
+        | "proto-shared"
+        | "faster" => Guarantee::Memory,
         _ => return None,
     })
 }
 
-/// Open an arm on a fresh directory. `map_gb` sizes LMDB's map; the other
-/// engines grow on their own.
+/// The reads a light form takes before its conversion for
+/// `supdb-densefrom`, from `CONVREADS` (none where unset).
+fn conv_reads_env() -> u32 {
+    std::env::var("CONVREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
+/// The writer's copy line for `supdb-densefrom`, from `DENSEFROM` (four
+/// where unset), at least one.
+fn dense_from_env() -> usize {
+    std::env::var("DENSEFROM")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4)
+        .max(1)
+}
+
 /// A supdb arm opened by its constructor, outside `open`: a `Supdb` is a
 /// few kilobytes, and the match built every arm's in a slot of its own in
 /// `open`'s frame, two megabytes at three hundred arms -- the default
@@ -9526,6 +17893,32 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
 #[inline(never)]
 fn supdb_arm(make: fn(&Path) -> Res<Supdb>, dir: &Path) -> Res<Box<dyn Engine>> {
     Ok(Box::new(make(dir)?))
+}
+
+thread_local! {
+    /// Set while `reopen` opens an arm: the supdb arms' one constructor
+    /// (`Supdb::with_policy`) opens the store at its path where this is
+    /// set and creates one where it is not. A flag and not an argument
+    /// because every arm's constructor is a `fn(&Path)` that ends there.
+    static REOPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Open the store an arm left at `dir`, under the arm's own options: what
+/// the recovery workload times after a crash (`run::recover_store`). A
+/// supdb arm opens with `Db::open`, which replays what the crash left;
+/// LMDB and RocksDB open what is there by the call that made it. An arm
+/// with no store at `dir` is an error for supdb and a fresh store for the
+/// comparators, so a caller checks what it reads back.
+pub fn reopen(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            REOPEN.with(|r| r.set(false));
+        }
+    }
+    REOPEN.with(|r| r.set(true));
+    let _reset = Reset;
+    open(arm, dir, map_gb)
 }
 
 pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
@@ -9563,6 +17956,31 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-noadvice" => supdb_arm(Supdb::create_noadvice, dir)?,
         "supdb-advicerandom" => supdb_arm(Supdb::create_advicerandom, dir)?,
         "supdb-nocache" => supdb_arm(Supdb::create_nocache, dir)?,
+        "supdb-dirkey" => supdb_arm(Supdb::create_dirkey, dir)?,
+        "supdb-ingestdirkey" => supdb_arm(Supdb::create_ingest_dirkey, dir)?,
+        "supdb-cipher" => supdb_arm(Supdb::create_cipher, dir)?,
+        "supdb-cipher64" => supdb_arm(Supdb::create_cipher64, dir)?,
+        "supdb-cipherlog" => supdb_arm(Supdb::create_cipherlog, dir)?,
+        "supdb-ingestcipherlog" => supdb_arm(Supdb::create_ingest_cipherlog, dir)?,
+        "supdb-cipherauto" => supdb_arm(Supdb::create_cipherauto, dir)?,
+        "supdb-ciphernoauto" => supdb_arm(Supdb::create_ciphernoauto, dir)?,
+        "supdb-cipheronefile" => supdb_arm(Supdb::create_cipher_onefile, dir)?,
+        "supdb-cipherautoonefile" => supdb_arm(Supdb::create_cipherauto_onefile, dir)?,
+        "supdb-ingestcipherautoonefile" => supdb_arm(Supdb::create_ingest_cipherauto_onefile, dir)?,
+        "supdb-cipherautolandmodel" => supdb_arm(Supdb::create_cipherauto_landmodel, dir)?,
+        "supdb-cipherautomergeapart" => supdb_arm(Supdb::create_cipherauto_mergeapart, dir)?,
+        "supdb-cipherautomergestream" => supdb_arm(Supdb::create_cipherauto_mergestream, dir)?,
+        "supdb-cipherautodropskeep" => supdb_arm(Supdb::create_cipherauto_dropskeep, dir)?,
+        "supdb-cipherautorewarmbeside" => supdb_arm(Supdb::create_cipherauto_rewarmbeside, dir)?,
+        "supdb-cipherautoaheadflat" => supdb_arm(Supdb::create_cipherauto_aheadflat, dir)?,
+        "supdb-cipherzpages" => supdb_arm(Supdb::create_cipher_zpages, dir)?,
+        "supdb-cipherzstride" => supdb_arm(Supdb::create_cipher_zstride, dir)?,
+        "supdb-cipherzstrideapart" => supdb_arm(Supdb::create_cipher_zstride_apart, dir)?,
+        "supdb-cipherzstridehalf" => supdb_arm(Supdb::create_cipher_zstride_half, dir)?,
+        "supdb-cipherhalf" => supdb_arm(Supdb::create_cipher_half, dir)?,
+        "supdb-ingestcipher" => supdb_arm(Supdb::create_ingest_cipher, dir)?,
+        "supdb-ingestcipherauto" => supdb_arm(Supdb::create_ingest_cipherauto, dir)?,
+        "supdb-ingestciphernoauto" => supdb_arm(Supdb::create_ingest_ciphernoauto, dir)?,
         "supdb-nocacheordread" => supdb_arm(Supdb::create_nocache_ordread, dir)?,
         "supdb-nocachezpages" => supdb_arm(Supdb::create_nocache_zpages, dir)?,
         "supdb-nocachezpagesnodrop" => supdb_arm(Supdb::create_nocache_zpages_nodrop, dir)?,
@@ -9623,13 +18041,45 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
             supdb_arm(Supdb::create_cache64_tofit_zpages_record_raw_decode, dir)?
         }
         "supdb-cache64tofitzpages" => supdb_arm(Supdb::create_cache64_tofit_zpages, dir)?,
+        "supdb-cache64tofitzstride" => supdb_arm(Supdb::create_cache64_tofit_zstride, dir)?,
+        "supdb-cache64tofitzstrideprefetch" => {
+            supdb_arm(Supdb::create_cache64_tofit_zstride_prefetch, dir)?
+        }
+        "supdb-cache64tofitzstridedrop" => {
+            supdb_arm(Supdb::create_cache64_tofit_zstride_drop, dir)?
+        }
+        "supdb-cache64tofitzstridedrop2m" => {
+            supdb_arm(Supdb::create_cache64_tofit_zstride_drop_2m, dir)?
+        }
+        "supdb-cache64tofitzstridedrop3m" => {
+            supdb_arm(Supdb::create_cache64_tofit_zstride_drop_3m, dir)?
+        }
+        "supdb-cache64tofitzstridedrop5m" => {
+            supdb_arm(Supdb::create_cache64_tofit_zstride_drop_5m, dir)?
+        }
+        "supdb-cache64tofitzstridedrop7m" => {
+            supdb_arm(Supdb::create_cache64_tofit_zstride_drop_7m, dir)?
+        }
         "supdb-cache64tofitzpagesstored" => {
             supdb_arm(Supdb::create_cache64_tofit_zpages_stored, dir)?
         }
         "supdb-nocachezpagesheads" => supdb_arm(Supdb::create_nocache_zpages_heads, dir)?,
         "supdb-nocachezpagesprefetch" => supdb_arm(Supdb::create_nocache_zpages_prefetch, dir)?,
+        "supdb-nocachezstride" => supdb_arm(Supdb::create_nocache_zstride, dir)?,
+        "supdb-nocachezstrideprefetch" => supdb_arm(Supdb::create_nocache_zstride_prefetch, dir)?,
         "supdb-nocachezpagesrankwalk" => supdb_arm(Supdb::create_nocache_zpages_rankwalk, dir)?,
         "supdb-nocachezpagesonegroup" => supdb_arm(Supdb::create_nocache_zpages_onegroup, dir)?,
+        "supdb-nocachezpagesgroup1k" => supdb_arm(Supdb::create_nocache_zpages_group1k, dir)?,
+        "supdb-nocachezpagesnopointkeys" => {
+            supdb_arm(Supdb::create_nocache_zpages_nopointkeys, dir)?
+        }
+        "supdb-nocachezpagesnofilter" => supdb_arm(Supdb::create_nocache_zpages_nofilter, dir)?,
+        "supdb-znofilter" => supdb_arm(Supdb::create_znofilter, dir)?,
+        "supdb-zfilterahead" => supdb_arm(Supdb::create_zfilterahead, dir)?,
+        "supdb-zhotfast" => supdb_arm(Supdb::create_zhotfast, dir)?,
+        "supdb-nocachezpagesfilterahead" => {
+            supdb_arm(Supdb::create_nocache_zpages_filterahead, dir)?
+        }
         "supdb-nocachezpagessettle" => supdb_arm(Supdb::create_nocache_zpages_settle, dir)?,
         "supdb-autozpages" => supdb_arm(Supdb::create_auto_zpages, dir)?,
         "supdb-nozpages" => supdb_arm(Supdb::create_nozpages, dir)?,
@@ -9770,6 +18220,577 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-nocacheautozpageseager" => supdb_arm(Supdb::create_nocache_auto_zpages_eager, dir)?,
         "supdb-cache256" => supdb_arm(Supdb::create_cache256, dir)?,
         "supdb-ingest" => supdb_arm(Supdb::create_ingest, dir)?,
+        "supdb-held" => supdb_arm(|d| Supdb::create_held(d, None), dir)?,
+        "supdb-heldpart" => supdb_arm(Supdb::create_held_part, dir)?,
+        "supdb-held1m" => supdb_arm(|d| Supdb::create_held(d, Some(1 << 20)), dir)?,
+        "supdb-held8m" => supdb_arm(|d| Supdb::create_held(d, Some(8 << 20)), dir)?,
+        "supdb-heldmarch" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        held: true,
+                        holdmarch: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldnoframes" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        held: true,
+                        noframes: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldnorecordahead" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        held: true,
+                        noframes: true,
+                        norecordahead: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldbatch1" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        held: true,
+                        noframes: true,
+                        upkeepbatch: Some(1),
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldindexzeropage" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        held: true,
+                        noframes: true,
+                        indexzeropage: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-indexzeropage" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        indexzeropage: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldlivefirst" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        held: true,
+                        noframes: true,
+                        livefirst: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldmemfnv" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        held: true,
+                        noframes: true,
+                        memfnv: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-memfnv" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        memfnv: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-livefirst" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        livefirst: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-norecordahead" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        norecordahead: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldinline" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        held: true,
+                        noframes: true,
+                        upkeep: Some(supdb::Upkeep::Inline),
+                        noalert: false,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldnoalert" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        held: true,
+                        noframes: true,
+                        upkeep: None,
+                        noalert: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldinplace" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        held: true,
+                        noframes: true,
+                        block_cache: false,
+                        upkeep: Some(supdb::Upkeep::Inline),
+                        inplace: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldinplacepieces" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        held: true,
+                        noframes: true,
+                        block_cache: false,
+                        upkeep: Some(supdb::Upkeep::Inline),
+                        inplace: true,
+                        placedpieces: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldnfinline" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        held: true,
+                        noframes: true,
+                        block_cache: false,
+                        upkeep: Some(supdb::Upkeep::Inline),
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldshared" => supdb_arm(
+            |d| Supdb::create_held_shared(d, SharedShape::default()),
+            dir,
+        )?,
+        "supdb-heldsharednorecycle" => supdb_arm(
+            |d| {
+                Supdb::create_held_shared(
+                    d,
+                    SharedShape {
+                        norecycle: true,
+                        ..SharedShape::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldnoshare" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        held: true,
+                        noframes: true,
+                        noshare: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldnopopulate" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        held: true,
+                        noframes: true,
+                        nopopulate: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldhandle" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        held: true,
+                        noframes: true,
+                        ownhandle: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        // The roster's arm with a burst's batches filed by their commits,
+        // as under any policy that is not the held log
+        // (`Options::held_bursts_lend` off).
+        "supdb-heldfiles" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        held: true,
+                        noframes: true,
+                        heldfiles: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        // `supdb-heldfiles` with the batches of a burst after its first
+        // lent and held for until the thread has filed each
+        // (`Options::upkeep_pace_pct` at one).
+        "supdb-heldpaced" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        held: true,
+                        noframes: true,
+                        heldfiles: true,
+                        paced: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        // `supdb-heldpaced` with a paced batch lent within the share and
+        // not held for (`Options::upkeep_pace_holds` off).
+        "supdb-heldpacelends" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        held: true,
+                        noframes: true,
+                        heldfiles: true,
+                        paced: true,
+                        pacelends: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldsharedbig" => supdb_arm(
+            |d| {
+                Supdb::create_held_shared(
+                    d,
+                    SharedShape {
+                        big: true,
+                        ..SharedShape::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldsharedbignoahead" => supdb_arm(
+            |d| {
+                Supdb::create_held_shared(
+                    d,
+                    SharedShape {
+                        big: true,
+                        noahead: true,
+                        ..SharedShape::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldsharedbignoinplace" => supdb_arm(
+            |d| {
+                Supdb::create_held_shared(
+                    d,
+                    SharedShape {
+                        big: true,
+                        noinplace: true,
+                        ..SharedShape::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldsharedbignolean" => supdb_arm(
+            |d| {
+                Supdb::create_held_shared(
+                    d,
+                    SharedShape {
+                        big: true,
+                        nolean: true,
+                        ..SharedShape::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldsharedbigasym" => supdb_arm(
+            |d| {
+                Supdb::create_held_shared(
+                    d,
+                    SharedShape {
+                        big: true,
+                        asym: true,
+                        ..SharedShape::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldsharedbignohuge" => supdb_arm(
+            |d| {
+                Supdb::create_held_shared(
+                    d,
+                    SharedShape {
+                        big: true,
+                        nohuge: true,
+                        ..SharedShape::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldsharedbigeagerlen" => supdb_arm(
+            |d| {
+                Supdb::create_held_shared(
+                    d,
+                    SharedShape {
+                        big: true,
+                        eagerlen: true,
+                        ..SharedShape::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldsharedbignowords" => supdb_arm(
+            |d| {
+                Supdb::create_held_shared(
+                    d,
+                    SharedShape {
+                        big: true,
+                        nowords: true,
+                        ..SharedShape::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldsharedbignolone" => supdb_arm(
+            |d| {
+                Supdb::create_held_shared(
+                    d,
+                    SharedShape {
+                        big: true,
+                        nolone: true,
+                        ..SharedShape::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldsharedbignofall" => supdb_arm(
+            |d| {
+                Supdb::create_held_shared(
+                    d,
+                    SharedShape {
+                        big: true,
+                        nofall: true,
+                        ..SharedShape::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldsharedbigfallalways" => supdb_arm(
+            |d| {
+                Supdb::create_held_shared(
+                    d,
+                    SharedShape {
+                        big: true,
+                        fallalways: true,
+                        ..SharedShape::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldsharedbigrmwprobes" => supdb_arm(
+            |d| {
+                Supdb::create_held_shared(
+                    d,
+                    SharedShape {
+                        big: true,
+                        rmwprobes: true,
+                        ..SharedShape::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+
+        "supdb-heldsharedbignorecords" => supdb_arm(
+            |d| {
+                Supdb::create_held_shared(
+                    d,
+                    SharedShape {
+                        big: true,
+                        norecords: true,
+                        ..SharedShape::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldsharedbigcapindex" => supdb_arm(
+            |d| {
+                Supdb::create_held_shared(
+                    d,
+                    SharedShape {
+                        big: true,
+                        capindex: true,
+                        ..SharedShape::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldnfnocache" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        held: true,
+                        noframes: true,
+                        block_cache: false,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
         "supdb-ingestleave" => supdb_arm(Supdb::create_ingest_leave, dir)?,
         "supdb-l0" => supdb_arm(Supdb::create_l0, dir)?,
         "supdb-nopin" => supdb_arm(Supdb::create_nopin, dir)?,
@@ -9819,6 +18840,839 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-convertcap" => supdb_arm(Supdb::create_convertcap, dir)?,
         "supdb-shortpass" => supdb_arm(Supdb::create_shortpass, dir)?,
         "supdb-noyield" => supdb_arm(Supdb::create_noyield, dir)?,
+        "supdb-fillholds" => supdb_arm(Supdb::create_fillholds, dir)?,
+        "supdb-notrim" => supdb_arm(Supdb::create_notrim, dir)?,
+        "supdb-fencekeys" => supdb_arm(Supdb::create_fencekeys, dir)?,
+        "supdb-zsamplefills" => supdb_arm(Supdb::create_zsamplefills, dir)?,
+        "supdb-znohotraw" => supdb_arm(Supdb::create_znohotraw, dir)?,
+        "supdb-zbusyevery" => supdb_arm(Supdb::create_zbusyevery, dir)?,
+        "supdb-zhotline" => supdb_arm(Supdb::create_zhotline, dir)?,
+        "supdb-memo64" => supdb_arm(Supdb::create_memo64, dir)?,
+        "supdb-zhotaskidle" => supdb_arm(Supdb::create_zhotaskidle, dir)?,
+        "supdb-zhotgrowth5" => supdb_arm(Supdb::create_zhotgrowth5, dir)?,
+        "supdb-noscanrawahead" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        noscanrawahead: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestpromote" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        zpromote: 256,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-settlebuildsfiled" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        settlebuildsfiled: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestsettlebuildsfiled" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        settlebuildsfiled: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-readhashes" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        readhashes: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestreadhashes" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        readhashes: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-readnoahead" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        readnoahead: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestreadnoahead" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        readnoahead: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-widefull" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        widefull: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestwidefull" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        widefull: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-lonetombs" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        lonetombs: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestlonetombs" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        lonetombs: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-probestwice" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        probestwice: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestprobestwice" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        probestwice: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-pointexts" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        pointexts: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestpointexts" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        pointexts: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-pointsources" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        pointsources: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-layersasone" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        layersasone: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestlayersasone" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        layersasone: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestpointsources" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        pointsources: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-pacesyncsthresholds" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        pacesyncsthresholds: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-pacesyncsbatch" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        pacesyncsbatch: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-widewalks" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        widewalks: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestwidewalks" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        widewalks: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-widecopyfixed" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        widecopyfixed: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestwidecopyfixed" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        widecopyfixed: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-formahead" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        formahead: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestformahead" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        formahead: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-sparsespan" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        sparsespan: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestsparsespan" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        sparsespan: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-runsheld" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        runsheld: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestrunsheld" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        runsheld: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-copyspan" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        copyspan: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestcopyspan" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        copyspan: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-copythree" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        copythree: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-headsgate" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        headsgate: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-frozencount" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        frozencount: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldpartfrozencount" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        durable: false,
+                        held: true,
+                        frozencount: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestcopythree" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        copythree: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-identityblob" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        identityblob: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestidentityblob" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        identityblob: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-settlesearch" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        settlesearch: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestsettlesearch" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        settlesearch: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-settlesources" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        settlesources: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestsettlesources" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        settlesources: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-scanlevers" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        scanlevers: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestscanlevers" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        scanlevers: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-convert16" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        convert16: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestconvert16" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        convert16: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-densefrom" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        densefrom: dense_from_env(),
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestdensefrom" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        densefrom: dense_from_env(),
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-settlegated" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        settlegated: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestsettlegated" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        settlegated: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-zhotresident" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        zhotresident: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-zrewarminstall" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        zrewarminstall: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-scanrawpaced" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        scanrawpaced: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-scanrawahead" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        scanrawahead: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-zhotfillquiet" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        zhotfillquiet: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-zseekseed" => supdb_arm(Supdb::create_zseekseed, dir)?,
+        "supdb-zrecord" => supdb_arm(Supdb::create_zrecord, dir)?,
+        "supdb-zhotcoldback" => supdb_arm(Supdb::create_zhotcoldback, dir)?,
+        "supdb-sweepwalks" => supdb_arm(Supdb::create_sweepwalks, dir)?,
+        "supdb-copyprefetchwhole" => supdb_arm(Supdb::create_copyprefetchwhole, dir)?,
+        "supdb-zhotskewroom" => supdb_arm(Supdb::create_zhotskewroom, dir)?,
+        "supdb-zhotskewroomhyst" => supdb_arm(Supdb::create_zhotskewroomhyst, dir)?,
+        "supdb-zrewarmwait" => supdb_arm(Supdb::create_zrewarmwait, dir)?,
+        "supdb-zrewarmbeside" => supdb_arm(Supdb::create_zrewarmbeside, dir)?,
+        "supdb-zstride" => supdb_arm(Supdb::create_zstride, dir)?,
+        "supdb-zstrideroom" => supdb_arm(Supdb::create_zstride_room, dir)?,
+        "supdb-zstrideconv" => supdb_arm(Supdb::create_zstride_conv, dir)?,
+        "supdb-zstrideroomconv" => supdb_arm(Supdb::create_zstride_room_conv, dir)?,
+        "supdb-zstrideroomconvask" => supdb_arm(Supdb::create_zstride_room_conv_ask, dir)?,
+        "supdb-zstrideroomconvaskhot" => supdb_arm(Supdb::create_zstride_room_conv_ask_hot, dir)?,
+        "supdb-zstrideall" => supdb_arm(Supdb::create_zstride_all, dir)?,
+        "supdb-zblock" => supdb_arm(Supdb::create_zblock, dir)?,
+        "supdb-zdropagain" => supdb_arm(Supdb::create_zdropagain, dir)?,
+        "supdb-zstridealldropagain" => supdb_arm(Supdb::create_zstride_all_dropagain, dir)?,
+        "supdb-zsparse" => supdb_arm(Supdb::create_zsparse, dir)?,
+        "supdb-zsparsebuild" => supdb_arm(Supdb::create_zsparse_build, dir)?,
+        "supdb-zsparsebuildstep" => supdb_arm(Supdb::create_zsparse_build_step, dir)?,
+        "supdb-zcursorsteps" => supdb_arm(Supdb::create_zcursor_steps, dir)?,
+        "supdb-boundsbyrecord" => supdb_arm(Supdb::create_bounds_by_record, dir)?,
+        "supdb-landboundsalways" => supdb_arm(Supdb::create_land_bounds_always, dir)?,
+        "supdb-boundsold" => supdb_arm(Supdb::create_bounds_old, dir)?,
+        "supdb-merge3" => supdb_arm(Supdb::create_merge3, dir)?,
+        "supdb-quiet0" => supdb_arm(Supdb::create_quiet0, dir)?,
+        "supdb-quietany" => supdb_arm(Supdb::create_quiet_any, dir)?,
+        "supdb-zstrideallcdrop" => supdb_arm(Supdb::create_zstride_all_cdrop, dir)?,
+        "supdb-zstridealldropagaincdrop" => {
+            supdb_arm(Supdb::create_zstride_all_dropagain_cdrop, dir)?
+        }
+        "supdb-jobsmapped" => supdb_arm(Supdb::create_jobsmapped, dir)?,
+        "supdb-zmemoslab" => supdb_arm(Supdb::create_zmemoslab, dir)?,
+        "supdb-zstrideallslab" => supdb_arm(Supdb::create_zstride_all_slab, dir)?,
+        "supdb-jobsshort" => supdb_arm(Supdb::create_jobsshort, dir)?,
+        "supdb-jobsheap" => supdb_arm(Supdb::create_jobsheap, dir)?,
+        "supdb-onefile" => supdb_arm(Supdb::create_onefile, dir)?,
+        "supdb-ingestonefile" => supdb_arm(Supdb::create_ingest_onefile, dir)?,
+        "supdb-nobuycross" => supdb_arm(Supdb::create_nobuycross, dir)?,
+        "supdb-drainreadable" => supdb_arm(Supdb::create_drainreadable, dir)?,
+        "supdb-drainstrict" => supdb_arm(Supdb::create_drainstrict, dir)?,
+        "supdb-syncbeside" => supdb_arm(Supdb::create_syncbeside, dir)?,
+        "supdb-ingestsyncbeside" => supdb_arm(Supdb::create_ingest_syncbeside, dir)?,
+        "supdb-syncafter" => supdb_arm(Supdb::create_syncafter, dir)?,
+        "supdb-ingestsyncafter" => supdb_arm(Supdb::create_ingest_syncafter, dir)?,
+        "supdb-directfull" => supdb_arm(Supdb::create_directfull, dir)?,
+        "supdb-closeseal" => supdb_arm(Supdb::create_closeseal, dir)?,
+        "supdb-ingestcloseseal" => supdb_arm(Supdb::create_ingest_closeseal, dir)?,
+        "supdb-bloomalways" => supdb_arm(Supdb::create_bloomalways, dir)?,
+        "supdb-ingestbloomalways" => supdb_arm(Supdb::create_ingest_bloomalways, dir)?,
+        "supdb-landfresh" => supdb_arm(Supdb::create_landfresh, dir)?,
+        "supdb-ingestlandfresh" => supdb_arm(Supdb::create_ingest_landfresh, dir)?,
+        "supdb-runcreate" => supdb_arm(Supdb::create_runcreate, dir)?,
+        "supdb-ingestruncreate" => supdb_arm(Supdb::create_ingest_runcreate, dir)?,
+        "supdb-ingestdirectfull" => supdb_arm(Supdb::create_ingest_directfull, dir)?,
+        "supdb-jobspooled" => supdb_arm(Supdb::create_jobspooled, dir)?,
+        "supdb-zslabjobs" => supdb_arm(Supdb::create_zslabjobs, dir)?,
+        "supdb-zstrideallslabjobs" => supdb_arm(Supdb::create_zstride_all_slab_jobs, dir)?,
+        "supdb-zstridealldropagainjobs" => {
+            supdb_arm(Supdb::create_zstride_all_dropagain_jobs, dir)?
+        }
+        "supdb-zdriveend" => supdb_arm(Supdb::create_zdriveend, dir)?,
+        "supdb-zcrossraw" => supdb_arm(Supdb::create_zcrossraw, dir)?,
+        "supdb-znoaskdropped" => supdb_arm(Supdb::create_znoaskdropped, dir)?,
+        "supdb-znodriveend" => supdb_arm(Supdb::create_znodriveend, dir)?,
+        "supdb-znocrossraw" => supdb_arm(Supdb::create_znocrossraw, dir)?,
+        "supdb-zloadend" => supdb_arm(Supdb::create_zloadend, dir)?,
+        "supdb-zaskdropped" => supdb_arm(Supdb::create_zaskdropped, dir)?,
+        "supdb-zwalkowns" => supdb_arm(Supdb::create_zwalkowns, dir)?,
+        "supdb-zviewperopen" => supdb_arm(Supdb::create_zviewperopen, dir)?,
+        "supdb-znogroupahead" => supdb_arm(Supdb::create_znogroupahead, dir)?,
+        "supdb-norunbuilds" => supdb_arm(Supdb::create_norunbuilds, dir)?,
+        "supdb-blockcursors" => supdb_arm(Supdb::create_blockcursors, dir)?,
+        "supdb-leancopyprefetch" => supdb_arm(Supdb::create_leancopyprefetch, dir)?,
+        "supdb-pacedprefetch" => supdb_arm(Supdb::create_pacedprefetch, dir)?,
         "supdb-postedyield" => supdb_arm(Supdb::create_postedyield, dir)?,
         "supdb-behindyield" => supdb_arm(Supdb::create_behindyield, dir)?,
         "supdb-bg" => supdb_arm(Supdb::create_bg, dir)?,
@@ -9827,12 +19681,13 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-ingestbglag" => supdb_arm(Supdb::create_ingest_bglag, dir)?,
         "supdb-lendbursts" => supdb_arm(Supdb::create_lendbursts, dir)?,
         "supdb-ingestlendbursts" => supdb_arm(Supdb::create_ingest_lendbursts, dir)?,
-        "supdb-ingestnopace" => supdb_arm(Supdb::create_ingest_nopace, dir)?,
+        "supdb-ingestpaced" => supdb_arm(Supdb::create_ingest_paced, dir)?,
+        "supdb-ingestpacelends" => supdb_arm(Supdb::create_ingest_pacelends, dir)?,
         "supdb-inlineall" => supdb_arm(Supdb::create_inlineall, dir)?,
         "supdb-ingestinlineall" => supdb_arm(Supdb::create_ingest_inlineall, dir)?,
         "supdb-lazysettle" => supdb_arm(Supdb::create_lazysettle, dir)?,
-        "supdb-settlebuilds" => supdb_arm(Supdb::create_settlebuilds, dir)?,
-        "supdb-ingestsettlebuilds" => supdb_arm(Supdb::create_ingest_settlebuilds, dir)?,
+        "supdb-settlelate" => supdb_arm(Supdb::create_settlelate, dir)?,
+        "supdb-ingestsettlelate" => supdb_arm(Supdb::create_ingest_settlelate, dir)?,
         "supdb-ingestlazysettle" => supdb_arm(Supdb::create_ingest_lazysettle, dir)?,
         "supdb-walsync" => supdb_arm(Supdb::create_walsync, dir)?,
         "supdb-ingestwalsync" => supdb_arm(Supdb::create_ingest_walsync, dir)?,
@@ -9888,7 +19743,7 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-ingestnomergechain" => supdb_arm(Supdb::create_ingest_nomergechain, dir)?,
         "supdb-mergeuncapped" => supdb_arm(Supdb::create_mergeuncapped, dir)?,
         "supdb-ingestmergeuncapped" => supdb_arm(Supdb::create_ingest_mergeuncapped, dir)?,
-        "supdb-mergepar2" => supdb_arm(Supdb::create_mergepar2, dir)?,
+        "supdb-mergeone" => supdb_arm(Supdb::create_mergeone, dir)?,
         "supdb-sealfloorooc" => supdb_arm(Supdb::create_sealfloorooc, dir)?,
         "supdb-cacheraw" => supdb_arm(Supdb::create_cacheraw, dir)?,
         "supdb-nofitshort" => supdb_arm(Supdb::create_nofitshort, dir)?,
@@ -9896,9 +19751,31 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-zahead1" => supdb_arm(Supdb::create_zahead1, dir)?,
         "supdb-zsamplegap" => supdb_arm(Supdb::create_zsamplegap, dir)?,
         "supdb-zinstallwaits" => supdb_arm(Supdb::create_zinstallwaits, dir)?,
+        "supdb-zrecodeauto" => supdb_arm(Supdb::create_zrecodeauto, dir)?,
+        "supdb-zreparse" => supdb_arm(Supdb::create_zreparse, dir)?,
+        "supdb-zaheadscans" => supdb_arm(Supdb::create_zaheadscans, dir)?,
+        "supdb-nozfinish" => supdb_arm(Supdb::create_nozfinish, dir)?,
+        "supdb-bgidle" => supdb_arm(Supdb::create_bgidle, dir)?,
+        "supdb-mergeahead" => supdb_arm(Supdb::create_mergeahead, dir)?,
+        "supdb-zparse" => supdb_arm(Supdb::create_zparse, dir)?,
+        "supdb-zparsestart" => supdb_arm(Supdb::create_zparsestart, dir)?,
+        "supdb-zgreedy" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        zgreedy: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-znoflat" => supdb_arm(Supdb::create_znoflat, dir)?,
+        "supdb-znohotfill" => supdb_arm(Supdb::create_znohotfill, dir)?,
         "supdb-nozpagesnofitshort" => supdb_arm(Supdb::create_nozpages_nofitshort, dir)?,
-        "supdb-nozpagesmergepar2" => supdb_arm(Supdb::create_nozpages_mergepar2, dir)?,
-        "supdb-ingestmergepar2" => supdb_arm(Supdb::create_ingest_mergepar2, dir)?,
+        "supdb-nozpagesmergeone" => supdb_arm(Supdb::create_nozpages_mergeone, dir)?,
+        "supdb-ingestmergeone" => supdb_arm(Supdb::create_ingest_mergeone, dir)?,
         "supdb-boundarytop" => supdb_arm(Supdb::create_boundarytop, dir)?,
         "supdb-ingestboundarytop" => supdb_arm(Supdb::create_ingest_boundarytop, dir)?,
         "supdb-nodirwillneed" => supdb_arm(
@@ -9953,52 +19830,726 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
             },
             dir,
         )?,
-        "supdb-aheadooc" => supdb_arm(
+        "supdb-aheadincore" => supdb_arm(
             |d| {
                 Supdb::with_policy(
                     d,
                     Policy {
-                        aheadooc: true,
+                        aheadincore: true,
                         ..Policy::default()
                     },
                 )
             },
             dir,
         )?,
-        "supdb-ingestaheadooc" => supdb_arm(
+        "supdb-aheadcold" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        aheadcold: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-aheadeager" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        aheadeager: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-aheadfirst" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        aheadfirst: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-rebasedrops" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        rebasedrops: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-settleshedunbound" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        settleshedunbound: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-settleformnear" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        settleformnear: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-settlegallop" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        settlegallop: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        // The settle as it stood before its lean path, a part at a time and
+        // all four: the resolve's loads (`Options::settle_gathers` off), the
+        // batch sorted twice (`Options::settle_sorts_once` off),
+        // every patch staged (`Options::settle_patch_in_place` off) and the
+        // dense forms left to the fill (`Options::settle_converts` off),
+        // for the durable arm, the buffered and the held log's.
+        "supdb-settleloads" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        settleloads: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-settlepatchstaged" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        settlestaged: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-settlenoconvert" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        settlenoconvert: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-settlefat" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        settleloads: true,
+                        settlesortstwice: true,
+                        settlestaged: true,
+                        settlenoconvert: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestsettleloads" => supdb_arm(
             |d| {
                 Supdb::with_policy(
                     d,
                     Policy {
                         partition: false,
                         durable: false,
-                        aheadooc: true,
+                        settleloads: true,
                         ..Policy::default()
                     },
                 )
             },
             dir,
         )?,
-        "supdb-chainwrites" => supdb_arm(
-            |d| {
-                Supdb::with_policy(
-                    d,
-                    Policy {
-                        chainwrites: true,
-                        ..Policy::default()
-                    },
-                )
-            },
-            dir,
-        )?,
-        "supdb-ingestchainwrites" => supdb_arm(
+        "supdb-ingestsettlestaged" => supdb_arm(
             |d| {
                 Supdb::with_policy(
                     d,
                     Policy {
                         partition: false,
                         durable: false,
-                        chainwrites: true,
+                        settlestaged: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestsettlenoconvert" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        settlenoconvert: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldpartsettleconvertquiet" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        durable: false,
+                        held: true,
+                        settleconvertquiet: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldnfsettleconvertquiet" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        held: true,
+                        noframes: true,
+                        settleconvertquiet: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-settleconvertquiet" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        settleconvertquiet: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestsettleconvertquiet" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        settleconvertquiet: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestsettlefat" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        settleloads: true,
+                        settlesortstwice: true,
+                        settlestaged: true,
+                        settlenoconvert: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldsettleloads" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        held: true,
+                        noframes: true,
+                        settleloads: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldsettlestaged" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        held: true,
+                        noframes: true,
+                        settlestaged: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldsettlenoconvert" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        held: true,
+                        noframes: true,
+                        settlenoconvert: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldsettlefat" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        held: true,
+                        noframes: true,
+                        settleloads: true,
+                        settlesortstwice: true,
+                        settlestaged: true,
+                        settlenoconvert: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-settlesortstwice" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        settlesortstwice: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestsettlesortstwice" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        settlesortstwice: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldsettlesortstwice" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        held: true,
+                        noframes: true,
+                        settlesortstwice: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-settlepatchwhole" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        settlepatchwhole: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-settlevaluenear" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        settlevaluenear: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-settletablenear" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        settletablenear: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-headslook" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        headslook: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-headsmapped" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        headsmapped: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-zpointwhole" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        zpointwhole: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-znopointkeys" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        znopointkeys: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-zscanputs" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        zscanputs: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-zhotstarts2" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        zhotstarts: Some(2),
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-zhotstarts3" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        zhotstarts: Some(3),
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-nohotstarts" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        zhotstarts: Some(0),
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        // The default arm with a block scans have walked a block's worth of
+        // entries held as a merged copy in its slot under the form file,
+        // and with the scan start cache beside it.
+        "supdb-zpromote" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        zpromote: 64,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-zpromotestarts" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        zpromote: 64,
+                        zstartcache: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-zwalkwhole" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        zwalkwhole: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-zbulkmemo" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        zbulkmemo: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-zbulknoahead" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        zbulknoahead: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-zbulkpart" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        zbulkpart: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-zbulkaheadwithin" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        zbulkaheadwithin: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-zbulksearch" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        zbulksearch: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-zflatshort" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        zflatshort: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        // All three off: every miss of the memo a whole decode it takes,
+        // for a point read and a walk alike, the memo as it stood.
+        "supdb-zmemoplain" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        zpointwhole: true,
+                        znopointkeys: true,
+                        zscanputs: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        // The partial decode and the table off: the point read through the
+        // form as it stood before either, the walk's admission on.
+        "supdb-zpointplain" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        zpointwhole: true,
+                        znopointkeys: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        // All five at once, the settle's loops as they stood before any of
+        // their asks ahead: the form's header, the seek's stride, the
+        // patch's lines by its cut, the value's and the table's own.
+        "supdb-settlenoahead" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        settleformnear: true,
+                        settlegallop: true,
+                        settlepatchwhole: true,
+                        settlevaluenear: true,
+                        settletablenear: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        // Both at once, the default as it stood before either: the block
+        // forms a merge's rewrite and a refault each had built a second time.
+        "supdb-rebasedropsshed" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        rebasedrops: true,
+                        settleshedunbound: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestaheadincore" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        aheadincore: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-nochainwrites" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        nochainwrites: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestnochainwrites" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        nochainwrites: true,
                         ..Policy::default()
                     },
                 )
@@ -10127,11 +20678,92 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-deferbursts" => supdb_arm(Supdb::create_deferbursts, dir)?,
         "supdb-passyield" => supdb_arm(Supdb::create_passyield, dir)?,
         "supdb-cachenoauto" => supdb_arm(Supdb::create_cachenoauto, dir)?,
+        "supdb-cacheeighth" => supdb_arm(Supdb::create_cacheeighth, dir)?,
+        "supdb-settlelazyraw" => supdb_arm(Supdb::create_settlelazyraw, dir)?,
+        "supdb-mergesync1m" => supdb_arm(Supdb::create_mergesync1m, dir)?,
+        "supdb-zbacknow" => supdb_arm(Supdb::create_zbacknow, dir)?,
+        "supdb-norewarm" => supdb_arm(Supdb::create_norewarm, dir)?,
+        "supdb-rewarmtrim" => supdb_arm(Supdb::create_rewarmtrim, dir)?,
+        "supdb-norewarmraw" => supdb_arm(Supdb::create_norewarmraw, dir)?,
+        "supdb-zrewarmrawscans" => supdb_arm(Supdb::create_zrewarmrawscans, dir)?,
+        "supdb-rewarmrawnomap" => supdb_arm(Supdb::create_rewarmrawnomap, dir)?,
+        "supdb-zrewarmturn" => supdb_arm(Supdb::create_zrewarmturn, dir)?,
+        "supdb-zrewarmtick" => supdb_arm(Supdb::create_zrewarmtick, dir)?,
+        "supdb-snapfolded" => supdb_arm(Supdb::create_snapfolded, dir)?,
+        "supdb-snapfat" => supdb_arm(Supdb::create_snapfat, dir)?,
+        "supdb-snapold" => supdb_arm(Supdb::create_snapold, dir)?,
+        "supdb-headsmodel" => supdb_arm(Supdb::create_headsmodel, dir)?,
+        "supdb-snapkept" => supdb_arm(Supdb::create_snapkept, dir)?,
+        "supdb-zbuycross" => supdb_arm(Supdb::create_zbuycross, dir)?,
+        "supdb-jobsmappedbuycross" => supdb_arm(Supdb::create_jobsmapped_buycross, dir)?,
+        "supdb-jobspooledbuycross" => supdb_arm(Supdb::create_jobspooled_buycross, dir)?,
+        "supdb-nocopiesfit" => supdb_arm(Supdb::create_nocopiesfit, dir)?,
+        "supdb-chaincovered" => supdb_arm(Supdb::create_chaincovered, dir)?,
+        "supdb-nocopiesfitchain" => supdb_arm(Supdb::create_nocopiesfitchain, dir)?,
+        "supdb-formsoffbuilt" => supdb_arm(Supdb::create_formsoffbuilt, dir)?,
+        "supdb-nozjobs" => supdb_arm(Supdb::create_nozjobs, dir)?,
+        "supdb-nozjobsrewarm" => supdb_arm(Supdb::create_nozjobsrewarm, dir)?,
+        "supdb-formson" => supdb_arm(Supdb::create_formson, dir)?,
+        "supdb-formsoffkept" => supdb_arm(Supdb::create_formsoffkept, dir)?,
+        "supdb-snapdrops" => supdb_arm(Supdb::create_snapdrops, dir)?,
+        "supdb-mergedropscovered" => supdb_arm(Supdb::create_mergedropscovered, dir)?,
+        "supdb-mergedropsrecords" => supdb_arm(Supdb::create_mergedropsrecords, dir)?,
+        "supdb-sameblocksrecords" => supdb_arm(Supdb::create_sameblocksrecords, dir)?,
+        "supdb-settleroomstill" => supdb_arm(Supdb::create_settleroomstill, dir)?,
+        "supdb-zgroup1k" => supdb_arm(Supdb::create_zgroup1k, dir)?,
+        "supdb-settlespan" => supdb_arm(Supdb::create_settlespan, dir)?,
+        "supdb-nopacesyncs" => supdb_arm(Supdb::create_nopacesyncs, dir)?,
+        "supdb-pacesyncsraw" => supdb_arm(Supdb::create_pacesyncsraw, dir)?,
+        "supdb-pacesyncs5" => supdb_arm(Supdb::create_pacesyncs5, dir)?,
+        "supdb-oocz" => supdb_arm(Supdb::create_oocz, dir)?,
+        "supdb-fillposted" => supdb_arm(Supdb::create_fillposted, dir)?,
+        "supdb-walappend" => supdb_arm(Supdb::create_walappend, dir)?,
+        "supdb-walprefill" => supdb_arm(Supdb::create_walprefill, dir)?,
+        "supdb-walaheadflat" => supdb_arm(Supdb::create_walaheadflat, dir)?,
+        "supdb-walaheadbeside" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        walaheadbeside: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-zsettleloose" => supdb_arm(Supdb::create_zsettleloose, dir)?,
         "supdb-ingestlatesync" => supdb_arm(Supdb::create_ingest_latesync, dir)?,
         "supdb-norecycle" => supdb_arm(Supdb::create_norecycle, dir)?,
         "supdb-ingestnorecycle" => supdb_arm(Supdb::create_ingest_norecycle, dir)?,
         "supdb-heapblocks" => supdb_arm(Supdb::create_heapblocks, dir)?,
         "supdb-ingestheapblocks" => supdb_arm(Supdb::create_ingest_heapblocks, dir)?,
+        "supdb-nopool" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        nopool: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestnopool" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        nopool: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
         "supdb-keysarena" => supdb_arm(Supdb::create_keysarena, dir)?,
         "supdb-ingestkeysarena" => supdb_arm(Supdb::create_ingest_keysarena, dir)?,
         "supdb-noalert" => supdb_arm(Supdb::create_noalert, dir)?,
@@ -10146,25 +20778,122 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-ingestconvertcap" => supdb_arm(Supdb::create_ingest_convertcap, dir)?,
         "supdb-ingestshortpass" => supdb_arm(Supdb::create_ingest_shortpass, dir)?,
         "supdb-ingestnoyield" => supdb_arm(Supdb::create_ingest_noyield, dir)?,
+        "supdb-ingestfillholds" => supdb_arm(Supdb::create_ingest_fillholds, dir)?,
         "supdb-ingestpostedyield" => supdb_arm(Supdb::create_ingest_postedyield, dir)?,
         "supdb-ingestbehindyield" => supdb_arm(Supdb::create_ingest_behindyield, dir)?,
         "supdb-idle" => supdb_arm(Supdb::create_idle, dir)?,
         "supdb-shapeidle" => supdb_arm(Supdb::create_shape_idle, dir)?,
         "supdb-ingestadaptloose" => supdb_arm(Supdb::create_ingest_adaptloose, dir)?,
         "supdb-ingestnoseal" => supdb_arm(Supdb::create_ingest_noseal, dir)?,
+        "supdb-segment" => Box::new(Segment::create(dir, Envelope::None, false)?),
+        "supdb-segment-enc" => Box::new(Segment::create(dir, Envelope::Kept, false)?),
+        "supdb-segment-encbounded" => Box::new(Segment::create(dir, Envelope::Bounded, false)?),
+        "supdb-segmentblocks" => Box::new(Segment::create(dir, Envelope::None, true)?),
+        "supdb-segmentblocks-enc" => Box::new(Segment::create(dir, Envelope::Kept, true)?),
+        "supdb-segmentblocks-encbounded" => {
+            Box::new(Segment::create(dir, Envelope::Bounded, true)?)
+        }
+        #[cfg(feature = "lmdb")]
         "lmdb" => Box::new(Lmdb::create(dir, map_gb)?),
+        #[cfg(feature = "lmdb")]
         "lmdb-nordahead" => Box::new(Lmdb::create_nordahead(dir, map_gb)?),
+        "dense" => Box::new(dense::Dense::open(dir)?),
+        #[cfg(feature = "lmdb")]
         "lmdb-nosync" => Box::new(Lmdb::create_nosync(dir, map_gb)?),
+        #[cfg(not(feature = "lmdb"))]
+        "lmdb" | "lmdb-nordahead" | "lmdb-nosync" => return Err(NO_LMDB.to_string()),
+        #[cfg(feature = "enc")]
+        "lmdb3" => Box::new(enc::Lmdb3::create(dir, map_gb, true, false)?),
+        #[cfg(feature = "enc")]
+        "lmdb3-nosync" => Box::new(enc::Lmdb3::create(dir, map_gb, false, false)?),
+        #[cfg(feature = "enc")]
+        "lmdb3-enc" => Box::new(enc::Lmdb3::create(dir, map_gb, true, true)?),
+        #[cfg(feature = "enc")]
+        "lmdb3-nosync-enc" => Box::new(enc::Lmdb3::create(dir, map_gb, false, true)?),
+        #[cfg(feature = "enc")]
+        "rocksdb-tuned-enc" => Box::new(Rocks::create_tuned_enc(dir, true)?),
+        #[cfg(feature = "enc")]
+        "rocksdb-tuned-nosync-enc" => Box::new(Rocks::create_tuned_enc(dir, false)?),
+        #[cfg(not(feature = "enc"))]
+        "lmdb3"
+        | "lmdb3-nosync"
+        | "lmdb3-enc"
+        | "lmdb3-nosync-enc"
+        | "rocksdb-tuned-enc"
+        | "rocksdb-tuned-nosync-enc" => return Err(NO_ENC.to_string()),
         "rocksdb-tuned" => Box::new(Rocks::create_tuned(dir)?),
+        "rocksdb-tuned-lz4" => Box::new(Rocks::create_tuned_lz4(dir)?),
         "rocksdb-nosync" => Box::new(Rocks::create(dir, false)?),
         "rocksdb-tuned-nosync" => Box::new(Rocks::create_tuned_nosync(dir)?),
+        #[cfg(faster)]
+        "faster" => Box::new(Faster::create(dir)?),
+        // The probe's live table shared by every writer thread, over a
+        // read-only base (`proto::Shared`): what a shared live table
+        // costs the threaded writers' mixes, beside FASTER's.
+        "proto-shared" => Box::new(crate::proto::Shared::create(
+            match STORE_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+                0 => 1 << 20,
+                n => n,
+            },
+        )),
+        #[cfg(not(faster))]
+        "faster" => return Err("faster: FASTER's C++ store is built on Linux x86-64 alone".into()),
         other => return Err(format!("no such arm: {other}")),
     })
 }
 
+/// The differences `check_matched` lets a guarantee's arms hold: for the
+/// arm named, the axes it has no setting for, so that no arm of its group
+/// could be made to match it there and the arms beside it are not asked
+/// to. An entry excuses a difference on one of its axes only where the
+/// arm named is the one without the feature; the other way round, and on
+/// every axis and for every arm not written here, a difference in a group
+/// is refused as it always was.
+///
+/// FASTER has no ordered scan, and its arm does not reopen a store. When
+/// the arm was first added the check was made to skip those two axes for
+/// every arm, which let it sit in the buffered group, whose promise it
+/// does not keep (`bench/CLAUDE.md`); the axes are skipped for nobody
+/// now, and excused for the one arm that cannot have them, in the group
+/// whose promise is its own.
+const ALLOWED_GAPS: &[(&str, &[&str])] = &[("faster", &["ordered_scan", "reopen_for_write"])];
+
+/// The axes two arms of one guarantee differ on that `ALLOWED_GAPS` does
+/// not excuse.
+fn unexcused(a: (&str, &Features), b: (&str, &Features)) -> Vec<&'static str> {
+    let lacks = |(arm, f): (&str, &Features), axis: &str| {
+        !f.has(axis)
+            && ALLOWED_GAPS
+                .iter()
+                .any(|(who, axes)| *who == arm && axes.contains(&axis))
+    };
+    a.1.unmatched(b.1)
+        .into_iter()
+        .filter(|axis| !lacks(a, axis) && !lacks(b, axis))
+        .collect()
+}
+
+/// The first two arms of `list`, one guarantee's, that differ on an axis
+/// nothing excuses, and the axes: every pair is asked, since with a
+/// difference excused for one arm two arms may each match it and not each
+/// other.
+fn first_mismatch(list: &[(String, Features)]) -> Option<(&str, &str, Vec<&'static str>)> {
+    for (i, a) in list.iter().enumerate() {
+        for b in &list[i + 1..] {
+            let gap = unexcused((&a.0, &a.1), (&b.0, &b.1));
+            if !gap.is_empty() {
+                return Some((&a.0, &b.0, gap));
+            }
+        }
+    }
+    None
+}
+
 /// Every arm in a guarantee must promise the same things, or the comparison
 /// is not one. Checked once at the start of a run and fatal if it fails:
-/// a mismatched pair is a bug in this file, not a measurement.
+/// a mismatched pair is a bug in this file, not a measurement. The one
+/// kind of difference let through is written down by arm and axis
+/// (`ALLOWED_GAPS`).
 pub fn check_matched(arms: &[String], dir: &Path) -> Res<()> {
     let mut by_g: std::collections::HashMap<Guarantee, Vec<(String, Features)>> =
         Default::default();
@@ -10178,17 +20907,11 @@ pub fn check_matched(arms: &[String], dir: &Path) -> Res<()> {
         by_g.entry(g).or_default().push((a.clone(), f));
     }
     for (g, list) in by_g {
-        for w in list.windows(2) {
-            let gap = w[0].1.unmatched(&w[1].1);
-            if !gap.is_empty() {
-                return Err(format!(
-                    "{} and {} are both {:?} but differ on {}",
-                    w[0].0,
-                    w[1].0,
-                    g,
-                    gap.join(", ")
-                ));
-            }
+        if let Some((a, b, gap)) = first_mismatch(&list) {
+            return Err(format!(
+                "{a} and {b} are both {g:?} but differ on {}",
+                gap.join(", ")
+            ));
         }
     }
     Ok(())
@@ -10209,15 +20932,680 @@ pub fn every_arm() -> Vec<&'static str> {
     v
 }
 
+/// The rosters' arms in the order the figures draw curves in, each once:
+/// `every_arm` as a host that builds FASTER has it, on every host. The
+/// arms of FASTER's guarantee are in this build's rosters only where
+/// FASTER is built (`cfg(faster)`, Linux on x86-64), and a figure is
+/// drawn from a row wherever the row is read: ordered by this build's
+/// rosters, a row that carried `supdb-heldnoframes` drew it by its place in
+/// the roster on the host that measured it and by its name on ARM and
+/// macOS, and the committed figures failed their check on both.
+pub fn drawn_order() -> Vec<&'static str> {
+    let mut v: Vec<&'static str> = ARMS_EVERYWHERE.to_vec();
+    for a in OOC_ARMS_EVERYWHERE {
+        if !v.contains(&a) {
+            v.push(a);
+        }
+    }
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A consumed value is in the thread's buffer afterwards, every byte of
+    /// it, at the suite's length, at the lengths either side of it and of
+    /// the fixed buffer's end, and past that through the vector; and a
+    /// second value of the same length replaces the first, so the check is
+    /// of this call's copy and not of what the last one left. A `consume`
+    /// that copied nothing would post a rate like any other, which is what
+    /// the reads did before there was one.
+    #[test]
+    fn a_consumed_value_is_copied_into_the_threads_buffer() {
+        let n = crate::run::VALUE_SIZE;
+        for len in [
+            0,
+            1,
+            n - 1,
+            n,
+            n + 1,
+            SINK_FIXED - 1,
+            SINK_FIXED,
+            SINK_FIXED + 1,
+            4096,
+        ] {
+            for salt in [3usize, 11] {
+                let v: Vec<u8> = (0..len).map(|i| (i * 7 + salt * 31 + len) as u8).collect();
+                assert_eq!(consume(&v), len);
+                assert!(
+                    sink_holds(&v),
+                    "a value of {len} bytes was not copied whole"
+                );
+            }
+        }
+        // A shorter value after a longer one: its own bytes, at its length.
+        let (long, short) = (vec![0xA5u8; n], vec![0x5Au8; n / 2]);
+        consume(&long);
+        consume(&short);
+        assert!(sink_holds(&short));
+        assert!(!sink_holds(&long[..n / 2]));
+    }
+
+    /// `supdb-held` is `supdb-ingest` with its log held in the process
+    /// (`SyncPolicy::Explicit`) and nothing else moved, and the row it sits
+    /// in is FASTER's. A batch it takes is read back and is in no file;
+    /// its `sync`, a drain as its sibling's is, leaves every commit in a
+    /// segment with the frames it covered dropped and never written, so
+    /// the log's files hold their headers alone. The arms that pin the
+    /// log's cap pin that and are the same arm otherwise.
+    #[test]
+    fn the_held_arm_writes_no_commit_and_sits_in_fasters_row() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let frames = |d: &Path| -> u64 {
+            std::fs::read_dir(d)
+                .unwrap()
+                .map(|e| e.unwrap())
+                .filter(|e| e.file_name().to_string_lossy().starts_with("wal-"))
+                .map(|e| e.metadata().unwrap().len().saturating_sub(8))
+                .sum()
+        };
+        let count = |e: &Supdb, name: &str| -> f64 {
+            let c = e.counters();
+            c.iter().find(|(n, _)| *n == name).unwrap().1
+        };
+        let keys: Vec<Vec<u8>> = (0..2_000u64)
+            .rev()
+            .map(|i| format!("{i:016}").into_bytes())
+            .collect();
+        let value = vec![7u8; crate::run::VALUE_SIZE];
+        let pairs: Vec<(&[u8], &[u8])> = keys
+            .iter()
+            .map(|k| (k.as_slice(), value.as_slice()))
+            .collect();
+
+        let mut base = Supdb::create_ingest(&root.join("ingest")).unwrap();
+        let b = base.db.as_ref().unwrap().options().clone();
+        assert!(matches!(b.sync, supdb::SyncPolicy::EveryN(u32::MAX)));
+        assert_eq!(guarantee("supdb-ingest"), Some(Guarantee::Buffered));
+        base.update_batch(&pairs).unwrap();
+        assert!(
+            frames(&root.join("ingest")) > 0,
+            "the buffered arm's batch is on its log: the control"
+        );
+        assert_eq!(count(&base, "wal_held"), 0.0);
+
+        for (arm, cap) in [
+            ("supdb-held", None),
+            ("supdb-held1m", Some(1usize << 20)),
+            ("supdb-held8m", Some(8 << 20)),
+        ] {
+            assert_eq!(guarantee(arm), Some(Guarantee::Memory), "{arm}");
+            let dir = root.join(arm);
+            let mut z = Supdb::create_held(&dir, cap).unwrap();
+            assert_eq!(z.name(), arm);
+            assert_eq!(
+                open(arm, &root.join(format!("{arm}-by-name")), 1)
+                    .unwrap()
+                    .name(),
+                arm
+            );
+            assert_eq!(z.features(), base.features(), "{arm}");
+            let o = z.db.as_ref().unwrap().options().clone();
+            assert!(matches!(o.sync, supdb::SyncPolicy::Explicit), "{arm}");
+            assert_eq!(o.wal_hold_bytes, cap.unwrap_or(b.wal_hold_bytes), "{arm}");
+            assert!(o.wal_hold_reuses && b.wal_hold_reuses, "{arm}");
+            // The sibling's shape otherwise, on the options a commit's and
+            // a drain's paths turn on.
+            assert_eq!(
+                (
+                    o.seal_bytes,
+                    o.flush_schedules,
+                    o.adaptive_shape,
+                    o.scan_block_cache
+                ),
+                (
+                    b.seal_bytes,
+                    b.flush_schedules,
+                    b.adaptive_shape,
+                    b.scan_block_cache
+                ),
+                "{arm}"
+            );
+            z.update_batch(&pairs).unwrap();
+            assert_eq!(frames(&dir), 0, "{arm}: a commit reached the log's file");
+            assert!(count(&z, "wal_held") > 200_000.0, "{arm}: nothing is held");
+            for k in &keys {
+                assert_eq!(
+                    z.get(k).unwrap(),
+                    value.len(),
+                    "{arm}: a held batch is read"
+                );
+            }
+            z.sync().unwrap();
+            // The counts are as the writer last looked; its next commit
+            // is the look.
+            z.update_batch(&pairs[..1]).unwrap();
+            assert!(
+                count(&z, "wal_dropped") > 200_000.0,
+                "{arm}: the drain covered nothing"
+            );
+            assert_eq!(count(&z, "wal_spilled"), 0.0, "{arm}");
+            assert_eq!(frames(&dir), 0, "{arm}: the drain wrote the log it covered");
+            for k in &keys {
+                assert_eq!(z.get(k).unwrap(), value.len(), "{arm}: after its sync");
+            }
+        }
+        // The bounded roster's held arm: `supdb`'s flush, partitioning what
+        // it sealed, under the held log -- `supdb-held` and that one field.
+        let z = open("supdb-heldpart", &root.join("heldpart"), 1).unwrap();
+        assert_eq!(z.name(), "supdb-heldpart");
+        assert_eq!(guarantee("supdb-heldpart"), Some(Guarantee::Memory));
+        assert_eq!(z.features(), base.features());
+        let full = Supdb::create(&root.join("full")).unwrap();
+        let (p, f, h) = (
+            Supdb::create_held_part(&root.join("heldpart-again")).unwrap(),
+            full.db.as_ref().unwrap().options().clone(),
+            Supdb::create_held(&root.join("held-part-sibling"), None).unwrap(),
+        );
+        let po = p.db.as_ref().unwrap().options().clone();
+        let ho = h.db.as_ref().unwrap().options().clone();
+        assert!(matches!(po.sync, supdb::SyncPolicy::Explicit));
+        assert!(po.partition_on_flush && f.partition_on_flush && !ho.partition_on_flush);
+        assert_eq!(
+            (po.wal_hold_bytes, po.wal_hold_reuses, po.seal_bytes),
+            (ho.wal_hold_bytes, ho.wal_hold_reuses, ho.seal_bytes)
+        );
+        #[cfg(faster)]
+        {
+            assert!(OOC_ARMS.contains(&"supdb-heldpart") && OOC_ARMS.contains(&"faster"));
+            assert!(!OOC_ARMS.contains(&"supdb-held"));
+            let pair = ["supdb-heldpart".to_string(), "faster".to_string()];
+            assert_eq!(check_matched(&pair, &root.join("matched")), Ok(()));
+        }
+        // The held arm with the drop left where it lay: the one option.
+        let dir = root.join("heldmarch");
+        let z = open("supdb-heldmarch", &dir, 1).unwrap();
+        assert_eq!(z.name(), "supdb-heldmarch");
+        assert_eq!(guarantee("supdb-heldmarch"), Some(Guarantee::Memory));
+        assert_eq!(z.features(), base.features());
+        let held = Supdb::create_held(&root.join("held-again"), None).unwrap();
+        let o = held.db.as_ref().unwrap().options().clone();
+        let m = Supdb::with_policy(
+            &root.join("heldmarch-policy"),
+            Policy {
+                partition: false,
+                durable: false,
+                held: true,
+                holdmarch: true,
+                ..Policy::default()
+            },
+        )
+        .unwrap();
+        let mo = m.db.as_ref().unwrap().options().clone();
+        assert!(o.wal_hold_reuses && !mo.wal_hold_reuses);
+        // The held log with no frames: the one option, under the same
+        // policy, and a commit holds nothing.
+        let mut n = open("supdb-heldnoframes", &root.join("heldnoframes"), 1).unwrap();
+        assert_eq!(n.name(), "supdb-heldnoframes");
+        assert_eq!(guarantee("supdb-heldnoframes"), Some(Guarantee::Memory));
+        assert_eq!(n.features(), base.features());
+        n.update_batch(&pairs).unwrap();
+        let held = n
+            .counters()
+            .into_iter()
+            .find(|(k, _)| *k == "wal_held")
+            .map(|x| x.1);
+        assert_eq!(held, Some(0.0), "a commit with no frames held some");
+        let np = Supdb::with_policy(
+            &root.join("heldnoframes-policy"),
+            Policy {
+                partition: false,
+                durable: false,
+                held: true,
+                noframes: true,
+                ..Policy::default()
+            },
+        )
+        .unwrap();
+        let no = np.db.as_ref().unwrap().options().clone();
+        assert!(o.held_frames && !no.held_frames);
+        assert!(matches!(no.sync, supdb::SyncPolicy::Explicit));
+        assert_eq!(
+            (no.wal_hold_reuses, no.wal_hold_bytes),
+            (o.wal_hold_reuses, o.wal_hold_bytes)
+        );
+        drop((n, np));
+        // The arms beside the held log with no frames, each that arm but for
+        // its one option: by name, its guarantee, and the options it opened
+        // with set against that arm's.
+        let nof = Supdb::with_policy(
+            &root.join("heldnoframes-base"),
+            Policy {
+                partition: false,
+                durable: false,
+                held: true,
+                noframes: true,
+                ..Policy::default()
+            },
+        )
+        .unwrap();
+        let fo = nof.db.as_ref().unwrap().options().clone();
+        assert!(
+            fo.point_record_ahead && fo.scan_block_cache && fo.upkeep_alert && fo.index_populated
+        );
+        assert!(
+            fo.share_on_write && fo.shared_table_bytes > 0 && fo.shared_index_slots > 0,
+            "the roster's arm shares its table on demand, sized as the big shared arm's"
+        );
+        for (arm, differs) in [
+            (
+                "supdb-heldnorecordahead",
+                (|a: &supdb::Options| !a.point_record_ahead) as fn(&supdb::Options) -> bool,
+            ),
+            ("supdb-heldnfnocache", |a| !a.scan_block_cache),
+            ("supdb-heldnoalert", |a| !a.upkeep_alert),
+            ("supdb-heldinline", |a| a.upkeep == supdb::Upkeep::Inline),
+            ("supdb-heldindexzeropage", |a| !a.index_populated),
+            ("supdb-heldlivefirst", |a| a.point_live_first),
+            ("supdb-heldmemfnv", |a| !a.mem_hash_fold),
+            ("supdb-heldbatch1", |a| a.upkeep_batch_pct == 1),
+            ("supdb-heldnoshare", |a| !a.share_on_write),
+            ("supdb-heldnopopulate", |a| !a.shared_populates),
+        ] {
+            let e = open(arm, &root.join(arm), 1).unwrap();
+            assert_eq!(e.name(), arm);
+            assert_eq!(guarantee(arm), Some(Guarantee::Memory), "{arm}");
+            assert_eq!(e.features(), base.features(), "{arm}");
+            drop(e);
+            let a = match arm {
+                "supdb-heldnorecordahead" => Policy {
+                    norecordahead: true,
+                    ..Policy::default()
+                },
+                "supdb-heldnfnocache" => Policy {
+                    block_cache: false,
+                    ..Policy::default()
+                },
+                "supdb-heldnoalert" => Policy {
+                    noalert: true,
+                    ..Policy::default()
+                },
+                "supdb-heldindexzeropage" => Policy {
+                    indexzeropage: true,
+                    ..Policy::default()
+                },
+                "supdb-heldlivefirst" => Policy {
+                    livefirst: true,
+                    ..Policy::default()
+                },
+                "supdb-heldmemfnv" => Policy {
+                    memfnv: true,
+                    ..Policy::default()
+                },
+                "supdb-heldbatch1" => Policy {
+                    upkeepbatch: Some(1),
+                    ..Policy::default()
+                },
+                "supdb-heldnoshare" => Policy {
+                    noshare: true,
+                    ..Policy::default()
+                },
+                "supdb-heldnopopulate" => Policy {
+                    nopopulate: true,
+                    ..Policy::default()
+                },
+                _ => Policy {
+                    upkeep: Some(supdb::Upkeep::Inline),
+                    ..Policy::default()
+                },
+            };
+            let a = Supdb::with_policy(
+                &root.join(format!("{arm}-policy")),
+                Policy {
+                    partition: false,
+                    durable: false,
+                    held: true,
+                    noframes: true,
+                    ..a
+                },
+            )
+            .unwrap();
+            assert_eq!(a.name(), arm);
+            let ao = a.db.as_ref().unwrap().options().clone();
+            assert!(differs(&ao) && !differs(&fo), "{arm}: its option");
+            assert!(
+                !ao.held_frames && matches!(ao.sync, supdb::SyncPolicy::Explicit),
+                "{arm}"
+            );
+        }
+        // And the default arm's: the record read as it is reached.
+        let e = open("supdb-norecordahead", &root.join("norecordahead"), 1).unwrap();
+        assert_eq!(e.name(), "supdb-norecordahead");
+        assert_eq!(guarantee("supdb-norecordahead"), guarantee("supdb"));
+        drop(e);
+        let e = open("supdb-indexzeropage", &root.join("indexzeropage"), 1).unwrap();
+        assert_eq!(e.name(), "supdb-indexzeropage");
+        assert_eq!(guarantee("supdb-indexzeropage"), guarantee("supdb"));
+        drop(e);
+        let e = open("supdb-livefirst", &root.join("livefirst"), 1).unwrap();
+        assert_eq!(e.name(), "supdb-livefirst");
+        assert_eq!(guarantee("supdb-livefirst"), guarantee("supdb"));
+        drop(e);
+        let ll = Supdb::with_policy(
+            &root.join("livefirst-policy"),
+            Policy {
+                livefirst: true,
+                ..Policy::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(ll.name(), "supdb-livefirst");
+        assert!(ll.db.as_ref().unwrap().options().point_live_first);
+        drop(ll);
+        let mf = Supdb::with_policy(
+            &root.join("memfnv-policy"),
+            Policy {
+                memfnv: true,
+                ..Policy::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(mf.name(), "supdb-memfnv");
+        assert!(!mf.db.as_ref().unwrap().options().mem_hash_fold);
+        drop(mf);
+        let e = open("supdb", &root.join("livefirst"), 1).unwrap();
+        drop((e, nof));
+        assert!(
+            matches!(mo.sync, supdb::SyncPolicy::Explicit) && mo.wal_hold_bytes == o.wal_hold_bytes
+        );
+        drop((z, held, m));
+        drop(base);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The shared arm is `supdb-heldnfinline` with the live table shared
+    /// by every handle's writes, and ordered ingest off, which the sharing
+    /// needs: named, in FASTER's row, and opened with those two options
+    /// set against that arm's and the held log's shape the same.
+    #[test]
+    fn the_shared_arm_is_the_inline_held_arm_with_its_table_shared() {
+        let root =
+            std::env::temp_dir().join(format!("supdb-bench-sharedarm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let e = open("supdb-heldshared", &root.join("shared"), 1).unwrap();
+        assert_eq!(e.name(), "supdb-heldshared");
+        assert_eq!(guarantee("supdb-heldshared"), Some(Guarantee::Memory));
+        let base = open("supdb-heldnfinline", &root.join("inline"), 1).unwrap();
+        assert_eq!(e.features(), base.features());
+        drop((e, base));
+        let made = |name: &str, shared: bool| {
+            Supdb::with_policy(
+                &root.join(name),
+                Policy {
+                    partition: false,
+                    durable: false,
+                    held: true,
+                    noframes: true,
+                    block_cache: false,
+                    upkeep: Some(supdb::Upkeep::Inline),
+                    shared,
+                    ..Policy::default()
+                },
+            )
+            .unwrap()
+        };
+        let (s, b) = (made("shared-policy", true), made("inline-policy", false));
+        assert_eq!(
+            (s.name(), b.name()),
+            ("supdb-heldshared", "supdb-heldnfinline")
+        );
+        let (so, bo) = (
+            s.db.as_ref().unwrap().options().clone(),
+            b.db.as_ref().unwrap().options().clone(),
+        );
+        assert!(so.shared_writers && !bo.shared_writers);
+        assert!(!so.direct_ingest && bo.direct_ingest);
+        for o in [&so, &bo] {
+            assert!(matches!(o.sync, supdb::SyncPolicy::Explicit));
+            assert!(!o.held_frames && !o.scan_block_cache && !o.put_in_place);
+            assert_eq!(o.upkeep, supdb::Upkeep::Inline);
+        }
+        assert!(so.shared_recycles && so.shared_table_bytes == 0);
+        drop((s, b));
+        // And its siblings, each the arm, or the big arm, but for one
+        // option.
+        let shape = |norecycle, big, noahead, capindex, norecords| SharedShape {
+            norecycle,
+            big,
+            noahead,
+            capindex,
+            norecords,
+            noinplace: false,
+            nolean: false,
+            asym: false,
+            nohuge: false,
+            eagerlen: false,
+            nowords: false,
+            nolone: false,
+            nofall: false,
+            fallalways: false,
+            rmwprobes: false,
+        };
+        for (arm, s) in [
+            (
+                "supdb-heldsharednorecycle",
+                shape(true, false, false, false, false),
+            ),
+            (
+                "supdb-heldsharedbig",
+                shape(false, true, false, false, false),
+            ),
+            (
+                "supdb-heldsharedbignoahead",
+                shape(false, true, true, false, false),
+            ),
+            (
+                "supdb-heldsharedbigcapindex",
+                shape(false, true, false, true, false),
+            ),
+            (
+                "supdb-heldsharedbignorecords",
+                shape(false, true, false, false, true),
+            ),
+            (
+                "supdb-heldsharedbignoinplace",
+                SharedShape {
+                    noinplace: true,
+                    ..shape(false, true, false, false, false)
+                },
+            ),
+            (
+                "supdb-heldsharedbignolean",
+                SharedShape {
+                    nolean: true,
+                    ..shape(false, true, false, false, false)
+                },
+            ),
+            (
+                "supdb-heldsharedbigasym",
+                SharedShape {
+                    asym: true,
+                    ..shape(false, true, false, false, false)
+                },
+            ),
+            (
+                "supdb-heldsharedbignohuge",
+                SharedShape {
+                    nohuge: true,
+                    ..shape(false, true, false, false, false)
+                },
+            ),
+            (
+                "supdb-heldsharedbigeagerlen",
+                SharedShape {
+                    eagerlen: true,
+                    ..shape(false, true, false, false, false)
+                },
+            ),
+            (
+                "supdb-heldsharedbignowords",
+                SharedShape {
+                    nowords: true,
+                    ..shape(false, true, false, false, false)
+                },
+            ),
+            (
+                "supdb-heldsharedbignolone",
+                SharedShape {
+                    nolone: true,
+                    ..shape(false, true, false, false, false)
+                },
+            ),
+            (
+                "supdb-heldsharedbignofall",
+                SharedShape {
+                    nofall: true,
+                    ..shape(false, true, false, false, false)
+                },
+            ),
+            (
+                "supdb-heldsharedbigfallalways",
+                SharedShape {
+                    fallalways: true,
+                    ..shape(false, true, false, false, false)
+                },
+            ),
+            (
+                "supdb-heldsharedbigrmwprobes",
+                SharedShape {
+                    rmwprobes: true,
+                    ..shape(false, true, false, false, false)
+                },
+            ),
+        ] {
+            let e = open(arm, &root.join(arm), 1).unwrap();
+            assert_eq!(e.name(), arm);
+            assert_eq!(guarantee(arm), Some(Guarantee::Memory), "{arm}");
+            drop(e);
+            let a = Supdb::create_held_shared(&root.join(format!("{arm}-policy")), s).unwrap();
+            assert_eq!(a.name(), arm);
+            let ao = a.db.as_ref().unwrap().options().clone();
+            assert!(ao.shared_writers && !ao.direct_ingest, "{arm}");
+            assert_eq!(ao.shared_recycles, !s.norecycle, "{arm}");
+            assert_eq!(ao.shared_table_bytes > 0, s.big, "{arm}");
+            assert_eq!(ao.shared_chunk_ahead, !s.noahead, "{arm}");
+            assert_eq!(ao.shared_index_slots > 0, s.big && !s.capindex, "{arm}");
+            assert_eq!(ao.shared_records, !s.norecords, "{arm}");
+            assert_eq!(ao.shared_in_place, !s.noinplace, "{arm}");
+            assert_eq!(ao.shared_lean, !s.nolean, "{arm}");
+            assert_eq!(ao.asym_pins, s.asym, "{arm}");
+            assert_eq!(ao.shared_huge, !s.nohuge, "{arm}");
+            assert_eq!(ao.shared_len_lazy, !s.eagerlen, "{arm}");
+            assert_eq!(ao.point_fence_words, !s.nowords, "{arm}");
+            assert_eq!(ao.point_lone_absent, !s.nolone, "{arm}");
+            assert_eq!(ao.shared_fall_ahead, !s.nofall, "{arm}");
+            assert_eq!(ao.shared_fall_always, s.fallalways, "{arm}");
+            assert_eq!(ao.shared_rmw_absent, !s.rmwprobes, "{arm}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The handles a threaded mix gives its threads write the store the
+    /// arm opened, and read what they wrote: three threads at once, each
+    /// over keys of its own, read every key at the length the load gave it,
+    /// replace it in batches with a value of another length, and read it
+    /// back at the new one through the same handle. The arm's own read
+    /// path then finds every key at the new length. A writer over another
+    /// store, or one whose commits the readers do not see, would post a
+    /// rate like any other.
+    #[test]
+    fn thread_writers_write_the_store_the_arm_reads() {
+        let root =
+            std::env::temp_dir().join(format!("supdb-bench-threadwriters-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let keys: Vec<Vec<u8>> = (0..3000u64)
+            .map(|i| format!("{i:016}").into_bytes())
+            .collect();
+        let (was, now) = (vec![7u8; 100], vec![9u8; 60]);
+        for arm in [
+            "supdb-ingest",
+            "supdb-heldshared",
+            "supdb-heldsharednorecycle",
+            // The table shared on demand: the threads' first writes are
+            // refused by the one writer's table, the commit one of them
+            // makes installs a shared one, and each write is made again.
+            "supdb-heldnoframes",
+            // And the same store with its table the one writer's.
+            "supdb-heldnoshare",
+            // And with its shared table made as the threads write it.
+            "supdb-heldnopopulate",
+            "lmdb-nosync",
+            "rocksdb-tuned-nosync",
+        ] {
+            let mut e = open(arm, &root.join(arm), 1).unwrap();
+            let pairs: Vec<(&[u8], &[u8])> = keys
+                .iter()
+                .map(|k| (k.as_slice(), was.as_slice()))
+                .collect();
+            e.write_batch(&pairs).unwrap();
+            e.sync().unwrap();
+            let openers = e.thread_writers(3).unwrap();
+            let barrier = std::sync::Barrier::new(3);
+            std::thread::scope(|s| {
+                for (i, open) in openers.into_iter().enumerate() {
+                    let (keys, was, now, barrier) = (&keys, &was, &now, &barrier);
+                    s.spawn(move || {
+                        let mut w = open().unwrap();
+                        let mine: Vec<&Vec<u8>> = keys.iter().skip(i).step_by(3).collect();
+                        barrier.wait();
+                        for batch in mine.chunks(100) {
+                            for k in batch {
+                                assert_eq!(w.get(k).unwrap(), 100, "{arm}: as loaded");
+                            }
+                            let pairs: Vec<(&[u8], &[u8])> = batch
+                                .iter()
+                                .map(|k| (k.as_slice(), now.as_slice()))
+                                .collect();
+                            w.update_batch(&pairs).unwrap();
+                            for k in batch {
+                                assert_eq!(w.get(k).unwrap(), 60, "{arm}: its own commit");
+                            }
+                            // An arm's own read-modify-write, where it has
+                            // one, reads what the batch left and puts the
+                            // loaded length back, which the batch after
+                            // reads as loaded.
+                            for k in batch {
+                                if let Some(read) = w.rmw(k, was) {
+                                    assert_eq!(read.unwrap(), 60, "{arm}: its rmw's read");
+                                    assert_eq!(w.get(k).unwrap(), 100, "{arm}: its rmw's put");
+                                    w.update_batch(&[(k.as_slice(), now.as_slice())]).unwrap();
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            for k in &keys {
+                assert_eq!(e.get(k).unwrap(), 60, "{arm}: through the arm");
+            }
+            assert_eq!(
+                e.range(&keys[0], keys.len()).unwrap(),
+                60 * keys.len(),
+                "{arm}"
+            );
+            drop(e);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// The readahead arm is the durable LMDB arm with one flag more, and
     /// nothing else: named, durable, in the bounded roster, and opened
     /// with exactly `NO_READ_AHEAD` over the flags `lmdb` is opened with.
     /// Copied from the matching test's shape: a difference that is not
     /// the one the arm is for is a second arm nobody declared.
+    #[cfg(feature = "lmdb")]
     #[test]
     fn the_readahead_arm_differs_from_lmdb_in_one_flag() {
         assert_eq!(guarantee("lmdb-nordahead"), Some(Guarantee::Durable));
@@ -10245,6 +21633,202 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The matching check excuses a difference by arm and axis and in one
+    /// direction: FASTER's two missing features beside an arm that has
+    /// them, and nothing else. The same two features missing from an arm
+    /// the list does not name, an arm on the list that has a feature its
+    /// neighbour lacks, and any other axis FASTER might differ on are each
+    /// refused, as every difference was; and every pair of a group is
+    /// asked, since two arms that each match FASTER may not match each
+    /// other.
+    #[test]
+    fn faster_divides_a_bound_between_its_index_and_its_log() {
+        const MIB: u64 = 1 << 20;
+        // In core, its own benchmark's sizes, unchanged.
+        assert_eq!(
+            faster_sizes(300_000, None).unwrap(),
+            (262_144, 1 << 30, 0.9)
+        );
+        assert_eq!(
+            faster_sizes(10_000_000, None).unwrap(),
+            (8_388_608, 6 << 30, 0.9)
+        );
+        // Under a bound: the index rounded down, its overflow page, a quarter
+        // left, and the rest in whole pages with exactly four read-only ones
+        // where the default fraction would leave fewer, as FASTER counts them.
+        for (keys, bound, table, pages) in [
+            (10_000_000u64, 1024 * MIB, 4_194_304u64, 14u64),
+            (10_000_000, 1280 * MIB, 4_194_304, 20),
+            (3_000_000, 1024 * MIB, 1_048_576, 20),
+            (1_000_000, 4096 * MIB, 262_144, 93),
+            (10_000_000, 768 * MIB, 4_194_304, 8),
+        ] {
+            let (t, log, f) = faster_sizes(keys, Some(bound)).unwrap();
+            assert_eq!((t, log), (table, pages * 32 * MIB), "{keys} under {bound}");
+            assert!(t * 64 + 64 * MIB + log + bound / 4 <= bound);
+            let mutable = (f * pages as f64) as u64;
+            assert!(
+                mutable >= 2 && pages - mutable >= 4,
+                "{keys}: {mutable} of {pages}"
+            );
+            if pages >= 40 {
+                assert_eq!(f, 0.9);
+            } else {
+                assert_eq!(pages - mutable, 4, "{keys} under {bound}");
+            }
+        }
+        // A bound with no room for six pages beside the index is refused.
+        assert!(faster_sizes(10_000_000, Some(400 * MIB)).is_err());
+        assert!(faster_sizes(1_000_000, Some(200 * MIB)).is_err());
+    }
+
+    #[test]
+    fn the_matching_check_excuses_what_one_arm_cannot_have_and_nothing_else() {
+        // What the held arm and FASTER's report, written out: the engine's
+        // side has every feature but the durable commit.
+        let full = Features {
+            durable_commit: false,
+            transactions: true,
+            checksums: false,
+            reopen_for_write: true,
+            read_your_writes: true,
+            ordered_scan: true,
+        };
+        let bare = Features {
+            transactions: false,
+            reopen_for_write: false,
+            ordered_scan: false,
+            ..full
+        };
+        let none: Vec<&str> = Vec::new();
+        let both = vec!["ordered_scan", "reopen_for_write"];
+        // Excused, whichever way the pair is written.
+        assert_eq!(unexcused(("supdb-held", &full), ("faster", &bare)), none);
+        assert_eq!(unexcused(("faster", &bare), ("supdb-held", &full)), none);
+        // Not for an arm the list does not name.
+        assert_eq!(
+            unexcused(("supdb-held", &full), ("lmdb-nosync", &bare)),
+            both
+        );
+        // Not where the arm on the list is the one that has the feature.
+        assert_eq!(unexcused(("faster", &full), ("supdb-held", &bare)), both);
+        // One axis of the two excused, the other still a difference to
+        // excuse or refuse on its own.
+        let no_scan = Features {
+            ordered_scan: false,
+            ..full
+        };
+        assert_eq!(unexcused(("supdb-held", &full), ("faster", &no_scan)), none);
+        assert_eq!(
+            unexcused(("supdb-held", &full), ("supdb-ingest", &no_scan)),
+            vec!["ordered_scan"]
+        );
+        // And no other axis, for FASTER or anyone.
+        for (axis, other) in [
+            (
+                "durable_commit",
+                Features {
+                    durable_commit: true,
+                    ..bare
+                },
+            ),
+            (
+                "checksums",
+                Features {
+                    checksums: true,
+                    ..bare
+                },
+            ),
+            (
+                "read_your_writes",
+                Features {
+                    read_your_writes: false,
+                    ..bare
+                },
+            ),
+        ] {
+            assert_eq!(
+                unexcused(("supdb-held", &full), ("faster", &other)),
+                vec![axis],
+                "{axis}"
+            );
+            assert_eq!(unexcused(("faster", &other), ("faster", &bare)), vec![axis]);
+        }
+        // Every axis `unmatched` names is one `has` answers.
+        let flipped = Features {
+            durable_commit: true,
+            transactions: false,
+            checksums: true,
+            reopen_for_write: false,
+            read_your_writes: false,
+            ordered_scan: false,
+        };
+        for axis in full.unmatched(&flipped) {
+            assert!(full.has(axis) != flipped.has(axis), "{axis}");
+        }
+        assert_eq!(full.unmatched(&flipped).len(), 5);
+
+        // A group of three: an arm without the scan that the list does not
+        // name matches FASTER, the held arm matches FASTER, and the two do
+        // not match each other, which only asking every pair finds.
+        let named = |arm: &str, f: Features| (arm.to_string(), f);
+        let group = [
+            named("supdb-held", full),
+            named("faster", bare),
+            named("some-arm", bare),
+        ];
+        assert_eq!(
+            first_mismatch(&group),
+            Some(("supdb-held", "some-arm", both.clone()))
+        );
+        assert_eq!(first_mismatch(&group[..2]), None);
+        assert_eq!(first_mismatch(&group[1..]), None);
+        // And the arms themselves, opened: the pair passes where FASTER is
+        // built, and the held arm beside a buffered comparator's features
+        // would not.
+        let root = std::env::temp_dir().join(format!("supdb-bench-matched-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        #[cfg(faster)]
+        {
+            assert!(ARMS.contains(&"supdb-heldnoframes") && ARMS.contains(&"faster"));
+            assert!(
+                !ARMS.contains(&"supdb-held"),
+                "both held arms in the roster"
+            );
+            let pair = ["supdb-heldnoframes".to_string(), "faster".to_string()];
+            assert_eq!(check_matched(&pair, &root), Ok(()));
+        }
+        #[cfg(not(faster))]
+        assert!(
+            !ARMS.contains(&"supdb-heldnoframes") && !ARMS.contains(&"supdb-held"),
+            "the held arm without its pair"
+        );
+        let whole: Vec<String> = ARMS.iter().map(|a| a.to_string()).collect();
+        assert_eq!(check_matched(&whole, &root), Ok(()), "the roster");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The compressing RocksDB is the tuned durable arm with LZ4 over its
+    /// SSTs and nothing else: named for it, durable, in the bounded roster,
+    /// and its features the tuned arm's.
+    #[test]
+    fn the_compressing_rocksdb_is_the_tuned_arm_with_lz4() {
+        assert_eq!(guarantee("rocksdb-tuned-lz4"), Some(Guarantee::Durable));
+        assert!(OOC_ARMS.contains(&"rocksdb-tuned-lz4"));
+        assert!(!ARMS.contains(&"rocksdb-tuned-lz4"));
+        let root = std::env::temp_dir().join(format!("supdb-bench-lz4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let plain = Rocks::create_tuned(&root.join("rocksdb-tuned")).unwrap();
+        let lz4 = Rocks::create_tuned_lz4(&root.join("rocksdb-tuned-lz4")).unwrap();
+        assert_eq!(lz4.name(), "rocksdb-tuned-lz4");
+        assert_eq!(lz4.features(), plain.features());
+        assert!(lz4.features().durable_commit);
+        drop(plain);
+        drop(lz4);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The buffered comparators are the durable ones with commits that do
     /// not reach the device, and nothing else: `rocksdb-tuned-nosync` is
     /// `rocksdb-tuned` in every option but the sync, and `lmdb-nosync` is
@@ -10252,6 +21836,7 @@ mod tests {
     /// roster ran before was RocksDB as it ships beside a tuned durable
     /// one: a difference that was not the one the group is for, and the
     /// roster holds the tuned one now.
+    #[cfg(feature = "lmdb")]
     #[test]
     fn the_buffered_comparators_differ_from_the_durable_ones_in_the_sync() {
         assert_eq!(guarantee("rocksdb-tuned-nosync"), Some(Guarantee::Buffered));
@@ -10317,7 +21902,9 @@ mod tests {
     fn a_store_reopened_where_its_predecessor_was_is_a_fresh_store() {
         let root = std::env::temp_dir().join(format!("supdb-bench-reopen-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let (k, v) = (b"k0000000000000001".as_slice(), [7u8; 100]);
+        // Sixteen bytes and a hundred, the suite's shape, which is the only
+        // one the `faster` arm's fixed-size records take.
+        let (k, v) = (b"k000000000000001".as_slice(), [7u8; 100]);
         for arm in every_arm() {
             let dir = root.join(arm);
             std::fs::create_dir_all(&dir).unwrap();
@@ -10345,6 +21932,361 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The cipher arms are `supdb` under a cipher, and each of the two
+    /// shapes they are priced against differs from `supdb-cipher` in its
+    /// one option: `supdb-cipherlog` loads an ordered run through the log
+    /// (`direct_ingest` off), `supdb-cipherauto` lets the compact form's
+    /// controller in (`zpages_under_cipher`). A store under a cipher keeps
+    /// its plaintext in memory files, which Linux alone has.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_cipher_arms_differ_from_supdb_cipher_in_their_one_option() {
+        let root =
+            std::env::temp_dir().join(format!("supdb-bench-cipherarms-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let arm = |name: &str, f: fn(&Path) -> Res<Supdb>| {
+            let d = root.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            let a = f(&d).unwrap();
+            assert_eq!(a.name(), name);
+            a
+        };
+        let plain = arm("supdb", Supdb::create);
+        let cipher = arm("supdb-cipher", Supdb::create_cipher);
+        let log = arm("supdb-cipherlog", Supdb::create_cipherlog);
+        let auto = arm("supdb-cipherauto", Supdb::create_cipherauto);
+        let noauto = arm("supdb-ciphernoauto", Supdb::create_ciphernoauto);
+        let zblock = arm("supdb-cipherzpages", Supdb::create_cipher_zpages);
+        let zstride = arm("supdb-cipherzstride", Supdb::create_cipher_zstride);
+        let o = |a: &Supdb| a.db.as_ref().unwrap().options().clone();
+        let (p, c, l, z) = (o(&plain), o(&cipher), o(&log), o(&auto));
+        assert!(
+            !o(&noauto).zpages_under_cipher,
+            "supdb-ciphernoauto leaves the controller out"
+        );
+        let (zb, zs) = (o(&zblock), o(&zstride));
+        // The store's options give the cipher to the store, which holds it
+        // where the options do not (`Db::cipher_counts` answers for it).
+        let under = |a: &Supdb| a.db.as_ref().unwrap().cipher_counts().is_some();
+        assert!(!under(&plain), "supdb is in the clear");
+        // The arm that keeps its chunks apart is the stride arm in every
+        // option: what it changes is the cipher's, which the options hand
+        // to the store.
+        let apart = arm(
+            "supdb-cipherzstrideapart",
+            Supdb::create_cipher_zstride_apart,
+        );
+        assert!(under(&apart), "supdb-cipherzstrideapart: under a cipher");
+        let za = o(&apart);
+        assert_eq!(za.zpages, zs.zpages, "supdb-cipherzstrideapart");
+        assert_eq!(
+            za.zpages_stride, zs.zpages_stride,
+            "supdb-cipherzstrideapart"
+        );
+        assert_eq!(
+            guarantee("supdb-cipherzstrideapart"),
+            guarantee("supdb-cipher")
+        );
+        drop(apart);
+        // The two with the cache as it was: each its sibling in every
+        // option, the cache's size being the cipher's.
+        for (name, f, sib) in [
+            (
+                "supdb-cipherhalf",
+                Supdb::create_cipher_half as fn(&Path) -> Res<Supdb>,
+                &c,
+            ),
+            (
+                "supdb-cipherzstridehalf",
+                Supdb::create_cipher_zstride_half,
+                &zs,
+            ),
+        ] {
+            let half = arm(name, f);
+            assert!(under(&half), "{name}: under a cipher");
+            let h = o(&half);
+            assert_eq!(h.zpages, sib.zpages, "{name}");
+            assert_eq!(h.zpages_stride, sib.zpages_stride, "{name}");
+            assert_eq!(guarantee(name), guarantee("supdb-cipher"), "{name}");
+        }
+        for (name, a) in [
+            ("supdb-cipher", &cipher),
+            ("supdb-cipherlog", &log),
+            ("supdb-cipherauto", &auto),
+            ("supdb-cipherzpages", &zblock),
+            ("supdb-cipherzstride", &zstride),
+        ] {
+            assert!(under(a), "{name}: under a cipher");
+        }
+        // The forced arms: the form at every build, in the coding each
+        // names, and nothing else of `supdb-cipher` moved.
+        for (name, f) in [("supdb-cipherzpages", &zb), ("supdb-cipherzstride", &zs)] {
+            assert_eq!(f.zpages, supdb::ZPages::Always, "{name}: the form forced");
+            assert!(
+                !f.zpages_stride_room,
+                "{name}: no room asked of a forced form"
+            );
+            assert_eq!(f.direct_ingest, c.direct_ingest, "{name}");
+            assert_eq!(f.scan_cache_bytes, c.scan_cache_bytes, "{name}");
+        }
+        assert_eq!(zb.zpages_stride, supdb::ZStride::Off, "supdb-cipherzpages");
+        assert_eq!(
+            zs.zpages_stride,
+            supdb::ZStride::Forced,
+            "supdb-cipherzstride"
+        );
+        for name in ["supdb-cipherzpages", "supdb-cipherzstride"] {
+            assert_eq!(guarantee(name), guarantee("supdb-cipher"), "{name}");
+        }
+        assert_eq!(
+            c.direct_ingest, p.direct_ingest,
+            "supdb-cipher keeps supdb's ordered ingest"
+        );
+        assert!(p.direct_ingest, "supdb's ordered loads go to a run");
+        assert!(
+            c.zpages_under_cipher,
+            "supdb-cipher lets the controller in, as the engine ships"
+        );
+        assert!(!l.direct_ingest, "supdb-cipherlog loads through the log");
+        assert_eq!(
+            l.zpages_under_cipher, c.zpages_under_cipher,
+            "supdb-cipherlog"
+        );
+        assert!(
+            z.zpages_under_cipher,
+            "supdb-cipherauto lets the controller in"
+        );
+        assert_eq!(z.direct_ingest, c.direct_ingest, "supdb-cipherauto");
+        // The controller's arm with its builds ahead's line as it was:
+        // its sibling but for the one option.
+        let landmodel = arm(
+            "supdb-cipherautolandmodel",
+            Supdb::create_cipherauto_landmodel,
+        );
+        assert!(
+            under(&landmodel),
+            "supdb-cipherautolandmodel: under a cipher"
+        );
+        let m = o(&landmodel);
+        assert!(m.zpages_under_cipher, "supdb-cipherautolandmodel");
+        assert!(
+            z.zpages_land_cache_pct > 0 && m.zpages_land_cache_pct == 0,
+            "supdb-cipherautolandmodel starts its builds ahead by the controller's budget alone"
+        );
+        assert_eq!(m.zpages_land_pct, z.zpages_land_pct);
+        assert_eq!(
+            guarantee("supdb-cipherautolandmodel"),
+            guarantee("supdb-cipher")
+        );
+        drop(landmodel);
+        let apart = arm(
+            "supdb-cipherautomergeapart",
+            Supdb::create_cipherauto_mergeapart,
+        );
+        assert!(under(&apart), "supdb-cipherautomergeapart: under a cipher");
+        let a = o(&apart);
+        assert!(a.zpages_under_cipher, "supdb-cipherautomergeapart");
+        assert!(
+            z.merge_read_ahead_cipher > 0 && a.merge_read_ahead_cipher == 0,
+            "supdb-cipherautomergeapart asks nothing ahead of its merges' walks"
+        );
+        assert_eq!(a.zpages_land_cache_pct, z.zpages_land_cache_pct);
+        assert_eq!(
+            guarantee("supdb-cipherautomergeapart"),
+            guarantee("supdb-cipher")
+        );
+        drop(apart);
+        let stream = arm(
+            "supdb-cipherautomergestream",
+            Supdb::create_cipherauto_mergestream,
+        );
+        assert!(
+            under(&stream),
+            "supdb-cipherautomergestream: under a cipher"
+        );
+        let m = o(&stream);
+        assert!(m.zpages_under_cipher, "supdb-cipherautomergestream");
+        // What it changes is the cipher's, which the options hand to the
+        // store: the arm's policy, held to the cipher it makes below
+        // (`the_dirkey_arm_asks_the_kernel_and_the_cipher_arms_a_cipher`).
+        assert!(
+            !auto.cipher_merge_stream && stream.cipher_merge_stream,
+            "supdb-cipherautomergestream reads its merges' inputs beside the cache"
+        );
+        assert_eq!(m.merge_read_ahead_cipher, z.merge_read_ahead_cipher);
+        assert_eq!(
+            guarantee("supdb-cipherautomergestream"),
+            guarantee("supdb-cipher")
+        );
+        drop(stream);
+        let keep = arm(
+            "supdb-cipherautodropskeep",
+            Supdb::create_cipherauto_dropskeep,
+        );
+        assert!(under(&keep), "supdb-cipherautodropskeep: under a cipher");
+        let k = o(&keep);
+        assert!(k.zpages_under_cipher, "supdb-cipherautodropskeep");
+        assert!(
+            !auto.cipher_drops_keep && keep.cipher_drops_keep,
+            "supdb-cipherautodropskeep leaves a drop's plaintext in the cache"
+        );
+        assert_eq!(k.zpages_drop_raw, z.zpages_drop_raw);
+        assert_eq!(
+            guarantee("supdb-cipherautodropskeep"),
+            guarantee("supdb-cipher")
+        );
+        drop(keep);
+        let beside = arm(
+            "supdb-cipherautorewarmbeside",
+            Supdb::create_cipherauto_rewarmbeside,
+        );
+        assert!(
+            under(&beside),
+            "supdb-cipherautorewarmbeside: under a cipher"
+        );
+        let b = o(&beside);
+        assert!(b.zpages_under_cipher, "supdb-cipherautorewarmbeside");
+        assert!(
+            !z.zpages_rewarm_beside_merges && b.zpages_rewarm_beside_merges,
+            "supdb-cipherautorewarmbeside rewarms beside merges in flight"
+        );
+        assert_eq!(b.zpages_rewarm_quiet_ms, z.zpages_rewarm_quiet_ms);
+        assert_eq!(
+            guarantee("supdb-cipherautorewarmbeside"),
+            guarantee("supdb-cipher")
+        );
+        drop(beside);
+        let flat = arm(
+            "supdb-cipherautoaheadflat",
+            Supdb::create_cipherauto_aheadflat,
+        );
+        assert!(under(&flat), "supdb-cipherautoaheadflat: under a cipher");
+        let f = o(&flat);
+        assert!(
+            z.merge_ahead_shares && !f.merge_ahead_shares,
+            "supdb-cipherautoaheadflat asks its merges' windows whole"
+        );
+        assert_eq!(f.merge_read_ahead_cipher, z.merge_read_ahead_cipher);
+        assert_eq!(
+            guarantee("supdb-cipherautoaheadflat"),
+            guarantee("supdb-cipher")
+        );
+        drop(flat);
+        drop((plain, cipher, log, auto, zblock, zstride));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The arms' encryption by their policy's two switches: the dirkey arm's
+    /// store asks the kernel (`supdb-dirkey` opens only on a filesystem that
+    /// encrypts, so no test here opens it), the cipher arms' a cipher with
+    /// their cache, and the rest nothing.
+    #[test]
+    fn the_dirkey_arm_asks_the_kernel_and_the_cipher_arms_a_cipher() {
+        use supdb::Encryption;
+        assert!(matches!(
+            encryption_of(true, false, 0, CipherShape::default()),
+            Encryption::Kernel(_)
+        ));
+        assert!(matches!(
+            encryption_of(true, true, 0, CipherShape::default()),
+            Encryption::Kernel(_)
+        ));
+        assert!(matches!(
+            encryption_of(false, true, 0, CipherShape::default()),
+            Encryption::Cipher(_)
+        ));
+        assert!(matches!(
+            encryption_of(false, true, 64 << 20, CipherShape::default()),
+            Encryption::Cipher(_)
+        ));
+        assert!(matches!(
+            encryption_of(false, false, 0, CipherShape::default()),
+            Encryption::None
+        ));
+        // The merges' reads beside the cache are the cipher's knob.
+        let beside = |e: Encryption| match e {
+            Encryption::Cipher(c) => c.merges_beside_cache_set(),
+            _ => false,
+        };
+        assert!(beside(encryption_of(
+            false,
+            true,
+            0,
+            CipherShape {
+                merge_stream: true,
+                ..CipherShape::default()
+            }
+        )));
+        assert!(!beside(encryption_of(
+            false,
+            true,
+            0,
+            CipherShape::default()
+        )));
+        // And a drop's plaintext kept is the cipher's knob too.
+        let keeps = |e: Encryption| match e {
+            Encryption::Cipher(c) => c.drops_keep_plaintext_set(),
+            _ => false,
+        };
+        assert!(keeps(encryption_of(
+            false,
+            true,
+            0,
+            CipherShape {
+                drops_keep: true,
+                ..CipherShape::default()
+            }
+        )));
+        assert!(!keeps(encryption_of(
+            false,
+            true,
+            0,
+            CipherShape::default()
+        )));
+        // And the bound reaches the store: `supdb-cipher64`'s cache is its
+        // policy's sixty-four mebibytes, `supdb-cipher`'s the engine's own.
+        // The stores are opened where a store under a cipher can be, which
+        // is Linux, with the memory files its plaintext is kept in.
+        #[cfg(target_os = "linux")]
+        {
+            let root =
+                std::env::temp_dir().join(format!("supdb-bench-encryption-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let budget = |name: &str, f: fn(&Path) -> Res<Supdb>| {
+                let d = root.join(name);
+                std::fs::create_dir_all(&d).unwrap();
+                let a = f(&d).unwrap();
+                assert_eq!(a.name(), name);
+                a.db.as_ref().unwrap().cipher_counts().unwrap().cache.budget
+            };
+            assert_eq!(budget("supdb-cipher64", Supdb::create_cipher64), 64 << 20);
+            // Opened for its name; its budget is the room's, of any size the
+            // floor allows, sixty-four mebibytes among them.
+            let _ = budget("supdb-cipher", Supdb::create_cipher);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // `supdb-cipher`'s is the engine's own: the cipher its policy makes
+        // sets no size, so its cache follows the room, where
+        // `supdb-cipher64`'s sets its policy's. Held by the cipher and not
+        // by the budget beside a store opened for the comparison: the
+        // budget is a reading of the room, shared between the stores of
+        // the process that follow it, so another test's store under a
+        // cipher open in the same instant halved it -- 6.8 GB against 13.5
+        // in a gate's bench group, where the two were held within a
+        // quarter of each other. A store keeps no cipher in its options
+        // past its open, so the cipher is the policy's.
+        let size = |cache: u64| match encryption_of(false, true, cache, CipherShape::default()) {
+            Encryption::Cipher(c) => c.cache_bytes_set(),
+            _ => panic!("a cipher"),
+        };
+        assert_eq!(size(0), None, "supdb-cipher's cache follows the room");
+        assert_eq!(
+            size(64 << 20),
+            Some(64 << 20),
+            "supdb-cipher64's is its policy's"
+        );
     }
 
     /// `supdb-dirplain` and `supdb-ingestdirplain` are the policy with
@@ -11292,7 +23234,7 @@ mod tests {
     fn the_lz4_arms_differ_from_their_bases_in_the_codec_alone() {
         let root = std::env::temp_dir().join(format!("supdb-bench-zparse-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        assert!(!supdb::Options::default().zpages_parse);
+        assert!(supdb::Options::default().zpages_parse);
         assert!(supdb::Options::default().zpages_own_decoder);
         for (name, make, base_name, base_make, parse) in [
             (
@@ -11338,14 +23280,20 @@ mod tests {
                 arm.db.as_ref().unwrap().options(),
                 base.db.as_ref().unwrap().options(),
             );
-            // A parse arm sets the parse and keeps the own decoder; a
-            // `flexdec` arm sets neither.
-            assert_eq!(
-                (a.zpages_parse, a.zpages_own_decoder),
-                (parse, parse),
-                "{name}: the one option"
-            );
-            assert!(!b.zpages_parse && b.zpages_own_decoder, "{base_name}");
+            // A parse arm sets the lazy parse at every build and keeps the
+            // own decoder; a `flexdec` arm keeps its base's parse and sets
+            // the decoder alone.
+            let shape =
+                |o: &supdb::Options| (o.zpages_parse, o.zpages_parse_finish, o.zpages_parse_chains);
+            if parse {
+                assert_eq!(shape(a), (true, true, 0), "{name}: the lazy parse");
+                assert!(a.zpages_own_decoder, "{name}: the own decoder");
+            } else {
+                assert_eq!(shape(a), shape(b), "{name}: the base's parse");
+                assert!(!a.zpages_own_decoder, "{name}: the one option");
+            }
+            assert_eq!(shape(b), (true, false, 4), "{base_name}");
+            assert!(b.zpages_own_decoder, "{base_name}");
             assert_eq!(
                 (
                     a.zpages,
@@ -11378,10 +23326,10 @@ mod tests {
     /// (`Options::zpages_block_cache` off) and nothing else: named, durable
     /// like it, opened under its name by the dispatch, the cache and the
     /// controller as the base has them, and the engine's default on.
-    /// Each arm with two merges in flight is named as itself, opened through
+    /// Each arm with one merge in flight is named as itself, opened through
     /// `open` by that name, and differs from its base in the merges alone:
-    /// the arm without the compact form was named `supdb-mergepar2` by a
-    /// branch that came before the one for the form.
+    /// the arm without the compact form was once named as the plain arm by
+    /// a branch that came before the one for the form.
     #[test]
     fn the_parallel_merge_arms_differ_from_their_bases_in_the_merges_alone() {
         let root =
@@ -11390,21 +23338,21 @@ mod tests {
         type Make = fn(&Path) -> Res<Supdb>;
         let pairs: [(&str, &str, Make, Make); 3] = [
             (
-                "supdb-mergepar2",
+                "supdb-mergeone",
                 "supdb",
-                Supdb::create_mergepar2,
+                Supdb::create_mergeone,
                 Supdb::create,
             ),
             (
-                "supdb-ingestmergepar2",
+                "supdb-ingestmergeone",
                 "supdb-ingest",
-                Supdb::create_ingest_mergepar2,
+                Supdb::create_ingest_mergeone,
                 Supdb::create_ingest,
             ),
             (
-                "supdb-nozpagesmergepar2",
+                "supdb-nozpagesmergeone",
                 "supdb-nozpages",
-                Supdb::create_nozpages_mergepar2,
+                Supdb::create_nozpages_mergeone,
                 Supdb::create_nozpages,
             ),
         ];
@@ -11426,7 +23374,7 @@ mod tests {
                 a.db.as_ref().unwrap().options(),
                 b.db.as_ref().unwrap().options(),
             );
-            assert_eq!((oa.merge_parallel, ob.merge_parallel), (2, 1), "{arm}");
+            assert_eq!((oa.merge_parallel, ob.merge_parallel), (1, 2), "{arm}");
             assert_eq!(
                 (
                     oa.zpages,
@@ -11469,6 +23417,13 @@ mod tests {
             "supdb-zahead1",
             "supdb-zsamplegap",
             "supdb-zinstallwaits",
+            "supdb-zrecodeauto",
+            "supdb-zparse",
+            "supdb-zreparse",
+            "supdb-zaheadscans",
+            "supdb-nozfinish",
+            "supdb-bgidle",
+            "supdb-mergeahead",
         ] {
             assert_eq!(
                 open(arm, &dir(&format!("{arm}-open")), 1).unwrap().name(),
@@ -11512,6 +23467,38 @@ mod tests {
                 );
             }
             {
+                let z = Supdb::create_mergeahead(&dir("mergeahead")).unwrap();
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert_eq!(b.merge_read_ahead, 0);
+                assert_eq!(o.merge_read_ahead, supdb::MERGE_AHEAD_WINDOW);
+                assert_eq!(
+                    (o.background_io, o.zpages, o.merge_bytes_cap, o.upkeep),
+                    (b.background_io, b.zpages, b.merge_bytes_cap, b.upkeep)
+                );
+            }
+            {
+                let z = Supdb::create_bgidle(&dir("bgidle")).unwrap();
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert_eq!(b.background_io, supdb::BackgroundIo::Normal);
+                assert_eq!(o.background_io, supdb::BackgroundIo::Idle);
+                assert_eq!(
+                    (
+                        o.zpages,
+                        o.zpages_build_at_finish,
+                        o.merge_bytes_cap,
+                        o.upkeep
+                    ),
+                    (
+                        b.zpages,
+                        b.zpages_build_at_finish,
+                        b.merge_bytes_cap,
+                        b.upkeep
+                    )
+                );
+            }
+            {
                 let z = Supdb::create_zinstallwaits(&dir("zinstallwaits")).unwrap();
                 assert_eq!(z.features(), base.features());
                 let o = z.db.as_ref().unwrap().options();
@@ -11530,6 +23517,1831 @@ mod tests {
                         b.wal_drop_bytes,
                         b.zpages_sample_between
                     )
+                );
+            }
+            {
+                let z = Supdb::create_zrecodeauto(&dir("zrecodeauto")).unwrap();
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_recode_auto && !b.zpages_recode_auto);
+                assert!(!o.zpages_recode && !o.zpages_both);
+                assert_eq!(
+                    (o.zpages, o.zpages_cover_resident, o.wal_drop_bytes),
+                    (b.zpages, b.zpages_cover_resident, b.wal_drop_bytes)
+                );
+            }
+            {
+                let z = Supdb::create_leancopyprefetch(&dir("leancopyprefetch")).unwrap();
+                assert_eq!(z.name(), "supdb-leancopyprefetch");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.copy_prefetch_from_start && !b.copy_prefetch_from_start);
+            }
+            {
+                let z = Supdb::create_pacedprefetch(&dir("pacedprefetch")).unwrap();
+                assert_eq!(z.name(), "supdb-pacedprefetch");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.scan_prefetch_paced && !b.scan_prefetch_paced);
+            }
+            {
+                let z = Supdb::create_blockcursors(&dir("blockcursors")).unwrap();
+                assert_eq!(z.name(), "supdb-blockcursors");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.zpages_scan_cursor && b.zpages_scan_cursor);
+            }
+            {
+                let z = Supdb::create_norunbuilds(&dir("norunbuilds")).unwrap();
+                assert_eq!(z.name(), "supdb-norunbuilds");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.scan_run_builds && b.scan_run_builds);
+            }
+            {
+                let z = Supdb::create_zbusyevery(&dir("zbusyevery")).unwrap();
+                assert_eq!(z.name(), "supdb-zbusyevery");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.zpages_census_sample && b.zpages_census_sample);
+            }
+            {
+                let z = Supdb::create_zhotline(&dir("zhotline")).unwrap();
+                assert_eq!(z.name(), "supdb-zhotline");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.zpages_hot_raw_slack && b.zpages_hot_raw_slack);
+            }
+            {
+                let z = Supdb::create_memo64(&dir("memo64")).unwrap();
+                assert_eq!(z.name(), "supdb-memo64");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert_eq!(o.zpages_memo_bytes, 64 << 20);
+                assert_eq!(b.zpages_memo_bytes, 8 << 20);
+            }
+            {
+                let z = Supdb::create_zhotaskidle(&dir("zhotaskidle")).unwrap();
+                assert_eq!(z.name(), "supdb-zhotaskidle");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_hot_ask_idle && !b.zpages_hot_ask_idle);
+            }
+            {
+                let z = Supdb::create_zhotgrowth5(&dir("zhotgrowth5")).unwrap();
+                assert_eq!(z.name(), "supdb-zhotgrowth5");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert_eq!((o.zpages_hot_growth_pct, b.zpages_hot_growth_pct), (5, 10));
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("zhotfillquiet"),
+                    Policy {
+                        zhotfillquiet: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-zhotfillquiet");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_hot_fill_quiet && !b.zpages_hot_fill_quiet);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("scanrawahead"),
+                    Policy {
+                        scanrawahead: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-scanrawahead");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.scan_raw_ahead && !o.scan_raw_ahead_past_llc);
+                assert!(b.scan_raw_ahead && b.scan_raw_ahead_past_llc);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("noscanrawahead"),
+                    Policy {
+                        noscanrawahead: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-noscanrawahead");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.scan_raw_ahead && b.scan_raw_ahead);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("zrewarminstall"),
+                    Policy {
+                        zrewarminstall: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-zrewarminstall");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_rewarm_at_install && !b.zpages_rewarm_at_install);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("zhotresident"),
+                    Policy {
+                        zhotresident: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-zhotresident");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_hot_fill_resident_first && !b.zpages_hot_fill_resident_first);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("settlegated"),
+                    Policy {
+                        settlegated: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-settlegated");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.forms_settle_past_llc && !b.forms_settle_past_llc);
+                assert!(o.forms_settle_every && o.forms_settle_builds);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("readhashes"),
+                    Policy {
+                        readhashes: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-readhashes");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.read_hash_once && b.read_hash_once);
+                assert!(o.read_lines_ahead);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("readnoahead"),
+                    Policy {
+                        readnoahead: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-readnoahead");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.read_lines_ahead && b.read_lines_ahead);
+                assert!(o.read_hash_once);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("formahead"),
+                    Policy {
+                        formahead: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-formahead");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.scan_form_ahead && !b.scan_form_ahead);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("sparsespan"),
+                    Policy {
+                        sparsespan: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-sparsespan");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.scan_prefetch_sparse_span && !b.scan_prefetch_sparse_span);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("runsheld"),
+                    Policy {
+                        runsheld: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-runsheld");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.scan_runs_held && !b.scan_runs_held);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("copyspan"),
+                    Policy {
+                        copyspan: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-copyspan");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.copy_prefetch_span && !b.copy_prefetch_span);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("copythree"),
+                    Policy {
+                        copythree: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-copythree");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.copy_packed && b.copy_packed);
+                assert!(o.heads_owned_past_fill);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("headsgate"),
+                    Policy {
+                        headsgate: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-headsgate");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.heads_owned_past_fill && b.heads_owned_past_fill);
+                assert!(o.copy_packed);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("frozencount"),
+                    Policy {
+                        frozencount: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-frozencount");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.frozen_bytes == usize::MAX && b.frozen_bytes == 0);
+                let z = Supdb::with_policy(
+                    &dir("heldpartfrozencount"),
+                    Policy {
+                        durable: false,
+                        held: true,
+                        frozencount: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-heldpartfrozencount");
+                assert_eq!(z.db.as_ref().unwrap().options().frozen_bytes, usize::MAX);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("settleconvertquiet"),
+                    Policy {
+                        settleconvertquiet: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-settleconvertquiet");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.settle_convert_fills && b.settle_convert_fills);
+                assert!(o.settle_converts);
+                let z = Supdb::with_policy(
+                    &dir("ingestsettleconvertquiet"),
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        settleconvertquiet: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-ingestsettleconvertquiet");
+                assert!(!z.db.as_ref().unwrap().options().settle_convert_fills);
+                let z = Supdb::with_policy(
+                    &dir("heldpartsettleconvertquiet"),
+                    Policy {
+                        durable: false,
+                        held: true,
+                        settleconvertquiet: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-heldpartsettleconvertquiet");
+                assert!(!z.db.as_ref().unwrap().options().settle_convert_fills);
+                let z = Supdb::with_policy(
+                    &dir("heldnfsettleconvertquiet"),
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        held: true,
+                        noframes: true,
+                        settleconvertquiet: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-heldnfsettleconvertquiet");
+                assert!(!z.db.as_ref().unwrap().options().settle_convert_fills);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("identityblob"),
+                    Policy {
+                        identityblob: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-identityblob");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.identity_by_keys && b.identity_by_keys);
+                assert!(o.settle_append_last);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("settlesearch"),
+                    Policy {
+                        settlesearch: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-settlesearch");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.settle_append_last && b.settle_append_last);
+                assert!(o.settle_lone_chain);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("settlesources"),
+                    Policy {
+                        settlesources: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-settlesources");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.settle_lone_chain && b.settle_lone_chain);
+                assert!(o.settle_append_last);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("convert16"),
+                    Policy {
+                        convert16: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-convert16");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.forms_convert_from == 0 && b.forms_convert_from == 4);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("widefull"),
+                    Policy {
+                        widefull: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-widefull");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.scan_wide_capped && b.scan_wide_capped);
+                assert!(o.emit_lone_unsearched);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("probestwice"),
+                    Policy {
+                        probestwice: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-probestwice");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.read_probes_once && b.read_probes_once);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("pointexts"),
+                    Policy {
+                        pointexts: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-pointexts");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.point_fixed && b.point_fixed);
+                assert!(o.point_lone, "the one option moved");
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("pointsources"),
+                    Policy {
+                        pointsources: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-pointsources");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.point_lone && b.point_lone);
+                assert!(o.point_fixed, "the one option moved");
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("nopool"),
+                    Policy {
+                        nopool: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-nopool");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.blocks_pool_bytes == 0 && b.blocks_pool_bytes > 0);
+                assert!(o.blocks_mapped, "the one option moved");
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("layersasone"),
+                    Policy {
+                        layersasone: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-layersasone");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.point_layers_lean && b.point_layers_lean);
+                assert!(o.point_lone && o.point_fixed, "the one option moved");
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("pacesyncsthresholds"),
+                    Policy {
+                        pacesyncsthresholds: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-pacesyncsthresholds");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.upkeep_pace_syncs_model && b.upkeep_pace_syncs_model);
+                assert!(o.upkeep_pace_syncs_to_share);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("pacesyncsbatch"),
+                    Policy {
+                        pacesyncsbatch: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-pacesyncsbatch");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.upkeep_pace_syncs_to_share && b.upkeep_pace_syncs_to_share);
+                assert!(!o.upkeep_pace_syncs_model);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("widewalks"),
+                    Policy {
+                        widewalks: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-widewalks");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.forms_copy_hot_wide && b.forms_copy_hot_wide);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("widecopyfixed"),
+                    Policy {
+                        widecopyfixed: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-widecopyfixed");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.forms_copy_wide_priced && b.forms_copy_wide_priced);
+                assert!(o.forms_copy_hot_wide);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("lonetombs"),
+                    Policy {
+                        lonetombs: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-lonetombs");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.emit_lone_unsearched && b.emit_lone_unsearched);
+                assert!(o.scan_wide_capped);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("scanlevers"),
+                    Policy {
+                        scanlevers: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-scanlevers");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.scan_form_ahead && o.scan_prefetch_sparse_span && o.scan_runs_held);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("settlebuildsfiled"),
+                    Policy {
+                        settlebuildsfiled: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-settlebuildsfiled");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.forms_settle_builds_filed && !b.forms_settle_builds_filed);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("scanrawpaced"),
+                    Policy {
+                        scanrawpaced: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-scanrawpaced");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.scan_raw_ahead && o.scan_raw_ahead_lead == 1024);
+                assert!(!o.scan_raw_ahead_past_llc && b.scan_raw_ahead_lead == 0);
+            }
+            {
+                let z = Supdb::create_zfilterahead(&dir("zfilterahead")).unwrap();
+                assert_eq!(z.name(), "supdb-zfilterahead");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_filter_ahead && !b.zpages_filter_ahead);
+            }
+            {
+                let z = Supdb::create_zhotfast(&dir("zhotfast")).unwrap();
+                assert_eq!(z.name(), "supdb-zhotfast");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_hot_raw_evidence && o.zpages_hot_release_resident);
+                assert!(!b.zpages_hot_raw_evidence && !b.zpages_hot_release_resident);
+            }
+            {
+                let z = Supdb::create_znofilter(&dir("znofilter")).unwrap();
+                assert_eq!(z.name(), "supdb-znofilter");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.zpages_point_filter && b.zpages_point_filter);
+            }
+            {
+                let z = Supdb::create_zrecord(&dir("zrecord")).unwrap();
+                assert_eq!(z.name(), "supdb-zrecord");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_record_coding && !b.zpages_record_coding);
+                assert!(!o.zpages_raw_tails && o.zpages_coding_auto);
+            }
+            {
+                let z = Supdb::create_zseekseed(&dir("zseekseed")).unwrap();
+                assert_eq!(z.name(), "supdb-zseekseed");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_seek_seeds && !b.zpages_seek_seeds);
+            }
+            {
+                let z = Supdb::create_zhotcoldback(&dir("zhotcoldback")).unwrap();
+                assert_eq!(z.name(), "supdb-zhotcoldback");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_hot_cold_back && !b.zpages_hot_cold_back);
+                assert!(!o.zpages_hot_fill && b.zpages_hot_fill);
+            }
+            {
+                let z = Supdb::create_cacheeighth(&dir("cacheeighth")).unwrap();
+                assert_eq!(z.name(), "supdb-cacheeighth");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.scan_cache_auto_room && b.scan_cache_auto_room);
+            }
+            {
+                let z = Supdb::create_settlelazyraw(&dir("settlelazyraw")).unwrap();
+                assert_eq!(z.name(), "supdb-settlelazyraw");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.settle_lazy_raw && !b.settle_lazy_raw);
+            }
+            {
+                let z = Supdb::create_mergesync1m(&dir("mergesync1m")).unwrap();
+                assert_eq!(z.name(), "supdb-mergesync1m");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert_eq!((o.merge_sync_ahead, b.merge_sync_ahead), (1 << 20, 0));
+            }
+            {
+                let z = Supdb::create_zbacknow(&dir("zbacknow")).unwrap();
+                assert_eq!(z.name(), "supdb-zbacknow");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.zpages_hot_back_ask && b.zpages_hot_back_ask);
+            }
+            {
+                let z = Supdb::create_norewarm(&dir("norewarm")).unwrap();
+                assert_eq!(z.name(), "supdb-norewarm");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.zpages_rewarm_scans && b.zpages_rewarm_scans);
+            }
+            {
+                let z = Supdb::create_rewarmtrim(&dir("rewarmtrim")).unwrap();
+                assert_eq!(z.name(), "supdb-rewarmtrim");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_rewarm_trims && !b.zpages_rewarm_trims);
+            }
+            {
+                let z = Supdb::create_norewarmraw(&dir("norewarmraw")).unwrap();
+                assert_eq!(z.name(), "supdb-norewarmraw");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.zpages_rewarm_raw && b.zpages_rewarm_raw);
+                assert!(!o.zpages_rewarm_raw_scans && !b.zpages_rewarm_raw_scans);
+                let z = Supdb::create_rewarmrawnomap(&dir("rewarmrawnomap")).unwrap();
+                assert_eq!(z.name(), "supdb-rewarmrawnomap");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(
+                    o.zpages_rewarm_raw && !o.zpages_rewarm_raw_maps && b.zpages_rewarm_raw_maps
+                );
+                for (arm, on) in [("zrewarmturn", true), ("zrewarmtick", false)] {
+                    let z = if on {
+                        Supdb::create_zrewarmturn(&dir(arm)).unwrap()
+                    } else {
+                        Supdb::create_zrewarmtick(&dir(arm)).unwrap()
+                    };
+                    assert_eq!(z.name(), format!("supdb-{arm}"));
+                    assert_eq!(z.features(), base.features());
+                    let o = z.db.as_ref().unwrap().options();
+                    assert_eq!(o.zpages_rewarm_every_turn, on, "{arm}");
+                }
+                assert!(b.snapshot_extend_unfolded && b.snapshot_build_lean);
+                let z = Supdb::create_snapfolded(&dir("snapfolded")).unwrap();
+                assert_eq!(z.name(), "supdb-snapfolded");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.snapshot_extend_unfolded && o.snapshot_build_lean);
+                let z = Supdb::create_snapfat(&dir("snapfat")).unwrap();
+                assert_eq!(z.name(), "supdb-snapfat");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.snapshot_extend_unfolded && !o.snapshot_build_lean);
+                let z = Supdb::create_snapold(&dir("snapold")).unwrap();
+                assert_eq!(z.name(), "supdb-snapold");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.snapshot_extend_unfolded && !o.snapshot_build_lean);
+            }
+            {
+                let z = Supdb::create_headsmodel(&dir("headsmodel")).unwrap();
+                assert_eq!(z.name(), "supdb-headsmodel");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.heads_owned_beside_copies && b.heads_owned_beside_copies);
+                assert!(o.heads_owned && o.scan_cache_copies_fit);
+                let z = Supdb::create_snapkept(&dir("snapkept")).unwrap();
+                assert_eq!(z.name(), "supdb-snapkept");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.forms_off_snapshot_kept && !b.forms_off_snapshot_kept);
+                // The crossing made at the buy, alone and beside the jobs'
+                // mapped and pooled arrays.
+                assert!(b.zpages_buy_crosses && b.jobs_mapped);
+                let z = Supdb::create_nobuycross(&dir("nobuycross")).unwrap();
+                assert_eq!(z.name(), "supdb-nobuycross");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.zpages_buy_crosses && o.jobs_mapped && !o.jobs_pooled);
+                let z = Supdb::create_onefile(&dir("onefile")).unwrap();
+                assert_eq!(z.name(), "supdb-onefile");
+                assert_eq!(z.features(), base.features());
+                assert!(z.db.as_ref().unwrap().options().one_file);
+                let z = Supdb::create_ingest_onefile(&dir("ingestonefile")).unwrap();
+                assert_eq!(z.name(), "supdb-ingestonefile");
+                assert!(z.db.as_ref().unwrap().options().one_file);
+                // And under a cipher, the envelopes in the data file.
+                #[cfg(target_os = "linux")]
+                {
+                    let z = Supdb::create_cipher_onefile(&dir("cipheronefile")).unwrap();
+                    assert_eq!(z.name(), "supdb-cipheronefile");
+                    let o = z.db.as_ref().unwrap().options();
+                    assert!(o.one_file && o.zpages_under_cipher);
+                    assert!(z.db.as_ref().unwrap().one_counts().is_some());
+                    let z = Supdb::create_cipherauto_onefile(&dir("cipherautoonefile")).unwrap();
+                    assert_eq!(z.name(), "supdb-cipherautoonefile");
+                    let o = z.db.as_ref().unwrap().options();
+                    assert!(o.one_file && o.zpages_under_cipher);
+                    let z =
+                        Supdb::create_ingest_cipherauto_onefile(&dir("ingestcipherautoonefile"))
+                            .unwrap();
+                    assert_eq!(z.name(), "supdb-ingestcipherautoonefile");
+                    assert!(z.db.as_ref().unwrap().options().one_file);
+                }
+                // A flush answered at its seal's readable landing, and the
+                // strict one, each differing from the default by that alone.
+                for (z, on) in [
+                    (
+                        Supdb::create_drainreadable(&dir("drainreadable")).unwrap(),
+                        true,
+                    ),
+                    (
+                        Supdb::create_drainstrict(&dir("drainstrict")).unwrap(),
+                        false,
+                    ),
+                ] {
+                    assert_eq!(
+                        z.name(),
+                        if on {
+                            "supdb-drainreadable"
+                        } else {
+                            "supdb-drainstrict"
+                        }
+                    );
+                    assert_eq!(z.features(), base.features());
+                    let o = z.db.as_ref().unwrap().options();
+                    assert_eq!(o.drain_answers_readable, on);
+                    let drain = |o: &supdb::Options| {
+                        (
+                            o.flush_waits_manifest,
+                            o.close_presync,
+                            o.drain_syncs_wal,
+                            o.manifest_slots,
+                            o.drain_names_partition,
+                            o.zpages_buy_crosses,
+                            o.jobs_mapped,
+                        )
+                    };
+                    assert_eq!(drain(o), drain(b));
+                    let arm = z.name();
+                    assert_eq!(
+                        open(arm, &dir(&format!("{arm}-open")), 1).unwrap().name(),
+                        arm
+                    );
+                    assert_eq!(guarantee(arm), guarantee("supdb"), "{arm}");
+                }
+                // A drain that pays the sync it owes beside its seal, pinned
+                // on, and the shape before, durable and buffered, each
+                // differing from its sibling by that alone.
+                let sib = Supdb::create_ingest(&dir("ingestsib")).unwrap();
+                for (z, s, arm, on) in [
+                    (
+                        Supdb::create_syncbeside(&dir("syncbeside")).unwrap(),
+                        &base,
+                        "supdb-syncbeside",
+                        true,
+                    ),
+                    (
+                        Supdb::create_ingest_syncbeside(&dir("ingestsyncbeside")).unwrap(),
+                        &sib,
+                        "supdb-ingestsyncbeside",
+                        true,
+                    ),
+                    (
+                        Supdb::create_syncafter(&dir("syncafter")).unwrap(),
+                        &base,
+                        "supdb-syncafter",
+                        false,
+                    ),
+                    (
+                        Supdb::create_ingest_syncafter(&dir("ingestsyncafter")).unwrap(),
+                        &sib,
+                        "supdb-ingestsyncafter",
+                        false,
+                    ),
+                ] {
+                    assert_eq!(z.name(), arm);
+                    assert_eq!(z.features(), s.features(), "{arm}");
+                    let o = z.db.as_ref().unwrap().options();
+                    let so = s.db.as_ref().unwrap().options();
+                    assert_eq!(o.drain_syncs_beside, on, "{arm}");
+                    assert!(so.drain_syncs_beside, "the engine's default pays beside");
+                    assert_eq!(
+                        (o.drain_answers_readable, o.close_presync, o.drain_syncs_wal),
+                        (
+                            so.drain_answers_readable,
+                            so.close_presync,
+                            so.drain_syncs_wal
+                        ),
+                        "{arm}"
+                    );
+                    assert_eq!(
+                        open(arm, &dir(&format!("{arm}-open")), 1).unwrap().name(),
+                        arm
+                    );
+                    assert_eq!(guarantee(arm), guarantee(s.name()), "{arm}");
+                }
+                // A direct run that walks every record at the commit, the
+                // shape before, durable and buffered, each differing from its
+                // sibling by that alone.
+                for (z, s, arm, lean, inline) in [
+                    (
+                        Supdb::create_directfull(&dir("directfull")).unwrap(),
+                        &base,
+                        "supdb-directfull",
+                        false,
+                        true,
+                    ),
+                    (
+                        Supdb::create_ingest_directfull(&dir("ingestdirectfull")).unwrap(),
+                        &sib,
+                        "supdb-ingestdirectfull",
+                        false,
+                        true,
+                    ),
+                    (
+                        Supdb::create_closeseal(&dir("closeseal")).unwrap(),
+                        &base,
+                        "supdb-closeseal",
+                        true,
+                        false,
+                    ),
+                    (
+                        Supdb::create_ingest_closeseal(&dir("ingestcloseseal")).unwrap(),
+                        &sib,
+                        "supdb-ingestcloseseal",
+                        true,
+                        false,
+                    ),
+                ] {
+                    assert_eq!(z.name(), arm);
+                    assert_eq!(z.features(), s.features(), "{arm}");
+                    let o = z.db.as_ref().unwrap().options();
+                    let so = s.db.as_ref().unwrap().options();
+                    assert_eq!(
+                        (o.direct_lean_append, o.close_readable_inline),
+                        (lean, inline),
+                        "{arm}"
+                    );
+                    assert!(
+                        so.direct_lean_append && so.close_readable_inline,
+                        "the engine's defaults"
+                    );
+                    assert_eq!(
+                        (o.direct_stream, o.direct_derive_keys, o.direct_slim_entries),
+                        (
+                            so.direct_stream,
+                            so.direct_derive_keys,
+                            so.direct_slim_entries
+                        ),
+                        "{arm}"
+                    );
+                    assert_eq!(
+                        open(arm, &dir(&format!("{arm}-open")), 1).unwrap().name(),
+                        arm
+                    );
+                    assert_eq!(guarantee(arm), guarantee(s.name()), "{arm}");
+                }
+                for (z, s, arm, bloom, fresh) in [
+                    (
+                        Supdb::create_bloomalways(&dir("bloomalways")).unwrap(),
+                        &base,
+                        "supdb-bloomalways",
+                        false,
+                        true,
+                    ),
+                    (
+                        Supdb::create_ingest_bloomalways(&dir("ingestbloomalways")).unwrap(),
+                        &sib,
+                        "supdb-ingestbloomalways",
+                        false,
+                        true,
+                    ),
+                    (
+                        Supdb::create_landfresh(&dir("landfresh")).unwrap(),
+                        &base,
+                        "supdb-landfresh",
+                        true,
+                        false,
+                    ),
+                    (
+                        Supdb::create_ingest_landfresh(&dir("ingestlandfresh")).unwrap(),
+                        &sib,
+                        "supdb-ingestlandfresh",
+                        true,
+                        false,
+                    ),
+                ] {
+                    assert_eq!(z.name(), arm);
+                    assert_eq!(z.features(), s.features(), "{arm}");
+                    let o = z.db.as_ref().unwrap().options();
+                    let so = s.db.as_ref().unwrap().options();
+                    assert_eq!(
+                        (o.bloom_pieces_only, o.land_fresh_lazy),
+                        (bloom, fresh),
+                        "{arm}"
+                    );
+                    assert!(
+                        so.bloom_pieces_only && so.land_fresh_lazy,
+                        "the engine's defaults"
+                    );
+                    assert_eq!(
+                        open(arm, &dir(&format!("{arm}-open")), 1).unwrap().name(),
+                        arm
+                    );
+                    assert_eq!(guarantee(arm), guarantee(s.name()), "{arm}");
+                }
+                for (z, s, arm) in [
+                    (
+                        Supdb::create_runcreate(&dir("runcreate")).unwrap(),
+                        &base,
+                        "supdb-runcreate",
+                    ),
+                    (
+                        Supdb::create_ingest_runcreate(&dir("ingestruncreate")).unwrap(),
+                        &sib,
+                        "supdb-ingestruncreate",
+                    ),
+                ] {
+                    assert_eq!(z.name(), arm);
+                    assert_eq!(z.features(), s.features(), "{arm}");
+                    let o = z.db.as_ref().unwrap().options();
+                    let so = s.db.as_ref().unwrap().options();
+                    assert!(!o.run_spare, "{arm}");
+                    assert!(so.run_spare, "the engine's default");
+                    assert_eq!(
+                        (
+                            o.bloom_pieces_only,
+                            o.land_fresh_lazy,
+                            o.close_readable_inline
+                        ),
+                        (
+                            so.bloom_pieces_only,
+                            so.land_fresh_lazy,
+                            so.close_readable_inline
+                        ),
+                        "{arm}: the arm differs in the run's file alone"
+                    );
+                    assert_eq!(
+                        open(arm, &dir(&format!("{arm}-open")), 1).unwrap().name(),
+                        arm
+                    );
+                    assert_eq!(guarantee(arm), guarantee(s.name()), "{arm}");
+                }
+                let z = Supdb::create_jobsheap(&dir("jobsheap")).unwrap();
+                assert_eq!(z.name(), "supdb-jobsheap");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_buy_crosses && !o.jobs_mapped && !o.jobs_pooled);
+                let z = Supdb::create_zbuycross(&dir("zbuycross")).unwrap();
+                assert_eq!(z.name(), "supdb-zbuycross");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_buy_crosses && o.jobs_mapped && !o.jobs_pooled);
+                let z = Supdb::create_jobsmapped_buycross(&dir("jobsmappedbuycross")).unwrap();
+                assert_eq!(z.name(), "supdb-jobsmappedbuycross");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_buy_crosses && o.jobs_mapped && !o.jobs_pooled);
+                let z = Supdb::create_jobspooled_buycross(&dir("jobspooledbuycross")).unwrap();
+                assert_eq!(z.name(), "supdb-jobspooledbuycross");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_buy_crosses && o.jobs_mapped && o.jobs_pooled);
+            }
+            {
+                let z = Supdb::create_nocopiesfit(&dir("nocopiesfit")).unwrap();
+                assert_eq!(z.name(), "supdb-nocopiesfit");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.scan_cache_copies_fit && b.scan_cache_copies_fit);
+                assert_eq!(
+                    o.merge_chains_writes_uncovered,
+                    b.merge_chains_writes_uncovered
+                );
+            }
+            {
+                let z = Supdb::create_chaincovered(&dir("chaincovered")).unwrap();
+                assert_eq!(z.name(), "supdb-chaincovered");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.merge_chains_writes_uncovered && b.merge_chains_writes_uncovered);
+                assert_eq!(o.scan_cache_copies_fit, b.scan_cache_copies_fit);
+            }
+            {
+                let z = Supdb::create_nocopiesfitchain(&dir("nocopiesfitchain")).unwrap();
+                assert_eq!(z.name(), "supdb-nocopiesfitchain");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.scan_cache_copies_fit && !o.merge_chains_writes_uncovered);
+            }
+            {
+                let z = Supdb::create_zrewarmrawscans(&dir("zrewarmrawscans")).unwrap();
+                assert_eq!(z.name(), "supdb-zrewarmrawscans");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_rewarm_raw && o.zpages_rewarm_raw_scans);
+            }
+            {
+                let z = Supdb::create_formsoffbuilt(&dir("formsoffbuilt")).unwrap();
+                assert_eq!(z.name(), "supdb-formsoffbuilt");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.scan_forms_off_counts_built && !b.scan_forms_off_counts_built);
+            }
+            {
+                let z = Supdb::create_formson(&dir("formson")).unwrap();
+                assert_eq!(z.name(), "supdb-formson");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.scan_forms_off_unreused && b.scan_forms_off_unreused);
+            }
+            {
+                let z = Supdb::create_formsoffkept(&dir("formsoffkept")).unwrap();
+                assert_eq!(z.name(), "supdb-formsoffkept");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.scan_forms_off_stale_writes == 0 && b.scan_forms_off_stale_writes > 0);
+            }
+            {
+                let z = Supdb::create_snapdrops(&dir("snapdrops")).unwrap();
+                assert_eq!(z.name(), "supdb-snapdrops");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.snapshot_stands && b.snapshot_stands);
+            }
+            {
+                let z = Supdb::create_mergedropscovered(&dir("mergedropscovered")).unwrap();
+                assert_eq!(z.name(), "supdb-mergedropscovered");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.merge_drops_covered && !b.merge_drops_covered);
+            }
+            {
+                let z = Supdb::create_mergedropsrecords(&dir("mergedropsrecords")).unwrap();
+                assert_eq!(z.name(), "supdb-mergedropsrecords");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.merge_drops_covered && !o.same_blocks_from_index);
+            }
+            {
+                let z = Supdb::create_sameblocksrecords(&dir("sameblocksrecords")).unwrap();
+                assert_eq!(z.name(), "supdb-sameblocksrecords");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.same_blocks_from_index && b.same_blocks_from_index);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("zbulkmemo"),
+                    Policy {
+                        zbulkmemo: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-zbulkmemo");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.zpages_bulk_admit && b.zpages_bulk_admit);
+                assert!(o.zpages_bulk_ahead);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("zbulknoahead"),
+                    Policy {
+                        zbulknoahead: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-zbulknoahead");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.zpages_bulk_ahead && b.zpages_bulk_ahead);
+                assert!(o.zpages_bulk_admit);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("zbulkpart"),
+                    Policy {
+                        zbulkpart: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-zbulkpart");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_bulk_part && !b.zpages_bulk_part);
+                assert!(o.zpages_bulk_admit && o.zpages_bulk_ahead);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("zbulkaheadwithin"),
+                    Policy {
+                        zbulkaheadwithin: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-zbulkaheadwithin");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_bulk_ahead_within && !b.zpages_bulk_ahead_within);
+                assert!(o.zpages_bulk_ahead);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("zbulksearch"),
+                    Policy {
+                        zbulksearch: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-zbulksearch");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.zpages_bulk_steps && b.zpages_bulk_steps);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("zflatshort"),
+                    Policy {
+                        zflatshort: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-zflatshort");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.zpages_flat_slack && b.zpages_flat_slack);
+            }
+            {
+                let z = Supdb::create_settleroomstill(&dir("settleroomstill")).unwrap();
+                assert_eq!(z.name(), "supdb-settleroomstill");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.forms_settle_room_pressure && b.forms_settle_room_pressure);
+            }
+            {
+                let z = Supdb::create_zgroup1k(&dir("zgroup1k")).unwrap();
+                assert_eq!(z.name(), "supdb-zgroup1k");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert_eq!((o.zpages_group_bytes, b.zpages_group_bytes), (1024, 2048));
+            }
+            {
+                let z = Supdb::create_settlespan(&dir("settlespan")).unwrap();
+                assert_eq!(z.name(), "supdb-settlespan");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.settle_covered_samples && b.settle_covered_samples);
+            }
+            {
+                let z = Supdb::create_nopacesyncs(&dir("nopacesyncs")).unwrap();
+                assert_eq!(z.name(), "supdb-nopacesyncs");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.upkeep_pace_syncs_bp == 0 && b.upkeep_pace_syncs_bp > 0);
+            }
+            {
+                let z = Supdb::create_pacesyncsraw(&dir("pacesyncsraw")).unwrap();
+                assert_eq!(z.name(), "supdb-pacesyncsraw");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.upkeep_pace_syncs_census && b.upkeep_pace_syncs_census);
+            }
+            {
+                let z = Supdb::create_pacesyncs5(&dir("pacesyncs5")).unwrap();
+                assert_eq!(z.name(), "supdb-pacesyncs5");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.upkeep_pace_syncs_bp == 5 && b.upkeep_pace_syncs_bp == 25);
+            }
+            {
+                let z = Supdb::create_oocz(&dir("oocz")).unwrap();
+                assert_eq!(z.name(), "supdb-oocz");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.out_of_core_installed && !b.out_of_core_installed);
+            }
+            {
+                let z = Supdb::create_fillposted(&dir("fillposted")).unwrap();
+                assert_eq!(z.name(), "supdb-fillposted");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.upkeep_fill_skips_posted && b.upkeep_fill_skips_posted);
+            }
+            {
+                let z = Supdb::create_walappend(&dir("walappend")).unwrap();
+                assert_eq!(z.name(), "supdb-walappend");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.recycle_wal && b.recycle_wal);
+            }
+            {
+                let z = Supdb::create_walprefill(&dir("walprefill")).unwrap();
+                assert_eq!(z.name(), "supdb-walprefill");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.wal_ahead_bytes == 0 && b.wal_ahead_bytes > 0);
+            }
+            {
+                let z = Supdb::create_walaheadflat(&dir("walaheadflat")).unwrap();
+                assert_eq!(z.name(), "supdb-walaheadflat");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.wal_ahead_small_runs && b.wal_ahead_small_runs);
+            }
+            {
+                let z = Supdb::with_policy(
+                    &dir("walaheadbeside"),
+                    Policy {
+                        walaheadbeside: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-walaheadbeside");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.wal_ahead_beside && !b.wal_ahead_beside);
+                assert!(o.wal_ahead_small_runs);
+            }
+            {
+                let z = Supdb::create_zsettleloose(&dir("zsettleloose")).unwrap();
+                assert_eq!(z.name(), "supdb-zsettleloose");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.zpages_settle_joins_asks && b.zpages_settle_joins_asks);
+            }
+            {
+                let z = Supdb::create_sweepwalks(&dir("sweepwalks")).unwrap();
+                assert_eq!(z.name(), "supdb-sweepwalks");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.sweep_remembers_pin && b.sweep_remembers_pin);
+            }
+            {
+                let z = Supdb::create_copyprefetchwhole(&dir("copyprefetchwhole")).unwrap();
+                assert_eq!(z.name(), "supdb-copyprefetchwhole");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.copy_prefetch_whole && !b.copy_prefetch_whole);
+            }
+            {
+                let z = Supdb::create_zhotskewroom(&dir("zhotskewroom")).unwrap();
+                assert_eq!(z.name(), "supdb-zhotskewroom");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_hot_skew_room && !b.zpages_hot_skew_room);
+            }
+            {
+                let z = Supdb::create_zhotskewroomhyst(&dir("zhotskewroomhyst")).unwrap();
+                assert_eq!(z.name(), "supdb-zhotskewroomhyst");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_hot_skew_room && !b.zpages_hot_skew_room);
+                assert!(o.zpages_hot_room_margin_pct == 5 && b.zpages_hot_room_margin_pct == 0);
+            }
+            {
+                let z = Supdb::create_zrewarmwait(&dir("zrewarmwait")).unwrap();
+                assert_eq!(z.name(), "supdb-zrewarmwait");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.zpages_rewarm_beside_merges && !b.zpages_rewarm_beside_merges);
+                assert!(o.zpages_rewarm_quiet_ms == 1000 && b.zpages_rewarm_quiet_ms == 250);
+            }
+            {
+                let z = Supdb::create_zrewarmbeside(&dir("zrewarmbeside")).unwrap();
+                assert_eq!(z.name(), "supdb-zrewarmbeside");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_rewarm_beside_merges && !b.zpages_rewarm_beside_merges);
+                assert!(o.zpages_rewarm_quiet_ms == b.zpages_rewarm_quiet_ms);
+            }
+            {
+                // The stride form's default, read as one tuple of the seven
+                // options it is: the form, the room, the conversion, the
+                // dropped file asked back, the hot-raw policy beside the
+                // form, the builder's turn at a job's end and the crossing's
+                // ask for raw pages.
+                use supdb::ZStride::{Chosen, Forced, Off};
+                let seven = |o: &supdb::Options| {
+                    (
+                        o.zpages_stride,
+                        o.zpages_stride_room,
+                        o.zpages_stride_convert,
+                        o.zpages_ask_dropped,
+                        o.zpages_hot_raw_beside_stride,
+                        o.zpages_drive_at_job_end,
+                        o.zpages_cross_asks_raw,
+                    )
+                };
+                // `supdb` is the engine's, whatever it ships; `supdb-zblock`
+                // is every one off; and each arm priced over that one is it
+                // with the options its name says.
+                let engine = seven(&supdb::Options::default());
+                assert_eq!(seven(b), engine);
+                // And the two beside them, the second drop of the ordered
+                // indexes and a conversion's file dropped and asked back.
+                let two = |o: &supdb::Options| (o.zpages_drop_again, o.zpages_convert_drops_output);
+                assert_eq!(two(b), two(&supdb::Options::default()));
+                type Make = fn(&Path) -> Res<Supdb>;
+                type Seven = (supdb::ZStride, bool, bool, bool, bool, bool, bool);
+                type Arm = (&'static str, Make, Seven);
+                let arms: [Arm; 16] = [
+                    (
+                        "supdb-zblock",
+                        Supdb::create_zblock,
+                        (Off, false, false, false, false, false, false),
+                    ),
+                    (
+                        "supdb-zstride",
+                        Supdb::create_zstride,
+                        (Forced, false, false, false, false, false, false),
+                    ),
+                    (
+                        "supdb-zstrideroom",
+                        Supdb::create_zstride_room,
+                        (Forced, true, false, false, false, false, false),
+                    ),
+                    (
+                        "supdb-zstrideconv",
+                        Supdb::create_zstride_conv,
+                        (Chosen, false, true, false, false, false, false),
+                    ),
+                    (
+                        "supdb-zstrideroomconv",
+                        Supdb::create_zstride_room_conv,
+                        (Forced, true, true, false, false, false, false),
+                    ),
+                    (
+                        "supdb-zstrideroomconvask",
+                        Supdb::create_zstride_room_conv_ask,
+                        (Forced, true, true, true, false, false, false),
+                    ),
+                    (
+                        "supdb-zstrideroomconvaskhot",
+                        Supdb::create_zstride_room_conv_ask_hot,
+                        (Forced, true, true, true, true, false, false),
+                    ),
+                    (
+                        "supdb-zstrideall",
+                        Supdb::create_zstride_all,
+                        (Forced, true, true, true, true, true, true),
+                    ),
+                    (
+                        "supdb-zaskdropped",
+                        Supdb::create_zaskdropped,
+                        (Off, false, false, true, false, false, false),
+                    ),
+                    (
+                        "supdb-zdriveend",
+                        Supdb::create_zdriveend,
+                        (Off, false, false, false, false, true, false),
+                    ),
+                    (
+                        "supdb-zcrossraw",
+                        Supdb::create_zcrossraw,
+                        (Off, false, false, false, false, false, true),
+                    ),
+                    (
+                        "supdb-zloadend",
+                        Supdb::create_zloadend,
+                        (Off, false, false, true, false, true, true),
+                    ),
+                    (
+                        "supdb-znoaskdropped",
+                        Supdb::create_znoaskdropped,
+                        (Off, false, false, false, false, true, true),
+                    ),
+                    (
+                        "supdb-znodriveend",
+                        Supdb::create_znodriveend,
+                        (Off, false, false, true, false, false, true),
+                    ),
+                    (
+                        "supdb-znocrossraw",
+                        Supdb::create_znocrossraw,
+                        (Off, false, false, true, false, true, false),
+                    ),
+                    // The engine's own arm, which pins none of them.
+                    ("supdb", Supdb::create, engine),
+                ];
+                for (name, make, want) in arms {
+                    let z = make(&dir(&name.replace('-', ""))).unwrap();
+                    assert_eq!(z.name(), name);
+                    assert_eq!(z.features(), base.features(), "{name}");
+                    let o = z.db.as_ref().unwrap().options();
+                    assert_eq!(seven(o), want, "{name}");
+                    assert!(
+                        o.zpages == b.zpages && o.zpages_stride_below.is_none(),
+                        "{name}"
+                    );
+                    assert!(o.zpages_hot_raw == b.zpages_hot_raw, "{name}");
+                    let beside = if name == "supdb" {
+                        two(b)
+                    } else {
+                        (false, false)
+                    };
+                    assert_eq!(two(o), beside, "{name}");
+                }
+                // The second drop of a served partition's ordered index, on
+                // the block form's engine and on the stride form's with
+                // every option of it.
+                let z = Supdb::create_zdropagain(&dir("zdropagain")).unwrap();
+                assert_eq!(z.name(), "supdb-zdropagain");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert_eq!(two(o), (true, false));
+                assert_eq!(seven(o), (Off, false, false, false, false, false, false));
+                let z = Supdb::create_zstride_all_dropagain(&dir("zstridealldropagain")).unwrap();
+                assert_eq!(z.name(), "supdb-zstridealldropagain");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_drop_again && o.jobs_mapped == b.jobs_mapped);
+                assert_eq!(seven(o), (Forced, true, true, true, true, true, true));
+                assert!(!o.zpages_convert_drops_output);
+                // A conversion's file dropped as it is written and asked
+                // back, on the stride form's arm with and without the
+                // second drop.
+                let z = Supdb::create_zstride_all_cdrop(&dir("zstrideallcdrop")).unwrap();
+                assert_eq!(z.name(), "supdb-zstrideallcdrop");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_convert_drops_output && !o.zpages_drop_again);
+                assert_eq!(seven(o), (Forced, true, true, true, true, true, true));
+                let z = Supdb::create_zstride_all_dropagain_cdrop(&dir("zstridealldropagaincdrop"))
+                    .unwrap();
+                assert_eq!(z.name(), "supdb-zstridealldropagaincdrop");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_convert_drops_output && o.zpages_drop_again);
+                assert_eq!(seven(o), (Forced, true, true, true, true, true, true));
+                assert!(!o.zpages_stride_sparse && !b.zpages_stride_sparse);
+                // The sparse form on the engine's arm: the one option, and
+                // every other the engine's.
+                let z = Supdb::create_zsparse(&dir("zsparse")).unwrap();
+                assert_eq!(z.name(), "supdb-zsparse");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_stride_sparse);
+                let d = supdb::Options::default();
+                assert_eq!(
+                    (
+                        two(o),
+                        o.zpages_stride,
+                        o.zpages_stride_room,
+                        o.zpages_stride_convert
+                    ),
+                    (
+                        (d.zpages_drop_again, d.zpages_convert_drops_output),
+                        d.zpages_stride,
+                        d.zpages_stride_room,
+                        d.zpages_stride_convert
+                    )
+                );
+                assert!(o.zpages_stride_sparse_waits && d.zpages_stride_sparse_waits);
+                // And its ask made at the build: the one option more.
+                let z = Supdb::create_zsparse_build(&dir("zsparsebuild")).unwrap();
+                assert_eq!(z.name(), "supdb-zsparsebuild");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_stride_sparse && !o.zpages_stride_sparse_waits);
+                assert_eq!(
+                    (
+                        o.zpages_stride,
+                        o.zpages_stride_room,
+                        o.zpages_stride_convert
+                    ),
+                    (
+                        d.zpages_stride,
+                        d.zpages_stride_room,
+                        d.zpages_stride_convert
+                    )
+                );
+                assert!(!o.zpages_stride_step_direct && !o.zpages_cursor_steps);
+                // Its walks stepping a key by the field: the one option
+                // more again, and the cursor's steps not with it.
+                let z = Supdb::create_zsparse_build_step(&dir("zsparsebuildstep")).unwrap();
+                assert_eq!(z.name(), "supdb-zsparsebuildstep");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_stride_sparse && !o.zpages_stride_sparse_waits);
+                assert!(o.zpages_stride_step_direct && !d.zpages_stride_step_direct);
+                assert_eq!(o.zpages_cursor_steps, d.zpages_cursor_steps);
+                // The cursor's steps on the engine's arm: the one option.
+                let z = Supdb::create_zcursor_steps(&dir("zcursorsteps")).unwrap();
+                assert_eq!(z.name(), "supdb-zcursorsteps");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_cursor_steps && !d.zpages_cursor_steps);
+                // The bounds' two options, each off alone and both.
+                for (make, name, heads, lands) in [
+                    (
+                        Supdb::create_bounds_by_record as fn(&Path) -> Res<Supdb>,
+                        "supdb-boundsbyrecord",
+                        false,
+                        true,
+                    ),
+                    (
+                        Supdb::create_land_bounds_always,
+                        "supdb-landboundsalways",
+                        true,
+                        false,
+                    ),
+                    (Supdb::create_bounds_old, "supdb-boundsold", false, false),
+                ] {
+                    let z = make(&dir(name)).unwrap();
+                    assert_eq!(z.name(), name);
+                    assert_eq!(z.features(), base.features());
+                    let o = z.db.as_ref().unwrap().options();
+                    assert_eq!(
+                        (o.bounds_by_heads, o.land_bounds_read),
+                        (heads, lands),
+                        "{name}"
+                    );
+                    assert!(d.bounds_by_heads && d.land_bounds_read);
+                    assert_eq!(o.zpages_cursor_steps, d.zpages_cursor_steps, "{name}");
+                    assert_eq!(o.merge_parallel, d.merge_parallel, "{name}");
+                }
+                let z = Supdb::create_merge3(&dir("merge3")).unwrap();
+                assert_eq!(z.name(), "supdb-merge3");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.bounds_by_heads && o.land_bounds_read);
+                assert_eq!((o.merge_parallel, d.merge_parallel), (3, 2));
+                assert_eq!(o.merge_parallel_quiet, d.merge_parallel_quiet);
+                let z = Supdb::create_quiet0(&dir("quiet0")).unwrap();
+                assert_eq!(z.name(), "supdb-quiet0");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.bounds_by_heads && o.land_bounds_read);
+                assert_eq!(o.merge_parallel, d.merge_parallel);
+                assert_eq!((o.merge_parallel_quiet, d.merge_parallel_quiet), (0, 3));
+                assert!(!o.merge_quiet_any_gate && !d.merge_quiet_any_gate);
+                let z = Supdb::create_quiet_any(&dir("quietany")).unwrap();
+                assert_eq!(z.name(), "supdb-quietany");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert_eq!(o.merge_parallel_quiet, d.merge_parallel_quiet);
+                assert!(o.merge_quiet_any_gate);
+                assert_eq!(
+                    (
+                        o.zpages_stride_sparse,
+                        o.zpages_stride_sparse_waits,
+                        o.zpages_stride_step_direct
+                    ),
+                    (
+                        d.zpages_stride_sparse,
+                        d.zpages_stride_sparse_waits,
+                        d.zpages_stride_step_direct
+                    )
+                );
+                // The jobs' large arrays as the engine's mappings, on the
+                // engine's arm and on the stride form's with the second
+                // drop.
+                let z = Supdb::create_jobsmapped(&dir("jobsmapped")).unwrap();
+                assert_eq!(z.name(), "supdb-jobsmapped");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.jobs_mapped && two(o) == two(b) && seven(o) == seven(b));
+                let z = Supdb::create_zstride_all_dropagain_jobs(&dir("zstridealldropagainjobs"))
+                    .unwrap();
+                assert_eq!(z.name(), "supdb-zstridealldropagainjobs");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.jobs_mapped && o.zpages_drop_again && !o.zpages_memo_slab);
+                assert_eq!(seven(o), (Forced, true, true, true, true, true, true));
+                // The handles' memos in slabs, on the engine's arm and on
+                // the stride form's with the second drop.
+                assert!(!b.zpages_memo_slab);
+                let z = Supdb::create_zmemoslab(&dir("zmemoslab")).unwrap();
+                assert_eq!(z.name(), "supdb-zmemoslab");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_memo_slab && o.jobs_mapped == b.jobs_mapped && two(o) == two(b));
+                assert_eq!(seven(o), seven(b));
+                let z = Supdb::create_zstride_all_slab(&dir("zstrideallslab")).unwrap();
+                assert_eq!(z.name(), "supdb-zstrideallslab");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(
+                    o.zpages_memo_slab && o.zpages_drop_again && o.jobs_mapped == b.jobs_mapped
+                );
+                assert_eq!(seven(o), (Forced, true, true, true, true, true, true));
+                // The jobs' arrays mapped only while the store is short,
+                // alone and with the memos' slabs, on both arms.
+                assert!(!b.jobs_mapped_when_short);
+                let z = Supdb::create_jobsshort(&dir("jobsshort")).unwrap();
+                assert_eq!(z.name(), "supdb-jobsshort");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.jobs_mapped && o.jobs_mapped_when_short && !o.zpages_memo_slab);
+                assert!(!o.jobs_pooled);
+                assert_eq!(seven(o), seven(b));
+                // The jobs' mapped arrays from the pool, on the default.
+                assert!(!b.jobs_pooled);
+                let z = Supdb::create_jobspooled(&dir("jobspooled")).unwrap();
+                assert_eq!(z.name(), "supdb-jobspooled");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.jobs_mapped && o.jobs_pooled && !o.jobs_mapped_when_short);
+                assert!(!o.zpages_memo_slab);
+                assert_eq!(seven(o), seven(b));
+                let z = Supdb::create_zslabjobs(&dir("zslabjobs")).unwrap();
+                assert_eq!(z.name(), "supdb-zslabjobs");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.jobs_mapped && o.jobs_mapped_when_short && o.zpages_memo_slab);
+                assert!(two(o) == two(b) && seven(o) == seven(b));
+                let z = Supdb::create_zstride_all_slab_jobs(&dir("zstrideallslabjobs")).unwrap();
+                assert_eq!(z.name(), "supdb-zstrideallslabjobs");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.jobs_mapped && o.jobs_mapped_when_short && o.zpages_memo_slab);
+                assert!(o.zpages_drop_again);
+                assert_eq!(seven(o), (Forced, true, true, true, true, true, true));
+            }
+            {
+                let z = Supdb::create_zparsestart(&dir("zparsestart")).unwrap();
+                assert_eq!(z.name(), "supdb-zparsestart");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_parse && b.zpages_parse);
+                assert!(!o.zpages_parse_finish && !b.zpages_parse_finish);
+                assert_eq!((o.zpages_parse_chains, b.zpages_parse_chains), (0, 4));
+                let p = Supdb::create_zparse(&dir("zparsefinish")).unwrap();
+                let po = p.db.as_ref().unwrap().options();
+                assert!(po.zpages_parse && po.zpages_parse_finish);
+                assert_eq!(po.zpages_parse_chains, 0);
+                let c = Supdb::with_policy(
+                    &dir("zgreedy"),
+                    Policy {
+                        zgreedy: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(c.name(), "supdb-zgreedy");
+                assert_eq!(c.features(), base.features());
+                let co = c.db.as_ref().unwrap().options();
+                assert!(!co.zpages_parse && b.zpages_parse);
+            }
+            {
+                let z = Supdb::create_znoflat(&dir("znoflat")).unwrap();
+                assert_eq!(z.name(), "supdb-znoflat");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.zpages_flat_decode && b.zpages_flat_decode);
+            }
+            {
+                let z = Supdb::create_znohotfill(&dir("znohotfill")).unwrap();
+                assert_eq!(z.name(), "supdb-znohotfill");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.zpages_hot_fill && b.zpages_hot_fill);
+            }
+            {
+                let z = Supdb::create_zwalkowns(&dir("zwalkowns")).unwrap();
+                assert_eq!(z.name(), "supdb-zwalkowns");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_walk_owns_decodes && !b.zpages_walk_owns_decodes);
+            }
+            {
+                let z = Supdb::create_zviewperopen(&dir("zviewperopen")).unwrap();
+                assert_eq!(z.name(), "supdb-zviewperopen");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.zpages_cursor_view && b.zpages_cursor_view);
+            }
+            {
+                let z = Supdb::create_znogroupahead(&dir("znogroupahead")).unwrap();
+                assert_eq!(z.name(), "supdb-znogroupahead");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.zpages_group_ahead && b.zpages_group_ahead);
+            }
+            {
+                let z = Supdb::create_znohotraw(&dir("znohotraw")).unwrap();
+                assert_eq!(z.name(), "supdb-znohotraw");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.zpages_hot_raw && b.zpages_hot_raw);
+                assert_eq!(
+                    (o.zpages, o.zpages_recode_auto, o.zpages_reading_from_files),
+                    (b.zpages, b.zpages_recode_auto, b.zpages_reading_from_files)
+                );
+            }
+            {
+                let z = Supdb::create_zparse(&dir("zparse")).unwrap();
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_parse && o.zpages_parse_finish && o.zpages_parse_chains == 0);
+                assert!(b.zpages_parse && !b.zpages_parse_finish && b.zpages_parse_chains == 4);
+                assert_eq!(
+                    (o.zpages, o.zpages_cover_resident, o.zpages_reparse),
+                    (b.zpages, b.zpages_cover_resident, b.zpages_reparse)
+                );
+            }
+            {
+                let z = Supdb::create_zreparse(&dir("zreparse")).unwrap();
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_reparse && !b.zpages_reparse);
+                assert!(!o.zpages_parse && !o.zpages_recode_auto);
+            }
+            {
+                let z = Supdb::create_zaheadscans(&dir("zaheadscans")).unwrap();
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(o.zpages_ahead_past_scans && !b.zpages_ahead_past_scans);
+                assert!(o.zpages_land_scans_far && b.zpages_land_scans_far);
+            }
+            {
+                let z = Supdb::create_nozfinish(&dir("nozfinish")).unwrap();
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.zpages_build_at_finish && b.zpages_build_at_finish);
+                assert!(!o.zpages_ahead_past_scans && o.zpages_land_scans_far);
+                assert_eq!(
+                    (o.zpages, o.zpages_land_pct, o.zpages_reparse),
+                    (b.zpages, b.zpages_land_pct, b.zpages_reparse)
+                );
+                assert_eq!(
+                    (o.zpages, o.zpages_cover_resident, o.zpages_recode_auto),
+                    (b.zpages, b.zpages_cover_resident, b.zpages_recode_auto)
                 );
             }
             let w = Supdb::create_walkeep(&dir("walkeep")).unwrap();
@@ -12227,7 +26039,14 @@ mod tests {
                 g.zpages_recode_keep, keep,
                 "{name}: the replaced form file kept"
             );
-            assert!(!g.forms_settle_every, "{name}: the default settle");
+            // The engine's settle, but for the arm its settle pairs were
+            // priced against, which pins the one before it.
+            assert_eq!(
+                g.forms_settle_every,
+                name != "supdb-cache64tofitzpageshot8drop"
+                    && supdb::Options::default().forms_settle_every,
+                "{name}: the settle"
+            );
             assert!(!supdb::Options::default().zpages_recode_keep);
             assert!(!supdb::Options::default().zpages_recode);
             assert!(supdb::Options::default().zpages_drop_raw);
@@ -12263,13 +26082,13 @@ mod tests {
         assert_eq!(every.features(), base.features());
         {
             let e = every.db.as_ref().unwrap().options();
-            assert!(e.forms_settle_every && !supdb::Options::default().forms_settle_every);
+            assert!(e.forms_settle_every);
             assert_eq!(
                 (e.zpages_raw_tails_first, e.zpages_drop_raw, e.zpages_recode),
                 (8, true, false)
             );
             assert_eq!(e.forms_settle_backlog_pct, b.forms_settle_backlog_pct);
-            assert!(!e.forms_settle_builds && !supdb::Options::default().forms_settle_builds);
+            assert!(!e.forms_settle_builds && supdb::Options::default().forms_settle_builds);
         }
         drop(every);
         let builds = new(
@@ -12287,18 +26106,18 @@ mod tests {
             assert_eq!((e.zpages_raw_tails_first, e.zpages_drop_raw), (8, true));
         }
         drop(builds);
-        // The shipping arms with settle-builds: their bases' options but for
-        // the two.
+        // The shipping arms without settle-builds, and the combined arm with
+        // it: their bases' options but for the two.
         for (name, make, base_name, base_make) in [
             (
-                "supdb-settlebuilds",
-                Supdb::create_settlebuilds as fn(&Path) -> Res<Supdb>,
+                "supdb-settlelate",
+                Supdb::create_settlelate as fn(&Path) -> Res<Supdb>,
                 "supdb",
                 Supdb::create as fn(&Path) -> Res<Supdb>,
             ),
             (
-                "supdb-ingestsettlebuilds",
-                Supdb::create_ingest_settlebuilds,
+                "supdb-ingestsettlelate",
+                Supdb::create_ingest_settlelate,
                 "supdb-ingest",
                 Supdb::create_ingest,
             ),
@@ -12318,9 +26137,17 @@ mod tests {
                 arm.db.as_ref().unwrap().options(),
                 base_arm.db.as_ref().unwrap().options(),
             );
-            assert!(a.forms_settle_every && a.forms_settle_builds, "{name}");
-            assert!(
-                !o.forms_settle_every && !o.forms_settle_builds,
+            // The shipping arms' is the shape before the default, the
+            // combined arm's the default pinned on a base pinned without.
+            let late = name.ends_with("settlelate");
+            assert_eq!(
+                (a.forms_settle_every, a.forms_settle_builds),
+                (!late, !late),
+                "{name}"
+            );
+            assert_eq!(
+                (o.forms_settle_every, o.forms_settle_builds),
+                (late, late),
                 "{base_name}"
             );
             assert_eq!(
@@ -12582,6 +26409,26 @@ mod tests {
                 "onegroup",
             ),
             (
+                "supdb-nocachezpagesgroup1k",
+                Supdb::create_nocache_zpages_group1k,
+                "group1k",
+            ),
+            (
+                "supdb-nocachezpagesnopointkeys",
+                Supdb::create_nocache_zpages_nopointkeys,
+                "nopointkeys",
+            ),
+            (
+                "supdb-nocachezpagesnofilter",
+                Supdb::create_nocache_zpages_nofilter,
+                "nofilter",
+            ),
+            (
+                "supdb-nocachezpagesfilterahead",
+                Supdb::create_nocache_zpages_filterahead,
+                "filterahead",
+            ),
+            (
                 "supdb-nocachezpagescheckedviews",
                 Supdb::create_nocache_zpages_checkedviews,
                 "checkedviews",
@@ -12603,7 +26450,14 @@ mod tests {
             assert_eq!(guarantee(name), guarantee("supdb-nocachezpages"));
             assert!(arm.zpages && base.zpages, "both force the form");
             assert!(!arm.zpages_nodrop);
-            assert_eq!(arm.zgroup, (arm_dir == "onegroup").then_some(0));
+            assert_eq!(
+                arm.zgroup,
+                match arm_dir {
+                    "onegroup" => Some(0),
+                    "group1k" => Some(1024),
+                    _ => None,
+                }
+            );
             assert!(base.zgroup.is_none());
             assert_eq!(arm.zpages_nowarm, arm_dir == "nowarm");
             assert_eq!(arm.zpages_settle, arm_dir == "settle");
@@ -12615,6 +26469,13 @@ mod tests {
             assert_eq!(arm.zrecord, arm_dir == "record");
             assert_eq!(arm.zstored, arm_dir == "stored");
             assert_eq!(arm.zrawtails, arm_dir == "recordraw");
+            assert_eq!(arm.znopointkeys, arm_dir == "nopointkeys");
+            assert_eq!(arm.znopointfilter, arm_dir == "nofilter");
+            assert_eq!(arm.zfilterahead, arm_dir == "filterahead");
+            assert_eq!(
+                arm.db.as_ref().unwrap().options().zpages_point_filter,
+                arm_dir != "nofilter"
+            );
             assert_eq!(
                 arm.db.as_ref().unwrap().options().zpages_raw_tails,
                 arm_dir == "recordraw",
@@ -12667,10 +26528,10 @@ mod tests {
             );
             assert_eq!(
                 a.zpages_group_bytes,
-                if arm_dir == "onegroup" {
-                    0
-                } else {
-                    b.zpages_group_bytes
+                match arm_dir {
+                    "onegroup" => 0,
+                    "group1k" => 1024,
+                    _ => b.zpages_group_bytes,
                 },
                 "{name}: the one option"
             );
@@ -12700,6 +26561,431 @@ mod tests {
             assert_eq!(e.zpages_state().map(|z| z.forced), Some(true));
         }
         drop(base);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The stride form's arms are each another arm's policy with one field
+    /// moved -- `supdb-nocachezstride`, `supdb-cache64tofitzstride` and
+    /// `supdb-cache64tofitzstridedrop` the forced block arms with the stride
+    /// form forced, the prefetch arms the stride arms with a walk's ask on
+    /// (and `supdb-nocachezstrideprefetch` the block prefetch arm with the
+    /// stride form) -- and nothing else: the
+    /// policies compared whole, the names, the guarantee, the features, the
+    /// dispatch, and on the options the engine was opened with, the one
+    /// option moved of the two the arms move, the trust in this process's
+    /// builds the engine's in every arm, and the form forced on both sides.
+    /// No arm moves the trust: every forced build keeps its pages, so its
+    /// read-back reads the cache and the trust reaches no file the forced
+    /// form builds, and an arm without it is the arm it would be priced
+    /// against.
+    #[test]
+    fn each_stride_arm_is_its_sibling_and_the_one_option_its_name_says() {
+        use supdb::ZStride::Forced;
+        let root =
+            std::env::temp_dir().join(format!("supdb-bench-zstridearms-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // The engine ships the stride form under its controller, where the
+        // room decides which builds ask for it; an arm that forces the
+        // compact form prices a form by itself, the block form unless it
+        // names the other (`with_policy`), which is what the siblings here
+        // are. It trusts this process's builds and asks nothing ahead of a
+        // walk, and an arm that pins neither follows both.
+        assert_eq!(supdb::Options::default().zpages_stride, Forced);
+        assert!(supdb::Options::default().zpages_stride_trust_built);
+        assert!(!supdb::Options::default().zpages_scan_prefetch);
+        /// An arm and its sibling: each one's name, policy and constructor,
+        /// the one field that moves the sibling's policy to the arm's, and
+        /// the options the arm opens with -- the stride form, the trust, the
+        /// ask.
+        struct Case {
+            name: &'static str,
+            policy: fn() -> Policy,
+            make: fn(&Path) -> Res<Supdb>,
+            sib: &'static str,
+            sib_policy: fn() -> Policy,
+            sib_make: fn(&Path) -> Res<Supdb>,
+            moved: fn(&mut Policy),
+            want: (supdb::ZStride, bool, bool),
+        }
+        let cases = [
+            Case {
+                name: "supdb-nocachezstride",
+                policy: Policy::nocache_zstride,
+                make: Supdb::create_nocache_zstride,
+                sib: "supdb-nocachezpages",
+                sib_policy: Policy::nocache_zpages,
+                sib_make: Supdb::create_nocache_zpages,
+                moved: |p| p.zstride = Some(Forced),
+                want: (Forced, true, false),
+            },
+            Case {
+                name: "supdb-nocachezstrideprefetch",
+                policy: Policy::nocache_zstride_prefetch,
+                make: Supdb::create_nocache_zstride_prefetch,
+                sib: "supdb-nocachezstride",
+                sib_policy: Policy::nocache_zstride,
+                sib_make: Supdb::create_nocache_zstride,
+                moved: |p| p.zpages_prefetch = true,
+                want: (Forced, true, true),
+            },
+            Case {
+                name: "supdb-nocachezstrideprefetch",
+                policy: Policy::nocache_zstride_prefetch,
+                make: Supdb::create_nocache_zstride_prefetch,
+                sib: "supdb-nocachezpagesprefetch",
+                sib_policy: Policy::nocache_zpages_prefetch,
+                sib_make: Supdb::create_nocache_zpages_prefetch,
+                moved: |p| p.zstride = Some(Forced),
+                want: (Forced, true, true),
+            },
+            Case {
+                name: "supdb-cache64tofitzstride",
+                policy: Policy::cache64_tofit_zstride,
+                make: Supdb::create_cache64_tofit_zstride,
+                sib: "supdb-cache64tofitzpages",
+                sib_policy: Policy::cache64_tofit_zpages,
+                sib_make: Supdb::create_cache64_tofit_zpages,
+                moved: |p| p.zstride = Some(Forced),
+                want: (Forced, true, false),
+            },
+            Case {
+                name: "supdb-cache64tofitzstrideprefetch",
+                policy: Policy::cache64_tofit_zstride_prefetch,
+                make: Supdb::create_cache64_tofit_zstride_prefetch,
+                sib: "supdb-cache64tofitzstride",
+                sib_policy: Policy::cache64_tofit_zstride,
+                sib_make: Supdb::create_cache64_tofit_zstride,
+                moved: |p| p.zpages_prefetch = true,
+                want: (Forced, true, true),
+            },
+            Case {
+                name: "supdb-cache64tofitzstridedrop",
+                policy: Policy::cache64_tofit_zstride_drop,
+                make: Supdb::create_cache64_tofit_zstride_drop,
+                sib: "supdb-cache64tofitzpagesdrop",
+                sib_policy: Policy::cache64_tofit_zpages_drop,
+                sib_make: Supdb::create_cache64_tofit_zpages_drop,
+                moved: |p| p.zstride = Some(Forced),
+                want: (Forced, true, false),
+            },
+        ];
+        let three = |o: &supdb::Options| {
+            (
+                o.zpages_stride,
+                o.zpages_stride_trust_built,
+                o.zpages_scan_prefetch,
+            )
+        };
+        for (i, c) in cases.into_iter().enumerate() {
+            let Case {
+                name,
+                policy,
+                make,
+                sib,
+                sib_policy,
+                sib_make,
+                moved,
+                want,
+            } = c;
+            let mut p = sib_policy();
+            assert_ne!(p, policy(), "{name} is not {sib}");
+            moved(&mut p);
+            assert_eq!(p, policy(), "{name} is {sib} and the one field");
+            let new = |which: &str, make: fn(&Path) -> Res<Supdb>| {
+                let d = root.join(format!("{i}-{which}"));
+                std::fs::create_dir_all(&d).unwrap();
+                make(&d).unwrap()
+            };
+            let (arm, base) = (new("arm", make), new("base", sib_make));
+            assert_eq!(arm.name(), name, "the arm's branch");
+            assert_eq!(base.name(), sib, "the sibling's branch");
+            assert_eq!(guarantee(name), Some(Guarantee::Durable));
+            assert_eq!(guarantee(name), guarantee(sib));
+            assert_eq!(arm.features(), base.features(), "{name}");
+            let (a, b) = (
+                arm.db.as_ref().unwrap().options(),
+                base.db.as_ref().unwrap().options(),
+            );
+            assert_eq!(three(a), want, "{name}: its options");
+            let (got, was) = (three(a), three(b));
+            let moved_n = usize::from(got.0 != was.0)
+                + usize::from(got.1 != was.1)
+                + usize::from(got.2 != was.2);
+            assert_eq!(moved_n, 1, "{name} against {sib}: {got:?} {was:?}");
+            assert!(a.zpages == supdb::ZPages::Always && b.zpages == supdb::ZPages::Always);
+            assert_eq!(a.scan_block_cache, b.scan_block_cache);
+            assert_eq!(a.scan_cache_bytes, b.scan_cache_bytes);
+            assert_eq!(a.zpages_drop_raw, b.zpages_drop_raw);
+            assert_eq!(a.zpages_drop_behind, b.zpages_drop_behind);
+            assert_eq!(a.zpages_record_coding, b.zpages_record_coding);
+            assert_eq!(a.zpages_min_bytes, b.zpages_min_bytes);
+            assert_eq!(
+                arm.zpages_state().map(|z| z.stride),
+                Some(true),
+                "{name}: the state says what the options ask"
+            );
+            assert_eq!(base.zpages_state().map(|z| z.stride), Some(was.0 == Forced));
+            drop(arm);
+            drop(base);
+            let opened = root.join(format!("{i}-open"));
+            std::fs::create_dir_all(&opened).unwrap();
+            let e = open(name, &opened, 1).unwrap();
+            assert_eq!(e.name(), name, "the dispatch");
+            assert_eq!(
+                e.zpages_state().map(|z| (z.forced, z.stride)),
+                Some((true, true))
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The two-form arms are the stride arm with one field moved, the key
+    /// number their names say, and open with the key of that number as the
+    /// line the stride form is asked under (`Options::zpages_stride_below`)
+    /// where the stride arm opens with none; nothing else of the options the
+    /// stride arm's own test holds moves, and the dispatch reaches each.
+    #[test]
+    fn each_two_form_arm_is_the_stride_arm_and_the_key_its_name_says() {
+        let root =
+            std::env::temp_dir().join(format!("supdb-bench-ztwoform-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(supdb::Options::default().zpages_stride_below.is_none());
+        type Make = fn(&Path) -> Res<Supdb>;
+        let cases: [(&str, u64, Make); 4] = [
+            (
+                "supdb-cache64tofitzstridedrop2m",
+                2_000_000,
+                Supdb::create_cache64_tofit_zstride_drop_2m,
+            ),
+            (
+                "supdb-cache64tofitzstridedrop3m",
+                3_000_000,
+                Supdb::create_cache64_tofit_zstride_drop_3m,
+            ),
+            (
+                "supdb-cache64tofitzstridedrop5m",
+                5_000_000,
+                Supdb::create_cache64_tofit_zstride_drop_5m,
+            ),
+            (
+                "supdb-cache64tofitzstridedrop7m",
+                7_000_000,
+                Supdb::create_cache64_tofit_zstride_drop_7m,
+            ),
+        ];
+        let sib = "supdb-cache64tofitzstridedrop";
+        for (name, first, make) in cases {
+            let mut p = Policy::cache64_tofit_zstride_drop();
+            assert_ne!(p, Policy::cache64_tofit_zstride_drop_first(first));
+            p.zstride_first = Some(first);
+            assert_eq!(p, Policy::cache64_tofit_zstride_drop_first(first), "{name}");
+            let new = |which: &str, make: Make| {
+                let d = root.join(format!("{name}-{which}"));
+                std::fs::create_dir_all(&d).unwrap();
+                make(&d).unwrap()
+            };
+            let arm = new("arm", make);
+            let base = new("base", Supdb::create_cache64_tofit_zstride_drop);
+            assert_eq!((arm.name(), base.name()), (name, sib));
+            assert_eq!(guarantee(name), guarantee(sib));
+            assert_eq!(arm.features(), base.features(), "{name}");
+            let (a, b) = (
+                arm.db.as_ref().unwrap().options(),
+                base.db.as_ref().unwrap().options(),
+            );
+            let mut key = [0u8; 16];
+            crate::workload::db_key_into(first, &mut key);
+            assert_eq!(a.zpages_stride_below.as_deref(), Some(&key[..]), "{name}");
+            assert!(b.zpages_stride_below.is_none(), "{sib}");
+            assert!(
+                a.zpages_stride == supdb::ZStride::Forced && b.zpages_stride == a.zpages_stride
+            );
+            assert!(a.zpages == supdb::ZPages::Always && b.zpages == supdb::ZPages::Always);
+            assert_eq!(a.scan_block_cache, b.scan_block_cache);
+            assert_eq!(a.scan_cache_bytes, b.scan_cache_bytes);
+            assert_eq!(a.zpages_drop_raw, b.zpages_drop_raw);
+            assert_eq!(a.zpages_scan_prefetch, b.zpages_scan_prefetch);
+            assert_eq!(a.zpages_stride_trust_built, b.zpages_stride_trust_built);
+            drop(arm);
+            drop(base);
+            let opened = root.join(format!("{name}-open"));
+            std::fs::create_dir_all(&opened).unwrap();
+            let e = open(name, &opened, 1).unwrap();
+            assert_eq!(e.name(), name, "the dispatch");
+            assert_eq!(
+                e.zpages_state().map(|z| (z.forced, z.stride)),
+                Some((true, true))
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// What the stride arm builds and serves, as its counters and its state
+    /// say, beside the block arm it is priced against: keys of the suite's
+    /// shape in key order are one run of numbers with one value of one width
+    /// each, so every partition the load leaves is a stride file, the reads
+    /// of it -- the writer's and a handle's -- are the stride form's, and the
+    /// block arm reads the same keys through its form with none of them
+    /// counted the stride form's. The stride arm checks the pages it
+    /// touches, as a file found on disk is checked, since a forced build
+    /// keeps its pages and its read-back read the cache, and a store of keys
+    /// with holes in their run declines the form for that reason in its slot
+    /// and falls to the block form, every partition covered and none a
+    /// stride file.
+    #[test]
+    fn the_stride_arms_count_the_files_they_built_and_the_reads_those_served() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-zstride-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let new = |name: &str, make: fn(&Path) -> Res<Supdb>| {
+            let d = root.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            make(&d).unwrap()
+        };
+        let mut arm = new("stride", Supdb::create_nocache_zstride);
+        let mut cached = new("cached", Supdb::create_cache64_tofit_zstride);
+        let mut base = new("block", Supdb::create_nocache_zpages);
+        let mut holed = new("holed", Supdb::create_nocache_zstride);
+        let value = [7u8; 100];
+        let key = |i: u64| {
+            let mut k = [0u8; 16];
+            crate::workload::db_key_into(i, &mut k);
+            k
+        };
+        let keys: Vec<[u8; 16]> = (0..30_000u64).map(key).collect();
+        let load = |e: &mut Supdb, keys: &[[u8; 16]]| {
+            for chunk in keys.chunks(1_000) {
+                let items: Vec<(&[u8], &[u8])> =
+                    chunk.iter().map(|k| (&k[..], &value[..])).collect();
+                e.write_batch(&items).unwrap();
+            }
+            e.sync().unwrap();
+        };
+        for e in [&mut arm, &mut cached, &mut base] {
+            load(e, &keys);
+        }
+        // Every other number: the shape, one value of one width, and holes.
+        let gapped: Vec<[u8; 16]> = (0..30_000u64).map(|i| key(2 * i)).collect();
+        load(&mut holed, &gapped);
+        let count = |e: &Supdb, name: &str| {
+            e.counters()
+                .iter()
+                .find(|(n, _)| *n == name)
+                .unwrap_or_else(|| panic!("no counter {name}"))
+                .1
+        };
+        const NO: [&str; 9] = [
+            "zpage_stride_no_not_shaped",
+            "zpage_stride_no_holes",
+            "zpage_stride_no_not_one_value",
+            "zpage_stride_no_width",
+            "zpage_stride_no_tomb",
+            "zpage_stride_no_block_backed",
+            "zpage_stride_no_small",
+            "zpage_stride_no_self_check",
+            "zpage_stride_no_deferred",
+        ];
+        for (e, what) in [(&arm, "stride"), (&cached, "cached")] {
+            let z = e.zpages_state().unwrap();
+            assert!(z.forced && z.stride, "{what}: {z:?}");
+            assert!(
+                z.partitions >= 1 && z.stride_files == z.partitions && z.form_files == z.partitions,
+                "{what}: every partition a stride file when the sync returns: {z:?}"
+            );
+            assert_eq!(count(e, "zpage_stride_forced"), 1.0, "{what}");
+            assert_eq!(count(e, "zpage_stride_files_at_end"), z.stride_files as f64);
+            assert_eq!(
+                count(e, "zpage_stride_builds"),
+                z.stride_files as f64,
+                "{what}"
+            );
+            for n in NO {
+                assert_eq!(count(e, n), 0.0, "{what}: {n}");
+            }
+        }
+        let zb = base.zpages_state().unwrap();
+        assert!(zb.forced && !zb.stride && zb.form_files >= 1, "{zb:?}");
+        assert_eq!(zb.stride_files, 0);
+        for n in [
+            "zpage_stride_forced",
+            "zpage_stride_files_at_end",
+            "zpage_stride_builds",
+        ] {
+            assert_eq!(count(&base, n), 0.0, "the block arm: {n}");
+        }
+        // The reads: the stride arm's are its stride files', counted as
+        // reads through the form as well; the block arm's are its form's and
+        // none of them the stride form's. The stride arm checks the pages it
+        // touches: the forced form's builds keep their pages, and only a
+        // build whose read-back read the device is trusted.
+        let mut reads = 0f64;
+        for k in keys.iter().step_by(7) {
+            for e in [&mut arm, &mut base] {
+                assert_eq!(e.get(k).unwrap(), value.len());
+            }
+            reads += 1.0;
+        }
+        let served = count(&arm, "zpage_stride_reads");
+        assert!(
+            served >= reads && served <= reads + 1.0,
+            "{served} of {reads}"
+        );
+        assert_eq!(
+            count(&arm, "zpage_reads"),
+            served,
+            "every form read a stride read"
+        );
+        assert_eq!(count(&arm, "zpage_rawserves"), 0.0);
+        assert!(count(&base, "zpage_reads") >= reads);
+        assert_eq!(
+            count(&base, "zpage_stride_reads"),
+            0.0,
+            "the block form's reads"
+        );
+        assert!(
+            count(&arm, "zpage_stride_page_checks") >= 1.0,
+            "the stride arm: its builds kept their pages, every page checked once"
+        );
+        assert_eq!(count(&base, "zpage_stride_page_checks"), 0.0);
+        // A handle's reads are on its slot, which its drop leaves, so the
+        // counters read after a threaded pass carry them.
+        let served = count(&arm, "zpage_stride_reads");
+        let handle_reads = keys.iter().step_by(11).count() as f64;
+        {
+            let mut r = (arm.thread_reader().unwrap())().unwrap();
+            for k in keys.iter().step_by(11) {
+                assert_eq!(r.get(k).unwrap(), value.len());
+            }
+        }
+        assert_eq!(count(&arm, "zpage_stride_reads"), served + handle_reads);
+        // A drained store's scan, its covered walk over the partitions
+        // alone, goes through the form file's cursor, whose stride position
+        // counts the values it hands over; the block arm's cursor has no
+        // stride position to count.
+        for e in [&mut arm, &mut base] {
+            assert_eq!(e.range(&keys[0], 10).unwrap(), 10 * value.len());
+        }
+        assert_eq!(count(&arm, "zpage_stride_cursor_reads"), 10.0);
+        assert_eq!(count(&base, "zpage_stride_cursor_reads"), 0.0);
+        // The holes: each partition asked for the form, was declined for
+        // its holes and built the block form in the same call, so it is
+        // covered and holds no stride file.
+        let zh = holed.zpages_state().unwrap();
+        assert!(zh.stride && zh.partitions >= 1, "{zh:?}");
+        assert_eq!(
+            (zh.form_files, zh.stride_files),
+            (zh.partitions, 0),
+            "{zh:?}"
+        );
+        for n in NO {
+            let want = if n == "zpage_stride_no_holes" {
+                zh.partitions as f64
+            } else {
+                0.0
+            };
+            assert_eq!(count(&holed, n), want, "{n}");
+        }
+        assert_eq!(count(&holed, "zpage_stride_builds"), 0.0);
+        drop((arm, cached, base, holed));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -13000,6 +27286,120 @@ mod tests {
             assert_eq!(e.name(), name, "the dispatch");
         }
         drop(base);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The segment arms answer alike, plain and through an envelope with
+    /// either reader, inline and in blocks, on the writer's thread and on
+    /// another; an envelope leaves no plain file and no value in the clear;
+    /// and a write-once segment says so of everything it does not take.
+    #[test]
+    fn a_segment_reads_the_same_plain_and_through_an_envelope() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-segment-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let n = 4_000u64;
+        let key = |i: u64| format!("{i:016}").into_bytes();
+        let value = |i: u64| {
+            let mut v = format!("the value of key {i:016}, in the clear.").into_bytes();
+            v.resize(100, b'.');
+            v
+        };
+        let mut answers = Vec::new();
+        for arm in [
+            "supdb-segment",
+            "supdb-segment-enc",
+            "supdb-segment-encbounded",
+            "supdb-segmentblocks",
+            "supdb-segmentblocks-enc",
+            "supdb-segmentblocks-encbounded",
+        ] {
+            assert_eq!(guarantee(arm), Some(Guarantee::Buffered), "{arm}");
+            assert!(write_once(arm), "{arm}");
+            let dir = root.join(arm);
+            let mut e = open(arm, &dir, 1).unwrap();
+            assert_eq!(e.name(), arm);
+            assert!(e.get(&key(0)).is_err(), "{arm}: read before its sync");
+            for chunk in (0..n).collect::<Vec<_>>().chunks(500) {
+                let items: Vec<(Vec<u8>, Vec<u8>)> =
+                    chunk.iter().map(|&i| (key(i), value(i))).collect();
+                let refs: Vec<(&[u8], &[u8])> =
+                    items.iter().map(|(k, v)| (&k[..], &v[..])).collect();
+                e.write_batch(&refs).unwrap();
+            }
+            e.sync().unwrap();
+            e.sync().unwrap();
+            assert!(
+                e.write_batch(&[(&key(n)[..], &value(n)[..])]).is_err(),
+                "{arm}: a write after"
+            );
+            assert!(
+                e.update_batch(&[(&key(1)[..], &value(1)[..])]).is_err(),
+                "{arm}: an update"
+            );
+
+            let mut got = Vec::new();
+            for i in (0..n).step_by(7) {
+                got.push(e.get(&key(i)).unwrap());
+            }
+            assert!(
+                got.iter().all(|&b| b == 100),
+                "{arm}: a hundred bytes a key"
+            );
+            assert_eq!(e.get(b"no such key").unwrap(), 0);
+            got.push(e.range(&key(1_234), 100).unwrap());
+            got.push(e.range(&key(n - 10), 100).unwrap());
+            assert_eq!(got[got.len() - 2..], [10_000, 1_000], "{arm}: scans");
+            let opener = e.thread_reader().unwrap();
+            let (k1, k2) = (key(77), key(3_000));
+            let threaded = std::thread::spawn(move || {
+                let mut r = opener().unwrap();
+                (r.get(&k1).unwrap(), r.range(&k2, 50).unwrap())
+            })
+            .join()
+            .unwrap();
+            assert_eq!(threaded, (100, 5_000), "{arm}: another thread");
+            answers.push(got);
+
+            let files: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|f| f.unwrap().file_name().into_string().unwrap())
+                .collect();
+            let enveloped = arm.contains("-enc");
+            assert_eq!(
+                files,
+                [if enveloped {
+                    "segment.sup.enc"
+                } else {
+                    "segment.sup"
+                }],
+                "{arm}"
+            );
+            let bytes = std::fs::read(dir.join(&files[0])).unwrap();
+            let clear = bytes.windows(13).any(|w| w == b"in the clear.");
+            assert_eq!(clear, !enveloped, "{arm}: a value in the clear");
+            assert!(e.size_bytes() >= n * 116, "{arm}: {} bytes", e.size_bytes());
+            drop(e);
+        }
+        assert!(
+            answers.windows(2).all(|w| w[0] == w[1]),
+            "the arms answered differently"
+        );
+        // Nothing of an envelope arm is left in memory: not after its sync,
+        // and not when it is dropped before one.
+        let unsynced = open("supdb-segment-enc", &root.join("unsynced"), 1).unwrap();
+        drop(unsynced);
+        let mine = format!("supdb-bench-segment-{}-", std::process::id());
+        if let Ok(shm) = std::fs::read_dir("/dev/shm") {
+            let left: Vec<_> = shm
+                .map(|f| f.unwrap().file_name().into_string().unwrap())
+                .filter(|f| f.starts_with(&mine))
+                .collect();
+            assert!(left.is_empty(), "plain files left in memory: {left:?}");
+        }
+        assert!(
+            ARMS.iter().chain(&OOC_ARMS).all(|a| !write_once(a)),
+            "a roster arm takes every load"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

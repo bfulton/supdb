@@ -44,16 +44,19 @@ const BOTTOM: f64 = 48.0;
 /// the second dashed.
 fn style(arm: &str) -> (&'static str, &'static str) {
     match arm {
-        "supdb" | "supdb-ingest" => (INK, ""),
+        "supdb" | "supdb-ingest" | "supdb-held" | "supdb-heldnoframes" | "supdb-heldpart" => {
+            (INK, "")
+        }
         "supdb-noadvice" => (ACCENT, ""),
         "supdb-nocache" => (ACCENT, "7,4"),
         "supdb-forms" => (ACCENT, "4,2"),
         "supdb-nosnap" => (ACCENT, "6,2"),
         "supdb-settle" => (ACCENT, "8,2"),
         "supdb-cache256" => (ACCENT, "2,3"),
-        "lmdb" | "lmdb-nosync" => (GREY, ""),
+        "lmdb" | "lmdb-nosync" | "faster" => (GREY, ""),
         "lmdb-nordahead" => (GREY, "4,2"),
         "rocksdb-tuned" | "rocksdb-tuned-nosync" | "rocksdb-nosync" => (GREY, "7,4"),
+        "rocksdb-tuned-lz4" => (GREY, "1,3"),
         _ => (GREY, "2,3"),
     }
 }
@@ -62,19 +65,26 @@ fn style(arm: &str) -> (&'static str, &'static str) {
 fn pretty(arm: &str) -> &'static str {
     match arm {
         "supdb" => "supdb",
+        "supdb-nozpages" => "supdb (no compact form)",
         "supdb-noadvice" => "supdb (no advice)",
         "supdb-nocache" => "supdb (no block cache)",
         "supdb-forms" => "supdb (forms at ingest)",
         "supdb-nosnap" => "supdb (a snapshot per handle)",
         "supdb-settle" => "supdb (settle at commit, no forms)",
         "supdb-cache256" => "supdb (256 MB block cache)",
+        "supdb-cache256tofit" => "supdb (256 MB cache, fitted)",
         "supdb-ingest" => "supdb (buffered)",
+        "supdb-held" => "supdb (log held in memory)",
+        "supdb-heldpart" => "supdb (log held in memory)",
+        "supdb-heldnoframes" => "supdb (in memory until a sync)",
         "lmdb" => "LMDB",
         "lmdb-nordahead" => "LMDB (no readahead)",
         "lmdb-nosync" => "LMDB (nosync)",
         "rocksdb-tuned" => "RocksDB",
         "rocksdb-tuned-nosync" => "RocksDB (nosync)",
+        "rocksdb-tuned-lz4" => "RocksDB (LZ4)",
         "rocksdb-nosync" => "RocksDB (untuned, nosync)",
+        "faster" => "FASTER",
         _ => "?",
     }
 }
@@ -88,12 +98,20 @@ fn workload_noun(w: &str) -> &'static str {
         "scan-mixed" => "Ordered scans on the store the mixes leave",
         "scan-lag" => "Ordered scans against merge lag",
         "lag-burst" => "The lag sweep's bursts",
+        "recover" => "Recovery after a crash at the end of an ordered load",
+        "recover-shuffled" => "Recovery after a crash at the end of a shuffled load",
         "ycsb-A" => "YCSB-A, update-heavy (50/50 read/update, zipfian)",
         "ycsb-B" => "YCSB-B, read-mostly (95/5 read/update, zipfian)",
         "ycsb-C" => "YCSB-C, read-only (zipfian)",
         "ycsb-D" => "YCSB-D, read-latest (95/5 read/insert)",
         "ycsb-E" => "YCSB-E, short ranges (95/5 scan/insert, zipfian)",
         "ycsb-F" => "YCSB-F, read-modify-write (50/50, zipfian)",
+        "ycsbs-A" => "YCSB-A, update-heavy (50/50 read/update, scrambled zipfian)",
+        "ycsbs-B" => "YCSB-B, read-mostly (95/5 read/update, scrambled zipfian)",
+        "ycsbs-C" => "YCSB-C, read-only (scrambled zipfian)",
+        "ycsbs-D" => "YCSB-D, read-latest (95/5 read/insert, latest)",
+        "ycsbs-E" => "YCSB-E, short ranges (95/5 scan/insert, scrambled zipfian)",
+        "ycsbs-F" => "YCSB-F, read-modify-write (50/50, scrambled zipfian)",
         _ => "",
     }
 }
@@ -183,7 +201,17 @@ pub fn render_all(runs: &Path, out: &Path, scale: Scale) -> io::Result<Vec<Rende
     if !written.is_empty() {
         write_index(out, &written)?;
     }
-    if let Some((class, _)) = latest.iter().max_by_key(|(_, r)| r.utc.clone()) {
+    // The newest class's set, among the classes of the numbered keys: the
+    // series the documents' figures are of. A row of another shape of keys
+    // is a series beside it, drawn under its own class above, and takes
+    // this copy only where no row of numbered keys is there to.
+    let newest = |numbered: bool| {
+        latest
+            .iter()
+            .filter(|(_, r)| !numbered || r.keys.is_numbered())
+            .max_by_key(|(_, r)| r.utc.clone())
+    };
+    if let Some((class, _)) = newest(true).or_else(|| newest(false)) {
         let from = out.join(class.replace('/', "_"));
         let to = out.join(LATEST);
         std::fs::create_dir_all(&to)?;
@@ -211,9 +239,12 @@ pub const LATEST: &str = "latest";
 /// default first (a bounded row's arms are not all in `ARMS`), then any
 /// arm of the row that neither names, by name. A row is history and the
 /// rosters are today's, so they order the curves and never choose them:
-/// a comparator retired since a row was banked is still that row's.
+/// a comparator retired since a row was banked is still that row's. The
+/// rosters are taken as a host that builds every arm has them
+/// (`engines::drawn_order`), not as this build does, so the order is a
+/// function of the row and the renderer on every host.
 fn arm_order<'a>(present: impl Iterator<Item = &'a String>) -> Vec<String> {
-    let mut order: Vec<String> = crate::engines::every_arm()
+    let mut order: Vec<String> = crate::engines::drawn_order()
         .iter()
         .map(|a| a.to_string())
         .collect();
@@ -226,7 +257,11 @@ fn arm_order<'a>(present: impl Iterator<Item = &'a String>) -> Vec<String> {
 fn render_row(row: &Row, out: &Path) -> io::Result<Vec<Rendered>> {
     let mut groups: Groups = BTreeMap::new();
     let mut floors = Floors::default();
-    for m in &row.measurements {
+    for m in row
+        .measurements
+        .iter()
+        .filter(|m| !crate::gate::is_audit(&m.workload))
+    {
         let Some(size) = m.size else {
             if m.arm == FLOOR_ARM {
                 let med = Samples::new(m.samples.clone()).median();
@@ -281,6 +316,14 @@ fn render_row(row: &Row, out: &Path) -> io::Result<Vec<Rendered>> {
         let g = match guarantee {
             Guarantee::Durable => "durable",
             Guarantee::Buffered => "buffered",
+            // A figure is a comparison within a guarantee, and this one's
+            // two arms do not run the same workloads: FASTER has no scan
+            // and reopens no store (`engines::ALLOWED_GAPS`), so the held
+            // arm's scans, its E and its recoveries have nothing beside
+            // them, and a row from before the held arm holds FASTER
+            // alone. Those are cells of the row and no figure.
+            Guarantee::Memory if curves.len() < 2 => continue,
+            Guarantee::Memory => "memory",
         };
         let name = format!("{}-{workload}-{quantity}-{g}.svg", row.scale.as_str());
         let (svg, title) = figure(row, &workload, &quantity, &unit, guarantee, &curves, floors);
@@ -574,11 +617,20 @@ fn message(
             .and_then(|c| c.points.iter().find(|p| p.size == top))
             .map(|p| p.median)
     };
-    let mine = at("supdb").or_else(|| at("supdb-ingest"));
+    // The group's own engine arm: the default where it is durable, and
+    // the one arm the engine has in each of the other two.
+    let mine = at("supdb")
+        .or_else(|| at("supdb-ingest"))
+        .or_else(|| at("supdb-heldnoframes"))
+        .or_else(|| at("supdb-held"))
+        .or_else(|| at("supdb-heldpart"));
     let noun = workload_noun(workload);
     let what = match quantity {
         "ops_per_s" | "reads_per_s" | "entries_per_s" => "throughput".to_string(),
         "p99_us" => "p99 latency".to_string(),
+        "open_ms" => "time to open".to_string(),
+        "first_read_us" => "first read".to_string(),
+        "unrecovered_batches" => "acknowledged batches not recovered".to_string(),
         "device_bytes_per_byte" => "device bytes per byte".to_string(),
         "bytes_on_disk_per_byte" => "bytes on disk per byte".to_string(),
         q => match crate::run::threads_of(q) {
@@ -589,6 +641,7 @@ fn message(
     let g = match guarantee {
         Guarantee::Durable => "durable per batch",
         Guarantee::Buffered => "buffered",
+        Guarantee::Memory => "in memory until a checkpoint",
     };
     let context = format!("{noun}, {what}, {g}, to {} keys", pow_label(top));
     let mut ahead = Vec::new();
@@ -599,8 +652,10 @@ fn message(
         "lmdb-nordahead",
         "lmdb-nosync",
         "rocksdb-tuned",
+        "rocksdb-tuned-lz4",
         "rocksdb-tuned-nosync",
         "rocksdb-nosync",
+        "faster",
     ] {
         if let (Some(m), Some(c)) = (mine, at(comp)) {
             if c > 0.0 && m > 0.0 {
@@ -718,6 +773,16 @@ fn write_index(out: &Path, written: &[Rendered]) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    /// Every arm a roster names has its name in a legend: `supdb-nozpages`
+    /// joined both rosters and was drawn as "?" in every figure after.
+    #[test]
+    fn every_roster_arm_has_a_legend_name() {
+        use crate::engines::{ARMS, OOC_ARMS};
+        for arm in ARMS.iter().chain(OOC_ARMS.iter()) {
+            assert_ne!(pretty(arm), "?", "{arm} has no name in a legend");
+        }
+    }
+
     #[test]
     fn power_labels() {
         assert_eq!(pow_label(10_000), "10⁴");
@@ -733,6 +798,47 @@ mod tests {
         assert_eq!(ticks[0], 0.0);
     }
 
+    /// The curves' order is the same on a host that builds FASTER and on
+    /// one that does not: the arms of FASTER's guarantee, which this
+    /// build's rosters name only where FASTER is built, are drawn in their
+    /// roster's order everywhere and not by name, and what this build's
+    /// rosters hold is in the drawn order as it is in theirs. On a host
+    /// with FASTER the two orders are one, so the lists cannot drift where
+    /// both are compiled; the hosts without it are where the first half
+    /// fails if the order is taken from the build again.
+    #[test]
+    fn the_curves_order_does_not_depend_on_which_arms_this_host_builds() {
+        let present: Vec<String> = ["faster", "supdb-heldpart", "supdb-heldnoframes", "supdb"]
+            .iter()
+            .map(|a| a.to_string())
+            .collect();
+        let order = arm_order(present.iter());
+        let at = |a: &str| order.iter().position(|o| o == a).unwrap();
+        assert!(
+            at("supdb") < at("supdb-heldnoframes")
+                && at("supdb-heldnoframes") < at("faster")
+                && at("faster") < at("supdb-heldpart"),
+            "{order:?}"
+        );
+        let drawn = crate::engines::drawn_order();
+        let built = crate::engines::every_arm();
+        let places: Vec<usize> = built
+            .iter()
+            .map(|a| {
+                drawn
+                    .iter()
+                    .position(|d| d == a)
+                    .unwrap_or_else(|| panic!("{a} is built here and drawn nowhere"))
+            })
+            .collect();
+        assert!(
+            places.windows(2).all(|w| w[0] < w[1]),
+            "{built:?} in {drawn:?}"
+        );
+        #[cfg(faster)]
+        assert_eq!(drawn, built);
+    }
+
     /// An arm a banked row carries that today's rosters do not name is
     /// still drawn, after the rosters' arms, and the default leads.
     #[test]
@@ -744,9 +850,9 @@ mod tests {
         let order = arm_order(present.iter());
         assert_eq!(order[0], crate::engines::ARMS[0]);
         let at = |a: &str| order.iter().position(|o| o == a);
-        let roster = crate::engines::every_arm().len();
+        let roster = crate::engines::drawn_order().len();
         for retired in ["rocksdb-nosync", "zz-retired"] {
-            if !crate::engines::every_arm().contains(&retired) {
+            if !crate::engines::drawn_order().contains(&retired) {
                 assert!(
                     at(retired).is_some_and(|i| i >= roster),
                     "{retired}: {order:?}"
@@ -793,6 +899,8 @@ mod tests {
                 machine,
                 killed: vec![],
                 resumptions: vec![],
+                keys: Default::default(),
+                build: String::new(),
                 measurements: vec![m("supdb", 2.0e6), m("lmdb", 1.0e6)],
             }
         };
@@ -840,6 +948,133 @@ mod tests {
                 "{n}: drawn twice from the same rows, the same bytes"
             );
         }
+        // A row of ids banked after both is a class of its own and is not
+        // the latest: the copy stays the numbered keys' newest.
+        let mut ids = row("20260103T000000Z", "New Host");
+        ids.keys = crate::workload::KeyShape::Ids;
+        ids.write(&runs).unwrap();
+        let with_ids = root.join("figs-ids");
+        render_all(&runs, &with_ids, Scale::Quick).unwrap();
+        let ids_dir = with_ids.join(ids.class().replace('/', "_"));
+        assert!(ids_dir.is_dir() && ids.class() != newer.class());
+        assert_eq!(names(&with_ids.join(LATEST)), names(&latest));
+        for n in names(&latest) {
+            assert_eq!(
+                std::fs::read(latest.join(&n)).unwrap(),
+                std::fs::read(with_ids.join(LATEST).join(&n)).unwrap(),
+                "{n}: the latest is the numbered keys' with a newer row of ids beside it"
+            );
+        }
+        // Alone under a runs directory, the row of ids is what there is.
+        let only = root.join("runs-ids");
+        ids.write(&only).unwrap();
+        let only_out = root.join("figs-only-ids");
+        render_all(&only, &only_out, Scale::Quick).unwrap();
+        for n in names(&only_out.join(LATEST)) {
+            assert!(
+                std::fs::read_to_string(only_out.join(LATEST).join(&n))
+                    .unwrap()
+                    .contains(&ids.class()),
+                "{n} is the ids' where nothing else is"
+            );
+        }
+        assert!(!names(&only_out.join(LATEST)).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The memory guarantee's figures are the pair's: drawn where the held
+    /// arm and FASTER both have the cell, with the engine's arm as "supdb"
+    /// in the headline and FASTER named, and not drawn where one of them
+    /// stands alone -- the held arm's scans, and every cell of a row from
+    /// before the held arm.
+    #[test]
+    fn the_memory_groups_figures_are_the_pairs_and_no_arms_alone() {
+        let root =
+            std::env::temp_dir().join(format!("supdb-next-figmemory-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let m = |workload: &str, quantity: &str, arm: &str, g: Guarantee, v: f64| {
+            crate::row::Measurement {
+                workload: workload.to_string(),
+                arm: arm.to_string(),
+                guarantee: g,
+                size: Some(10_000),
+                quantity: quantity.to_string(),
+                unit: "x/s".to_string(),
+                samples: vec![v, v * 1.1, v * 0.9],
+            }
+        };
+        let row = |measurements| {
+            let mut machine = crate::env::capture();
+            machine.mem_limit_bytes = None;
+            Row {
+                utc: "20260101T000000Z".to_string(),
+                sha: "0123456".to_string(),
+                rustc: "test".to_string(),
+                scale: Scale::Quick,
+                machine,
+                killed: vec![],
+                resumptions: vec![],
+                keys: Default::default(),
+                build: String::new(),
+                measurements,
+            }
+        };
+        let mem = Guarantee::Memory;
+        let both = row(vec![
+            m("read", "reads_per_s", "supdb-held", mem, 3.0e6),
+            m("read", "reads_per_s", "faster", mem, 2.0e6),
+            m("ycsb-F", "ops_per_s", "supdb-held", mem, 1.0e6),
+            m("ycsb-F", "ops_per_s", "faster", mem, 2.0e6),
+            m("scan", "entries_per_s", "supdb-held", mem, 5.0e7),
+            m("read", "reads_per_s", "supdb", Guarantee::Durable, 2.0e6),
+            m("read", "reads_per_s", "lmdb", Guarantee::Durable, 1.0e6),
+        ]);
+        let out = root.join("both");
+        std::fs::create_dir_all(&out).unwrap();
+        let drawn = render_row(&both, &out).unwrap();
+        let title = |name: &str| {
+            drawn
+                .iter()
+                .find(|r| r.path.file_name().unwrap().to_string_lossy() == name)
+                .map(|r| r.title.clone())
+        };
+        assert_eq!(
+            title("quick-read-reads_per_s-memory.svg").as_deref(),
+            Some("At 10⁴ keys supdb is 1.5× ahead of FASTER"),
+            "{drawn:?}"
+        );
+        assert_eq!(
+            title("quick-ycsb-F-ops_per_s-memory.svg").as_deref(),
+            Some("At 10⁴ keys supdb is 2.0× behind FASTER"),
+            "{drawn:?}"
+        );
+        assert_eq!(title("quick-scan-entries_per_s-memory.svg"), None);
+        assert_eq!(
+            title("quick-read-reads_per_s-durable.svg").as_deref(),
+            Some("At 10⁴ keys supdb is 2.0× ahead of LMDB")
+        );
+        assert_eq!(drawn.len(), 3, "{drawn:?}");
+        let svg = std::fs::read_to_string(out.join("quick-read-reads_per_s-memory.svg")).unwrap();
+        for text in [
+            "in memory until a checkpoint",
+            "FASTER",
+            "supdb (log held in memory)",
+        ] {
+            assert!(svg.contains(text), "the pair's figure says {text:?}");
+        }
+        // FASTER alone, as every row before the held arm has it.
+        let alone = row(vec![
+            m("read", "reads_per_s", "faster", mem, 2.0e6),
+            m("read", "reads_per_s", "supdb", Guarantee::Durable, 2.0e6),
+            m("read", "reads_per_s", "lmdb", Guarantee::Durable, 1.0e6),
+        ]);
+        let out = root.join("alone");
+        std::fs::create_dir_all(&out).unwrap();
+        let drawn = render_row(&alone, &out).unwrap();
+        assert_eq!(drawn.len(), 1, "{drawn:?}");
+        assert!(drawn[0]
+            .path
+            .ends_with("quick-read-reads_per_s-durable.svg"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

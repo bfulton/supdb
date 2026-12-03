@@ -8,6 +8,8 @@
 name = "supdb-bench"
 version = "0.2.0"
 edition = "2021"
+# The engine's floor (`../Cargo.toml`).
+rust-version = "1.95"
 build = "build.rs"
 
 [lib]
@@ -26,20 +28,60 @@ serde = { version = "1", features = ["derive"] }
 memmap2 = "0.9"
 serde_json = "1"
 # Comparators. Every arm is in-process Rust so the comparison carries no
-# binding overhead.
-heed = "0.20"
-# Built without compression libraries: every arm stores values uncompressed
-# and the adapter turns compression off explicitly. Not optional: RocksDB is
-# a headline comparator, and a comparison that is off by default is one that
-# does not get run. The build needs libclang for bindgen; on a host where
-# clang-sys does not find one, `scripts/libclang.sh` names the directory
-# holding it (libclang.so, or libclang.dylib on macOS).
-rocksdb = { version = "0.23", default-features = false }
+# binding overhead. LMDB is a feature, on by default, for one reason: the
+# encrypted comparators (`enc`, below) link LMDB's 1.0 line, which defines
+# the C symbols this one does, and the two cannot share a binary.
+heed = { version = "0.20", optional = true }
+# Built with LZ4 alone of the compression libraries, for the arm that
+# compresses (`rocksdb-tuned-lz4`, the bounded roster's); every other arm
+# turns compression off explicitly. Not optional: RocksDB is a headline
+# comparator, and a comparison that is off by default is one that does not
+# get run. The allocator is the system's, RocksDB's own guidance being
+# jemalloc: the `rocksdb-jemalloc` feature below builds it on the prefixed
+# jemalloc the crate links, which touches no Rust allocation, and the
+# `rocksdb-alloc` workflow pairs the two builds. The build needs libclang
+# for bindgen, and loads it when the build script runs (`bindgen-runtime`):
+# that is the crate's default, and it went with the compression libraries
+# when the defaults were turned off, so the build script linked libclang
+# instead, which wants the unversioned `libclang.so` only a -dev package
+# ships. A host with libclang's runtime library alone, which every hosted
+# runner and a fresh container is, could not build the suite until that
+# package was installed, and every CI job installed it with apt, twenty
+# seconds on a good day and five minutes on a slow mirror. Loaded at run
+# time, any libclang the loader can open will do; `scripts/libclang.sh`
+# names the directory holding one.
+rocksdb = { version = "0.23", default-features = false, features = ["lz4", "bindgen-runtime"] }
+# The cipher of the envelope arms (`supdb-segment-enc`): the engine takes
+# its cipher from the caller, and here the suite is the caller. `ring`'s
+# AES-GCM, as the engine's own tests and examples link.
+ring = "0.17"
+
+# The encrypted comparators (feature `enc`): what a user who needs a store
+# encrypted at rest would otherwise pick, beside `supdb-cipher`.
+#
+# LMDB encrypts on its 1.0 line alone (`mdb.master3`, a page an AEAD call
+# through a hook the application fills). The binding crate of that line,
+# pinned, since a comparator's version is part of what is measured, and
+# used directly: the hook is the suite's own (`shim/lmdb_enc.c`), written
+# from the input to the output as LMDB's sample module writes it, which the
+# wrapper crate over these bindings does not do and concurrent readers need
+# (`src/enc.rs`).
+lmdb-master3-sys = { version = "=0.2.6", optional = true }
+# RocksDB encrypts through an Env a deployment supplies the cipher for
+# (`shim/rocks_enc.cc`, AES-256-CTR through OpenSSL, compiled by
+# `build.rs`). Named directly for the one thing a direct dependent gets:
+# its build script's word for where RocksDB's headers are.
+librocksdb-sys = { version = "0.17", default-features = false, optional = true }
 
 # liblz4's decoder, for the probe that prices it against `lz4_flex` on the
 # form's own pages (`examples/zdecode.rs`, `--features lz4-c`). Optional, so
 # nothing the suite measures links the C library.
 lz4 = { version = "1", optional = true }
+# Other codecs beside LZ4, for the probe that prices each on the form's own
+# groups (`examples/zcodec.rs`, `--features codecs`). Optional, so nothing
+# the suite measures links them.
+zstd = { version = "0.13", optional = true }
+snap = { version = "1", optional = true }
 
 [dev-dependencies]
 # The payload test checks that values compress to the compressibility asked
@@ -52,7 +94,26 @@ lz4 = { version = "1", optional = true }
 # is the feature below.
 lz4_flex = { version = "0.11", default-features = false, features = ["std", "frame"] }
 
+[build-dependencies]
+# For FASTER's C++ store and its shim (`vendor/faster`), for LZAV under
+# `codecs` and for the encrypted comparators' ciphers under `enc`; already
+# in the graph for the comparators.
+cc = "1"
+
 [features]
+default = ["lmdb"]
+# LMDB as released, through `heed`: the `lmdb` arms.
+lmdb = ["dep:heed"]
+# The encrypted comparators, in LMDB's place: `lmdb3` and `lmdb3-enc` (LMDB
+# 1.0, plain and encrypted) and `rocksdb-tuned-enc`, with their buffered
+# twins. A build of its own, since LMDB's two lines cannot be linked
+# together, and one that needs OpenSSL's headers on the host:
+#
+#   cargo build --release --no-default-features --features enc --bin bench
+#
+# Every other arm is in that binary as it is in the default one, so a
+# pairing against `supdb-cipher`, or against the plain arms, is one process.
+enc = ["dep:lmdb-master3-sys", "dep:librocksdb-sys"]
 # `zsize` built with the crate's safe encoder and decoder, to be run beside
 # the build without it: the pages come out byte for byte the same, and the
 # decode is what moves. Off for everything the suite measures.
@@ -60,10 +121,25 @@ lz4-safe = ["lz4_flex/safe-encode", "lz4_flex/safe-decode"]
 # `zdecode` built with liblz4 beside the engine's decoder. Off for
 # everything the suite measures.
 lz4-c = ["dep:lz4"]
+# RocksDB on the jemalloc its own guidance names, prefixed, so that only
+# RocksDB's allocations change (`rocksdb-alloc.yml` pairs the builds).
+rocksdb-jemalloc = ["rocksdb/jemalloc"]
+# `zcodec` built with zstd, Snappy and LZAV (`vendor/lzav`, compiled by
+# `build.rs`) beside LZ4. Off for everything the suite measures.
+codecs = ["lz4-c", "dep:zstd", "dep:snap"]
+# The process's allocations counted by the thread that made them, a
+# `mixthreads` line beside each census (`SUPDB_MIX_CENSUS=2`): whose memory
+# an arena left free and resident was (`src/alloc_census.rs`). A count on
+# every allocation of every arm, so off for everything the suite measures.
+alloc-census = []
 
 [[example]]
 name = "zdecode"
 required-features = ["lz4-c"]
+
+[[example]]
+name = "zcodec"
+required-features = ["codecs"]
 
 # Cargo takes profiles from the root of the workspace being built, which is
 # this manifest, so the engine's own [profile.release] is ignored here and
@@ -71,7 +147,10 @@ required-features = ["lz4-c"]
 # is repeated -- opt-level 3, fat LTO, one codegen unit -- so what is
 # measured is what a user gets. Debug info is the one that differs on
 # purpose: the engine asks for all of it, this asks for line tables, which
-# is what a profiler needs to name a frame. Neither changes a byte of code.
+# is what a profiler needs to name a frame. Neither changes a byte of Rust;
+# in the C and C++ the comparators are built from, `cc` takes debug info as
+# a reason to keep frame pointers, which `.cargo/config.toml` overrides with
+# the rest of the one build every engine is compiled to.
 [profile.release]
 opt-level = 3
 lto = true
