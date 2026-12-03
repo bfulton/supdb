@@ -49,12 +49,10 @@ fn buffered() -> Options {
 }
 
 /// The options of a store whose files a test cuts after its crash: the
-/// compact form off. `Db::crash` leaves a store's threads running, and
-/// under the stride switch (`SUPDB_TEST_STRIDE`) a form file's build reads
-/// a landed segment through a mapping, so a segment cut under it ends the
-/// binary in a SIGBUS -- once in a gate's stride group, in none of ten
-/// runs of the binary or thirty-six of its tests alone, the shape the
-/// `db` tests' tears were given the same answer for.
+/// compact form off, so that under the stride switch (`SUPDB_TEST_STRIDE`)
+/// no form file is built over the segments the test cuts. `Db::crash`
+/// returns once no thread of the store touches its files, so none reads
+/// a file while it is cut.
 fn torn(o: Options) -> Options {
     Options {
         zpages: supdb::ZPages::Off,
@@ -63,9 +61,7 @@ fn torn(o: Options) -> Options {
 }
 
 /// The options of a store that is read and then stopped as a crash stops
-/// it: its segment work inline, since `Db::crash` leaves a store's threads
-/// running, and a thread that shapes what the reads touched would go on
-/// publishing beside the store opened next.
+/// it: its segment work inline, on the writer's thread.
 fn inline(o: Options) -> Options {
     Options {
         publish_in_background: false,
@@ -885,6 +881,63 @@ fn wait_for_spare(db: &Db, state: u8) {
     }
 }
 
+/// A failure of the directory's fsync that the segment work meets outside
+/// a seal's own step, while a seal is in flight, is that seal's failure:
+/// the kernel reports a recorded error once to the segment work's one
+/// description, so the seal's own sync after it would answer `Ok` over
+/// names the failed one was to cover. Here the sync for a run's file made
+/// ahead fails while a run's close is held on its thread: the close's
+/// landing answers the failure, the seals stop, the flush after says so,
+/// and the store reopens with every commit it acknowledged. With no seal
+/// in flight the same failure costs the file alone (the test above).
+#[test]
+fn a_directory_sync_failed_beside_a_seal_in_flight_is_that_seals_failure() {
+    let always = || Options {
+        sync: SyncPolicy::Always,
+        adaptive_shape: false,
+        ..common::options()
+    };
+    let d = dir("spare-fails-beside-seal");
+    let mut db = Db::create(&d, always()).unwrap();
+    ordered_batch(&mut db, 1);
+    db.flush().unwrap();
+    wait_for_spare(&db, SPARE_READY);
+    // The run that takes the file made ahead, so that the next is wanted;
+    // and its close held on its thread, so that no landing makes one.
+    ordered_batch(&mut db, 4);
+    assert_eq!(db.run_spare_state(), SPARE_WANTED);
+    db.hold_seal_landing(true);
+    db.put(&key(2), b"closes the run");
+    db.commit().unwrap();
+    assert!(db.in_flight().0, "the premise: the run's close in flight");
+    assert_eq!(db.run_spare_state(), SPARE_WANTED);
+    db.fail_next_spare_sync();
+    db.run_spare_look_again();
+    wait_for_spare(&db, SPARE_FAILED);
+    db.hold_seal_landing(false);
+    let t = std::time::Instant::now();
+    while db.in_flight().0 {
+        assert!(t.elapsed().as_secs() < 60, "the close never ended");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(
+        db.seals_wedged(),
+        "a seal landed after a directory sync had failed beside it"
+    );
+    assert!(
+        db.flush().is_err(),
+        "the flush after a directory sync failed beside a seal answered Ok"
+    );
+    drop(db);
+    let db = Db::open(&d, always()).unwrap();
+    for b in [1, 4] {
+        assert!(holds(&db, b), "batch {b} is gone");
+    }
+    assert_eq!(values(&db, &key(2)), vec![b"closes the run".to_vec()]);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A run begun in a file made ahead of it has its name behind a directory
 /// sync before its first commit (`Options::run_spare`), so that commit is
 /// acknowledged with no barrier of the writer's: the store's first run in
@@ -1253,13 +1306,13 @@ fn logged(db: &Db, b: u64) -> bool {
 /// The bytes of the store's log files past their headers: the frames a
 /// file holds.
 fn log_frames(d: &Path) -> u64 {
+    // The frames are the log's stream past its header, which in a paged
+    // file is the file's bytes less its page headers (`log_stream`).
     names(d, "wal-")
         .iter()
         .map(|n| {
-            std::fs::metadata(d.join(n))
-                .unwrap()
-                .len()
-                .saturating_sub(8)
+            let (stream, _) = common::log_stream(&std::fs::read(d.join(n)).unwrap());
+            (stream.len() as u64).saturating_sub(8)
         })
         .sum()
 }
@@ -1450,54 +1503,45 @@ fn a_log_with_no_frames_writes_nothing_and_its_sync_drains() {
 /// oldest of what is held, the rest held on.
 #[test]
 fn frames_a_durable_seal_covers_are_never_written() {
-    // Under the manifest in two slots and under the one renamed into
-    // place (`Options::manifest_slots`): each tells the log what it covers
-    // once it is on the device.
-    for slots in [true, false] {
-        let opts = || Options {
-            manifest_slots: slots,
-            // The renamed manifest is a store of files' alone.
-            ..common::files(explicit())
-        };
-        let d = dir(&format!("covered-{slots}"));
-        let mut db = Db::create(&d, opts()).unwrap();
-        logged_batch(&mut db, 0);
-        logged_batch(&mut db, 1);
-        db.sync().unwrap();
-        let first = db.wal_held();
-        assert!(first.spilled > 0 && first.dropped == 0, "{first:?}");
-        logged_batch(&mut db, 2);
-        let held = db.wal_held().held;
-        assert!(held > 0);
-        // The drain: every batch so far in a segment the manifest names,
-        // on the device before the flush returns, since the log could not
-        // have covered the window. A sync straight after it has nothing
-        // to write: what the log held is covered, and is dropped.
-        db.flush().unwrap();
-        db.sync().unwrap();
-        let h = db.wal_held();
-        assert_eq!(
-            (h.held, h.dropped, h.spilled),
-            (0, held, first.spilled),
-            "slots {slots}: the frames the flush covered: {h:?}"
-        );
-        assert_eq!(log_frames(&d), first.spilled, "a covered frame was written");
-        logged_batch(&mut db, 3);
-        db.sync().unwrap();
-        assert!(db.wal_held().spilled > first.spilled);
-        logged_batch(&mut db, 4);
-        db.crash();
+    let opts = explicit;
+    let d = dir("covered");
+    let mut db = Db::create(&d, opts()).unwrap();
+    logged_batch(&mut db, 0);
+    logged_batch(&mut db, 1);
+    db.sync().unwrap();
+    let first = db.wal_held();
+    assert!(first.spilled > 0 && first.dropped == 0, "{first:?}");
+    logged_batch(&mut db, 2);
+    let held = db.wal_held().held;
+    assert!(held > 0);
+    // The drain: every batch so far in a segment the manifest names,
+    // on the device before the flush returns, since the log could not
+    // have covered the window. A sync straight after it has nothing
+    // to write: what the log held is covered, and is dropped.
+    db.flush().unwrap();
+    db.sync().unwrap();
+    let h = db.wal_held();
+    assert_eq!(
+        (h.held, h.dropped, h.spilled),
+        (0, held, first.spilled),
+        "the frames the flush covered: {h:?}"
+    );
+    assert_eq!(log_frames(&d), first.spilled, "a covered frame was written");
+    logged_batch(&mut db, 3);
+    db.sync().unwrap();
+    assert!(db.wal_held().spilled > first.spilled);
+    logged_batch(&mut db, 4);
+    db.crash();
 
-        let db = Db::open(&d, opts()).unwrap_or_else(|e| {
-            panic!("slots {slots}: a log with a covered gap in it does not open: {e}");
-        });
-        for b in 0..4 {
-            assert!(logged(&db, b), "slots {slots}: batch {b} is gone");
-        }
-        assert!(!logged(&db, 4), "a batch held at the crash is there");
-        db.close().unwrap();
-        let _ = std::fs::remove_dir_all(&d);
+    let db = Db::open(&d, opts()).unwrap_or_else(|e| {
+        panic!("a log with a covered gap in it does not open: {e}");
+    });
+    for b in 0..4 {
+        assert!(logged(&db, b), "batch {b} is gone");
     }
+    assert!(!logged(&db, 4), "a batch held at the crash is there");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
 
     // A seal of the first table alone, durable while the second table's
     // batch is held: the first's frames go, the second's stay and are
@@ -2355,7 +2399,8 @@ fn oracle_options(sync: SyncPolicy) -> Options {
 
 /// The oracle's policy by its name in a child's spec: `explicit` holds the
 /// log in the process to the engine's cap, and `explicit-small` to a
-/// quarter of a seal's bytes, so that it spills between its seals.
+/// quarter of a seal's bytes, so that it spills between its seals;
+/// `every8` syncs every eighth commit, with no run of ordered ingest.
 #[cfg(target_os = "linux")]
 fn oracle_policy(name: &str) -> Options {
     match name {
@@ -2365,20 +2410,96 @@ fn oracle_policy(name: &str) -> Options {
             wal_hold_bytes: 24 << 10,
             ..oracle_options(SyncPolicy::Explicit)
         },
+        // Every write through the log, so that the engine's trace of the
+        // log's fdatasyncs is a trace of every sync a commit is behind.
+        "every8" => Options {
+            direct_ingest: false,
+            ..oracle_options(SyncPolicy::EveryN(8))
+        },
         _ => oracle_options(SyncPolicy::EveryN(u32::MAX)),
     }
 }
 
+/// Where nothing of the store's logs is behind a sync -- the live file,
+/// a file a rotation left loose, a new file's directory entry, the run in
+/// progress, a run that closed loose, a run's name -- the length of every
+/// log file, the WAL's and each run's under its temp name: what a machine's
+/// crash keeps of each at least, since a sync covered it. The live WAL's
+/// is the bytes its last sync covered, past which it may hold pre-written
+/// zeros. `None` where anything is unsynced.
+#[cfg(target_os = "linux")]
+fn floors(db: &Db, d: &Path) -> Option<String> {
+    let (run, loose) = db.runs_unsynced();
+    let (name, names_) = db.run_names_unsynced();
+    // A new file's entry owed alone, with nothing in the file, owes no
+    // commit: a crash that takes the name takes an empty log.
+    let (frames, loose_logs, entry, empty) = db.wal_owed();
+    if frames
+        || loose_logs != 0
+        || (entry && !empty)
+        || run == Some(true)
+        || loose != 0
+        || name == Some(true)
+        || names_ != 0
+    {
+        return None;
+    }
+    let (live, synced, _) = db.wal_durable();
+    let live = live.file_name()?.to_string_lossy().into_owned();
+    let mut out = String::new();
+    for n in names(d, "wal-").into_iter().chain(begun_runs(d)) {
+        let len = if n == live {
+            synced
+        } else {
+            match std::fs::metadata(d.join(&n)) {
+                Ok(m) => m.len(),
+                Err(_) => continue,
+            }
+        };
+        out.push_str(&format!(" {n}={len}"));
+    }
+    Some(out)
+}
+
 /// The oracle's writer: the stream committed without end, each commit
-/// acknowledged on stdout. Killed from outside; never returns.
+/// acknowledged on stdout. Killed from outside; never returns. Where its
+/// commits are behind a sync, it says so, with the length of each log file
+/// the sync covered (`floors`): after a promise under a holding policy, and
+/// under `every8` after every commit that leaves nothing unsynced.
 #[cfg(target_os = "linux")]
 fn oracle_child(spec: &str) -> ! {
     use std::io::Write;
     let (seed, rest) = spec.split_once(':').unwrap();
-    let (sync, d) = rest.split_once(':').unwrap();
+    let (sync, rest) = rest.split_once(':').unwrap();
+    let (park, d) = rest.split_once(':').unwrap();
+    // The commit to stop at, where a round tears to what was synced: the
+    // writer waits there to be killed, so that no sync it made goes
+    // unsaid. None, it runs until it is killed, wherever it is.
+    let park: Option<u64> = park.parse().ok().filter(|&n| n > 0);
     let opts = oracle_policy(sync);
     let sync = opts.sync;
     let mut db = Db::create(Path::new(d), opts).unwrap();
+    // The log's fdatasyncs as they were issued and returned, recorded at
+    // the call (`Db::traced_log_syncs`), not from the engine's word for
+    // them.
+    if park.is_some() {
+        let _ = Db::trace_dir_io(Path::new(d), true);
+    }
+    // Whether the record gained an fdatasync of a live file since `seen`:
+    // the last step of every sync that covers every commit before it
+    // (`Db::sync_wal`).
+    let mut seen = 0usize;
+    let mut synced_live = |_: &Db, lives: &[PathBuf]| -> bool {
+        let t: Vec<(PathBuf, Option<u64>)> = Db::traced_log_syncs(Path::new(d))
+            .into_iter()
+            .map(|(p, l)| (p, Some(l)))
+            .collect();
+        let new = t[seen.min(t.len())..]
+            .iter()
+            .any(|(p, l)| l.is_some() && lives.contains(p));
+        seen = t.len();
+        new
+    };
     let mut s = Stream::new(seed.parse().unwrap());
     // A generator of its own for the syncs a holding policy is given, so
     // that the stream is the one the parent makes again.
@@ -2393,7 +2514,13 @@ fn oracle_child(spec: &str) -> ! {
                 Op::Delete(k) => db.delete(k),
             }
         }
+        let live = db.wal_durable().0;
         db.commit().unwrap();
+        // Only where every write goes through the log: a commit that opens
+        // or extends a run syncs the log behind the run, not the run's batch.
+        let traced = park.is_some() && matches!(sync, SyncPolicy::EveryN(8));
+        let covered = traced && synced_live(&db, &[live.clone(), db.wal_durable().0]);
+        let mut synced_now = covered;
         if matches!(sync, SyncPolicy::Always) {
             // What a commit under this policy acknowledges is everything
             // so far, on whatever path the stream took to it: no run's
@@ -2417,14 +2544,31 @@ fn oracle_child(spec: &str) -> ! {
         writeln!(o, "{i}").unwrap();
         o.flush().unwrap();
         drop(o);
+        // Commit `i` and every one before it behind a sync, the policy's at
+        // the commit or one the seal after it made, read off the trace: said
+        // with no file, the files' lengths are the park's to say.
+        if covered {
+            let mut o = out.lock();
+            writeln!(o, "floor {i} end").unwrap();
+            o.flush().unwrap();
+        }
         if seal {
+            let live = db.wal_durable().0;
             db.seal().unwrap();
+            if traced && synced_live(&db, &[live, db.wal_durable().0]) {
+                synced_now = true;
+                let mut o = out.lock();
+                writeln!(o, "floor {i} end").unwrap();
+                o.flush().unwrap();
+            }
         }
         if matches!(sync, SyncPolicy::Explicit) {
             // Nothing is promised at a commit under this policy, and
             // everything so far at a sync or a flush: one commit in six
             // or so, acknowledged once it has returned.
-            let asked = match promise.draw(12) {
+            let pick = promise.draw(12);
+            let r_was_sync = pick == 0;
+            let asked = match pick {
                 0 => Some(db.sync()),
                 1 => Some(db.flush()),
                 _ => None,
@@ -2436,7 +2580,57 @@ fn oracle_child(spec: &str) -> ! {
                 let h = db.wal_held();
                 let mut o = out.lock();
                 writeln!(o, "promised {i} {} {}", h.dropped, h.spilled).unwrap();
+                // And what of each log file the promise put behind a sync.
+                // A flush's promise is its seal's, in segments a manifest on
+                // the device names: no log file need hold any of it, and
+                // what the log still holds is covered.
+                let f = if r_was_sync {
+                    floors(&db, Path::new(d))
+                } else {
+                    Some(String::new())
+                };
+                match f {
+                    Some(f) => writeln!(o, "floor {i}{f} end").unwrap(),
+                    None => {
+                        writeln!(
+                            o,
+                            "commit {i} left unsynced by its sync: log {:?} runs {:?} \
+                             names {:?}",
+                            db.wal_owed(),
+                            db.runs_unsynced(),
+                            db.run_names_unsynced(),
+                        )
+                        .unwrap();
+                        o.flush().unwrap();
+                        std::process::exit(1);
+                    }
+                }
                 o.flush().unwrap();
+            }
+        }
+        // Stopped at the chosen commit, or under a traced policy at the
+        // first after it that synced nothing, so that the log holds bytes
+        // past its last sync for a tear to take.
+        if park.is_some_and(|p| i >= p) && !synced_now {
+            // Every log file's length its last fdatasync covered, from the
+            // record of the calls, and then a wait for the kill.
+            let mut most = std::collections::BTreeMap::<String, u64>::new();
+            for (p, l) in Db::traced_log_syncs(Path::new(d)) {
+                if let (Some(n), l) = (p.file_name(), l) {
+                    let e = most.entry(n.to_string_lossy().into_owned()).or_default();
+                    *e = (*e).max(l);
+                }
+            }
+            let mut o = out.lock();
+            write!(o, "parked {i}").unwrap();
+            for (n, l) in most {
+                write!(o, " {n}={l}").unwrap();
+            }
+            writeln!(o, " end").unwrap();
+            o.flush().unwrap();
+            drop(o);
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
             }
         }
     }
@@ -2479,6 +2673,106 @@ fn tear(d: &Path, rng: &mut Stream) -> Vec<String> {
     did
 }
 
+/// A writer's `<commit> <name>=<len> ...` line, read.
+#[cfg(target_os = "linux")]
+fn said_files(rest: &str) -> (u64, std::collections::BTreeMap<String, u64>) {
+    let mut w = rest.split(' ');
+    let at: u64 = w.next().unwrap().parse().unwrap();
+    let files = w
+        .filter(|x| !x.is_empty())
+        .map(|x| {
+            let (n, len) = x.split_once('=').unwrap();
+            (n.to_string(), len.parse().unwrap())
+        })
+        .collect();
+    (at, files)
+}
+
+/// `tear`, held to what a sync covered: a log file the writer last said
+/// was synced to `floor[name]` bytes is cut to no fewer, since what a sync
+/// covered is on the device, and one it said nothing of is torn as `tear`
+/// tears it. With `harsh`, every file is cut to exactly what a sync
+/// covered, and one no sync covered to nothing: the most a device that
+/// kept its syncs may take. With `below`, the newest log file the floor
+/// names is cut under its floor instead: the self-check, a state no device
+/// that kept its syncs leaves.
+#[cfg(target_os = "linux")]
+fn tear_above(
+    d: &Path,
+    rng: &mut Stream,
+    floor: &std::collections::BTreeMap<String, u64>,
+    below: bool,
+    harsh: bool,
+) -> Vec<String> {
+    use std::os::unix::fs::MetadataExt;
+    let victim = below
+        .then(|| {
+            floor
+                .iter()
+                .filter(|(n, &f)| n.starts_with("wal-") && f > 0)
+                .map(|(n, _)| n.clone())
+                .max()
+        })
+        .flatten();
+    let mut did = Vec::new();
+    for name in names(d, "wal-").into_iter().chain(begun_runs(d)) {
+        let p = d.join(&name);
+        let md = std::fs::metadata(&p).unwrap();
+        let run = name.starts_with("direct-");
+        if run && md.nlink() > 1 {
+            continue;
+        }
+        let cut = |to: u64| {
+            let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+            f.set_len(to).unwrap();
+        };
+        match floor.get(&name).copied() {
+            Some(f) if victim.as_ref() == Some(&name) => {
+                let to = rng.draw(f);
+                cut(to);
+                did.push(format!(
+                    "{name} cut from {} to {to}, under its floor {f}",
+                    md.len()
+                ));
+            }
+            Some(f) if harsh && f < md.len() => {
+                cut(f);
+                did.push(format!("{name} cut from {} to its floor {f}", md.len()));
+            }
+            None if harsh => {
+                cut(0);
+                did.push(format!("{name} cut from {} to its floor 0", md.len()));
+            }
+            Some(_) if harsh => {}
+            Some(f) => {
+                assert!(
+                    f <= md.len(),
+                    "{name} holds {} bytes, fewer than a sync covered, {f}",
+                    md.len()
+                );
+                if rng.draw(3) != 0 {
+                    let to = f + rng.draw(md.len() - f + 1);
+                    cut(to);
+                    did.push(format!("{name} cut from {} to {to}, floor {f}", md.len()));
+                }
+            }
+            None => match rng.draw(if run { 5 } else { 4 }) {
+                0 | 1 => {}
+                4 => {
+                    std::fs::remove_file(&p).unwrap();
+                    did.push(format!("{name} gone"));
+                }
+                _ => {
+                    let to = rng.draw(md.len() + 1);
+                    cut(to);
+                    did.push(format!("{name} cut from {} to {to}", md.len()));
+                }
+            },
+        }
+    }
+    did
+}
+
 /// The property the tests above hold one state at a time, held over
 /// whatever states a killed writer leaves: the store that reopens is the
 /// stream's first `p` commits for some `p`, every key with its values in
@@ -2500,19 +2794,34 @@ fn a_torn_store_is_a_prefix_of_what_was_committed() {
     // dropped unwritten and written at a spill, the rounds whose store
     // reopened short of the last commit, and the rounds with a promise.
     let (mut dropped, mut spilled, mut short, mut promises) = (0u64, 0u64, 0, 0);
-    for round in 0..36u64 {
+    // Over the rounds under `every8`: the most commits a store torn above
+    // its floors lost, and the self-check rounds that saw a loss.
+    let (mut lost_most, mut checks_lost, mut to_floor) = (0u64, 0, 0);
+    for round in 0..54u64 {
         let seed = 1000 + round;
         // One round in four under a policy that syncs every commit, and
         // one in four of the others with nothing torn: those lose nothing.
         // Then twelve under the policy that holds its log in the process
         // (`SyncPolicy::Explicit`), killed and not torn: what a kill takes
         // there is what a machine's crash takes, the commits no sync or
-        // flush had promised, and what was promised is on the device.
-        let explicit = round >= 24;
-        let always = !explicit && round % 4 == 3;
-        let torn = !explicit && !always && round % 4 != 0;
+        // flush had promised, and what was promised is on the device. Six
+        // more of those torn as a machine's crash may tear them, each log
+        // file no shorter than the last promise synced it to. Then eight
+        // under `EveryN(8)`, torn the same way, whose store is short of
+        // its last commit by seven at most; and four of those torn under
+        // the floor, the self-check, one of which at least must see a loss.
+        let explicit = (24..42).contains(&round);
+        let every8 = round >= 42;
+        let below = round >= 50;
+        let always = round < 24 && round % 4 == 3;
+        let torn = (round < 24 && !always && round % 4 != 0) || round >= 36;
+        let floored = round >= 36;
+        // Half the every8 rounds torn as hard as a device that kept its
+        // syncs may tear them.
+        let harsh = every8 && !below && round % 2 == 0;
         let d = dir(&format!("oracle-{round}"));
         let sync = match (explicit, always) {
+            _ if every8 => "every8",
             (true, _) if round % 2 == 0 => "explicit",
             (true, _) => "explicit-small",
             (_, true) => "always",
@@ -2523,23 +2832,49 @@ fn a_torn_store_is_a_prefix_of_what_was_committed() {
         // close gives up for every copy (`tests/lock.rs`); the tests here
         // were kept apart from these spawns by a lock of their own while
         // it did not, and that lock would hide the close's going back.
+        let want = 20 + pick.draw(if always { 60 } else { 400 });
+        let park = if floored { want } else { 0 };
         let mut c = Command::new(&exe)
             .args(["--exact", ORACLE_TEST, "--nocapture", "--test-threads=1"])
-            .env(ORACLE_ENV, format!("{seed}:{sync}:{}", d.display()))
+            .env(ORACLE_ENV, format!("{seed}:{sync}:{park}:{}", d.display()))
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
         let mut lines = BufReader::new(c.stdout.take().unwrap()).lines();
-        let want = 20 + pick.draw(if always { 60 } else { 400 });
         let mut last: Option<u64> = None;
         let mut promised: Option<u64> = None;
+        // The last floor the writer said, whole: the commit it is after and
+        // each log file's synced length.
+        let mut floor: Option<(u64, std::collections::BTreeMap<String, u64>)> = None;
+        // What the parked writer said its trace holds: each log file's
+        // length its last fdatasync covered.
+        let parked = std::cell::RefCell::new(None::<std::collections::BTreeMap<String, u64>>);
         let mut acked = 0;
         let mut said = String::new();
         let mut heard = |l: &str, last: &mut Option<u64>| {
             if let Ok(n) = l.trim().parse::<u64>() {
                 *last = Some(n);
                 true
+            } else if let Some(rest) = l
+                .strip_prefix("floor ")
+                .and_then(|r| r.strip_suffix(" end"))
+            {
+                let (at, files) = said_files(rest);
+                // A floor that names no file says only how far the syncs
+                // reach; the files the last one named stand.
+                let files = match (&floor, files.is_empty()) {
+                    (Some((_, f)), true) => f.clone(),
+                    _ => files,
+                };
+                floor = Some((at, files));
+                false
+            } else if let Some(rest) = l
+                .strip_prefix("parked ")
+                .and_then(|r| r.strip_suffix(" end"))
+            {
+                *parked.borrow_mut() = Some(said_files(rest).1);
+                false
             } else {
                 if let Some(rest) = l.strip_prefix("promised ") {
                     let n: Vec<u64> = rest.split(' ').filter_map(|w| w.parse().ok()).collect();
@@ -2552,7 +2887,7 @@ fn a_torn_store_is_a_prefix_of_what_was_committed() {
                 false
             }
         };
-        while acked < want {
+        while acked < want || (floored && parked.borrow().is_none()) {
             match lines.next() {
                 Some(Ok(l)) => {
                     if heard(&l, &mut last) {
@@ -2570,20 +2905,48 @@ fn a_torn_store_is_a_prefix_of_what_was_committed() {
             heard(&l, &mut last);
         }
         let last = last.expect("no commit acknowledged");
-        let did = if torn {
+        // The files' floors: the last promise's, raised to what the parked
+        // writer's trace says each log file's last fdatasync covered.
+        let floor_at = floor.as_ref().map(|f| f.0);
+        let mut files = floor.map(|f| f.1).unwrap_or_default();
+        for (n, l) in parked.take().iter().flatten() {
+            let e = files.entry(n.clone()).or_default();
+            *e = (*e).max(*l);
+        }
+        let did = if floored {
+            tear_above(&d, &mut pick, &files, below, harsh)
+        } else if torn {
             tear(&d, &mut pick)
         } else {
             Vec::new()
         };
         let what = format!(
             "round {round}, seed {seed}, {sync}, last acknowledged {last}, promised \
-             {promised:?}, torn: {did:?}, store {}",
+             {promised:?}, synced through {floor_at:?}, torn: {did:?}, store {}",
             d.display()
         );
+        if every8 {
+            // The policy's bound: the eighth commit after a sync is a sync
+            // itself, so at most seven stand past the last one, which the
+            // writer, stopped after a commit's every line, said exactly.
+            let at = floor_at.unwrap_or_else(|| panic!("{what}: no commit was synced"));
+            assert!(
+                last - at <= 7,
+                "{what}: {} commits after the last sync, past the policy's seven",
+                last - at
+            );
+        }
 
-        let reopened = if explicit { sync } else { "never" };
+        let reopened = if explicit || every8 { sync } else { "never" };
         let db = match Db::open(&d, oracle_policy(reopened)) {
             Ok(db) => db,
+            // A store torn under what its syncs covered may be one the
+            // open refuses: a loss it saw.
+            Err(_) if below => {
+                checks_lost += 1;
+                let _ = std::fs::remove_dir_all(&d);
+                continue;
+            }
             Err(e) => panic!("{what}: the store does not open: {e}"),
         };
         let mut got = Model::new();
@@ -2612,10 +2975,33 @@ fn a_torn_store_is_a_prefix_of_what_was_committed() {
                 got.len()
             );
         };
-        if explicit {
+        if below {
+            checks_lost += usize::from(floor_at.is_some_and(|at| p <= at));
+        } else if every8 {
+            // Every commit through the last sync, so short of the last
+            // acknowledged commit by eight at most.
+            let at = floor_at.unwrap();
+            assert!(
+                p > at,
+                "{what}: the store is the first {p} commits, short of the sync through {at}"
+            );
+            lost_most = lost_most.max(last + 1 - p.min(last + 1));
+            if harsh {
+                // Parked past its last sync: the harsh tear took something.
+                assert!(
+                    did.iter().any(|t| t.contains("to its floor")),
+                    "{what}: the harsh tear cut nothing"
+                );
+                to_floor += 1;
+            }
+        } else if explicit {
             // A prefix that holds every commit a sync or a flush promised;
             // of the commits after the last of those it may hold any
-            // number, the ones a spill wrote or a seal made durable.
+            // number, the ones a spill wrote or a seal made durable. Torn,
+            // the promise is the last one whose floor the writer said: a
+            // kill between a promise and its floor leaves the tear held to
+            // the promise before.
+            let promised = if floored { floor_at } else { promised };
             assert!(
                 promised.is_none_or(|s| p > s),
                 "{what}: the store is the first {p} commits, short of what was promised"
@@ -2648,4 +3034,352 @@ fn a_torn_store_is_a_prefix_of_what_was_committed() {
         "the holding rounds: {dropped} bytes dropped, {spilled} spilled, {promises} rounds \
          with a promise, {short} short of their last commit"
     );
+    // The rounds torn above their floors lost no commit past the bound,
+    // and the four torn hard were torn past what was synced, every file to
+    // its floor; whether a cut takes a commit turns on where its seals
+    // fell.
+    // And a tear under the floor is one the oracle sees in one of the four
+    // rounds at least, which is what makes a clean round above it mean
+    // anything.
+    assert!(
+        to_floor == 4 && lost_most <= 7,
+        "the every8 rounds: {to_floor} of 4 cut to their floors, the most commits a store \
+         lost {lost_most}"
+    );
+    assert!(
+        checks_lost > 0,
+        "no self-check round, torn under what its syncs covered, lost a commit it synced"
+    );
+    println!(
+        "every8: {to_floor} of 4 cut to their floors, the most commits lost {lost_most}, \
+         self-checks that lost {checks_lost} of 4"
+    );
+}
+
+/// A store with a run of ordered ingest standing, and log frames behind
+/// it whose commits a sync covered, damaged where a page header names
+/// them: the open refuses in the headers' words, and leaves the directory
+/// byte for byte as it found it. The open takes a run standing into a
+/// piece, writes the range it holds and removes its file as its walk of
+/// the log reaches it (`Db::fill_runs`), before the replay that holds the
+/// headers to where the history ends; so the headers are held first, by
+/// the same walk made touching nothing (`Db::log_named_past_runs`). With
+/// that order put back, the run is taken, and then the store refused.
+#[test]
+fn damage_a_header_names_is_refused_before_a_run_standing_is_taken() {
+    let d = dir("named-past-run");
+    let opts = Options {
+        sync: SyncPolicy::Always,
+        seal_bytes: 1 << 20,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.hold_seal_landing(true);
+    logged_batch(&mut db, 0);
+    // The table frozen, its seal held: nothing covers the batch, and the
+    // live table is empty, so keys above every key open a run.
+    db.seal().unwrap();
+    for b in 1_001..1_004 {
+        ordered_batch(&mut db, b);
+    }
+    assert_eq!(begun_runs(&d).len(), 1, "premise: a run opened");
+    // The run closes at a key under its greatest, and the log takes the
+    // batches after it, synced, past its first pages: two of a thousand
+    // keys, under what the held seal leaves the live table room for.
+    for b in 1..3 {
+        logged_batch(&mut db, b);
+    }
+    let live = {
+        let (p, _, _) = db.wal_durable();
+        p.file_name().unwrap().to_string_lossy().into_owned()
+    };
+    db.crash();
+    let file = std::fs::read(d.join(&live)).unwrap();
+    assert!(
+        file.len() > 3 * 4096,
+        "premise: the log past three pages: {}",
+        file.len()
+    );
+    assert!(
+        !run_files(&d).is_empty() && !begun_runs(&d).is_empty(),
+        "premise: the run's file stands"
+    );
+    // A byte of a frame of the first batch behind the run -- the log holds
+    // batch 0, the run's numbers past it, then batches 1 and 2, much alike
+    // in size, so its middle is batch 1's -- which the headers of batch 2's
+    // pages name. The walk reaches the run's start, takes the run, and
+    // ends inside batch 1.
+    let mut bad = file.clone();
+    bad[file.len() / 2] ^= 1;
+    std::fs::write(d.join(&live), &bad).unwrap();
+    let found: Vec<(String, Vec<u8>)> = {
+        let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .filter(|e| e.file_type().unwrap().is_file())
+            .map(|e| {
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(e.path()).unwrap(),
+                )
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    match Db::open(&d, opts) {
+        Ok(_) => panic!("damage a page header names opened, behind a run standing"),
+        Err(e) => assert!(
+            e.to_string()
+                .contains("a page of the log says every commit below sequence")
+                && e.to_string().contains("a durable commit is missing"),
+            "refused in the headers' words: {e}"
+        ),
+    }
+    let after: Vec<(String, Vec<u8>)> = {
+        let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .filter(|e| e.file_type().unwrap().is_file())
+            .map(|e| {
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(e.path()).unwrap(),
+                )
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    assert!(
+        after == found,
+        "the refused open changed the directory: {:?} -> {:?}",
+        found
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.len()))
+            .collect::<Vec<_>>(),
+        after
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.len()))
+            .collect::<Vec<_>>()
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Every file of the directory with its bytes, by name.
+fn files_of(d: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(d)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| e.file_type().unwrap().is_file())
+        .map(|e| {
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                std::fs::read(e.path()).unwrap(),
+            )
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// A store that never took a run, three batches in its log, each synced,
+/// and killed: the log past three pages, every byte of it behind a
+/// barrier, and of temp names only the empty one made ahead of the first
+/// run (`Options::run_spare`). Answers the log's file name.
+fn logged_and_killed(d: &Path, opts: &Options) -> String {
+    let mut db = Db::create(d, opts.clone()).unwrap();
+    for b in 0..3 {
+        logged_batch(&mut db, b);
+    }
+    let (path, synced, written) = db.wal_durable();
+    assert!(
+        synced == written && written > 3 * 4096,
+        "premise: a log past three pages, synced: {synced} of {written}"
+    );
+    db.crash();
+    assert!(
+        !run_files(d).is_empty() && begun_runs(d).is_empty(),
+        "premise: the file made ahead of the first run stands, and holds nothing: {:?}",
+        run_files(d)
+    );
+    path.file_name().unwrap().to_string_lossy().into_owned()
+}
+
+/// The walk of the log ahead of the replay (`Db::log_named_past_runs`) is
+/// made where the open acts before its replay, and nowhere else. A store
+/// that never took a run has the empty file made ahead of its first, which
+/// the open leaves as found until it has taken the store: an open over it
+/// and a log of synced commits walks the log once, in its replay, where it
+/// walked it twice. With a run standing beside such a log, the walk ahead
+/// is made.
+#[test]
+fn an_open_walks_its_log_ahead_only_where_a_run_or_a_range_stands() {
+    let opts = Options {
+        sync: SyncPolicy::Always,
+        seal_bytes: 1 << 20,
+        ..common::options()
+    };
+    let d = dir("dry-walk-none");
+    logged_and_killed(&d, &opts);
+    let db = Db::open(&d, opts.clone()).unwrap();
+    assert_eq!(
+        db.seal_waits().log_dry_walks,
+        0,
+        "a log beside an empty temp name alone, walked ahead of its replay"
+    );
+    for b in 0..3 {
+        assert!(logged(&db, b), "batch {b} replayed");
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+
+    // A run standing, and synced frames behind it, as
+    // `damage_a_header_names_is_refused_before_a_run_standing_is_taken`
+    // makes them.
+    let d = dir("dry-walk-run");
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.hold_seal_landing(true);
+    logged_batch(&mut db, 0);
+    db.seal().unwrap();
+    for b in 1_001..1_004 {
+        ordered_batch(&mut db, b);
+    }
+    for b in 1..3 {
+        logged_batch(&mut db, b);
+    }
+    db.crash();
+    assert_eq!(begun_runs(&d).len(), 1, "premise: a run stands");
+    let db = Db::open(&d, opts).unwrap();
+    assert_eq!(
+        db.seal_waits().log_dry_walks,
+        1,
+        "a run standing beside headers that name past the slot"
+    );
+    for b in 0..3 {
+        assert!(logged(&db, b), "batch {b} replayed");
+    }
+    for b in 1_001..1_004 {
+        assert!(holds(&db, b), "the run's batch {b}");
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Damage a page header names, in a store with no run and the empty temp
+/// name alone: refused by the replay itself, in the headers' words, with
+/// no walk ahead of it, and the directory left byte for byte as found, the
+/// empty temp name with the rest.
+#[test]
+fn damage_a_header_names_is_refused_beside_an_empty_temp_name_and_nothing_touched() {
+    let opts = Options {
+        sync: SyncPolicy::Always,
+        seal_bytes: 1 << 20,
+        ..common::options()
+    };
+    let d = dir("named-past-spare");
+    let live = logged_and_killed(&d, &opts);
+    // The middle of three batches much alike in size is the second's,
+    // which the headers of the third's pages name.
+    let mut bad = std::fs::read(d.join(&live)).unwrap();
+    let at = bad.len() / 2;
+    bad[at] ^= 1;
+    std::fs::write(d.join(&live), &bad).unwrap();
+    let found = files_of(&d);
+    match Db::open(&d, opts) {
+        Ok(_) => panic!("damage a page header names opened, beside an empty temp name"),
+        Err(e) => assert!(
+            e.to_string()
+                .contains("a page of the log says every commit below sequence")
+                && e.to_string().contains("a durable commit is missing"),
+            "refused in the headers' words: {e}"
+        ),
+    }
+    let after = files_of(&d);
+    assert!(
+        after == found,
+        "the refused open changed the directory: {:?} -> {:?}",
+        found
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.len()))
+            .collect::<Vec<_>>(),
+        after
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.len()))
+            .collect::<Vec<_>>()
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A synced commit lost from a log file left loose is refused by the page
+/// headers of a file past where the log ends. Three files: the first two
+/// closed by rotations that synced nothing, then a sync with the third
+/// live, which covers all three, and commits after it whose pages name
+/// what the sync covered. With the first file's tail gone the walk ends at
+/// the second file, whose first frame leaves a gap behind a loose
+/// boundary, and the third is never walked: only its headers say the
+/// commits the cut took were on the device. The open reads them, refuses
+/// in their words, and leaves the directory as found.
+#[test]
+fn a_synced_commit_gone_from_a_loose_file_is_refused_by_a_later_files_headers() {
+    let d = dir("named-past-later");
+    let opts = Options {
+        seal_rotates_wal: false,
+        seal_bytes: 1 << 20,
+        seal_max_pct: 0,
+        sync: SyncPolicy::EveryN(u32::MAX),
+        direct_ingest: false,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    // No seal lands: no slot covers a file, and each stays in the log.
+    db.hold_seal_landing(true);
+    let mut i = 0u64;
+    for rotations in 1..=2 {
+        while db.seal_waits().wal_rotations < rotations {
+            db.put(&key(i), &VALUE);
+            i += 1;
+            if i.is_multiple_of(100) {
+                db.commit().unwrap();
+            }
+            assert!(i < 60_000, "the log rotated {rotations} times");
+        }
+    }
+    db.commit().unwrap();
+    assert!(
+        db.seal_waits().rotated_unsynced >= 2,
+        "premise: both rotations left their files loose: {:?}",
+        db.seal_waits().rotated_unsynced
+    );
+    // The sync covers the three files; the commits after it begin pages
+    // of the third, whose headers name what it covered.
+    db.sync().unwrap();
+    for _ in 0..300 {
+        db.put(&key(i), &VALUE);
+        i += 1;
+    }
+    db.commit().unwrap();
+    db.crash();
+    let wals = names(&d, "wal-");
+    assert_eq!(wals.len(), 3, "premise: three log files: {wals:?}");
+
+    // The first file's tail gone, as no crash leaves it once the sync has
+    // answered.
+    let first = std::fs::read(d.join(&wals[0])).unwrap();
+    std::fs::write(d.join(&wals[0]), &first[..first.len() * 2 / 3]).unwrap();
+    let found = files_of(&d);
+    match Db::open(&d, opts) {
+        Ok(_) => panic!("a store opened without commits a sync had covered"),
+        Err(e) => assert!(
+            e.to_string()
+                .contains("a page of the log says every commit below sequence")
+                && e.to_string().contains("a durable commit is missing"),
+            "refused in the headers' words: {e}"
+        ),
+    }
+    assert!(
+        files_of(&d) == found,
+        "the refused open changed the directory"
+    );
+    let _ = std::fs::remove_dir_all(&d);
 }

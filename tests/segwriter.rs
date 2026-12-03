@@ -9,7 +9,6 @@
 //! the scan order.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use supdb::bytes::MmapBytes;
 use supdb::SegmentWriter;
 use supdb::{Blob, SegmentOptions, SparseBlob};
@@ -17,19 +16,8 @@ use supdb::{Blob, SegmentOptions, SparseBlob};
 mod common;
 use common::{kv, vf, without_the_clock};
 
-/// `block::CHECKSUMS` is process-wide -- every writer here
-/// set it from `SegmentOptions::checksums` -- and the test harness runs tests
-/// concurrently, so a checksums-off test flips the switch under a
-/// checksums-on one and every block it reads mismatches. Each test holds
-/// this for its duration.
-static SERIAL: Mutex<()> = Mutex::new(());
-
-fn serial() -> std::sync::MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-segwriter-{name}"));
+    let d = std::env::temp_dir().join(format!("supdb-segwriter-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).expect("scratch dir");
     d
@@ -223,7 +211,6 @@ fn agree(a: &Blob<MmapBytes>, b: &Blob<MmapBytes>, data: &[(Vec<u8>, Vec<Vec<u8>
 
 #[test]
 fn the_two_segment_layouts_read_identically() {
-    let _serial = serial();
     let dir = scratch("varlen");
     let data = varlen(3_000, 7);
     write_bulk_with(&dir.join("blocks.sup"), &data, opts(), 0);
@@ -307,7 +294,6 @@ fn varint_len(n: usize) -> usize {
 
 #[test]
 fn the_two_segment_layouts_agree_with_checksums_off_too() {
-    let _serial = serial();
     let dir = scratch("nocrc");
     let data = varlen(1_000, 11);
     let o = SegmentOptions {
@@ -328,7 +314,6 @@ fn the_two_segment_layouts_agree_with_checksums_off_too() {
 /// 2 MB make the same bytes, so the piece is priced as a write path alone.
 #[test]
 fn the_write_piece_changes_how_a_segment_is_written_and_not_what() {
-    let _serial = serial();
     let dir = scratch("piece");
     let data = varlen(4_000, 23);
     let files: Vec<Vec<u8>> = [4096usize, 1 << 20, 2 << 20]
@@ -370,7 +355,6 @@ fn the_write_piece_changes_how_a_segment_is_written_and_not_what() {
 /// binary, whose other tests leave the option off.
 #[test]
 fn where_the_writers_arrays_live_changes_nothing_of_the_segment() {
-    let _serial = serial();
     let dir = scratch("buffers");
     let data = fixed(40_000, 8, 31);
     for (layout, inline) in [("records first", INLINE), ("blocks first", 0)] {
@@ -410,12 +394,10 @@ fn where_the_writers_arrays_live_changes_nothing_of_the_segment() {
             );
             for (site, was) in sites.iter().zip(before) {
                 let made = count(site) - was;
+                // Off, the count is the process's, and the stores of the
+                // tests beside this one map theirs.
                 if mapped {
                     assert_eq!(made, 1, "{layout}: the {site} array a mapping");
-                } else if common::jobs_heap_switch() {
-                    // But under the switch the stores of the tests beside
-                    // this one map theirs, and the count is the process's.
-                    assert_eq!(made, 0, "{layout}: off, {site} is no mapping");
                 }
             }
             files.push(without_the_clock(&std::fs::read(&path).unwrap()));
@@ -438,7 +420,6 @@ fn a_record_put_in_one_call_is_the_record_the_three_calls_write() {
     // build the record first. The file must not know which was used:
     // over values inline and in blocks, empty and not, with and without
     // the batch markers, the two segments are byte for byte the same.
-    let _serial = serial();
     let dir = scratch("putone");
     let mut x = 7u64;
     let data: Vec<(Vec<u8>, Vec<u8>)> = (0..3_000u32)
@@ -510,7 +491,6 @@ fn a_record_put_in_one_call_is_the_record_the_three_calls_write() {
 
 #[test]
 fn fixed_width_counts_come_from_the_extent_alone() {
-    let _serial = serial();
     let dir = scratch("fixed");
     let data = fixed(2_000, 4, 3);
     write_bulk_with(&dir.join("blocks.sup"), &data, opts(), 0);
@@ -544,7 +524,6 @@ fn fixed_width_counts_come_from_the_extent_alone() {
 
 #[test]
 fn the_checksum_recorded_is_the_one_the_reader_checks() {
-    let _serial = serial();
     let dir = scratch("crc");
     let data = varlen(200, 9);
     let path = dir.join("bulk.sup");
@@ -577,7 +556,6 @@ fn the_checksum_recorded_is_the_one_the_reader_checks() {
 
 #[test]
 fn keys_out_of_order_are_refused() {
-    let _serial = serial();
     let dir = scratch("order");
     let mut w = SegmentWriter::create(&dir.join("bulk.sup"), &opts()).expect("create");
     w.begin(b"b").unwrap();
@@ -607,10 +585,7 @@ fn a_run_of_one_width_is_stored_without_prefixes_and_reads_the_same() {
     // per-value length prefix; a mixed run keeps the prefixes. Both must
     // read identically through every path, and the fixed one must be
     // smaller by exactly the prefixes.
-    let _g = serial();
-    let dir = std::env::temp_dir().join("supdb-segwriter-fixed");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = scratch("one-width");
     let path = dir.join("seg.sup");
     let o = opts();
     let mut w = SegmentWriter::create(&path, &o).expect("create");
@@ -709,7 +684,6 @@ fn every_flip_in_the_key_section_fails_the_open() {
 }
 
 fn every_flip_in_the_key_section_fails_the_open_with(compact: bool) {
-    let _g = serial();
     let dir = scratch(if compact {
         "segwriter-indexsum-compact"
     } else {
@@ -799,7 +773,6 @@ fn a_head_reserve_opens_the_sparse_reader_from_the_probe_alone() {
             Ok(())
         }
     }
-    let _g = serial();
     let dir = scratch("segwriter-reserve");
     let path = dir.join("seg.sup");
     let data = fixed(1200, 4, 0x7E5);
@@ -933,7 +906,6 @@ fn postings(keys: usize, seed: u64) -> Vec<(Vec<u8>, Vec<Vec<u8>>)> {
 /// section rather than in a block.
 #[test]
 fn a_compressed_segment_agrees_with_an_uncompressed_one() {
-    let _g = serial();
     let dir = scratch("segwriter-compress");
     let data = postings(900, 0xC0FFEE);
     // 64 KiB blocks, so a block passes `block::CHUNK` and takes the chunked
@@ -1041,7 +1013,6 @@ fn the_computed_reserve_is_what_a_segment_actually_needs() {
         }
     }
 
-    let _g = serial();
     let dir = scratch("segwriter-computed-reserve");
 
     // Four shapes, because the pieces the reserve holds are sized by
@@ -1189,7 +1160,6 @@ fn the_reserve_tracks_the_segment_instead_of_a_floor() {
 /// difference between the two is the four bytes a key that copy costs.
 #[test]
 fn the_computed_reserve_is_the_smallest_one_that_works() {
-    let _g = serial();
     let dir = scratch("segwriter-reserve-minimal");
     let o = opts();
     for (name, keys, width) in [("small", 200usize, 4usize), ("bigger", 2000, 4)] {
@@ -1310,7 +1280,6 @@ fn write_sorted_matches_with(compact: bool) {
 }
 
 fn write_sorted_matches_on(data: Vec<(Vec<u8>, Vec<Vec<u8>>)>, compact: bool, name: &str) {
-    let _g = serial();
     let dir = scratch(name);
     let o = SegmentOptions {
         compact_records: compact,
@@ -1411,7 +1380,6 @@ fn compressible(keys: usize, seed: u64) -> Vec<(Vec<u8>, Vec<Vec<u8>>)> {
 /// the flag was passed, it asks the file whether it is smaller.
 #[test]
 fn write_sorted_applies_every_per_file_setting() {
-    let _g = serial();
     let dir = scratch("segwriter-batch-settings");
     let o = opts();
     let data = compressible(600, 0xC0FFEE);
@@ -1522,7 +1490,6 @@ fn write_sorted_applies_every_per_file_setting() {
 /// round trip and raises nothing.
 #[test]
 fn compression_does_not_move_the_reserve() {
-    let _g = serial();
     let dir = scratch("segwriter-reserve-compressed");
     let o = opts();
     let data = compressible(700, 0x5EED5);
@@ -1580,7 +1547,6 @@ fn compression_does_not_move_the_reserve() {
 /// called by hand: same bytes, or the constructor is not doing what it says.
 #[test]
 fn create_with_applies_the_settings_and_the_reserve() {
-    let _g = serial();
     let dir = scratch("segwriter-create-with");
     let o = opts();
     let data = compressible(500, 0xC0DE);
@@ -1691,7 +1657,6 @@ fn create_with_applies_the_settings_and_the_reserve() {
 /// and prove nothing.
 #[test]
 fn a_segment_can_be_written_without_holding_its_records() {
-    let _g = serial();
     let dir = scratch("segwriter-streaming");
     let o = opts();
     let n = 20_000usize;
@@ -1790,4 +1755,131 @@ fn a_segment_can_be_written_without_holding_its_records() {
         without_the_clock(&std::fs::read(&batched).unwrap()),
         "streaming and batch produced different segments"
     );
+}
+
+/// A byte source that cannot lend: every read a copy, as the browser's
+/// cache and an envelope's reader are.
+struct Copying(Vec<u8>);
+
+impl supdb::Bytes for Copying {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+    fn read_at(&self, off: u64, dst: &mut [u8]) -> std::io::Result<()> {
+        let end = (off as usize)
+            .checked_add(dst.len())
+            .filter(|&e| e <= self.0.len())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short"))?;
+        dst.copy_from_slice(&self.0[off as usize..end]);
+        Ok(())
+    }
+}
+
+/// A key with no values, written with nothing inline (`set_inline_max(0)`),
+/// is a run of no bytes in a block: the writer names an extent of length
+/// zero, and a block with per-chunk checksums asked for no chunks has none
+/// to check. Every reader reads it as no values -- the mapped `Blob`, the
+/// copying one and `SparseBlob` over the copying source, each against the
+/// others and against what was written -- where each refused the key with
+/// "a partial block read needs per-chunk checksums", on a file exactly as
+/// the public writer wrote it. Keys with no values sit first, last, between
+/// keys with values, at a block's start and inside it.
+#[test]
+fn a_key_with_no_values_and_nothing_inline_reads_in_every_reader() {
+    let mut data: Vec<(Vec<u8>, Vec<Vec<u8>>)> = Vec::new();
+    for i in 0..400u32 {
+        let vals = match i % 5 {
+            0 | 3 => Vec::new(),
+            1 => vec![vec![i as u8; 1 + i as usize % 40]],
+            2 => (0..3).map(|j| vec![j as u8; 700]).collect(),
+            _ => vec![vec![0xa5; 5000]],
+        };
+        data.push((format!("k{i:05}").into_bytes(), vals));
+    }
+    data.push((vec![0xff; 33], Vec::new()));
+    let empty = data.iter().filter(|(_, v)| v.is_empty()).count();
+    assert!(empty > 100, "premise: keys with no values");
+    for (block_size, compress) in [(4096, false), (64 << 10, false), (64 << 10, true)] {
+        let dir = scratch(&format!("segw-empty-run-{block_size}-{compress}"));
+        let path = dir.join("seg.sup");
+        let o = SegmentOptions {
+            block_size,
+            checksums: true,
+            ..SegmentOptions::default()
+        };
+        let mut w = SegmentWriter::create(&path, &o).expect("create");
+        w.set_inline_max(0);
+        w.set_compress(compress);
+        for (k, vals) in &data {
+            w.begin(k).expect("begin");
+            for v in vals {
+                w.value(v);
+            }
+            w.end().expect("end");
+        }
+        w.finish(1).expect("finish");
+        let mapped = open(&path);
+        let bytes = std::fs::read(&path).unwrap();
+        let copying = Blob::open(Copying(bytes.clone())).expect("open copying");
+        let sparse = SparseBlob::open(Copying(bytes)).expect("open sparse");
+        assert!(mapped.zero_copy() && !copying.zero_copy());
+        let mut in_blocks = 0;
+        let mut walked = Vec::new();
+        sparse
+            .dictionary_walk(b"", None, |k, exts, tail| {
+                in_blocks += exts.iter().filter(|e| !e.is_inline() && e.len == 0).count();
+                let mut got = Vec::new();
+                let n = sparse
+                    .read_exts(exts, tail, |v| got.push(v.to_vec()))
+                    .unwrap_or_else(|e| panic!("{block_size}/{compress}: sparse {k:?}: {e}"));
+                assert_eq!(n, got.len() as u64);
+                walked.push((k.to_vec(), got));
+                true
+            })
+            .expect("dictionary walk");
+        assert!(
+            in_blocks >= empty,
+            "{block_size}/{compress}: premise: the empty runs are extents of no bytes in a block, {in_blocks}"
+        );
+        assert_eq!(
+            walked, data,
+            "{block_size}/{compress}: the sparse reader against what was written"
+        );
+        for (key, vals) in &data {
+            let read = |b: &dyn Fn(&mut Vec<Vec<u8>>) -> std::io::Result<u64>| {
+                let mut got = Vec::new();
+                let n =
+                    b(&mut got).unwrap_or_else(|e| panic!("{block_size}/{compress}: {key:?}: {e}"));
+                assert_eq!(n, got.len() as u64);
+                got
+            };
+            let a = read(&|g| mapped.read_all(key, vf(&mut |v| g.push(v.to_vec()))));
+            let b = read(&|g| copying.read_all(key, vf(&mut |v| g.push(v.to_vec()))));
+            assert_eq!(&a, vals, "{block_size}/{compress}: mapped {key:?}");
+            assert_eq!(
+                b, a,
+                "{block_size}/{compress}: copying against mapped, {key:?}"
+            );
+            assert_eq!(mapped.count(key).unwrap(), vals.len() as u64);
+            assert_eq!(copying.count(key).unwrap(), vals.len() as u64);
+        }
+        let mut sa = Vec::new();
+        mapped
+            .scan(
+                b"",
+                usize::MAX,
+                kv(&mut |k, v| sa.push((k.to_vec(), v.to_vec()))),
+            )
+            .expect("mapped scan");
+        let mut sb = Vec::new();
+        copying
+            .scan(
+                b"",
+                usize::MAX,
+                kv(&mut |k, v| sb.push((k.to_vec(), v.to_vec()))),
+            )
+            .expect("copying scan");
+        assert_eq!(sa, sb, "{block_size}/{compress}: the two scans");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -412,6 +412,28 @@ pub(crate) struct One {
     /// The store this table was of is gone, as a process's death takes it
     /// (`kill`): nothing more is written through it.
     dead: AtomicBool,
+    /// A test's (`Db::fail_next_one_sync`): the next sync of the data
+    /// file through a file's own handle (`ExtFile::sync`, `FAIL_OWN`) or
+    /// through the table's (`One::sync`, `FAIL_TABLE`) fails as a
+    /// writeback error fails it, before it is issued.
+    fail_sync: std::sync::atomic::AtomicU8,
+    /// A test's failed syncs of the data file so far, each the mark a
+    /// writeback error leaves on the file: told once to every description
+    /// of it open when it was made, at that description's next sync
+    /// (`ExtFile::sync`), as the kernel reports a recorded error to each
+    /// description open when it recorded it. Zero in a store no test has
+    /// failed a sync of.
+    marks: AtomicU64,
+    /// A test's: how many syncs of a file's own description failed for a
+    /// mark another description's failure left (`heard`).
+    #[cfg(test)]
+    hearings: AtomicU64,
+    /// A test's (`Db::refuse_one_growth`, `Db::refuse_one_room`): while
+    /// `NO_GROWTH`, the data file is made longer by nothing, as a device
+    /// with no room refuses it (`reserve`); while `NO_ROOM`, no file is
+    /// given room either, from what is free in the data file or behind it
+    /// (`room`, `ExtFile::grow`), so the first writer to ask is refused.
+    no_room: std::sync::atomic::AtomicU8,
     /// A test's: the room a file is given at its first write where it
     /// said nothing, in place of the write's own length, so that a file
     /// outgrows its room at its second.
@@ -423,10 +445,21 @@ pub(crate) struct One {
     no_room_ahead: AtomicBool,
     /// A test's: run inside a file's sync, after the sync has read how
     /// many writes the file has had and before it returns, which is where
-    /// a write beside the sync falls.
+    /// a write beside the sync falls. Taken out of its lock before it runs,
+    /// so a hook that waits holds no other file's sync behind it.
     #[cfg(test)]
-    mid_sync: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    mid_sync: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
+
+/// `One::fail_sync`'s values: the sync of a file's own handle, or the
+/// table's.
+const FAIL_OWN: u8 = 1;
+const FAIL_TABLE: u8 = 2;
+
+/// `One::no_room`'s values: the data file grown by nothing, and no room
+/// given at all.
+const NO_GROWTH: u8 = 1;
+const NO_ROOM: u8 = 2;
 
 /// Whether a name the engine makes is a file this module keeps: a seal's
 /// or a merge's output under its temp name, an ordered index, a form
@@ -508,6 +541,11 @@ impl One {
             forgotten: AtomicU64::new(0),
             head_reads: AtomicU64::new(0),
             dead: AtomicBool::new(false),
+            fail_sync: std::sync::atomic::AtomicU8::new(0),
+            marks: AtomicU64::new(0),
+            #[cfg(test)]
+            hearings: AtomicU64::new(0),
+            no_room: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
             tight: AtomicBool::new(false),
             #[cfg(test)]
@@ -568,6 +606,7 @@ impl One {
     /// building the form files those reads were waiting for.
     fn room(&self, s: &mut Inner, len: u64, align: u64) -> Result<u64> {
         debug_assert!(len.is_multiple_of(GRAIN) && len > 0);
+        self.no_room_at_all()?;
         if let Some(at) = s.space.take(len, align) {
             return Ok(at);
         }
@@ -605,6 +644,9 @@ impl One {
     /// device with no room refuses here and not at a page's writeback; the
     /// length alone elsewhere, and where the filesystem has no such call.
     fn reserve(&self, from: u64, to: u64) -> Result<()> {
+        if self.no_room.load(Ordering::Acquire) != 0 {
+            return Err(Error::from_raw_os_error(libc::ENOSPC));
+        }
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
@@ -891,9 +933,74 @@ impl One {
     /// alone (`ExtFile::sync`), which answers its writes' errors.
     pub(crate) fn sync(&self) -> Result<()> {
         let b = self.sync_begun.fetch_add(1, Ordering::AcqRel) + 1;
+        self.failed_sync(FAIL_TABLE)?;
         self.file.sync_data()?;
         self.sync_done.fetch_max(b, Ordering::AcqRel);
         self.news.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// The test's failed sync, where one of `how` is asked for
+    /// (`fail_sync`): taken once, by the first such sync.
+    #[inline]
+    fn failed_sync(&self, how: u8) -> Result<()> {
+        if self.fail_sync.load(Ordering::Relaxed) == how
+            && self
+                .fail_sync
+                .compare_exchange(how, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            // Left on the data file as a real failure leaves it, for every
+            // other description of it to hear at its next sync (`marks`).
+            self.marks.fetch_add(1, Ordering::AcqRel);
+            return Err(Error::other("injected: the data file's fdatasync failed"));
+        }
+        Ok(())
+    }
+
+    /// A test's: how many syncs of a file's own description have failed
+    /// for a mark another description's failure left (`marks`).
+    #[cfg(test)]
+    pub(crate) fn heard(&self) -> u64 {
+        self.hearings.load(Ordering::Acquire)
+    }
+
+    /// A test's: `h` run inside each sync of a file's own handle, where
+    /// `mid_sync` runs it (`ExtFile::sync`); `None` takes it off.
+    #[cfg(test)]
+    pub(crate) fn hook_mid_sync(&self, h: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *lock(&self.mid_sync) = h;
+    }
+
+    /// A test's: the next sync of the data file through a file's own handle
+    /// (`own`) or through the table's fails (`fail_sync`).
+    pub(crate) fn fail_next_sync(&self, own: bool) {
+        let how = if own { FAIL_OWN } else { FAIL_TABLE };
+        self.fail_sync.store(how, Ordering::Release);
+    }
+
+    /// A test's: whether the failed sync asked for is still to be taken.
+    pub(crate) fn sync_fault_pending(&self) -> bool {
+        self.fail_sync.load(Ordering::Acquire) != 0
+    }
+
+    /// A test's: the data file is made longer by nothing while `on`
+    /// (`no_room`), and with `all` no file is given room at all.
+    pub(crate) fn refuse_growth(&self, on: bool, all: bool) {
+        let v = match (on, all) {
+            (false, _) => 0,
+            (true, false) => NO_GROWTH,
+            (true, true) => NO_ROOM,
+        };
+        self.no_room.store(v, Ordering::Release);
+    }
+
+    /// The test's refusal of any room (`no_room`, `NO_ROOM`).
+    #[inline]
+    fn no_room_at_all(&self) -> Result<()> {
+        if self.no_room.load(Ordering::Relaxed) == NO_ROOM {
+            return Err(Error::from_raw_os_error(libc::ENOSPC));
+        }
         Ok(())
     }
 
@@ -1315,6 +1422,12 @@ pub(crate) struct ExtFile {
     os: OsFile,
     /// Each write is handed to the device as it lands (`hint_writes`).
     hint: AtomicBool,
+    /// The last of a test's marks of a failed sync of the data file
+    /// (`One::marks`) this handle's description has heard of: those
+    /// standing at its open, which a description opened after an error is
+    /// never told of, and each it has been told since. Shared with the
+    /// handles cloned of this one, as the description is.
+    heard: Arc<AtomicU64>,
 }
 
 impl Drop for ExtFile {
@@ -1366,12 +1479,14 @@ impl ExtFile {
         if write {
             u.ext.writers.fetch_add(1, Ordering::AcqRel);
         }
+        let heard = Arc::new(AtomicU64::new(u.one.marks.load(Ordering::Acquire)));
         Ok(ExtFile {
             u,
             write,
             pos: Arc::new(AtomicU64::new(0)),
             os,
             hint: AtomicBool::new(false),
+            heard,
         })
     }
 
@@ -1437,6 +1552,7 @@ impl ExtFile {
             pos: self.pos.clone(),
             os,
             hint: AtomicBool::new(self.hint.load(Ordering::Relaxed)),
+            heard: self.heard.clone(),
         })
     }
 
@@ -1444,6 +1560,39 @@ impl ExtFile {
     /// own (`vault::File::reopen`).
     pub(crate) fn reopen(&self) -> Result<ExtFile> {
         ExtFile::over(self.u.again(), false)
+    }
+
+    /// The data file's metadata, through this handle's description: the
+    /// inode every file of the table is a part of, which a test's mark of
+    /// a failed sync is kept by (`vault::mark_failed`).
+    pub(crate) fn data_metadata(&self) -> Result<std::fs::Metadata> {
+        self.os.metadata()
+    }
+
+    /// A test's: a sync of the data file through this handle's
+    /// description failed in a real one's place (`vault::mark_failed`):
+    /// the mark left for every other description, and this one told.
+    #[cold]
+    pub(crate) fn mark_failed(&self) {
+        let m = self.u.one.marks.fetch_add(1, Ordering::AcqRel) + 1;
+        self.heard.fetch_max(m, Ordering::AcqRel);
+    }
+
+    /// The marks made since this description last heard, told once:
+    /// the sync answers the failure a real error recorded on the data file
+    /// would have answered it.
+    #[cold]
+    #[inline(never)]
+    fn hear(&self, marks: u64) -> Result<()> {
+        if self.heard.fetch_max(marks, Ordering::AcqRel) < marks {
+            #[cfg(test)]
+            self.u.one.hearings.fetch_add(1, Ordering::AcqRel);
+            return Err(Error::other(
+                "injected: the data file's fdatasync failed, heard through another \
+                 description (a test's mark)",
+            ));
+        }
+        Ok(())
     }
 
     /// Room for the file to reach `end`: nothing where it has it, else
@@ -1487,6 +1636,7 @@ impl ExtFile {
             };
             return Ok(());
         }
+        one.no_room_at_all()?;
         // Half as much again, a step at the least: a file that keeps
         // growing asks a few times a doubling.
         let want = up(end.max(loc.cap + (loc.cap / 2).max(STEP)), GRAIN);
@@ -1770,10 +1920,24 @@ impl ExtFile {
         let w = self.u.ext.wrote.load(Ordering::Acquire);
         let b = self.u.one.sync_begun.fetch_add(1, Ordering::AcqRel) + 1;
         #[cfg(test)]
-        if let Some(h) = lock(&self.u.one.mid_sync).as_ref() {
-            h();
+        {
+            let h = lock(&self.u.one.mid_sync).clone();
+            if let Some(h) = h {
+                h();
+            }
+        }
+        if let Err(e) = self.u.one.failed_sync(FAIL_OWN) {
+            // Told to this description as it is made, with every mark
+            // before it.
+            let m = self.u.one.marks.load(Ordering::Acquire);
+            self.heard.fetch_max(m, Ordering::AcqRel);
+            return Err(e);
         }
         self.os.sync_data()?;
+        let marks = self.u.one.marks.load(Ordering::Acquire);
+        if marks != 0 {
+            self.hear(marks)?;
+        }
         self.u.one.sync_done.fetch_max(b, Ordering::AcqRel);
         self.u.ext.covered.fetch_max(w + 1, Ordering::AcqRel);
         self.u.one.news.fetch_add(1, Ordering::AcqRel);
@@ -2178,7 +2342,7 @@ mod tests {
         f.write_all_at(&bytes(50_000, 3), 0).unwrap();
         let names = ["pcs-1.sup".to_string()];
         let beside = f.try_clone().unwrap();
-        *lock(&one.mid_sync) = Some(Box::new(move || {
+        *lock(&one.mid_sync) = Some(Arc::new(move || {
             beside.write_all_at(&[7u8; 100], 50_000).unwrap();
         }));
         f.sync().unwrap();

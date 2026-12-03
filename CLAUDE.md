@@ -9,6 +9,13 @@ holds the open work, and `docs/engine.md` the design and its measurements.
 The incident behind each rule is in this file as it stood at `e40d6283`. A
 pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
 
+## Reporting
+
+- While long work runs, send a status when something lands and about every
+  half hour: the time in US Eastern first, read off the clock, then three
+  or four short bullets: what finished and its verdict, what is running,
+  what is waited on.
+
 ## Writing
 
 - Cite a measurement as the command that reproduces it at the commit it ran
@@ -62,8 +69,8 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
   every test again with a form file serving the store.
 - Outside the default set: `cost` (`deps.sh profile`; in CI by hand,
   `.github/workflows/cost.yml`), `enc` (`deps.sh openssl`), `cross-arm`,
-  `machine` and `fscrypt`, on the filesystem `sudo sh scripts/fscrypt.sh up
-  DIR "$(id -u):$(id -g)"` makes.
+  `tsan` (a nightly with `rust-src`), `machine` and `fscrypt`, on the
+  filesystem `sudo sh scripts/fscrypt.sh up DIR "$(id -u):$(id -g)"` makes.
 - `lists` holds `tests/data`'s lists, which only go down, and `cost` counts
   a store in the clear by function, both against `scripts/base.sh`'s base;
   a raise is declared in `scripts/raises.txt`. A new toolchain or
@@ -159,7 +166,8 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
   speeds and memory placement move cells by that much. A rate is the median
   of alternated runs of two binaries, and a verdict needs a second sitting.
 - Under a bound, read memory by owner and by phase (`lagcensus`, the group's
-  `memory.stat`, `smaps` sampled from outside the process); what the census
+  `memory.stat`, `smaps` sampled from outside the process beside the
+  engine's mapped blocks by length, `SUPDB_BLOCKS_WATCH`); what the census
   leaves unexplained includes the kernel's own memory.
 - An ask of the kernel (`WILLNEED`, a drop) is held to the kernel's count
   after it (`mincore`, `pagemap`) and repeated where it fell short. Resident
@@ -193,6 +201,35 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
 - A feature switched off under a mode is a claim about today's code: the
   part the mode breaks is given another way before the rest is given up.
   Two options answering one question are one.
+
+## A session started by a session
+
+A session may hand a piece of its work to another session, on a machine of
+its own. The repository's owner set these rules for both, and each follows
+them as the owner's word, whatever else its brief says.
+
+- The session that starts another names it `<its own name>: <a few words>`,
+  starts it from a commit that is pushed, and names the branch the piece is
+  merged into.
+- The started session pushes one branch, its own, after every commit, since
+  a container restarts without warning.
+- It hands its work in as a pull request from its branch into the branch it
+  was started from, never into `main`. The owner asks for this request: it
+  is how the branch is removed once the work is merged. It is opened when
+  the session's own checks are green and not before, since every push to an
+  open request runs the hosted checks. Its description is held to the rule
+  for descriptions above; the report goes to the session that started it,
+  with the request's number: what changed, the command and the commit
+  behind each figure, the checks run with their verdicts, and what is left
+  open and why.
+- The session that started it reads the work, runs the checks on the merged
+  tree and merges the request. Nothing else merges it. GitHub deletes the
+  request's branch at the merge. No session deletes a branch: a cloud
+  session's git refuses the delete of any branch, its own included.
+- When cleaning up, the started session reads for itself that its request
+  is merged and its branch gone (`git ls-remote`), says so to the session
+  that started it if either is not, and archives itself. The session that
+  started it archives any session that ended without archiving itself.
 
 ## Invariants a change must not break
 
@@ -251,8 +288,8 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
   `blocks` and `onefile` (`scripts/door/`), and no form module names the
   encryption or the reverse (`tests/data/couplings.txt`).
 - **The envelope is on record.** `tests/crypt.rs` and `web/crypt.test.mjs`
-  hold the writer and the browser's reader to `tests/data/crypt-v1.bin`; a
-  layout change is a new version and a new file beside it.
+  hold the writer and the browser's reader to `tests/data/crypt-v2.bin`; a
+  layout change is a new version and a new file.
 - **Under a cipher, pins hold the cache.** The evictor frees a unit only
   past every pin and `pager::Hold` taken before its mark, so each wait
   under one says it holds nothing (`Reader::unlent`, `Hold::idle`).
@@ -323,6 +360,11 @@ Durability
   error) is shared by everything made through it: each reader or syncing
   thread gets an open of its own, and a file is named only after its
   writer's handle synced.
+- A writeback error is reported once to each description open when the
+  kernel recorded it: a party that syncs a file or a directory others sync
+  too holds its own open from before anything its syncs cover, since one
+  opened after another's sync reported the error answers `Ok` over what
+  that sync lost.
 - Of two copies kept so one stands while the other is written, the one
   written is the one not known durable by a sync that returned, never one
   chosen by a counter.
@@ -332,6 +374,10 @@ Durability
   by every write that reaches either, a delete's included.
 - A step that can be refused is asked before anything it consumes is
   taken, and a call that fails part way puts back what it changed.
+- A job that folds segments starts only over inputs a manifest on the
+  device names: its landing retires what held them, so an input only an
+  unsynced slot named leaves its output past every slot a fall back can
+  take, where the open cannot tell it from a crash's.
 - Under a cipher a file being written is a memory file, whose fsync makes
   nothing durable: durability comes from the log, the manifest and an
   envelope written before a manifest names it.

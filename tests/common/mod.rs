@@ -58,7 +58,6 @@ pub fn with_stride(mut o: supdb::Options) -> supdb::Options {
 /// and nothing it says, so a field a test sets is the test's.
 pub fn options() -> supdb::Options {
     let o = supdb::Options {
-        jobs_mapped: !jobs_heap_switch(),
         one_file: one_file_switch(),
         ..supdb::Options::default()
     };
@@ -92,16 +91,6 @@ pub fn files(o: supdb::Options) -> supdb::Options {
         one_file: false,
         ..o
     }
-}
-
-/// Whether the tests' stores take their jobs' large arrays from the
-/// allocator (`Options::jobs_mapped` off): `SUPDB_TEST_JOBSHEAP=1`, read
-/// once. The option is on in the engine, so a run of the tests under the
-/// switch is the one run that takes every seal, merge and close of theirs
-/// through the allocator's buffers, the shape before and the arm's.
-pub fn jobs_heap_switch() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SUPDB_TEST_JOBSHEAP").is_ok_and(|v| v == "1"))
 }
 
 /// A segment file without the part of it that is a function of when it was
@@ -593,4 +582,220 @@ impl Drop for Watchdog {
             let _ = w.join();
         }
     }
+}
+
+/// A log file's bytes read back as its stream, with the place in the file of
+/// each byte of it: a paged log (the kind byte's `0x10`) holds a 16-byte
+/// header at the start of every 4096-byte page, in page 0 past the file's
+/// own header, and its frames or sealed records are laid around them; an
+/// unpaged log is its stream as it stands. The stream begins with the
+/// file's own header, as the walk reads it, so that a test that parses a
+/// log's records parses them at the offsets an unpaged log has.
+pub fn log_stream(file: &[u8]) -> (Vec<u8>, Vec<usize>) {
+    const PAGE: usize = 4096;
+    const PAGE_HEAD: usize = 16;
+    let paged = file.len() >= 8 && file[7] & 0x10 != 0;
+    if !paged {
+        return (file.to_vec(), (0..file.len()).collect());
+    }
+    let head = if file.starts_with(b"SUPDBWE") { 76 } else { 8 };
+    let mut out = file[..head.min(file.len())].to_vec();
+    let mut at: Vec<usize> = (0..out.len()).collect();
+    let mut f = head + PAGE_HEAD;
+    while f < file.len() {
+        let e = ((f / PAGE + 1) * PAGE).min(file.len());
+        out.extend_from_slice(&file[f..e]);
+        at.extend(f..e);
+        f = e + PAGE_HEAD;
+    }
+    (out, at)
+}
+
+/// A log file whose stream (`log_stream`) is `stream`, laid back into the
+/// pages of `file` -- the file `log_stream` read, of which `stream` is a
+/// changed copy of the same length: each byte of the stream at its place,
+/// every page header kept.
+pub fn log_unstream(file: &[u8], stream: &[u8]) -> Vec<u8> {
+    let (_, at) = log_stream(file);
+    assert_eq!(at.len(), stream.len(), "a stream of the file's own length");
+    let mut out = file.to_vec();
+    for (i, &f) in at.iter().enumerate() {
+        out[f] = stream[i];
+    }
+    out
+}
+
+/// The premise of a test that reads what the kernel keeps in the page
+/// cache: nothing outside it drops or reclaims the cache while it runs.
+/// A drop between a build and the residency read fails a "kept cached"
+/// check and passes a "dropped" check that then tests nothing; the cost
+/// count drops the whole cache between its runs, and a test beside it read
+/// records the builds had left cached as gone. The witness is a file of the
+/// test's own, written, synced and read whole into the cache at the
+/// fixture, so its pages are clean, as the records are: a drop or a reclaim
+/// from outside takes them, and `holds`, called beside each read of the
+/// cache, then fails the test by its premise rather than by the check. A
+/// test that does not ask by hand has the witness its scratch directory
+/// made (`witness_here`), which a failure of any check of its names.
+#[cfg(target_os = "linux")]
+pub struct Witness {
+    path: std::path::PathBuf,
+    pages: usize,
+    /// Whether the panic hook found the pages gone and said so
+    /// (`witness_here`): the hook's own test reads it.
+    pub named: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(target_os = "linux")]
+impl Witness {
+    pub fn new(name: &str) -> Witness {
+        use std::io::{Read, Write};
+        let pages = 64usize;
+        let path =
+            std::env::temp_dir().join(format!("supdb-next-witness-{name}-{}", std::process::id()));
+        let mut f = std::fs::File::create(&path).unwrap();
+        let bytes: Vec<u8> = (0..pages * 4096).map(|i| (i % 251) as u8).collect();
+        f.write_all(&bytes).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        let mut back = Vec::new();
+        std::fs::File::open(&path)
+            .unwrap()
+            .read_to_end(&mut back)
+            .unwrap();
+        assert_eq!(back, bytes);
+        let w = Witness {
+            path,
+            pages,
+            named: Default::default(),
+        };
+        w.holds("the witness read in at the fixture");
+        w
+    }
+
+    /// How many of the witness's pages the cache holds, for the panic hook:
+    /// nothing where the kernel would not say, and no panic on any path.
+    pub fn cached_quietly(&self) -> Option<usize> {
+        use std::os::unix::io::AsRawFd;
+        let f = std::fs::File::open(&self.path).ok()?;
+        let len = self.pages * 4096;
+        // SAFETY: a read-only shared mapping of the witness's own file,
+        // asked about and unmapped before this returns; nothing reads it.
+        unsafe {
+            let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            let base = libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                f.as_raw_fd(),
+                0,
+            );
+            if base == libc::MAP_FAILED {
+                return None;
+            }
+            let mut vec = vec![0u8; len.div_ceil(page)];
+            let r = libc::mincore(base, len, vec.as_mut_ptr().cast());
+            libc::munmap(base, len);
+            (r == 0).then(|| vec.iter().filter(|b| *b & 1 != 0).count() * page / 4096)
+        }
+    }
+
+    /// The premise said after a failure's own words, where the witness's
+    /// pages are not all in the cache: the panic hook's (`witness_here`).
+    fn name_where_gone(&self) {
+        let Some(n) = self.cached_quietly() else {
+            return;
+        };
+        if n < self.pages {
+            self.named.store(true, std::sync::atomic::Ordering::Relaxed);
+            eprintln!(
+                "the premise of this test's readings of the page cache, that nothing outside the \
+                 test drops the page cache while it runs, does not hold: {n} of its witness's {} \
+                 pages are cached",
+                self.pages
+            );
+        }
+    }
+
+    /// The witness's pages put out of the cache, as a drop from outside
+    /// puts them: for the hook's own test.
+    pub fn evict(&self) {
+        use std::os::unix::io::AsRawFd;
+        let f = std::fs::File::open(&self.path).unwrap();
+        // SAFETY: a hint on an open descriptor.
+        let rc = unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        assert_eq!(rc, 0, "fadvise");
+    }
+
+    /// The witness's pages all still in the page cache, by the kernel's
+    /// count: else the page cache was dropped or reclaimed from outside
+    /// since the fixture, and the test's reading of it proves nothing.
+    pub fn holds(&self, what: &str) {
+        let n = cached_pages(&self.path, 0, self.pages * 4096);
+        assert_eq!(
+            n, self.pages,
+            "{what}: the premise, that nothing outside the test drops the page cache while it runs, \
+             does not hold: {n} of the witness's {} pages are cached",
+            self.pages
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Witness {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    /// The witness of the test running on this thread (`witness_here`).
+    static TEST_WITNESS: std::cell::RefCell<Option<Witness>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The test on this thread given a witness (`Witness`) at its fixture: a
+/// new one at each call, so that each store's readings stand beside a
+/// witness made before the store was. And, once a process, the panic hook
+/// that reads it: a test that fails with its witness's pages gone says so
+/// after the failure's own words.
+///
+/// `tests/zpages.rs` calls it where a test makes its scratch directory:
+/// half its tests read what the kernel keeps in the page cache or wait for
+/// it to bring pages in, through the controller they drive where not
+/// themselves, and two asked a witness by hand. With the cache dropped after
+/// a `sync` every second through three runs of the `test` group, five more
+/// failed by a check alone: builds ahead that never came, their records
+/// gone; the wait for pages the hot-raw policy asked for, twice; a rewarm
+/// over files read back whole; a warm of a file just built. A failure's
+/// words then say what the test saw, and this line whose doing it was.
+#[cfg(target_os = "linux")]
+pub fn witness_here(name: &str) {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            before(info);
+            // A panic in a hook ends the process: a thread with no witness,
+            // or one being replaced, says nothing.
+            let _ = TEST_WITNESS.try_with(|w| {
+                if let Ok(w) = w.try_borrow() {
+                    if let Some(w) = w.as_ref() {
+                        w.name_where_gone();
+                    }
+                }
+            });
+        }));
+    });
+    let w = Witness::new(&format!("of-{name}"));
+    TEST_WITNESS.with(|t| *t.borrow_mut() = Some(w));
+}
+
+/// The witness `witness_here` made on this thread, lent: for the hook's own
+/// test.
+#[cfg(target_os = "linux")]
+pub fn with_witness_here<R>(f: impl FnOnce(&Witness) -> R) -> R {
+    TEST_WITNESS.with(|w| f(w.borrow().as_ref().expect("a witness made on this thread")))
 }

@@ -21,7 +21,7 @@ fn main() {
     let arms: Vec<String> = args
         .get(1)
         .cloned()
-        .unwrap_or("supdb,supdb-sealcopyfar".into())
+        .unwrap_or("supdb".into())
         .split(',')
         .map(String::from)
         .collect();
@@ -37,8 +37,12 @@ fn main() {
             arms.iter().rev().collect()
         };
         for arm in order {
+            // The process id at a fixed width: the store's path is in strings the
+            // engine allocates and copies, and an id one digit longer moved the
+            // allocator's count by a sixth under the cost job's count of one source
+            // (scripts/cost.sh, the probes' toggles).
             let dir = std::env::temp_dir().join(format!(
-                "supdb-lag0probe-{}-{round}-{arm}",
+                "supdb-lag0probe-{:010}-{round}-{arm}",
                 std::process::id()
             ));
             let _ = std::fs::remove_dir_all(&dir);

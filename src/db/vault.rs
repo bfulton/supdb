@@ -61,7 +61,9 @@
 //!   no other.
 //! - `x-<token>`: a segment, as an envelope under a key drawn for that
 //!   file; `x-<token>.o`, its ordered index, and `x-<token>.z`, its
-//!   compact form where it has one (`zfile`), under the same key. The
+//!   compact form where it has one (`zfile`), under the same key, each
+//!   envelope bound to its kind and its token (`crypt::encrypt_for`), so
+//!   that none opens in another's place. The
 //!   names say nothing: a segment's own name carries its fences, sixteen
 //!   bytes of two keys, and lives in the manifest. No manifest names the
 //!   two beside a segment: each is a function of its segment, checked
@@ -69,7 +71,8 @@
 //! - `manifest`, `manifest.alt`: the slots, each sealed under the store's
 //!   key, naming each live segment with its token and its wrapped key.
 //! - `wal-<id>`: the log, each commit a record sealed under a key drawn for
-//!   that file and wrapped in its header.
+//!   that file and wrapped in its header, bound to the file's id and to the
+//!   kind its header says (what a gap at the file's start means).
 //! - `spare-<id>`: a log file retired and kept to be written again in
 //!   place (`Options::recycle_wal`): its last life's records, or zeroes,
 //!   under a key its next life does not have.
@@ -99,6 +102,16 @@
 //! random bytes, and under the store's key a count behind eight random
 //! bytes drawn at each open.
 //!
+//! The store's key does not change for the store's life (`rewrap` changes
+//! the caller's key, not this one), so the eight bytes it draws at each
+//! open meet the birthday bound over every open the store will have: a
+//! chance of two to the minus thirty-two that two opens share them at some
+//! ninety thousand opens, and so on up. A child of a `fork` draws its own
+//! before it seals anything. A copy of the process it cannot see -- a
+//! virtual machine's snapshot resumed twice, a process restored from a
+//! checkpoint -- goes on from the same count as the original, and the two
+//! seal under the same nonces: a store is not to be run from such a copy.
+//!
 //! # What an attacker who can write the directory can and cannot do
 //!
 //! Any byte changed in a segment, an index, a form file, a manifest or a
@@ -114,9 +127,21 @@
 //! passed over for the other slot, as a torn one is, and the store opens
 //! as the state that slot names or is refused where the log no longer
 //! reaches back to it. A log record that fails is where the log ends, as
-//! a torn tail is. So what a changed byte can do is what a crash can do,
-//! or make the store refuse to be read, and no more: the store answers as
-//! a state it once acknowledged, or does not answer.
+//! a torn tail is. A log file's header that does not open as what it says
+//! is refused; one the store wrote for another file reads as a log with
+//! nothing in it, as the last life's header a crash at a rotation leaves.
+//! So what a changed byte can do is what a crash can do or the log cut at
+//! a record's end, or make the store refuse to be read, and no more: the
+//! store answers as a state it once acknowledged, or does not answer. A
+//! file put under another's name fails its first tag, whatever its kind.
+//!
+//! A whole file put back is another matter. A log file put back from a
+//! history the store left behind after a cut, where a later log file holds
+//! records at the sequences it holds past the slot, is refused: no log the
+//! store writes holds a sequence twice (`Wal::overlap`). Where nothing
+//! after it overlaps it, the newest file for one, it is not told apart: its
+//! records are this store's, under this file's key, and the store can open
+//! as a mix of the two histories (`ROADMAP.md`).
 //!
 //! What is not refused is the store taken back to an earlier state of
 //! itself on purpose: an old copy of the whole directory, or the log cut at
@@ -126,8 +151,13 @@
 //! key.
 //!
 //! The plaintext the cache holds is in memory, and memory can be written
-//! to swap and to a core file; a host where that matters encrypts its swap
-//! and keeps its core files where it keeps its keys.
+//! to swap. The cache's views of its files are asked to be kept out of a
+//! core file (`MADV_DONTDUMP`, on Linux, best effort). Not covered: a
+//! stream's buffers, a writer's mapping of the file it is writing, the
+//! log's plaintext as an open replays it, what a reader copies out, the
+//! memtables, a remembered chunk's buffer that grew and was moved, and the
+//! keys' schedules in the caller's ciphers. A host where that matters
+//! encrypts its swap and keeps its core files where it keeps its keys.
 //!
 //! # A file beside a segment, written again
 //!
@@ -149,8 +179,8 @@
 //! file like any other being written, so its commits go to the log as
 //! well, sealed as any commit's are, and the file gets its envelope once
 //! the run closes. A file a writer has mapped for itself
-//! ([`open_mapped`]) is held in memory for as long as the mapping stands
-//! ([`Mapped`]): its envelope is written where the file is finished, and
+//! (`open_mapped`) is held in memory for as long as the mapping stands
+//! (`Mapped`): its envelope is written where the file is finished, and
 //! the cache takes the file over, to give its pages back, only once the
 //! last such mapping has gone.
 
@@ -158,7 +188,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use crate::bytes::MmapBytes;
-use crate::crypt::{self, Aead, EncryptOptions, NONCE, TAG};
+use crate::crypt::{self, random, Aead, EncryptOptions, NONCE, TAG};
 use std::collections::HashMap;
 use std::fs::{File as OsFile, OpenOptions};
 use std::io::{Error, ErrorKind, Read, Result, Write};
@@ -209,8 +239,6 @@ pub struct StoreCipher {
     data: Arc<Maker>,
     key_id: u64,
     cache: Option<u64>,
-    apart: bool,
-    half: bool,
     beside: bool,
     drops_keep: bool,
     room: Option<Arc<RoomFn>>,
@@ -235,8 +263,6 @@ impl StoreCipher {
             data: Arc::new(move |k| Box::new(data(k)) as Box<DynAead>),
             key_id: 0,
             cache: None,
-            apart: false,
-            half: false,
             beside: false,
             drops_keep: false,
             room: None,
@@ -281,16 +307,6 @@ impl StoreCipher {
         self.cache
     }
 
-    /// The cache as it was before it followed the room: half of what the
-    /// process may use as its store opens, read once, the other half left
-    /// to the kernel's cache of the store's files. The shape the room is
-    /// priced against; nothing where `cache_bytes` is set.
-    #[doc(hidden)]
-    pub fn cache_half_at_open(mut self, half: bool) -> StoreCipher {
-        self.half = half;
-        self
-    }
-
     /// A room in the platform's place, for a test: what the store's
     /// plaintext may hold, given what it holds, asked as the platform is
     /// asked. Nothing where `cache_bytes` is set.
@@ -300,19 +316,6 @@ impl StoreCipher {
         room: impl Fn(u64) -> Option<u64> + Send + Sync + 'static,
     ) -> StoreCipher {
         self.room = Some(Arc::new(room));
-        self
-    }
-
-    /// Whether a read that wants several chunks of a file at once leaves
-    /// each chunk's ciphertext to be read from the device as that chunk is
-    /// decrypted. As shipped, off: where two or more of the chunks are not
-    /// in the cache, the store asks the kernel for the ciphertext of all
-    /// of them before it decrypts the first, so chunks that lie side by
-    /// side on the device come in one read (`CipherCounts`' cache counts
-    /// them, `together`). On is the shape that is priced against.
-    #[doc(hidden)]
-    pub fn chunks_apart(mut self, apart: bool) -> StoreCipher {
-        self.apart = apart;
         self
     }
 
@@ -337,17 +340,11 @@ impl StoreCipher {
     /// kernel's cache of the envelope alone. As shipped, off: the units
     /// wholly inside the range are given back at the evictor's next turn,
     /// whatever the budget, as a plain store's drop gives back its pages.
-    /// On is the shape that is priced against.
+    /// On is a test's control (`tests/zpages.rs`).
     #[doc(hidden)]
     pub fn drops_keep_plaintext(mut self, keep: bool) -> StoreCipher {
         self.drops_keep = keep;
         self
-    }
-
-    /// Whether `drops_keep_plaintext` is set: a test's look at an arm.
-    #[doc(hidden)]
-    pub fn drops_keep_plaintext_set(&self) -> bool {
-        self.drops_keep
     }
 
     /// Whether `merges_beside_cache` is set: a test's look at an arm.
@@ -371,20 +368,29 @@ impl std::fmt::Debug for StoreCipher {
     }
 }
 
-/// A key the store drew, zeroed where it is dropped.
-struct Key([u8; KEY]);
+/// A key the store drew, zeroed where it is dropped. In a box of its own,
+/// so that a move of the key, or of whatever holds it, moves a pointer and
+/// leaves no copy of the key behind: the one place it lies is the place
+/// the drop zeroes. What the caller's cipher makes of it (a key schedule)
+/// is the cipher's to wipe.
+struct Key(Box<[u8; KEY]>);
 
 impl Key {
+    /// A key of zeroes, to be filled where it lies.
+    fn zeroed() -> Key {
+        Key(Box::new([0u8; KEY]))
+    }
+
     fn draw() -> Result<Key> {
-        let mut k = Key([0u8; KEY]);
-        random(&mut k.0)?;
+        let mut k = Key::zeroed();
+        random(&mut k.0[..])?;
         Ok(k)
     }
 }
 
 impl Drop for Key {
     fn drop(&mut self) {
-        for b in &mut self.0 {
+        for b in self.0.iter_mut() {
             // SAFETY: a write through a live reference; volatile so that it
             // is not taken for a dead store.
             unsafe { std::ptr::write_volatile(b, 0) };
@@ -396,47 +402,75 @@ fn refused(msg: &str) -> Error {
     Error::new(ErrorKind::InvalidData, msg)
 }
 
-/// Bytes from the operating system's generator.
-fn random(buf: &mut [u8]) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        let mut at = 0;
-        while at < buf.len() {
-            // SAFETY: the pointer and length are of the slice's unfilled
-            // part.
-            let n = unsafe { libc::getrandom(buf[at..].as_mut_ptr().cast(), buf.len() - at, 0) };
-            if n < 0 {
-                let e = Error::last_os_error();
-                if e.kind() == ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(e);
-            }
-            at += n as usize;
-        }
-        Ok(())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        OsFile::open("/dev/urandom")?.read_exact(buf)
-    }
-}
-
 /// Nonces under one key: eight random bytes and a count behind them, the
-/// eight drawn again when the count is spent.
+/// eight drawn again when the count is spent, and in a child of a `fork`.
+///
+/// The prefix is drawn where the key is first used by this open (the
+/// store's key at each open, a log file's key at each begin and resume),
+/// so two draws under one key collide by the birthday bound over the
+/// draws: one in two to the thirty-two at some ninety thousand opens of
+/// one store, whose key does not change for its life. A process copied
+/// whole copies the prefix and the count with it. A `fork` is seen, by a
+/// count each child raises (`forks`), and the child draws a prefix of its
+/// own before its first nonce. A copy the process cannot see -- a virtual
+/// machine's snapshot resumed twice, a process restored from a checkpoint
+/// -- is not: both copies go on from the same count, and a nonce each
+/// seals under is the other's. A store is not to be run from such a copy.
 struct Nonces {
     prefix: [u8; 8],
     next: u32,
+    /// The forks this process's line had seen when the prefix was drawn.
+    forks: u64,
+}
+
+/// How many times a process of this line has been the child of a `fork`,
+/// raised in each child before `fork` returns there (`pthread_atfork`).
+static FORKS: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn forked() {
+    FORKS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// `FORKS`, with the count's raise asked for in every child from now on;
+/// an error where the platform would not register the handler, since
+/// nonces drawn then are a child's for the taking.
+///
+/// A child the C library makes runs the handler (`fork`, the Python
+/// `multiprocessing` default). One made by the `clone` system call
+/// directly, past the library, does not, and goes on from its parent's
+/// count, as a copy of the process the process cannot see does.
+fn forks() -> Result<u64> {
+    static ASKED: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    // SAFETY: a handler that only adds to an atomic, which is what a child
+    // of a fork may do before it execs.
+    let asked = *ASKED.get_or_init(|| unsafe { libc::pthread_atfork(None, None, Some(forked)) });
+    if asked != 0 {
+        return Err(Error::other(format!(
+            "a store under a cipher could not watch for a fork (pthread_atfork: {asked})"
+        )));
+    }
+    Ok(FORKS.load(Ordering::Relaxed))
 }
 
 impl Nonces {
     fn new() -> Result<Nonces> {
+        let forks = forks()?;
         let mut prefix = [0u8; 8];
         random(&mut prefix)?;
-        Ok(Nonces { prefix, next: 0 })
+        Ok(Nonces {
+            prefix,
+            next: 0,
+            forks,
+        })
     }
 
     fn take(&mut self) -> Result<[u8; NONCE]> {
+        let forks = FORKS.load(Ordering::Relaxed);
+        if forks != self.forks {
+            random(&mut self.prefix)?;
+            self.next = 0;
+            self.forks = forks;
+        }
         let mut n = [0u8; NONCE];
         n[..8].copy_from_slice(&self.prefix);
         n[8..].copy_from_slice(&self.next.to_le_bytes());
@@ -461,19 +495,31 @@ fn seal(aead: &DynAead, nonce: [u8; NONCE], aad: &[u8], plain: &[u8]) -> Vec<u8>
     out
 }
 
-/// What `seal` sealed, or nothing where the tag does not hold.
-fn unseal(aead: &DynAead, aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
+/// What `seal` sealed, or nothing where the tag does not hold: zeroed
+/// where it is dropped, since what is sealed is keys, and a manifest that
+/// names the store's files by their fences.
+fn unseal(aead: &DynAead, aad: &[u8], sealed: &[u8]) -> Option<crypt::Wiped> {
     let body = sealed.len().checked_sub(NONCE + TAG)?;
     let nonce: [u8; NONCE] = sealed[..NONCE].try_into().unwrap();
     let tag: [u8; TAG] = sealed[NONCE + body..].try_into().unwrap();
-    let mut plain = sealed[NONCE..NONCE + body].to_vec();
-    if aead.decrypt(&nonce, aad, &mut plain, &tag) {
-        Some(plain)
-    } else {
-        // Whatever the cipher left there is nobody's to see.
-        plain.fill(0);
-        None
+    // Whatever the cipher leaves there on a failure is nobody's to see,
+    // and goes zeroed with it.
+    let mut plain = crypt::Wiped(sealed[NONCE..NONCE + body].to_vec());
+    aead.decrypt(&nonce, aad, &mut plain.0, &tag)
+        .then_some(plain)
+}
+
+/// The key `seal` sealed, or nothing where the tag does not hold or what
+/// it held is not a key: copied straight into a `Key`, and the unsealed
+/// bytes zeroed.
+fn unseal_key(aead: &DynAead, aad: &[u8], sealed: &[u8]) -> Option<Key> {
+    let plain = unseal(aead, aad, sealed)?;
+    if plain.0.len() != KEY {
+        return None;
     }
+    let mut key = Key::zeroed();
+    key.0.copy_from_slice(&plain.0);
+    Some(key)
 }
 
 // ---------------------------------------------------------------- marker --
@@ -482,7 +528,13 @@ fn unseal(aead: &DynAead, aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
 /// a regular file, so nothing can be made under it.
 pub(crate) const MARKER: &str = "supdb.cipher";
 const MARKER_MAGIC: &[u8; 8] = b"supdbCS\0";
-const MARKER_VERSION: u32 = 1;
+/// The layout of the store's sealed files, which the marker names: 2 binds
+/// each envelope to its kind and token (`Disk::context`, `crypt` version
+/// 2) and each log file's key to its kind (`log_aad`). A store of version 1
+/// is refused by this build, and a build of version 1 refuses this one, by
+/// the version: read by the other's rules, its logs would read as empty
+/// and its files as damage.
+const MARKER_VERSION: u32 = 2;
 /// `magic 8 | version u32 | zero u32 | key_id u64 | store id 16`, and then
 /// the store's key wrapped under the caller's cipher with those bytes as
 /// its associated data.
@@ -505,9 +557,17 @@ fn marker_key_id(bytes: &[u8]) -> Result<u64> {
         return Err(refused("not the marker of a store under a cipher"));
     }
     let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-    if version != MARKER_VERSION || bytes[12..16] != [0u8; 4] {
+    if version != MARKER_VERSION {
+        return Err(refused(&format!(
+            "the marker of a store under a cipher is of version {version}, and this build \
+             reads version {MARKER_VERSION} alone: the layout of a store under a cipher is \
+             experimental, and moves without a reader of the old"
+        )));
+    }
+    if bytes[12..16] != [0u8; 4] {
         return Err(refused(
-            "the marker of a store under a cipher is of a version this build does not read",
+            "the marker of a store under a cipher has something other than zeroes in its \
+             reserved word: changed, or of a layout to come",
         ));
     }
     Ok(u64::from_le_bytes(bytes[16..24].try_into().unwrap()))
@@ -528,25 +588,33 @@ pub fn key_id(dir: &Path) -> Result<Option<u64>> {
 /// The store's own key is unwrapped under `from` and wrapped again under
 /// `to`, the marker is written again whole with `to`'s name for its key,
 /// and nothing else in the directory is touched: the files are under keys
-/// of their own, wrapped under the store's, which does not change. So the
-/// caller's key is rotated in the time it takes to write a hundred bytes,
-/// and from then on `from` opens nothing. It re-encrypts nothing: whoever
-/// held `from` and a copy of the directory holds that copy still.
+/// of their own, wrapped under the store's, which does not change. From
+/// then on the store opens under `to`, and the marker in the directory
+/// does not open under `from`.
+///
+/// It is not a revocation of `from`. The store's key stays what it was, and
+/// it wraps the key of every file, those written after the rewrap as well
+/// as before. So whoever holds `from` and any earlier copy of the marker
+/// -- a backup, a snapshot of the directory, the blocks the old marker or
+/// its temporary name freed -- unwraps the store's key, and with it reads
+/// the store as it is and as it will be. Until a rotation of the store's
+/// own key exists (`ROADMAP.md`), a store whose old key may be known is
+/// written again, key by key, into a store made under the new one.
 ///
 /// A store open under `from`, here or elsewhere, goes on as it was -- it
 /// holds its own key already -- and opens under `to` the next time.
 pub fn rewrap(dir: &Path, from: &StoreCipher, to: &StoreCipher) -> Result<()> {
     let bytes = std::fs::read(dir.join(MARKER))?;
     marker_key_id(&bytes)?;
-    let key = unseal(&*from.master, &bytes[..MARKER_HEAD], &bytes[MARKER_HEAD..])
-        .and_then(|k| Some(Key(k.as_slice().try_into().ok()?)))
-        .ok_or_else(|| {
+    let key = unseal_key(&*from.master, &bytes[..MARKER_HEAD], &bytes[MARKER_HEAD..]).ok_or_else(
+        || {
             Error::new(
                 ErrorKind::PermissionDenied,
                 "the cipher given does not open the store: the key is wrong, or the marker was \
                  changed",
             )
-        })?;
+        },
+    )?;
     let store_id: [u8; 16] = bytes[24..MARKER_HEAD].try_into().unwrap();
     write_marker(dir, to, &store_id, &key)
 }
@@ -558,7 +626,7 @@ fn write_marker(dir: &Path, cipher: &StoreCipher, store_id: &[u8; 16], key: &Key
     let mut nonce = [0u8; NONCE];
     random(&mut nonce)?;
     let mut bytes = head.to_vec();
-    bytes.extend_from_slice(&seal(&*cipher.master, nonce, &head, &key.0));
+    bytes.extend_from_slice(&seal(&*cipher.master, nonce, &head, &key.0[..]));
     let tmp = dir.join(format!("{MARKER}.tmp"));
     {
         let mut f = OsFile::create(&tmp)?;
@@ -585,16 +653,26 @@ pub(crate) fn refuse_marked(dir: &Path) -> Result<()> {
 
 /// What an envelope holds: a segment, or one of the two files derived from
 /// a segment and kept beside it under its token and its key.
+///
+/// The discriminants are the kinds' bytes in an envelope's context, and
+/// part of the layout (`MARKER_VERSION`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 enum Kind {
-    Seg,
+    Seg = 0,
     /// The segment's ordered index, `x-<token>.o`.
-    Ord,
+    Ord = 1,
     /// The segment's compact form (`zfile`), `x-<token>.z`.
-    Form,
+    Form = 2,
 }
 
 impl Kind {
+    /// The kind's byte in an envelope's context (`Disk::context`): its
+    /// discriminant, which is the layout's.
+    fn byte(self) -> u8 {
+        self as u8
+    }
+
     fn suffix(self) -> &'static str {
         match self {
             Kind::Seg => "",
@@ -621,6 +699,22 @@ impl Disk {
     fn same(&self, other: &Disk) -> bool {
         self.token == other.token && self.kind == other.kind
     }
+
+    /// What the envelope is bound to beside its own bytes
+    /// (`crypt::encrypt_for`): which file of the store it is, its kind and
+    /// its token. A segment, its ordered index and its form file are under
+    /// one key, and this is what keeps one from opening as another, or as
+    /// a file of another segment's.
+    fn context(&self) -> [u8; 17] {
+        envelope_context(&self.token, self.kind)
+    }
+}
+
+fn envelope_context(token: &Token, kind: Kind) -> [u8; 17] {
+    let mut c = [0u8; 17];
+    c[0] = kind.byte();
+    c[1..].copy_from_slice(token);
+    c
 }
 
 fn disk_name(token: &Token, kind: Kind) -> String {
@@ -707,6 +801,10 @@ pub(crate) struct Counts {
     /// or merge having written it where it finished the file.
     pub(crate) late: AtomicU64,
     pub(crate) expected: AtomicU64,
+    /// Form files whose segment no longer stood under the name their
+    /// build was handed when the build came to write their envelope: the
+    /// segment promoted and renamed under the build (`persist_form`).
+    pub(crate) forms_renamed: AtomicU64,
 }
 
 /// A store under a cipher: its directory, its key, and its files.
@@ -1019,20 +1117,8 @@ fn trace_room(slack: i64) {
 }
 
 /// The least a cache that follows the platform's room is given: sixty-four
-/// mebibytes, as a cache of half the room at the open had at least.
+/// mebibytes.
 const ROOM_FLOOR: u64 = 64 << 20;
-
-/// The cache of a store whose cipher asks for the shape before the room
-/// (`StoreCipher::cache_half_at_open`): half of what `zfile::read_budget`
-/// says the process may use, the other half being the kernel's cache of
-/// the envelopes a miss is read from.
-fn default_cache() -> u64 {
-    #[cfg(target_os = "linux")]
-    if let Some(b) = super::zfile::read_budget() {
-        return (b.budget / 2).max(64 << 20);
-    }
-    1 << 30
-}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -1275,7 +1361,7 @@ fn reopen(mem: &OsFile, write: bool, append: bool) -> Result<OsFile> {
 /// for nothing): the device writes the pieces behind while the cipher
 /// works on the piece ahead, and the sync at the end finds most of the file
 /// written. A plain segment's writer does the same for the same reason
-/// (`SegmentOptions::early_writeback`); without it an envelope's sync was
+/// (`AlignedWriter`); without it an envelope's sync was
 /// the whole file's device time after the whole file's cipher time, end to
 /// end.
 struct Ahead {
@@ -1311,17 +1397,15 @@ impl Vault {
             nonces: Mutex::new(Nonces::new()?),
             persisting: Mutex::new(()),
             mapped: Mutex::new(Vec::new()),
-            follows: cipher.cache.is_none() && !cipher.half && cipher.room.is_none(),
+            follows: cipher.cache.is_none() && cipher.room.is_none(),
             pager: {
-                let pager = match (cipher.cache, cipher.half) {
-                    (Some(bytes), _) => Pager::new(bytes),
-                    (None, true) => Pager::new(default_cache()),
-                    (None, false) => Pager::following(Box::new(PlatformRoom(
+                let pager = match cipher.cache {
+                    Some(bytes) => Pager::new(bytes),
+                    None => Pager::following(Box::new(PlatformRoom(
                         cipher.room.clone(),
                         coming.clone(),
                     ))),
                 };
-                pager.keep_apart(cipher.apart);
                 pager.merge_beside(cipher.beside);
                 pager.drops_keep(cipher.drops_keep);
                 pager
@@ -1373,16 +1457,17 @@ impl Vault {
         }
     }
 
-    /// The envelope under `name` as the cache reads it, under `aead`.
-    fn env_back(&self, name: &str, aead: Box<DynAead>) -> Result<Back> {
+    /// The envelope `disk` names as the cache reads it, under `aead`.
+    fn env_back(&self, disk: &Disk, aead: Box<DynAead>) -> Result<Back> {
+        let name = disk.name();
         match self.one() {
             Some(one) => {
                 let (map, room, at) = one
-                    .map_held(name)
+                    .map_held(&name)
                     .unwrap_or_else(|| Err(Error::from(ErrorKind::NotFound)))?;
-                Back::over(map, one.data_path(), at, Some(room), aead)
+                Back::over(map, one.data_path(), at, Some(room), aead, &disk.context())
             }
-            None => Back::open(&self.real.join(name), aead),
+            None => Back::open(&self.real.join(name), aead, &disk.context()),
         }
     }
 
@@ -1470,12 +1555,11 @@ impl Vault {
             Err(e) => return Err(e),
         };
         marker_key_id(&bytes)?;
-        let key = unseal(
+        let key = unseal_key(
             &*cipher.master,
             &bytes[..MARKER_HEAD],
             &bytes[MARKER_HEAD..],
         )
-        .and_then(|k| Some(Key(k.as_slice().try_into().ok()?)))
         .ok_or_else(|| {
             Error::new(
                 ErrorKind::PermissionDenied,
@@ -1501,15 +1585,14 @@ impl Vault {
 
     /// A key wrapped under the store's, bound to what it is the key of.
     fn wrap(&self, of: &[u8], key: &Key) -> Result<[u8; WRAPPED]> {
-        Ok(seal(&*self.store, self.nonce()?, of, &key.0)
+        Ok(seal(&*self.store, self.nonce()?, of, &key.0[..])
             .as_slice()
             .try_into()
             .unwrap())
     }
 
     fn unwrap(&self, of: &[u8], wrapped: &[u8]) -> Option<Key> {
-        let k = unseal(&*self.store, of, wrapped)?;
-        Some(Key(k.as_slice().try_into().ok()?))
+        unseal_key(&*self.store, of, wrapped)
     }
 
     fn file_aad(token: &Token) -> [u8; 20] {
@@ -1552,7 +1635,7 @@ impl Vault {
         let key = self
             .unwrap(&Vault::file_aad(&disk.token), &disk.wrapped)
             .ok_or_else(|| refused("a file's key does not unwrap under the store's"))?;
-        self.env_back(&disk.name(), (self.data)(&key.0))
+        Ok(self.env_back(disk, (self.data)(&key.0))?.named(disk.name()))
     }
 
     /// A view of the file beside the cache, read in order under `hold`
@@ -1571,7 +1654,11 @@ impl Vault {
                 (Some(d), _, page) => (d.clone(), page.clone()),
             }
         };
-        Ok(Some(hold.stream(self.back_of(&disk)?, cached, name)?))
+        Ok(Some(hold.stream(
+            self.back_of(&disk)?,
+            cached,
+            &label(name, Some(&disk)),
+        )?))
     }
 
     /// The file as it is read: the cache's view of it, made here if it has
@@ -1590,13 +1677,14 @@ impl Vault {
         }
         let page = match (&e.mem, &e.disk) {
             (Some(mem), disk) => {
-                let p = Paged::adopt(&self.pager, mem, mem.metadata()?.len(), name)?;
+                let len = mem.metadata()?.len();
+                let p = Paged::adopt(&self.pager, mem, len, &label(name, disk.as_ref()))?;
                 if let Some(d) = disk {
                     p.back(self.back_of(d)?)?;
                 }
                 p
             }
-            (None, Some(d)) => Paged::sparse(&self.pager, self.back_of(d)?, name)?,
+            (None, Some(d)) => Paged::sparse(&self.pager, self.back_of(d)?, &label(name, Some(d)))?,
             (None, None) => return Err(Error::from(ErrorKind::NotFound)),
         };
         let backed = page.backed();
@@ -1635,10 +1723,30 @@ impl Vault {
                 .ok_or_else(|| Error::from(ErrorKind::NotFound))?
         };
         // From the envelope's header, which says how much plaintext it
-        // holds: a length asked of a file nothing has read yet.
+        // holds: a length asked of a file nothing has read yet. No tag has
+        // been read, so the header is held to the envelope's own length
+        // first, as the open of one holds it (`crypt::checked_header`): a
+        // length answered here describes bytes that are there. Every
+        // chunk's tag covers it, and the first read refuses one changed.
         let mut head = [0u8; crypt::Header::LEN];
-        self.env_open(&disk.name())?.read_exact_at(&mut head, 0)?;
-        Ok(crypt::Header::parse(&head)?.plain_len())
+        let env = self.env_open(&disk.name())?;
+        env.read_exact_at(&mut head, 0)?;
+        let hdr = crypt::Header::parse(&head)?;
+        if env.len()? != hdr.stored_len() {
+            return Err(refused(&format!(
+                "{}: an envelope whose header describes another length than it has",
+                label(name, Some(&disk))
+            )));
+        }
+        // And to the shape the store writes, as the cache's open of it
+        // holds it (`pager::Back::over`).
+        if hdr.chunk_shift() != pager::CHUNK_SHIFT {
+            return Err(refused(&format!(
+                "{}: an envelope of another shape than a store's files are written in",
+                label(name, Some(&disk))
+            )));
+        }
+        Ok(hdr.plain_len())
     }
 
     fn remove(&self, name: &str) -> Result<()> {
@@ -1818,14 +1926,25 @@ impl Vault {
     /// envelope took half as long again: each piece waits for the device
     /// where the cached pieces go to it together.
     fn write_envelope(&self, mem: &OsFile, disk: &Disk, key: &Key, sync: bool) -> Result<u64> {
-        self.write_envelope_at(mem, &disk.name(), key, sync)
+        self.write_envelope_at(mem, &disk.name(), disk, key, sync)
     }
 
-    /// `write_envelope` under a name of the caller's choosing. One that is
-    /// not synced here rides the next sync of the store's data file where
-    /// the store is kept in one (`File::ride`), which is nothing for a file
-    /// of the directory's.
-    fn write_envelope_at(&self, mem: &OsFile, name: &str, key: &Key, sync: bool) -> Result<u64> {
+    /// `write_envelope` under a name of the caller's choosing, the envelope
+    /// still `disk`'s, bound to its kind and token. One that is not synced
+    /// here rides the next sync of the store's data file where the store is
+    /// kept in one (`File::ride`), which is nothing for a file of the
+    /// directory's.
+    fn write_envelope_at(
+        &self,
+        mem: &OsFile,
+        name: &str,
+        disk: &Disk,
+        key: &Key,
+        sync: bool,
+    ) -> Result<u64> {
+        // Nothing is made durable in a store whose read met a changed
+        // byte: the seal that would write this answers the failure.
+        self.pager.check()?;
         let aead = (self.data)(&key.0);
         let len = mem.metadata()?.len();
         // Under a key of the file's own, which has no name of the caller's.
@@ -1851,13 +1970,20 @@ impl Vault {
             at: 0,
             hint: sync,
         };
+        let ctx = disk.context();
         if len == 0 {
-            crypt::encrypt(&crate::bytes::SliceBytes(&[]), &mut out, &*aead, &opts)?;
+            crypt::encrypt_for(
+                &crate::bytes::SliceBytes(&[]),
+                &mut out,
+                &*aead,
+                &opts,
+                &ctx,
+            )?;
         } else {
             // SAFETY: a mapping of a memory file the store owns, whose
             // writer has finished with it.
             let src = MmapBytes::from_map(unsafe { memmap2::Mmap::map(mem)? });
-            crypt::encrypt(&src, &mut out, &*aead, &opts)?;
+            crypt::encrypt_for(&src, &mut out, &*aead, &opts, &ctx)?;
         }
         let out = out.file;
         if sync {
@@ -1934,7 +2060,8 @@ impl Vault {
                 Some(p)
             }
             None if keep => {
-                let p = Paged::adopt(&self.pager, mem, mem.metadata()?.len(), name)?;
+                let len = mem.metadata()?.len();
+                let p = Paged::adopt(&self.pager, mem, len, &label(name, Some(disk)))?;
                 give(&p)?;
                 Counts::add(&self.counts.adopted, 1);
                 Some(p)
@@ -1987,6 +2114,14 @@ impl Vault {
         dir_sync: bool,
     ) -> Result<Vec<FileKey>> {
         let _one = lock(&self.persisting);
+        // The directory held before the first envelope is made, for the
+        // fsync that names them: one opened at the fsync answers `Ok` over
+        // a failure another description reported first (`HeldDir`).
+        let mut held = if self.one().is_none() && dir_sync {
+            Some(hold_dir(&self.real)?)
+        } else {
+            None
+        };
         let mut out = Vec::with_capacity(pairs.len());
         let mut made = false;
         for (seg, ord) in pairs {
@@ -1994,7 +2129,10 @@ impl Vault {
                 if named {
                     return Err(Error::new(
                         ErrorKind::NotFound,
-                        format!("a manifest names {seg}, which the store does not hold"),
+                        format!(
+                            "a manifest names a file the store does not hold ({})",
+                            label(seg, None)
+                        ),
                     ));
                 }
                 continue;
@@ -2096,8 +2234,8 @@ impl Vault {
         // segment's sync -- one an open composed again -- is covered by the
         // store's next sync of the data file and listed by the manifest
         // after it (`Maint::one_look`), as a plain store's is.
-        if self.one().is_none() && made && dir_sync {
-            OsFile::open(&self.real)?.sync_all()?;
+        if let Some(mut d) = held.take().filter(|_| made) {
+            d.sync()?;
         }
         Ok(out)
     }
@@ -2177,18 +2315,20 @@ impl Vault {
     /// form's place, and the kernel's cache of its envelope is written
     /// back and dropped, as a plain store drops such a file's pages
     /// (`zfile::BuildPlan::drop_output`).
-    fn persist_form(&self, seg: &str, form: &str, sync: bool, cold: bool) -> Result<bool> {
+    fn persist_form(
+        &self,
+        seg: &str,
+        form: &str,
+        sync: bool,
+        cold: Option<&dyn Fn() -> bool>,
+    ) -> Result<(bool, Dropped)> {
         // Outside the lock a segment's persist takes: a form file is one
         // builder's, and its envelope, megabytes on a thread at idle
         // priority, is not to stand in front of a seal's.
         let (sdisk, mem) = {
             let files = lock(&self.files);
-            let Some(sdisk) = files
-                .get(seg)
-                .and_then(|e| e.disk.clone())
-                .filter(|d| d.kind == Kind::Seg)
-            else {
-                return Ok(false);
+            let Some(sdisk) = self.standing_disk(&files, seg) else {
+                return Ok((false, Dropped::default()));
             };
             match files.get(form) {
                 Some(Entry {
@@ -2196,7 +2336,7 @@ impl Vault {
                     disk: None,
                     ..
                 }) => (sdisk, mem.clone()),
-                _ => return Ok(false),
+                _ => return Ok((false, Dropped::default())),
             }
         };
         let key = self
@@ -2206,16 +2346,21 @@ impl Vault {
             kind: Kind::Form,
             ..sdisk
         };
-        let keep = !cold && self.keeps(&mem);
+        let keep = cold.is_none() && self.keeps(&mem);
         let name = zdisk.name();
         let tmp = format!("{name}{ENVELOPE_TMP}");
-        self.write_envelope_at(&mem, &tmp, &key, sync)?;
-        if cold {
+        self.write_envelope_at(&mem, &tmp, &zdisk, &key, sync)?;
+        let mut dropped = Dropped::default();
+        if let Some(skip) = cold {
             if let Ok(f) = self.env_open(&tmp) {
                 // Written back, waited for by range, which asks for no
-                // flush of the device, and the clean pages dropped.
-                let _ = f.written_back(0, 0);
-                f.drop_all();
+                // flush of the device, the clean pages dropped, and the
+                // drop held to the kernel's count after it (`drop_held`):
+                // a writeback that fails is the envelope's, and fails the
+                // persist as its write would.
+                dropped = f.drop_held(0, 0, skip).inspect_err(|_| {
+                    self.env_remove(&tmp);
+                })?;
             }
         }
         self.env_rename(&tmp, &name).inspect_err(|_| {
@@ -2236,7 +2381,35 @@ impl Vault {
             // Removed while its envelope was written: nobody's.
             self.env_remove(&name);
         }
-        Ok(held)
+        Ok((held, dropped))
+    }
+
+    /// The envelope of the segment `name` names, by that name or, where
+    /// the segment stands under another by now, by its identity: the id
+    /// and the covered sequence its name carries, which a promotion keeps
+    /// when it gives the segment new fences (`Db::apply_promotion`), and
+    /// which its ordered index's name is made of (`Db::ord_name_for`, as
+    /// `persist_one` names the index), as the form file's is. A form file's build is handed its segment's name
+    /// when it begins, and a promotion that gives an ordered run's last
+    /// partition its upper fence renames that partition: looked up by the
+    /// old name alone, a build that finished after the rename found no
+    /// segment and wrote no envelope, and its file stayed in memory whole
+    /// until the store closed, held by the cache and nothing it could give
+    /// back.
+    /// The vault counts each look that found the name gone
+    /// (`Counts::forms_renamed`).
+    fn standing_disk(&self, files: &HashMap<String, Entry>, name: &str) -> Option<Disk> {
+        let disk = |e: &Entry| e.disk.clone().filter(|d| d.kind == Kind::Seg);
+        if let Some(e) = files.get(name) {
+            return disk(e);
+        }
+        Counts::add(&self.counts.forms_renamed, 1);
+        let ident = |n: &str| crate::db::Db::ord_name_for(n);
+        let of = ident(name)?;
+        files
+            .iter()
+            .filter(|(n, _)| ident(n).as_ref() == Some(&of))
+            .find_map(|(_, e)| disk(e))
     }
 
     /// The form file beside `seg` known to the store as `form`, where the
@@ -2523,6 +2696,25 @@ impl Vault {
     /// one: a slot torn, changed, or sealed under another store's key.
     pub(crate) fn open_manifest(&self, slot: &[u8]) -> Result<(Vec<u8>, Vec<FileKey>)> {
         if slot.len() < SLOT_HEAD || &slot[..SLOT_MAGIC.len()] != SLOT_MAGIC {
+            // A sealed slot of a later layout, its version byte past this
+            // one's, is a newer release's and not a torn write: refused
+            // as one, as a plain slot's is (`manifest_parse`), so the
+            // slot beside it, the state before that release's publish,
+            // is not taken for the store.
+            let head = &SLOT_MAGIC[..SLOT_MAGIC.len() - 1];
+            if slot.len() >= SLOT_MAGIC.len()
+                && &slot[..head.len()] == head
+                && slot[head.len()] > SLOT_MAGIC[head.len()]
+            {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    format!(
+                        "sealed manifest version {} is a newer release's; this release reads up to {}",
+                        slot[head.len()],
+                        SLOT_MAGIC[head.len()]
+                    ),
+                ));
+            }
             return Err(refused("manifest magic is wrong"));
         }
         let seq = u64::from_le_bytes(slot[9..17].try_into().unwrap());
@@ -2532,6 +2724,7 @@ impl Vault {
             .ok_or_else(|| refused("manifest is truncated"))?;
         let body = unseal(&*self.store, &slot_aad(seq), sealed)
             .ok_or_else(|| refused("manifest failed its check"))?;
+        let body = &body.0;
         let short = || refused("manifest is truncated");
         let mlen = u32::from_le_bytes(body.get(..4).ok_or_else(short)?.try_into().unwrap());
         let manifest = body.get(4..4 + mlen as usize).ok_or_else(short)?;
@@ -2548,19 +2741,47 @@ impl Vault {
 
     // -- the log -------------------------------------------------------
 
-    /// The cipher of a log file begun now, and the header bytes that hold
-    /// its key: a key drawn for the file and wrapped under the store's.
-    pub(crate) fn log_begin(&self, id: u64) -> Result<(LogCipher, [u8; WRAPPED])> {
+    /// The cipher of a log file begun now as of `kind`, and the header
+    /// bytes that hold its key: a key drawn for the file and wrapped under
+    /// the store's, bound to the file's id and its kind. The cipher keeps
+    /// the key wrapped as of `chained` too, for the header to be written
+    /// whole as of that kind (`LogCipher::chained`).
+    pub(crate) fn log_begin(
+        &self,
+        id: u64,
+        kind: u8,
+        chained: u8,
+    ) -> Result<(LogCipher, [u8; WRAPPED])> {
         let key = Key::draw()?;
-        let wrapped = self.wrap(&log_aad(id), &key)?;
-        Ok((LogCipher::new((self.data)(&key.0), id)?, wrapped))
+        let wrapped = self.wrap(&log_aad(id, kind), &key)?;
+        let as_chained = self.wrap(&log_aad(id, chained), &key)?;
+        Ok((
+            LogCipher::new((self.data)(&key.0), id, as_chained, self.pager.clone())?,
+            wrapped,
+        ))
     }
 
-    /// The cipher of a log file from the wrapped key in its header, or
-    /// nothing where that is not this store's key for this file.
-    pub(crate) fn log_resume(&self, id: u64, wrapped: &[u8]) -> Option<LogCipher> {
-        let key = self.unwrap(&log_aad(id), wrapped)?;
-        LogCipher::new((self.data)(&key.0), id).ok()
+    /// The cipher of the log file `id` from the wrapped key in its header,
+    /// where it is this store's key for that file wrapped as of `kind`;
+    /// nothing where it is not. An error is the cipher's own (no nonce
+    /// prefix could be drawn), never the key's.
+    pub(crate) fn log_resume(
+        &self,
+        id: u64,
+        kind: u8,
+        chained: u8,
+        wrapped: &[u8],
+    ) -> Result<Option<LogCipher>> {
+        let Some(key) = self.unwrap(&log_aad(id, kind), wrapped) else {
+            return Ok(None);
+        };
+        let as_chained = self.wrap(&log_aad(id, chained), &key)?;
+        Ok(Some(LogCipher::new(
+            (self.data)(&key.0),
+            id,
+            as_chained,
+            self.pager.clone(),
+        )?))
     }
 }
 
@@ -2629,15 +2850,127 @@ fn slot_aad(seq: u64) -> [u8; 16] {
     a
 }
 
-fn log_aad(id: u64) -> [u8; 12] {
-    let mut a = [0u8; 12];
+/// What a log file's wrapped key is bound to: the file's id, and the kind
+/// its header says, which decides what a gap at the file's start means.
+fn log_aad(id: u64, kind: u8) -> [u8; 13] {
+    let mut a = [0u8; 13];
     a[..4].copy_from_slice(b"log\0");
-    a[4..].copy_from_slice(&id.to_le_bytes());
+    a[4..12].copy_from_slice(&id.to_le_bytes());
+    a[12] = kind;
     a
 }
 
 /// What precedes a record's ciphertext in a log: its length and its nonce.
 pub(crate) const RECORD_HEAD: usize = 4 + NONCE;
+
+/// A sealed log's stream as its records are read: a file's bytes as they
+/// stand, or a file laid in pages, each of `page` bytes and behind a header
+/// of `skip` bytes that is none of the stream's -- in the first page behind
+/// the file's own header of `head` bytes, which is the stream's -- read
+/// where it lies. An offset here is the stream's.
+///
+/// A paged log was first read as a copy of its stream, a buffer the size
+/// of the file ahead of the buffer its records are opened into, and an
+/// open paid a fresh page's fault for every page of it.
+pub(crate) struct LogStream<'a> {
+    file: &'a [u8],
+    /// `(head, page, skip)` of a paged file.
+    paged: Option<(usize, usize, usize)>,
+    len: usize,
+}
+
+impl<'a> LogStream<'a> {
+    /// The stream that is `file`.
+    pub(crate) fn whole(file: &'a [u8]) -> LogStream<'a> {
+        LogStream {
+            file,
+            paged: None,
+            len: file.len(),
+        }
+    }
+
+    /// The stream of `file`, laid in pages.
+    pub(crate) fn laid(file: &'a [u8], head: usize, page: usize, skip: usize) -> LogStream<'a> {
+        let mut len = head.min(file.len());
+        let mut f = head + skip;
+        while f < file.len() {
+            let e = ((f / page + 1) * page).min(file.len());
+            len += e - f;
+            f = e + skip;
+        }
+        LogStream {
+            file,
+            paged: Some((head, page, skip)),
+            len,
+        }
+    }
+
+    /// The stream's length.
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Where in the file the stream's byte at `s` stands.
+    fn spot(&self, s: usize) -> usize {
+        let Some((head, page, skip)) = self.paged else {
+            return s;
+        };
+        let room = page - skip;
+        if s < head {
+            s
+        } else if s < room {
+            s + skip
+        } else {
+            let past = s - room;
+            (past / room + 1) * page + skip + past % room
+        }
+    }
+
+    /// Where the stretch of stream that holds the file's offset `f` ends
+    /// in the file: at the file's own header's end, a page's, or the file's.
+    fn stretch(&self, f: usize) -> usize {
+        match self.paged {
+            None => self.file.len(),
+            Some((head, _, _)) if f < head => head.min(self.file.len()),
+            Some((_, page, _)) => ((f / page + 1) * page).min(self.file.len()),
+        }
+    }
+
+    /// The stream from `a` to `b`, which it holds, appended to `out`.
+    fn extend(&self, a: usize, b: usize, out: &mut Vec<u8>) {
+        let skip = self.paged.map_or(0, |(_, _, skip)| skip);
+        let (mut f, mut n) = (self.spot(a), b - a);
+        while n > 0 {
+            let e = self.stretch(f);
+            let take = n.min(e - f);
+            out.extend_from_slice(&self.file[f..f + take]);
+            n -= take;
+            f = e + skip;
+        }
+    }
+
+    /// `N` bytes of the stream at `s`, which it holds.
+    fn get<const N: usize>(&self, s: usize) -> [u8; N] {
+        let f = self.spot(s);
+        if f + N <= self.stretch(f) {
+            return self.file[f..f + N].try_into().unwrap();
+        }
+        let mut v = Vec::with_capacity(N);
+        self.extend(s, s + N, &mut v);
+        v.try_into().unwrap()
+    }
+
+    /// The stream whole: the file where it is the stream, and a copy of it
+    /// from between its headers where it is paged.
+    fn all(&self) -> std::borrow::Cow<'a, [u8]> {
+        if self.paged.is_none() {
+            return std::borrow::Cow::Borrowed(self.file);
+        }
+        let mut v = Vec::with_capacity(self.len);
+        self.extend(0, self.len, &mut v);
+        std::borrow::Cow::Owned(v)
+    }
+}
 
 /// A log file's cipher: the file's own key, and the nonces of the records
 /// this open of it writes -- eight bytes drawn at the open and a count, so
@@ -2646,15 +2979,38 @@ pub(crate) struct LogCipher {
     aead: Box<DynAead>,
     id: u64,
     nonces: Nonces,
+    /// The file's key wrapped as of the chained kind, which the header is
+    /// written with where a loose file is chained (`Wal::chain`).
+    chained: [u8; WRAPPED],
+    /// The store's cache, whose word on a read that failed its check the
+    /// log is held to before it seals a record (`seal_into`).
+    pager: Arc<Pager>,
 }
 
 impl LogCipher {
-    fn new(aead: Box<DynAead>, id: u64) -> Result<LogCipher> {
+    fn new(
+        aead: Box<DynAead>,
+        id: u64,
+        chained: [u8; WRAPPED],
+        pager: Arc<Pager>,
+    ) -> Result<LogCipher> {
         Ok(LogCipher {
             aead,
             id,
             nonces: Nonces::new()?,
+            chained,
+            pager,
         })
+    }
+
+    /// The id of the file the cipher is of.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The file's key wrapped as of the chained kind.
+    pub(crate) fn chained(&self) -> &[u8; WRAPPED] {
+        &self.chained
     }
 
     /// What a record's tag covers beside its bytes: the file, where in it
@@ -2668,9 +3024,21 @@ impl LogCipher {
         a
     }
 
+    /// The failure a read of the store met, if one has (`Pager::check`):
+    /// what a log that holds its commits answers before it holds one, as
+    /// `seal_into` does before it seals one.
+    pub(crate) fn refused(&self) -> Result<()> {
+        self.pager.check()
+    }
+
     /// `plain` as the record that lands at `at` in the file, into `out`:
     /// `len u32 | nonce | ciphertext | tag`.
     pub(crate) fn seal_into(&mut self, at: u64, plain: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        // A store whose read met a changed byte writes nothing more to its
+        // log: the record is refused with the read's failure, as every
+        // operation after it is (`Pager::check`), so nothing a caller gives
+        // it is acknowledged over it.
+        self.pager.check()?;
         let len = u32::try_from(plain.len())
             .map_err(|_| refused("a commit too large for one log record"))?;
         let nonce = self.nonces.take()?;
@@ -2695,38 +3063,217 @@ impl LogCipher {
     /// what a length is.
     pub(crate) fn open_records(
         &self,
-        file: &[u8],
+        file: &LogStream<'_>,
         from: usize,
         plain: &mut Vec<u8>,
-    ) -> Vec<(usize, u64)> {
-        let mut ends = Vec::new();
-        let mut p = from;
-        while file.len() - p >= RECORD_HEAD + TAG {
-            let len = u32::from_le_bytes(file[p..p + 4].try_into().unwrap());
-            let body = p + RECORD_HEAD;
-            let Some(end) = body
-                .checked_add(len as usize)
-                .and_then(|e| e.checked_add(TAG))
-                .filter(|&e| e <= file.len())
-            else {
-                break;
-            };
-            let nonce: [u8; NONCE] = file[p + 4..body].try_into().unwrap();
-            let tag: [u8; TAG] = file[end - TAG..end].try_into().unwrap();
-            let at = plain.len();
-            plain.extend_from_slice(&file[body..end - TAG]);
-            if !self
-                .aead
-                .decrypt(&nonce, &self.aad(p as u64, len), &mut plain[at..], &tag)
-            {
-                plain.truncate(at);
-                break;
-            }
-            ends.push((plain.len(), end as u64));
+    ) -> Opened {
+        let mut o = Opened {
+            ends: Vec::new(),
+            stop: from,
+            last: None,
+        };
+        self.open_on_from(file, &mut o, plain);
+        o
+    }
+
+    /// `open_records`' walk gone on from `o.stop`, `o` extended to where
+    /// it ends.
+    fn open_on_from(&self, file: &LogStream<'_>, o: &mut Opened, plain: &mut Vec<u8>) {
+        let mut p = o.stop;
+        while let Some(end) = self.open_record(file, p, plain) {
+            o.ends.push((plain.len(), end as u64));
+            o.last = Some(p);
             p = end;
         }
-        ends
+        o.stop = p;
     }
+
+    /// Past the record `o` ended at, the first record of this file's
+    /// behind it (`record_after`), and along the chain from
+    /// there those `take` passes over (`None`), to the first it answers:
+    /// where it takes it (`Some(true)`), appended to `plain`, and
+    /// `open_records`' walk gone on from its end, `o` extended to where
+    /// that ends. Whether one was taken; `o` and `plain` as they were
+    /// where none was, or none was found. The bytes between are passed
+    /// unread.
+    pub(crate) fn open_past(
+        &self,
+        file: &LogStream<'_>,
+        o: &mut Opened,
+        spend: &mut dyn FnMut(usize) -> Result<()>,
+        plain: &mut Vec<u8>,
+        mut take: impl FnMut(&[u8]) -> Option<bool>,
+    ) -> Result<bool> {
+        let at = plain.len();
+        let mut found = self.record_after(file, o, spend, plain)?;
+        while let Some(end) = found {
+            match take(&plain[at..]) {
+                Some(true) => {
+                    o.ends.push((plain.len(), end as u64));
+                    o.last = Some(end - TAG - (plain.len() - at) - RECORD_HEAD);
+                    o.stop = end;
+                    self.open_on_from(file, o, plain);
+                    return Ok(true);
+                }
+                Some(false) => break,
+                None => {
+                    plain.truncate(at);
+                    found = self.open_on(file, end, spend, plain)?;
+                }
+            }
+        }
+        plain.truncate(at);
+        Ok(false)
+    }
+
+    /// The record at `p` of a log file's bytes, decrypted and appended to
+    /// `plain`, and where it ends in the file; none, and `plain` as it was,
+    /// where it is not whole or fails its check.
+    fn open_record(&self, file: &LogStream<'_>, p: usize, plain: &mut Vec<u8>) -> Option<usize> {
+        let end = record_end(file, p)?;
+        let body = p + RECORD_HEAD;
+        let len = (end - TAG - body) as u32;
+        let nonce: [u8; NONCE] = file.get(p + 4);
+        let tag: [u8; TAG] = file.get(end - TAG);
+        let at = plain.len();
+        file.extend(body, end - TAG, plain);
+        if !self
+            .aead
+            .decrypt(&nonce, &self.aad(p as u64, len), &mut plain[at..], &tag)
+        {
+            plain.truncate(at);
+            return None;
+        }
+        Some(end)
+    }
+
+    /// The first record at `p` or past it, along the chain the lengths
+    /// from `p` name, that opens, into `plain`, and where it ends: a record
+    /// that fails its tag is passed by its length, unverified, and the one
+    /// that opens where the chain lands verifies the chain. None where a
+    /// length runs past the file.
+    fn open_on(
+        &self,
+        file: &LogStream<'_>,
+        mut p: usize,
+        spend: &mut dyn FnMut(usize) -> Result<()>,
+        plain: &mut Vec<u8>,
+    ) -> Result<Option<usize>> {
+        while let Some(e) = record_end(file, p) {
+            spend(e - p)?;
+            if self.open_record(file, p, plain).is_some() {
+                return Ok(Some(e));
+            }
+            p = e;
+        }
+        Ok(None)
+    }
+
+    /// The first record of this file's behind the one `o` ended at, into
+    /// `plain`, and where it ends: the first that opens along the chain of
+    /// lengths from the failed record (`open_on`), or, where none does, by
+    /// the nonce after its own (`by_nonce`).
+    fn record_after(
+        &self,
+        file: &LogStream<'_>,
+        o: &Opened,
+        spend: &mut dyn FnMut(usize) -> Result<()>,
+        plain: &mut Vec<u8>,
+    ) -> Result<Option<usize>> {
+        let p = o.stop;
+        if let Some(failed_end) = record_end(file, p) {
+            if let Some(e) = self.open_on(file, failed_end, spend, plain)? {
+                return Ok(Some(e));
+            }
+        }
+        self.by_nonce(file, o, spend, plain)
+    }
+
+    /// The first record past the failed one at `o.stop` that bears a nonce
+    /// of the open that wrote it, a count past its, and opens: under the
+    /// failed record's own prefix and count -- a record whose length is
+    /// what failed, the first an open wrote among them (the second review's
+    /// item 11: each open draws a prefix of its own, and the first record
+    /// after a reopen was looked past by the prefix of the open before) --
+    /// and under the last record that opened's, where the failed record's
+    /// nonce is what failed. A prefix of zeroes is a tail no record was
+    /// written to, and is not looked for. A record of a last life's under
+    /// its own prefix opens under no key of this file's.
+    fn by_nonce(
+        &self,
+        stream: &LogStream<'_>,
+        o: &Opened,
+        spend: &mut dyn FnMut(usize) -> Result<()>,
+        plain: &mut Vec<u8>,
+    ) -> Result<Option<usize>> {
+        let p = o.stop;
+        if !o.room_past(stream) {
+            return Ok(None);
+        }
+        // A search of every offset past the failed record, which the walk
+        // of a log that ends where its records do never reaches: over the
+        // stream whole, copied out where the file is paged.
+        let all = stream.all();
+        let file: &[u8] = &all;
+        let flat = LogStream::whole(file);
+        let count =
+            |q: usize| u32::from_le_bytes(file[q + 12..q + RECORD_HEAD].try_into().unwrap());
+        let mut nonces = vec![(&file[p + 4..p + 12], count(p))];
+        if let Some(last) = o.last {
+            let prefix = &file[last + 4..last + 12];
+            if prefix != nonces[0].0 {
+                nonces.push((prefix, count(last)));
+            }
+        }
+        for (prefix, after) in nonces {
+            if prefix.iter().all(|&b| b == 0) {
+                continue;
+            }
+            let mut q = p + 1;
+            while q + RECORD_HEAD + TAG <= file.len() {
+                if &file[q + 4..q + 12] == prefix && count(q) > after {
+                    if let Some(e) = record_end(&flat, q) {
+                        spend(e - q)?;
+                        if self.open_record(&flat, q, plain).is_some() {
+                            return Ok(Some(e));
+                        }
+                    }
+                }
+                q += 1;
+            }
+        }
+        Ok(None)
+    }
+}
+/// What `open_records` read of a log file: each record's ends in the
+/// plaintext and in the file, the place the first that did not open
+/// stands at, and where the last that did begins.
+pub(crate) struct Opened {
+    pub(crate) ends: Vec<(usize, u64)>,
+    stop: usize,
+    last: Option<usize>,
+}
+
+impl Opened {
+    /// Whether the stream holds room for a record where the walk stopped:
+    /// where it does not, the log ends where its records do, and nothing
+    /// stands past them to look for (`LogCipher::open_past`).
+    pub(crate) fn room_past(&self, file: &LogStream<'_>) -> bool {
+        file.len() - self.stop >= RECORD_HEAD + TAG
+    }
+}
+
+/// Where the record whose head is at `p` ends by its length, if the file
+/// holds that much.
+fn record_end(file: &LogStream<'_>, p: usize) -> Option<usize> {
+    if file.len().checked_sub(p)? < RECORD_HEAD + TAG {
+        return None;
+    }
+    let len = u32::from_le_bytes(file.get(p));
+    (p + RECORD_HEAD)
+        .checked_add(len as usize)
+        .and_then(|e| e.checked_add(TAG))
+        .filter(|&e| e <= file.len())
 }
 
 // ------------------------------------------------------------- the door --
@@ -2823,17 +3370,26 @@ impl Plain<'_> {
         std::os::unix::fs::FileExt::write_all_at(self.0, buf, at)
     }
 
-    /// `Write::write_all`.
-    #[inline]
-    pub(crate) fn write_all(&self, buf: &[u8]) -> Result<()> {
-        let mut f = self.0;
-        f.write_all(buf)
-    }
-
     /// `File::sync_data`.
     #[inline]
     pub(crate) fn sync_data(&self) -> Result<()> {
         self.0.sync_data()
+    }
+
+    /// `sync_data` of the file at `path`, whose first `covers` bytes were
+    /// written before it: recorded where the trace is on (`trace_io`,
+    /// `note_synced`) once the fdatasync has returned, and only then, so
+    /// the record is of calls made, not of a caller's word that it made
+    /// one. The length is the caller's, since a file written into room
+    /// made ahead of it (`Options::wal_ahead_bytes`) is longer than what
+    /// its writer has put in it.
+    #[inline]
+    pub(crate) fn sync_data_at(&self, path: &Path, covers: u64) -> Result<()> {
+        self.0.sync_data()?;
+        if tracing() {
+            note_synced(path, covers);
+        }
+        Ok(())
     }
 
     /// `File::start_writeback`.
@@ -2856,6 +3412,21 @@ impl Plain<'_> {
         #[cfg(not(target_os = "linux"))]
         let _ = (at, len);
     }
+}
+
+/// The asks a held drop makes at the most (`File::drop_held`): the first,
+/// and two again where the kernel's count after finds pages left.
+pub(crate) const DROP_ASKS: u32 = 3;
+
+/// What a held drop came to (`File::drop_held`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Dropped {
+    /// The drops asked, the first included.
+    pub asks: u32,
+    /// The pages of the range the page cache held after the last: nonzero
+    /// where the bound was met with the range not out, `None` where the
+    /// count could not be read.
+    pub left: Option<u64>,
 }
 
 impl File {
@@ -2952,6 +3523,19 @@ impl File {
             Kept::Os(f) => f.sync_data(),
             Kept::Ext(x) => x.sync(),
         }
+    }
+
+    /// `sync_data` of the file at `path`, recorded as `Plain::sync_data_at`
+    /// records it, covering the whole file: one nothing is written to once
+    /// it is synced so (a log file a rotation closed).
+    #[inline]
+    pub(crate) fn sync_data_at(&self, path: &Path) -> Result<()> {
+        let len = tracing().then(|| self.len().ok()).flatten();
+        self.sync_data()?;
+        if let Some(len) = len {
+            note_synced(path, len);
+        }
+        Ok(())
     }
 
     /// `File::sync_all`.
@@ -3110,10 +3694,107 @@ impl File {
         let _ = (at, len);
     }
 
+    /// `POSIX_FADV_RANDOM` over the whole file: a read through this open
+    /// takes from the device the pages it asks for and none ahead of them.
+    /// Nothing off Linux.
+    #[inline]
+    pub(crate) fn read_none_ahead(&self) {
+        #[cfg(target_os = "linux")]
+        let _ = self.advise(0, 0, libc::POSIX_FADV_RANDOM);
+    }
+
     /// `drop_range` over the whole file.
     #[inline]
     pub(crate) fn drop_all(&self) {
         self.drop_range(0, 0)
+    }
+
+    /// `[at, at + len)` written back, dropped and held to the kernel's
+    /// count after, a length of nothing reaching the file's end: the
+    /// writeback waited for and its error answered (`written_back`), the
+    /// clean pages dropped (`drop_range`), and the pages the page cache
+    /// holds of the range then read (`mincore`, `cached_pages`). A drop is
+    /// advice: it skips a page dirty, under writeback, locked by a read in
+    /// flight or mapped, and says nothing. Where the count finds pages the
+    /// three steps are made again, the writeback's wait first, which
+    /// waits out a writeback in flight, `DROP_ASKS` times in all.
+    /// `Dropped::left` is the last count, nonzero where the bound was met
+    /// with the range not out, which the caller counts; `None` where the
+    /// count could not be read, which is no count of none.
+    ///
+    /// `skip` is a test's seam (`ZInject::skip_drops`): a drop it answers
+    /// `true` for is not asked, as a drop that takes nothing leaves the
+    /// range.
+    pub(crate) fn drop_held(&self, at: u64, len: u64, skip: &dyn Fn() -> bool) -> Result<Dropped> {
+        let mut d = Dropped::default();
+        for ask in 1..=DROP_ASKS {
+            self.written_back(at, len)?;
+            if !skip() {
+                self.drop_range(at, len);
+            }
+            d.asks = ask;
+            d.left = self.cached_pages(at, len);
+            if !matches!(d.left, Some(n) if n > 0) {
+                break;
+            }
+        }
+        Ok(d)
+    }
+
+    /// The pages of `[at, at + len)` the page cache holds, a length of
+    /// nothing reaching the file's end: `mincore` over a read-only shared
+    /// mapping of the range's pages, which faults nothing in and is unmapped
+    /// before the count returns, so the kernel's answer and not the store's
+    /// record of what it asked. `None` where the count cannot be made, and
+    /// off Linux.
+    pub(crate) fn cached_pages(&self, at: u64, len: u64) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            let (fd, at, len) = self.fd_range(at, len)?;
+            let len = if len == 0 {
+                self.len().ok()?.checked_sub(at)?
+            } else {
+                len
+            };
+            if len == 0 {
+                return Some(0);
+            }
+            // SAFETY: `sysconf` reads a constant of the system.
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            let page = u64::try_from(page).ok().filter(|p| p.is_power_of_two())?;
+            let first = at & !(page - 1);
+            let span = usize::try_from((at + len).next_multiple_of(page) - first).ok()?;
+            let off = libc::off_t::try_from(first).ok()?;
+            // SAFETY: a read-only shared mapping of pages of an open file,
+            // nothing read through it, and unmapped below before the
+            // function returns.
+            let base = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    span,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    fd,
+                    off,
+                )
+            };
+            if base == libc::MAP_FAILED {
+                return None;
+            }
+            let mut vec = vec![0u8; span / page as usize];
+            // SAFETY: the mapping just made, whole, and a byte for each of
+            // its pages.
+            let rc = unsafe { libc::mincore(base, span, vec.as_mut_ptr().cast()) };
+            // SAFETY: the mapping made above, of `span` bytes, which
+            // nothing else holds.
+            unsafe { libc::munmap(base, span) };
+            (rc == 0).then(|| vec.iter().filter(|b| **b & 1 != 0).count() as u64)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (at, len);
+            None
+        }
     }
 
     /// `POSIX_FADV_WILLNEED` over `len` bytes at `at`: the reads started
@@ -3960,6 +4641,37 @@ pub(crate) fn on_device(path: impl AsRef<Path>) -> bool {
     }
 }
 
+/// The name a message of the store's gives the file `name` of the store at
+/// `dir`: in the clear its own, and under a cipher its label (`label`),
+/// since the engine's names carry keys.
+pub(crate) fn shown(dir: impl AsRef<Path>, name: &str) -> String {
+    match under(dir.as_ref()) {
+        Some(v) => label(name, lock(&v.files).get(name).and_then(|e| e.disk.as_ref())),
+        None => name.to_string(),
+    }
+}
+
+/// What the cache and the store's messages call the engine's file `name`,
+/// whose envelope is `disk` where it has one. The engine's names carry
+/// keys -- a partition's are its fences, sixteen bytes of two keys, which
+/// a store under a cipher keeps out of its directory -- and a message is
+/// written to whatever logs it. So the label is the name's first field and
+/// its extension, which say what kind of file it is (the cache's counts of
+/// what it gave back by kind, `pager::Paged`'s test of a form file),
+/// around the envelope's name in the directory, which says nothing the
+/// directory does not.
+fn label(name: &str, disk: Option<&Disk>) -> String {
+    let field = name.split('-').next().unwrap_or_default();
+    let ext = name
+        .rfind('.')
+        .filter(|&i| !name[i..].contains('-'))
+        .map_or("", |i| &name[i..]);
+    match disk {
+        Some(d) => format!("{field}-{}{ext}", d.name()),
+        None => format!("{field}-unwritten{ext}"),
+    }
+}
+
 /// Whether the store at `dir`, under a cipher, holds any segment's
 /// envelope; never for a store in the clear.
 pub(crate) fn holds_envelopes(dir: impl AsRef<Path>) -> Result<bool> {
@@ -4015,91 +4727,18 @@ pub(crate) fn names(dir: impl AsRef<Path>) -> Result<Vec<String>> {
     }
 }
 
-/// The directory's entries made durable: an fsync of the directory.
+/// The directory's entries made durable: an fsync of the directory,
+/// recorded once it has returned, where `trace_io` is on.
 pub(crate) fn sync_dir(dir: impl AsRef<Path>) -> Result<()> {
-    sync_dir_as(dir, DirSync::Other)
-}
-
-/// Which directory fsync a call to `sync_dir_as` is, for a test's hook on
-/// it (`hook_dir_sync`) and nothing else.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum DirSync {
-    /// Any but the next.
-    Other,
-    /// A rename-shape manifest publish's, after its rename
-    /// (`manifest_write`).
-    Publish,
-}
-
-/// `sync_dir`, saying which fsync it is. The test seams ride the one word
-/// the call loads anyway: none set, it is the fsync and nothing else.
-#[inline]
-pub(crate) fn sync_dir_as(dir: impl AsRef<Path>, kind: DirSync) -> Result<()> {
     let dir = dir.as_ref();
-    let seams = IO_SEAMS.load(Ordering::Relaxed);
-    if seams != 0 {
-        return sync_dir_seamed(dir, kind, seams);
-    }
     match under(dir) {
         Some(v) => OsFile::open(&v.real)?.sync_all()?,
         None => OsFile::open(dir)?.sync_all()?,
     }
-    Ok(())
-}
-
-/// `sync_dir_as` with a test's seam set: the hook on `dir`, where one is,
-/// before the fsync, which it may fail in its place; the fsync recorded
-/// once it has returned, where `trace_io` is on.
-#[cold]
-#[inline(never)]
-fn sync_dir_seamed(dir: &Path, kind: DirSync, seams: u8) -> Result<()> {
-    if seams & SEAM_HOOK != 0 {
-        let hook = {
-            let mut hooks = DIR_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
-            hooks.retain(|(_, h)| h(None).is_some());
-            if hooks.is_empty() {
-                IO_SEAMS.fetch_and(!SEAM_HOOK, Ordering::Relaxed);
-            }
-            hooks.iter().find(|(d, _)| d == dir).map(|(_, h)| h.clone())
-        };
-        if let Some(h) = hook {
-            if let Some(r) = h(Some(kind)) {
-                r?;
-            }
-        }
-    }
-    match under(dir) {
-        Some(v) => OsFile::open(&v.real)?.sync_all()?,
-        None => OsFile::open(dir)?.sync_all()?,
-    }
-    if seams & SEAM_TRACE != 0 {
+    if IO_SEAMS.load(Ordering::Relaxed) & SEAM_TRACE != 0 {
         io_trace("sync_dir", dir);
     }
     Ok(())
-}
-
-/// A test's hook on a directory's fsyncs: asked with `Some(kind)` before
-/// each fsync of the directory it is set on, whose error the call answers
-/// in the fsync's place, and with `None` to say whether it is still
-/// wanted; `None` back from either is a hook whose store has gone.
-pub(crate) type DirHook = Arc<dyn Fn(Option<DirSync>) -> Option<Result<()>> + Send + Sync>;
-
-/// The hooks set, by the directory each is on, as the engine names it.
-static DIR_HOOKS: Mutex<Vec<(PathBuf, DirHook)>> = Mutex::new(Vec::new());
-
-/// A test's: `hook` set on the fsyncs of `dir`, in place of any set there
-/// before; `None` takes it off.
-pub(crate) fn hook_dir_sync(dir: &Path, hook: Option<DirHook>) {
-    let mut hooks = DIR_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
-    hooks.retain(|(d, h)| d != dir && h(None).is_some());
-    if let Some(h) = hook {
-        hooks.push((dir.to_path_buf(), h));
-    }
-    if hooks.is_empty() {
-        IO_SEAMS.fetch_and(!SEAM_HOOK, Ordering::Relaxed);
-    } else {
-        IO_SEAMS.fetch_or(SEAM_HOOK, Ordering::Relaxed);
-    }
 }
 
 /// A file's bytes made durable: an fsync of the file, opened for it. The
@@ -4114,14 +4753,231 @@ pub(crate) fn sync_file(path: impl AsRef<Path>) -> Result<()> {
     Ok(())
 }
 
+/// A directory's fsyncs through one description of it, held by one party
+/// that makes names in the directory and syncs them -- the writer, the
+/// segment work, a merge -- from before its first name. Linux keeps a
+/// writeback error on the directory's inode and reports it once to each
+/// description that was open when it was recorded: a description opened
+/// after another party's fsync had reported it answers `Ok`, over names
+/// that failed sync was to make durable and that no fsync will write
+/// again. Measured so on this fleet's kernel, a directory of new entries
+/// on ext4 without a journal over a device that refused the writes: a
+/// held description reported `EIO` after a second one had, and one opened
+/// after answered `Ok`. So a sync of the store's directory, whoever's, is
+/// made through a description its party held before anything it is to
+/// cover, and each party hears of every failure since.
+pub(crate) struct HeldDir {
+    /// The directory as the engine names it, which `trace_io` records
+    /// under.
+    dir: PathBuf,
+    os: OsFile,
+    /// The inode, and the last of a test's marks on it this party heard
+    /// of (`mark_failed_dir`).
+    key: (u64, u64),
+    heard: u64,
+}
+
+/// `dir` held for its fsyncs (`HeldDir`), the real directory where the
+/// store is kept under a cipher.
+pub(crate) fn hold_dir(dir: impl AsRef<Path>) -> Result<HeldDir> {
+    let dir = dir.as_ref();
+    let os = match under(dir) {
+        Some(v) => OsFile::open(&v.real)?,
+        None => OsFile::open(dir)?,
+    };
+    let key = inode_key(&os.metadata()?);
+    Ok(HeldDir {
+        dir: dir.to_path_buf(),
+        os,
+        key,
+        heard: mark_at(key),
+    })
+}
+
+impl HeldDir {
+    /// The directory's entries made durable: `sync_dir`, through this
+    /// party's description.
+    #[inline]
+    pub(crate) fn sync(&mut self) -> Result<()> {
+        let seams = IO_SEAMS.load(Ordering::Relaxed);
+        if seams != 0 {
+            return self.sync_seamed(seams);
+        }
+        self.os.sync_all()
+    }
+
+    /// A test's: this party's fsync of the directory failed in a real
+    /// one's place, marked as the kernel would have recorded it
+    /// (`MARKS`) and heard by this party, which reported it.
+    #[cold]
+    pub(crate) fn failed_here(&mut self) {
+        mark_key(self.key);
+        self.heard = mark_at(self.key);
+    }
+
+    /// A second handle on this party's description, for a thread that
+    /// syncs the directory on the party's behalf and whose answer the
+    /// party waits for (`Maint`'s sync helper): one description, so a
+    /// failure is reported to whichever of the two syncs first, and the
+    /// party's wait answers it.
+    pub(crate) fn try_clone(&self) -> Result<HeldDir> {
+        Ok(HeldDir {
+            dir: self.dir.clone(),
+            os: self.os.try_clone()?,
+            key: self.key,
+            heard: self.heard,
+        })
+    }
+
+    /// `sync` with a test's seam set: the fsync recorded where `trace_io`
+    /// is on, and a failure another party's fsync was made to report since
+    /// this party last heard (`mark_failed_dir`), reported here once as the
+    /// kernel reports a recorded error to each description.
+    #[cold]
+    #[inline(never)]
+    fn sync_seamed(&mut self, seams: u8) -> Result<()> {
+        self.os.sync_all()?;
+        if seams & SEAM_TRACE != 0 {
+            io_trace("sync_dir", &self.dir);
+        }
+        heard(self.key, &mut self.heard, "directory")
+    }
+}
+
+/// A file's writeback errors heard through a description of its own, held
+/// by the party that will sync it from before anything it is to cover was
+/// written, for the reason `HeldDir` gives: a description opened after
+/// another's sync had reported an error answers `Ok` over the pages that
+/// sync failed to write, which a description held from before reports.
+/// The writer's watch on a run of ordered ingest (`Db::loose_runs`), whose
+/// file its seal syncs on another thread through the run's own writer.
+pub(crate) struct Watch {
+    f: File,
+    /// The last of a test's marks on the file this watch heard of: the
+    /// mark standing at its open, read only where a test has marked some
+    /// inode (`SEAM_MARK`), so a watch opened with none costs its open
+    /// alone and hears of every mark made after.
+    heard: u64,
+}
+
+/// A watch (`Watch`) on the file at `path`.
+#[inline(never)]
+pub(crate) fn watch(path: impl AsRef<Path>) -> Result<Watch> {
+    let f = open(path)?;
+    let heard = if IO_SEAMS.load(Ordering::Relaxed) & SEAM_MARK != 0 {
+        mark_at(file_key(&f)?)
+    } else {
+        0
+    };
+    Ok(Watch { f, heard })
+}
+
+impl Watch {
+    /// `File::sync_data`, through the watch's description.
+    #[inline]
+    pub(crate) fn sync_data(&mut self) -> Result<()> {
+        self.f.sync_data()?;
+        if IO_SEAMS.load(Ordering::Relaxed) & SEAM_MARK != 0 {
+            return heard(file_key(&self.f)?, &mut self.heard, "file");
+        }
+        Ok(())
+    }
+}
+
+/// A test's stand-in for the kernel's record of a writeback error: a sync
+/// failed in a test's place of a real one leaves on its inode what a real
+/// failure leaves, so that every `HeldDir` and `Watch` of the inode opened
+/// before it reports it once at its next sync and none opened after does.
+/// By inode, as the kernel keeps it: a run's temp name and the segment
+/// name linked to it are one file, and every file of a store kept in one
+/// file is the data file. Each mark is a number past every mark before.
+static MARKS: Mutex<Vec<((u64, u64), u64)>> = Mutex::new(Vec::new());
+static MARK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn inode_key(m: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (m.dev(), m.ino())
+}
+
+fn file_key(f: &File) -> Result<(u64, u64)> {
+    let m = match f.kept() {
+        Kept::Os(o) => o.metadata()?,
+        Kept::Ext(x) => x.data_metadata()?,
+    };
+    Ok(inode_key(&m))
+}
+
+/// The latest mark on `key`, or none.
+fn mark_at(key: (u64, u64)) -> u64 {
+    if IO_SEAMS.load(Ordering::Relaxed) & SEAM_MARK == 0 {
+        return 0;
+    }
+    let marks = MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    marks
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map_or(0, |(_, at)| *at)
+}
+
+fn mark_key(key: (u64, u64)) {
+    let at = MARK_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut marks = MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    match marks.iter_mut().find(|(k, _)| *k == key) {
+        Some(m) => m.1 = at,
+        None => marks.push((key, at)),
+    }
+    IO_SEAMS.fetch_or(SEAM_MARK, Ordering::Relaxed);
+}
+
+/// The failure of a mark on `key` this party has not heard of, once.
+fn heard(key: (u64, u64), last: &mut u64, what: &str) -> Result<()> {
+    let at = mark_at(key);
+    if at > *last {
+        *last = at;
+        return Err(Error::other(format!(
+            "a sync of this {what} failed through another description (a test's mark)"
+        )));
+    }
+    Ok(())
+}
+
+/// A test's: a sync of `f`'s file failed in a real one's place, marked as
+/// the kernel would have recorded it, and reported to `f`'s own
+/// description, which the failure was made through: by the inode
+/// (`MARKS`), and for a file of a store's data file by the data file's own
+/// count, which its files' descriptions hear (`onefile::ExtFile::mark_failed`).
+#[cold]
+pub(crate) fn mark_failed(f: &File) {
+    if let Ok(key) = file_key(f) {
+        mark_key(key);
+    }
+    if let Kept::Ext(x) = f.kept() {
+        x.mark_failed();
+    }
+}
+
+/// A test's: a sync of the directory failed in a real one's place, marked
+/// as the kernel would have recorded it (`MARKS`).
+#[cfg(all(test, target_os = "linux"))]
+#[cold]
+pub(crate) fn mark_failed_dir(dir: &Path) {
+    let real = match under(dir) {
+        Some(v) => v.real.clone(),
+        None => dir.to_path_buf(),
+    };
+    if let Ok(m) = std::fs::metadata(real) {
+        mark_key(inode_key(&m));
+    }
+}
+
 /// A test's seams, process-wide: whether directory fsyncs, the open's file
 /// fsyncs (`sync_file`, `sync_slot`) and slot opens are recorded
-/// (`SEAM_TRACE`, `trace_io`), and whether a hook is set on some
-/// directory's fsyncs (`SEAM_HOOK`, `hook_dir_sync`); read beside the
-/// syscall each makes, one load whatever is set.
+/// (`SEAM_TRACE`, `trace_io`), and whether a failed sync has been marked
+/// on some inode (`SEAM_MARK`, `MARKS`); read beside the syscall each
+/// makes, one load whatever is set.
 static IO_SEAMS: AtomicU8 = AtomicU8::new(0);
 const SEAM_TRACE: u8 = 1;
-const SEAM_HOOK: u8 = 2;
+const SEAM_MARK: u8 = 2;
 
 /// A test's: the directories `trace_io` records for, each with what was
 /// recorded for it in order -- the calls, and beside them the descriptors
@@ -4190,6 +5046,30 @@ pub(crate) fn traced_descriptors(dir: &Path) -> Vec<(&'static str, PathBuf, i32,
         .unwrap_or_default()
 }
 
+/// Whether the trace is on for any directory (`trace_io`): one load.
+#[inline]
+fn tracing() -> bool {
+    IO_SEAMS.load(Ordering::Relaxed) & SEAM_TRACE != 0
+}
+
+/// A test's: an fdatasync of the file at `path` that returned, covering
+/// `len` bytes, recorded beside the trace as `note_file` records a
+/// descriptor -- `fdatasync`, the path, no descriptor, and the length in
+/// the offset's place -- and in the trace itself.
+#[cold]
+fn note_synced(path: &Path, len: u64) {
+    let path = real(path);
+    io_trace("fdatasync", &path);
+    for r in IO_TRACE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter_mut()
+        .filter(|r| path.starts_with(&r.0))
+    {
+        r.2.push(("fdatasync", path.clone(), -1, len));
+    }
+}
+
 fn io_trace(what: &'static str, path: &Path) {
     for r in IO_TRACE
         .lock()
@@ -4243,16 +5123,6 @@ pub(crate) fn real(path: impl AsRef<Path>) -> PathBuf {
     }
 }
 
-/// A directory's own handle, for a caller that syncs it later.
-pub(crate) fn open_dir(dir: impl AsRef<Path>) -> Result<File> {
-    let dir = dir.as_ref();
-    let f = match under(dir) {
-        Some(v) => OsFile::open(&v.real),
-        None => OsFile::open(dir),
-    };
-    f.map(File::os)
-}
-
 /// The segments in `pairs`, each with its ordered index's name, made
 /// durable where their fsync is not what makes them so: for a store under
 /// a cipher, their envelopes written and synced now (`Vault::persist`),
@@ -4290,16 +5160,21 @@ pub(crate) fn persist_one(dir: impl AsRef<Path>, seg: &str) -> Result<()> {
 /// store's cache can give nothing back of and the close loses. Nothing
 /// for a plain store, whose form file is in its directory as it is
 /// written.
+///
+/// `cold`, for a file the store is not to keep in memory, writes the
+/// envelope back and drops it from the page cache, held to the kernel's
+/// count (`File::drop_held`, whose seam `cold` is); what the drop came to,
+/// nothing asked where `cold` is `None` or the store is plain.
 pub(crate) fn persist_form(
     dir: impl AsRef<Path>,
     seg: &str,
     form: &str,
     sync: bool,
-    cold: bool,
-) -> Result<()> {
+    cold: Option<&dyn Fn() -> bool>,
+) -> Result<Dropped> {
     match under(dir.as_ref()) {
-        Some(v) => v.persist_form(seg, form, sync, cold).map(|_| ()),
-        None => Ok(()),
+        Some(v) => v.persist_form(seg, form, sync, cold).map(|(_, d)| d),
+        None => Ok(Dropped::default()),
     }
 }
 
@@ -4666,6 +5541,70 @@ pub(crate) mod tests {
         hay.windows(needle.len()).any(|w| w == needle)
     }
 
+    /// A form file's envelope is written beside its segment's where the
+    /// segment stands under another name by then: a promotion links an
+    /// ordered run's last partition under the name with its upper fence
+    /// and unlinks the one its form file's build was handed
+    /// (`Db::apply_promotion`), and the segment is found by the id and the
+    /// covered sequence its two names share. Looked up by the old name,
+    /// no envelope was written and the form file stayed a memory file,
+    /// held whole by the cache with nothing it could give back. A segment
+    /// under no name of the store, retired, still takes no form file, and
+    /// a segment with the same id and another covered sequence is not its.
+    #[test]
+    fn a_form_file_finds_its_segment_renamed_by_a_promotion() {
+        let real = dir("formrenamed");
+        let held = Vault::create(&real, &cipher(4)).unwrap();
+        let d = held.dir();
+        let v = held.vault();
+        let open = "par-00000023-0000000000185871-6b30-.sup";
+        let fenced = "par-00000023-0000000000185871-6b30-6b31.sup";
+        let other = "par-00000023-0000000000185872-6b30-6b31.sup";
+        put(&d.join(open), &b"a segment ".repeat(100));
+        put(&d.join(other), &b"another segment ".repeat(100));
+        v.persist(&pair(open, None), false).unwrap();
+        v.persist(&pair(other, None), false).unwrap();
+        let form = "zpg-00000023-0000000000185871.zpg";
+        put(&d.join(form), &b"a form file ".repeat(2000));
+        // The promotion's rename, between the form's write and its
+        // envelope.
+        hard_link(d.join(open), d.join(fenced)).unwrap();
+        remove_file(d.join(open)).unwrap();
+        {
+            let files = lock(&v.files);
+            assert!(
+                !files.contains_key(open) && files.get(fenced).is_some_and(|e| e.disk.is_some()),
+                "the premise: the segment under its new name alone, with its envelope"
+            );
+        }
+        let renamed = |v: &Vault| v.counts.forms_renamed.load(Ordering::Relaxed);
+        assert!(v.persist_form(open, form, false, None).unwrap().0);
+        assert_eq!(renamed(v), 1);
+        let e = lock(&v.files).get(form).cloned().unwrap();
+        assert!(
+            e.disk.is_some() && e.mem.is_none(),
+            "the form file has its envelope"
+        );
+        assert_eq!(v.counts().files, 0, "no memory file left");
+        // The envelope is the segment's own form file: a reopen finds it
+        // beside the segment under its new name.
+        assert!(e.disk.unwrap().same(&Disk {
+            kind: Kind::Form,
+            ..lock(&v.files).get(fenced).unwrap().disk.clone().unwrap()
+        }));
+        // Retired, under no name: nobody's, and no envelope.
+        let gone = "zpg-00000024-0000000000190000.zpg";
+        put(&d.join(gone), &b"a form file ".repeat(2000));
+        assert!(
+            !v.persist_form("par-00000024-0000000000190000-6b31-.sup", gone, false, None)
+                .unwrap()
+                .0
+        );
+        assert_eq!(renamed(v), 2);
+        assert!(lock(&v.files).get(gone).is_some_and(|e| e.disk.is_none()));
+        let _ = std::fs::remove_dir_all(&real);
+    }
+
     /// A form file written again for the same segment leaves the view over
     /// the one before reading what it read: the second envelope is a file
     /// of its own, renamed over the first's name, and the first's bytes
@@ -4686,9 +5625,11 @@ pub(crate) mod tests {
         let first = b"the first coding of the form, ".repeat(2000);
         let second = b"another coding of it, and a longer file, ".repeat(3000);
         put(&d.join("zpg-1.zpg"), &first);
-        assert!(v
-            .persist_form("par-1.sup", "zpg-1.zpg", false, false)
-            .unwrap());
+        assert!(
+            v.persist_form("par-1.sup", "zpg-1.zpg", false, None)
+                .unwrap()
+                .0
+        );
         let forms = |real: &Path| {
             on_disk(real)
                 .into_iter()
@@ -4700,9 +5641,11 @@ pub(crate) mod tests {
         let old = map(d.join("zpg-1.zpg")).unwrap();
         rename(d.join("zpg-1.zpg"), d.join("dead-1")).unwrap();
         put(&d.join("zpg-1.zpg"), &second);
-        assert!(v
-            .persist_form("par-1.sup", "zpg-1.zpg", false, false)
-            .unwrap());
+        assert!(
+            v.persist_form("par-1.sup", "zpg-1.zpg", false, None)
+                .unwrap()
+                .0
+        );
         assert_eq!(forms(&real), 1, "one envelope a segment's form");
         {
             let _held = v.pager().hold();
@@ -5152,6 +6095,22 @@ pub(crate) mod tests {
             0,
             "the key's name is in the clear"
         );
+        // A store of the layout before this one is refused by its version,
+        // by name, and so is one of a layout to come.
+        for version in [1u32, 3] {
+            let mut old = good.clone();
+            old[8..12].copy_from_slice(&version.to_le_bytes());
+            let e = marker_key_id(&old).unwrap_err().to_string();
+            assert!(e.contains(&format!("of version {version}")), "{e}");
+            std::fs::write(real.join(MARKER), &old).unwrap();
+            let e = Vault::open(&real, &cipher(1)).err().unwrap().to_string();
+            assert!(e.contains(&format!("of version {version}")), "{e}");
+        }
+        let mut reserved = good.clone();
+        reserved[13] = 1;
+        let e = marker_key_id(&reserved).unwrap_err().to_string();
+        assert!(e.contains("reserved word"), "{e}");
+        std::fs::write(real.join(MARKER), &good).unwrap();
     }
 
     /// The caller's key rotated: the store opens under the new one and no
@@ -5195,6 +6154,116 @@ pub(crate) mod tests {
                 .count(),
             0
         );
+    }
+
+    /// A length asked of a file nothing has read yet is its envelope's
+    /// header's, read before any tag, and held to the envelope's own length
+    /// first: a header changed to say more is refused, and so is the read
+    /// after it, at its tag.
+    #[test]
+    fn a_length_read_before_any_tag_is_held_to_the_envelope() {
+        let real = dir("len");
+        let name = "seg-1.sup";
+        let (token, wrapped) = {
+            let held = Vault::create(&real, &cipher(1)).unwrap();
+            put(&held.dir().join(name), &[7u8; 10_000]);
+            held.vault().persist(&pair(name, None), true).unwrap()[0]
+        };
+        // A view of the store with the file adopted and nothing read, and
+        // the file's path in it.
+        let opened = || {
+            let held = Vault::open(&real, &cipher(1)).unwrap();
+            held.vault().adopt(name, token, wrapped, None);
+            let path = held.dir().join(name);
+            (held, path)
+        };
+        assert_eq!(len(&opened().1).unwrap(), 10_000);
+        // The one envelope in the directory beside the marker.
+        let env = on_disk(&real)
+            .into_iter()
+            .find(|(n, _)| n.starts_with("x-"))
+            .map(|(n, _)| real.join(n))
+            .expect("the envelope");
+        let good = std::fs::read(&env).unwrap();
+        for more in [10_001u64, 1 << 40] {
+            let mut bad = good.clone();
+            bad[16..24].copy_from_slice(&more.to_le_bytes());
+            std::fs::write(&env, &bad).unwrap();
+            let (_held, path) = opened();
+            let e = len(&path).unwrap_err().to_string();
+            assert!(e.contains("another length than it has"), "{more}: {e}");
+            assert!(read(&path).is_err(), "{more}");
+        }
+        // A header of another shape, its length agreeing with it.
+        let other = crypt::Header::new(10_000, 9, good[24..40].try_into().unwrap(), 0).unwrap();
+        let mut bad = good.clone();
+        bad[..crypt::Header::LEN].copy_from_slice(&other.encode());
+        bad.resize(other.stored_len() as usize, 0);
+        std::fs::write(&env, &bad).unwrap();
+        {
+            let (_held, path) = opened();
+            let e = len(&path).unwrap_err().to_string();
+            assert!(e.contains("another shape"), "{e}");
+        }
+        // And one of the envelope's version before this, which nothing
+        // reads: refused by the version, at the header.
+        let mut bad = good.clone();
+        bad[8..12].copy_from_slice(&1u32.to_le_bytes());
+        std::fs::write(&env, &bad).unwrap();
+        {
+            let (_held, path) = opened();
+            let e = len(&path).unwrap_err().to_string();
+            assert!(
+                e.contains("of version 1; this reader reads version 2"),
+                "{e}"
+            );
+            assert!(read(&path).is_err());
+        }
+        // A header that says a file of gibibytes over a sparse one that
+        // agrees: the cache's view of it is refused at the first chunk's
+        // tag, before anything is sized by the header's length. The
+        // envelope is mapped whole first (`pager::Back::open`), at the
+        // file's length, which the header cannot make larger than the file
+        // is, and which is all the map costs a native process. Under
+        // qemu-user (8.2) a guest's shared map of a file is laid down first
+        // as a shared anonymous map, which the kernel charges: where that
+        // is more than its memory and swap (`overcommit_memory` 0, a cloud
+        // container with no swap), the map fails with ENOMEM, as it does
+        // natively where the address space is under the file's length
+        // (`prlimit --as`). A gibibyte is mapped everywhere and held to the
+        // tag; sixteen are held to a refusal at the tag or at the map, the
+        // test saying which.
+        for (huge_len, may_not_map) in [(1u64 << 30, false), (1 << 34, true)] {
+            let huge =
+                crypt::Header::new(huge_len, 12, good[24..40].try_into().unwrap(), 0).unwrap();
+            let mut bad = good.clone();
+            bad[..crypt::Header::LEN].copy_from_slice(&huge.encode());
+            std::fs::write(&env, &bad).unwrap();
+            OsFile::options()
+                .write(true)
+                .open(&env)
+                .unwrap()
+                .set_len(huge.stored_len())
+                .unwrap();
+            let (_held, path) = opened();
+            assert_eq!(
+                len(&path).unwrap(),
+                huge_len,
+                "the length agrees with the file"
+            );
+            let e = map(&path).err().expect("a view of a forged length");
+            if may_not_map && e.kind() == ErrorKind::OutOfMemory {
+                eprintln!("{huge_len}: refused at the map, which this host cannot make: {e}");
+                continue;
+            }
+            assert!(
+                e.to_string().contains("failed its check"),
+                "{huge_len}: {e}"
+            );
+        }
+        std::fs::write(&env, &good).unwrap();
+        let (_held, path) = opened();
+        assert_eq!(read(&path).unwrap(), [7u8; 10_000]);
     }
 
     /// A manifest sealed opens to what was sealed, and a byte changed, a
@@ -5269,7 +6338,7 @@ pub(crate) mod tests {
         let real = dir("log");
         let held = Vault::create(&real, &cipher(1)).unwrap();
         let v = held.vault();
-        let (mut log, wrapped) = v.log_begin(4).unwrap();
+        let (mut log, wrapped) = v.log_begin(4, 5, 4).unwrap();
         let batches: [&[u8]; 3] = [b"first batch", b"the second, longer batch", b"3"];
         let mut file = vec![0u8; 68];
         let mut rec = Vec::new();
@@ -5280,9 +6349,18 @@ pub(crate) mod tests {
             ends.push(file.len() as u64);
         }
         assert!(!holds(&file, b"second"));
-        let log = v.log_resume(4, &wrapped).unwrap();
+        let log = v.log_resume(4, 5, 4, &wrapped).unwrap().unwrap();
+        assert_eq!(
+            v.log_resume(4, 4, 4, log.chained())
+                .unwrap()
+                .map(|l| l.id()),
+            Some(4),
+            "the key wrapped as of the chained kind"
+        );
         let mut plain = b"HEAD".to_vec();
-        let got = log.open_records(&file, 68, &mut plain);
+        let got = log
+            .open_records(&LogStream::whole(&file), 68, &mut plain)
+            .ends;
         assert_eq!(plain, b"HEADfirst batchthe second, longer batch3");
         assert_eq!(got, vec![(15, ends[0]), (39, ends[1]), (40, ends[2])]);
         // Any byte of the second record changed: the first alone.
@@ -5290,7 +6368,9 @@ pub(crate) mod tests {
             let mut bad = file.clone();
             bad[at] ^= 1;
             let mut plain = Vec::new();
-            let got = log.open_records(&bad, 68, &mut plain);
+            let got = log
+                .open_records(&LogStream::whole(&bad), 68, &mut plain)
+                .ends;
             assert_eq!(
                 (plain.as_slice(), got.len()),
                 (&b"first batch"[..], 1),
@@ -5300,7 +6380,9 @@ pub(crate) mod tests {
         // Cut anywhere: the records whole before the cut.
         for cut in 68..file.len() {
             let mut plain = Vec::new();
-            let got = log.open_records(&file[..cut], 68, &mut plain);
+            let got = log
+                .open_records(&LogStream::whole(&file[..cut]), 68, &mut plain)
+                .ends;
             assert_eq!(
                 got.len(),
                 ends.iter().filter(|&&e| e as usize <= cut).count()
@@ -5309,15 +6391,167 @@ pub(crate) mod tests {
         // The second record in the first's place is not the first.
         let mut moved = file[..68].to_vec();
         moved.extend_from_slice(&file[ends[0] as usize..ends[1] as usize]);
-        assert!(log.open_records(&moved, 68, &mut Vec::new()).is_empty());
+        assert!(log
+            .open_records(&LogStream::whole(&moved), 68, &mut Vec::new())
+            .ends
+            .is_empty());
         // Another file's cipher, and another file's wrapped key.
-        assert!(v.log_resume(5, &wrapped).is_none());
-        let (other, _) = v.log_begin(4).unwrap();
-        assert!(other.open_records(&file, 68, &mut Vec::new()).is_empty());
+        assert!(v.log_resume(5, 5, 4, &wrapped).unwrap().is_none());
+        assert!(
+            v.log_resume(4, 4, 4, &wrapped).unwrap().is_none(),
+            "another kind"
+        );
+        let (other, _) = v.log_begin(4, 5, 4).unwrap();
+        assert!(other
+            .open_records(&LogStream::whole(&file), 68, &mut Vec::new())
+            .ends
+            .is_empty());
         // Zeroes, as a file's unwritten tail reads, are not a record.
         let mut zeros = file.clone();
         zeros.extend_from_slice(&[0u8; 64]);
-        assert_eq!(log.open_records(&zeros, 68, &mut Vec::new()).len(), 3);
+        assert_eq!(
+            log.open_records(&LogStream::whole(&zeros), 68, &mut Vec::new())
+                .ends
+                .len(),
+            3
+        );
+    }
+
+    /// A log laid in pages and read where it lies (`LogStream::laid`) is
+    /// its stream copied out: the same length and the same bytes at every
+    /// offset, whole and cut at every length; and it opens to what the
+    /// stream opens to, the same plaintext and the same ends, whole, cut
+    /// at every length, and with a bit of any byte of its records changed,
+    /// the records past the change looked for by both (`open_past`). And a
+    /// record whose length was changed is found past by its nonce, which
+    /// the search of a paged file makes over a copy of its stream.
+    #[test]
+    fn a_log_laid_in_pages_opens_as_its_stream_does() {
+        const HEAD: usize = 68;
+        const PAGE: usize = 128;
+        const SKIP: usize = 16;
+        let real = dir("log-laid");
+        let held = Vault::create(&real, &cipher(1)).unwrap();
+        let v = held.vault();
+        let (mut log, wrapped) = v.log_begin(4, 5, 4).unwrap();
+        // Records of no byte, of a few, of a page's room exactly and of
+        // several pages.
+        let sizes = [11usize, 24, 0, 1, 300, PAGE - SKIP, 97, 5, 513, 40];
+        let mut stream = vec![0x11u8; HEAD];
+        let mut rec = Vec::new();
+        let mut ends = Vec::new();
+        let mut want = Vec::new();
+        for (i, &n) in sizes.iter().enumerate() {
+            let plain: Vec<u8> = (0..n).map(|j| (i * 31 + j) as u8).collect();
+            log.seal_into(stream.len() as u64, &plain, &mut rec)
+                .unwrap();
+            stream.extend_from_slice(&rec);
+            want.extend_from_slice(&plain);
+            ends.push((want.len(), stream.len() as u64));
+        }
+        let log = v.log_resume(4, 5, 4, &wrapped).unwrap().unwrap();
+        // The stream laid: its head, then a header of filler ahead of every
+        // page's bytes; and a file's stream copied back out.
+        let lay = |stream: &[u8]| -> Vec<u8> {
+            let mut file = stream[..HEAD].to_vec();
+            file.extend_from_slice(&[0xEE; SKIP]);
+            for &b in &stream[HEAD..] {
+                if file.len().is_multiple_of(PAGE) {
+                    file.extend_from_slice(&[0xEE; SKIP]);
+                }
+                file.push(b);
+            }
+            file
+        };
+        let unlay = |file: &[u8]| -> Vec<u8> {
+            let mut out = file[..HEAD.min(file.len())].to_vec();
+            let mut f = HEAD + SKIP;
+            while f < file.len() {
+                let e = ((f / PAGE + 1) * PAGE).min(file.len());
+                out.extend_from_slice(&file[f..e]);
+                f = e + SKIP;
+            }
+            out
+        };
+        let file = lay(&stream);
+        assert!(
+            file.len() > 8 * PAGE && unlay(&file) == stream,
+            "premise: a file of several pages that is the stream's"
+        );
+        // What each reader opens a file's records to, and what it finds
+        // past where they stop, every record found taken.
+        let opened = |src: &LogStream<'_>| {
+            let mut plain = Vec::new();
+            let mut o = log.open_records(src, HEAD, &mut plain);
+            let first = (plain.clone(), o.ends.clone());
+            let mut found = 0;
+            while log
+                .open_past(src, &mut o, &mut |_| Ok(()), &mut plain, |_| Some(true))
+                .unwrap()
+            {
+                found += 1;
+            }
+            (first, plain, o.ends, found)
+        };
+        let laid = LogStream::laid(&file, HEAD, PAGE, SKIP);
+        assert_eq!(laid.len(), stream.len());
+        assert_eq!(laid.all().as_ref(), stream.as_slice());
+        for a in 0..stream.len() {
+            for n in [1usize, 4, 12, 16, 150] {
+                let b = (a + n).min(stream.len());
+                let mut got = Vec::new();
+                laid.extend(a, b, &mut got);
+                assert_eq!(got, stream[a..b], "the stream from {a} to {b}");
+            }
+            if a + 16 <= stream.len() {
+                assert_eq!(laid.get::<16>(a), stream[a..a + 16], "sixteen bytes at {a}");
+            }
+        }
+        let whole = opened(&laid);
+        assert_eq!(whole, opened(&LogStream::whole(&stream)));
+        assert_eq!((&whole.0 .0, &whole.0 .1), (&want, &ends), "every record");
+        // Cut at every length.
+        for cut in 0..file.len() {
+            let f = &file[..cut];
+            let flat = unlay(f);
+            let src = LogStream::laid(f, HEAD, PAGE, SKIP);
+            assert_eq!(src.len(), flat.len(), "cut at {cut}: the stream's length");
+            if cut < HEAD {
+                continue;
+            }
+            assert_eq!(src.all().as_ref(), flat.as_slice(), "cut at {cut}");
+            assert_eq!(
+                opened(&src),
+                opened(&LogStream::whole(&flat)),
+                "cut at {cut}"
+            );
+        }
+        // A bit of any byte of the records changed.
+        let mut moved = 0;
+        for at in HEAD..stream.len() {
+            let mut bad = stream.clone();
+            bad[at] ^= 1 << (at % 8);
+            let bad_file = lay(&bad);
+            let got = opened(&LogStream::laid(&bad_file, HEAD, PAGE, SKIP));
+            assert_eq!(got, opened(&LogStream::whole(&bad)), "byte {at}");
+            moved += usize::from(got != whole);
+        }
+        assert_eq!(moved, stream.len() - HEAD, "premise: every change is seen");
+        // The second record's length changed: no chain of lengths leads
+        // on from it, and the third is found by its nonce, with every
+        // record behind it.
+        let mut bad = stream.clone();
+        bad[ends[0].1 as usize + 1] ^= 0x40;
+        let bad_file = lay(&bad);
+        let got = opened(&LogStream::laid(&bad_file, HEAD, PAGE, SKIP));
+        assert_eq!(got.0 .1.len(), 1, "the first record alone opens in order");
+        assert_eq!(got.3, 1, "one look past the changed record finds the rest");
+        assert_eq!(
+            got.2.len(),
+            sizes.len() - 1,
+            "every record but the changed one"
+        );
+        assert_eq!(got.2.last().unwrap().1, stream.len() as u64);
     }
 
     /// Nonces under one key never repeat, across the count's end too.
@@ -5337,5 +6571,54 @@ pub(crate) mod tests {
             after[..8],
             "a spent count draws its eight bytes again"
         );
+    }
+
+    /// A child of a fork draws a prefix of its own before its first nonce:
+    /// the parent's next nonce and the child's are not one nonce.
+    #[test]
+    fn a_forked_child_takes_no_nonce_its_parent_takes() {
+        let mut n = Nonces::new().unwrap();
+        let _ = n.take().unwrap();
+        let mut fds = [0i32; 2];
+        // SAFETY: a pipe into two descriptors of this array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: the child takes a nonce, which draws from the generator
+        // and allocates nothing, writes it and exits without unwinding.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork");
+        if pid == 0 {
+            let got = n.take().unwrap_or([0xff; NONCE]);
+            // SAFETY: a write of the array to the pipe, and the exit.
+            unsafe {
+                libc::write(fds[1], got.as_ptr().cast(), NONCE);
+                libc::_exit(0);
+            }
+        }
+        let mine = n.take().unwrap();
+        let mut theirs = [0u8; NONCE];
+        let mut status = 0;
+        // SAFETY: the write end closed, so that a child that dies before
+        // its write ends the read; a read of the child's nonce into the
+        // array, and a wait for the child.
+        let read = unsafe {
+            libc::close(fds[1]);
+            let read = libc::read(fds[0], theirs.as_mut_ptr().cast(), NONCE);
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            libc::close(fds[0]);
+            read
+        };
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "the child's status {status:#x}"
+        );
+        assert_eq!(read, NONCE as isize, "the child's nonce");
+        assert_eq!(mine[8..], 1u32.to_le_bytes(), "the parent's count goes on");
+        assert_ne!(mine, theirs, "the child took the parent's next nonce");
+        assert_ne!(
+            mine[..8],
+            theirs[..8],
+            "the child drew no prefix of its own"
+        );
+        assert_eq!(theirs[8..], 0u32.to_le_bytes());
     }
 }

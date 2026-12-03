@@ -151,7 +151,7 @@ L=$R/l
 mkdir -p "$L/tests/data" "$L/scripts"
 git init -q "$L"
 cp "$ROOT"/tests/data/couplings.txt "$ROOT"/tests/data/door.txt "$ROOT"/tests/data/cost-entries.txt \
-  "$ROOT"/tests/data/crypt-v1.bin "$L/tests/data/"
+  "$ROOT"/tests/data/crypt-v2.bin "$L/tests/data/"
 # The file's header and none of the tree's own raises: the fixture's lists
 # are the tree's, each case declares the raises it needs (decl), and a raise
 # the tree declares for a list a case takes out of the registry would make

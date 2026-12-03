@@ -434,6 +434,258 @@ fn a_source_that_lends_by_the_piece_answers_the_same() {
     }
 }
 
+/// A segment of sixty-four keys in which every third is a delete with no
+/// value after it (`SegmentWriter::end_with`) and every fifth that holds one
+/// carries the tombstone flag too, and the keys that hold a value, each with
+/// its one value of one width.
+fn build_bare(path: &Path) -> Vec<(Vec<u8>, Vec<Vec<u8>>)> {
+    let mut w = SegmentWriter::create(path, &SegmentOptions::default()).expect("create");
+    let mut want = Vec::new();
+    for k in 0..64u32 {
+        let key = format!("term={k:08}").into_bytes();
+        w.begin(&key).expect("begin");
+        if k % 3 != 0 {
+            let v = format!("{k:04}").into_bytes();
+            w.value(&v);
+            want.push((key, vec![v]));
+        }
+        w.end_with(k % 3 == 0 || k % 5 == 0).expect("end");
+    }
+    w.finish(1).expect("finish");
+    want
+}
+
+/// A source that answers only the ranges it was told a read would touch
+/// (`Planned::allow`), as the browser's host does once a plan is fetched:
+/// anything outside them is refused.
+struct Planned {
+    bytes: Vec<u8>,
+    allowed: std::sync::Mutex<Option<Vec<(u64, u64)>>>,
+}
+
+impl Planned {
+    fn allow(&self, ranges: Option<Vec<(u64, u64)>>) {
+        *self.allowed.lock().unwrap() = ranges;
+    }
+}
+
+impl Bytes for Planned {
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+    fn read_at(&self, off: u64, dst: &mut [u8]) -> std::io::Result<()> {
+        let end = off + dst.len() as u64;
+        let planned = match &*self.allowed.lock().unwrap() {
+            None => true,
+            Some(r) => dst.is_empty() || r.iter().any(|&(a, n)| a <= off && end <= a + n),
+        };
+        if end > self.len() || !planned {
+            return Err(std::io::Error::other(format!(
+                "a read of {} bytes at {off} that no plan named",
+                dst.len()
+            )));
+        }
+        dst.copy_from_slice(&self.bytes[off as usize..end as usize]);
+        Ok(())
+    }
+}
+
+/// A plan names what the read after it touches, for a key with no value as
+/// for any other: with nothing inline, such a key's run of no bytes lies in
+/// a block the keys beside it wrote into, and a host that serves what was
+/// planned and nothing else answers its read.
+#[test]
+fn a_read_of_a_key_with_no_value_touches_what_its_plan_names() {
+    let path = scratch("bare-planned");
+    let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).expect("create");
+    w.set_inline_max(0);
+    for k in 0..64u32 {
+        let key = format!("term={k:08}").into_bytes();
+        w.begin(&key).expect("begin");
+        if k % 3 != 0 {
+            w.value(format!("{k:04}").as_bytes());
+        }
+        w.end_with(k % 3 == 0).expect("end");
+    }
+    w.finish(1).expect("finish");
+    let src = Planned {
+        bytes: std::fs::read(&path).unwrap(),
+        allowed: std::sync::Mutex::new(None),
+    };
+    let blob = Blob::open(src).expect("open");
+    let mut in_a_block = 0;
+    for k in 0..64u32 {
+        let key = format!("term={k:08}").into_bytes();
+        blob.source().allow(None);
+        let plan = blob.ranges_for(&key).unwrap();
+        blob.source().allow(Some(plan.clone()));
+        let mut got = 0usize;
+        let n = blob
+            .read_all(&key, |_| got += 1)
+            .unwrap_or_else(|e| panic!("key {k}, planned {plan:?}: {e}"));
+        let held = usize::from(k % 3 != 0);
+        assert_eq!((n, got), (held as u64, held), "key {k}");
+        in_a_block += usize::from(k % 3 == 0 && k > 0);
+    }
+    assert!(
+        in_a_block > 0,
+        "the premise: keys with no value beside keys that wrote a block"
+    );
+}
+
+/// What a segment's reader counts, through one source: a scan from a key
+/// (`Blob::scan`, `scan_counts`, `scan_counts_fixed`) hands over and counts
+/// only the keys that hold a value, from every key and between them at
+/// every limit, and a walk from a rank (`Blob::scan_at`) counts every record
+/// it walks, so that a walk resumed at the rank plus its answer hands every
+/// value once.
+fn counts_keys_with_a_value<B: Bytes>(
+    blob: &Blob<B>,
+    records: usize,
+    want: &[(Vec<u8>, Vec<Vec<u8>>)],
+    what: &str,
+) {
+    let mut starts: Vec<Vec<u8>> = vec![Vec::new()];
+    for k in 0..64u32 {
+        starts.push(format!("term={k:08}").into_bytes());
+        starts.push(format!("term={k:08}+").into_bytes());
+    }
+    for from in &starts {
+        let i = want.partition_point(|(k, _)| k.as_slice() < from.as_slice());
+        for limit in [1usize, 2, 3, 5, 64] {
+            let expect = &want[i..want.len().min(i + limit)];
+            let mut got: Vec<(Vec<u8>, Vec<Vec<u8>>)> = Vec::new();
+            let n = blob
+                .scan(from, limit, |k, v| match got.last_mut() {
+                    Some((lk, vs)) if lk.as_slice() == k => vs.push(v.to_vec()),
+                    _ => got.push((k.to_vec(), vec![v.to_vec()])),
+                })
+                .unwrap();
+            assert_eq!(
+                (n, got.as_slice()),
+                (expect.len(), expect),
+                "{what}: scan from {from:?} limit {limit}"
+            );
+            let mut listed: Vec<(Vec<u8>, u64)> = Vec::new();
+            let n = blob
+                .scan_counts(from, limit, |k, c| {
+                    listed.push((k.to_vec(), c));
+                    true
+                })
+                .unwrap();
+            let expect_counts: Vec<(Vec<u8>, u64)> = expect
+                .iter()
+                .map(|(k, vs)| (k.clone(), vs.len() as u64))
+                .collect();
+            assert_eq!(
+                (n, listed),
+                (expect.len(), expect_counts.clone()),
+                "{what}: counts from {from:?} limit {limit}"
+            );
+            let mut fixed: Vec<(Vec<u8>, u64)> = Vec::new();
+            let n = blob
+                .scan_counts_fixed(from, limit, 4, |k, c| {
+                    fixed.push((k.to_vec(), c.expect("every value four bytes")));
+                    true
+                })
+                .unwrap();
+            assert_eq!(
+                (n, fixed),
+                (expect.len(), expect_counts),
+                "{what}: fixed counts from {from:?} limit {limit}"
+            );
+        }
+    }
+    // A point read of a key with no value hands nothing. What it touches
+    // is what its plan names, a block the keys beside it wrote among it
+    // (`a_read_of_a_key_with_no_value_touches_what_its_plan_names`).
+    for k in (0..64u32).step_by(3) {
+        let key = format!("term={k:08}").into_bytes();
+        let mut got = 0usize;
+        assert_eq!(
+            blob.read_all(&key, |_| got += 1).unwrap(),
+            0,
+            "{what}: read of {k}"
+        );
+        assert_eq!(
+            (got, blob.count(&key).unwrap()),
+            (0, 0),
+            "{what}: count of {k}"
+        );
+    }
+    // By the rank: every record counted, a bare one among them handing
+    // nothing, and the walks resumed at the rank plus the answer.
+    assert_eq!(
+        blob.scan_at(0, usize::MAX, |_, _| {}).unwrap(),
+        records,
+        "{what}: records by the rank"
+    );
+    let mut rank = 0usize;
+    let mut values: Vec<Vec<u8>> = Vec::new();
+    loop {
+        let n = blob
+            .scan_at(rank, 7, |_, v| values.push(v.to_vec()))
+            .unwrap();
+        rank += n;
+        if n < 7 {
+            break;
+        }
+    }
+    assert_eq!(
+        rank, records,
+        "{what}: the walks by the rank end at the last record"
+    );
+    let all: Vec<Vec<u8>> = want.iter().flat_map(|(_, vs)| vs.clone()).collect();
+    assert_eq!(
+        values, all,
+        "{what}: the walks by the rank hand every value once"
+    );
+}
+
+/// A record with no value -- a delete a writer wrote for the segments older
+/// than its own -- is no key of a scan from a key's, as it is none of a
+/// store's: held through a mapping, a source that cannot lend, and sources
+/// that lend by the piece (`counts_keys_with_a_value`), the three against
+/// one another by the same expectations, and the sparse reader's dictionary
+/// counts (`SparseBlob::dictionary_counts`) listing the keys that hold one.
+#[test]
+fn a_record_with_no_value_is_no_key_of_a_scan_from_a_key() {
+    let path = scratch("bare-records");
+    let want = build_bare(&path);
+    let raw = std::fs::read(&path).unwrap();
+    let records = 64;
+    assert!(
+        want.len() < records,
+        "the fixture holds records with no value"
+    );
+    let mapped = Blob::open(MmapBytes::open(&path).unwrap()).expect("blob open");
+    counts_keys_with_a_value(&mapped, records, &want, "a mapping");
+    let copying = Blob::open(Copying(raw.clone())).expect("open copying");
+    counts_keys_with_a_value(&copying, records, &want, "a copying source");
+    for piece in [64, 4096] {
+        let by_piece =
+            Blob::open(Piecewise::checked(raw.clone(), piece)).expect("open by the piece");
+        counts_keys_with_a_value(&by_piece, records, &want, &format!("pieces of {piece}"));
+    }
+    let sparse = supdb::SparseBlob::open(VecBytes(raw)).expect("sparse open");
+    let mut listed: Vec<(Vec<u8>, u64)> = Vec::new();
+    let n = sparse
+        .dictionary_counts(b"", None, |k, c| {
+            listed.push((k.to_vec(), c));
+            true
+        })
+        .unwrap();
+    let expect: Vec<(Vec<u8>, u64)> = want
+        .iter()
+        .map(|(k, vs)| (k.clone(), vs.len() as u64))
+        .collect();
+    assert_eq!(
+        (n, listed),
+        (want.len(), expect),
+        "the sparse reader's dictionary"
+    );
+}
+
 /// The source a reader was opened over.
 fn blob_source<B: Bytes>(blob: &Blob<B>) -> &B {
     blob.source()
@@ -811,7 +1063,7 @@ impl<B: Bytes> Bytes for Advised<B> {
 }
 
 /// What a reader answers and advises for the ranks of a segment: every
-/// record's offset, the record region's place, and the asks and drops of
+/// record's offset, the record region's place, and the asks of
 /// a fixed set of calls, each with the advice it gave.
 type AdviceTrace = (
     Vec<Option<u64>>,
@@ -842,10 +1094,6 @@ fn advice_trace<B: Bytes>(blob: &Blob<Advised<B>>) -> AdviceTrace {
         let got = blob.willneed_dir(rank, n);
         calls.push((got, src.take()));
     }
-    if let (Some(a), Some(b)) = (offsets[1], offsets[keys / 2]) {
-        blob.drop_records(a, b);
-    }
-    calls.push((0, src.take()));
     (offsets, place, calls)
 }
 
@@ -1085,18 +1333,11 @@ fn holds_to_the_file<B: Bytes>(
             "{name}: the word at {d} names record {r}"
         );
     }
-    // The asks over ranks start at the first rank's record and the drop
-    // runs between the two offsets it was given.
+    // The asks over ranks start at the first rank's record.
     assert_eq!(
         calls[1].1.first(),
         Some(&Advice::Willneed(offsets[0].unwrap(), calls[1].0)),
         "{name}: the ask for rank 0"
-    );
-    let (a, b) = (offsets[1].unwrap(), offsets[keys / 2].unwrap());
-    assert_eq!(
-        calls.last().unwrap().1,
-        vec![Advice::Dontneed(a, (b - a) as usize)],
-        "{name}: the drop"
     );
     // An ask whose first page is resident is skipped, by the residency of
     // the offset the ask would start at and of no other.
@@ -1654,84 +1895,6 @@ fn a_walk_by_the_piece_across_its_windows_answers_as_the_mapped_one() {
             }
         }
     }
-}
-
-#[test]
-fn a_paced_walk_hands_out_what_the_plain_walk_does() {
-    // `scan_at_paced` asks for the records ahead of its walk and is
-    // otherwise `scan_at`: held to it at every seventh start, over the
-    // record shapes the fast loop takes and the ones it leaves to the
-    // general loop, at leads short of a record, longer than one, and past
-    // the record region's end.
-    for compact in [false, true] {
-        let path = scratch(if compact { "paced-compact" } else { "paced" });
-        build_opts(&path, 300, false, 256, compact);
-        let blob = Blob::open(MmapBytes::open(&path).expect("map")).expect("open");
-        let keys = blob.keys();
-        assert!(keys > 100);
-        for from in (0..=keys).step_by(7) {
-            for limit in [1usize, 5, 100, usize::MAX] {
-                let mut plain = Vec::new();
-                let n = blob
-                    .scan_at(from, limit, |k, v| plain.push((k.to_vec(), v.to_vec())))
-                    .expect("scan");
-                for lead in [0usize, 64, 1000, 1 << 20] {
-                    let mut paced = Vec::new();
-                    let m = blob
-                        .scan_at_paced(from, limit, lead, |k, v| {
-                            paced.push((k.to_vec(), v.to_vec()))
-                        })
-                        .expect("paced");
-                    assert_eq!(
-                        (m, &paced),
-                        (n, &plain),
-                        "compact={compact} from={from} limit={limit} lead={lead}"
-                    );
-                }
-            }
-        }
-    }
-}
-
-/// The walks over a reader that holds its key section whole --
-/// `scan_at_paced` and a `run_walk`'s -- refuse a source that lends by the
-/// piece before they walk anything, with `Unsupported`: that refusal is the
-/// engine's word that a segment is to be walked by the piece, a window of
-/// records an ask, and a walk that took such a source a record at a time
-/// would answer the same and ask for every record on its own. `scan_at`
-/// walks it.
-#[test]
-fn the_whole_walks_refuse_a_source_that_lends_by_the_piece() {
-    let path = scratch("whole-walks-refuse");
-    build_opts(&path, 300, false, 256, false);
-    let raw = std::fs::read(&path).unwrap();
-    let blob = Blob::open(Piecewise::new(raw, 4080)).expect("open by the piece");
-    let keys = blob.keys();
-    assert!(keys > 100);
-    let mut seen = 0usize;
-    let mut count = |_: &[u8], _: &[u8]| seen += 1;
-    let cb: &mut dyn FnMut(&[u8], &[u8]) = &mut count;
-    for lead in [0usize, 64] {
-        let e = blob
-            .scan_at_paced(0, keys, lead, &mut *cb)
-            .expect_err("a paced walk over a source by the piece is refused");
-        assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "lead={lead}");
-    }
-    let e = blob
-        .run_walk()
-        .scan_at(0, keys, &mut *cb)
-        .expect_err("a run walk over a source by the piece is refused");
-    assert_eq!(e.kind(), std::io::ErrorKind::Unsupported);
-    let walked = blob.scan_at(0, keys, &mut *cb).expect("scan_at walks it");
-    assert_eq!(walked, keys);
-    let after = seen;
-    let mut seen = 0usize;
-    let mut count = |_: &[u8], _: &[u8]| seen += 1;
-    let cb: &mut dyn FnMut(&[u8], &[u8]) = &mut count;
-    let _ = blob.scan_at_paced(0, keys, 0, &mut *cb);
-    let _ = blob.run_walk().scan_at(0, keys, &mut *cb);
-    assert!(after > 0, "`scan_at` handed out the records");
-    assert_eq!(seen, 0, "a refused walk handed nothing out");
 }
 
 /// A source that lends whole until it is told to stop, and then lends

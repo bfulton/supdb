@@ -64,7 +64,7 @@ fn minflt_self() -> u64 {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let arm = args.get(1).cloned().unwrap_or("supdb-ingestbglag".into());
+    let arm = args.get(1).cloned().unwrap_or("supdb-ingest".into());
     let size: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(100_000);
     let reps: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(4);
     let payload = Payload::new(100, 0.5, 0xE1);
@@ -110,9 +110,15 @@ fn main() {
             let wrote = want.saturating_sub(updated);
             let (flt_up0, flt_main0) = (minflt_of("supdb-upkeep"), minflt_self());
             let bcpu0 = thread_cpu_ms();
+            let probe = std::env::var_os("LAG_TRAIL").is_some();
+            let mut wrote_ids: Vec<u64> = Vec::new();
             let tw = Instant::now();
             while updated < want {
-                db_key_into(ug.next(), &mut kb);
+                let id = ug.next();
+                if probe {
+                    wrote_ids.push(id);
+                }
+                db_key_into(id, &mut kb);
                 buf.push(&kb, payload.get(&mut vrng));
                 updated += 1;
                 if buf.len() == 1000 {
@@ -129,6 +135,28 @@ fn main() {
             // The writer's own CPU over the burst beside its wall: a burst
             // slower than its CPU was waiting or descheduled.
             let burst_cpu = thread_cpu_ms() - bcpu0;
+            // LAG_TRAIL=1: the writes lent and not filed as the burst
+            // ends, and the share of them whose keys the pass's scans walk.
+            if probe && !wrote_ids.is_empty() {
+                let trail = e.trail().unwrap_or(0) as usize;
+                let mut covered = vec![false; size as usize + 100];
+                let mut g = KeyGen::new(KeyDist::Uniform, scan_keys, 0x1A7);
+                for _ in 0..scans {
+                    let s0 = g.next() as usize;
+                    for c in covered.iter_mut().skip(s0).take(100) {
+                        *c = true;
+                    }
+                }
+                let n_cov = covered.iter().filter(|&&c| c).count();
+                let tail = &wrote_ids[wrote_ids.len().saturating_sub(trail)..];
+                let hit = tail.iter().filter(|&&id| covered[id as usize]).count();
+                eprintln!(
+                    "trail {pct}: lent_unfiled {trail} of {} written, keys walked {:.3} of the store, trail writes walked {hit} ({:.3})",
+                    wrote_ids.len(),
+                    n_cov as f64 / size as f64,
+                    hit as f64 / tail.len().max(1) as f64
+                );
+            }
             // LAG_SETTLE=1: the burst's background work joined before the
             // pass -- not the suite's shape, a decomposition of the pass
             // into its own cost and what runs beside it.

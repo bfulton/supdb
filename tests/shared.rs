@@ -52,6 +52,17 @@ fn common_key(i: usize) -> Vec<u8> {
     format!("common-{i:05}").into_bytes()
 }
 
+/// A closure run when the guard drops, a panic's unwind included: a
+/// thread's release of a hold another thread waits in, so that a failed
+/// assertion ends its test as itself, not as the watchdog's minute.
+struct OnDrop<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
 /// Every value of `k`, oldest first, through the handle `r`.
 fn handle_values(r: &supdb::Reader, k: &[u8]) -> Vec<Vec<u8>> {
     let mut got = Vec::new();
@@ -263,20 +274,33 @@ fn handles_on_threads_write_one_live_table_and_every_write_lands() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// Handles on three threads put values of one length over a set of keys in
-/// common, round after round -- each put after a key's first in a table
-/// overwriting its value where it lies (`Options::shared_in_place`) -- while
-/// a handle on a fourth reads every key and scans the store, under a table
-/// small enough to freeze about once a round. Every value a read or a scan
-/// meets is one put's whole, each a run of one byte, which a read of bytes a
-/// writer was overwriting would break; the writers made overwrites in the
-/// thousands; and each key reads one whole value after the flush and after
-/// a reopen.
+/// The value lengths of the in-place test: none, each under eight, eight,
+/// multiples of eight and lengths either side of them, either side of 32,
+/// 64 and 128, and either side of the longest value a lean read copies
+/// (256), past which the layered path overwrites.
+const INPLACE_LENS: [usize; 31] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 40, 63, 64, 65, 100, 127, 128, 129,
+    200, 255, 256, 257, 300, 511,
+];
+
+/// Handles on three threads put values over a set of keys in common, round
+/// after round -- each put after a key's first in a table overwriting its
+/// value where it lies, a key keeping its length -- while a handle on a
+/// fourth reads every key, and the key the first writer is putting beside
+/// each, and scans the store; the first writer seals at the end of each of
+/// its rounds, so the live table freezes once a round under the others'
+/// writes. Key `i`'s value is `INPLACE_LENS[i % 31]` long, and its key one
+/// to eight bytes longer by `i / 31`, so values start at every alignment
+/// the table gives them. Every
+/// value a read or a scan meets is one put's whole, at its key's length and
+/// each a run of one byte, which a read of bytes a writer was overwriting
+/// would break; the writers made overwrites in the thousands; and each key
+/// reads one whole value after the flush and after a reopen.
 #[test]
 fn handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole() {
     const THREADS: usize = 3;
-    const KEYS: usize = 2000;
-    const ROUNDS: usize = 30;
+    const KEYS: usize = INPLACE_LENS.len() * 8 * 4;
+    const ROUNDS: usize = 60;
     let _w = Watchdog::arm("the in-place test waited a minute: a freeze never let go");
     let d = scratch("inplace");
     let db = Db::create(&d, options(256 << 10)).unwrap();
@@ -287,27 +311,43 @@ fn handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole() 
     // stops the reader, whose first pass a loaded host may start after the
     // writes are done -- one run in several hundred, with nothing wrong.
     let read_one = std::sync::atomic::AtomicBool::new(false);
-    let key = |i: usize| format!("inplace-{i:05}").into_bytes();
-    let whole = |v: &[u8]| v.len() == 64 && v.iter().all(|&b| b == v[0]);
+    // The key the first writer is putting, which the reader reads beside
+    // each key of its pass: a read of a key a writer is overwriting is
+    // otherwise one read in the key count, and a torn copy one run in
+    // several.
+    let on = std::sync::atomic::AtomicUsize::new(0);
+    let key = |i: usize| {
+        let mut k = format!("inplace-{i:05}").into_bytes();
+        k.extend(std::iter::repeat_n(b'k', 1 + (i / INPLACE_LENS.len()) % 8));
+        k
+    };
+    let vlen = |i: usize| INPLACE_LENS[i % INPLACE_LENS.len()];
+    let whole = |i: usize, v: &[u8]| v.len() == vlen(i) && v.iter().all(|&b| b == v[0]);
+    let index = |k: &[u8]| -> usize { std::str::from_utf8(&k[8..13]).unwrap().parse().unwrap() };
     let rewrites: u64 = std::thread::scope(|s| {
         let mut handles = handles.into_iter();
         let reader = handles.next().unwrap();
         let watcher = {
-            let (stop, read_one) = (&stop, &read_one);
+            let (stop, read_one, on) = (&stop, &read_one, &on);
             s.spawn(move || {
                 let mut seen = 0u64;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     for i in 0..KEYS {
-                        reader
-                            .read_all(
-                                &key(i),
-                                vf(&mut |v| {
-                                    assert!(whole(v), "a read met a value torn: {v:?}");
-                                    seen += 1;
-                                    read_one.store(true, std::sync::atomic::Ordering::Release);
-                                }),
-                            )
-                            .unwrap();
+                        for j in [i, on.load(std::sync::atomic::Ordering::Relaxed)] {
+                            reader
+                                .read_all(
+                                    &key(j),
+                                    vf(&mut |v| {
+                                        assert!(
+                                            whole(j, v),
+                                            "key {j}: a read met a value torn: {v:?}"
+                                        );
+                                        seen += 1;
+                                        read_one.store(true, std::sync::atomic::Ordering::Release);
+                                    }),
+                                )
+                                .unwrap();
+                        }
                     }
                     reader
                         .scan(
@@ -315,7 +355,7 @@ fn handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole() 
                             usize::MAX,
                             kv(&mut |k, v| {
                                 assert!(
-                                    whole(v),
+                                    whole(index(k), v),
                                     "a scan met {}'s value torn",
                                     String::from_utf8_lossy(k)
                                 );
@@ -330,12 +370,21 @@ fn handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole() 
         let writers: Vec<_> = handles
             .enumerate()
             .map(|(t, r)| {
-                let db = &db;
+                let (db, on) = (&db, &on);
                 s.spawn(move || {
                     for round in 0..ROUNDS {
                         for i in 0..KEYS {
-                            let v = [(1 + (t * 31 + round * 7 + i) % 250) as u8; 64];
+                            if t == 0 {
+                                on.store(i, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            let v = vec![(1 + (t * 31 + round * 7 + i) % 250) as u8; vlen(i)];
                             write(db, || r.put(&key(i), &v));
+                        }
+                        // A freeze a round, beside the others' writes: the
+                        // key set fits a table, which overwrites in place do
+                        // not grow.
+                        if t == 0 {
+                            db.lock().unwrap().seal().unwrap();
                         }
                     }
                     r.rewrites_made()
@@ -367,7 +416,7 @@ fn handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole() 
     let hold = |db: &Db, when: &str| {
         for i in 0..KEYS {
             let v = values(db, &key(i));
-            assert!(v.len() == 1 && whole(&v[0]), "{when}: key {i}: {v:?}");
+            assert!(v.len() == 1 && whole(i, &v[0]), "{when}: key {i}: {v:?}");
         }
     };
     hold(&db, "before the flush");
@@ -380,40 +429,26 @@ fn handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole() 
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A table its freeze has closed takes no write: a handle's put started
-/// once the freeze has closed and settled the table, and before it has
-/// published it frozen, is answered as a full table's is, with nothing
-/// written and nothing overwritten, and made again after the flush it
-/// lands in the next table. A frozen table is then one nothing writes, as
+/// A table its freeze has closed takes no write: a handle's write, plain or
+/// on condition, started once the freeze has closed and settled the table,
+/// and before it has published it frozen, is answered as a full table's
+/// is, with nothing written and nothing overwritten, and made again after
+/// the flush it lands in the next table. A frozen table is then one nothing
+/// writes, as
 /// the one writer's is: a write that landed in it after its publish was
 /// one a scan made before it had sorted the table without.
 #[test]
 fn a_put_into_a_table_its_freeze_closed_is_refused() {
-    // A table that overwrites its puts where they lie, and one that lays
-    // every write down: each is closed to every write.
-    for in_place in [true, false] {
-        a_closed_table_refuses(in_place);
-    }
-}
-
-fn a_closed_table_refuses(in_place: bool) {
     let _w = Watchdog::arm("the closed-table test waited a minute");
-    let d = scratch(if in_place { "closed" } else { "closed-laid" });
-    let mut db = Db::create(
-        &d,
-        Options {
-            shared_in_place: in_place,
-            ..options(1 << 20)
-        },
-    )
-    .unwrap();
+    let d = scratch("closed");
+    let mut db = Db::create(&d, options(1 << 20)).unwrap();
     let r = db.reader().unwrap();
     assert!(r.put(b"k", &[1u8; 64]).unwrap());
     assert!(r.put(b"k", &[2u8; 64]).unwrap());
     assert_eq!(
         r.rewrites_made(),
-        u64::from(in_place),
-        "a put of its length overwrote in place where the table does"
+        1,
+        "a put of its length overwrote in place"
     );
     db.hold_shared_closed(true);
     let r = std::thread::scope(|s| {
@@ -421,6 +456,8 @@ fn a_closed_table_refuses(in_place: bool) {
             while !r.shared_closed_holding() {
                 std::thread::yield_now();
             }
+            // The freeze let go however this thread ends.
+            let go = OnDrop(|| r.release_shared_closed());
             let before = r.rewrites_made();
             // Every kind of write, each refused.
             let mut read = 0;
@@ -433,9 +470,21 @@ fn a_closed_table_refuses(in_place: bool) {
             ];
             assert_eq!(refused, [false; 5], "a closed table took a write");
             assert_eq!(read, 0, "a refused read-modify-write read its key");
+            // And every conditional write, each on the condition that holds:
+            // of a key the table holds, and of one it lacks.
+            let cond = [
+                r.put_if(b"k", Some(&[2u8; 64]), &[5u8; 64]).unwrap(),
+                r.put_if(b"new", None, b"v").unwrap(),
+                r.delete_if(b"k", Some(&[2u8; 64])).unwrap(),
+            ];
+            assert_eq!(
+                cond,
+                [supdb::CondWrite::Full; 3],
+                "a closed table took a conditional write"
+            );
             assert_eq!(r.rewrites_made(), before, "a closed table was overwritten");
             assert_eq!(handle_values(&r, b"k"), vec![vec![2u8; 64]]);
-            r.release_shared_closed();
+            drop(go);
             r
         });
         db.flush().unwrap();
@@ -605,102 +654,80 @@ fn a_freeze_lets_go_of_a_writer_dropped_inside_its_grace() {
 /// with a put, and over one whose live chain is an append on the
 /// partition's value, which the read takes whole, oldest first.
 /// A handle's get, put and read-modify-write of a key the live table holds
-/// in one put's shape go through the record's address
-/// (`Options::shared_lean`), and every answer is the layered path's: the
-/// store with the option off answers each the same, overwrites as many in
-/// place, and counts none of them lean. A key the live table has no record
+/// in one put's shape go through the record's address, each counted lean,
+/// and answer as the store was written. A key the live table has no record
 /// of is read below it -- in the frozen table a held seal keeps, and in the
 /// partition -- as the layered read reads it, the lean probe having said
 /// the live table does not hold it.
 #[test]
-fn a_handles_lean_path_answers_what_the_layered_one_does() {
+fn a_handles_lean_path_answers_as_the_store_was_written() {
     let _w = Watchdog::arm("the lean path's test waited a minute");
-    let mut answers = Vec::new();
-    for lean in [true, false] {
-        let d = scratch(if lean { "lean" } else { "nolean" });
-        let mut db = Db::create(
-            &d,
-            Options {
-                shared_lean: lean,
-                ..options(1 << 20)
-            },
-        )
-        .unwrap();
-        db.put(b"part", b"p1");
-        db.put(b"frozen", b"f0");
-        db.put(b"base", b"b0");
-        db.commit().unwrap();
-        db.flush().unwrap();
-        let r = db.reader().unwrap();
-        let rmw = |k: &[u8], v: &[u8]| {
-            let mut g = Vec::new();
-            assert!(r.rmw(k, v, |x| g.push(x.to_vec())).unwrap());
-            g
-        };
-        // A key in a frozen table, its seal's landing held.
-        assert!(r.put(b"frozen", &[9u8; 64]).unwrap());
-        db.hold_seal_landing(true);
-        db.seal().unwrap();
-        assert_eq!(db.frozen_tables(), 1, "the frozen table");
-        let mut got: Vec<Vec<Vec<u8>>> = Vec::new();
-        let ops0 = r.shared_lean_ops();
-        let probes0 = r.placed_live_probes();
-        got.push(handle_values(&r, b"frozen"));
-        got.push(handle_values(&r, b"part"));
-        assert_eq!(
-            r.shared_lean_ops(),
-            ops0,
-            "reads the live table does not end"
-        );
-        // The read below the table probes the table again only where the
-        // lean probe did not say it lacks the key. The placed read is the
-        // one that counts, and under the stride switch a form file serves
-        // the partition and the general read takes the key
-        // (`common::stride_switch`).
-        let layered = if common::stride_switch() { 0 } else { 2 };
-        assert_eq!(
-            r.placed_live_probes() - probes0,
-            if lean { 0 } else { layered },
-            "lean: {lean}: the live table probed again"
-        );
-        assert!(r.put(b"k", &[1u8; 64]).unwrap());
-        got.push(handle_values(&r, b"k"));
-        assert!(r.put(b"k", &[2u8; 64]).unwrap());
-        got.push(handle_values(&r, b"k"));
-        got.push(rmw(b"k", &[3u8; 64]));
-        got.push(handle_values(&r, b"k"));
-        got.push(rmw(b"part", b"p2"));
-        got.push(handle_values(&r, b"part"));
-        assert!(r.delete(b"k").unwrap());
-        got.push(handle_values(&r, b"k"));
-        // A chain the lean path leaves to the layered read -- an append
-        // over the partition's value, no tombstone under it -- read with
-        // the partition below it, not as a key the table lacks.
-        assert!(r.append(b"base", b"b1").unwrap());
-        got.push(handle_values(&r, b"base"));
-        // The reads of `k` and of `part` after its put, the put of `k`'s
-        // length and its read-modify-write.
-        assert_eq!(
-            r.shared_lean_ops() - ops0,
-            if lean { 7 } else { 0 },
-            "lean: {lean}"
-        );
-        got.push(vec![r.rewrites_made().to_be_bytes().to_vec()]);
-        drop(r);
-        db.hold_seal_landing(false);
-        db.flush().unwrap();
-        for k in [&b"frozen"[..], b"part", b"k"] {
-            got.push(values(&db, k));
-        }
-        answers.push(got);
-        drop(db);
-        let _ = std::fs::remove_dir_all(&d);
-    }
+    let d = scratch("lean");
+    let mut db = Db::create(&d, options(1 << 20)).unwrap();
+    db.put(b"part", b"p1");
+    db.put(b"frozen", b"f0");
+    db.put(b"base", b"b0");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let r = db.reader().unwrap();
+    let rmw = |k: &[u8], v: &[u8]| {
+        let mut g = Vec::new();
+        assert!(r.rmw(k, v, |x| g.push(x.to_vec())).unwrap());
+        g
+    };
+    // A key in a frozen table, its seal's landing held.
+    assert!(r.put(b"frozen", &[9u8; 64]).unwrap());
+    db.hold_seal_landing(true);
+    db.seal().unwrap();
+    assert_eq!(db.frozen_tables(), 1, "the frozen table");
+    let mut got: Vec<Vec<Vec<u8>>> = Vec::new();
+    let ops0 = r.shared_lean_ops();
+    let probes0 = r.placed_live_probes();
+    got.push(handle_values(&r, b"frozen"));
+    got.push(handle_values(&r, b"part"));
     assert_eq!(
-        answers[0], answers[1],
-        "the lean path's answers and the layered one's"
+        r.shared_lean_ops(),
+        ops0,
+        "reads the live table does not end"
     );
-    let a = &answers[0];
+    // The read below the table probes the table again only where the
+    // lean probe did not say it lacks the key. The placed read is the
+    // one that counts, and under the stride switch a form file serves
+    // the partition and the general read takes the key
+    // (`common::stride_switch`).
+    assert_eq!(
+        r.placed_live_probes() - probes0,
+        0,
+        "the live table probed again"
+    );
+    assert!(r.put(b"k", &[1u8; 64]).unwrap());
+    got.push(handle_values(&r, b"k"));
+    assert!(r.put(b"k", &[2u8; 64]).unwrap());
+    got.push(handle_values(&r, b"k"));
+    got.push(rmw(b"k", &[3u8; 64]));
+    got.push(handle_values(&r, b"k"));
+    got.push(rmw(b"part", b"p2"));
+    got.push(handle_values(&r, b"part"));
+    assert!(r.delete(b"k").unwrap());
+    got.push(handle_values(&r, b"k"));
+    // A chain the lean path leaves to the layered read -- an append
+    // over the partition's value, no tombstone under it -- read with
+    // the partition below it, not as a key the table lacks.
+    assert!(r.append(b"base", b"b1").unwrap());
+    got.push(handle_values(&r, b"base"));
+    // The reads of `k` and of `part` after its put, the put of `k`'s
+    // length and its read-modify-write.
+    assert_eq!(r.shared_lean_ops() - ops0, 7, "the lean operations");
+    got.push(vec![r.rewrites_made().to_be_bytes().to_vec()]);
+    drop(r);
+    db.hold_seal_landing(false);
+    db.flush().unwrap();
+    for k in [&b"frozen"[..], b"part", b"k"] {
+        got.push(values(&db, k));
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    let a = &got;
     assert_eq!(a[0], vec![vec![9u8; 64]], "the frozen table's value");
     assert_eq!(a[1], vec![b"p1".to_vec()], "the partition's");
     assert_eq!(a[4], vec![vec![2u8; 64]], "the value the rmw replaced");
@@ -764,74 +791,68 @@ fn partitioned(name: &str, o: Options) -> (PathBuf, Db, Vec<Vec<u8>>, Vec<Vec<u8
 }
 
 /// A key the shared table's lean probe finds no record of is read from
-/// its partition alone where the store has no piece and no frozen table
-/// (`Options::point_lone_absent`), and the partition is placed by the
-/// fences' words (`Options::point_fence_words`): every answer is the one
-/// the placed read gives and the one the search by bytes gives, over keys
-/// at, between and past the fences, and the reads are counted by the
-/// read that answered them. A key the table holds is the lean probe's,
-/// and a store with a frozen table is the placed read's.
+/// its partition alone where the store has no piece and no frozen table,
+/// and the partition is placed by the fences' words: every answer is the
+/// one the store was written with, over keys at, between and past the fences, and the reads are
+/// counted by the read that answered them. A key the table holds is the
+/// lean probe's, and a store with a frozen table is the placed read's.
 #[test]
 fn a_key_the_live_table_lacks_is_read_from_its_partition_alone() {
     let _w = Watchdog::arm("the lone read's test waited a minute");
-    let mut answers = Vec::new();
-    for (lone, words) in [(true, true), (false, true), (true, false)] {
-        let (d, mut db, keys, absent) = partitioned(
-            &format!("lone-{lone}-{words}"),
-            Options {
-                point_lone_absent: lone,
-                point_fence_words: words,
-                ..options(1 << 20)
-            },
-        );
-        assert!(db.segments() > 4, "partitions: {}", db.segments());
-        let r = db.reader().unwrap();
-        let mut got: Vec<Vec<Vec<u8>>> = Vec::new();
-        let (lone0, layer0) = r.point_lean_reads();
-        for k in keys.iter().chain(&absent) {
-            got.push(handle_values(&r, k));
-        }
-        let (lone1, layer1) = r.point_lean_reads();
-        // Under the stride switch a form file serves the partitions and
-        // the general read takes every key (`common::stride_switch`).
-        if !common::stride_switch() {
-            let n = (keys.len() + absent.len()) as u64;
-            assert_eq!(
-                (lone1 - lone0, layer1 - layer0),
-                if lone { (n, 0) } else { (0, n) },
-                "lone {lone}, words {words}: the reads by the read that answered"
-            );
-        }
-        // A key the table holds, and then a store with a frozen table.
-        assert!(r.put(&keys[5], b"live").unwrap());
-        let ops0 = r.shared_lean_ops();
-        got.push(handle_values(&r, &keys[5]));
-        assert_eq!(
-            r.shared_lean_ops() - ops0,
-            1,
-            "the table's key is the lean probe's"
-        );
-        assert!(r.put(&keys[7], b"frozen").unwrap());
-        db.hold_seal_landing(true);
-        db.seal().unwrap();
-        assert_eq!(db.frozen_tables(), 1, "the frozen table");
-        let (lone2, _) = r.point_lean_reads();
-        got.push(handle_values(&r, &keys[7]));
-        got.push(handle_values(&r, &keys[9]));
-        assert_eq!(
-            r.point_lean_reads().0,
-            lone2,
-            "a frozen table is the placed read's"
-        );
-        drop(r);
-        db.hold_seal_landing(false);
-        drop(db);
-        let _ = std::fs::remove_dir_all(&d);
-        answers.push(got);
+    let (d, mut db, keys, absent) = partitioned("lone", options(1 << 20));
+    assert!(db.segments() > 4, "partitions: {}", db.segments());
+    let r = db.reader().unwrap();
+    let mut got: Vec<Vec<Vec<u8>>> = Vec::new();
+    let (lone0, layer0) = r.point_lean_reads();
+    for k in keys.iter().chain(&absent) {
+        got.push(handle_values(&r, k));
     }
-    assert_eq!(answers[0], answers[1], "the lone read and the placed one");
-    assert_eq!(answers[0], answers[2], "the search by words and by bytes");
-    let a = &answers[0];
+    let (lone1, layer1) = r.point_lean_reads();
+    // Every key's value is itself, and the keys the store lacks read absent.
+    for (k, v) in keys.iter().chain(&absent).zip(&got) {
+        let want = if keys.contains(k) {
+            vec![k.clone()]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(v, &want, "{}", String::from_utf8_lossy(k));
+    }
+    // Under the stride switch a form file serves the partitions and
+    // the general read takes every key (`common::stride_switch`).
+    if !common::stride_switch() {
+        let n = (keys.len() + absent.len()) as u64;
+        assert_eq!(
+            (lone1 - lone0, layer1 - layer0),
+            (n, 0),
+            "the reads by the read that answered"
+        );
+    }
+    // A key the table holds, and then a store with a frozen table.
+    assert!(r.put(&keys[5], b"live").unwrap());
+    let ops0 = r.shared_lean_ops();
+    got.push(handle_values(&r, &keys[5]));
+    assert_eq!(
+        r.shared_lean_ops() - ops0,
+        1,
+        "the table's key is the lean probe's"
+    );
+    assert!(r.put(&keys[7], b"frozen").unwrap());
+    db.hold_seal_landing(true);
+    db.seal().unwrap();
+    assert_eq!(db.frozen_tables(), 1, "the frozen table");
+    let (lone2, _) = r.point_lean_reads();
+    got.push(handle_values(&r, &keys[7]));
+    got.push(handle_values(&r, &keys[9]));
+    assert_eq!(
+        r.point_lean_reads().0,
+        lone2,
+        "a frozen table is the placed read's"
+    );
+    drop(r);
+    db.hold_seal_landing(false);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    let a = &got;
     assert!(
         a.iter().filter(|v| v.is_empty()).count() >= 4,
         "the keys the store lacks read absent"
@@ -847,20 +868,18 @@ fn a_key_the_live_table_lacks_is_read_from_its_partition_alone() {
 
 /// A handle whose read fell below the shared table asks for its next key's
 /// partition slot before it probes the table, and hands the key's word
-/// and partition to the read below (`Options::shared_fall_ahead`): a run
-/// of reads below the table asks at every read after its first, a read
-/// the table ends stops the asks, and every key, in whichever partition,
-/// reads back. Under `shared_fall_always` every read asks; with the
-/// option off none does, and the answers are the same.
+/// and partition to the read below: a run of reads below the table asks
+/// at every read after its first, a read the table ends stops the asks,
+/// and every key, in whichever partition, reads back. Under
+/// `shared_fall_always` every read asks, and the answers are the same.
 #[test]
 fn a_handle_whose_read_fell_below_the_table_asks_for_the_next_partition_first() {
     let _w = Watchdog::arm("the fall-ahead test waited a minute");
     let mut answers = Vec::new();
-    for (fall, always) in [(true, false), (true, true), (false, false)] {
+    for always in [false, true] {
         let (d, db, keys, absent) = partitioned(
-            &format!("fall-{fall}-{always}"),
+            &format!("fall-{always}"),
             Options {
-                shared_fall_ahead: fall,
                 shared_fall_always: always,
                 ..options(1 << 20)
             },
@@ -873,11 +892,7 @@ fn a_handle_whose_read_fell_below_the_table_asks_for_the_next_partition_first() 
             // whose slots the read does not ask for
             // (`common::stride_switch`).
             if !common::stride_switch() {
-                assert_eq!(
-                    r.shared_fall_asks(),
-                    want,
-                    "fall {fall}, always {always}: {what}"
-                );
+                assert_eq!(r.shared_fall_asks(), want, "always {always}: {what}");
             }
         };
         got.push(handle_values(&r, b"hot"));
@@ -891,11 +906,11 @@ fn a_handle_whose_read_fell_below_the_table_asks_for_the_next_partition_first() 
             got.push(handle_values(&r, k));
         }
         let n = (keys.len() + absent.len()) as u64;
-        let after = if fall { n } else { 0 } + if always { 2 } else { 0 };
+        let after = n + if always { 2 } else { 0 };
         asks(after, "every read after one that fell");
         got.push(handle_values(&r, b"hot"));
         got.push(handle_values(&r, &keys[1]));
-        let after = after + if fall { 1 } else { 0 } + u64::from(always);
+        let after = after + 1 + u64::from(always);
         asks(after, "the read after the table's");
         // A read the table's chain leaves to the read below -- an append
         // over the partition's value -- found a record, and asks nothing
@@ -904,15 +919,17 @@ fn a_handle_whose_read_fell_below_the_table_asks_for_the_next_partition_first() 
         got.push(handle_values(&r, &keys[2]));
         got.push(handle_values(&r, &keys[3]));
         got.push(handle_values(&r, &keys[4]));
-        let after = after + 2 * u64::from(fall) + u64::from(always);
+        let after = after + 2 + u64::from(always);
         asks(after, "the read after a chain the table does not end");
         drop(r);
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
         answers.push(got);
     }
-    assert_eq!(answers[0], answers[2], "the asks and none");
-    assert_eq!(answers[1], answers[2], "an ask at every read and none");
+    assert_eq!(
+        answers[0], answers[1],
+        "the asks after a fall and at every read"
+    );
     for (i, v) in answers[0][2..].iter().enumerate().take(5) {
         assert!(!v.is_empty(), "key {i} reads back");
     }
@@ -921,150 +938,117 @@ fn a_handle_whose_read_fell_below_the_table_asks_for_the_next_partition_first() 
 /// A handle's read-modify-write of a key the shared table has no record of
 /// reads the key below the table in the pin its lean probe was made in,
 /// with the key's partition asked for ahead of that probe where the last
-/// read fell below (`Options::shared_rmw_absent`): over keys at, between
-/// and past the fences, each first touch is given the partition's value
-/// and puts its own, a second touch is the lean overwrite's, and after one
-/// the next first touch asks for nothing ahead. The answers are the ones
-/// the read-modify-write that probes the table again gives.
+/// read fell below: over keys at, between and past the fences, each first
+/// touch is given the partition's value and puts its own, a second touch is
+/// the lean overwrite's, and after one the next first touch asks for
+/// nothing ahead.
 #[test]
 fn a_handles_rmw_of_a_key_the_table_lacks_reads_it_below_in_one_pin() {
     let _w = Watchdog::arm("the rmw-below test waited a minute");
-    let mut answers = Vec::new();
-    for absent in [true, false] {
-        let (d, db, keys, missing) = partitioned(
-            &format!("rmwbelow-{absent}"),
-            Options {
-                shared_rmw_absent: absent,
-                ..options(1 << 20)
-            },
-        );
-        let r = db.reader().unwrap();
-        let rmw = |k: &[u8], v: &[u8]| {
-            let mut g = Vec::new();
-            assert!(r.rmw(k, v, |x| g.push(x.to_vec())).unwrap());
-            g
-        };
-        // Under the stride switch a form file serves the partitions, whose
-        // slots the read does not ask for (`common::stride_switch`).
-        let asks = |want: u64, what: &str| {
-            if !common::stride_switch() {
-                assert_eq!(r.shared_fall_asks(), want, "absent {absent}: {what}");
-            }
-        };
-        let mut got: Vec<Vec<Vec<u8>>> = Vec::new();
-        let (lone0, _) = r.point_lean_reads();
-        for k in keys.iter().chain(&missing) {
-            got.push(rmw(k, &[7u8; 16]));
-        }
-        let n = (keys.len() + missing.len()) as u64;
-        // Each first touch read the partition alone, the table known not to
-        // hold the key (`Options::point_lone_absent`), in either shape.
+    let (d, db, keys, missing) = partitioned("rmwbelow", options(1 << 20));
+    let r = db.reader().unwrap();
+    let rmw = |k: &[u8], v: &[u8]| {
+        let mut g = Vec::new();
+        assert!(r.rmw(k, v, |x| g.push(x.to_vec())).unwrap());
+        g
+    };
+    // Under the stride switch a form file serves the partitions, whose
+    // slots the read does not ask for (`common::stride_switch`).
+    let asks = |want: u64, what: &str| {
         if !common::stride_switch() {
-            assert_eq!(
-                r.point_lean_reads().0 - lone0,
-                n,
-                "absent {absent}: the reads below"
-            );
+            assert_eq!(r.shared_fall_asks(), want, "{what}");
         }
-        assert_eq!(
-            r.shared_rmw_below(),
-            if absent { n } else { 0 },
-            "absent {absent}: the first touches read below in their pin"
-        );
-        // Every first touch but the first asks, after one that fell, both
-        // where the read-modify-write asks and where its read does.
-        asks(n - 1, "the first touches after the first");
-        // A second touch is the lean overwrite's. Where the read-modify-write
-        // asks ahead itself, the first second touch after a first touch
-        // asks, and its overwrite ends the run of reads below: the get after
-        // it asks nothing. Where it does not, the get asks, the mark left by
-        // the read before the overwrite.
-        let ops0 = r.shared_lean_ops();
-        got.push(rmw(&keys[0], &[8u8; 16]));
-        asks(n - 1 + u64::from(absent), "a second touch after a first");
-        let mut fresh = b"pk-0000".to_vec();
-        fresh.extend_from_slice(b"-new");
-        got.push(handle_values(&r, &fresh));
-        asks(n, "the get after a second touch");
-        for k in keys.iter().skip(1).take(19) {
-            got.push(rmw(k, &[8u8; 16]));
-        }
-        assert_eq!(
-            r.shared_lean_ops() - ops0,
-            20,
-            "a second touch is the lean overwrite's"
-        );
-        got.push(rmw(&fresh, &[9u8; 16]));
-        for k in keys.iter().chain(&missing).chain([&fresh]) {
-            got.push(handle_values(&r, k));
-        }
-        if absent {
-            for (k, g) in keys.iter().zip(&got) {
-                assert_eq!(g, &vec![k.clone()], "the partition's value of {k:?}");
-            }
-            for g in &got[keys.len()..keys.len() + missing.len()] {
-                assert!(g.is_empty(), "a key the store lacks");
-            }
-        }
-        drop(r);
-        drop(db);
-        let _ = std::fs::remove_dir_all(&d);
-        answers.push(got);
+    };
+    let mut got: Vec<Vec<Vec<u8>>> = Vec::new();
+    let (lone0, _) = r.point_lean_reads();
+    for k in keys.iter().chain(&missing) {
+        got.push(rmw(k, &[7u8; 16]));
     }
-    assert_eq!(answers[0], answers[1], "one pin and three probes");
+    let n = (keys.len() + missing.len()) as u64;
+    // Each first touch read the partition alone, the table known not to
+    // hold the key.
+    if !common::stride_switch() {
+        assert_eq!(r.point_lean_reads().0 - lone0, n, "the reads below");
+    }
+    assert_eq!(
+        r.shared_rmw_below(),
+        n,
+        "the first touches read below in their pin"
+    );
+    // Every first touch but the first asks, after one that fell, both
+    // where the read-modify-write asks and where its read does.
+    asks(n - 1, "the first touches after the first");
+    // A second touch is the lean overwrite's. The read-modify-write asks
+    // ahead itself, so the first second touch after a first touch asks,
+    // and its overwrite ends the run of reads below: the get after it asks
+    // nothing.
+    let ops0 = r.shared_lean_ops();
+    got.push(rmw(&keys[0], &[8u8; 16]));
+    asks(n, "a second touch after a first");
+    let mut fresh = b"pk-0000".to_vec();
+    fresh.extend_from_slice(b"-new");
+    got.push(handle_values(&r, &fresh));
+    asks(n, "the get after a second touch");
+    for k in keys.iter().skip(1).take(19) {
+        got.push(rmw(k, &[8u8; 16]));
+    }
+    assert_eq!(
+        r.shared_lean_ops() - ops0,
+        20,
+        "a second touch is the lean overwrite's"
+    );
+    got.push(rmw(&fresh, &[9u8; 16]));
+    for k in keys.iter().chain(&missing).chain([&fresh]) {
+        got.push(handle_values(&r, k));
+    }
+    for (k, g) in keys.iter().zip(&got) {
+        assert_eq!(g, &vec![k.clone()], "the partition's value of {k:?}");
+    }
+    for g in &got[keys.len()..keys.len() + missing.len()] {
+        assert!(g.is_empty(), "a key the store lacks");
+    }
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A handle's gets and puts read no length of the live table it shares,
-/// whose inserts leave the length to its readers
-/// (`Options::shared_len_lazy`): after a handle's inserts and its gets of
-/// them, the length is where the inserts left it, and the handle's scan
-/// carries it over every entry written and lists every key. With the
-/// option off the inserts carry it themselves.
+/// whose inserts leave the length to its readers: after a handle's inserts
+/// and its gets of them, the length is where the inserts left it, and the
+/// handle's scan carries it over every entry written and lists every key.
 #[test]
 fn a_handles_point_operations_leave_the_shared_length_and_a_scan_carries_it() {
-    for lazy in [true, false] {
-        let d = scratch(if lazy { "lazylen" } else { "eagerlen" });
-        let db = Db::create(
-            &d,
-            Options {
-                shared_len_lazy: lazy,
-                ..options(1 << 20)
-            },
-        )
-        .unwrap();
-        let r = db.reader().unwrap();
-        for i in 0..50 {
-            assert!(r.put(&common_key(i), b"v").unwrap());
-        }
-        for i in 0..50 {
-            assert_eq!(handle_values(&r, &common_key(i)), vec![b"v".to_vec()]);
-        }
-        assert_eq!(
-            r.shared_len_carried(),
-            if lazy { 0 } else { 50 },
-            "lazy {lazy}: the length after the inserts and the gets"
-        );
-        let mut keys = Vec::new();
-        r.scan(b"common-", 100, kv(&mut |k, _| keys.push(k.to_vec())))
-            .unwrap();
-        assert_eq!(
-            keys,
-            (0..50).map(common_key).collect::<Vec<_>>(),
-            "lazy {lazy}"
-        );
-        assert_eq!(
-            r.shared_len_carried(),
-            50,
-            "lazy {lazy}: carried by the scan"
-        );
-        drop(r);
-        drop(db);
-        let _ = std::fs::remove_dir_all(&d);
+    let d = scratch("lazylen");
+    let db = Db::create(&d, options(1 << 20)).unwrap();
+    let r = db.reader().unwrap();
+    for i in 0..50 {
+        assert!(r.put(&common_key(i), b"v").unwrap());
     }
+    for i in 0..50 {
+        assert_eq!(handle_values(&r, &common_key(i)), vec![b"v".to_vec()]);
+    }
+    assert_eq!(
+        r.shared_len_carried(),
+        0,
+        "the length after the inserts and the gets"
+    );
+    let mut keys = Vec::new();
+    r.scan(b"common-", 100, kv(&mut |k, _| keys.push(k.to_vec())))
+        .unwrap();
+    assert_eq!(
+        keys,
+        (0..50).map(common_key).collect::<Vec<_>>(),
+        "the scan's keys"
+    );
+    assert_eq!(r.shared_len_carried(), 50, "carried by the scan");
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_handles_rmw_reads_what_the_key_held_and_puts_its_value() {
+    let _w = Watchdog::arm("the rmw's test waited a minute");
     let d = scratch("rmw");
     let mut db = Db::create(&d, options(1 << 20)).unwrap();
     db.put(b"loaded", b"base");
@@ -1171,6 +1155,656 @@ fn rmws_on_threads_each_replace_the_value_they_read() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Handles on four threads read-modify-write three hot keys
+/// (`Reader::rmw`), each putting a value of its own, under a table small
+/// enough to freeze many times over, so that each fresh table lacks each
+/// key and its first write of it is a read below the table and an insert
+/// the threads race for. Of each key, every value but the last is read by
+/// exactly one of them and the last by none. The race is made wide by a
+/// hold in `a_handles_rmw_that_another_write_comes_between_reads_again`;
+/// here it is run as it comes, the reads below counted.
+#[test]
+fn rmws_on_threads_over_keys_a_fresh_table_lacks_each_replace_the_value_they_read() {
+    const THREADS: usize = 4;
+    const HOT: usize = 3;
+    const EACH: usize = 3000;
+    let _w = Watchdog::arm("the spread rmw test waited a minute");
+    let d = scratch("rmwspread");
+    let mut db = Db::create(&d, options(32 << 10)).unwrap();
+    let hot = |k: usize| format!("hot-{k}").into_bytes();
+    for k in 0..HOT {
+        db.put(&hot(k), b"start");
+    }
+    db.commit().unwrap();
+    let handles: Vec<supdb::Reader> = (0..THREADS).map(|_| db.reader().unwrap()).collect();
+    let seals0 = db.seal_waits().joins;
+    let db = Mutex::new(db);
+    let go = std::sync::Barrier::new(THREADS);
+    type Seen = Vec<(usize, Vec<u8>, Vec<u8>)>;
+    let (seen, (below, again)): (Vec<Seen>, (u64, u64)) = std::thread::scope(|s| {
+        let threads: Vec<_> = handles
+            .into_iter()
+            .enumerate()
+            .map(|(t, r)| {
+                let (db, go) = (&db, &go);
+                s.spawn(move || {
+                    go.wait();
+                    let mut mine = Vec::with_capacity(EACH * HOT);
+                    for i in 0..EACH {
+                        let k = (i + t) % HOT;
+                        let v = format!("{t}-{i}").into_bytes();
+                        let mut read = Vec::new();
+                        // Ballast with each, so the table fills.
+                        let ballast = [b'o'; 100];
+                        write(db, || r.put(&own_key(t, i), &ballast));
+                        write(db, || {
+                            read.clear();
+                            r.rmw(&hot(k), &v, vf(&mut |x| read.push(x.to_vec())))
+                        });
+                        assert_eq!(read.len(), 1, "one value read: {read:?}");
+                        mine.push((k, read.pop().unwrap(), v));
+                    }
+                    (mine, (r.shared_rmw_below(), r.cond_again()))
+                })
+            })
+            .collect();
+        let mut counts = (0, 0);
+        let seen = threads
+            .into_iter()
+            .map(|h| {
+                let (mine, (below, again)) = h.join().unwrap();
+                counts.0 += below;
+                counts.1 += again;
+                mine
+            })
+            .collect();
+        (seen, counts)
+    });
+    let mut db = db.into_inner().unwrap();
+    // The seals land on the segment work's thread, some still in flight as
+    // the writes end: counted once they have.
+    db.settle().unwrap();
+    assert!(
+        db.seal_waits().joins > seals0 + 3,
+        "the table froze between the rmws"
+    );
+    assert!(
+        below > HOT as u64 * 3,
+        "the rmws read the keys below a fresh table: {below}"
+    );
+    eprintln!("rmws read below the table {below}, made again {again}");
+    let seen: Vec<_> = seen.into_iter().flatten().collect();
+    for k in 0..HOT {
+        let mut read = std::collections::HashMap::<&[u8], usize>::new();
+        let mut written = Vec::new();
+        for (_, r, w) in seen.iter().filter(|(kk, _, _)| *kk == k) {
+            *read.entry(r.as_slice()).or_default() += 1;
+            written.push(w.as_slice());
+        }
+        let last = values(&db, &hot(k));
+        assert_eq!(last.len(), 1, "hot key {k}: one value");
+        assert_eq!(
+            read.get(b"start".as_slice()),
+            Some(&1),
+            "hot key {k}: the first value read once"
+        );
+        for w in written {
+            let n = read.get(w).copied().unwrap_or(0);
+            let want = usize::from(w != last[0].as_slice());
+            assert_eq!(
+                n,
+                want,
+                "hot key {k}: {} read by {n} rmws",
+                String::from_utf8_lossy(w)
+            );
+        }
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A handle's read-modify-write of a key the live table lacks, held past
+/// its read of the key below the table (`Reader::hold_rmw_reads`), while
+/// another handle puts the key: the held one finds the key in the table
+/// with a newer value than it read, reads again, and replaces the other's
+/// value, handed that value and not the one below. And held past its probe
+/// instead (`Reader::hold_cond_inserts`), over a key that is nowhere: the
+/// other's insert takes the slot, and the held one reads again the same.
+#[test]
+fn a_handles_rmw_that_another_write_comes_between_reads_again() {
+    let _w = Watchdog::arm("the held rmw test waited a minute");
+    let d = scratch("rmwagain");
+    let mut db = Db::create(&d, options(64 << 20)).unwrap();
+    db.put(b"seen", b"below");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let (mut a, b) = (db.reader().unwrap(), db.reader().unwrap());
+    for (n, (what, key)) in [("read", b"seen".as_slice()), ("insert", b"fresh")]
+        .into_iter()
+        .enumerate()
+    {
+        let hold = |on: bool| {
+            if what == "read" {
+                b.hold_rmw_reads(on)
+            } else {
+                b.hold_cond_inserts(on)
+            }
+        };
+        hold(true);
+        let (got, back) = std::thread::scope(|s| {
+            let h = s.spawn(move || {
+                let mut got = Vec::new();
+                assert!(a
+                    .rmw(key, b"from a", vf(&mut |x| got.push(x.to_vec())))
+                    .unwrap());
+                (got, a)
+            });
+            while !b.cond_insert_held() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(b.put(key, b"from b").unwrap(), "{what}: the other's put");
+            hold(false);
+            h.join().unwrap()
+        });
+        a = back;
+        assert_eq!(
+            got,
+            vec![b"from b".to_vec()],
+            "{what}: the value the put replaced"
+        );
+        assert_eq!(a.cond_again() as usize, n + 1, "{what}: read again once");
+        assert_eq!(
+            handle_values(&a, key),
+            vec![b"from a".to_vec()],
+            "{what}: the held one's value last"
+        );
+    }
+    drop((a, b));
+    db.flush().unwrap();
+    assert_eq!(values(&db, b"seen"), vec![b"from a".to_vec()]);
+    assert_eq!(values(&db, b"fresh"), vec![b"from a".to_vec()]);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Handles on four threads increment three hot keys, each read and then
+/// put back one more on condition (`Reader::put_if`), a refused put tried
+/// again from a fresh read, under a table small enough to freeze many
+/// times over, so each key stands now below the live table and now in it,
+/// and each fresh table's first write of it is an insert the threads race
+/// for. Every increment lands: each key reads the number of them, on the
+/// handles, the writer, and after a flush and a reopen; puts were refused
+/// on the way, and the writer's own conditional puts beside them land too.
+#[test]
+fn threads_incrementing_hot_keys_on_condition_lose_no_update() {
+    const THREADS: usize = 4;
+    const HOT: usize = 3;
+    const EACH: usize = 2500;
+    let _w = Watchdog::arm("the conditional writes' test waited a minute");
+    let d = scratch("putif-hot");
+    let mut db = Db::create(&d, options(32 << 10)).unwrap();
+    let hot = |k: usize| format!("hot-{k}").into_bytes();
+    for k in 0..HOT {
+        assert!(
+            db.put_if(&hot(k), None, b"0").unwrap(),
+            "a key with no value is expected as none"
+        );
+    }
+    // Ballast, so a table fills and freezes between the increments.
+    for i in 0..400 {
+        db.put(&own_key(9, i), &[b'b'; 100]);
+    }
+    db.commit().unwrap();
+    let handles: Vec<supdb::Reader> = (0..THREADS).map(|_| db.reader().unwrap()).collect();
+    let seals0 = db.seal_waits().joins;
+    let db = Mutex::new(db);
+    let go = std::sync::Barrier::new(THREADS + 1);
+    let (refused, lost) = std::thread::scope(|s| {
+        let threads: Vec<_> = handles
+            .into_iter()
+            .enumerate()
+            .map(|(t, r)| {
+                let (db, go) = (&db, &go);
+                s.spawn(move || {
+                    go.wait();
+                    let mut refused = 0u64;
+                    for i in 0..EACH {
+                        for k in 0..HOT {
+                            let key = hot(k);
+                            loop {
+                                let cur = handle_values(&r, &key);
+                                assert_eq!(cur.len(), 1, "one value: {cur:?}");
+                                let n: u64 = std::str::from_utf8(&cur[0]).unwrap().parse().unwrap();
+                                let next = (n + 1).to_string();
+                                // The window between the read and the put
+                                // given to the other threads, so that they
+                                // race in it however the machine runs them.
+                                std::thread::yield_now();
+                                match r.put_if(&key, Some(&cur[0]), next.as_bytes()).unwrap() {
+                                    supdb::CondWrite::Applied => break,
+                                    supdb::CondWrite::Refused => refused += 1,
+                                    supdb::CondWrite::Full => db.lock().unwrap().commit().unwrap(),
+                                }
+                            }
+                            // Ballast of this thread's own between them.
+                            if i % 4 == 0 {
+                                write(db, || r.put(&own_key(t, i * HOT + k), &[b'o'; 100]));
+                            }
+                        }
+                    }
+                    (refused, r.cond_again())
+                })
+            })
+            .collect();
+        // The writer increments beside them, through its own put_if.
+        go.wait();
+        let mut writer_refused = 0u64;
+        for _ in 0..200 {
+            let mut db = db.lock().unwrap();
+            loop {
+                let cur = values(&db, &hot(0));
+                let n: u64 = std::str::from_utf8(&cur[0]).unwrap().parse().unwrap();
+                if db
+                    .put_if(&hot(0), Some(&cur[0]), (n + 1).to_string().as_bytes())
+                    .unwrap()
+                {
+                    break;
+                }
+                writer_refused += 1;
+            }
+            db.commit().unwrap();
+        }
+        let mut sum = (writer_refused, 0u64);
+        for h in threads {
+            let (r, l) = h.join().unwrap();
+            sum.0 += r;
+            sum.1 += l;
+        }
+        sum
+    });
+    let mut db = db.into_inner().unwrap();
+    let want = |k: usize| {
+        (THREADS * EACH + if k == 0 { 200 } else { 0 })
+            .to_string()
+            .into_bytes()
+    };
+    for k in 0..HOT {
+        assert_eq!(
+            values(&db, &hot(k)),
+            vec![want(k)],
+            "hot key {k}: every increment landed"
+        );
+    }
+    assert!(
+        refused > 0,
+        "the threads met each other's writes: no put was refused"
+    );
+    // The seals land on the segment work's thread, some still in flight as
+    // the writes end: counted once they have.
+    db.settle().unwrap();
+    assert!(
+        db.seal_waits().joins > seals0 + 3,
+        "the table froze between the increments"
+    );
+    eprintln!("refused {refused}, inserts that lost their slot {lost}");
+    db.flush().unwrap();
+    for k in 0..HOT {
+        assert_eq!(
+            values(&db, &hot(k)),
+            vec![want(k)],
+            "hot key {k} after the flush"
+        );
+    }
+    drop(db);
+    let db = Db::open(&d, options(32 << 10)).unwrap();
+    for k in 0..HOT {
+        assert_eq!(values(&db, &hot(k)), vec![want(k)], "hot key {k} reopened");
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A handle's conditional write checks the key's newest value wherever it
+/// lies: the last of several values a key appended, in the live table and
+/// below it, and none for a key nowhere or deleted. Each refused write
+/// leaves the key's values as they were.
+#[test]
+fn a_handles_conditional_write_checks_the_newest_value_wherever_it_lies() {
+    let d = scratch("putif-newest");
+    let mut db = Db::create(&d, options(64 << 20)).unwrap();
+    db.append(b"below", b"x");
+    db.append(b"below", b"y");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let r = db.reader().unwrap();
+    assert!(r.put(b"live", b"p").unwrap());
+    assert!(r.append(b"live", b"q").unwrap());
+    use supdb::CondWrite::{Applied, Refused};
+    let cases: [(&[u8], &[u8], &[u8]); 2] = [(b"below", b"x", b"y"), (b"live", b"p", b"q")];
+    for (key, older, newest) in cases {
+        let what = String::from_utf8_lossy(key);
+        let was = handle_values(&r, key);
+        assert_eq!(
+            r.put_if(key, Some(older), b"z").unwrap(),
+            Refused,
+            "{what}: an older value"
+        );
+        assert_eq!(
+            r.put_if(key, None, b"z").unwrap(),
+            Refused,
+            "{what}: a key with values"
+        );
+        assert_eq!(
+            r.delete_if(key, Some(older)).unwrap(),
+            Refused,
+            "{what}: a delete of an older value"
+        );
+        assert_eq!(handle_values(&r, key), was, "{what}: refused, unchanged");
+        assert_eq!(
+            r.put_if(key, Some(newest), b"z").unwrap(),
+            Applied,
+            "{what}: the newest"
+        );
+        assert_eq!(handle_values(&r, key), vec![b"z".to_vec()], "{what}");
+        assert_eq!(
+            r.delete_if(key, Some(b"z")).unwrap(),
+            Applied,
+            "{what}: a delete as read"
+        );
+        assert_eq!(
+            r.put_if(key, Some(b"z"), b"w").unwrap(),
+            Refused,
+            "{what}: deleted, it holds none"
+        );
+        assert_eq!(
+            r.put_if(key, None, b"w").unwrap(),
+            Applied,
+            "{what}: deleted, expected as none"
+        );
+        assert_eq!(handle_values(&r, key), vec![b"w".to_vec()], "{what}");
+    }
+    assert_eq!(
+        r.put_if(b"nowhere", Some(b"x"), b"1").unwrap(),
+        Refused,
+        "a key nowhere holds none"
+    );
+    assert_eq!(handle_values(&r, b"nowhere"), Vec::<Vec<u8>>::new());
+    assert_eq!(r.put_if(b"nowhere", None, b"1").unwrap(), Applied);
+    drop(r);
+    db.flush().unwrap();
+    for key in [b"below".as_slice(), b"live"] {
+        assert_eq!(values(&db, key), vec![b"w".to_vec()]);
+    }
+    assert_eq!(values(&db, b"nowhere"), vec![b"1".to_vec()]);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A handle's read-modify-write of a key a full live table lacks reads it
+/// and writes nothing: `false`, its callback not called, the key as it
+/// was, and after the commit that freezes the table the same call reads
+/// the key and replaces it. A key below the table and one nowhere alike.
+#[test]
+fn a_handles_rmw_of_a_key_a_full_table_lacks_writes_nothing_and_says_so() {
+    let d = scratch("rmw-full");
+    let mut db = Db::create(&d, options(32 << 10)).unwrap();
+    db.put(b"below", b"was");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let r = db.reader().unwrap();
+    for (key, was) in [
+        (b"below".as_slice(), Some(b"was".to_vec())),
+        (b"nowhere", None),
+    ] {
+        let what = String::from_utf8_lossy(key);
+        let mut i = 0;
+        while r.put(&own_key(0, i), &[b'f'; 100]).unwrap() {
+            i += 1;
+        }
+        let mut got = Vec::new();
+        assert!(
+            !r.rmw(key, b"new", vf(&mut |v| got.push(v.to_vec())))
+                .unwrap(),
+            "{what}: the full table refuses"
+        );
+        assert!(got.is_empty(), "{what}: nothing handed over: {got:?}");
+        assert_eq!(
+            handle_values(&r, key),
+            was.iter().cloned().collect::<Vec<_>>(),
+            "{what}: as it was"
+        );
+        db.commit().unwrap();
+        assert!(
+            r.rmw(key, b"new", vf(&mut |v| got.push(v.to_vec())))
+                .unwrap(),
+            "{what}: the next table takes it"
+        );
+        assert_eq!(got, was.iter().cloned().collect::<Vec<_>>(), "{what}");
+        assert_eq!(handle_values(&r, key), vec![b"new".to_vec()], "{what}");
+    }
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The writer's own write into a shared live table the handles filled is
+/// made in the next table, a conditional one and a plain one alike, and
+/// one of a value larger than a table's cap as well: a table takes a write
+/// of any length while its values stand below the cap, and one that takes
+/// it past the cap refuses the handles' next writes until the writer's
+/// commit freezes it.
+#[test]
+fn the_writers_write_a_full_table_refuses_lands_in_the_next() {
+    let _w = Watchdog::arm("the full table's test waited a minute");
+    let d = scratch("own-full");
+    let mut db = Db::create(&d, options(32 << 10)).unwrap();
+    let r = db.reader().unwrap();
+    let fill = |r: &supdb::Reader| {
+        let mut i = 0;
+        while r.put(&own_key(0, i), &[b'f'; 100]).unwrap() {
+            i += 1;
+        }
+        assert!(i > 10, "the handle filled the table with {i} puts");
+    };
+    let huge = vec![b'h'; 256 << 10];
+    let seals0 = db.seal_waits().joins;
+    for (n, (key, value)) in [(b"cond", b"1".as_slice()), (b"huge", &huge)]
+        .into_iter()
+        .enumerate()
+    {
+        fill(&r);
+        assert!(
+            db.put_if(key, None, value).unwrap(),
+            "made in the next table"
+        );
+        assert_eq!(
+            r.put(b"between", b"1").unwrap(),
+            n == 0,
+            "the next table full only where the value took it past its cap"
+        );
+        db.commit().unwrap();
+        fill(&r);
+        db.put(&[key.as_slice(), b"-plain"].concat(), value);
+        db.commit().unwrap();
+        db.settle().unwrap();
+        assert!(
+            db.seal_waits().joins >= seals0 + 2 * (n as u64 + 1),
+            "each write found the table full and sealed it"
+        );
+    }
+    // The last value took its table past the cap too: the commit after the
+    // refusal freezes it, and the handle writes the next.
+    assert!(
+        !r.put(b"after", b"1").unwrap(),
+        "the last table past its cap"
+    );
+    db.commit().unwrap();
+    assert!(r.put(b"after", b"1").unwrap(), "the handle writes the next");
+    drop(r);
+    db.flush().unwrap();
+    assert_eq!(values(&db, b"cond"), vec![b"1".to_vec()]);
+    assert_eq!(values(&db, b"cond-plain"), vec![b"1".to_vec()]);
+    assert_eq!(values(&db, b"huge"), vec![huge.clone()]);
+    assert_eq!(values(&db, b"huge-plain"), vec![huge]);
+    assert_eq!(values(&db, b"after"), vec![b"1".to_vec()]);
+    assert_eq!(values(&db, b"between"), vec![b"1".to_vec()]);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The writer's own write into a shared live table lands however many
+/// fresh tables the handles fill before it: held past each seal it makes
+/// for room (`Reader::hold_own_seals`) while a handle fills the fresh
+/// table, the write finds three tables full in a row and is made in the
+/// fourth, a plain one and a conditional one alike. A bound on the tables
+/// asked dropped the write, or answered it as larger than a table, where
+/// the handles filled each fresh table before the writer asked it.
+#[test]
+fn the_writers_write_lands_however_many_tables_the_handles_fill_first() {
+    let _w = Watchdog::arm("the refilled tables' test waited a minute");
+    let d = scratch("own-refill");
+    let mut db = Db::create(&d, options(32 << 10)).unwrap();
+    let fill = |r: &supdb::Reader, round: usize| {
+        let mut i = 0;
+        while r.put(&own_key(round, i), &[b'f'; 100]).unwrap() {
+            i += 1;
+        }
+        assert!(i > 10, "table {round}: the handle filled it with {i} puts");
+    };
+    // The fresh tables the handle fills past the writer's seals, beside
+    // the one it filled before the write: three full in a row.
+    const REFILLS: usize = 2;
+    let mut r = db.reader().unwrap();
+    for (n, key) in [b"plain".as_slice(), b"cond"].into_iter().enumerate() {
+        let base = n * (REFILLS + 1);
+        fill(&r, base);
+        let seals0 = db.seal_waits().joins;
+        r.hold_own_seals(true);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (back, holds) = std::thread::scope(|s| {
+            let done = &done;
+            let filler = s.spawn(move || {
+                // The writer let go however this thread ends.
+                let go = OnDrop(|| {
+                    r.hold_own_seals(false);
+                    r.release_own_seal();
+                });
+                let mut holds = 0;
+                'refill: for k in 1..=REFILLS {
+                    while !r.own_seal_held() {
+                        if done.load(std::sync::atomic::Ordering::Acquire) {
+                            break 'refill;
+                        }
+                        std::thread::yield_now();
+                    }
+                    holds += 1;
+                    fill(&r, base + k);
+                    if k == REFILLS {
+                        r.hold_own_seals(false);
+                    }
+                    r.release_own_seal();
+                }
+                drop(go);
+                (r, holds)
+            });
+            {
+                // The filler let go however the write ends.
+                let _done = OnDrop(|| done.store(true, std::sync::atomic::Ordering::Release));
+                if n == 0 {
+                    db.put(key, b"1");
+                } else {
+                    assert!(
+                        db.put_if(key, None, b"1").unwrap(),
+                        "the conditional write was made"
+                    );
+                }
+            }
+            filler.join().unwrap()
+        });
+        r = back;
+        assert_eq!(
+            holds, REFILLS,
+            "{n}: the writer's write held past a seal for each table refilled"
+        );
+        db.commit().unwrap();
+        db.settle().unwrap();
+        assert!(
+            db.seal_waits().joins > seals0 + REFILLS as u64,
+            "{n}: the write sealed each table it found full"
+        );
+        assert_eq!(handle_values(&r, key), vec![b"1".to_vec()], "{n}");
+    }
+    drop(r);
+    db.flush().unwrap();
+    assert_eq!(values(&db, b"plain"), vec![b"1".to_vec()]);
+    assert_eq!(values(&db, b"cond"), vec![b"1".to_vec()]);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Two handles' conditional puts of a key the live table lacks, each
+/// having read it below the table as the value both expect: the one held
+/// between its read and its insert (`Reader::hold_cond_inserts`) finds the
+/// other's insert in the slot it read vacant, probes again, finds the key
+/// in the table with the other's value, and is refused; the key holds the
+/// other's value alone, and a delete made on condition the same way is
+/// refused as well.
+#[test]
+fn a_conditional_insert_that_loses_its_slot_is_checked_again() {
+    let _w = Watchdog::arm("the lost insert's test waited a minute");
+    let d = scratch("putif-lost");
+    let mut db = Db::create(&d, options(64 << 20)).unwrap();
+    db.put(b"seen", b"below");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let (mut a, b) = (db.reader().unwrap(), db.reader().unwrap());
+    for (what, delete) in [("put", false), ("delete", true)] {
+        let key: &'static [u8] = if delete { b"seen" } else { b"fresh" };
+        let expect: Option<&'static [u8]> = if delete { Some(b"below") } else { None };
+        b.hold_cond_inserts(true);
+        let (held, back) = std::thread::scope(|s| {
+            let h = s.spawn(move || {
+                let r = if delete {
+                    a.delete_if(key, expect).unwrap()
+                } else {
+                    a.put_if(key, expect, b"from a").unwrap()
+                };
+                (r, a)
+            });
+            while !b.cond_insert_held() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(
+                b.put_if(key, expect, b"from b").unwrap(),
+                supdb::CondWrite::Applied,
+                "{what}: the other's write made while the first is held"
+            );
+            b.hold_cond_inserts(false);
+            h.join().unwrap()
+        });
+        a = back;
+        assert_eq!(
+            held,
+            supdb::CondWrite::Refused,
+            "{what}: checked again and refused"
+        );
+        assert_eq!(
+            a.cond_again(),
+            if delete { 2 } else { 1 },
+            "{what}: the insert lost its slot"
+        );
+        assert_eq!(
+            handle_values(&a, key),
+            vec![b"from b".to_vec()],
+            "{what}: the other's value alone"
+        );
+    }
+    drop((a, b));
+    db.flush().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A store opened without the option refuses a handle's write, and one
 /// with it refuses a handle that holds a snapshot, whose pin a freeze would
 /// wait on for as long as the snapshot is held.
@@ -1196,6 +1830,154 @@ fn a_handle_writes_only_where_the_store_shares_its_table() {
     r.snapshot();
     assert!(r.put(b"k", b"v").is_err());
     drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A handle that wrote the shared table and then holds a snapshot keeps no
+/// freeze waiting: the writer's flush returns while the snapshot is held.
+#[test]
+fn a_snapshot_held_by_a_handle_that_wrote_keeps_no_freeze_waiting() {
+    let d = scratch("wrote-then-snapshot");
+    let mut db = Db::create(&d, options(256 << 10)).unwrap();
+    let r = db.reader().unwrap();
+    r.put(b"k", b"v").unwrap();
+    r.snapshot();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            db.put(b"w", b"x");
+            let flushed = db.flush();
+            let _ = tx.send(flushed.is_ok());
+        });
+        let answered = rx.recv_timeout(std::time::Duration::from_secs(20));
+        // Let the writer go whatever it was doing, so the scope ends.
+        r.release();
+        assert_eq!(
+            answered,
+            Ok(true),
+            "the writer's flush beside a snapshot held by a handle that wrote"
+        );
+    });
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Handles that take a snapshot and let it go between their writes lose no
+/// write to a freeze that passed over their snapshots' pins: two threads
+/// each put keys of their own, a snapshot held and released before every
+/// put, while a third commits without rest, under a table small enough to
+/// freeze many times; every put that answered reads back.
+#[test]
+fn writes_between_snapshots_are_lost_to_no_freeze_that_passed_them() {
+    const EACH: usize = 40_000;
+    // A hundred bytes a value, so that the table fills a dozen times.
+    let wide = |t: usize, i: usize| format!("{t}-{i}-{:f<92}", "").into_bytes();
+    let _w = Watchdog::arm("the snapshots' writers waited a minute: a freeze never let go");
+    let d = scratch("snapshots-between-writes");
+    let db = Db::create(&d, options(64 << 10)).unwrap();
+    let handles: Vec<supdb::Reader> = (0..2).map(|_| db.reader().unwrap()).collect();
+    let seals0 = db.seal_waits().joins;
+    let db = Arc::new(Mutex::new(db));
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let freezer = {
+            let (db, stop) = (&db, &stop);
+            s.spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    db.lock().unwrap().commit().unwrap();
+                }
+            })
+        };
+        let writers: Vec<_> = handles
+            .into_iter()
+            .enumerate()
+            .map(|(t, r)| {
+                let db = &db;
+                s.spawn(move || {
+                    for i in 0..EACH {
+                        r.snapshot();
+                        if i % 7 == 0 {
+                            std::thread::yield_now();
+                        }
+                        r.release();
+                        let (k, v) = (own_key(t, i), wide(t, i));
+                        write(db, || r.put(&k, &v));
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        freezer.join().unwrap();
+    });
+    let mut db = Arc::into_inner(db).unwrap().into_inner().unwrap();
+    db.flush().unwrap();
+    // The freezes' seals land on the segment work's thread: counted once
+    // they have (the threads' test above).
+    db.settle().unwrap();
+    assert!(
+        db.seal_waits().joins >= seals0 + 30,
+        "the premise: the table froze {} times beside the writes, too few",
+        db.seal_waits().joins - seals0
+    );
+    for t in 0..2 {
+        for i in 0..EACH {
+            assert_eq!(
+                values(&db, &own_key(t, i)),
+                vec![wide(t, i)],
+                "thread {t}, key {i}"
+            );
+        }
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A store whose log holds committed frames no seal covered, written by
+/// the one writer, reopened with every table shared: the replay lays the
+/// frames into the open's table, and each key reads back its value.
+#[test]
+fn a_log_written_by_one_writer_replays_into_a_store_opened_shared() {
+    let d = scratch("replayshared");
+    {
+        // The defaults: each commit a frame of the log, synced by the
+        // policy, and nothing sealed before the crash.
+        let mut db = Db::create(&d, common::options()).unwrap();
+        for i in 0..100 {
+            db.put(&own_key(0, i), format!("v{i}").as_bytes());
+        }
+        db.commit().unwrap();
+        assert_eq!(db.segments(), 0, "the premise: nothing sealed");
+        db.crash();
+    }
+    let db = Db::open(&d, options(64 << 20)).unwrap();
+    for i in 0..100 {
+        assert_eq!(
+            values(&db, &own_key(0, i)),
+            vec![format!("v{i}").into_bytes()],
+            "key {i}"
+        );
+    }
+    // The live table is the shared one: a handle's write lands, and masks
+    // the replayed value under it.
+    let r = db.reader().unwrap();
+    assert!(
+        r.put(&own_key(0, 7), b"w7").unwrap(),
+        "a handle's put found no shared table"
+    );
+    assert_eq!(values(&db, &own_key(0, 7)), vec![b"w7".to_vec()]);
+    drop(r);
+    drop(db);
+    let db = Db::open(&d, options(64 << 20)).unwrap();
+    assert_eq!(
+        values(&db, &own_key(0, 8)),
+        vec![b"v8".to_vec()],
+        "after a second open"
+    );
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }

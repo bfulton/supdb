@@ -46,7 +46,7 @@ use super::zpages::{
 };
 use super::zpages::{trailer_crc, trailer_magic};
 use crate::blob::{Blob, BlobOptions, Records, ZSource};
-use crate::bytes::{Bytes, MmapBytes};
+use crate::bytes::{AskedRange, Bytes, MmapBytes};
 use crate::flatindex::{
     compact_fixed_at, compact_fixed_tomb_at, parse_record, parse_record_tail, rd_u32, record_key,
     record_key_next,
@@ -262,7 +262,7 @@ pub(super) struct ZScan {
     /// (`Options::zpages_bulk_ahead`).
     pub aheads: u64,
     /// The entries the walk took by stepping the fence, and the groups it
-    /// opened without asking the memo again (`Options::zpages_bulk_steps`).
+    /// opened without asking the memo again.
     pub stepped: u64,
     pub absent: u64,
     /// Whether the walk's first entry was the one the handle's last seek
@@ -287,15 +287,6 @@ impl ZScan {
             end: ScanEnd::Served,
         }
     }
-}
-
-/// What the bulk walk's decode in part of the group it ends inside did
-/// (`ZFile::walk_last_part`): the records it walked, or declined for the
-/// whole decode to take, or failed with the form file out of service.
-enum PartWalk {
-    Walked(usize),
-    Declined,
-    Failed,
 }
 
 /// How a scan through the form file ended.
@@ -533,7 +524,7 @@ fn coded_record_to<F: FnMut(&[u8], &[u8])>(
 /// covered partition made inside the walk makes a buffer of its own, as a
 /// callback's nested read does.
 /// The bytes of the next entry's page a cursor asks for at the last group
-/// of a page (`Options::zpages_group_ahead`): the header, the directory and
+/// of a page: the header, the directory and
 /// the start of the first group, sixteen lines.
 const ZGROUP_AHEAD: usize = 1024;
 
@@ -582,9 +573,6 @@ pub(super) struct ZCursor<'a> {
     /// The fence entries the cursor stepped to from the one before, no
     /// search of the fence made (`Options::zpages_cursor_steps`).
     pub(super) steps: u64,
-    /// The next open is the walk's, decoded into `buf` under
-    /// `ZFile::walk_owns`; taken at the open.
-    owns_next: bool,
     /// Whether the bulk walk has asked for the pages ahead of it
     /// (`walk_until`): once a cursor, as `scan_at` asks once a walk.
     asked: bool,
@@ -638,7 +626,6 @@ impl<'a> ZCursor<'a> {
             views: 0,
             aheads: 0,
             steps: 0,
-            owns_next: false,
             asked: false,
             fell: false,
             last: Vec::new(),
@@ -820,10 +807,6 @@ impl<'a> ZCursor<'a> {
     fn open_at(&mut self, entry: &FenceEntry<'_>, j: usize) -> bool {
         let first = entry.first_rank as usize;
         self.part = None;
-        // Whether a decode goes into the memo: not for the walk's next
-        // group under `ZFile::walk_owns` (`owns_next`, set by `next_group`
-        // for this one open).
-        let memoise = !std::mem::take(&mut self.owns_next);
         self.eidx = entry.index;
         self.page_end = first
             .saturating_add(entry.count as usize)
@@ -839,7 +822,7 @@ impl<'a> ZCursor<'a> {
         }
         self.page = entry.page as usize;
         self.gidx = j;
-        // A walk's first touch of a group (`Options::zpages_scan_admit`):
+        // A walk's first touch of a group:
         // decoded into this cursor's own buffer, nothing put in the memo,
         // which takes a group at its second touch while the first's tag
         // stands (`Memo::admit`), as it does for a point read's. A scan
@@ -847,12 +830,11 @@ impl<'a> ZCursor<'a> {
         // thousands of decodes ago, its `Arc` and the group it displaced,
         // for nothing; scans that start where others did find their groups
         // still held, since the groups read once no longer turn the slots
-        // over. Where the walk's later groups are its own anyway
-        // (`ZFile::walk_owns`) this decides only the first.
-        let mut memoise = memoise;
-        if memoise && self.memo.scan_admit && self.zfile.memo {
+        // over.
+        let mut memoise = true;
+        if self.memo.scan_admit && self.zfile.memo {
             if let Ok(index) = u8::try_from(j) {
-                let (id, hashed) = (self.zfile.id, self.zfile.memo_hashed);
+                let (id, hashed) = (self.zfile.id, true);
                 if !self.memo.holds(id, entry.page, index, hashed)
                     && !self.memo.admit(id, entry.page, index)
                 {
@@ -873,10 +855,9 @@ impl<'a> ZCursor<'a> {
                 self.pview = None;
             }
             self.pview_page = self.page;
-            match self.zfile.memo_first_hit(self.memo, entry, j) {
+            match self.zfile.touch_group(self.memo, entry, j) {
                 Err(()) => None,
-                Ok(Some(hit)) => Some(hit),
-                Ok(None) => {
+                Ok(()) => {
                     if self.pview.is_none() {
                         self.pview = self
                             .zfile
@@ -994,11 +975,10 @@ impl<'a> ZCursor<'a> {
         if reads >= count {
             return None;
         }
-        // A group the memo holds is the memo's to hand over: asked already
-        // where the memo is asked first (`ZFile::memo_first_hit`).
-        if self.zfile.memo && !self.zfile.memo_first {
+        // A group the memo holds is the memo's to hand over.
+        if self.zfile.memo {
             if let Ok(index) = u8::try_from(j) {
-                let (id, hashed) = (self.zfile.id, self.zfile.memo_hashed);
+                let (id, hashed) = (self.zfile.id, true);
                 if self.memo.holds(id, entry.page, index, hashed) {
                     return None;
                 }
@@ -1147,19 +1127,12 @@ impl<'a> ZCursor<'a> {
             )
         {
             if let Some(entry) = self.zfile.fence.entry(self.eidx, self.zfile.nkeys as u32) {
-                // The walk's next group: decoded into this cursor's own
-                // buffer under `ZFile::walk_owns`, the memo asked and not
-                // written.
-                self.owns_next = self.zfile.walk_owns;
                 if self.open_at(&entry, self.gidx + 1) && !matches!(self.group, Group::Raw) {
                     self.place();
                 }
                 return;
             }
         }
-        // The next page's first group is the walk's as much as the next
-        // group of this page.
-        self.owns_next = self.zfile.walk_owns;
         // The entry after the one held is the rank's wherever the walk ran
         // off the end of an entry's records, which is every time it comes
         // here from inside a block file's run: taken by its index, and held
@@ -1195,7 +1168,6 @@ impl<'a> ZCursor<'a> {
         if !stepped {
             self.load();
         }
-        self.owns_next = false;
     }
 
     /// The record at `off` parsed for its key and the record after it: a
@@ -1429,7 +1401,7 @@ impl<'a> ZCursor<'a> {
     }
 
     /// The bulk walk from the position, for the overlay walk
-    /// (`Reader::scan_partitions` under `Options::zpages_walk_cursor`):
+    /// (`Reader::scan_partitions`):
     /// every record from here handed to `f` as `ZFile::scan_at` hands
     /// them, until `limit` records have been, or the key under the cursor
     /// is not below `until`, or the partition ends; the cursor stands at
@@ -1471,7 +1443,7 @@ impl<'a> ZCursor<'a> {
     /// unsealed key with the scan's limit still ahead. A group the run
     /// ends in is decoded as far as the run and those records reach, which
     /// for every group but the scan's last is the whole of it, in one call
-    /// (`Options::zpages_walk_part`). The first shape wanted the run alone,
+    /// (`ZMemo::scans`). The first shape wanted the run alone,
     /// and a scan's groups were begun in part at every such cut and taken
     /// on at the next run: 1.2 groups a scan begun in part in the scrambled
     /// E mix at ten million keys, at three quarters of their bytes.
@@ -2053,9 +2025,13 @@ impl<'a> ZCursor<'a> {
         self.page_end = self.zfile.nkeys;
         let (zfile, memo, rank) = (self.zfile, self.memo, self.rank as u64);
         let file = zfile.stride_bytes();
-        let len = match body.key_at_into(file, rank, self.stride_key(), &mut |p| {
-            zfile.stride_page(body, memo, p)
-        }) {
+        // SAFETY: the file the body was opened over, and `stride_page` answers ok only for a page
+        // verified over a mapped file or asked for under this read's pin (`stride_page_asked`).
+        let len = match unsafe {
+            body.key_at_into(file, rank, self.stride_key(), &mut |p| {
+                zfile.stride_page(body, memo, p)
+            })
+        } {
             Ok(k) => k.map(<[u8]>::len),
             // A sparse form's page of numbers failed its check, which took
             // the file out of service: the rest is the raw form's.
@@ -2087,7 +2063,10 @@ impl<'a> ZCursor<'a> {
     ) -> std::result::Result<ZCursor<'a>, ZSeek> {
         let mut c = ZCursor::new(memo, zfile, raw);
         let file = zfile.stride_bytes();
-        let Ok((rank, _)) = body.lower_bound(file, key, &mut |p| zfile.stride_page(body, memo, p))
+        // SAFETY: the file the body was opened over, and `stride_page` answers ok only for a page
+        // verified over a mapped file or asked for under this read's pin (`stride_page_asked`).
+        let Ok((rank, _)) =
+            (unsafe { body.lower_bound(file, key, &mut |p| zfile.stride_page(body, memo, p)) })
         else {
             return Err(ZSeek::Fallback);
         };
@@ -2106,7 +2085,10 @@ impl<'a> ZCursor<'a> {
         let (zfile, memo) = (self.zfile, self.memo);
         let file = zfile.stride_bytes();
         let Ok((rank, at)) =
-            body.lower_bound(file, until, &mut |p| zfile.stride_page(body, memo, p))
+            // SAFETY: the file the body was opened over, and `stride_page` answers ok only for a
+            // page verified over a mapped file or asked for under this read's pin
+            // (`stride_page_asked`).
+            (unsafe { body.lower_bound(file, until, &mut |p| zfile.stride_page(body, memo, p)) })
         else {
             // A sparse form's page of numbers failed its check: the cut is
             // the raw form's, as it is from a cursor fallen any other way.
@@ -2132,13 +2114,17 @@ impl<'a> ZCursor<'a> {
         let (zfile, memo, rank, len) = (self.zfile, self.memo, self.rank as u64, self.key_at.1);
         let file = zfile.stride_bytes();
         let direct = memo.stride_direct;
-        let stepped = body.step_key(
-            file,
-            rank,
-            &mut self.stride_key()[..len],
-            direct,
-            &mut |p| zfile.stride_page(body, memo, p),
-        );
+        // SAFETY: the file the body was opened over, and `stride_page` answers ok only for a page
+        // verified over a mapped file or asked for under this read's pin (`stride_page_asked`).
+        let stepped = unsafe {
+            body.step_key(
+                file,
+                rank,
+                &mut self.stride_key()[..len],
+                direct,
+                &mut |p| zfile.stride_page(body, memo, p),
+            )
+        };
         match stepped {
             Err(_) => self.fall(),
             Ok(by_field) => memo.count_stride_direct(u64::from(by_field)),
@@ -2166,9 +2152,13 @@ impl<'a> ZCursor<'a> {
         }
         let memo = self.memo;
         let file = zfile.stride_bytes();
-        match body.values_at(file, self.rank as u64, &mut |p| {
-            zfile.stride_page(body, memo, p)
-        }) {
+        // SAFETY: the file the body was opened over, and `stride_page` answers ok only for a page
+        // verified over a mapped file or asked for under this read's pin (`stride_page_asked`).
+        match unsafe {
+            body.values_at(file, self.rank as u64, &mut |p| {
+                zfile.stride_page(body, memo, p)
+            })
+        } {
             StrideAt::Value(v) => {
                 memo.count_stride_cursor(1);
                 zfile.count_stride_touch_at(self.rank);
@@ -2211,9 +2201,14 @@ impl<'a> ZCursor<'a> {
         let (ur, uat) = match until {
             Some(u) => {
                 let memo = self.memo;
-                let cut = body.lower_bound(zfile.stride_bytes(), u, &mut |p| {
-                    zfile.stride_page(body, memo, p)
-                });
+                // SAFETY: the file the body was opened over, and `stride_page` answers ok only for
+                // a page verified over a mapped file or asked for under this read's pin
+                // (`stride_page_asked`).
+                let cut = unsafe {
+                    body.lower_bound(zfile.stride_bytes(), u, &mut |p| {
+                        zfile.stride_page(body, memo, p)
+                    })
+                };
                 let Ok((r, at)) = cut else {
                     // A sparse form's page of numbers failed its check
                     // before a key was handed over.
@@ -2245,7 +2240,12 @@ impl<'a> ZCursor<'a> {
         // The keys stepped by their field, for the handle's count.
         let mut steps = 0u64;
         while r < to {
-            match body.values_at(file, r as u64, &mut |p| zfile.stride_page(body, memo, p)) {
+            // SAFETY: the file the body was opened over, and `stride_page` answers ok only for a
+            // page verified over a mapped file or asked for under this read's pin
+            // (`stride_page_asked`).
+            match unsafe {
+                body.values_at(file, r as u64, &mut |p| zfile.stride_page(body, memo, p))
+            } {
                 StrideAt::Value(v) => f(key, v),
                 // A page taken out of service by its check
                 // (`ZFile::stride_page`); never `Absent`, every rank of the
@@ -2257,9 +2257,14 @@ impl<'a> ZCursor<'a> {
             }
             r += 1;
             if r < end {
-                match body.step_key(file, r as u64, key, direct, &mut |p| {
-                    zfile.stride_page(body, memo, p)
-                }) {
+                // SAFETY: the file the body was opened over, and `stride_page` answers ok only for
+                // a page verified over a mapped file or asked for under this read's pin
+                // (`stride_page_asked`).
+                match unsafe {
+                    body.step_key(file, r as u64, key, direct, &mut |p| {
+                        zfile.stride_page(body, memo, p)
+                    })
+                } {
                     Ok(by_field) => steps += u64::from(by_field),
                     // The key of the rank the walk now stands at is a
                     // sparse form's page of numbers that failed: fallen
@@ -2526,27 +2531,6 @@ fn put_verify_buf(b: GroupBuf) {
 /// (`Options::zpages_scan_prefetch`).
 const ZPREFETCH_PAGES: usize = 16;
 
-/// How a form file's compressed pages meet the handle's memo: not at all
-/// (`Options::zpages_memo` off), at the slot the group's number gives
-/// (`Options::zpages_memo_hash` off, the shape before the hash), or at the
-/// hashed slot. A bool is the memo on hashed or off.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum MemoShape {
-    Off,
-    Linear,
-    Hashed,
-}
-
-impl From<bool> for MemoShape {
-    fn from(on: bool) -> MemoShape {
-        if on {
-            MemoShape::Hashed
-        } else {
-            MemoShape::Off
-        }
-    }
-}
-
 /// The memo's slots, its cap on the decoded bytes it holds, and the
 /// displaced buffers it keeps for the next decodes, a handle. The slots
 /// went from a thousand and twenty-four to four thousand and ninety-six
@@ -2651,11 +2635,10 @@ pub(super) struct PointCounts {
     /// (`Options::zpages_point_keys`).
     pub(super) key_hits: u64,
     /// Groups a walk decoded into its cursor's own buffer, each a decode
-    /// the memo would have taken (`Options::zpages_scan_admit`,
-    /// `Options::zpages_walk_owns_decodes`).
+    /// the memo would have taken.
     pub(super) owned: u64,
-    /// Of those, groups a walk decoded only as far as it read
-    /// (`Options::zpages_walk_part`), the bytes those decodes wrote, and
+    /// Of those, groups a walk decoded only as far as it read, the bytes
+    /// those decodes wrote, and
     /// the bytes the groups hold.
     pub(super) walk_parts: u64,
     pub(super) walk_part_bytes: u64,
@@ -2964,7 +2947,7 @@ impl Memo {
 
     fn slot(&self, zfile: u64, page: u32, index: u8, hashed: bool) -> usize {
         if !hashed {
-            // The shape before the hash (`Options::zpages_memo_hash` off):
+            // The shape before the hash, a unit test's for slots it places:
             // the group's number plus a multiple of the identity.
             return (page as usize)
                 .wrapping_mul(ZMAX_GROUPS)
@@ -3075,26 +3058,22 @@ pub(super) struct ZMemo {
     /// searched before the filter is (`Options::zpages_filter_ahead`).
     filter_ahead: bool,
     /// A walk's first touch of a group is decoded into the cursor's own
-    /// buffer and the memo takes it at its second
-    /// (`Options::zpages_scan_admit`).
+    /// buffer and the memo takes it at its second.
     scan_admit: bool,
     /// A walk's own decode of a group it wants less than the whole of goes
-    /// only as far as the walk reads (`Options::zpages_walk_part`).
+    /// only as far as the walk reads.
     walk_part: bool,
     /// The bulk walk's (`ZFile::scan_at`) first touch of a group is decoded
     /// into the thread's buffer and the memo takes it at its second, the
-    /// cursor's rule (`Options::zpages_bulk_admit`); and it asks for the
+    /// cursor's rule; and it asks for the
     /// next group's lines at each open (`Options::zpages_bulk_ahead`).
     bulk_admit: bool,
     bulk_ahead: bool,
-    /// The bulk walk's own decode of the group it ends inside goes only as
-    /// far as it reads (`Options::zpages_bulk_part`).
-    bulk_part: bool,
     /// The bulk walk's ask is made for the next group of the same page as
     /// well as for the next page's head (`Options::zpages_bulk_ahead_within`).
     bulk_within: bool,
     /// The bulk walk steps the fence to the next entry where it ran to the
-    /// end of one, and asks the memo once a group (`Options::zpages_bulk_steps`).
+    /// end of one, and asks the memo once a group.
     bulk_steps: bool,
     /// A cursor at the end of a fence entry's records takes the entry after
     /// it where the rank is its first, and searches the fence by rank only
@@ -3105,7 +3084,7 @@ pub(super) struct ZMemo {
     stride_direct: bool,
     /// The form file and the fence entry this handle's last seek found
     /// (`ZFile::seek`), which a scan's walk starts in: under
-    /// `Options::zpages_bulk_steps` the walk takes it where it covers the
+    /// `bulk_steps` the walk takes it where it covers the
     /// rank it starts at, and searches the fence otherwise.
     seek_at: Cell<Option<(u64, usize)>>,
     /// What a stride file counted since the last take (`StrideCounts`),
@@ -3117,14 +3096,14 @@ pub(super) struct ZMemo {
 }
 
 impl ZMemo {
-    /// A memo at the shipped cap (`Options::zpages_memo_bytes` as it
-    /// defaults): the tests' handle; a store's handles take `sized`.
+    /// A memo at the shipped cap (`ZMEMO_BYTES`): the tests' handle; a
+    /// store's handles take `sized`.
     #[cfg(test)]
     pub(super) fn new() -> ZMemo {
         ZMemo::sized(ZMEMO_BYTES)
     }
 
-    /// A memo capped at `bytes` of decoded groups (`Options::zpages_memo_bytes`),
+    /// A memo capped at `bytes` of decoded groups (`ZMEMO_BYTES` for a store's),
     /// its slots scaled with the cap at the shipped ratio -- a slot per two
     /// kibibytes, a group's decoded size at the suite's shape -- so the cap
     /// and not the slot count bounds what it holds, as `ZMemo::new` has it.
@@ -3145,7 +3124,6 @@ impl ZMemo {
             walk_part: false,
             bulk_admit: false,
             bulk_ahead: false,
-            bulk_part: false,
             bulk_within: false,
             bulk_steps: false,
             cursor_steps: false,
@@ -3164,7 +3142,7 @@ impl ZMemo {
         self
     }
 
-    /// The memo with a walk's admission set (`Options::zpages_scan_admit`),
+    /// The memo with a walk's admission and partial decode set,
     /// as `point` sets the point reads' options.
     pub(super) fn scans(mut self, admit: bool, part: bool) -> ZMemo {
         self.scan_admit = admit;
@@ -3172,14 +3150,12 @@ impl ZMemo {
         self
     }
 
-    /// The memo with the bulk walk's three options set
-    /// (`Options::zpages_bulk_admit`, `Options::zpages_bulk_ahead`,
-    /// `Options::zpages_bulk_part`); a memo made without it has them off,
-    /// the shape before them.
-    pub(super) fn bulk(mut self, admit: bool, ahead: bool, part: bool) -> ZMemo {
+    /// The memo with the bulk walk's two options set
+    /// (its admission, `Options::zpages_bulk_ahead`); a memo
+    /// made without it has them off, the shape before them.
+    pub(super) fn bulk(mut self, admit: bool, ahead: bool) -> ZMemo {
         self.bulk_admit = admit;
         self.bulk_ahead = ahead;
-        self.bulk_part = part;
         self
     }
 
@@ -3190,8 +3166,7 @@ impl ZMemo {
         self
     }
 
-    /// The memo with the bulk walk's fence steps and single memo ask set
-    /// (`Options::zpages_bulk_steps`).
+    /// The memo with the bulk walk's fence steps and single memo ask set.
     pub(super) fn bulk_steps(mut self, steps: bool) -> ZMemo {
         self.bulk_steps = steps;
         self
@@ -3535,13 +3510,13 @@ pub(super) struct ZFile {
     /// never sees a stride file, so it stays a plain field beside the body
     /// rather than a branch inside it.
     bind: u32,
-    /// The block coding's groups decoded by the engine's own decoder
-    /// (`Options::zpages_own_decoder`), set by the store after the attach
-    /// as `inplace` is; `lz4_flex`'s where not.
+    /// The block coding's groups decoded by the engine's own decoder, set
+    /// by the store after the attach as `inplace` is; `lz4_flex`'s where
+    /// not.
     pub(super) own_decoder: bool,
     /// The engine's own decoder runs its flat loop ahead of its fast one
-    /// (`Options::zpages_flat_decode`), set beside `own_decoder`; and runs
-    /// it to the group's end (`Options::zpages_flat_slack`).
+    /// (`zlz4::decompress_in_flat`), set beside `own_decoder`; and runs it
+    /// to the group's end (`zlz4::FLAT_SLACK`).
     pub(super) flat_decoder: bool,
     pub(super) flat_slack: bool,
     /// One bit per page: the first-decode checks passed in this process,
@@ -3582,8 +3557,8 @@ pub(super) struct ZFile {
     /// write on every decode from every reader thread.
     pub(super) decodes16: AtomicU64,
     /// The time those counted decodes took, nanoseconds, where this form
-    /// file times them (`ZFile::time_decodes`): the heat a re-code prices
-    /// (`Options::zpages_recode`), since a decode the predictor and the
+    /// file times them (`ZFile::time_decodes`): the heat the hot-raw policy
+    /// prices (`Options::zpages_hot_raw`), since a decode the predictor and the
     /// cache have warm costs a tenth of a cold one and the count reads them
     /// alike -- the first partition's decodes at five million keys were
     /// worth 0.13 µs each to a raw tail, the next three's 1.4.
@@ -3592,7 +3567,7 @@ pub(super) struct ZFile {
     /// record, a seek over the heads, a walk in place -- counted in
     /// sixteens per thread where the decodes are timed: a raw-tailed form
     /// file decodes nothing, so its heat is the groups it opens, priced at
-    /// what a decode costs (`Options::zpages_recode`).
+    /// what a decode costs (`Options::zpages_hot_raw`).
     pub(super) opens16: AtomicU64,
     /// The ranks a block form's group of this stride file's partition would
     /// hold, `ZGROUP_BYTES` of values, as a shift: the power of two at or
@@ -3620,7 +3595,7 @@ pub(super) struct ZFile {
     /// form's records passed every test that held the store to no touch.
     /// `Reader::raw_touches` sums it beside them.
     raw_reads: AtomicU64,
-    /// The counted decodes are timed (`Options::zpages_recode`).
+    /// The counted decodes are timed (`Options::z_times_decodes`).
     pub(super) time_decodes: bool,
     /// The sampled pages' groups are record-coded ([`ZCODING_RECORD`]):
     /// the coding this form file was built in, read from its own
@@ -3634,33 +3609,24 @@ pub(super) struct ZFile {
     /// which holds that the file is not a stride file.
     body: ZBody,
     /// Whether compressed pages are opened through the handle's memo
-    /// (`Options::zpages_memo`), and whether its slot is the hashed one
-    /// (`Options::zpages_memo_hash`).
+    /// (`Options::zpages_memo`), at the hashed slot (`Memo::slot`).
     memo: bool,
-    memo_hashed: bool,
-    /// Whether a verified page's directory is read trusted
-    /// (`Options::zpages_trusted_views`, `ZFile::view`), and whether its
-    /// group is asked of the memo before any view
-    /// (`Options::zpages_memo_first`, `ZFile::open_group`).
+    /// Whether a verified page's directory is read trusted (`ZFile::view`),
+    /// as the store attaches every form file; a unit test's attach reads it
+    /// checked, the shape before.
     trusted: bool,
-    memo_first: bool,
     /// A raw-tail coded group read where it lies, record by record, by the
-    /// cursor (`Options::zpages_inplace_walk`; `Group::Coded`), instead of
+    /// cursor (`Group::Coded`), instead of
     /// decoded whole into the buffer.
     pub(super) inplace: bool,
     /// Whether the cursor holds a page's view across its groups and asks
-    /// the memo before any view (`Options::zpages_cursor_view`), and
-    /// whether it asks for the next group's lines at an open
-    /// (`Options::zpages_group_ahead`, `ZCursor::ask_group_ahead`).
+    /// the memo before any view, and whether it asks for the next group's
+    /// lines at an open (`ZCursor::ask_group_ahead`).
     pub(super) cursor_view: bool,
     pub(super) group_ahead: bool,
-    /// Whether a cursor's walk decodes the groups after its first into its
-    /// own buffer, the memo asked and not written
-    /// (`Options::zpages_walk_owns_decodes`).
-    pub(super) walk_owns: bool,
     /// Whether a decode asks for the line of the memo entry its put will
-    /// displace before it begins (`Options::zpages_memo_ahead`,
-    /// `ZFile::open_group`).
+    /// displace before it begins (`Memo::prefetch_victim`,
+    /// `ZFile::open_group`), as the store attaches.
     memo_ahead: bool,
     /// Whether a scan asks for the pages it will cross after its first
     /// (`Options::zpages_scan_prefetch`).
@@ -3758,11 +3724,12 @@ impl ZFile {
     /// whose trailer's decode refuses one of neither kind at its magic.
     ///
     /// `advise` maps the file `MADV_RANDOM`, before its own sampled reads.
-    /// `fence` is how the fence is searched: over its keys, over its words
-    /// laid flat (`ZFence::index_words`, `Options::zpages_fence_words`) or
-    /// through the tree over them (`ZFence::index`,
-    /// `Options::zpages_fence_tree`); `memo_ahead` is
-    /// `Options::zpages_memo_ahead`.
+    /// `fence` is how the fence is searched: over its keys or through the
+    /// tree of its words (`ZFence::index_words`, as the store attaches);
+    /// `trusted` reads a verified page's directory trusted (`ZFile::view`);
+    /// `memo_ahead` asks for the line of the memo entry a decode's put will
+    /// displace before the decode (`Memo::prefetch_victim`). The store sets
+    /// all three on; a unit test's attach may take the shape before.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn attach(
         path: &Path,
@@ -3770,15 +3737,13 @@ impl ZFile {
         id: u64,
         end_seq: u64,
         advise: bool,
-        memo: impl Into<MemoShape>,
+        memo: bool,
         prefetch: bool,
         trusted: bool,
-        memo_first: bool,
         fence: FenceSearch,
         memo_ahead: bool,
         stride: &StrideAttach,
     ) -> std::result::Result<ZFile, Reject> {
-        let memo = memo.into();
         let damage = |e: ZError| Reject::Damage(e.to_string());
         // The attach's own reads -- the trailer, the resident part, the
         // sampled pages, and the live segment's header and checksum row --
@@ -3859,7 +3824,6 @@ impl ZFile {
                 memo,
                 prefetch,
                 trusted,
-                memo_first,
                 memo_ahead,
             );
             if trusted_all {
@@ -3907,7 +3871,6 @@ impl ZFile {
         match fence_search {
             FenceSearch::Keys => {}
             FenceSearch::Words => fence.index_words(),
-            FenceSearch::Tree => fence.index(),
         }
         let filter = if t.filter {
             Some(engine_filter(&t, filter, &fence, nkeys)?)
@@ -3931,7 +3894,6 @@ impl ZFile {
             memo,
             prefetch,
             trusted,
-            memo_first,
             memo_ahead,
         );
         zfile.coded = zfile.check_sample().map_err(damage)?;
@@ -3942,14 +3904,7 @@ impl ZFile {
     /// one place its fields are listed: every block-coding and memo setting
     /// at what the store's options and the store's sets after the attach
     /// start from, nothing verified, nothing counted.
-    fn assemble(
-        a: Assembly,
-        memo: MemoShape,
-        prefetch: bool,
-        trusted: bool,
-        memo_first: bool,
-        memo_ahead: bool,
-    ) -> ZFile {
+    fn assemble(a: Assembly, memo: bool, prefetch: bool, trusted: bool, memo_ahead: bool) -> ZFile {
         // A bit a page a read checks at its first touch: the pages that
         // hold the records, and with them a sparse stride form's pages of
         // its keys' numbers.
@@ -4002,14 +3957,11 @@ impl ZFile {
             coded: false,
             id: NEXT_ZSIDE_ID.fetch_add(1, Ordering::Relaxed),
             body: a.body,
-            memo: memo != MemoShape::Off,
-            memo_hashed: memo == MemoShape::Hashed,
+            memo,
             trusted,
-            memo_first,
             inplace: true,
             cursor_view: false,
             group_ahead: false,
-            walk_owns: false,
             memo_ahead,
             prefetch,
             #[cfg(test)]
@@ -4056,13 +4008,14 @@ impl ZFile {
         // first where the mapping lends nothing whole: the trailer, the
         // resident part, and each page a sampled slot or number lies in,
         // under the attach's hold. Nothing asked of a mapped file.
-        let bytes: &[u8] = map.lend_asked_map(lend_seal::Token::new());
+        let bytes = map.lend_asked_map(lend_seal::Token::new());
         let had = |off: u64, len: usize| !asks || map.slice_at(off, len).is_some();
         let len = bytes.len() as u64;
         if len < ZTRAILER as u64 || !had(len - ZTRAILER as u64, ZTRAILER) {
             return Err(damage(ZError::Length));
         }
-        let (trailer, layout) = StrideBody::open(bytes).map_err(damage)?;
+        // SAFETY: the trailer, asked for above where the file asks.
+        let (trailer, layout) = unsafe { StrideBody::open(bytes) }.map_err(damage)?;
         let facts = blob
             .z_source_facts()
             .ok_or_else(|| identity("the segment has no checksum row to be bound to"))?;
@@ -4073,13 +4026,20 @@ impl ZFile {
         if !had(layout.res_off, res_bytes) {
             return Err(damage(ZError::ResidentCrc));
         }
-        let body = StrideBody::with_row(bytes, trailer, layout).map_err(damage)?;
+        // SAFETY: the resident part, asked for above where the file asks.
+        let body = unsafe { StrideBody::with_row(bytes, trailer, layout) }.map_err(damage)?;
         // A page held to its check, asked for first where the file asks.
         let page_good = |q: u32| {
-            PageOk::from(had(u64::from(q) * ZPAGE as u64, ZPAGE) && body.page_ok(bytes, q))
+            // SAFETY: page `q`, asked for by `had` first where the file
+            // asks, under the attach's hold.
+            PageOk::from(
+                had(u64::from(q) * ZPAGE as u64, ZPAGE) && unsafe { body.page_ok(bytes, q) },
+            )
         };
         if let StrideAttach::Trust(seal) = *stride {
-            if trailer_crc(&bytes[bytes.len() - ZTRAILER..]) == Some(seal) {
+            // SAFETY: the trailer, asked for above.
+            let tail = unsafe { bytes.span(bytes.len() - ZTRAILER..bytes.len()) };
+            if trailer_crc(tail) == Some(seal) {
                 return Ok(StrideAttached {
                     body,
                     trusted: true,
@@ -4092,7 +4052,9 @@ impl ZFile {
         // number for a whole run, and for a sparse form from the number its
         // page holds, the page checked first and its failure damage.
         let key_of = |rank: u64, kbuf: &mut [u8; STRIDE_KEY_MAX]| {
-            body.key_at_into(bytes, rank, kbuf, &mut |q| page_good(q))
+            // SAFETY: the file the body was opened over, and `page_good`
+            // answers ok only for a page `had` asked for.
+            unsafe { body.key_at_into(bytes, rank, kbuf, &mut |q| page_good(q)) }
                 .map(|k| k.map(<[u8]>::to_vec))
                 .map_err(|_| damage(ZError::PageCrc))
         };
@@ -4112,7 +4074,8 @@ impl ZFile {
             let rank = body.rank_on_page(p);
             // Every page the slot spans, the sampled one among them, against
             // its word of the row before the slot is read.
-            let value = match body.values_at(bytes, rank, &mut |q| page_good(q)) {
+            // SAFETY: as `key_of`'s.
+            let value = match unsafe { body.values_at(bytes, rank, &mut |q| page_good(q)) } {
                 StrideAt::Value(value) => value,
                 StrideAt::Absent | StrideAt::Bad(_) => return Err(damage(ZError::PageCrc)),
             };
@@ -4210,12 +4173,9 @@ impl ZFile {
     /// and the form file are out of service then -- or a stored group is
     /// misaligned, which a mapping never is; the caller answers a fallback.
     /// `view` is the page's view where the caller took one to find the
-    /// group, else one is taken here (`ZFile::view`). Under
-    /// `Options::zpages_memo_first` a verified page's group is asked of the
-    /// memo before any view, the entry carrying the group's first record
-    /// and count, so a hit reads nothing of the page; as shipped the memo
-    /// is asked after the view, which says whether the group is compressed,
-    /// the order the shape before had. With `inplace`, a raw-tail coded
+    /// group, else one is taken here (`ZFile::view`). The memo is asked
+    /// after the view, which says whether the group is compressed. With
+    /// `inplace`, a raw-tail coded
     /// group is handed back as its payload, undecoded, for a caller that
     /// reads it record by record (`ZCursor`, `Group::Coded`); every other
     /// caller reads the bytes as a decoded group and passes `false`.
@@ -4234,21 +4194,18 @@ impl ZFile {
         self.open_group_with(memo, entry, j, buf, view, inplace, false, false, memoise)
     }
 
-    /// The memo's group for group `j` of `entry`'s page, asked before any
-    /// view is built where the page is one this process has verified
-    /// (`Options::zpages_memo_first`), the page touched as an open touches
-    /// it: `Ok(Some)` on a hit, `Ok(None)` where the memo does not hold it
-    /// or is not asked first, and the caller opens through
-    /// `open_group_with` with `after_memo`; `Err` where the page or the
-    /// group is none the file has, the page failed. For the cursor under
-    /// `Options::zpages_cursor_view`, whose view is held and built only for
-    /// an open that reads the page.
-    fn memo_first_hit<'a>(
-        &'a self,
+    /// Group `j` of `entry`'s page checked to be one the file has and the
+    /// page touched as an open touches it, for the cursor under
+    /// `ZFile::cursor_view`, whose view is held and built only for an open
+    /// that reads the page and which opens through `open_group_with` with
+    /// `after_memo`; `Err` where the page or the group is none the file
+    /// has, the page failed.
+    fn touch_group(
+        &self,
         memo: &ZMemo,
         entry: &FenceEntry<'_>,
         j: usize,
-    ) -> std::result::Result<Option<(Opened<'a>, usize, usize, bool)>, ()> {
+    ) -> std::result::Result<(), ()> {
         debug_assert!(!self.is_stride(), "a block-only helper over a stride file");
         let p = entry.page as usize;
         if self.page_bytes(p).filter(|_| p < self.n_pages).is_none() {
@@ -4256,27 +4213,15 @@ impl ZFile {
             return Err(());
         }
         memo.touch(self.id, entry.page, self.n_pages);
-        let Ok(index) = u8::try_from(j) else {
+        if u8::try_from(j).is_err() {
             self.fail(p);
             return Err(());
-        };
-        if self.memo_first && self.memo && bit(&self.verified, p) {
-            if let Some((g, n, first, count)) =
-                memo.get(self.id, entry.page, index, self.memo_hashed)
-            {
-                return Ok(Some((
-                    Opened::Memo(g, n),
-                    usize::from(first),
-                    usize::from(count),
-                    false,
-                )));
-            }
         }
-        Ok(None)
+        Ok(())
     }
 
-    /// `open_group`; with `after_memo`, for a caller that asked the memo
-    /// first itself (`memo_first_hit`) and touched the page, neither again;
+    /// `open_group`; with `after_memo`, for a caller that touched the page
+    /// itself (`touch_group`), not again;
     /// with `absent`, for a caller that has just found the memo without the
     /// group (`ZMemo::holds`), the memo not asked for it again.
     #[allow(clippy::too_many_arguments)]
@@ -4306,18 +4251,6 @@ impl ZFile {
             return None;
         };
         let was_verified = bit(&self.verified, p);
-        if !after_memo && !absent && self.memo_first && self.memo && was_verified {
-            if let Some((g, n, first, count)) =
-                memo.get(self.id, entry.page, index, self.memo_hashed)
-            {
-                return Some((
-                    Opened::Memo(g, n),
-                    usize::from(first),
-                    usize::from(count),
-                    false,
-                ));
-            }
-        }
         let own;
         let view: &PageView<'a> = match view {
             Some(v) => v,
@@ -4370,10 +4303,8 @@ impl ZFile {
         // first decode verifying every group of it. A stored group is
         // parsed where it lies and has nothing to memoise.
         if self.memo && !g.stored {
-            if was_verified && !self.memo_first && !absent {
-                if let Some((g, n, first, count)) =
-                    memo.get(self.id, entry.page, index, self.memo_hashed)
-                {
+            if was_verified && !absent {
+                if let Some((g, n, first, count)) = memo.get(self.id, entry.page, index, true) {
                     return Some((
                         Opened::Memo(g, n),
                         usize::from(first),
@@ -4383,22 +4314,23 @@ impl ZFile {
                 }
             }
             if !memoise {
-                // The walk's own decode (`walk_owns`): into the caller's
-                // buffer below, nothing put in the memo.
+                // The walk's own decode (a first touch the memo did not
+                // admit): into the caller's buffer below, nothing put in
+                // the memo.
                 // Counted on the handle's memo and not on the form file:
                 // a count every reader thread bumps at every such decode
                 // is a line they all write, and the threaded scan pass
                 // read a tenth slower for it once a walk's first touches
-                // were its own (`Options::zpages_scan_admit`).
+                // were its own.
                 memo.count_owned();
             } else {
                 // The entry this decode's put will displace, its line asked for
                 // now: the put tries the displaced group's `Arc` for its last
                 // reference, a load of a line last touched when that entry was
                 // made, thousands of decodes ago, and the decode is long enough
-                // to bring it (`Options::zpages_memo_ahead`).
+                // to bring it.
                 if self.memo_ahead {
-                    memo.prefetch_victim(self.id, entry.page, index, self.memo_hashed);
+                    memo.prefetch_victim(self.id, entry.page, index, true);
                 }
                 let mut fresh = memo.fresh_buf();
                 let tick = self.decode_tick();
@@ -4426,7 +4358,7 @@ impl ZFile {
                     self.id,
                     entry.page,
                     index,
-                    self.memo_hashed,
+                    true,
                     Arc::clone(&g),
                     ulen,
                     first as u16,
@@ -4460,8 +4392,8 @@ impl ZFile {
     }
 
     /// Page `p`'s view over its bytes `page`: with its directory trusted
-    /// (`view_trusted`) for a page this process has verified, under
-    /// `Options::zpages_trusted_views`, and through every check of
+    /// (`view_trusted`) for a page this process has verified, where the
+    /// attach asked for it (the store's always do), and through every check of
     /// `page_view` otherwise. What every lookup of a group in a page goes
     /// through, so the two shapes differ here and nowhere else.
     fn view<'a>(&self, p: usize, page: &'a [u8]) -> std::result::Result<PageView<'a>, ZError> {
@@ -4621,7 +4553,7 @@ impl ZFile {
         }
         if keyed {
             if let Some((page, index, off)) = memo.key_at(self.id, kh) {
-                if let Some((g, n)) = memo.peek(self.id, page, index, self.memo_hashed) {
+                if let Some((g, n)) = memo.peek(self.id, page, index, true) {
                     if record_key(g.bytes(n), off) == Some(key) {
                         memo.touch(self.id, page, self.n_pages);
                         memo.count_key_hit();
@@ -4752,7 +4684,7 @@ impl ZFile {
                 self.fail(p);
                 return Locate::Fallback;
             };
-            if !memo.holds(self.id, entry.page, index, self.memo_hashed)
+            if !memo.holds(self.id, entry.page, index, true)
                 && !memo.admit(self.id, entry.page, index)
             {
                 let tick = self.decode_tick();
@@ -4976,7 +4908,7 @@ impl ZFile {
         // The key of a record read in place, assembled (`Opened::Coded`).
         let mut key: Vec<u8> = Vec::new();
         // The entry after the one the walk ran to the end of, under
-        // `Options::zpages_bulk_steps`: the next entry's first rank is the
+        // `bulk_steps`: the next entry's first rank is the
         // rank the walk stands at, so the fence is stepped and not searched.
         // The walk's first entry is the one this handle's last seek found
         // where it is this file's: a scan seeks its start and then walks
@@ -5056,7 +4988,7 @@ impl ZFile {
             // opened once and walked to its end, the limit or the entry's
             // end.
             while out.seen < limit && rank < end {
-                // The walk's first touch of a group (`Options::zpages_bulk_admit`):
+                // The walk's first touch of a group:
                 // decoded into the thread's buffer, which the walk below
                 // reads before the next open overwrites it, and put nowhere;
                 // the memo takes a group at its second touch while the
@@ -5069,44 +5001,14 @@ impl ZFile {
                 let memoise = !memo.bulk_admit
                     || !self.memo
                     || u8::try_from(j).map_or(true, |index| {
-                        held = memo.holds(self.id, entry.page, index, self.memo_hashed);
+                        held = memo.holds(self.id, entry.page, index, true);
                         held || memo.admit(self.id, entry.page, index)
                     });
                 // Found absent just now: the open asks the memo nothing
-                // more for it (`Options::zpages_bulk_steps`).
+                // more for it.
                 let absent = memo.bulk_steps && memo.bulk_admit && self.memo && !held;
                 if absent {
                     out.absent += 1;
-                }
-                // The group the walk ends inside, its own, decoded only as
-                // far as the walk reads (`Options::zpages_bulk_part`), as a
-                // cursor's last group is (`zpages_walk_part`).
-                if !memoise && memo.bulk_part {
-                    match self.walk_last_part(
-                        memo,
-                        raw,
-                        &view,
-                        p,
-                        j,
-                        first,
-                        rank,
-                        limit - out.seen,
-                        buf,
-                        f,
-                    )? {
-                        PartWalk::Walked(n) => {
-                            out.decoded += 1;
-                            out.seen += n;
-                            rank += n;
-                            j += 1;
-                            continue;
-                        }
-                        PartWalk::Declined => {}
-                        PartWalk::Failed => {
-                            out.end = ScanEnd::Fallback;
-                            return Ok(());
-                        }
-                    }
                 }
                 let Some((opened, gfirst, count, decoded)) = self.open_group_with(
                     memo,
@@ -5236,107 +5138,6 @@ impl ZFile {
             }
         }
         Ok(())
-    }
-
-    /// The bulk walk's own decode of group `j` of page `p`, whose view is
-    /// `view`, where the walk ends inside the group (`Options::zpages_bulk_part`):
-    /// decoded only as far as the records the walk reads, by the bytes the
-    /// group's records average, and on a step at a time where the next
-    /// record does not lie whole in what is decoded yet, as a cursor's last
-    /// group is (`ZCursor::open_part`). `rank` is where the walk stands in
-    /// the entry whose first rank is `first`, and `want` how many records
-    /// it still wants. `Walked` with the records handed to `f`; `Declined`
-    /// where the walk reads the group to its end, the group is stored or
-    /// coded, the page is one this process has not verified (the page's
-    /// first decode is the whole of it, every group checked), or the
-    /// decoder is not the engine's own; `Failed`, the form file out of
-    /// service, where a record does not parse in the whole group.
-    #[allow(clippy::too_many_arguments)]
-    fn walk_last_part<F: FnMut(&[u8], &[u8])>(
-        &self,
-        memo: &ZMemo,
-        raw: &Blob<MmapBytes>,
-        view: &PageView<'_>,
-        p: usize,
-        j: usize,
-        first: usize,
-        rank: usize,
-        want: usize,
-        buf: &mut GroupBuf,
-        f: &mut F,
-    ) -> Result<PartWalk> {
-        debug_assert!(!self.is_stride(), "a block-only helper over a stride file");
-        if !self.own_decoder || !bit(&self.verified, p) {
-            return Ok(PartWalk::Declined);
-        }
-        let Some(g) = view.group(j).filter(|g| !g.stored && !g.coded) else {
-            return Ok(PartWalk::Declined);
-        };
-        let (gfirst, count, ulen) = (usize::from(g.first), usize::from(g.count), g.ulen as usize);
-        let gstart = first.saturating_add(gfirst);
-        if rank < gstart || count == 0 {
-            return Ok(PartWalk::Declined);
-        }
-        let skip = rank - gstart;
-        let reads = skip.saturating_add(want);
-        if reads >= count {
-            return Ok(PartWalk::Declined);
-        }
-        let stop = (reads + 1).saturating_mul(ulen) / count;
-        let tick = self.decode_tick();
-        let mut part = match open_group_partly_with(view, j, buf, stop, self.dec()) {
-            Ok(Some(part)) => part,
-            Ok(None) => return Ok(PartWalk::Declined),
-            Err(_) => {
-                self.fail(p);
-                return Ok(PartWalk::Failed);
-            }
-        };
-        self.count_decode(tick);
-        if self.memo {
-            memo.count_owned();
-        }
-        memo.count_walk_part(part.have(), part.ulen());
-        let mut off = 0usize;
-        for i in 0..reads {
-            // The record under the offset decoded whole first: a step at a
-            // time past what the guess decoded, and the group's end is the
-            // last step, where a record that does not lie whole is damage.
-            while !part.done() && record_key_next(buf.bytes(part.have()), off).is_none() {
-                let before = part.have();
-                match decode_group_more(&mut part, buf, off + PART_STEP) {
-                    Ok(n) => memo.count_walk_more(n - before),
-                    Err(_) => {
-                        self.fail(p);
-                        return Ok(PartWalk::Failed);
-                    }
-                }
-            }
-            let group = buf.bytes(part.have());
-            let next = if i < skip {
-                record_key_next(group, off).map(|(_, next)| next)
-            } else {
-                match compact_fixed_at(group, off) {
-                    Some((k, run, records, next)) => {
-                        emit_fixed(k, run, records, f);
-                        Some(next)
-                    }
-                    None => match parse_record(group, off) {
-                        Some((k, exts, tail, len)) => {
-                            raw.read_exts(&exts, tail, &mut |v: &[u8]| f(k, v))?;
-                            Some(off + len)
-                        }
-                        None => None,
-                    },
-                }
-            };
-            let Some(next) = next else {
-                self.fail(p);
-                return Ok(PartWalk::Failed);
-            };
-            off = next;
-        }
-        Ok(PartWalk::Walked(want))
     }
 
     /// The lines of the group a bulk walk reaches after group `j` of
@@ -5628,6 +5429,7 @@ impl ZFile {
     /// or at all: out of service, an entry of several records no page
     /// holds, a page whose view does not check (taken out of service, as
     /// `group_of_key` takes it).
+    #[cfg(test)]
     pub(super) fn owner_span(&self, key: &[u8]) -> Option<(usize, usize)> {
         let mut none = usize::MAX;
         self.owner_span_from(key, &mut none)
@@ -5884,23 +5686,14 @@ impl ZFile {
 
     /// This form file's pages out of the cache: the mapping's entries
     /// dropped (`MADV_DONTNEED`), then the file's clean pages
-    /// (`POSIX_FADV_DONTNEED`), which a drop of a mapped page skips. For the
-    /// form file a re-code took out of service and kept
-    /// (`Options::zpages_recode_keep`): a reader still walking it faults the
-    /// page back, and the bytes are the same.
+    /// (`POSIX_FADV_DONTNEED`), which a drop of a mapped page skips. A
+    /// reader still walking it faults the page back, and the bytes are the
+    /// same.
     pub(super) fn drop_cache(&self) {
         self.map.advise_dontneed();
         if let Some(f) = &self.file {
             f.drop_all();
         }
-    }
-
-    /// The whole file asked for in the background, in the pieces the
-    /// kernel reads whole (`MmapBytes::advise_willneed`): the form file a
-    /// re-code put back in service, whose pages its drop took. The bytes
-    /// submitted.
-    pub(super) fn prefetch_all(&self) -> u64 {
-        self.map.advise_willneed(0, self.map.len() as usize) as u64
     }
 
     /// The decoded bytes of every group the file holds, as its trailer says;
@@ -5983,8 +5776,8 @@ impl ZFile {
     /// The body and coding this form file holds, as its attach read it: the
     /// stride body, or the block body whose sampled groups are record-coded
     /// (`ZFile::coded`, the coding the selector's raw-tail pick names) or
-    /// not. A record coding with compressed tails, which only
-    /// `Options::zpages_record_coding` makes, reads as `RawTails` here, as
+    /// not. A record coding with compressed tails, which the store's
+    /// builds never make, reads as `RawTails` here, as
     /// `coded` has it: the attach reads the record flag and not the tails.
     pub(super) fn kind(&self) -> FileCoding {
         if self.is_stride() {
@@ -6009,7 +5802,7 @@ impl ZFile {
     /// a mapped file's bytes, and for a file that asks (`ZFile::asks`) the
     /// range its pages are asked into, a page of which is the file's only
     /// once that check has asked for it (`MmapBytes::lend_asked_map`).
-    fn stride_bytes(&self) -> &[u8] {
+    fn stride_bytes(&self) -> AskedRange<'_> {
         self.map.lend_asked_map(lend_seal::Token::new())
     }
 
@@ -6059,7 +5852,9 @@ impl ZFile {
     #[inline(never)]
     fn stride_page_check(&self, body: &StrideBody, p: u32) -> PageOk {
         let i = p as usize;
-        if body.page_ok(self.stride_lent(), p) {
+        // SAFETY: a mapped file's bytes, which never change under a name
+        // (a file that asks lends none whole, and its check fails here).
+        if unsafe { body.page_ok(AskedRange::of(self.stride_lent()), p) } {
             let mask = 1u64 << (i & 63);
             self.verified[i >> 6].fetch_or(mask, Ordering::Relaxed);
             PageOk(mask)
@@ -6093,7 +5888,9 @@ impl ZFile {
         if had
             && self
                 .stride()
-                .is_some_and(|body| body.page_ok(self.stride_bytes(), i as u32))
+                // SAFETY: page `i`, asked for just above (`had`) under this
+                // read's pin or hold.
+                .is_some_and(|body| unsafe { body.page_ok(self.stride_bytes(), i as u32) })
         {
             set_bit(&self.asked_ok, i);
             return PageOk::YES;
@@ -6117,12 +5914,16 @@ impl ZFile {
         }
         let file = self.stride_bytes();
         // A page that fails was taken out of service by its check.
-        match body.read_all(
-            file,
-            key,
-            &mut |p| self.stride_page(body, memo, p),
-            &mut |v| f(v),
-        ) {
+        // SAFETY: the file the body was opened over, and `stride_page` answers ok only for a page
+        // verified over a mapped file or asked for under this read's pin (`stride_page_asked`).
+        match unsafe {
+            body.read_all(
+                file,
+                key,
+                &mut |p| self.stride_page(body, memo, p),
+                &mut |v| f(v),
+            )
+        } {
             StrideRead::Served(n) => {
                 memo.count_stride_read();
                 self.count_stride_touch(1);
@@ -6151,7 +5952,9 @@ impl ZFile {
             return ZRead::Out;
         }
         let file = self.stride_bytes();
-        match body.rank_of(file, key, &mut |p| self.stride_page_uncounted(body, p)) {
+        // SAFETY: the file the body was opened over, and `stride_page` answers ok only for a page
+        // verified over a mapped file or asked for under this read's pin (`stride_page_asked`).
+        match unsafe { body.rank_of(file, key, &mut |p| self.stride_page_uncounted(body, p)) } {
             Ok(rank) => ZRead::Served {
                 n: u64::from(rank.is_some()),
                 decoded: false,
@@ -6199,8 +6002,14 @@ impl ZFile {
         // fails ends the walk as a value page that fails does, before the
         // rank whose key it held.
         if !matches!(
-            body.key_at_into(file, from, &mut kbuf, &mut |p| self
-                .stride_page(body, memo, p)),
+            // SAFETY: the file the body was opened over, and `stride_page` answers ok only for a
+            // page verified over a mapped file or asked for under this read's pin
+            // (`stride_page_asked`).
+            unsafe {
+                body.key_at_into(file, from, &mut kbuf, &mut |p| {
+                    self.stride_page(body, memo, p)
+                })
+            },
             Ok(Some(_))
         ) {
             out.end = ScanEnd::Fallback;
@@ -6211,9 +6020,14 @@ impl ZFile {
         let mut steps = 0u64;
         for rank in from..from + want {
             if rank > from {
-                match body.step_key(file, rank, &mut kbuf[..len], direct, &mut |p| {
-                    self.stride_page(body, memo, p)
-                }) {
+                // SAFETY: the file the body was opened over, and `stride_page` answers ok only for
+                // a page verified over a mapped file or asked for under this read's pin
+                // (`stride_page_asked`).
+                match unsafe {
+                    body.step_key(file, rank, &mut kbuf[..len], direct, &mut |p| {
+                        self.stride_page(body, memo, p)
+                    })
+                } {
                     Ok(by_field) => steps += u64::from(by_field),
                     Err(_) => {
                         memo.count_stride_direct(steps);
@@ -6222,7 +6036,10 @@ impl ZFile {
                     }
                 }
             }
-            match body.values_at(file, rank, &mut |p| self.stride_page(body, memo, p)) {
+            // SAFETY: the file the body was opened over, and `stride_page` answers ok only for a
+            // page verified over a mapped file or asked for under this read's pin
+            // (`stride_page_asked`).
+            match unsafe { body.values_at(file, rank, &mut |p| self.stride_page(body, memo, p)) } {
                 StrideAt::Value(v) => f(&kbuf[..len], v),
                 // A page taken out of service by its check; never `Absent`,
                 // every rank of the walk being below the key count.
@@ -6281,7 +6098,10 @@ impl ZFile {
             return ZRead::Out;
         }
         let file = self.stride_bytes();
-        match body.values_at(file, rank as u64, &mut |p| self.stride_page(body, memo, p)) {
+        // SAFETY: the file the body was opened over, and `stride_page` answers ok only for a page
+        // verified over a mapped file or asked for under this read's pin (`stride_page_asked`).
+        match unsafe { body.values_at(file, rank as u64, &mut |p| self.stride_page(body, memo, p)) }
+        {
             StrideAt::Value(v) => {
                 self.count_stride_touch_at(rank);
                 f(v);
@@ -6315,9 +6135,13 @@ impl ZFile {
         }
         let mut kbuf = [0u8; STRIDE_KEY_MAX];
         let file = self.stride_bytes();
-        match body.key_at_into(file, rank as u64, &mut kbuf, &mut |p| {
-            self.stride_page(body, memo, p)
-        }) {
+        // SAFETY: the file the body was opened over, and `stride_page` answers ok only for a page
+        // verified over a mapped file or asked for under this read's pin (`stride_page_asked`).
+        match unsafe {
+            body.key_at_into(file, rank as u64, &mut kbuf, &mut |p| {
+                self.stride_page(body, memo, p)
+            })
+        } {
             Ok(Some(k)) => {
                 out.clear();
                 out.extend_from_slice(k);
@@ -6345,7 +6169,9 @@ impl ZFile {
             return ZSeek::Out;
         }
         let file = self.stride_bytes();
-        match body.lower_bound(file, key, &mut |p| self.stride_page(body, memo, p)) {
+        // SAFETY: the file the body was opened over, and `stride_page` answers ok only for a page
+        // verified over a mapped file or asked for under this read's pin (`stride_page_asked`).
+        match unsafe { body.lower_bound(file, key, &mut |p| self.stride_page(body, memo, p)) } {
             Ok((rank, at)) => ZSeek::Served {
                 rank: rank as usize,
                 at,
@@ -6371,9 +6197,11 @@ impl ZFile {
         let file = self.stride_bytes();
         // A sparse form's page of numbers that fails its check leaves the
         // key no span the form can name, as a file out of service does.
-        let (rank, at) = body
-            .lower_bound(file, key, &mut |p| self.stride_page_uncounted(body, p))
-            .ok()?;
+        // SAFETY: the file the body was opened over, and
+        // `stride_page_uncounted` answers ok as `stride_page` does.
+        let (rank, at) =
+            unsafe { body.lower_bound(file, key, &mut |p| self.stride_page_uncounted(body, p)) }
+                .ok()?;
         let r = rank as usize;
         Some(if at == KeyOrder::Equal {
             (r, r + 1)
@@ -6485,29 +6313,6 @@ impl ZCell {
         self.p.swap(Box::into_raw(Box::new(z)), Ordering::AcqRel)
     }
 
-    /// The cell's form file and `kept`'s exchanged, where `kept` holds one:
-    /// a reader finds the old or the new, never an empty cell, and one that
-    /// loaded the old keeps it, since `kept` holds it on and frees nothing.
-    /// A cell of kept form files is never read by a reader, and only the
-    /// segment work's thread changes one, so the two stores need not be
-    /// one. Whether there was one to exchange.
-    pub(super) fn flip(&self, kept: &ZCell) -> bool {
-        let k = kept.p.load(Ordering::Acquire);
-        if k.is_null() {
-            return false;
-        }
-        let old = self.p.swap(k, Ordering::AcqRel);
-        kept.p.store(old, Ordering::Release);
-        true
-    }
-
-    /// `p`, a form file taken out of another cell, kept in this one; what
-    /// this one held is handed back for the caller to retire through the
-    /// epoch, as `take`'s is.
-    pub(super) fn keep(&self, p: *mut ZFile) -> *mut ZFile {
-        self.p.swap(p, Ordering::AcqRel)
-    }
-
     /// `z` installed if the cell is empty; whether it was.
     pub(super) fn install(&self, z: ZFile) -> bool {
         let p = Box::into_raw(Box::new(z));
@@ -6562,17 +6367,10 @@ pub(super) struct ZEvents {
     pub build_retries: AtomicU64,
     pub rebuilds: AtomicU64,
     pub declined_damage: AtomicU64,
-    /// Partitions re-coded while served (`Options::zpages_recode`): to the
-    /// raw tails, back to the block coding, and re-codes that built nothing
-    /// to install -- failed, declined, cancelled or outrun.
-    pub recodes: AtomicU64,
-    pub recodes_back: AtomicU64,
+    /// Re-codes of a served partition into the other form
+    /// (`Options::zpages_stride_convert`) that built nothing to install --
+    /// failed, declined, cancelled or outrun.
     pub recode_failed: AtomicU64,
-    /// Block-coded partitions built again by the parsing encoder while
-    /// served (`Options::zpages_reparse`), and swapped in.
-    pub reparses: AtomicU64,
-    /// The re-code policy's looks, one a period it read the heat at.
-    pub recode_looks: AtomicU64,
     /// The hot-raw policy's (`Options::zpages_hot_raw`): partitions released
     /// to the raw form, partitions whose form file it attached again, and
     /// its looks, one a period it read the heat at.
@@ -6585,17 +6383,16 @@ pub(super) struct ZEvents {
     pub hot_asks: AtomicU64,
     pub hot_dropped: AtomicU64,
     /// Its asks for a raw partition's form file pages ahead of the way back
-    /// (`Options::zpages_hot_back_ask`), and the backs taken at the wait's
+    /// (`Maint::z_hot_back_or_ask`), and the backs taken at the wait's
     /// end with the pages short of the share.
     pub hot_back_asks: AtomicU64,
     pub hot_back_waited: AtomicU64,
     /// The form files asked for whole where scans came back after a
-    /// stretch without one (`Options::zpages_rewarm_scans`): the looks
+    /// stretch without one: the looks
     /// that asked, and the files.
     pub rewarms: AtomicU64,
     pub rewarm_files: AtomicU64,
-    /// A settle's waits for the form files the store asked the kernel for
-    /// (`Options::zpages_settle_joins_asks`): the waits, their looks at the
+    /// A settle's waits for the form files the store asked the kernel for: the waits, their looks at the
     /// files' residency, the asks made again, and their milliseconds.
     pub ask_joins: AtomicU64,
     pub ask_join_polls: AtomicU64,
@@ -6606,8 +6403,7 @@ pub(super) struct ZEvents {
     /// trims gave back.
     pub rewarm_trims: AtomicU64,
     pub rewarm_trim_bytes: AtomicU64,
-    /// The rewarms that asked for the raw form's files
-    /// (`Options::zpages_rewarm_raw`), the files asked, the bytes of them
+    /// The rewarms that asked for the raw form's files, the files asked, the bytes of them
     /// the page cache did not hold, and the files left for want of room.
     pub raw_rewarms: AtomicU64,
     pub raw_rewarm_files: AtomicU64,
@@ -6621,12 +6417,6 @@ pub(super) struct ZEvents {
     /// milliseconds the mapping took.
     pub raw_maps: AtomicU64,
     pub raw_map_ms: AtomicU64,
-    /// Re-codes made by exchanging the served form file with the kept one.
-    pub recode_flips: AtomicU64,
-    /// Spares built and kept (`Options::zpages_both`), and spares that kept
-    /// nothing.
-    pub spare_builds: AtomicU64,
-    pub spare_failed: AtomicU64,
     /// Builds started on the builder's thread, and builds its cancel flag
     /// stopped: a merge took the target as an input, or the store closed.
     pub build_starts: AtomicU64,
@@ -6687,9 +6477,17 @@ pub(super) struct ZEvents {
     pub raw_redrop_after: AtomicU64,
     /// Form files synced once named (`ZCounts::build_synced`).
     pub build_synced: AtomicU64,
+    /// Drops of a build's own output asked again, and held drops that met
+    /// their bound with pages left (`ZCounts::drops_again`,
+    /// `ZCounts::drops_short`).
+    pub drops_again: AtomicU64,
+    pub drops_short: AtomicU64,
     /// The I/O class the kernel reported for the last build thread
     /// (`ZCounts::build_io_class`).
     pub build_io_class: AtomicU64,
+    /// Whether the kernel reported the last build thread in the idle
+    /// scheduling class (`ZCounts::build_cpu_idle`).
+    pub build_cpu_idle: AtomicU64,
     /// The raw record bytes the builds asked for ahead of their walks.
     pub build_ahead_bytes: AtomicU64,
     /// Records the builds held no page for, each an entry of the fence
@@ -6755,12 +6553,14 @@ pub(super) struct ZEvents {
     pub sampled: AtomicU64,
     pub sample_declined: AtomicU64,
     pub sample_us: AtomicU64,
+    /// The sampler's jobs taken in by the tick (`Maint::z_sample_collect`),
+    /// whatever came of them: `samples` less this is the job in flight.
+    pub samples_collected: AtomicU64,
     /// Readings refreshed from the last sample's costs and a count of the
     /// form files on disk, in place of a sample (`Maint::z_sample_refresh`).
     pub sample_refreshed: AtomicU64,
     /// Readings made from the form files on disk at the crossing, in place
-    /// of a fill sample (`Maint::z_reading_from_files`,
-    /// `Options::zpages_reading_from_files`).
+    /// of a fill sample (`Maint::z_reading_from_files`).
     pub sample_from_files: AtomicU64,
     /// The price of a fault the last reading carried, nanoseconds, zero
     /// where its timed decodes took none: their wait over their faults, or
@@ -6769,7 +6569,7 @@ pub(super) struct ZEvents {
     /// The sampler's estimate of the form's bytes over the partitions it
     /// counted, at its last reading (`Sample::w_z` summed).
     pub sample_w_z: AtomicU64,
-    /// Where the selector chooses the coding (`Options::zpages_coding_auto`):
+    /// Where the selector chooses the coding (`zselect::choose_coding`):
     /// the raw-tail form's bytes at the same reading, the codings chosen
     /// (block, then raw tails) and the builds started under the raw tails.
     pub sample_w_z_raw: AtomicU64,
@@ -6835,7 +6635,7 @@ pub(super) struct ZEvents {
     pub model_records: AtomicU64,
     /// The store's files whole as the tick last summed them, bytes: every
     /// segment's hash region, record region and ordered index, the
-    /// level-0 pieces' with the partitions' (`Options::heads_owned_past_fill`).
+    /// level-0 pieces' with the partitions'.
     pub model_whole: AtomicU64,
     /// Form files the controller retired: taken out of their cells through
     /// the epoch and given dead names for the idle sweep.
@@ -6914,6 +6714,8 @@ impl ZEvents {
         ZEvents::add(&self.build_cpu_us, b.cpu_us);
         ZEvents::add(&self.build_majflt, b.majflt);
         ZEvents::add(&self.build_synced, u64::from(b.sync_us > 0));
+        ZEvents::add(&self.drops_again, b.drops.again);
+        ZEvents::add(&self.drops_short, b.drops.short);
         if b.coding == FileCoding::Stride {
             ZEvents::add(&self.stride_builds, 1);
         }
@@ -7067,6 +6869,30 @@ pub(super) struct Built {
     /// device alone, and whoever serves it at once asks for its pages
     /// first (`Options::zpages_ask_dropped`).
     pub dropped: bool,
+    /// What the drops of its own output the build held to the kernel's
+    /// count came to (`vault::File::drop_held`).
+    pub drops: DropTally,
+}
+
+/// The drops a build held to the kernel's count (`vault::File::drop_held`),
+/// summed: a cold envelope's under a cipher, a stride file's before its
+/// read-back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct DropTally {
+    /// Drops asked again after a count found pages left
+    /// (`ZCounts::drops_again`).
+    pub again: u64,
+    /// Held drops that met their bound with pages left
+    /// (`ZCounts::drops_short`).
+    pub short: u64,
+}
+
+impl DropTally {
+    /// One held drop, its asks and the last count's pages.
+    fn add(&mut self, asks: u32, left: Option<u64>) {
+        self.again += u64::from(asks.saturating_sub(1));
+        self.short += u64::from(left.is_some_and(|n| n > 0));
+    }
 }
 
 impl Built {
@@ -7469,7 +7295,7 @@ fn read_writeback(file: &super::vault::File) -> Result<()> {
 }
 
 /// A partition built ahead turned, in the page cache, into what a build
-/// past the budget leaves (`Options::zpages_land_drop_past`): the
+/// past the budget leaves: the
 /// segment's record region, `[at, at + len)` of `seg`, dropped
 /// (`POSIX_FADV_DONTNEED`, which skips a page a mapping holds), and the
 /// form file at `form` asked for (`POSIX_FADV_WILLNEED`) in the pieces the
@@ -7576,33 +7402,29 @@ pub(super) struct BuildPlan {
     /// The bytes of the raw record region passed between drops.
     pub window: usize,
     /// The bytes of the raw records asked for ahead of the walk, a window
-    /// at a time (`Options::zpages_build_ahead`); zero asks for nothing,
+    /// at a time (`db::ZBUILD_AHEAD` for a build); zero asks for nothing,
     /// and the walk's page faults fetch the device's readahead and no more.
     pub ahead: usize,
     /// The decoded bytes a page's groups are cut at
-    /// (`Options::zpages_group_bytes`, `FillScratch::group_bytes`); zero is
+    /// (`zpages::ZGROUP_BYTES`, `FillScratch::group_bytes`); zero is
     /// one group a page.
     pub group_bytes: usize,
     /// The coding of the groups that compress (`FillScratch::coding`):
     /// `ZCODING_BLOCK` as the options give it (`Options::z_coding`), and
-    /// `ZCODING_RECORD` under the arm `Options::zpages_record_coding` or
+    /// `ZCODING_RECORD` under `Options::zpages_raw_tails` or
     /// where the selector picks the raw-tail form under `ZPages::Auto`
     /// (`zselect::choose_coding`).
     pub coding: u8,
-    /// Every group stored verbatim, LZ4 never tried
-    /// (`Options::zpages_store_all`, `FillScratch::store_all`).
-    pub store_all: bool,
     /// Under the record coding, every tail stored raw
     /// (`Options::zpages_raw_tails`, `FillScratch::raw_tails`).
     pub raw_tails: bool,
     /// The block coding's groups written by the parsing encoder
-    /// (`Options::zpages_parse`, `FillScratch::parse`), its search
-    /// (`Options::zpages_parse_chains`, `FillScratch::parse_chains`).
+    /// (`FillScratch::parse`), its search (`FillScratch::parse_chains`):
+    /// the controller's builds, and not a merge's output finish.
     pub parse: bool,
     pub parse_chains: u32,
     /// The pages the build writes checked through the engine's own decoder
-    /// (`Options::zpages_own_decoder`, `FillScratch::own_decode`), the one
-    /// the store's readers take.
+    /// (`FillScratch::own_decode`), the one the store's readers take.
     pub own_decode: bool,
     /// A build on a thread of its own looks here once a page: set, the
     /// build stops, removes its temp file and answers `Outcome::Cancelled`.
@@ -7621,8 +7443,11 @@ pub(super) struct BuildPlan {
     /// controller has not bought, beside a raw form that fits its budget,
     /// whose reads want the cache the file would take.
     pub drop_output: bool,
+    /// The store's test seams (`Options::zpages_inject`), of which a build
+    /// reads the drops it is not to ask (`ZInject::skip_drops`).
+    pub inject: Option<std::sync::Arc<ZInject>>,
     /// The form file synced (`fdatasync`) once it has its name, on the
-    /// build's own thread (`Options::zpages_build_sync`): its pages reach
+    /// build's own thread: its pages reach
     /// the device by `sync_file_range`, which asks for no flush of the
     /// device's write-back cache, and the next fsync anyone issues pays
     /// that flush. The sync asks for that flush alone, and its error is the
@@ -7635,12 +7460,6 @@ pub(super) struct BuildPlan {
     /// Whether the build asks for the stride form, and what it builds
     /// where the partition does not qualify.
     pub stride: StrideAsk,
-    /// The key at and above which a partition is not asked for the stride
-    /// form whatever `stride` says (`Options::zpages_stride_below`): one
-    /// whose first key is at or above it is built in the block form as a
-    /// plan that asks nothing builds it, with no reason kept, since none was
-    /// found -- the partition was not asked. `None` asks every partition.
-    pub stride_below: Option<std::sync::Arc<[u8]>>,
     /// The key ranges a partition is asked for the stride form in, each a
     /// first key and the key it ends before, empty for no end: a partition
     /// whose first key lies in none is built in the block form as a plan
@@ -7681,6 +7500,12 @@ pub(super) struct BuildPlan {
     /// file.
     #[cfg(test)]
     pub beside: Option<fn(&Path)>,
+    /// A test's: called with the stride file's temp name once the held
+    /// drop has counted the file out of the cache (`reads_device`), for a
+    /// test that brings pages of it back in after that count, as a
+    /// neighbour's read still in flight when the drop was asked lands.
+    #[cfg(test)]
+    pub landed: Option<fn(&Path)>,
 }
 
 impl BuildPlan {
@@ -7693,7 +7518,6 @@ impl BuildPlan {
             ahead: 0,
             group_bytes: ZGROUP_BYTES,
             coding: ZCODING_BLOCK,
-            store_all: false,
             raw_tails: false,
             parse: false,
             parse_chains: 0,
@@ -7702,9 +7526,9 @@ impl BuildPlan {
             hold: None,
             life: None,
             drop_output: false,
+            inject: None,
             sync: false,
             stride: StrideAsk::No,
-            stride_below: None,
             stride_spans: None,
             stride_sparse: false,
             stride_sparse_later: false,
@@ -7714,6 +7538,8 @@ impl BuildPlan {
             residency_unknown: false,
             #[cfg(test)]
             beside: None,
+            #[cfg(test)]
+            landed: None,
         }
     }
 
@@ -7732,6 +7558,14 @@ impl BuildPlan {
         self.cancel
             .as_ref()
             .is_some_and(|c| c.load(Ordering::Acquire))
+    }
+
+    /// Whether a drop this build holds to the kernel's count is one a
+    /// test's seam keeps from being asked (`ZInject::skip_drops`).
+    fn drop_skipped(&self) -> bool {
+        self.inject
+            .as_ref()
+            .is_some_and(|i| take_one(&i.drop_skips))
     }
 
     /// The test's hold before the rename waited out, or `true` where the
@@ -8116,11 +7950,12 @@ fn name_built(
         seg_path.file_name().and_then(|n| n.to_str()),
         out.file_name().and_then(|n| n.to_str()),
     ) {
-        super::vault::persist_form(dir, seg, form, plan.sync, plan.drop_output).inspect_err(
-            |_| {
-                let _ = super::vault::remove_file(out);
-            },
-        )?;
+        let skip = || plan.drop_skipped();
+        let cold: Option<&dyn Fn() -> bool> = plan.drop_output.then_some(&skip);
+        let d = super::vault::persist_form(dir, seg, form, plan.sync, cold).inspect_err(|_| {
+            let _ = super::vault::remove_file(out);
+        })?;
+        b.drops.add(d.asks, d.left);
     }
     if plan.sync {
         if let Ok(f) = super::vault::open(out) {
@@ -8137,19 +7972,13 @@ fn name_built(
 }
 
 /// What `plan` asks of a segment whose first key is `first`: the stride
-/// form as the plan asks it, or not at all for a partition the plan keeps
-/// in the block form by its keys' place (`BuildPlan::stride_below`) or
-/// whose first key lies in no range the plan asks in
-/// (`BuildPlan::stride_spans`). One rule for a mapped segment and a kept
-/// one.
+/// form as the plan asks it, or not at all for a partition whose first key
+/// lies in no range the plan asks in (`BuildPlan::stride_spans`). One rule
+/// for a mapped segment and a kept one.
 fn stride_asked(plan: &BuildPlan, first: Option<&[u8]>) -> StrideAsk {
-    let ask = match plan.stride_below.as_deref() {
-        Some(cut) if first.is_some_and(|first| first >= cut) => StrideAsk::No,
-        _ => plan.stride,
-    };
     match plan.stride_spans.as_deref() {
         Some(spans) if !first.is_some_and(|first| in_spans(spans, first)) => StrideAsk::No,
-        _ => ask,
+        _ => plan.stride,
     }
 }
 
@@ -8534,7 +8363,6 @@ fn write_pages<I: Images, W: Walked>(
     let mut scratch = FillScratch::new();
     scratch.group_bytes = plan.group_bytes;
     scratch.coding = plan.coding;
-    scratch.store_all = plan.store_all;
     scratch.raw_tails = plan.raw_tails;
     scratch.parse = plan.parse;
     scratch.parse_chains = plan.parse_chains;
@@ -8658,6 +8486,7 @@ fn write_pages<I: Images, W: Walked>(
         stride_device: false,
         stride_sparse: false,
         dropped: plan.drop_output,
+        drops: DropTally::default(),
     }))
 }
 
@@ -9080,7 +8909,10 @@ fn write_stride<I: Images, W: StrideWalked>(
         damage(tmp);
     }
     read_writeback(&out)?;
-    if plan.drop_output {
+    // The drop before the read-back, which the read-back holds to the
+    // kernel's count (`reads_device`); a test's seam keeps it from being
+    // asked, as a drop that takes nothing (`ZInject::skip_drops`).
+    if plan.drop_output && !plan.drop_skipped() {
         drop_written(&out)?;
     }
     let mut dropped = 0usize;
@@ -9095,7 +8927,7 @@ fn write_stride<I: Images, W: StrideWalked>(
         end_seq,
         plan,
     )?;
-    let device = match checked {
+    let (device, drops) = match checked {
         StrideCheck::Refused(Outcome::Cancelled) => return Ok(Outcome::Cancelled),
         StrideCheck::Refused(o) if plan.stride == StrideAsk::OrBlock => return Ok(o),
         StrideCheck::Refused(o) => {
@@ -9103,7 +8935,7 @@ fn write_stride<I: Images, W: StrideWalked>(
             by.forget_dir(plan);
             return Ok(o);
         }
-        StrideCheck::Read { device } => device,
+        StrideCheck::Read { device, drops } => (device, drops),
     };
     by.forget(dropped, recs_len, plan);
     by.forget_dir(plan);
@@ -9129,6 +8961,7 @@ fn write_stride<I: Images, W: StrideWalked>(
         stride_device: device,
         stride_sparse: sparse.is_some(),
         dropped: plan.drop_output,
+        drops,
     }))
 }
 
@@ -9148,59 +8981,86 @@ fn read_back_residency(map: &MmapBytes, plan: &BuildPlan) -> Option<f64> {
 
 /// Whether the read-back about to begin over `map`, the stride file at
 /// `tmp` mapped, reads the device: none of the file's pages in the page
-/// cache now (`read_back_residency`).
+/// cache now (`read_back_residency`); and what the drop held to the
+/// kernel's count came to, where one was made.
 ///
 /// A build that dropped its output (`BuildPlan::drop_output`) and finds
-/// pages of it in the cache all the same drops the file again and looks
-/// again, twice at the most. In a store of files nothing brings a page of
-/// a file under its temp name back. In a store kept in one file
-/// (`Options::one_file`) a neighbour does: the kernel reads around a
-/// mapping's fault in the file the mapping is of, half its readahead
-/// window to either side, and stops at that file's end and not at the
-/// mapping's, which in the data file is the next file's first pages or the
-/// one before's last. A build's read-back beside this one, opening its
-/// file at the trailer, read fourteen pages of the next build's file back
-/// in a few hundred microseconds after that build had dropped them, by a
-/// trace of the two threads' calls, and the file was left with no word for
-/// its attach (`Built::left_seal`): one file of seventeen built two at a
-/// time, in one run in twelve. The pages so read are the device's, read
-/// after this build's writeback was waited for and its pages dropped. What
-/// a look cannot tell them from is a page the drop skipped, which is the
-/// cache's copy of what was written. So the file is dropped again, and a
-/// look that then finds nothing says the copy written is out of the cache:
-/// whatever page comes into it after that is read from the device, by this
-/// read-back or by a neighbour's reading around. A page a mapping holds is
-/// skipped by every drop, and is a read-back of the cache as before.
+/// pages of it in the cache all the same drops the file again, held to the
+/// kernel's count (`vault::File::drop_held`: the writeback waited for, the
+/// drop asked and the pages counted, three times at the most), and looks
+/// again. In a store of files nothing brings a page of a file under its
+/// temp name back. In a store kept in one file (`Options::one_file`) a
+/// neighbour does: the kernel reads around a mapping's fault in the file
+/// the mapping is of, half its readahead window to either side, and stops
+/// at that file's end and not at the mapping's, which in the data file is
+/// the next file's first pages or the one before's last. A build's
+/// read-back beside this one, opening its file at the trailer, read
+/// fourteen pages of the next build's file back in a few hundred
+/// microseconds after that build had dropped them, by a trace of the two
+/// threads' calls, and the file was left with no word for its attach
+/// (`Built::left_seal`): one file of seventeen built two at a time, in one
+/// run in twelve. The pages so read are the device's, read after this
+/// build's writeback was waited for and its pages dropped. What a look
+/// cannot tell them from is a page the drop skipped, which is the cache's
+/// copy of what was written. So the file is dropped again, and the held
+/// drop's own count that then finds nothing says the copy written is out of
+/// the cache: whatever page comes into it after that is read from the
+/// device, by this read-back or by a neighbour's reading around. That
+/// count is the last look. A page being read as the drop is asked is not
+/// up to date: the drop skips it, the count does not see it, and it lands
+/// microseconds later, the device's. A look after the held drop read such
+/// a page as the cache's copy, and the build was left with no word: the
+/// kernel's readahead behind a read of fourteen pages landed after the
+/// read returned in sixty-two of eight hundred runs beside a busy machine,
+/// and eight of eight hundred builds lost the word to it. A page a mapping
+/// holds is skipped by every drop, and is a read-back of the cache as
+/// before: a held drop that met its bound (`DropTally::short`) is pages
+/// the drops did not take.
 ///
 /// `asks` is a build whose mappings lend nothing whole
 /// (`StrideWalked::ASKS`), under a cipher: its output is a memory file,
 /// which no drop puts on a device.
-fn reads_device(tmp: &Path, map: &MmapBytes, plan: &BuildPlan, asks: bool) -> bool {
+fn reads_device(
+    tmp: &Path,
+    map: &MmapBytes,
+    plan: &BuildPlan,
+    asks: bool,
+) -> Result<(bool, DropTally)> {
     #[cfg(test)]
     if let Some(beside) = plan.beside {
         beside(tmp);
     }
-    for looks in 1..=3 {
-        match read_back_residency(map, plan) {
-            Some(0.0) => return true,
-            Some(_) if plan.drop_output && !asks && looks < 3 => {
-                let Ok(f) = super::vault::open(tmp) else {
-                    return false;
-                };
-                f.drop_range(0, 0);
-            }
-            _ => return false,
-        }
+    let mut drops = DropTally::default();
+    match read_back_residency(map, plan) {
+        Some(0.0) => return Ok((true, drops)),
+        Some(_) if plan.drop_output && !asks => {}
+        _ => return Ok((false, drops)),
     }
-    false
+    let Ok(f) = super::vault::open(tmp) else {
+        return Ok((false, drops));
+    };
+    // A writeback the held drop waits for and that fails is the file's,
+    // and fails the build as the build's own wait for it would.
+    let d = f.drop_held(0, 0, &|| plan.drop_skipped())?;
+    // Each of its asks a drop again: the look above found the build's own
+    // drop short.
+    drops.add(d.asks + 1, d.left);
+    #[cfg(test)]
+    if let Some(landed) = plan.landed {
+        landed(tmp);
+    }
+    // The held drop's last count is the look. A second look here read a
+    // page that landed after that count as the cache's copy.
+    Ok((d.left == Some(0), drops))
 }
 
 /// What the read-back of a stride file found (`check_stride`).
 enum StrideCheck {
     /// Every rank read back; `device` where none of the file's pages was in
     /// the page cache as the read-back began, by `mincore`, so that every
-    /// byte it read came from the device (`Built::stride_device`).
-    Read { device: bool },
+    /// byte it read came from the device (`Built::stride_device`); and what
+    /// the drop held before it came to (`reads_device`).
+    Read { device: bool, drops: DropTally },
     /// Not read back, and what the build answers.
     Refused(Outcome),
 }
@@ -9250,7 +9110,7 @@ fn check_stride<I: Images, W: StrideWalked>(
 ) -> Result<StrideCheck> {
     let refused = StrideCheck::Refused(Outcome::NotStride(StrideNo::SelfCheck));
     let map = by.map_out(tmp)?;
-    let device = reads_device(tmp, &map, plan, W::ASKS);
+    let (device, drops) = reads_device(tmp, &map, plan, W::ASKS)?;
     // The file's range, and for a build whose mappings lend nothing whole
     // each range of it asked for before it is read (`StrideWalked::ASKS`):
     // the trailer and the resident part here, and a page where it is
@@ -9258,20 +9118,23 @@ fn check_stride<I: Images, W: StrideWalked>(
     // build's own output, with no envelope yet, which the store's cache
     // holds whole until it has one, so a rest between two ranks gives
     // nothing of it back.
-    let bytes: &[u8] = map.lend_asked_map(lend_seal::Token::new());
+    let bytes = map.lend_asked_map(lend_seal::Token::new());
     let had = |off: u64, len: usize| !W::ASKS || map.slice_at(off, len).is_some();
     let len = bytes.len() as u64;
     if len < ZTRAILER as u64 || !had(len - ZTRAILER as u64, ZTRAILER) {
         return Ok(refused);
     }
-    let Ok((trailer, layout)) = StrideBody::open(bytes) else {
+    // SAFETY: the trailer, asked for above where the build's mapping asks,
+    // and the build's own output (`AskedRange::span`'s last case).
+    let Ok((trailer, layout)) = (unsafe { StrideBody::open(bytes) }) else {
         return Ok(refused);
     };
     let res_bytes = usize::try_from(layout.res_pages * ZPAGE as u64).unwrap_or(usize::MAX);
     if !had(layout.res_off, res_bytes) {
         return Ok(refused);
     }
-    let Ok(body) = StrideBody::with_row(bytes, trailer, layout) else {
+    // SAFETY: the resident part, asked for above, of the build's own output.
+    let Ok(body) = (unsafe { StrideBody::with_row(bytes, trailer, layout) }) else {
         return Ok(refused);
     };
     if same_segment(&body.trailer().seg_ident(), facts, id, end_seq).is_err() {
@@ -9309,18 +9172,27 @@ fn check_stride<I: Images, W: StrideWalked>(
         let mut good = |p: u32| {
             let i = p as usize;
             if !verified[i] {
-                verified[i] = had(u64::from(p) * ZPAGE as u64, ZPAGE) && body.page_ok(bytes, p);
+                // SAFETY: page `p`, asked for by `had` first where the
+                // build's mapping asks, and the build's own output, which
+                // nothing gives back before its envelope (`AskedRange::span`'s
+                // last case): the rests above give none of it back.
+                verified[i] =
+                    had(u64::from(p) * ZPAGE as u64, ZPAGE) && unsafe { body.page_ok(bytes, p) };
             }
             PageOk::from(verified[i])
         };
-        if body.values_at(bytes, rank, &mut good) != StrideAt::Value(value) {
+        // SAFETY: the file the body was opened over, and `good` answers ok
+        // only for a page `had` asked for, which the build's output keeps
+        // across the rests (`AskedRange::span`'s last case).
+        if unsafe { body.values_at(bytes, rank, &mut good) } != StrideAt::Value(value) {
             return Ok(refused);
         }
-        if body.key_at_into(bytes, rank, &mut kbuf, &mut good) != Ok(Some(key)) {
+        // SAFETY: as above.
+        if unsafe { body.key_at_into(bytes, rank, &mut kbuf, &mut good) } != Ok(Some(key)) {
             return Ok(refused);
         }
     }
-    Ok(StrideCheck::Read { device })
+    Ok(StrideCheck::Read { device, drops })
 }
 
 // ---- the stride form's body -------------------------------------------------
@@ -9402,8 +9274,11 @@ impl StrideBody {
     /// against the row where a read first touches it (`StrideBody::page_ok`).
     #[cfg(test)]
     pub(super) fn from_bytes(file: &[u8]) -> std::result::Result<StrideBody, ZError> {
-        let (trailer, layout) = StrideBody::open(file)?;
-        StrideBody::with_row(file, trailer, layout)
+        let file = AskedRange::of(file);
+        // SAFETY: a slice's bytes, which nothing writes while it stands.
+        let (trailer, layout) = unsafe { StrideBody::open(file) }?;
+        // SAFETY: as above.
+        unsafe { StrideBody::with_row(file, trailer, layout) }
     }
 
     /// The trailer of the stride form whose file's bytes these are and its
@@ -9411,12 +9286,20 @@ impl StrideBody {
     /// and the file the length its sizes say. Nothing of the row, which an
     /// attach reads only once the trailer names the live segment, since a
     /// row is checked under the hash of the segment its trailer names.
-    pub(super) fn open(file: &[u8]) -> std::result::Result<(StrideTrailer, StrideLayout), ZError> {
+    ///
+    /// # Safety
+    /// The trailer's bytes, the last `ZTRAILER` of `file`, are bytes no
+    /// thread writes while the call stands (`AskedRange::span`): asked for
+    /// under a pin or hold that stands, or a mapped file's or a slice's.
+    pub(super) unsafe fn open(
+        file: AskedRange<'_>,
+    ) -> std::result::Result<(StrideTrailer, StrideLayout), ZError> {
         let len = file.len();
         if len < ZTRAILER || !len.is_multiple_of(ZPAGE) {
             return Err(ZError::Length);
         }
-        let trailer = StrideTrailer::decode(&file[len - ZTRAILER..])?;
+        // SAFETY: the trailer's bytes, the caller's.
+        let trailer = StrideTrailer::decode(unsafe { file.span(len - ZTRAILER..len) })?;
         let layout = trailer.layout()?;
         if layout.file_len != len as u64 {
             return Err(ZError::Length);
@@ -9433,8 +9316,11 @@ impl StrideBody {
     /// key's -- what makes a search of them a search of an ordered list,
     /// whatever the numbers' pages turn out to hold when they are read
     /// (`StrideBody::page_ok`).
-    pub(super) fn with_row(
-        file: &[u8],
+    ///
+    /// # Safety
+    /// As `open`'s, for the resident part's pages.
+    pub(super) unsafe fn with_row(
+        file: AskedRange<'_>,
         trailer: StrideTrailer,
         layout: StrideLayout,
     ) -> std::result::Result<StrideBody, ZError> {
@@ -9442,11 +9328,13 @@ impl StrideBody {
         // Inside a file of the layout's length: the resident part and its
         // padding lie before the trailer.
         let at = layout.res_off as usize;
-        let res = &file[at..at + layout.res_len as usize];
+        // SAFETY: the resident part, the caller's.
+        let res = unsafe { file.span(at..at + layout.res_len as usize) };
         if stride_row_crc(res, bind) != trailer.res_crc {
             return Err(ZError::ResidentCrc);
         }
-        let pad = &file[at + res.len()..at + (layout.res_pages as usize) * ZPAGE];
+        // SAFETY: the resident part's pages, the caller's.
+        let pad = unsafe { file.span(at + res.len()..at + (layout.res_pages as usize) * ZPAGE) };
         if pad.iter().any(|&b| b != 0) {
             return Err(ZError::Resident("a byte after the row is not zero"));
         }
@@ -9568,9 +9456,15 @@ impl StrideBody {
     /// key's place among the field's (`KeyCodec::at_or_after`,
     /// `StrideBody::search`), whose pages are held to `good` first, the
     /// page that failed the answer where one does.
-    pub(super) fn lower_bound(
+    ///
+    /// # Safety
+    /// `file` is the range the body was opened over, and `good` answers ok
+    /// only for a page no thread writes while the call stands
+    /// (`AskedRange::span`): asked for under the read's pin or hold, or a
+    /// mapped file's (`ZFile::stride_page`).
+    pub(super) unsafe fn lower_bound(
         &self,
-        file: &[u8],
+        file: AskedRange<'_>,
         key: &[u8],
         good: &mut dyn FnMut(u32) -> PageOk,
     ) -> std::result::Result<(u64, KeyOrder), u32> {
@@ -9583,7 +9477,8 @@ impl StrideBody {
         let Ok(x) = u64::try_from(at) else {
             return Ok((n, KeyOrder::Greater));
         };
-        let (rank, found) = self.search(file, x, good)?;
+        // SAFETY: the caller's, passed on: the same range and the same page check.
+        let (rank, found) = (unsafe { self.search(file, x, good) })?;
         Ok((
             rank,
             if exact && found {
@@ -9609,9 +9504,14 @@ impl StrideBody {
     /// checksum, send a key's search to a run the key is not in and answer
     /// it absent; held to each other at a page's first touch, a search
     /// that reads a run reads the one its samples name.
-    pub(super) fn page_ok(&self, file: &[u8], p: u32) -> bool {
+    ///
+    /// # Safety
+    /// As `open`'s, for page `p`.
+    pub(super) unsafe fn page_ok(&self, file: AskedRange<'_>, p: u32) -> bool {
         let at = p as usize * ZPAGE;
-        let page = match (file.get(at..at + ZPAGE), self.row.get(p as usize)) {
+        // SAFETY: page `p`, the caller's, where it lies inside the range.
+        let page = (at + ZPAGE <= file.len()).then(|| unsafe { file.span(at..at + ZPAGE) });
+        let page = match (page, self.row.get(p as usize)) {
             (Some(page), Some(&word)) if stride_page_crc(page, self.bind, p) == word => page,
             _ => return false,
         };
@@ -9643,10 +9543,16 @@ impl StrideBody {
 
     /// Rank `rank`'s number in a sparse form's `file`, its page held to
     /// `good` first: `Err` with the page where that fails.
+    ///
+    /// # Safety
+    /// `file` is the range the body was opened over, and `good` answers ok
+    /// only for a page no thread writes while the call stands
+    /// (`AskedRange::span`): asked for under the read's pin or hold, or a
+    /// mapped file's (`ZFile::stride_page`).
     #[inline]
-    fn number_at(
+    unsafe fn number_at(
         &self,
-        file: &[u8],
+        file: AskedRange<'_>,
         rank: u64,
         good: &mut dyn FnMut(u32) -> PageOk,
     ) -> std::result::Result<u64, u32> {
@@ -9658,7 +9564,10 @@ impl StrideBody {
         }
         let at = at as usize;
         Ok(u64::from_le_bytes(
-            file[at..at + 8].try_into().expect("eight bytes of a page"),
+            // SAFETY: inside page `p`, which `good` held, the caller's.
+            unsafe { file.span(at..at + 8) }
+                .try_into()
+                .expect("eight bytes of a page"),
         ))
     }
 
@@ -9679,9 +9588,15 @@ impl StrideBody {
     /// samples say is above `x`: that number is read where it lies, on
     /// this page or the next, so that the bound too is the file's numbers'
     /// and not the samples' word alone.
-    fn search(
+    ///
+    /// # Safety
+    /// `file` is the range the body was opened over, and `good` answers ok
+    /// only for a page no thread writes while the call stands
+    /// (`AskedRange::span`): asked for under the read's pin or hold, or a
+    /// mapped file's (`ZFile::stride_page`).
+    unsafe fn search(
         &self,
-        file: &[u8],
+        file: AskedRange<'_>,
         x: u64,
         good: &mut dyn FnMut(u32) -> PageOk,
     ) -> std::result::Result<(u64, bool), u32> {
@@ -9715,7 +9630,9 @@ impl StrideBody {
         if !good(p).ok() {
             return Err(p);
         }
-        let run = file[at..at + len * 8].as_chunks::<8>().0;
+        // SAFETY: inside page `p`, which `good` held, the caller's: a run
+        // of numbers is inside one page.
+        let run = unsafe { file.span(at..at + len * 8) }.as_chunks::<8>().0;
         prefetch_run(run);
         let i = run.partition_point(|w| u64::from_le_bytes(*w) < x);
         if i < len {
@@ -9725,7 +9642,8 @@ impl StrideBody {
         // the last number, and the last run holds it. The next run's first
         // number is the bound.
         let next = lo + len as u64;
-        if next >= n || self.number_at(file, next, good)? <= x {
+        // SAFETY: the caller's, passed on: the same range and the same page check.
+        if next >= n || (unsafe { self.number_at(file, next, good) })? <= x {
             // A run the samples sent `x` to that the numbers do not hold it
             // in: the file's two accounts of its keys disagree.
             return Err(p);
@@ -9740,9 +9658,15 @@ impl StrideBody {
     /// no page is touched; for a sparse form the rank its number is found
     /// at (`StrideBody::search`), `Err` with the page of numbers that
     /// failed `good`.
-    pub(super) fn rank_of(
+    ///
+    /// # Safety
+    /// `file` is the range the body was opened over, and `good` answers ok
+    /// only for a page no thread writes while the call stands
+    /// (`AskedRange::span`): asked for under the read's pin or hold, or a
+    /// mapped file's (`ZFile::stride_page`).
+    pub(super) unsafe fn rank_of(
         &self,
-        file: &[u8],
+        file: AskedRange<'_>,
         key: &[u8],
         good: &mut dyn FnMut(u32) -> PageOk,
     ) -> std::result::Result<Option<u64>, u32> {
@@ -9753,7 +9677,8 @@ impl StrideBody {
         if self.trailer.sparse.is_none() {
             return Ok(x.checked_sub(c.base()).filter(|&r| r < self.keys()));
         }
-        Ok(match self.search(file, x, good)? {
+        // SAFETY: the caller's, passed on: the same range and the same page check.
+        Ok(match (unsafe { self.search(file, x, good) })? {
             (rank, true) => Some(rank),
             (_, false) => None,
         })
@@ -9763,9 +9688,15 @@ impl StrideBody {
     /// number the run's first and the rank for a whole run, no page
     /// touched, and the number a sparse form holds at the rank, `Err`
     /// with its page where that fails `good`.
-    pub(super) fn key_at_into<'b>(
+    ///
+    /// # Safety
+    /// `file` is the range the body was opened over, and `good` answers ok
+    /// only for a page no thread writes while the call stands
+    /// (`AskedRange::span`): asked for under the read's pin or hold, or a
+    /// mapped file's (`ZFile::stride_page`).
+    pub(super) unsafe fn key_at_into<'b>(
         &self,
-        file: &[u8],
+        file: AskedRange<'_>,
         rank: u64,
         buf: &'b mut [u8; STRIDE_KEY_MAX],
         good: &mut dyn FnMut(u32) -> PageOk,
@@ -9775,7 +9706,8 @@ impl StrideBody {
         }
         let c = &self.trailer.codec;
         let x = if self.trailer.sparse.is_some() {
-            self.number_at(file, rank, good)?
+            // SAFETY: the caller's, passed on: the same range and the same page check.
+            (unsafe { self.number_at(file, rank, good) })?
         } else {
             c.base() + rank
         };
@@ -9797,17 +9729,24 @@ impl StrideBody {
     /// a walk calls each once a record with the same check of a page
     /// (`good`), and out of line that check is a call through a pointer a
     /// record where inlined it is a bit's test.
+    ///
+    /// # Safety
+    /// `file` is the range the body was opened over, and `good` answers ok
+    /// only for a page no thread writes while the call stands
+    /// (`AskedRange::span`): asked for under the read's pin or hold, or a
+    /// mapped file's (`ZFile::stride_page`).
     #[inline]
-    pub(super) fn step_key(
+    pub(super) unsafe fn step_key(
         &self,
-        file: &[u8],
+        file: AskedRange<'_>,
         next: u64,
         key: &mut [u8],
         direct: bool,
         good: &mut dyn FnMut(u32) -> PageOk,
     ) -> std::result::Result<bool, u32> {
         if self.trailer.sparse.is_some() {
-            let x = self.number_at(file, next, good)?;
+            // SAFETY: the caller's, passed on: the same range and the same page check.
+            let x = (unsafe { self.number_at(file, next, good) })?;
             let c = &self.trailer.codec;
             // The field alone, written where it lies: the prefix is the
             // key before's, which every key of the run shares
@@ -9834,10 +9773,16 @@ impl StrideBody {
     /// the file the body was opened over, whose length the open held to the
     /// layout's (`StrideBody::open`), every value page inside it: a slot of a
     /// rank of the run lies in it, and is indexed where it lies.
+    ///
+    /// # Safety
+    /// `file` is the range the body was opened over, and `good` answers ok
+    /// only for a page no thread writes while the call, and the slice it
+    /// returns, stand (`AskedRange::span`): asked for under the read's pin
+    /// or hold, or a mapped file's (`ZFile::stride_page`).
     #[inline]
-    pub(super) fn values_at<'f>(
+    pub(super) unsafe fn values_at<'f>(
         &self,
-        file: &'f [u8],
+        file: AskedRange<'f>,
         rank: u64,
         good: &mut dyn FnMut(u32) -> PageOk,
     ) -> StrideAt<'f> {
@@ -9852,7 +9797,9 @@ impl StrideBody {
         }
         let w = u64::from(self.trailer.w);
         let at = rank * w;
-        StrideAt::Value(&file[at as usize..(at + w) as usize])
+        // SAFETY: inside the slot's pages, each of which `good` held, the
+        // caller's.
+        StrideAt::Value(unsafe { file.span(at as usize..(at + w) as usize) })
     }
 
     /// The first and the last value page the slots of `count` ranks from
@@ -9869,19 +9816,27 @@ impl StrideBody {
     /// `key`'s value in `file` handed to `f`, after its pages' checks: one
     /// for a key of the run, none for any other, and nothing handed over
     /// where a page failed.
-    pub(super) fn read_all(
+    ///
+    /// # Safety
+    /// `file` is the range the body was opened over, and `good` answers ok
+    /// only for a page no thread writes while the call stands
+    /// (`AskedRange::span`): asked for under the read's pin or hold, or a
+    /// mapped file's (`ZFile::stride_page`).
+    pub(super) unsafe fn read_all(
         &self,
-        file: &[u8],
+        file: AskedRange<'_>,
         key: &[u8],
         good: &mut dyn FnMut(u32) -> PageOk,
         f: &mut dyn FnMut(&[u8]),
     ) -> StrideRead {
-        let rank = match self.rank_of(file, key, good) {
+        // SAFETY: the caller's, passed on: the same range and the same page check.
+        let rank = match unsafe { self.rank_of(file, key, good) } {
             Ok(Some(rank)) => rank,
             Ok(None) => return StrideRead::Served(0),
             Err(p) => return StrideRead::Bad(p),
         };
-        match self.values_at(file, rank, good) {
+        // SAFETY: the caller's, passed on: the same range and the same page check.
+        match unsafe { self.values_at(file, rank, good) } {
             StrideAt::Value(v) => {
                 f(v);
                 StrideRead::Served(1)
@@ -9981,8 +9936,7 @@ pub struct ZInject {
     /// `u64::MAX` for none, which leaves the policy its fill line.
     pub slack: AtomicU64,
     /// Looks at the asked form files' residency that a settle's wait for
-    /// them reads as nothing resident yet
-    /// (`Options::zpages_settle_joins_asks`), counted down by the looks: a
+    /// them reads as nothing resident yet, counted down by the looks: a
     /// test's files are a mebibyte and resident before the first look, so
     /// the wait is held to waiting, and to giving up, through this.
     pub asked_holds: AtomicU64,
@@ -9998,13 +9952,17 @@ pub struct ZInject {
     /// look a move falls at is the host's without this.
     pub convert_price_ns: AtomicU64,
     /// The wall of an operation the census stamps, nanoseconds, in place of
-    /// the one it took (`Options::zpages_census_sample`); 0 for the measured
+    /// the one it took; 0 for the measured
     /// one. The census scales its stamps' wall to the window's operations,
     /// one in sixteen of them stamped, so one stamped read the host stalled
     /// for two milliseconds read as thirty in a window of three thousand,
     /// and the test that holds the scaling to the wall every stamp gives
     /// failed under the gate's load, once in several runs.
     pub op_wall_ns: AtomicU64,
+    /// Drops of a build's own output that are not asked, counted down by
+    /// the drops (`ZInject::skip_drops`): a drop that takes nothing, as one
+    /// over pages dirty, under writeback, locked or mapped leaves its range.
+    pub drop_skips: AtomicU64,
 }
 
 impl Default for ZInject {
@@ -10022,8 +9980,21 @@ impl Default for ZInject {
             asked_holds: AtomicU64::new(0),
             late_ask_ms: AtomicU64::new(0),
             convert_price_ns: AtomicU64::new(0),
+            drop_skips: AtomicU64::new(0),
         }
     }
+}
+
+/// One taken off a test's count of things to do, where any is left.
+fn take_one(n: &AtomicU64) -> bool {
+    let mut now = n.load(Ordering::Acquire);
+    while now > 0 {
+        match n.compare_exchange_weak(now, now - 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(was) => now = was,
+        }
+    }
+    false
 }
 
 impl ZInject {
@@ -10038,6 +10009,16 @@ impl ZInject {
 
     pub fn set_slack(&self, bytes: u64) {
         self.slack.store(bytes, Ordering::Release);
+    }
+
+    /// The next `drops` drops a build asks of its own output, where it
+    /// holds the drop to the kernel's count (`vault::File::drop_held`: a
+    /// cold envelope's under a cipher; a stride file's before its
+    /// read-back, the first of them its whole file's drop as written), are
+    /// not asked: the range stays in the page cache as a drop that took
+    /// nothing leaves it.
+    pub fn skip_drops(&self, drops: u64) {
+        self.drop_skips.store(drops, Ordering::Release);
     }
 
     /// The next `looks` looks of a settle's wait for the asked form files
@@ -10145,9 +10126,9 @@ impl ZInject {
     }
 
     /// The decode of a page the sampler prices the compact form by, in
-    /// place of the one it times; and the decode the re-code policy prices
-    /// a form file's decodes at, in place of the time they took
-    /// (`Options::zpages_recode`).
+    /// place of the one it times; and the decode the policies that read the
+    /// heat price a form file's decodes at, in place of the time they took
+    /// (`Options::zpages_hot_raw`).
     pub fn set_decode_cost(&self, d: Duration) {
         let ns = u64::try_from(d.as_nanos()).unwrap_or(u64::MAX).max(1);
         self.decode_cost_ns.store(ns, Ordering::Release);
@@ -10272,14 +10253,13 @@ pub(super) const SAMPLE_CHAIN: usize = 3;
 /// the partition is declined (`Options::zpages_min_bytes`).
 /// The fill's shape a sample and a build take from the options: the
 /// decoded bytes a group is cut at, the coding of the groups that compress,
-/// whether every group is stored verbatim or every tail raw, and which
-/// encoder writes the block coding's groups (`Options::zpages_group_bytes`,
-/// `z_coding`, `zpages_store_all`, `zpages_raw_tails`, `zpages_parse`).
+/// whether every tail is stored raw, and which encoder writes the block
+/// coding's groups (`zpages::ZGROUP_BYTES`, `z_coding`, `zpages_raw_tails`,
+/// the parse at the controller's builds).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct FillShape {
     pub group_bytes: usize,
     pub coding: u8,
-    pub store_all: bool,
     pub raw_tails: bool,
     pub parse: bool,
     pub parse_chains: u32,
@@ -10291,7 +10271,6 @@ impl Default for FillShape {
         FillShape {
             group_bytes: ZGROUP_BYTES,
             coding: ZCODING_BLOCK,
-            store_all: false,
             raw_tails: false,
             parse: false,
             parse_chains: 0,
@@ -10305,7 +10284,6 @@ impl FillShape {
     fn apply(&self, scratch: &mut FillScratch) {
         scratch.group_bytes = self.group_bytes;
         scratch.coding = self.coding;
-        scratch.store_all = self.store_all;
         scratch.raw_tails = self.raw_tails;
         scratch.parse = self.parse;
         scratch.parse_chains = self.parse_chains;
@@ -10510,7 +10488,9 @@ pub(super) fn file_facts(
         if *stride == StrideAttach::Refuse {
             return None;
         }
-        let (t, lay) = StrideBody::open(map.lend_whole_map(lend_seal::Token::new())).ok()?;
+        let whole = AskedRange::of(map.lend_whole_map(lend_seal::Token::new()));
+        // SAFETY: a mapped file's bytes, or none of a file that asks.
+        let (t, lay) = unsafe { StrideBody::open(whole) }.ok()?;
         same_segment(&t.seg_ident(), &blob.z_source_facts()?, id, end_seq).ok()?;
         return Some(FileFacts {
             bytes: len,
@@ -11023,7 +11003,8 @@ mod tests {
         let fx = stride_fixture("stride-facts", 3000, 100, 0x3f);
         stride_built(&fx);
         let bytes = std::fs::read(&fx.out).unwrap();
-        let (_, lay) = StrideBody::open(&bytes).unwrap();
+        // SAFETY: a slice's bytes, which nothing writes while it stands.
+        let (_, lay) = unsafe { StrideBody::open(AskedRange::of(&bytes)) }.unwrap();
         for stride in [StrideAttach::Check, StrideAttach::Trust(0)] {
             let f = file_facts(&fx.out, &fx.blob, ID, END, true, &stride).expect("its facts");
             assert_eq!(
@@ -11268,7 +11249,6 @@ mod tests {
                 true,
                 false,
                 true,
-                false,
                 FenceSearch::Keys,
                 true,
                 &StrideAttach::Check,
@@ -11291,18 +11271,17 @@ mod tests {
                 memo,
                 prefetch,
                 true,
-                false,
                 FenceSearch::Keys,
                 true,
                 &StrideAttach::Check,
             )
         }
 
-        /// Attached with the fence's tree and the memo's victim hint as
-        /// given (`Options::zpages_fence_tree`, `Options::zpages_memo_ahead`).
+        /// Attached with the fence's word tree and the memo's victim hint as
+        /// given, each on as the store attaches or off, the shape before.
         fn attach_lines(
             &self,
-            fence_tree: bool,
+            words: bool,
             memo_ahead: bool,
         ) -> std::result::Result<ZFile, Reject> {
             ZFile::attach(
@@ -11314,9 +11293,8 @@ mod tests {
                 true,
                 false,
                 true,
-                false,
-                if fence_tree {
-                    FenceSearch::Tree
+                if words {
+                    FenceSearch::Words
                 } else {
                     FenceSearch::Keys
                 },
@@ -11340,7 +11318,6 @@ mod tests {
                 false,
                 false,
                 true,
-                false,
                 FenceSearch::Keys,
                 true,
                 &StrideAttach::Check,
@@ -11359,7 +11336,6 @@ mod tests {
                 true,
                 false,
                 true,
-                false,
                 FenceSearch::Keys,
                 true,
                 &stride,
@@ -11476,20 +11452,20 @@ mod tests {
         }
     }
 
-    /// The fence's tree and the memo's victim hint
-    /// (`Options::zpages_fence_tree`, `Options::zpages_memo_ahead`), in
-    /// every combination, answer every key as the segment does, twice over,
-    /// with the fence indexed only where the tree is asked for.
+    /// The fence's word tree and the memo's victim hint, each as the store
+    /// attaches and as the shape before, in every combination, answer
+    /// every key as the segment does, twice over, with the word tree
+    /// standing only where it is asked for.
     #[test]
-    fn the_fences_tree_and_the_memos_hint_answer_as_the_segment_does_in_every_combination() {
+    fn the_fences_words_and_the_memos_hint_answer_as_the_segment_does_in_every_combination() {
         let fx = Fixture::new("lines", suite(3000, 17), 256);
         assert!(matches!(fx.build(), Outcome::Built(_)));
-        for (tree, ahead) in [(false, false), (true, false), (false, true), (true, true)] {
-            let zfile = fx.attach_lines(tree, ahead).unwrap();
-            assert_eq!(zfile.fence.indexed(), tree, "tree {tree}");
+        for (words, ahead) in [(false, false), (true, false), (false, true), (true, true)] {
+            let zfile = fx.attach_lines(words, ahead).unwrap();
+            assert_eq!(zfile.fence.worded(), words, "words {words}");
             agree(&fx.memo, &zfile, &fx.blob, &fx.recs);
             agree(&fx.memo, &zfile, &fx.blob, &fx.recs);
-            assert_eq!(zfile.bad_pages(), 0, "tree {tree} ahead {ahead}");
+            assert_eq!(zfile.bad_pages(), 0, "words {words} ahead {ahead}");
         }
     }
 
@@ -12187,7 +12163,7 @@ mod tests {
         assert_eq!(memo.take_point(), PointCounts::default());
     }
 
-    /// A walk's admission (`Options::zpages_scan_admit`): a cursor's first
+    /// A walk's admission (`ZMemo::scans`): a cursor's first
     /// touch of a group is decoded into its own buffer and counted the
     /// walk's own, its second is the memo's, and its third a hit; every
     /// walk reads every key in order. Off, every open is the memo's.
@@ -12352,7 +12328,7 @@ mod tests {
         assert_eq!(keys, want, "three of the first group, then the second's");
     }
 
-    /// A walk's partial decode (`Options::zpages_walk_part`): a walk that
+    /// A walk's partial decode (`ZMemo::scans`): a walk that
     /// wants fewer records of a group than it holds begins the group's
     /// decode and takes it only as far as it reads, and every read after --
     /// another run, a step, the key and the values under the position, a
@@ -12651,64 +12627,6 @@ mod tests {
         );
     }
 
-    /// The bulk walk's own decode of the group it ends inside goes only as
-    /// far as it reads, and on a step at a time where a record runs past
-    /// the guess (`Options::zpages_bulk_part`): over records of uneven
-    /// sizes, scans from random starts of random lengths through a memo
-    /// that decodes in part and one that decodes whole hand over the same
-    /// entries and neither falls back, and the first begins groups in part
-    /// and takes some of them on.
-    #[test]
-    fn a_bulk_walk_in_part_over_uneven_records_reads_what_a_whole_decode_reads() {
-        let fx = Fixture::new("bulk-part-uneven", uneven(900), 512);
-        let mut zfile = fx.zfile();
-        zfile.own_decoder = true;
-        let n = fx.recs.len();
-        {
-            // Every page verified by its first decode, which a decode in
-            // part waits for.
-            let warm = ZMemo::new();
-            let got = zfile
-                .scan_at(&warm, &fx.blob, 0, usize::MAX, &mut |_: &[u8], _: &[u8]| {})
-                .unwrap();
-            assert_eq!(got.seen, n);
-        }
-        let mut rng = Rng(0x0b01_c5a1);
-        let (mut parts, mut mores) = (0u64, 0u64);
-        for round in 0..1500 {
-            let start = rng.below(n);
-            let want = [1usize, 2, 3, 5, 8, 13, 30, 100][rng.below(8)];
-            let part = ZMemo::new().bulk(true, false, true);
-            let whole = ZMemo::new().bulk(true, false, false);
-            let mut out: [Vec<(Vec<u8>, Vec<u8>)>; 2] = [Vec::new(), Vec::new()];
-            for (i, memo) in [&part, &whole].into_iter().enumerate() {
-                let seen = &mut out[i];
-                let r = zfile
-                    .scan_at(memo, &fx.blob, start, want, &mut |k: &[u8], v: &[u8]| {
-                        seen.push((k.to_vec(), v.to_vec()))
-                    })
-                    .unwrap();
-                assert_eq!(
-                    (r.end, r.seen),
-                    (ScanEnd::Served, want.min(n - start)),
-                    "round {round}: start {start} wanting {want}"
-                );
-            }
-            assert!(
-                out[0] == out[1],
-                "round {round}: start {start} wanting {want}"
-            );
-            let p = part.take_point();
-            parts += p.walk_parts;
-            mores += p.walk_mores;
-            assert_eq!(whole.take_point().walk_parts, 0);
-        }
-        assert!(
-            parts > 500 && mores > 50,
-            "{parts} begun in part, {mores} taken on"
-        );
-    }
-
     /// A page this process has not verified is not decoded in part: its
     /// first decode is the whole one, which holds the page to its checks.
     /// A byte of the last group of a page the attach does not sample is
@@ -12793,91 +12711,6 @@ mod tests {
             cur.fell_back() && zfile.damaged(),
             "the page failed its first decode"
         );
-        assert_eq!(memo.take_point().walk_parts, 0, "nothing decoded in part");
-    }
-
-    /// The bulk walk does not decode in part a page this process has not
-    /// verified (`Options::zpages_bulk_part`), as the cursor does not: a
-    /// byte of the last group of a page the attach does not sample is
-    /// flipped, and a bulk walk crosses into the page wanting three records
-    /// of its first group, which a decode in part would hand over from a
-    /// page nothing had checked. The page fails its first decode instead,
-    /// the walk stops at the page with the records before it handed over
-    /// and right, the form file leaves service, and nothing was decoded in
-    /// part.
-    #[test]
-    fn a_bulk_walk_does_not_decode_a_page_in_part_before_its_first_decode() {
-        let fx = Fixture::new("bulk-part-unverified", suite(4000, 17), 256);
-        assert!(matches!(fx.build(), Outcome::Built(_)));
-        let nkeys = fx.recs.len();
-        let (at, first_on_p) = {
-            let zfile = fx.attach().unwrap();
-            let pages = zfile.pages();
-            assert!(
-                pages > 3 * ZSAMPLE_PAGES,
-                "pages enough to leave some unsampled"
-            );
-            let sample = sample_pages(pages);
-            let sampled = |p: usize| sample.contains(&p);
-            let unsampled: Vec<usize> = (1..pages - 1).filter(|&p| !sampled(p)).collect();
-            let p = unsampled[unsampled.len() / 2];
-            let v = page_view(zfile.page_bytes(p).unwrap()).unwrap();
-            assert!(v.groups() > 1, "a page of several groups");
-            let (first, last) = (v.group(0).unwrap(), v.group(v.groups() - 1).unwrap());
-            assert!(
-                !first.stored && !first.coded && first.count > 4,
-                "{first:?}"
-            );
-            assert!(!last.stored && !last.coded, "{last:?}");
-            let first_on_p = (0..zfile.fence.len())
-                .find_map(|e| {
-                    zfile
-                        .fence
-                        .entry(e, nkeys as u32)
-                        .filter(|en| en.page as usize == p)
-                        .map(|en| en.first_rank as usize)
-                })
-                .expect("a page the fence names");
-            (
-                p * ZPAGE + usize::from(last.coff) + usize::from(last.clen) / 2,
-                first_on_p,
-            )
-        };
-        let f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&fx.out)
-            .unwrap();
-        let mut b = [0u8; 1];
-        f.read_at(&mut b, at as u64).unwrap();
-        f.write_at(&[b[0] ^ 0x5a], at as u64).unwrap();
-        drop(f);
-        let mut zfile = fx
-            .attach()
-            .expect("a damaged page the sample misses attaches");
-        zfile.own_decoder = true;
-        assert!(first_on_p > 2 && first_on_p + 3 < nkeys);
-        let memo = ZMemo::new().bulk(true, false, true);
-        let mut seen: Vec<Vec<u8>> = Vec::new();
-        let r = zfile
-            .scan_at(
-                &memo,
-                &fx.blob,
-                first_on_p - 2,
-                5,
-                &mut |k: &[u8], _: &[u8]| seen.push(k.to_vec()),
-            )
-            .unwrap();
-        let before: Vec<Vec<u8>> = fx.recs[first_on_p - 2..first_on_p]
-            .iter()
-            .map(|r| r.0.clone())
-            .collect();
-        assert_eq!(
-            (r.end, r.seen, &seen),
-            (ScanEnd::Fallback, 2, &before),
-            "the walk stops at the damaged page with the records before it"
-        );
-        assert!(zfile.damaged(), "the page failed its first decode");
         assert_eq!(memo.take_point().walk_parts, 0, "nothing decoded in part");
     }
 
@@ -13267,7 +13100,6 @@ mod tests {
             false,
             false,
             true,
-            false,
             FenceSearch::Keys,
             true,
             &StrideAttach::Check,
@@ -13281,7 +13113,7 @@ mod tests {
         );
     }
 
-    /// The trusted view of a verified page (`Options::zpages_trusted_views`)
+    /// The trusted view of a verified page (`ZFile::view`)
     /// agrees with the checked view on every page of a built form file --
     /// the header, every group's entry, key and payload -- so nothing a read
     /// takes from a directory differs between the two shapes; and over a
@@ -13349,20 +13181,18 @@ mod tests {
         }
     }
 
-    /// A memo hit asked before any view (`Options::zpages_memo_first`)
-    /// answers the group's first record index and count from its entry,
-    /// reading nothing of the page: a scan of the whole form file and a seek
-    /// of every key answer, through the hits, as they did through the
-    /// decodes that filled the memo. Asked after the view, trusted or
-    /// checked, the same from the view.
+    /// A memo hit, asked after the page's view, trusted or checked, answers
+    /// the group's first record index and count: a scan of the whole form
+    /// file and a seek of every key answer, through the hits, as they did
+    /// through the decodes that filled the memo.
     #[test]
     fn a_memo_hit_carries_the_groups_first_and_count() {
-        for (trusted, memo_first) in [(true, true), (true, false), (false, false)] {
+        for trusted in [true, false] {
             let fx = Fixture::new(
-                match (trusted, memo_first) {
-                    (true, true) => "memo-first",
-                    (true, false) => "memo-first-after",
-                    _ => "memo-first-checked",
+                if trusted {
+                    "memo-hit-trusted"
+                } else {
+                    "memo-hit-checked"
                 },
                 suite(3000, 41),
                 256,
@@ -13377,7 +13207,6 @@ mod tests {
                 true,
                 false,
                 trusted,
-                memo_first,
                 FenceSearch::Keys,
                 true,
                 &StrideAttach::Check,
@@ -13422,11 +13251,8 @@ mod tests {
             let (hits, misses) = fx.memo.take_counts();
             assert_eq!((d2, misses), (0, 0), "the second pass hits for every group");
             assert!(hits > 0);
-            assert_eq!(
-                first_pass, second_pass,
-                "trusted {trusted} memo first {memo_first}"
-            );
-            assert_eq!(seeks1, seeks2, "trusted {trusted} memo first {memo_first}");
+            assert_eq!(first_pass, second_pass, "trusted {trusted}");
+            assert_eq!(seeks1, seeks2, "trusted {trusted}");
         }
     }
 
@@ -13461,7 +13287,6 @@ mod tests {
                 true,
                 false,
                 true,
-                false,
                 FenceSearch::Keys,
                 true,
                 &StrideAttach::Check,
@@ -13478,7 +13303,6 @@ mod tests {
                 true,
                 false,
                 true,
-                false,
                 FenceSearch::Keys,
                 true,
                 &StrideAttach::Check,
@@ -14610,15 +14434,12 @@ mod tests {
             let limits = [0usize, 1, 2, 3, 5, 17, 56, 57, 58, 114, 1000, usize::MAX];
             // The walk under each of its shapes: the memo taking every
             // decode, the first touch the walk's own, and the fence stepped
-            // with the memo asked once (`Options::zpages_bulk_steps`), with
+            // with the memo asked once, with
             // the first touch the walk's own and without.
             let memos = [
                 ("memo", ZMemo::new()),
-                ("bulk", ZMemo::new().bulk(true, true, true)),
-                (
-                    "steps",
-                    ZMemo::new().bulk(true, true, true).bulk_steps(true),
-                ),
+                ("bulk", ZMemo::new().bulk(true, true)),
+                ("steps", ZMemo::new().bulk(true, true).bulk_steps(true)),
                 ("steps-memo", ZMemo::new().bulk_steps(true)),
             ];
             for (shape, memo) in &memos {
@@ -15887,34 +15708,44 @@ mod tests {
             Ok(())
         );
         assert_eq!(body.keys(), fx.recs.len() as u64);
-        let mut good = |p: u32| PageOk::from(body.page_ok(&bytes, p));
+        // SAFETY: a slice's bytes, which nothing writes while it stands.
+        let mut good = |p: u32| PageOk::from(unsafe { body.page_ok(AskedRange::of(&bytes), p) });
         let mut kbuf = [0u8; STRIDE_KEY_MAX];
         for (r, (key, vals, _)) in fx.recs.iter().enumerate() {
             let rank = r as u64;
             assert_eq!(vals.len(), 1, "rank {r}");
             assert_eq!(
-                body.values_at(&bytes, rank, &mut good),
+                // SAFETY: a slice's bytes, which nothing writes while it stands.
+                unsafe { body.values_at(AskedRange::of(&bytes), rank, &mut good) },
                 StrideAt::Value(&vals[0][..]),
                 "rank {r}"
             );
             assert_eq!(
-                body.key_at_into(&bytes, rank, &mut kbuf, &mut good),
+                // SAFETY: a slice's bytes, which nothing writes while it stands.
+                unsafe { body.key_at_into(AskedRange::of(&bytes), rank, &mut kbuf, &mut good) },
                 Ok(Some(&key[..])),
                 "rank {r}"
             );
             assert_eq!(
-                body.rank_of(&bytes, key, &mut good),
+                // SAFETY: a slice's bytes, which nothing writes while it stands.
+                unsafe { body.rank_of(AskedRange::of(&bytes), key, &mut good) },
                 Ok(Some(rank)),
                 "rank {r}"
             );
             assert_eq!(
-                body.lower_bound(&bytes, key, &mut good),
+                // SAFETY: a slice's bytes, which nothing writes while it stands.
+                unsafe { body.lower_bound(AskedRange::of(&bytes), key, &mut good) },
                 Ok((rank, KeyOrder::Equal)),
                 "rank {r}"
             );
             let mut got = Vec::new();
             assert_eq!(
-                body.read_all(&bytes, key, &mut good, &mut |v| got.push(v.to_vec())),
+                // SAFETY: a slice's bytes, which nothing writes while it stands.
+                unsafe {
+                    body.read_all(AskedRange::of(&bytes), key, &mut good, &mut |v| {
+                        got.push(v.to_vec())
+                    })
+                },
                 StrideRead::Served(1),
                 "rank {r}"
             );
@@ -15922,8 +15753,16 @@ mod tests {
             assert_eq!(&raw_values(&fx.blob, key), vals, "the raw form's, rank {r}");
         }
         let n = body.keys();
-        assert_eq!(body.values_at(&bytes, n, &mut good), StrideAt::Absent);
-        assert_eq!(body.key_at_into(&bytes, n, &mut kbuf, &mut good), Ok(None));
+        // SAFETY: a slice's bytes, which nothing writes while it stands.
+        assert_eq!(
+            unsafe { body.values_at(AskedRange::of(&bytes), n, &mut good) },
+            StrideAt::Absent
+        );
+        // SAFETY: a slice's bytes, which nothing writes while it stands.
+        assert_eq!(
+            unsafe { body.key_at_into(AskedRange::of(&bytes), n, &mut kbuf, &mut good) },
+            Ok(None)
+        );
         let (first, last) = (&fx.recs[0].0, &fx.recs[fx.recs.len() - 1].0);
         let codec = body.trailer().codec;
         let mut beside = vec![
@@ -15963,9 +15802,15 @@ mod tests {
         }
         let sorted: Vec<&[u8]> = fx.recs.iter().map(|r| r.0.as_slice()).collect();
         for k in &beside {
-            assert_eq!(body.rank_of(&bytes, k, &mut good), Ok(None), "{k:?}");
+            // SAFETY: a slice's bytes, which nothing writes while it stands.
             assert_eq!(
-                body.lower_bound(&bytes, k, &mut good),
+                unsafe { body.rank_of(AskedRange::of(&bytes), k, &mut good) },
+                Ok(None),
+                "{k:?}"
+            );
+            assert_eq!(
+                // SAFETY: a slice's bytes, which nothing writes while it stands.
+                unsafe { body.lower_bound(AskedRange::of(&bytes), k, &mut good) },
                 Ok((
                     sorted.partition_point(|s| *s < k.as_slice()) as u64,
                     KeyOrder::Greater
@@ -15973,7 +15818,12 @@ mod tests {
                 "{k:?}"
             );
             assert_eq!(
-                body.read_all(&bytes, k, &mut good, &mut |_| panic!("a value for {k:?}")),
+                // SAFETY: a slice's bytes, which nothing writes while it stands.
+                unsafe {
+                    body.read_all(AskedRange::of(&bytes), k, &mut good, &mut |_| {
+                        panic!("a value for {k:?}")
+                    })
+                },
                 StrideRead::Served(0),
                 "{k:?}"
             );
@@ -16731,57 +16581,6 @@ mod tests {
             assert!(want(&made), "{name}: {made:?}");
             made.note_stride(&cell);
             assert_eq!(cell.load(Ordering::Relaxed), kept, "{name}");
-        }
-    }
-
-    /// A plan that keeps the partitions at and above a key in the block
-    /// form (`BuildPlan::stride_below`) asks the stride form of a partition
-    /// whose first key is below the key, and nothing of one whose first key
-    /// is the key or above it: the block body with no reason, as a plan
-    /// that asks nothing builds it, the reason a segment keeps left as it
-    /// was. Under either ask, a conversion's too.
-    #[test]
-    fn a_partition_at_or_above_the_plans_key_is_not_asked_for_the_stride_form() {
-        let fx = Fixture::new("stride-below", stride_recs(600, 100, 0x61), 1 << 16);
-        assert!(
-            precheck_of(&fx).is_ok(),
-            "a partition the stride form would take, so that nothing keeps it out but the key"
-        );
-        let first = fx.blob.key_at(0).unwrap().to_vec();
-        // The run's second key, above the first; and the first key less its
-        // last byte, which sorts below it.
-        let second = fx.blob.key_at(1).unwrap().to_vec();
-        let under = first[..first.len() - 1].to_vec();
-        let kept = StrideNo::Holes.code();
-        for ask in [StrideAsk::OrBlock, StrideAsk::Only] {
-            for (name, cut, stride) in [
-                ("the key above the first", &second, true),
-                ("the key the first", &first, false),
-                ("the key below the first", &under, false),
-            ] {
-                let what = format!("{ask:?}, {name}");
-                let _ = std::fs::remove_file(&fx.out);
-                let plan = BuildPlan {
-                    stride_below: Some(cut.as_slice().into()),
-                    ..stride_plan(ask)
-                };
-                let cell = AtomicU8::new(kept);
-                let made = build(&fx.seg, &fx.out, ID, END, &plan).unwrap();
-                made.note_stride(&cell);
-                let Outcome::Built(b) = made else {
-                    panic!("{what}: {made:?}")
-                };
-                assert_eq!(b.stride_no, None, "{what}: no reason either way");
-                if stride {
-                    assert_eq!(b.coding, FileCoding::Stride, "{what}");
-                    assert_eq!(cell.load(Ordering::Relaxed), 0, "{what}: held");
-                } else {
-                    assert_eq!(b.coding, FileCoding::Block, "{what}");
-                    assert_eq!(cell.load(Ordering::Relaxed), kept, "{what}: not asked");
-                    let zfile = fx.attach().expect("the block file attaches");
-                    agree(&fx.memo, &zfile, &fx.blob, &fx.recs);
-                }
-            }
         }
     }
 
@@ -17563,7 +17362,8 @@ mod tests {
         let body = StrideBody::from_bytes(&good).unwrap();
         let (v, pages) = (body.pages() as u32, body.checked_pages() as u32);
         assert_eq!(pages, v + 3, "three pages of numbers");
-        assert!((0..pages).all(|p| body.page_ok(&good, p)));
+        // SAFETY: a slice's bytes, which nothing writes while it stands.
+        assert!((0..pages).all(|p| unsafe { body.page_ok(AskedRange::of(&good), p) }));
         let last = body.sparse().unwrap().last;
         type Edit = fn(&mut [u8], &mut StrideTrailer, &StrideLayout);
         let forged = |reword: Option<u32>, edit: Edit| -> Vec<u8> {
@@ -17648,7 +17448,12 @@ mod tests {
             let body = StrideBody::from_bytes(&b)
                 .unwrap_or_else(|e| panic!("{name}: every checksum is good: {e:?}"));
             for p in 0..pages {
-                assert_eq!(body.page_ok(&b, p), p != v + k, "{name}: page {p}");
+                // SAFETY: a slice's bytes, which nothing writes while it stands.
+                assert_eq!(
+                    unsafe { body.page_ok(AskedRange::of(&b), p) },
+                    p != v + k,
+                    "{name}: page {p}"
+                );
             }
         }
         // A byte between the row and the samples: a file whose row's words
@@ -17705,18 +17510,24 @@ mod tests {
         let mut touched = Vec::new();
         let mut good = |p: u32| {
             touched.push(p);
-            PageOk::from(body.page_ok(&bytes, p))
+            // SAFETY: a slice's bytes, which nothing writes while it stands.
+            PageOk::from(unsafe { body.page_ok(AskedRange::of(&bytes), p) })
         };
         // The last key of the first page of numbers, in the run before the
         // lie: found, on its own page.
         assert_eq!(
-            body.rank_of(&bytes, &fx.recs[511].0, &mut good),
+            // SAFETY: a slice's bytes, which nothing writes while it stands.
+            unsafe { body.rank_of(AskedRange::of(&bytes), &fx.recs[511].0, &mut good) },
             Ok(Some(511))
         );
         // The key at rank 512: the samples send it to the run before, the
         // run does not hold it, and the next run's first number is on the
         // page whose sample lies.
-        assert_eq!(body.rank_of(&bytes, &fx.recs[512].0, &mut good), Err(v + 1));
+        // SAFETY: a slice's bytes, which nothing writes while it stands.
+        assert_eq!(
+            unsafe { body.rank_of(AskedRange::of(&bytes), &fx.recs[512].0, &mut good) },
+            Err(v + 1)
+        );
         // A key in the gap between the two runs, which the form does not
         // hold: not absent on the samples' word, but the same page's
         // failure.
@@ -17725,11 +17536,23 @@ mod tests {
         let between = codec.decode(&fx.recs[511].0).unwrap() + 1;
         assert!(between < codec.decode(&fx.recs[512].0).unwrap());
         let gap = codec.render(between, &mut kbuf).to_vec();
-        assert_eq!(body.rank_of(&bytes, &gap, &mut good), Err(v + 1));
-        assert_eq!(body.lower_bound(&bytes, &gap, &mut good), Err(v + 1));
+        // SAFETY: a slice's bytes, which nothing writes while it stands.
+        assert_eq!(
+            unsafe { body.rank_of(AskedRange::of(&bytes), &gap, &mut good) },
+            Err(v + 1)
+        );
+        // SAFETY: a slice's bytes, which nothing writes while it stands.
+        assert_eq!(
+            unsafe { body.lower_bound(AskedRange::of(&bytes), &gap, &mut good) },
+            Err(v + 1)
+        );
         // A key further into the second page's first run is sent there, and
         // the page fails as itself.
-        assert_eq!(body.rank_of(&bytes, &fx.recs[530].0, &mut good), Err(v + 1));
+        // SAFETY: a slice's bytes, which nothing writes while it stands.
+        assert_eq!(
+            unsafe { body.rank_of(AskedRange::of(&bytes), &fx.recs[530].0, &mut good) },
+            Err(v + 1)
+        );
         assert!(
             touched.contains(&v) && touched.contains(&(v + 1)),
             "{touched:?}"
@@ -17796,7 +17619,12 @@ mod tests {
         let mut value = bytes.clone();
         value[ZPAGE + 3] ^= 1;
         for p in 0..body.pages() as u32 {
-            assert_eq!(body.page_ok(&value, p), p != 1, "page {p}");
+            // SAFETY: a slice's bytes, which nothing writes while it stands.
+            assert_eq!(
+                unsafe { body.page_ok(AskedRange::of(&value), p) },
+                p != 1,
+                "page {p}"
+            );
         }
         // A slot across a page's end, at a hundred bytes a value: the
         // first page's failure and the second's are each the read's.
@@ -17807,7 +17635,12 @@ mod tests {
         let first = (rank * w / ZPAGE as u64) as u32;
         for bad in [first, first + 1] {
             assert_eq!(
-                body.values_at(&bytes, rank, &mut |p| PageOk::from(p != bad)),
+                // SAFETY: a slice's bytes, which nothing writes while it stands.
+                unsafe {
+                    body.values_at(AskedRange::of(&bytes), rank, &mut |p| {
+                        PageOk::from(p != bad)
+                    })
+                },
                 StrideAt::Bad(bad),
                 "page {bad} of rank {rank}'s two"
             );
@@ -18227,7 +18060,6 @@ mod tests {
                 true,
                 prefetch,
                 true,
-                false,
                 FenceSearch::Keys,
                 true,
                 &StrideAttach::Check,
@@ -18366,7 +18198,58 @@ mod tests {
         assert!(b.file_bytes > 16 * ZPAGE as u64, "pages to read back in");
         assert!(
             b.stride_device && b.left_seal().is_some(),
-            "pages read back in after the drop left the build with no word"
+            "pages read back in after the drop left the build with no word: read the \
+             device {}, {:?}",
+            b.stride_device,
+            b.drops
+        );
+    }
+
+    /// `read_its_first_pages`, and the pages seen in the cache after it:
+    /// the premise of a test that brings them back in.
+    #[cfg(target_os = "linux")]
+    fn read_its_first_pages_back_in(tmp: &Path) {
+        read_its_first_pages(tmp);
+        let cached = crate::db::vault::open(tmp).unwrap().cached_pages(0, 0);
+        assert!(
+            matches!(cached, Some(n) if n >= 14),
+            "premise: the pages read are in the cache: {cached:?}"
+        );
+    }
+
+    /// A page that comes into the cache after the held drop counted the
+    /// file out of it is the device's, and the build leaves its word: a
+    /// read in flight as the drop is asked lands after the count, which is
+    /// what the neighbour's read of the test above left one build in a
+    /// hundred beside a busy machine, its readahead landing after the read
+    /// returned. Here the pages are read back in on purpose, after the
+    /// count, every run.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pages_that_land_after_the_held_drop_counted_none_are_the_devices() {
+        let fx = stride_fixture("stride-landed", 3000, 100, 0x5e);
+        let _ = std::fs::remove_file(&fx.out);
+        let plan = BuildPlan {
+            drop_output: true,
+            beside: Some(read_its_first_pages as fn(&Path)),
+            landed: Some(read_its_first_pages_back_in as fn(&Path)),
+            ..stride_plan(StrideAsk::OrBlock)
+        };
+        let b = match build(&fx.seg, &fx.out, ID, END, &plan).unwrap() {
+            Outcome::Built(b) if b.coding == FileCoding::Stride => b,
+            other => panic!("not a stride file: {other:?}"),
+        };
+        assert!(
+            b.drops.again >= 1 && b.drops.short == 0,
+            "premise: the held drop was asked, and took: {:?}",
+            b.drops
+        );
+        assert!(
+            b.stride_device && b.left_seal().is_some(),
+            "pages that landed after the held drop's count left the build with no word: \
+             read the device {}, {:?}",
+            b.stride_device,
+            b.drops
         );
     }
 

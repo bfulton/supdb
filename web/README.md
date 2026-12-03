@@ -63,7 +63,10 @@ Three ABI calls carry the plans (framed as `u32 n`, then `n` pairs of
   the probe itself, the key index, the block table, and -- only for a store
   that was never cleanly closed and so still carries a log arena -- the redo
   log's emptiness word. Format knowledge stays in Rust; a superblock constant
-  hand-copied into another module has drifted once already;
+  hand-copied into another module has drifted once already. `object_len`,
+  like `supdb_host_len`'s answer, is the object's length as a JavaScript
+  number, and an object of 4,294,967,295 bytes (4 GiB less a byte) or more
+  is refused;
 - `supdb_ranges(h, keys, len)` -- the data ranges a read of these keys will
   touch, deduped and merged. Input is `u32 nkeys`, then per key `u32 klen`
   plus bytes.
@@ -163,10 +166,17 @@ fetcher: decryptingFetcher(httpRangeFetcher(url), await importKey(rawKey)),
 The wrapper answers plaintext offsets and asks the fetcher under it for
 the whole chunks they lie in, so the cache, the module and every plan are
 as they were, and the module carries no cipher. The worker takes the key as
-`key` in its `open` message, raw bytes or a `CryptoKey`, for every source;
+`key` in its `open` message, raw bytes or a `CryptoKey`, for every source,
+and the object's `context` beside it where the writer bound one;
 `decryptObject(bytes, key)` is the same for an object already in memory.
 `key` may be a function of the parsed header instead, for a caller that
 keeps several keys (`keyId`) or derives one per object (`id`).
+
+An object the writer bound to a context (`supdb::crypt::encrypt_for`: its
+path, its URL) opens only when the reader names the same one,
+`decryptingFetcher(fetcher, key, { context })`, so another object's envelope
+under the same key, served whole at this one's URL, is refused at its first
+chunk. Without a context, any envelope under the key reads as the object.
 
 It adds no round trip. The header rides in the first request, which starts
 at the object's first byte and runs through what the open's first fetch
@@ -187,11 +197,46 @@ cache's pages, and an object downloaded whole, sit decrypted in the
 origin's private storage. The envelope protects the object in the bucket,
 at the CDN and on the wire. A client that holds the key holds the data.
 
-The header's layout and the nonce are written down twice, in
-`src/crypt.rs` and in `crypt.mjs`. `tests/data/crypt-v1.bin` is one
-envelope both are held to: `tests/crypt.rs` requires the Rust writer to
-produce exactly those bytes, and `node web/crypt.test.mjs`, which
-`scripts/check.sh wasm` runs, requires `crypt.mjs` to read them.
+The header's layout, the nonce and what a tag covers are written down
+twice, in `src/crypt.rs` and in `crypt.mjs`. `tests/data/crypt-v2.bin` is
+an envelope both are held to: `tests/crypt.rs` requires the Rust writer to
+produce exactly its bytes and its readers to read them, and
+`node web/crypt.test.mjs`, which `scripts/check.sh wasm` runs, requires
+`crypt.mjs` to read them.
+
+## What a page that embeds the reader trusts
+
+The reader has no third-party JavaScript: its modules import only each
+other (and `node:fs` in the test). Its cryptography is the browser's
+WebCrypto. A page that embeds it trusts:
+
+1. **The origin serving the `.mjs` files.** They run as the page's own
+   code, in the worker, with the origin's private storage and its
+   `fetch`, which sends cookies to same-origin URLs.
+2. **Whoever serves `supdb.wasm`.** `worker.mjs` fetches the module from
+   `wasmUrl` and instantiates it with no hash or integrity check. The
+   module can run no JavaScript (its only imports are `supdb_host_len`
+   and `supdb_host_read`), but every answer is the module's, so a module
+   replaced on the server answers wrongly without saying so. `supdb.wasm`
+   is not in git: whoever deploys the reader builds and serves it.
+3. **The object's server, for a plaintext object.** Blocks carry CRC32C,
+   which catches corruption and not a forger. A crafted object reaches the
+   module's parsers and `lz4_flex`'s decoder. They run inside the module's
+   linear memory, so the most a crafted object can do is cause wrong
+   answers or a trap.
+4. **The origin's storage, for an encrypted object.** Every chunk is
+   checked against its tag when it is fetched. What the cache keeps after
+   that is plaintext, and it is not checked again on a later load, so
+   anything running in the same origin can read or rewrite it. Name a
+   cache after the object's version (`s3.mjs` says so), so that a cache
+   resumed under a reused name never mixes two objects' pages.
+5. **The caller, with S3 credentials.** `s3RangeFetcher` keeps them in the
+   worker's closure for the fetcher's life and never stores them.
+   Short-lived STS credentials (`sessionToken`) are the shape to pass.
+6. **The page's Content Security Policy.** It has to allow
+   `'wasm-unsafe-eval'` in the worker's `script-src`, the worker script,
+   and `connect-src` to the module's and the object's hosts. The reader
+   needs no cross-origin isolation, since it uses no `SharedArrayBuffer`.
 
 ## What a lookup costs
 
@@ -286,6 +331,11 @@ unsigned. The native half is pinned in `tests/blob.rs`: a corrupted block
 byte fails the read rather than under-returning. The JS half is that one
 rule, applied at every return, so a corrupt block byte throws on every read
 rather than only the first.
+
+A segment written with `SegmentOptions::checksums` off says so in its
+superblock, and every reader, this one included, reads that file's blocks
+unverified. The module does not export whether it did: a caller in the
+browser cannot tell such a file from one whose blocks were checked.
 
 ## Endianness
 
