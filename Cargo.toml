@@ -8,6 +8,9 @@ rust-version = "1.95"
 description = "A read-optimized embedded key-multivalue store"
 license = "MIT"
 repository = "https://github.com/bfulton/supdb"
+# Not published until the owner decides the version and whether to publish:
+# an upload to crates.io cannot be taken back, only yanked.
+publish = false
 
 # A wasm build gets the reader and nothing else. `cdylib` is what the browser
 # loads; `rlib` is what the bins and tests link.
@@ -15,7 +18,7 @@ repository = "https://github.com/bfulton/supdb"
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
-lz4_flex = { version = "0.11", default-features = false, features = ["std", "frame"] }
+lz4_flex = { version = "0.11.7", default-features = false, features = ["std", "frame"] }
 
 # Not merely unused on wasm -- unreachable there, by cfg rather than by hoping.
 #
@@ -26,15 +29,27 @@ lz4_flex = { version = "0.11", default-features = false, features = ["std", "fra
 # `libc` goes with it: the I/O priority and advice calls that use it are
 # native-only paths.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-memmap2 = "0.9"
-libc = "0.2"
+memmap2 = "0.9.11"
+libc = "0.2.189"
+
+# The tests' and the examples' cipher, and nothing a build of the crate
+# links: `supdb::crypt` defines the envelope and takes the cipher from its
+# caller, and this is a caller. `ring`, because an envelope's first read of
+# a chunk runs at the cipher's rate and nothing else: AES-GCM through the
+# CPU's wide AES instructions, several times a portable implementation's
+# (`examples/crypt_cost.rs` prints the rate of the one linked).
+[dev-dependencies]
+ring = "0.17"
 
 # `supdb_emulated` is set by the CI job that runs the unit tests under
 # qemu-user (`.github/workflows/ci.yml`, cross-arm), which takes `madvise`
 # advice as a no-op: the tests that read the kernel's answer to that advice
-# are compiled out there and run on the native legs.
+# are compiled out there and run on the native legs. `supdb_tsan` is set by
+# scripts/tsan.sh, which builds the shared table's copies in atomics the
+# sanitizer sees in place of the x86-64 copy in assembly.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(supdb_emulated)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(supdb_emulated)', 'cfg(supdb_tsan)'] }
+unsafe_op_in_unsafe_fn = "deny"
 
 [profile.release]
 opt-level = 3

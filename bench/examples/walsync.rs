@@ -5,7 +5,7 @@
 //! the file's growth; a log pre-written in zeros ahead of its tail pays one
 //! at each pre-write and writes every byte twice, the zeros and then the
 //! frames over them. Which is cheaper turns on how many commits a megabyte
-//! of the log holds, and `Options::wal_ahead_steps` gates the pre-write on
+//! of the log holds, and `Options::wal_ahead_bytes` gates the pre-write on
 //! the commit's size by this probe's crossing: the write mixes' commits of
 //! a hundred writes, seventeen kilobytes, are on one side of it and the
 //! loads' and bursts' of a thousand, a hundred and thirty, on the other.

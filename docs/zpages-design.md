@@ -9,7 +9,11 @@
 > design was written against, whose commits are in the history of PR #6
 > (`refs/pull/6/head`); the probe its commands run is
 > `bench/examples/zprobe/`, and the `$Z` they set is the scratchpad of the
-> session that wrote them.
+> session that wrote them. The accessor this design calls
+> `Blob::record_regions` is the crate's own `Blob::records` in the tree,
+> which answers the record region and the directory lent whole
+> (`Records::Whole`) or by their place, for a reader over a source that
+> lends by the piece (`Records::Pieces`).
 
 Pre-registered design for the first instance of the principle in `CLAUDE.md:526-543` ("a cell a
 comparator wins is a workload the engine has no strategy for"). Written against HEAD `4ea80c4` and revised
@@ -429,7 +433,7 @@ checksum row), the name's `id` and `end_seq`, and `bind32` recomputed from them;
 `bloom_sig`, `bloom_probes` and `bloom_bits_per_key` equal to the running engine's.
 
 The row is the strong part. Every segment carries one, unconditionally (`src/db.rs:4801`, `4871`;
-`SegmentOptions::checksums` toggles the *block* checksums, `block::CHECKSUMS`, not this row: `src/db.rs:3791`,
+`SegmentOptions::checksums` toggles the *block* checksums, each writer's and recorded in the superblock's flags (`format::SB_NO_BLOCK_SUMS`), not this row: `src/db.rs:3791`,
 `4551-4556`), one CRC32C per 16 KiB piece of the whole key section (header, records, fence, directory,
 hash: `src/flatindex.rs:243-300`), so four bytes per 16 KiB are a fingerprint of every byte the records
 live in, and reading it costs a few hundred kilobytes per gigabyte, not a pass over the file.
@@ -1613,7 +1617,7 @@ shape):
 | `a_bloom_layout_change_cannot_attach_an_old_form_file` | `BLOOM_SIG` is pinned by a literal CRC32C over the words of a filter built from 4,096 fixed keys (the failure message says to bump `BLOOM_SIG` and the form file `version`); a form file whose `bloom_sig`, `bloom_probes` or `bloom_bits_per_key` is altered, or whose filter words are permuted under a good CRC, is refused at attach (`rejected_identity`) and never answers "absent" (rev 1.2) |
 | `a_finished_build_whose_target_died_leaves_no_file` | a build held with `hold_zpage_build` is released after its target merged away: the finished file is renamed to a dead name and gone after the idle sweep, `build_orphaned == 1`; a promotion between spawn and open does not fail the build (the `File` was handed over); a rebuild renamed into the final name is not deleted by a queued dead-name unlink (rev 1.8) |
 | `rebuild_after_damage_is_bounded` | an injected builder that always writes one bad page: `verify_page` fails the build at step 6; a form file damaged after attach is rebuilt three times with the doubling backoff, then `declined_damage` and `Seg::z_declined`, with no loop (rev 1.7) |
-| `a_flipped_byte_anywhere_in_a_form file_is_never_an_answer` | every seventh byte (the template `tests/segwriter.rs:618-686`), each flip followed by a read of every key: never a wrong value; every flip in a covered byte counted as a rejection or a fallback; truncation at every 997th length never panics (`src/flatindex.rs:2716-2750`); a zeroed page; a file of zeros of the right length; with block checksums on, and in `tests/zpages_checksums_off.rs` with them off (the page CRC must not depend on `block::CHECKSUMS`, which is process-wide and which every bench arm sets off) |
+| `a_flipped_byte_anywhere_in_a_form file_is_never_an_answer` | every seventh byte (the template `tests/segwriter.rs:618-686`), each flip followed by a read of every key: never a wrong value; every flip in a covered byte counted as a rejection or a fallback; truncation at every 997th length never panics (`src/flatindex.rs:2716-2750`); a zeroed page; a file of zeros of the right length; with block checksums on, and in `tests/zpages_checksums_off.rs` with them off (the page CRC must not depend on the block checksums, which a segment written with `SegmentOptions::checksums` off carries none of and says so in its superblock) |
 | `a_form file_of_another_segment_is_refused` | the hard case: build `S1`, set its form file aside, apply updates to the same keys (different values) and merge, so the new partition has the same key count; plant `S1`'s form file under the new partition's name and under a re-handed id with the same end-sequence: reads return `S2`'s values, `rejected_identity == 1`, `rebuilt == 1` (`OrdIndex::open` would accept it: it checks key count alone, `src/ordindex.rs:417-419`) |
 | `a_retired_form file_outlives_its_last_reader_and_no_longer` | a pinned handle reads the old form file's values after a merge lands, a new handle reads the new, and the mapping disappears from `/proc/self/maps` at the pinned handle's release, not at the next retirement (`retired_z` is swept at `leave`: 4.8); a `Snapshot` handle held across the landing defers it, which the test asserts (rev 1.9) |
 | `a_take_back_returns_the_disk_and_the_file_set` | after a take-back and `retain`, the directory's file set (no `zpg-dead-*` left) and `bytes_on_disk_per_byte` equal a store that never built (to 0.001), with no `Snapshot` handle held; `Off` at open removes the live form files |

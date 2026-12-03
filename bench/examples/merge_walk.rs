@@ -1,14 +1,15 @@
 //! One merge of a partition and the pieces over it, priced by its own
 //! account (`SUPDB_MERGE_TRACE`'s `mergejob` line: the job's wall, its
-//! thread's CPU and its major faults by pass) under each shape of the
-//! merge's walk (`Options::merge_walk_cached`), in core and alternated.
+//! thread's CPU and its major faults by pass), in core, twice a round: the
+//! count `scripts/cost.sh` divides by, and every bound `scripts/cost-hot.txt`
+//! holds the probe's functions to, are of two merges a round.
 //!
 //! The store is built once: `KEYS` keys of the suite's shape into one
 //! partition, then `PIECES` seals, each rewriting a shuffled `1/PIECES` of
 //! the keys -- the full rewrite's shape, every key in the partition and in
 //! one piece. Each trial copies it, opens the copy with the merge trigger
-//! at the pieces' count and the walk under trial, scans once so the
-//! segment work's loop plans the merge, and settles.
+//! at the pieces' count, seals one more piece so its landing plans the
+//! merge, and settles.
 //!
 //! usage: merge_walk [KEYS] [PIECES] [ROUNDS]
 use std::path::{Path, PathBuf};
@@ -19,13 +20,12 @@ fn key(i: u64) -> Vec<u8> {
     format!("{i:016}").into_bytes()
 }
 
-fn opts(pieces: usize, cached: bool) -> Options {
+fn opts(pieces: usize) -> Options {
     Options {
         // One partition of the whole store: a merge of it and its pieces.
         partition_bytes: Some(1 << 30),
         seal_bytes: 1 << 30,
         l0_trigger: pieces,
-        merge_walk_cached: cached,
         // In core, as a store of this size is here: no form file.
         zpages: supdb::ZPages::Off,
         ..Options::default()
@@ -42,6 +42,21 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
+/// A permutation of `order`, by a fixed sequence. Out of line: inlined
+/// into `main`, the loop's registers followed whatever of the engine's
+/// `main` had inlined beside it, and `main` is held to a bound of its own
+/// (`scripts/cost-hot.txt`).
+#[inline(never)]
+fn shuffle(order: &mut [u64]) {
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    for i in (1..order.len()).rev() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        order.swap(i, (x % (i as u64 + 1)) as usize);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let keys: u64 = args
@@ -51,12 +66,16 @@ fn main() {
     let pieces: usize = args.get(2).and_then(|a| a.parse().ok()).unwrap_or(14);
     let rounds: usize = args.get(3).and_then(|a| a.parse().ok()).unwrap_or(3);
     let tmp = std::env::var_os("TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
-    let base = tmp.join(format!("merge-walk-base-{}", std::process::id()));
-    let trial = tmp.join(format!("merge-walk-trial-{}", std::process::id()));
+    // The process id at a fixed width: the store's path is in strings the
+    // engine allocates and copies, and an id one digit longer moved the
+    // allocator's count by a sixth under the cost job's count of one source
+    // (scripts/cost.sh, the probes' toggles).
+    let base = tmp.join(format!("merge-walk-base-{:010}", std::process::id()));
+    let trial = tmp.join(format!("merge-walk-trial-{:010}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     {
         // No merge while the pieces are made.
-        let mut o = opts(1000, true);
+        let mut o = opts(1000);
         o.l0_trigger = 1000;
         let mut db = Db::create(&base, o).unwrap();
         let val = vec![b'v'; 100];
@@ -67,13 +86,7 @@ fn main() {
         db.flush().unwrap();
         // A permutation of the keys, cut into one slice a piece.
         let mut order: Vec<u64> = (0..keys).collect();
-        let mut x = 0x9E37_79B9_7F4A_7C15u64;
-        for i in (1..order.len()).rev() {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            order.swap(i, (x % (i as u64 + 1)) as usize);
-        }
+        shuffle(&mut order);
         let per = (keys as usize).div_ceil(pieces);
         let val = vec![b'w'; 100];
         for chunk in order.chunks(per) {
@@ -90,30 +103,23 @@ fn main() {
         // Dropped, not closed: a close's flush would merge the pieces.
         drop(db);
     }
-    for round in 0..rounds {
-        let order = if round % 2 == 0 {
-            [true, false]
-        } else {
-            [false, true]
-        };
-        for cached in order {
-            copy_dir(&base, &trial);
-            let mut db = Db::open(&trial, opts(pieces, cached)).unwrap();
-            let before = db.levels();
-            let t = Instant::now();
-            // One more piece: its landing finds the trigger's count and
-            // plans the merge, which the settle joins.
-            db.append(&key(keys), b"x");
-            db.commit().unwrap();
-            db.seal().unwrap();
-            db.settle().unwrap();
-            println!(
-                "round {round} cached {cached} levels {before:?} -> {:?} scan+settle_ms {:.1}",
-                db.levels(),
-                t.elapsed().as_secs_f64() * 1e3
-            );
-            drop(db);
-        }
+    for (round, trial_n) in (0..rounds).flat_map(|r| [(r, 0), (r, 1)]) {
+        copy_dir(&base, &trial);
+        let mut db = Db::open(&trial, opts(pieces)).unwrap();
+        let before = db.levels();
+        let t = Instant::now();
+        // One more piece: its landing finds the trigger's count and plans
+        // the merge, which the settle joins.
+        db.append(&key(keys), b"x");
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+        println!(
+            "round {round} trial {trial_n} levels {before:?} -> {:?} seal+settle_ms {:.1}",
+            db.levels(),
+            t.elapsed().as_secs_f64() * 1e3
+        );
+        drop(db);
     }
     let _ = std::fs::remove_dir_all(&base);
     let _ = std::fs::remove_dir_all(&trial);

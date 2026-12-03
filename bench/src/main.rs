@@ -6,14 +6,20 @@ use supdb_bench::bound::Bound;
 use supdb_bench::ledger::{self, Ledger};
 use supdb_bench::{engines, env, figures, gate, row, run, Scale};
 
+/// Every allocation counted by its thread (`alloc_census`), in a build
+/// made to ask whose memory the allocator kept and in no other.
+#[cfg(feature = "alloc-census")]
+#[global_allocator]
+static ALLOC: supdb_bench::alloc_census::Counting = supdb_bench::alloc_census::Counting;
+
 const USAGE: &str = "\
 usage:
   bench run --scale quick|full [--out DIR] [--arms a,b,...] [--top KEYS] [--bottom KEYS] [--reps N]
-            [--fresh-process|--one-process]
+            [--keys numbered|ids] [--fresh-process|--one-process] [--passes a,b,...]
   bench run --scale ooc --bound BYTES [--ops-div N] [the options above]
   bench run --resume DIR [--reps N] [--resume-passes]
   bench ab --arms A,B [--size KEYS] [--reps N] [--len ENTRIES] [--pairs TEXT] [--bound BYTES] [--passes a,b,...]
-           [--ops-div N] [--compress FRACTION] [--fresh-process|--one-process]
+           [--ops-div N] [--compress FRACTION] [--keys numbered|ids] [--fresh-process|--one-process]
   bench gate ROW.json [--runs DIR]
   bench figures [--runs DIR] [--out DIR] [--scale quick|full|ooc]
   bench machine
@@ -21,13 +27,19 @@ usage:
 
 run    measures every arm over the size ladder and writes runs/<scale>/<utc>-<sha7>.json
        --out   directory holding runs/ (default: runs)
-       --arms  comma-separated subset of the arms (default: all; at ooc the bounded roster)
+       --arms  comma-separated subset of the arms (default: all; at ooc the bounded roster);
+               `enc` is the stores encrypted at rest beside their plain twins, in the build
+               that holds the encrypted comparators (--no-default-features --features enc)
        --fresh-process  each arm's rep in a process of its own, --one-process all in this one
                (default: fresh at ooc, one in core; see Plan::fresh_process)
        --top   the ladder's top rung in keys (default: quick 300000; full sized to 1.5x memory;
                ooc 10000000)
        --bottom the ladder's bottom rung in keys (default: the whole ladder from 10000; ooc 3000000)
        --reps  repetitions per size and arm (default: quick 5, full 7, ooc 3)
+       --keys  what the stores' keys are (default numbered: sixteen digits of the key's index,
+               a dense run of numbers; ids: sixteen hex digits of a random 64-bit id). A row
+               of ids is a series of its own: its class ends in /kids, and the gate and the
+               figures read it beside the numbered rows of the same machine, never with them
        --bound the memory the run may use, in bytes, enforced by a cgroup: required at ooc,
                refused at quick and full. Under cgroup v1 the run makes a group of its own
                and moves into it before anything is measured; under v2 alone it attaches to
@@ -36,9 +48,13 @@ run    measures every arm over the size ladder and writes runs/<scale>/<utc>-<sh
                row's class, and a bound too small for the floors is refused before the floors
        --ops-div what the read passes' operation counts are divided by at ooc (default 10);
                loads and bursts are never divided, and no divided count goes below 1000
+       --passes as for ab: the passes the row is made of, where it is not to be the series'
+               whole row; it is then written under <out>/passes/<scale>/, which neither the
+               gate nor the figures read. mixes-threaded, the gets and puts from several
+               threads at once, is in no row unless named here
        --resume DIR  take up the run whose ledger is DIR (<out>/inflight/<utc>-<sha7>, what a run
                that was cut leaves): the same binary, class and bound, the plan the ledger's,
-               every whole rep kept and a cut rep taken again whole. --reps may raise the
+               every whole rep kept and a cut rep taken again whole, its kills kept. --reps may raise the
                count; --resume-passes keeps a cut rep's passes, for a loop that is not the series'
        A pass killed under the bound is a cell of the row, which then goes under
        <out>/killed/<scale>/, and the command exits 137 once the row is written.
@@ -55,12 +71,17 @@ ab     two arms in one process, alternating and paired rep by rep, for choosing
        --bound as for run: the pairing under a memory bound, with the counts per
                operation a bounded row records paired like any other quantity.
        --passes a comma-separated subset of load,read,read-threaded,scan,scan-threaded,
-               mixes,scan-mixed,mixes-scrambled,lag,recover (default: all but recover),
+               mixes,scan-mixed,mixes-scrambled,lag,recover,mixes-threaded (default: all but
+               recover and mixes-threaded),
                for a question one phase answers at a rung where the whole pass is an hour.
        --ops-div as for run, here at any scale (default 1): the read passes' counts
                divided, for a pairing at a rung where the whole pass is an hour.
        --compress the fraction of each value that is a repeated phrase (default 0.5,
                the suite's); 0.0 is the incompressible control for a compact form.
+       --keys  what the stores' keys are: numbered, db_bench's sixteen decimal digits of the
+               key's index and every row's (the default), or ids, sixteen hex digits of a
+               random 64-bit id that ascends with the index, so no key is the next number
+               after another and a key inserted later falls among the loaded ones.
        --fresh-process each pass in a process of its own, --one-process both arms in this one
                (default: fresh under a bound, one in core); a pass killed under the bound
                loses its rep's pair, the pairing goes on, and the command exits 137.
@@ -69,7 +90,8 @@ ab     two arms in one process, alternating and paired rep by rep, for choosing
        An arm against itself (--arms supdb,supdb) is the control: what a
        verdict looks like when nothing differs.
 gate   compares ROW to the last ten rows of its class and scale under runs/ (--runs, default runs);
-       exits 1 if any quantity is worse than every one of them
+       exits 1 if any quantity is worse than every one of them, or if the row carries a pass
+       killed under its bound
 figures draws every figure for the latest row of each class at --scale (default full) into
        --out (default figures), from --runs (default runs)
 machine prints the machine fields as a row records them, and its derived class";
@@ -156,6 +178,21 @@ impl Args {
 }
 
 fn main() {
+    // The machine level the suite is compiled to (`.cargo/config.toml`)
+    // against the host's, before anything runs: a binary of instructions
+    // its host lacks dies of an illegal instruction wherever the first one
+    // is, which names nothing. On x86-64 a constructor `build.rs` writes
+    // has asked already, since RocksDB's C++ static initialisers run before
+    // this and are the first such instructions; this is the answer on ARM.
+    let missing = env::level_missing();
+    if !missing.is_empty() {
+        eprintln!(
+            "bench: this binary is compiled to a machine level this host lacks ({}); the \
+             suite's level is bench/.cargo/config.toml's",
+            missing.join(", ")
+        );
+        std::process::exit(2);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(|s| s.as_str()) {
         Some("run") => cmd_run(Args(args[1..].to_vec())),
@@ -192,11 +229,12 @@ fn main() {
         Some("gate") => cmd_gate(Args(args[1..].to_vec())),
         Some("figures") => cmd_figures(Args(args[1..].to_vec())),
         Some("machine") => cmd_machine(),
-        // The binary's stamp of the engine it was built from and of its
-        // compiler, as every row carries them: for a script that will not
+        // The binary's stamp of the engine it was built from, of its
+        // compiler and of the flags its engines were compiled with, as every
+        // row carries them, the engine's first: for a script that will not
         // bank a row of a tree with uncommitted changes (`scripts/ooc.sh`).
         Some("stamp") => {
-            println!("{} {}", run::sha(), run::rustc());
+            println!("{} {}; {}", run::sha(), run::rustc(), run::build());
             0
         }
         _ => {
@@ -224,6 +262,8 @@ fn cmd_machine() -> i32 {
         machine: m,
         killed: vec![],
         resumptions: vec![],
+        keys: Default::default(),
+        build: String::new(),
         measurements: vec![],
     };
     println!("class: {}", probe.class());
@@ -279,7 +319,7 @@ fn cmd_gate(a: Args) -> i32 {
     match gate::gate(&row, &runs) {
         Ok(rep) => {
             print!("{}", rep.render());
-            i32::from(rep.regressed())
+            i32::from(rep.failed())
         }
         Err(e) => {
             eprintln!("gate: {e}");
@@ -399,8 +439,21 @@ fn cmd_ab(a: Args) -> i32 {
             }
         }
     }
+    if let Some(text) = a.get("--keys") {
+        match supdb_bench::workload::KeyShape::parse(text) {
+            Some(k) => plan.keys = k,
+            None => {
+                eprintln!("--keys takes numbered or ids\n\n{USAGE}");
+                return 2;
+            }
+        }
+    }
     eprintln!(
-        "bench ab: {a0} against {b0} at {size} keys, scans of {}, {reps} pairs{}{}{}{}{}",
+        "bench ab: {a0} against {b0} at {size} keys{}, scans of {}, {reps} pairs{}{}{}{}{}",
+        match plan.keys {
+            supdb_bench::workload::KeyShape::Numbered => String::new(),
+            k => format!(" ({} for keys)", k.name()),
+        },
         plan.scan_len,
         if plan.fresh_process {
             ", each pass in a process of its own"
@@ -446,7 +499,10 @@ fn cmd_ab(a: Args) -> i32 {
         "\n{:<34} {:>13} {:>13} {:>8} {:>9} {:>8}",
         "quantity", a0, b0, "B/A", "B above A", "sign p"
     );
-    let held = run::holm(&got.iter().map(|q| q.p).collect::<Vec<_>>(), 0.05);
+    let held = run::holm(
+        &got.iter().map(|q| q.p).collect::<Vec<_>>(),
+        run::SIGN_ALPHA,
+    );
     for (q, held) in got.iter().zip(&held) {
         // A ratio is only the size of the thing; the sign test is whether
         // there is a thing. Marked where a coin would give this or worse
@@ -496,21 +552,13 @@ fn cmd_ab(a: Args) -> i32 {
             killed.len(),
             killed
                 .iter()
-                .map(|k| format!("rep {} {}{}", k.rep, k.arm, after_phase(k)))
+                .map(|k| format!("rep {} {}{}", k.rep, k.arm, k.after()))
                 .collect::<Vec<_>>()
                 .join(", ")
         );
         return 137;
     }
     0
-}
-
-/// The phase a kill says the pass had finished, for a line that names it.
-fn after_phase(k: &row::Kill) -> String {
-    match &k.after_phase {
-        Some(p) => format!(" after {p}"),
-        None => " in its first phase".to_string(),
-    }
 }
 
 /// The row written and its path printed; the status is the kill's, 137,
@@ -525,13 +573,7 @@ fn finish(row: row::Row, out: &Path) -> i32 {
                 return 0;
             }
             for k in &row.killed {
-                eprintln!(
-                    "killed: {} at rep {} of {} keys{}",
-                    k.arm,
-                    k.rep,
-                    k.size,
-                    after_phase(k)
-                );
+                eprintln!("killed: {}", k.describe());
             }
             eprintln!(
                 "{} passes were killed under the bound; the row is under {}/ and not the series': \
@@ -567,6 +609,7 @@ fn cmd_resume(dir: &Path, a: Args) -> i32 {
         "--top",
         "--bottom",
         "--ops-div",
+        "--keys",
         "--fresh-process",
         "--one-process",
     ] {
@@ -656,7 +699,7 @@ fn cmd_resume(dir: &Path, a: Args) -> i32 {
     };
     let mut machine = env::capture();
     machine.mem_limit_bytes = bound.as_ref().map(Bound::limit);
-    if let Some(why) = ledger::refusal(&head, run::sha(), run::rustc(), &machine) {
+    if let Some(why) = ledger::refusal(&head, run::sha(), run::rustc(), run::build(), &machine) {
         eprintln!("bench run: refused: {why}");
         let _ = std::fs::remove_dir_all(&root);
         return 1;
@@ -744,6 +787,18 @@ fn cmd_run(a: Args) -> i32 {
         },
         None => run::OOC_OPS_DIV,
     };
+    // The keys' shape, refused here with the other options: an unknown one
+    // would otherwise be a row of numbered keys under a flag that said not.
+    let keys = match a.get("--keys") {
+        Some(text) => match supdb_bench::workload::KeyShape::parse(text) {
+            Some(k) => k,
+            None => {
+                eprintln!("--keys takes numbered or ids\n\n{USAGE}");
+                return 2;
+            }
+        },
+        None => supdb_bench::workload::KeyShape::Numbered,
+    };
     // The bound's number, checked before anything is written: a bound
     // that is refused costs no scan floor's file, and the floor file is
     // written and synced before the bound is entered.
@@ -755,6 +810,14 @@ fn cmd_run(a: Args) -> i32 {
         }
     };
     let arms: Vec<String> = match a.get("--arms") {
+        // The stores encrypted at rest, each beside its plain twin, both
+        // guarantee groups: one name for the list, so that the row and the
+        // check that opens every arm of it run the same arms.
+        Some("enc") => engines::ENC_ARMS
+            .iter()
+            .chain(engines::ENC_BUFFERED_ARMS.iter())
+            .map(|s| s.to_string())
+            .collect(),
         Some(list) => list
             .split(',')
             .map(str::trim)
@@ -861,6 +924,23 @@ fn cmd_run(a: Args) -> i32 {
     if let Some(r) = reps {
         plan.reps = r as usize;
     }
+    plan.keys = keys;
+    // A row of some passes is not a row of the series: the gate's window
+    // and the figures read `<out>/<scale>/`, and a row there that lacks most
+    // of its quantities would stand in both as one of the last ten. It is
+    // written under `<out>/passes/<scale>/`, its ledger beside it.
+    let out = if let Some(list) = a.get("--passes") {
+        match run::Passes::parse(list) {
+            Ok(p) => plan.passes = p,
+            Err(e) => {
+                eprintln!("{e}\n\n{USAGE}");
+                return 2;
+            }
+        }
+        out.join("passes")
+    } else {
+        out
+    };
     if a.has("--fresh-process") {
         plan.fresh_process = true;
     } else if a.has("--one-process") {
@@ -876,7 +956,7 @@ fn cmd_run(a: Args) -> i32 {
     // run that never finishes leaves behind.
     let rungs = supdb_bench::ladder_from(plan.bottom, top);
     eprintln!(
-        "bench run: scale {} on {} ({} reps, rungs {}, arms {}{})",
+        "bench run: scale {} on {} ({} reps, rungs {}, arms {}{}{})",
         scale.as_str(),
         machine.cpu_model,
         plan.reps,
@@ -889,6 +969,10 @@ fn cmd_run(a: Args) -> i32 {
         match machine.mem_limit_bytes {
             Some(b) => format!(", bound {b} bytes, ops divided by {}", plan.ops_div),
             None => String::new(),
+        },
+        match plan.keys {
+            supdb_bench::workload::KeyShape::Numbered => String::new(),
+            k => format!(", {} for keys", k.name()),
         }
     );
     let mut log = |s: &str| eprintln!("{s}");

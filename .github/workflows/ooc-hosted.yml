@@ -34,21 +34,38 @@ on:
         required: false
         default: '1'
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   ooc:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The toolchain rust-toolchain.toml names, the one the local gate runs
+      # under; no workflow names a version or a channel of its own.
+      - name: The pinned toolchain
+        run: sh scripts/toolchain.sh
       - name: libclang, for bindgen
         run: sh bench/scripts/libclang.sh
-      - uses: Swatinem/rust-cache@v2
+      # FASTER is a comparator too, and not a crate: the script fetches its
+      # sources at the pinned commit and installs the libraries they link.
+      # It does nothing off Linux x86-64, where there is no `faster` arm.
+      - name: FASTER, for the `faster` arm
+        run: sh bench/scripts/faster.sh
+      # `workspace -> target`, the target a path inside its workspace: see
+      # the `test` job of ci.yml. The key is the one every job that builds
+      # the suite's binary alone shares: see the `quick` job there.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: bench -> bench/target
+          workspaces: bench -> target
+          shared-key: bench
       - name: The runner is cgroup v2 with systemd, and has no swap in use
         run: |
           set -eu
@@ -71,6 +88,10 @@ jobs:
           REPS: ${{ inputs.reps }}
         run: |
           set -eu
+          # Digits only: bash evaluates a variable named in $(( )) as an
+          # expression, and an array subscript in it runs a command.
+          case "$BOUND_MIB" in ''|*[!0-9]*) echo "bound_mib is whole MiB: '$BOUND_MIB'" >&2; exit 2 ;; esac
+          case "$REPS" in ''|*[!0-9]*) echo "reps is a count: '$REPS'" >&2; exit 2 ;; esac
           BOUND=$(( BOUND_MIB * 1048576 ))
           ARM_FLAG=""
           if [ -n "$ARMS" ] && [ "$ARMS" != all ]; then ARM_FLAG="--arms $ARMS"; fi
@@ -95,7 +116,7 @@ jobs:
       - name: The figures from the row
         working-directory: bench
         run: ./target/release/bench figures --runs runs-ci --out runs-ci/figures --scale ooc
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: ooc-row

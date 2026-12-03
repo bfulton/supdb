@@ -1,18 +1,18 @@
 //! What the resident count reads and what a trim returns of it.
 //!
-//! Its own test binary, with one test, because the count is the process's:
-//! the anonymous bytes resident beyond the allocator's use, which any
-//! thread's allocation from free chunks already resident lowers. In the
-//! `db` binary, beside two hundred tests that allocate and free, a dead
-//! arena of thirty-two megabytes read as nine more between the two readings
-//! of one run of the gate, the other tests' allocations taking the rest.
+//! A test binary of its own because the count is the process's: the
+//! anonymous bytes resident beyond the allocator's use, which any thread's
+//! allocation from free chunks already resident lowers. In the `db` binary,
+//! beside two hundred tests that allocate and free, a dead arena of
+//! thirty-two megabytes read as nine more between the two readings of one
+//! run of the gate, the other tests' allocations taking the rest.
 
 use supdb::Db;
 
 mod common;
 use common::dead_arena;
 
-/// What the resident count reads (`Options::trim_by_resident`) and what a
+/// What the resident count reads (`Db::resident_beyond_use`) and what a
 /// trim returns of it: a dead arena of thirty-two megabytes reads as that
 /// much more resident beyond use, and a trim of every arena gives it back.
 /// Each difference is held to half the arena and not to its bytes, since

@@ -57,7 +57,7 @@ static ALLOC: Counting = Counting;
 /// last one was given, which retires them, and the store closes with
 /// them retired and not yet swept, as a pass's closing threaded scans
 /// leave it.
-fn a_store_life(name: &str, blocks_mapped: bool) {
+fn a_store_life(name: &str) {
     let d = std::env::temp_dir().join(format!("supdb-next-leak-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
@@ -65,8 +65,7 @@ fn a_store_life(name: &str, blocks_mapped: bool) {
         seal_bytes: 32 << 20,
         partition_bytes: Some(64 << 20),
         scan_block_cache: true,
-        blocks_mapped,
-        ..Options::default()
+        ..common::options()
     };
     let mut db = Db::create(&d, opts).unwrap();
     let keys = 20_000u32;
@@ -120,7 +119,7 @@ fn a_handed_life(name: &str) {
         seal_bytes: 1 << 20,
         partition_bytes: Some(64 << 20),
         scan_block_cache: true,
-        ..Options::default()
+        ..common::options()
     };
     let mut db = Db::create(&d, opts).unwrap();
     let keys = 20_000u32;
@@ -170,7 +169,7 @@ fn a_three_frozen_life(name: &str) {
         seal_bytes: 1 << 30,
         partition_bytes: Some(64 << 10),
         scan_block_cache: true,
-        ..Options::default()
+        ..common::options()
     };
     let mut db = Db::create(&d, opts).unwrap();
     let keys = 20_000u32;
@@ -232,7 +231,16 @@ fn a_zpages_life(name: &str) {
         scan_block_cache: false,
         seal_bytes: 1 << 20,
         partition_bytes: Some(256 << 10),
-        ..Options::default()
+        // The page flipped below is met by the check a page takes at its
+        // first touch, which a stride file this process built is trusted
+        // past (`Options::zpages_stride_trust_built`): under the stride
+        // switch, whose keys and values here the stride form holds, the
+        // check is asked for, so the flip reaches the retire list.
+        zpages_stride_trust_built: false,
+        // The form files are found, flipped and counted in the process's
+        // mappings by their names in the directory: a store of files
+        // (`common::files`; `a_one_file_life` is the store in one file).
+        ..common::files(common::options())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let keys = 20_000u32;
@@ -385,21 +393,352 @@ fn a_zpages_life(name: &str) {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A store's blocks come from the kernel by default (`Options::blocks_mapped`)
-/// and the allocator the count below sees nothing of them, so they are
-/// counted on their own (`Db::mapped_bytes`): zero past every store's
-/// close. The store life runs once with its blocks on the heap too, where
-/// the allocation count is what sees them.
+/// A store under the stride form: its partitions' stride files, reopened so
+/// that each is a file found on disk and checked page by page as the reads
+/// touch them; a handle pinned at a snapshot; a value page flipped in place
+/// under the mappings once the open has attached them, which a read meets
+/// at the page's first touch and the settle takes out of its live cell into
+/// the retire list -- the path a merge never reaches, the form file
+/// outliving the segment that held it -- and builds again. The store closes
+/// with the pin held, so nothing sweeps: the handle's drop frees what the
+/// list held, and nothing of the directory stays mapped after it.
+fn a_stride_life(name: &str) {
+    let d = std::env::temp_dir().join(format!("supdb-next-leak-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let opts = Options {
+        zpages: supdb::ZPages::Always,
+        zpages_stride: supdb::ZStride::Forced,
+        zpages_min_bytes: 0,
+        scan_block_cache: false,
+        seal_bytes: 1 << 20,
+        partition_bytes: Some(256 << 10),
+        // Its stride files by their names, as `a_zpages_life`'s.
+        ..common::files(common::options())
+    };
+    let keys = 12_000u32;
+    let key = |k: u32| format!("k{k:06}").into_bytes();
+    let value = |k: u32| -> Vec<u8> {
+        let mut x = (u64::from(k) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (0..100)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    };
+    {
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for k in 0..keys {
+            db.append(&key(k), &value(k));
+            if k % 2000 == 1999 {
+                db.commit().unwrap();
+            }
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.zpages_settle().unwrap();
+        let c = db.zpage_counts();
+        assert!(
+            c.stride_files > 1 && c.stride_files == c.form_files,
+            "{c:?}"
+        );
+        db.close().unwrap();
+    }
+    let mut db = Db::open(&d, opts.clone()).unwrap();
+    let read_all = |r: &supdb::Reader| {
+        for k in 0..keys {
+            let mut n = 0;
+            r.read_all(
+                &key(k),
+                vf(&mut |v| {
+                    assert_eq!(v, value(k).as_slice());
+                    n += 1;
+                }),
+            )
+            .unwrap();
+            assert!(n <= 1);
+        }
+    };
+    let pinned = db.reader().unwrap();
+    pinned.snapshot();
+    // The largest stride file's second value page. The open attached every
+    // file before this, so what meets the flip is a read's first touch of
+    // the page and never the attach's sample.
+    let mut files: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(&d)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with("zpg-") && n.ends_with(".zpg")
+        })
+        .map(|e| (e.metadata().unwrap().len(), e.path()))
+        .collect();
+    files.sort();
+    let (len, file) = files.pop().expect("a stride file");
+    assert!(len > 20 * ZPAGE as u64, "a stride file of {len} bytes");
+    {
+        use std::os::unix::fs::FileExt;
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&file)
+            .unwrap();
+        let at = ZPAGE as u64 + 100;
+        let mut byte = [0u8; 1];
+        f.read_at(&mut byte, at).unwrap();
+        byte[0] ^= 0x40;
+        f.write_at(&byte, at).unwrap();
+    }
+    let before = db.zpage_counts();
+    read_all(&db);
+    let c = db.zpage_counts();
+    assert_eq!((c.damaged, c.bad_pages), (1, 1), "the flipped page: {c:?}");
+    assert!(
+        c.stride_page_checks > 0,
+        "pages found on disk, checked: {c:?}"
+    );
+    db.zpages_settle().unwrap();
+    let c = db.zpage_counts();
+    assert_eq!(
+        (c.rebuilds - before.rebuilds, c.damaged, c.stride_files),
+        (1, 0, before.stride_files),
+        "retired into the list and built again: {c:?}"
+    );
+    read_all(&db);
+    read_all(&pinned);
+    drop(db);
+    // The retired file by its own mapping: the retire renamed it to a dead
+    // name (`zfile::zpg_dead_name`) and the settle's sweep unlinked that, so
+    // the pinned mapping shows the dead name deleted. The pinned state maps
+    // the rebuilt files too, under their names, and those alone are no sign
+    // of the retired one.
+    #[cfg(target_os = "linux")]
+    {
+        let maps = common::zpg_mappings(&d);
+        assert!(
+            maps.iter()
+                .any(|p| p.contains("/zpg-dead-") && p.ends_with(" (deleted)")),
+            "the pin holds the retired stride file, under its dead name, past the store's close: {maps:?}"
+        );
+    }
+    drop(pinned);
+    #[cfg(target_os = "linux")]
+    assert!(
+        common::zpg_mappings(&d).is_empty(),
+        "no mapping of the store's stride files survives the last handle: {:?}",
+        common::zpg_mappings(&d)
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The mappings this process holds of the data file of the store in `d`
+/// (`Options::one_file`), as `/proc/self/maps` names them.
+#[cfg(target_os = "linux")]
+fn data_file_mappings(d: &std::path::Path) -> usize {
+    let name = d.join("store.one");
+    let name = name.to_string_lossy();
+    std::fs::read_to_string("/proc/self/maps")
+        .unwrap()
+        .lines()
+        .filter(|l| l.contains(&*name))
+        .count()
+}
+
+/// A store kept in one file (`Options::one_file`) with its form forced:
+/// seals, merges that retire segments, their indexes and their form files
+/// into room the next ones are written over, a handle pinned at a snapshot
+/// across a round of them, and the store closed with the pin still held.
+/// The files the pin reads are let go by the handle's drop, the table
+/// with the last of them, and nothing of the data file stays mapped after
+/// it: the table, an entry a file and the hold a mapping keeps on its
+/// file are what this life adds to the count.
+fn a_one_file_life(name: &str) {
+    let d = std::env::temp_dir().join(format!("supdb-next-leak-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let opts = Options {
+        one_file: true,
+        zpages: supdb::ZPages::Always,
+        zpages_min_bytes: 0,
+        scan_block_cache: false,
+        seal_bytes: 256 << 10,
+        partition_bytes: Some(256 << 10),
+        l0_trigger: 2,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let keys = 12_000u32;
+    let key = |k: u32| format!("key-{k:08}").into_bytes();
+    fn read_some(r: &supdb::Reader, keys: u32) {
+        for k in (0..keys).step_by(97) {
+            let key = format!("key-{k:08}").into_bytes();
+            r.read_all(&key, vf(&mut |_| {})).unwrap();
+            r.count(&key).unwrap();
+        }
+    }
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let mut round = |db: &mut Db, tag: u8| {
+        for _ in 0..keys {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            db.put(&key((x % keys as u64) as u32), &[tag; 100]);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.zpages_settle().unwrap();
+    };
+    for tag in 0..3u8 {
+        round(&mut db, tag);
+        read_some(&db, keys);
+    }
+    let h = db.reader().unwrap();
+    std::thread::spawn(move || read_some(&h, keys))
+        .join()
+        .unwrap();
+    let c = db.one_counts().expect("a store in one file");
+    assert!(c.files > 2 && c.reused > 0, "{c:?}");
+    assert!(db.zpage_counts().reads > 0 && db.zpage_counts().form_files > 1);
+    // The pin, and a round whose merges retire what it reads.
+    let pinned = db.reader().unwrap();
+    pinned.snapshot();
+    read_some(&pinned, keys);
+    round(&mut db, 9);
+    read_some(&db, keys);
+    read_some(&pinned, keys);
+    assert!(
+        db.one_counts().unwrap().files > db.segments() as u64,
+        "the pin holds files the merges retired: {:?}",
+        db.one_counts()
+    );
+    drop(db);
+    #[cfg(target_os = "linux")]
+    assert!(
+        data_file_mappings(&d) > 0,
+        "the pin holds its files past the store's close"
+    );
+    drop(pinned);
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        data_file_mappings(&d),
+        0,
+        "no mapping of the data file survives the last handle"
+    );
+    let db = Db::open(&d, opts).unwrap();
+    assert!(db.one_counts().is_some());
+    read_some(&db, keys);
+    drop(db);
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        data_file_mappings(&d),
+        0,
+        "no mapping of the data file survives its close"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A store's blocks come from the kernel and the allocator the count
+/// below sees nothing of them, so they are counted on their own
+/// (`Db::mapped_bytes`): zero past every store's close.
+/// One store's life that shares its live table on demand
+/// (`Options::share_on_write`): scans that build the writer's block
+/// tables, a handle whose writes install a shared table over a table with
+/// writes in it -- the tables dropped at the flip, the frozen table
+/// sealed beside the shared one -- the writer's own writes and scans
+/// beside the handle, the handle gone and the shared table left once its
+/// rent is paid, the block cache built again over what landed, and a
+/// second handle's shared table live at the drop, with `left` a table
+/// frozen and still on its way to a segment beside it.
+fn a_sharing_life(name: &str, left: bool) {
+    let d = std::env::temp_dir().join(format!("supdb-next-leak-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let opts = Options {
+        sync: supdb::SyncPolicy::Explicit,
+        held_frames: false,
+        share_on_write: true,
+        seal_bytes: 1 << 20,
+        seal_max_pct: 0,
+        partition_bytes: Some(256 << 10),
+        scan_block_cache: true,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    let keys = 20_000u32;
+    let key = |k: u32| format!("key-{k:08}").into_bytes();
+    let scan_all = |r: &supdb::Reader| {
+        for s in (0..keys).step_by(500) {
+            r.scan(&key(s), 100, kv(&mut |_, _| {})).unwrap();
+        }
+    };
+    for k in 0..keys {
+        db.append(&key(k), &[7u8; 100]);
+    }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    for k in (0..keys).step_by(9) {
+        db.put(&key(k), &[8u8; 100]);
+    }
+    db.commit().unwrap();
+    scan_all(&db);
+    for round in 0..2u32 {
+        let h = db.reader().unwrap();
+        for k in (round..keys).step_by(5) {
+            while !h.put(&key(k), &[round as u8; 100]).unwrap() {
+                db.commit().unwrap();
+            }
+            if k % 400 < 5 {
+                db.put(&key(k + 1), &[9u8; 100]);
+                db.commit().unwrap();
+            }
+        }
+        assert!(db.sharing(), "{name}: the handle's writes shared no table");
+        scan_all(&db);
+        scan_all(&h);
+        drop(h);
+        if round == 1 {
+            break;
+        }
+        // The rent, and the store back to the one writer's table.
+        for i in 0..keys * 4 {
+            if !db.live_shared() {
+                break;
+            }
+            db.put(&key(i % keys), &[10u8; 100]);
+            if i % 100 == 99 {
+                db.commit().unwrap();
+            }
+        }
+        db.commit().unwrap();
+        db.settle().unwrap();
+        assert!(!db.sharing(), "{name}: the store stayed shared");
+        scan_all(&db);
+    }
+    if left {
+        // A shared table frozen, its seal still running, as the store goes.
+        db.commit().unwrap();
+        db.seal().unwrap();
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn a_closed_store_gives_back_what_it_allocated() {
     // The first life allocates what lives for the process -- the test
     // harness's buffers, lazily built statics, the buffer a thread that
     // reads from a form file decodes into -- so the count starts after.
-    a_store_life("warm", true);
-    a_store_life("warm-heap", false);
+    a_store_life("warm");
     a_handed_life("warm-handed");
     a_three_frozen_life("warm-three");
     a_zpages_life("warm-zpages");
+    a_stride_life("warm-stride");
+    a_one_file_life("warm-onefile");
+    a_sharing_life("warm-sharing", false);
+    a_sharing_life("warm-sharing-left", true);
     assert_eq!(
         Db::mapped_bytes(),
         0,
@@ -407,13 +746,16 @@ fn a_closed_store_gives_back_what_it_allocated() {
     );
     let before = LIVE.load(Ordering::SeqCst);
     let lives = 4;
-    let kinds = 5;
+    let kinds = 8;
     for i in 0..lives {
-        a_store_life(&format!("life-{i}"), true);
-        a_store_life(&format!("heap-{i}"), false);
+        a_store_life(&format!("life-{i}"));
         a_handed_life(&format!("handed-{i}"));
         a_three_frozen_life(&format!("three-{i}"));
         a_zpages_life(&format!("zpages-{i}"));
+        a_stride_life(&format!("stride-{i}"));
+        a_one_file_life(&format!("onefile-{i}"));
+        a_sharing_life(&format!("sharing-{i}"), false);
+        a_sharing_life(&format!("sharing-left-{i}"), true);
     }
     let after = LIVE.load(Ordering::SeqCst);
     let kept = after - before;
