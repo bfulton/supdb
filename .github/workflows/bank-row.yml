@@ -10,6 +10,10 @@ name: bank-row
 # in three consecutive runs of `ubuntu-latest`), and the row's class is the
 # model, so a class's band forms as its own rows accumulate.
 #
+# The rows go onto the branch as one commit GitHub makes and signs
+# (bench/scripts/bank_commit.py): the main line takes only commits that carry
+# a signature, every commit of a pull request, and a runner holds no key.
+#
 # The pull request needs the repository to allow Actions to create pull
 # requests (Settings, Actions, General); where it does not, the branch the
 # job pushes still holds the rows, and a person opens the pull request from
@@ -160,7 +164,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     # The one job that writes, and it builds nothing: a checkout, the
-    # patch, git and gh. Its checkout keeps the token for `git push`.
+    # patch, git, python and gh. Its checkout keeps the token for `git push`.
     permissions:
       contents: write
       pull-requests: write
@@ -175,12 +179,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.run_id }}
           SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
         run: |
           set -eu
           branch="bank/quick-$RUN_ID"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -b "$branch"
           # The patch was made by a job that ran the suite's build: it may
           # touch the rows and the figures and nothing else of the tree.
           git apply --index --include='bench/runs/quick/*' --include='docs/figures/*' bank/rows.patch
@@ -189,12 +191,36 @@ jobs:
             echo "the patch touches more than the rows and the figures: $other" >&2
             exit 1
           fi
-          git commit -q -F - <<MSG
-          Bank the hosted quick rows from run $RUN_ID
-
-          $(cat bank/body.md)
-          MSG
-          git push -u origin "$branch"
+          # The commit is GitHub's to make, since GitHub signs what it
+          # commits itself and this runner has no key: the branch is pushed
+          # at the commit the rows were measured at, and what is staged goes
+          # onto it as one commit. The commit that comes back is held to the
+          # staged tree and to a signature, and a branch that got no such
+          # commit is taken away again, the rows still in the run's `bank`
+          # artifact.
+          head=$(git rev-parse HEAD)
+          want=$(git write-tree)
+          git push origin "$head:refs/heads/$branch"
+          drop() {
+            echo "$1; the rows are in this run's bank artifact" >&2
+            git push origin ":refs/heads/$branch" || echo "and branch $branch could not be removed" >&2
+            exit 1
+          }
+          python3 bench/scripts/bank_commit.py "$REPO" "$branch" "$head" \
+            "Bank the hosted quick rows from run $RUN_ID" bank/body.md > bank/request.json ||
+            drop "the request for the commit could not be made"
+          made=$(gh api graphql --input bank/request.json --jq '.data.createCommitOnBranch.commit.oid') ||
+            drop "GitHub made no commit"
+          git fetch origin "$branch" || drop "branch $branch could not be read back"
+          if [ "$(git rev-parse FETCH_HEAD)" != "$made" ]; then
+            drop "branch $branch stands at $(git rev-parse FETCH_HEAD), not at the commit made, $made"
+          fi
+          if [ "$(git rev-parse 'FETCH_HEAD^{tree}')" != "$want" ]; then
+            drop "the commit made holds another tree than the one staged"
+          fi
+          if ! git cat-file commit FETCH_HEAD | sed '/^$/q' | grep -q '^gpgsig '; then
+            drop "the commit made carries no signature"
+          fi
           gh pr create --base main --head "$branch" \
             --title "Bank quick rows at $(git rev-parse --short "$SHA") from the hosted runners" \
             --body-file bank/body.md || echo "the pull request was not created; the rows are on branch $branch"

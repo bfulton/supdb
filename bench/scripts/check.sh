@@ -55,6 +55,7 @@ for g in $groups; do
       sh scripts/fmt.sh --check
       sh scripts/workflows.sh
       python3 scripts/policy_defaults.py
+      python3 scripts/bank_commit.py --self-test
       ;;
     figures)
       say figures
