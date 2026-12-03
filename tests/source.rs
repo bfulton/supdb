@@ -5362,9 +5362,13 @@ fn other_triggers(name: &str, yaml: &str) -> Vec<String> {
         .copied()
         .find(|&i| i > *at)
         .unwrap_or(lines.len());
-    // Each trigger by its indent under `on:`, and push's branches.
+    // Each trigger by its indent under `on:`, and push's branches. A push
+    // to main may also leave out the pushes whose every path it lists
+    // (`paths-ignore`), which narrows it and widens nothing: the key and the
+    // list under it are read, and nothing else under a push is.
     let mut ind = None;
     let mut trig = String::new();
+    let mut push_key = String::new();
     for (i, l) in lines.iter().enumerate().take(end).skip(at + 1) {
         let t = l.trim_start();
         if t.is_empty() || t.starts_with('#') {
@@ -5375,6 +5379,7 @@ fn other_triggers(name: &str, yaml: &str) -> Vec<String> {
         let key = t.split(':').next().unwrap_or("").trim();
         if d == first {
             trig = key.to_string();
+            push_key.clear();
             if !["workflow_dispatch", "schedule", "push", "pull_request"].contains(&key)
                 || t.starts_with('-')
             {
@@ -5393,11 +5398,22 @@ fn other_triggers(name: &str, yaml: &str) -> Vec<String> {
                 "{name} line {}: a line the test cannot read: {l}",
                 i + 1
             ));
-        } else if trig == "push" && t != "branches: [main]" {
-            errs.push(format!(
-                "{name} line {}: a push to anything but main is a change's event: {t}",
-                i + 1
-            ));
+        } else if trig == "push" {
+            let listed = t.starts_with("- ");
+            if !listed {
+                push_key = key.to_string();
+            }
+            let narrows = if listed {
+                push_key == "paths-ignore"
+            } else {
+                t == "branches: [main]" || t == "paths-ignore:"
+            };
+            if !narrows {
+                errs.push(format!(
+                    "{name} line {}: a push to anything but main is a change's event: {t}",
+                    i + 1
+                ));
+            }
         } else if trig == "pull_request" && t != "types: [closed]" {
             errs.push(format!(
                 "{name} line {}: a pull request's event other than its closing alone is a change's: {t}",
@@ -6001,6 +6017,30 @@ fn a_workflow_the_test_does_not_hold_fails() {
         "  workflow_dispatch:\n  push:\n    branches: [main]\n",
     );
     ci_check_files(&with(other, &ok), &sh, CI_NOT_RUN).expect("a push to main");
+    // And one that leaves out the pushes of some paths alone narrows it.
+    let ok = ci_edit(
+        &ot,
+        "  workflow_dispatch:\n",
+        "  workflow_dispatch:\n  push:\n    branches: [main]\n    paths-ignore:\n      - 'bench/runs/**'\n",
+    );
+    ci_check_files(&with(other, &ok), &sh, CI_NOT_RUN).expect("a push to main of some paths");
+    // What widens a push to main stays refused beside the paths it leaves out.
+    for to in [
+        "  workflow_dispatch:\n  push:\n    paths-ignore:\n      - 'bench/runs/**'\n",
+        "  workflow_dispatch:\n  push:\n    branches: [main]\n    paths-ignore:\n      - 'x'\n    branches-ignore:\n      - 'y'\n",
+        "  workflow_dispatch:\n  push:\n    branches:\n      - '**'\n    paths-ignore:\n      - 'x'\n",
+        "  workflow_dispatch:\n  push:\n    branches: [main]\n    tags:\n      - '*'\n",
+        // A list the test would take for the paths' when it is not theirs.
+        "  workflow_dispatch:\n  push:\n    branches: [main]\n      - '**'\n    paths-ignore:\n      - 'x'\n",
+    ] {
+        let e = ci_check_files(
+            &with(other, &ci_edit(&ot, "  workflow_dispatch:\n", to)),
+            &sh,
+            CI_NOT_RUN,
+        )
+        .expect_err(to);
+        assert!(e.contains(other), "{to}: {e}");
+    }
     // A listed workflow gone.
     let gone: Vec<(String, String)> = files.iter().filter(|(n, _)| n != other).cloned().collect();
     let e = ci_check_files(&gone, &sh, CI_NOT_RUN).expect_err("gone");
