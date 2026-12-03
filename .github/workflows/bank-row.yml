@@ -22,6 +22,12 @@ name: bank-row
 on:
   push:
     branches: [main]
+    # A push of rows and figures alone is a bank's merge: measuring again
+    # after it proposes the next rows, whose merge proposes the next, with
+    # no code changed between them.
+    paths-ignore:
+      - 'bench/runs/**'
+      - 'docs/figures/**'
   workflow_dispatch:
 
 permissions:

@@ -1320,8 +1320,8 @@ a check that runs on three hosts is read on all three before a row's
 commit is called drawn.
 
 **Rows from the hosted runners.** `bank-row.yml` runs the quick ladder on
-each hosted runner after a merge to `main` and proposes the rows as one
-pull request, the figures redrawn and each row's gate verdict in the body;
+each hosted runner after a merge to `main` that changes more than rows
+and figures, and proposes the rows as one pull request, the figures redrawn and each row's gate verdict in the body;
 merging it is a person's decision, as `quiet-bench.yml`'s rule already
 says, and the workflow never runs on a pull request or a self-hosted
 runner. The runner label is not the class: the three most recent quick
