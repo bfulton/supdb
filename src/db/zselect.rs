@@ -453,7 +453,7 @@ pub fn model_z(budget: u64, resident: u64, z_bytes: u64) -> f64 {
 }
 
 /// Which coding the compact form is built in where the selector chooses one
-/// ([`choose_coding`]): the LZ4 block coding, one block a group,
+/// (`Options::zpages_coding_auto`): the LZ4 block coding, one block a group,
 /// whose form is about two thirds of the raw-tail form's bytes at the suite's
 /// shape and whose point read decodes a group; or the record coding with raw
 /// tails, whose form is the records' own bytes with the heads front-coded and
@@ -479,7 +479,7 @@ pub struct FormSize {
 /// the next sample subtracts and the pick's sample cannot: at ten million
 /// keys under 1.25 GiB the budget read 1.2 GB at the load's end and 0.87
 /// through E. One line for the coding's pick ([`choose_coding`]) and the
-/// policies that hold the form to it.
+/// re-code policy's fill (`Options::zpages_recode_auto`).
 pub const FORM_FILL: f64 = 0.85;
 
 /// [`FORM_FILL`] of a budget, in bytes.
@@ -713,7 +713,7 @@ pub fn conversions(
 /// a cache of no bytes as a fault whatever the forms, so a move in would
 /// read as its decodes saved for nothing, in a room that is not there.
 ///
-/// A side prices at most `CONVERSION_CANDIDATES` partitions, in that
+/// A side prices at most [`CONVERSION_CANDIDATES`] partitions, in that
 /// order, since each price is a solve of the model over every part.
 pub fn conversions_priced(
     capacity: u64,
@@ -2638,11 +2638,6 @@ pub struct Budget {
     /// The file pages the group holds now, `None` where the platform does
     /// not say: what `slack` is read from.
     pub cache: Option<u64>,
-    /// The shared memory charged against the limit, `None` where the
-    /// platform does not say: memory files' pages, which the kernel cannot
-    /// take back and a count of what was put in them need not match
-    /// (`zfile::unreclaimable_slack`).
-    pub shmem: Option<u64>,
 }
 
 /// A twentieth of the limit, and sixty-four mebibytes at least: what the
@@ -2659,18 +2654,12 @@ impl Budget {
             refaults,
             budget: limit.saturating_sub(anon).saturating_sub(margin(limit)),
             cache: None,
-            shmem: None,
         }
     }
 
     /// The budget with the group's file pages read beside it.
     pub fn with_cache(self, cache: Option<u64>) -> Budget {
         Budget { cache, ..self }
-    }
-
-    /// The budget with the shared memory charged read beside it.
-    pub fn with_shmem(self, shmem: Option<u64>) -> Budget {
-        Budget { shmem, ..self }
     }
 
     /// The group's unused memory less the margin: its limit less its
@@ -2828,8 +2817,6 @@ pub struct StatV1 {
     pub refaults: Option<u64>,
     /// The page cache the group holds (`cache`), `None` where absent.
     pub cache: Option<u64>,
-    /// The shared memory in it (`shmem`), `None` where absent.
-    pub shmem: Option<u64>,
 }
 
 pub fn parse_stat_v1(text: &str) -> StatV1 {
@@ -2845,7 +2832,6 @@ pub fn parse_stat_v1(text: &str) -> StatV1 {
             "rss" => s.rss = v,
             "rss_huge" => s.rss_huge = v,
             "cache" => s.cache = Some(v),
-            "shmem" => s.shmem = Some(v),
             "workingset_refault_file" | "workingset_refault" => s.refaults = Some(v),
             _ => {}
         }
@@ -2861,8 +2847,6 @@ pub struct StatV2 {
     pub refaults: Option<u64>,
     /// The file-backed pages the group holds (`file`), `None` where absent.
     pub file: Option<u64>,
-    /// The shared memory among them (`shmem`), `None` where absent.
-    pub shmem: Option<u64>,
 }
 
 pub fn parse_stat_v2(text: &str) -> StatV2 {
@@ -2876,7 +2860,6 @@ pub fn parse_stat_v2(text: &str) -> StatV2 {
         match k {
             "anon" => s.anon = v,
             "file" => s.file = Some(v),
-            "shmem" => s.shmem = Some(v),
             "workingset_refault_file" | "workingset_refault" => s.refaults = Some(v),
             _ => {}
         }
@@ -2908,11 +2891,6 @@ pub fn parse_meminfo_available(text: &str) -> Option<u64> {
 /// `RssAnon` of `/proc/self/status`, bytes.
 pub fn parse_status_rss_anon(text: &str) -> Option<u64> {
     parse_kb(text, "RssAnon:")
-}
-
-/// `RssShmem` of `/proc/self/status`, bytes.
-pub fn parse_status_rss_shmem(text: &str) -> Option<u64> {
-    parse_kb(text, "RssShmem:")
 }
 
 fn parse_kb(text: &str, key: &str) -> Option<u64> {
@@ -3070,7 +3048,7 @@ mod tests {
             Some("/sys/fs/cgroup/unified")
         );
         assert_eq!(parse_mount("none /x tmpfs rw 0 0\n", "cgroup"), None);
-        let stat = "cache 1024\nrss 2048\nrss_huge 4096\nshmem 512\nmapped_file 7\n\
+        let stat = "cache 1024\nrss 2048\nrss_huge 4096\nmapped_file 7\n\
                     workingset_refault_file 99\nhierarchical_memory_limit 1073741824\n";
         assert_eq!(
             parse_stat_v1(stat),
@@ -3080,17 +3058,15 @@ mod tests {
                 rss_huge: 4096,
                 refaults: Some(99),
                 cache: Some(1024),
-                shmem: Some(512),
             }
         );
         assert_eq!(parse_stat_v1("rss 5\n").refaults, None);
         assert_eq!(
-            parse_stat_v2("anon 123\nfile 9\nshmem 3\nworkingset_refault_file 4\n"),
+            parse_stat_v2("anon 123\nfile 9\nworkingset_refault_file 4\n"),
             StatV2 {
                 anon: 123,
                 refaults: Some(4),
                 file: Some(9),
-                shmem: Some(3),
             }
         );
         assert_eq!(parse_limit("max\n"), None);

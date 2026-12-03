@@ -60,7 +60,7 @@ pub struct Effort {
     pub attempts: u32,
     pub seq_cost: u32,
     /// A match this long has its positions inserted and not searched, but
-    /// for the last `RESUME` it covers.
+    /// for the last [`RESUME`] it covers.
     pub skip_min: u32,
     /// Zero: the shortest path over the longest match at every position.
     /// Else the lazy parse: a match taken where none of the next `lazy`
@@ -68,7 +68,7 @@ pub struct Effort {
     /// inserted, searched by nothing.
     pub lazy: u32,
     /// Under the lazy parse, the positions inside a match of `skip_min` or
-    /// more taken are not inserted either, but for the last `RESUME`
+    /// more taken are not inserted either, but for the last [`RESUME`]
     /// it covers: the chains hold fewer positions, a later match into the
     /// inside of a long one is found from its end or not at all, and the
     /// insert of every byte the match covers, most of the parse's cost on
@@ -84,7 +84,7 @@ pub struct Effort {
     /// shortest-path one: at each position not inside a match taken, the
     /// longest match the first `attempts` positions of its chain hold,
     /// taken at once; the positions it covers joined to their chains only
-    /// for the last `RESUME`, and a run of positions with no match
+    /// for the last [`RESUME`], and a run of positions with no match
     /// stepped over faster the longer it runs (`ACCEL_SHIFT`), as the
     /// greedy encoders do. `lazy` and `sparse` are not read under it.
     pub greedy: bool,
@@ -110,8 +110,8 @@ impl Effort {
         greedy: false,
     };
 
-    /// The search a build asks for by its chain depth (the engine's
-    /// builds ask four, `db::ZPARSE_CHAINS`): zero the lazy parse
+    /// The search a build asks for by its chain depth
+    /// (`Options::zpages_parse_chains`): zero the shipped lazy parse
     /// ([`Effort::SHIPPED`]), else the greedy parse over `chains` positions
     /// of each position's chain. Priced on the form's own groups
     /// (`bench/examples/zdecode.rs`, `--rhc N:0:8:1:0:1`): at two and four
@@ -751,13 +751,12 @@ pub fn decompress_into(src: &[u8], dst: &mut [u8]) -> Result<usize, DecodeError>
 /// length bytes read inside the block. One that ends its buffer leaves its
 /// last `FAST_IN` bytes to the careful loop.
 pub fn decompress_in(src: &[u8], len: usize, dst: &mut [u8]) -> Result<usize, DecodeError> {
-    // SAFETY: no flat loop, so no instruction past the target's.
-    unsafe { decompress_in_with::<FLAT_NONE>(src, len, dst) }
+    decompress_in_with::<FLAT_NONE>(src, len, dst)
 }
 
 /// The instructions the flat loop's moves are compiled to: the target's
 /// baseline, or the widest the CPU running it offers, found once.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlatIsa {
     /// The target's baseline: sixteen-byte moves on x86-64.
     Base,
@@ -785,49 +784,21 @@ pub fn flat_isa() -> FlatIsa {
 /// block is padded (`flat_loop`), compiled for the widest moves the CPU
 /// has: the same bytes and the same refusals, for every input.
 pub fn decompress_in_flat(src: &[u8], len: usize, dst: &mut [u8]) -> Result<usize, DecodeError> {
-    // SAFETY: `flat_isa`'s answer is what this CPU runs.
-    unsafe { decompress_in_flat_had(flat_isa(), src, len, dst) }
+    decompress_in_flat_on(flat_isa(), src, len, dst)
 }
 
-/// [`decompress_in_flat`] with the flat loop compiled for `isa`, or for
-/// the widest this CPU runs where it does not run `isa`
-/// ([`runnable_isa`]): the same bytes and the same refusals either way.
+/// [`decompress_in_flat`] with the flat loop compiled for `isa`, which the
+/// CPU must have: [`flat_isa`] or narrower.
 pub fn decompress_in_flat_on(
     isa: FlatIsa,
     src: &[u8],
     len: usize,
     dst: &mut [u8],
 ) -> Result<usize, DecodeError> {
-    // SAFETY: narrowed to what `flat_isa` says this CPU runs.
-    unsafe { decompress_in_flat_had(runnable_isa(isa, flat_isa()), src, len, dst) }
-}
-
-/// `isa` where the CPU runs it, given `has`, the widest it runs
-/// ([`flat_isa`]); `has` where it does not. The ISAs are ordered by
-/// width, and a CPU that runs one runs every narrower one.
-pub fn runnable_isa(isa: FlatIsa, has: FlatIsa) -> FlatIsa {
-    isa.min(has)
-}
-
-/// The flat decode for `isa`, unchecked.
-///
-/// # Safety
-/// The CPU runs `isa`'s instructions: it is [`flat_isa`]'s answer or
-/// narrower.
-#[inline(always)]
-unsafe fn decompress_in_flat_had(
-    isa: FlatIsa,
-    src: &[u8],
-    len: usize,
-    dst: &mut [u8],
-) -> Result<usize, DecodeError> {
-    // SAFETY: the caller's, which is `flat_on`'s condition on `FLAT`.
-    unsafe {
-        match isa {
-            FlatIsa::Base => decompress_in_with::<FLAT_BASE>(src, len, dst),
-            FlatIsa::Avx2 => decompress_in_with::<FLAT_AVX2>(src, len, dst),
-            FlatIsa::Avx512 => decompress_in_with::<FLAT_AVX512>(src, len, dst),
-        }
+    match isa {
+        FlatIsa::Base => decompress_in_with::<FLAT_BASE>(src, len, dst),
+        FlatIsa::Avx2 => decompress_in_with::<FLAT_AVX2>(src, len, dst),
+        FlatIsa::Avx512 => decompress_in_with::<FLAT_AVX512>(src, len, dst),
     }
 }
 
@@ -838,11 +809,7 @@ const FLAT_BASE: u8 = 1;
 const FLAT_AVX2: u8 = 2;
 const FLAT_AVX512: u8 = 3;
 
-/// The whole decode with the flat loop `FLAT` names.
-///
-/// # Safety
-/// The CPU runs the instructions `FLAT` names (`flat_on`).
-unsafe fn decompress_in_with<const FLAT: u8>(
+fn decompress_in_with<const FLAT: u8>(
     src: &[u8],
     len: usize,
     dst: &mut [u8],
@@ -862,8 +829,7 @@ unsafe fn decompress_in_with<const FLAT: u8>(
         // checks its own room first. `src` and `dst` are different buffers,
         // and a match reads `dst` behind what it writes.
         let done = if readable - len >= PAD_IN {
-            // SAFETY: as the fast loop's, padded, on a CPU that runs
-            // `FLAT`'s instructions (the caller's).
+            // SAFETY: as the fast loop's, padded.
             (unsafe { flat_on::<FLAT>(src, len, dst, &mut ip, &mut op, olim, olim)? })
                 || unsafe { fast_loop::<true>(src, len, dst, &mut ip, &mut op, 0, olim, olim)? }
         } else if readable >= FAST_IN {
@@ -921,8 +887,7 @@ pub fn decompress_more(
     st: &mut Part,
     stop: usize,
 ) -> Result<(), DecodeError> {
-    // SAFETY: no flat loop, so no instruction past the target's.
-    unsafe { decompress_more_with::<FLAT_NONE>(src, len, dst, st, stop) }
+    decompress_more_with::<FLAT_NONE>(src, len, dst, st, stop)
 }
 
 /// [`decompress_more`] with the flat loop ahead of the fast one where the
@@ -934,12 +899,11 @@ pub fn decompress_more_flat(
     st: &mut Part,
     stop: usize,
 ) -> Result<(), DecodeError> {
-    // SAFETY: `flat_isa`'s answer is what this CPU runs.
-    unsafe { decompress_more_flat_had(flat_isa(), src, len, dst, st, stop) }
+    decompress_more_flat_on(flat_isa(), src, len, dst, st, stop)
 }
 
-/// [`decompress_more_flat`] with the flat loop compiled for `isa`, or for
-/// the widest this CPU runs, as [`decompress_in_flat_on`].
+/// [`decompress_more_flat`] with the flat loop compiled for `isa`, as
+/// [`decompress_in_flat_on`].
 pub fn decompress_more_flat_on(
     isa: FlatIsa,
     src: &[u8],
@@ -948,38 +912,14 @@ pub fn decompress_more_flat_on(
     st: &mut Part,
     stop: usize,
 ) -> Result<(), DecodeError> {
-    // SAFETY: narrowed to what `flat_isa` says this CPU runs.
-    unsafe { decompress_more_flat_had(runnable_isa(isa, flat_isa()), src, len, dst, st, stop) }
-}
-
-/// The flat part's decode for `isa`, unchecked.
-///
-/// # Safety
-/// As [`decompress_in_flat_had`]'s.
-#[inline(always)]
-unsafe fn decompress_more_flat_had(
-    isa: FlatIsa,
-    src: &[u8],
-    len: usize,
-    dst: &mut [u8],
-    st: &mut Part,
-    stop: usize,
-) -> Result<(), DecodeError> {
-    // SAFETY: the caller's, which is `flat_on`'s condition on `FLAT`.
-    unsafe {
-        match isa {
-            FlatIsa::Base => decompress_more_with::<FLAT_BASE>(src, len, dst, st, stop),
-            FlatIsa::Avx2 => decompress_more_with::<FLAT_AVX2>(src, len, dst, st, stop),
-            FlatIsa::Avx512 => decompress_more_with::<FLAT_AVX512>(src, len, dst, st, stop),
-        }
+    match isa {
+        FlatIsa::Base => decompress_more_with::<FLAT_BASE>(src, len, dst, st, stop),
+        FlatIsa::Avx2 => decompress_more_with::<FLAT_AVX2>(src, len, dst, st, stop),
+        FlatIsa::Avx512 => decompress_more_with::<FLAT_AVX512>(src, len, dst, st, stop),
     }
 }
 
-/// A part's decode with the flat loop `FLAT` names.
-///
-/// # Safety
-/// As `decompress_in_with`'s.
-unsafe fn decompress_more_with<const FLAT: u8>(
+fn decompress_more_with<const FLAT: u8>(
     src: &[u8],
     len: usize,
     dst: &mut [u8],
@@ -1003,8 +943,7 @@ unsafe fn decompress_more_with<const FLAT: u8>(
             // <= olim` and the room still `olim`; a turn starts at `op <=
             // ostop` and, unpadded, at `ip <= ilim`.
             let done = if readable - len >= PAD_IN {
-                // SAFETY: as the fast loop's, padded, on a CPU that runs
-                // `FLAT`'s instructions (the caller's).
+                // SAFETY: as the fast loop's, padded.
                 (unsafe { flat_on::<FLAT>(src, len, dst, &mut ip, &mut op, olim, ostop)? })
                     || unsafe {
                         fast_loop::<true>(src, len, dst, &mut ip, &mut op, 0, olim, ostop)?
@@ -1670,53 +1609,6 @@ mod tests {
         );
         v.push(vec![0u8; MAX_INPUT]);
         v
-    }
-
-    /// An ISA the CPU does not run is never what a caller's choice runs:
-    /// it falls back to the widest the CPU does (`runnable_isa`), and the
-    /// decoders that take a caller's choice decode every case alike under
-    /// each one, on whatever CPU runs the test.
-    #[test]
-    fn a_flat_loop_the_cpu_lacks_falls_back_to_the_widest_it_has() {
-        use FlatIsa::{Avx2, Avx512, Base};
-        for (isa, has, runs) in [
-            (Base, Base, Base),
-            (Avx2, Base, Base),
-            (Avx512, Base, Base),
-            (Base, Avx2, Base),
-            (Avx2, Avx2, Avx2),
-            (Avx512, Avx2, Avx2),
-            (Base, Avx512, Base),
-            (Avx2, Avx512, Avx2),
-            (Avx512, Avx512, Avx512),
-        ] {
-            assert_eq!(runnable_isa(isa, has), runs, "{isa:?} on a CPU of {has:?}");
-        }
-        let mut enc = Encoder::new();
-        for c in cases().iter().take(200) {
-            let mut block = vec![0u8; max_output(c.len()) + PAD_IN];
-            let n = enc
-                .compress_into(c, &mut block, Effort::SHIPPED)
-                .expect("room");
-            for isa in [Base, Avx2, Avx512] {
-                let mut out = vec![0u8; c.len() + FLAT_SLACK];
-                let got = decompress_in_flat_on(isa, &block, n, &mut out).expect("a block");
-                assert!(
-                    got == c.len() && out[..got] == c[..],
-                    "{isa:?}, {} bytes",
-                    c.len()
-                );
-                let mut out = vec![0u8; c.len() + FLAT_SLACK];
-                let mut st = Part::default();
-                decompress_more_flat_on(isa, &block, n, &mut out, &mut st, usize::MAX)
-                    .expect("a block");
-                assert!(
-                    st.done && out[..st.op] == c[..],
-                    "{isa:?} in parts, {} bytes",
-                    c.len()
-                );
-            }
-        }
     }
 
     #[test]

@@ -16,7 +16,7 @@
 //!   run again over the records, for its encode time; its bytes are
 //!   checked to be the form's own;
 //! - `ownlazy`: the engine's own encoder at the effort it is built with
-//!   (`supdb::db::zlz4::Encoder`), the same block
+//!   (`supdb::db::zlz4::Encoder`, `Options::zpages_parse`), the same block
 //!   format, decoded by the engine's decoder;
 //! - `lz4hc3` .. `lz4hc12`: liblz4's high-compression mode at those levels,
 //!   and `lz4hc12f` at level 12 with its parser told to favour the decode's

@@ -53,30 +53,3 @@ pub(crate) const SLOT: u64 = 512;
 /// the checksum -- a format change that presented itself as "no valid supdb
 /// checkpoint" on a healthy file.
 pub(crate) const SUPER_BYTES: usize = 144;
-
-/// The superblock field that holds the file's flags: field 9, which the
-/// segment writer wrote zero from the start and no reader read.
-///
-/// A flag is a fact about the file a reader needs to read it as written,
-/// so it is the file's and not an option a reader is opened with. A reader
-/// refuses a bit it does not know rather than read past it: the field is
-/// under the superblock's FNV, so a set bit is a writer's, and a writer
-/// that sets a bit this reader cannot honour wrote a file it would misread.
-/// A bit is added without moving the magic only when a reader from before
-/// it errors on such a file rather than misreading it, as one does on
-/// `SB_NO_BLOCK_SUMS` (its blocks fail their checksums).
-pub(crate) const SB_FLAGS: usize = 9;
-
-/// The file's blocks carry no checksums: every block and chunk checksum is
-/// zero by design (`SegmentOptions::checksums` off where it was written).
-/// A reader cannot tell those zeroes from damage, so it skips the block
-/// checks for such a file and verifies everything else as before.
-///
-/// A file written with checksums off before the flag existed carries the
-/// zeroes and no flag: field 9 zero, it reads as a file with checksums,
-/// and with a reader's block checks on its blocks fail them. Such a file
-/// is read with `BlobOptions::verify_checksums` off.
-pub(crate) const SB_NO_BLOCK_SUMS: u64 = 1;
-
-/// Every flag this build knows.
-pub(crate) const SB_KNOWN_FLAGS: u64 = SB_NO_BLOCK_SUMS;

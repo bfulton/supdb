@@ -65,35 +65,6 @@ pub(crate) const REC_VERSION: u32 = VERSION;
 pub(crate) const HEADER: usize = 192;
 /// Bytes per hash slot: a tag in the top eight bits, a record offset below.
 const SLOT: usize = 8;
-
-/// A hash slot's bytes, for an ask of a slot's line from outside the
-/// index (`FlatIndex::slot_table`).
-pub(crate) const SLOT_BYTES: usize = SLOT;
-/// The most of a record a point read asks for ahead of its header
-/// (`FlatIndex::ask_record`): four lines, past which a value is read in
-/// order and the core's own prefetch follows it.
-const ASK_RECORD_MAX: usize = 256;
-
-#[cfg(debug_assertions)]
-thread_local! {
-    static RECORDS_ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// The records this thread's point reads asked for ahead of their headers
-/// (`FlatIndex::ask_record`), counted in a
-/// build with debug assertions -- the tests' -- and zero in every other,
-/// so that a read pays nothing for the count: what holds the option to
-/// firing, since an ask changes no answer.
-pub fn records_asked() -> u64 {
-    #[cfg(debug_assertions)]
-    {
-        RECORDS_ASKED.with(|c| c.get())
-    }
-    #[cfg(not(debug_assertions))]
-    {
-        0
-    }
-}
 /// The most of the hash table that may be occupied: three quarters.
 const HASH_LOAD_NUM: usize = 3;
 const HASH_LOAD_DEN: usize = 4;
@@ -364,7 +335,7 @@ pub fn with_checksums(mut sec: Vec<u8>, base: u64) -> Vec<u8> {
 /// must refuse the section rather than read it unverified (a flip of that
 /// one byte was the first thing the reproducer found).
 fn checksum_words(sec: &[u8]) -> std::result::Result<Option<(usize, u32)>, ()> {
-    let crc_off = rd_usize(sec, W_CRC_OFF).ok_or(())?;
+    let crc_off = rd_u64(sec, W_CRC_OFF).ok_or(())? as usize;
     if crc_off == 0 {
         return Ok(None);
     }
@@ -402,58 +373,10 @@ pub fn verify_pieces_with(
     let row = sec
         .get(crc_off..crc_off.checked_add(n).ok_or(usize::MAX)?)
         .ok_or(usize::MAX)?;
-    // Four pieces a turn, hashed together (`block::crc32_x4`): one piece
-    // hashed at a time was one chain of the instruction's latency, half the
-    // rate four reach, over a walk that is most of an open's work.
-    let all: Vec<(usize, usize)> = pieces(crc_off, shift, base).collect();
-    for (t, four) in all.chunks(4).enumerate() {
-        for &(a, b) in four {
-            each(a, b);
-        }
-        let ins: [&[u8]; 4] =
-            std::array::from_fn(|j| four.get(j).map_or(&[][..], |&(a, b)| &sec[a..b]));
-        let got = crate::block::crc32_x4(ins);
-        for (j, &crc) in got.iter().take(four.len()).enumerate() {
-            let i = t * 4 + j;
-            if crc != piece_crc(row, i).ok_or(usize::MAX)? {
-                return Err(i);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// `verify_pieces` over a section of any kind (`Sect`): each piece asked
-/// for on its own, and the row once, so a section by the piece is never
-/// asked for whole. `Err(piece)` names the first mismatch or a piece the
-/// section does not lend; `Err(usize::MAX)` a row it does not lend. The row
-/// holds a word for every piece by its length, so each piece is held to
-/// its word as the two are walked together.
-pub fn verify_pieces_in<'a, S: Sect<'a>>(
-    sec: S,
-    crc_off: usize,
-    shift: u32,
-    base: u64,
-) -> std::result::Result<(), usize> {
-    let n = checksum_row_len(crc_off, shift, base);
-    let row = sec
-        .range(crc_off, crc_off.saturating_add(n))
-        .ok_or(usize::MAX)?;
-    // Four pieces a turn, as `verify_pieces_with` hashes them, each asked
-    // for on its own.
-    let all: Vec<((usize, usize), &[u8; 4])> = pieces(crc_off, shift, base)
-        .zip(row.as_chunks::<4>().0)
-        .collect();
-    for (t, four) in all.chunks(4).enumerate() {
-        let mut ins: [&[u8]; 4] = [&[]; 4];
-        for (j, &((a, b), _)) in four.iter().enumerate() {
-            ins[j] = sec.range(a, b).ok_or(t * 4 + j)?;
-        }
-        let got = crate::block::crc32_x4(ins);
-        for (j, &(_, word)) in four.iter().enumerate() {
-            if got[j].to_le_bytes() != *word {
-                return Err(t * 4 + j);
-            }
+    for (i, (a, b)) in pieces(crc_off, shift, base).enumerate() {
+        each(a, b);
+        if crate::block::crc32(&sec[a..b]) != piece_crc(row, i).ok_or(usize::MAX)? {
+            return Err(i);
         }
     }
     Ok(())
@@ -533,12 +456,12 @@ impl Header {
         if !is_flat(sec) {
             return None;
         }
-        let nkeys = rd_usize(sec, 56)?;
-        let hash_cap = rd_usize(sec, 64)?;
-        let dir_base = rd_usize(sec, 80)?;
-        let recs_len = rd_usize(sec, 96)?;
-        let recs_cap = rd_usize(sec, 104)?.max(recs_len);
-        let dir_cap = rd_usize(sec, 144)?;
+        let nkeys = rd_u64(sec, 56)? as usize;
+        let hash_cap = rd_u64(sec, 64)? as usize;
+        let dir_base = rd_u64(sec, 80)? as usize;
+        let recs_len = rd_u64(sec, 96)? as usize;
+        let recs_cap = rd_u64(sec, 104)?.max(recs_len as u64) as usize;
+        let dir_cap = rd_u64(sec, 144)? as usize;
         let dir_state = rd_u64(sec, 152)?;
         if hash_cap == 0 || !hash_cap.is_power_of_two() {
             return None;
@@ -560,17 +483,17 @@ impl Header {
         Some(Header {
             generation: rd_u64(sec, 8)?,
             nkeys,
-            hash_off: rd_usize(sec, 72)?,
+            hash_off: rd_u64(sec, 72)? as usize,
             hash_cap,
             dir_off,
             dir_base,
             dir_cap,
-            recs_off: rd_usize(sec, 88)?,
+            recs_off: rd_u64(sec, 88)? as usize,
             recs_len,
-            bump: rd_usize(sec, 112)?.max(recs_len).min(recs_cap),
-            fence_offs_off: rd_usize(sec, 120)?,
-            fence_n: rd_usize(sec, 128)?,
-            fence_stride: rd_usize(sec, 136)?,
+            bump: rd_u64(sec, 112)?.clamp(recs_len as u64, recs_cap as u64) as usize,
+            fence_offs_off: rd_u64(sec, 120)? as usize,
+            fence_n: rd_u64(sec, 128)? as usize,
+            fence_stride: rd_u64(sec, 136)? as usize,
             crc_off: checksum_words(sec).ok()?.map_or(0, |w| w.0),
             piece_shift: checksum_words(sec).ok()?.map_or(0, |w| w.1),
         })
@@ -763,209 +686,6 @@ pub fn parse_record_tail(header: [u8; 4], rest: &[u8]) -> Option<(Exts<'_>, &[u8
     Some((Exts::Borrowed(exts), tail, t_at + tail_len))
 }
 
-/// A section as a reader holds it: the bytes whole, or a source asked for
-/// them by the piece.
-///
-/// Every reader of this format was written over `&[u8]`, the section
-/// borrowed whole and addressed into, and that is still what a reader over
-/// a mapped file runs: the impl for `&[u8]` is the slice operations the
-/// functions below used to spell out, so their code over a slice is the
-/// code they were. `Pieces` is the other impl, for a source that makes
-/// bytes present when they are asked for (`Bytes::piecewise`): nothing of
-/// the section is touched but through one of these calls, each of which
-/// asks the source for the bytes it is about to read.
-///
-/// The record parsers are not generic and there is one of each
-/// (`parse_record`, `record_key`): a section by the piece hands them a
-/// window that holds the record and they parse it as they parse any slice.
-pub trait Sect<'a>: Copy {
-    /// The bytes `a..b` as a section of the same kind; nothing is read.
-    fn part(self, a: usize, b: usize) -> Option<Self>;
-    /// The bytes `a..b`, lent.
-    fn range(self, a: usize, b: usize) -> Option<&'a [u8]>;
-    /// A little-endian word at `at`.
-    fn u32_at(self, at: usize) -> Option<u32>;
-    fn u64_at(self, at: usize) -> Option<u64>;
-    /// The record at `off`, parsed (`parse_record`).
-    fn record(self, off: usize) -> Option<ParsedRecord<'a>>;
-    /// The key of the record at `off` alone (`record_key`).
-    fn key(self, off: usize) -> Option<&'a [u8]>;
-    /// The section's length in bytes.
-    fn size(self) -> usize;
-    /// Where this section, a part of `outer` (`part`), begins in it,
-    /// bytes: a pointer's difference for a slice, the sources' offsets'
-    /// for a section by the piece.
-    fn start_in(self, outer: Self) -> usize;
-}
-
-impl<'a> Sect<'a> for &'a [u8] {
-    #[inline(always)]
-    fn part(self, a: usize, b: usize) -> Option<Self> {
-        self.get(a..b)
-    }
-    #[inline(always)]
-    fn range(self, a: usize, b: usize) -> Option<&'a [u8]> {
-        self.get(a..b)
-    }
-    #[inline(always)]
-    fn u32_at(self, at: usize) -> Option<u32> {
-        rd_u32(self, at)
-    }
-    #[inline(always)]
-    fn u64_at(self, at: usize) -> Option<u64> {
-        rd_u64(self, at)
-    }
-    #[inline(always)]
-    fn record(self, off: usize) -> Option<ParsedRecord<'a>> {
-        parse_record(self, off)
-    }
-    #[inline(always)]
-    fn key(self, off: usize) -> Option<&'a [u8]> {
-        record_key(self, off)
-    }
-    #[inline(always)]
-    fn size(self) -> usize {
-        self.len()
-    }
-    #[inline(always)]
-    fn start_in(self, outer: Self) -> usize {
-        self.as_ptr() as usize - outer.as_ptr() as usize
-    }
-}
-
-/// A section of a source that lends by the piece: where it lies in the
-/// source, and nothing of its bytes. Each read asks the source for the
-/// range it wants (`Bytes::slice_at`), which is where such a source makes
-/// the bytes present.
-pub struct Pieces<'a, B: ?Sized> {
-    src: &'a B,
-    off: u64,
-    len: usize,
-}
-
-impl<B: ?Sized> Clone for Pieces<'_, B> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-impl<B: ?Sized> Copy for Pieces<'_, B> {}
-
-/// The most a record's window grows to before the record is taken for
-/// damage: a key is at most 64 KiB and a record's extents at most a few
-/// hundred, so a record that has not parsed in this much is not one.
-const RECORD_WINDOW: usize = 16 << 20;
-
-impl<'a, B: crate::bytes::Bytes + ?Sized> Pieces<'a, B> {
-    /// `len` bytes of `src` at `off`, as a section.
-    pub fn new(src: &'a B, off: u64, len: usize) -> Pieces<'a, B> {
-        Pieces { src, off, len }
-    }
-
-    /// `f` over a window of the section from `off` that holds what `f`
-    /// parses there: the bytes to the end of the piece `off` lies in
-    /// first, which hold a record that does not cross a piece, then a
-    /// piece more, then twice as much each time. `f` answers `None` for a
-    /// window too short, since every byte of what it parses is a byte it
-    /// asked the window for; it answers `None` for damage too, which is
-    /// found when the window has grown to the section's end or to more
-    /// than any record is.
-    #[inline]
-    fn window<R>(self, off: usize, f: impl Fn(&'a [u8]) -> Option<R>) -> Option<R> {
-        if off >= self.len {
-            return None;
-        }
-        let room = self.len - off;
-        let at = self.off + off as u64;
-        // The piece the offset lies in, in one ask: a record that does
-        // not cross a piece, which is most of them, is parsed here.
-        let first = self.src.piece_at(at)?;
-        let first = &first[..first.len().min(room)];
-        if let Some(r) = f(first) {
-            return Some(r);
-        }
-        let piece = first.len().max(1);
-        if piece >= room {
-            return None;
-        }
-        let end = at + piece as u64;
-        let mut want = (self.src.piece_end(end).saturating_sub(at) as usize)
-            .max(piece + 1)
-            .min(room);
-        loop {
-            if let Some(r) = f(self.src.slice_at(at, want)?) {
-                return Some(r);
-            }
-            if want >= room || want >= RECORD_WINDOW {
-                return None;
-            }
-            // A piece more was the first try past the offset's own, for a
-            // record that crosses into the next; after that the window
-            // doubles.
-            want = (want * 2).min(room);
-        }
-    }
-}
-
-impl<'a, B: crate::bytes::Bytes + ?Sized> Pieces<'a, B> {
-    /// Where the section lies in its source.
-    pub fn offset(self) -> u64 {
-        self.off
-    }
-
-    /// The record at `off` as its image: the bytes `parse_record` consumes
-    /// for it, padding included (`record_key_next`), from a window that
-    /// holds them. What a reader that copies records out whole asks for,
-    /// one ask a record that does not cross a piece.
-    pub fn image(self, off: usize) -> Option<&'a [u8]> {
-        self.window(off, |w| {
-            let (_, next) = record_key_next(w, 0)?;
-            w.get(..next)
-        })
-    }
-}
-
-impl<'a, B: crate::bytes::Bytes + ?Sized> Sect<'a> for Pieces<'a, B> {
-    #[inline]
-    fn part(self, a: usize, b: usize) -> Option<Self> {
-        (a <= b && b <= self.len).then(|| Pieces {
-            src: self.src,
-            off: self.off + a as u64,
-            len: b - a,
-        })
-    }
-    #[inline]
-    fn range(self, a: usize, b: usize) -> Option<&'a [u8]> {
-        if a > b || b > self.len {
-            return None;
-        }
-        self.src.slice_at(self.off + a as u64, b - a)
-    }
-    #[inline]
-    fn u32_at(self, at: usize) -> Option<u32> {
-        rd_u32(self.range(at, at.checked_add(4)?)?, 0)
-    }
-    #[inline]
-    fn u64_at(self, at: usize) -> Option<u64> {
-        rd_u64(self.range(at, at.checked_add(8)?)?, 0)
-    }
-    #[inline]
-    fn record(self, off: usize) -> Option<ParsedRecord<'a>> {
-        self.window(off, |w| parse_record(w, 0))
-    }
-    #[inline]
-    fn key(self, off: usize) -> Option<&'a [u8]> {
-        self.window(off, |w| record_key(w, 0))
-    }
-    #[inline]
-    fn size(self) -> usize {
-        self.len
-    }
-    #[inline]
-    fn start_in(self, outer: Self) -> usize {
-        (self.off - outer.off) as usize
-    }
-}
-
 /// The fence, held on its own: `fence_n + 1` offsets and the key blob they
 /// index, copied out of a section that is otherwise not resident.
 pub struct FenceView<'a> {
@@ -1050,13 +770,6 @@ pub(crate) fn rd_u32(b: &[u8], at: usize) -> Option<u32> {
 }
 fn rd_u64(b: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?))
-}
-
-/// A u64 header word taken as a size or an offset: `None` where it does not
-/// fit the target's `usize`. Narrowed with `as` on wasm32, `2^32` read as 0
-/// and the parse went on with a word that was never written.
-fn rd_usize(b: &[u8], at: usize) -> Option<usize> {
-    usize::try_from(rd_u64(b, at)?).ok()
 }
 
 /// What the writer needs to know before it can lay the section out.
@@ -1332,75 +1045,6 @@ pub(crate) fn record_into(
     at
 }
 
-/// `record_into`, the same bytes, with each pad zeroed by one word laid
-/// before the bytes beside it -- a record pads its key and its tail to
-/// four, so a pad is at most three bytes and lies inside the word that
-/// ends where it does -- where `record_into` filled each pad with a call
-/// whatever its length, and a sixteen-byte key copied by a fixed move
-/// (`MemTable::push_record`).
-/// Always inline: with a second caller (`Db::seal_lay_runs`) the compiler
-/// made it a call, which cost the direct run's commit 48 instructions a
-/// record by `scripts/cost.sh` and the fixed key copy its constant.
-#[inline(always)]
-pub(crate) fn record_into_lean(
-    rec: &mut [u8],
-    key: &[u8],
-    exts: &[Ext],
-    tail: &[u8],
-    compact: bool,
-) -> usize {
-    let klen = key.len();
-    let at = align_up(4 + klen, REC_ALIGN);
-    let len = rec.len();
-    let one = compact && compacts(exts);
-    debug_assert_eq!(
-        len,
-        if one {
-            record_len_compact(klen, tail.len())
-        } else {
-            record_len_tail(klen, exts.len(), tail.len())
-        },
-        "a record's slice is its length"
-    );
-    // The pads first: every byte past them is written below, and a pad's
-    // word ends where the pad does. The tail's word may be the key's (no
-    // extent and no tail) or overlap the compact header (no tail), both
-    // written after it.
-    rec[len - 4..len].copy_from_slice(&[0; 4]);
-    rec[at - 4..at].copy_from_slice(&[0; 4]);
-    let count = if one { COMPACT } else { exts.len() as u16 };
-    let mut hdr = [0u8; 4];
-    hdr[0..2].copy_from_slice(&(klen as u16).to_le_bytes());
-    hdr[2..4].copy_from_slice(&count.to_le_bytes());
-    rec[0..4].copy_from_slice(&hdr);
-    if let Ok(k) = <&[u8; 16]>::try_from(key) {
-        rec[RECORD_KEY_AT..RECORD_KEY_AT + 16].copy_from_slice(k);
-    } else {
-        rec[RECORD_KEY_AT..RECORD_KEY_AT + klen].copy_from_slice(key);
-    }
-    if one {
-        debug_assert_eq!(
-            tail.len(),
-            exts[0].len as usize,
-            "a compact run is its tail"
-        );
-        rec[at..at + 4].copy_from_slice(&compact_header(&exts[0]));
-        rec[at + 4..at + 4 + tail.len()].copy_from_slice(tail);
-        return at + 4;
-    }
-    let mut at = at;
-    for e in exts {
-        rec[at..at + 4].copy_from_slice(&e.block.to_le_bytes());
-        rec[at + 4..at + 8].copy_from_slice(&e.off.to_le_bytes());
-        rec[at + 8..at + 12].copy_from_slice(&e.len.to_le_bytes());
-        rec[at + 12..at + 16].copy_from_slice(&e.last.to_le_bytes());
-        rec[at + 16..at + 20].copy_from_slice(&e.count.to_le_bytes());
-        at += EXT_BYTES;
-    }
-    rec[at..at + tail.len()].copy_from_slice(tail);
-    at
-}
-
 pub fn stream_record_tail_at(
     out: &mut Vec<u8>,
     key: &[u8],
@@ -1424,7 +1068,7 @@ pub fn stream_record_tail_at(
 /// exactly once for each i in key order -- the directory and the hash
 /// slots are filled in that one pass -- so a caller whose keys live in a
 /// table it already keeps reads each entry once and copies nothing for
-/// the trailer. The slots are filled asking ahead (`fill_hash`). Returns
+/// the trailer. `lookahead` is the slot fill's (`fill_hash`). Returns
 /// (header, trailer, section total).
 ///
 /// The layout is one `FlatIndex::parse` accepts because every region is
@@ -1436,8 +1080,9 @@ pub fn stream_trailer<'a>(
     key_at: &dyn Fn(usize) -> &'a [u8],
     each: &mut dyn FnMut(usize) -> (u32, u64),
     generation: u64,
+    lookahead: bool,
 ) -> Option<(Vec<u8>, Vec<u8>, usize)> {
-    stream_trailer_in(Vec::new(), n, recs_len, key_at, each, generation)
+    stream_trailer_in(Vec::new(), n, recs_len, key_at, each, generation, lookahead)
 }
 
 /// The buffer a trailer is composed in: what `stream_trailer_in` asks of
@@ -1459,47 +1104,16 @@ impl TrailerBuf for Vec<u8> {
     }
 }
 
-/// The length of the section `stream_trailer_in` composes for `n` keys
-/// over `recs_len` bytes of records, the keys it samples into the fence
-/// coming to `fence_blob` bytes (`fence_blob_len`): the header, the
-/// records, the fence, the directory and the hash slots with the padding
-/// between them, as the composer lays them out, which holds itself to
-/// this answer. For a caller that has to know a finished segment's length
-/// before it composes the trailer (`SegmentWriter::finished_len_bound`).
-pub fn stream_section_len(n: usize, recs_len: usize, fence_blob: usize) -> Option<usize> {
-    if recs_len > MAX_RECS {
-        return None;
-    }
-    let cap = hash_cap_for(n)?;
-    let mut at = align_up(HEADER + recs_len, 4);
-    let fence_n = n.div_ceil(fence_stride(n));
-    if fence_n > 0 {
-        at = at.checked_add((fence_n + 1) * 4)?.checked_add(fence_blob)?;
-    }
-    at = align_up(align_up(at, 4).checked_add(n.checked_mul(4)?)?, 8);
-    at.checked_add(cap.checked_mul(SLOT)?)
-}
-
-/// The bytes of the keys a section of `n` keys samples into its fence,
-/// every `fence_stride(n)`th from the first, `key_len` answering a key's
-/// length by its rank: what `stream_section_len` is told of them.
-pub fn fence_blob_len(n: usize, key_len: impl Fn(usize) -> usize) -> usize {
-    let stride = fence_stride(n);
-    (0..n.div_ceil(stride)).map(|i| key_len(i * stride)).sum()
-}
-
 /// `stream_trailer` into the caller's buffer `t`, handed over empty and
 /// handed back holding the trailer: the same bytes whatever the buffer.
-///
-/// Generic over the two callbacks, so a finish's pass over its keys is one
-/// loop with the source's reads in it, not a call through a pointer a key.
 pub fn stream_trailer_in<'a, B: TrailerBuf>(
     mut t: B,
     n: usize,
     recs_len: usize,
-    key_at: impl Fn(usize) -> &'a [u8],
-    mut each: impl FnMut(usize) -> (u32, u64),
+    key_at: &dyn Fn(usize) -> &'a [u8],
+    each: &mut dyn FnMut(usize) -> (u32, u64),
     generation: u64,
+    lookahead: bool,
 ) -> Option<(Vec<u8>, B, usize)> {
     debug_assert!(t.is_empty(), "a trailer composed into an empty buffer");
     if recs_len > MAX_RECS {
@@ -1520,7 +1134,6 @@ pub fn stream_trailer_in<'a, B: TrailerBuf>(
     let stride = fence_stride(n);
     let fence_n = n.div_ceil(stride);
     let fence_offs_off = at;
-    let mut fence_blob = 0usize;
     if fence_n > 0 {
         let offs_len = (fence_n + 1) * 4;
         let mut blob: Vec<u8> = Vec::new();
@@ -1533,7 +1146,6 @@ pub fn stream_trailer_in<'a, B: TrailerBuf>(
         t.extend_from_slice(&offs);
         t.extend_from_slice(&blob);
         at += offs_len + blob.len();
-        fence_blob = blob.len();
     }
     // Directory, then the hash slots, 8-aligned: both regions laid out
     // first and filled in one pass, each key's offset into its directory
@@ -1559,20 +1171,11 @@ pub fn stream_trailer_in<'a, B: TrailerBuf>(
                 dir[i * 4..i * 4 + 4].copy_from_slice(&off.to_le_bytes());
                 (h, off)
             },
-            // Asking ahead, as a value the compiler is not shown: told it
-            // is constant, the fill's loop kept one value more in flight
-            // than registers hold beside this function's own, a move out
-            // and back a key, which the switch taken at run time kept out.
-            std::hint::black_box(true),
+            lookahead,
         );
     }
     at += cap * SLOT;
     let total = at;
-    debug_assert_eq!(
-        Some(total),
-        stream_section_len(n, recs_len, fence_blob),
-        "the section is the length `stream_section_len` says"
-    );
 
     let mut h = vec![0u8; HEADER];
     h[0..4].copy_from_slice(&MAGIC.to_ne_bytes());
@@ -2068,10 +1671,6 @@ pub struct FlatIndex {
     /// (`Blob::prefetch_ranks_est`). Taken once here and never divided
     /// for on a scan.
     mean_record_len: usize,
-    /// The bytes past a record's first that a point read asks for ahead
-    /// of its header (`ask_record`): the mean record length less one,
-    /// at most `ASK_RECORD_MAX` less one. Taken once here.
-    ask_span: usize,
     /// Absolute offset of the record region within the section, and how much
     /// of it is reserved. `bump` is where the next in-place update lands.
     recs_off: usize,
@@ -2107,60 +1706,11 @@ pub struct FlatIndex {
 #[inline]
 pub fn key_hash(key: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    // A sixteen-byte key, the suite's, by a loop of a constant count: the
-    // same bytes in the same order, three instructions each where the
-    // loop over a slice's length was five and a dispatch on the length,
-    // 75 instructions of a point read against 52.
-    if let Ok(k) = <&[u8; 16]>::try_from(key) {
-        for &b in k {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x1000_0000_01b3);
-        }
-        return h;
-    }
     for &b in key {
         h ^= b as u64;
         h = h.wrapping_mul(0x1000_0000_01b3);
     }
     h
-}
-
-/// Each value of a fixed run of `records` values (`CompactFixed`), in
-/// order, and how many: what `index::each_value` hands over for the
-/// extent `compact_ext` makes of the same header. `records` divides the
-/// run's length and is not zero, which `compact_fixed_tomb_at` holds.
-#[inline(always)]
-pub(crate) fn each_fixed(run: &[u8], records: usize, f: &mut impl FnMut(&[u8])) -> u64 {
-    if records == 1 {
-        f(run);
-    } else {
-        for v in run.chunks_exact(run.len() / records) {
-            f(v);
-        }
-    }
-    records as u64
-}
-
-/// Whether two keys are the same bytes. Keys of eight to sixteen bytes,
-/// the suite's and most stores', compare as two words each, the first
-/// eight bytes and the last eight, which overlap where the key is short of
-/// sixteen: the library's compare is a call and a dispatch on the length,
-/// twenty instructions of a point read for sixteen bytes.
-#[inline(always)]
-pub(crate) fn key_eq(a: &[u8], b: &[u8]) -> bool {
-    let n = a.len();
-    if n != b.len() {
-        return false;
-    }
-    if !(8..=16).contains(&n) {
-        return a == b;
-    }
-    let w = |k: &[u8], at: usize| {
-        let mut x = [0u8; 8];
-        x.copy_from_slice(&k[at..at + 8]);
-        u64::from_ne_bytes(x)
-    };
-    (w(a, 0) ^ w(b, 0)) | (w(a, n - 8) ^ w(b, n - 8)) == 0
 }
 
 /// True if `sec` looks like this format rather than the varint one.
@@ -2176,25 +1726,6 @@ impl FlatIndex {
     /// removed. Per-record bounds are checked at the point of use instead, so
     /// a damaged record costs that one lookup rather than the open.
     pub fn parse(sec: &[u8]) -> Option<FlatIndex> {
-        FlatIndex::parse_in(sec)
-    }
-
-    /// `parse` over a section however its reader holds it: the header's
-    /// words, the section's length, and the one word of the fence's
-    /// offsets that says how long its keys are.
-    pub fn parse_in<'a, S: Sect<'a>>(sec: S) -> Option<FlatIndex> {
-        let len = sec.size();
-        let head = sec.range(0, HEADER.min(len))?;
-        FlatIndex::parse_head(head, len, |at| sec.u32_at(at))
-    }
-
-    /// `sec` is the section's header, `len` the section's length, and
-    /// `word` a little-endian word of the section by its offset.
-    fn parse_head(
-        sec: &[u8],
-        len: usize,
-        word: impl Fn(usize) -> Option<u32>,
-    ) -> Option<FlatIndex> {
         if !is_flat(sec) {
             return None;
         }
@@ -2204,18 +1735,18 @@ impl FlatIndex {
         let prev_off = rd_u64(sec, 32)?;
         let prev_stored = rd_u64(sec, 40)?;
         let prev_unc = rd_u64(sec, 48)?;
-        let nkeys = rd_usize(sec, 56)?;
-        let hash_cap = rd_usize(sec, 64)?;
-        let hash_off = rd_usize(sec, 72)?;
-        let dir_off = rd_usize(sec, 80)?;
-        let recs_off = rd_usize(sec, 88)?;
-        let recs_len = rd_usize(sec, 96)?;
-        let recs_cap = rd_usize(sec, 104)?.max(recs_len);
-        let bump = rd_usize(sec, 112)?.max(recs_len).min(recs_cap);
-        let fence_offs_off = rd_usize(sec, 120)?;
-        let fence_n = rd_usize(sec, 128)?;
-        let fence_stride = rd_usize(sec, 136)?;
-        let dir_cap = rd_usize(sec, 144)?;
+        let nkeys = rd_u64(sec, 56)? as usize;
+        let hash_cap = rd_u64(sec, 64)? as usize;
+        let hash_off = rd_u64(sec, 72)? as usize;
+        let dir_off = rd_u64(sec, 80)? as usize;
+        let recs_off = rd_u64(sec, 88)? as usize;
+        let recs_len = rd_u64(sec, 96)? as usize;
+        let recs_cap = rd_u64(sec, 104)?.max(recs_len as u64) as usize;
+        let bump = rd_u64(sec, 112)?.clamp(recs_len as u64, recs_cap as u64) as usize;
+        let fence_offs_off = rd_u64(sec, 120)? as usize;
+        let fence_n = rd_u64(sec, 128)? as usize;
+        let fence_stride = rd_u64(sec, 136)? as usize;
+        let dir_cap = rd_u64(sec, 144)? as usize;
         let dir_state = rd_u64(sec, 152)?;
 
         if hash_cap == 0 || !hash_cap.is_power_of_two() {
@@ -2245,7 +1776,7 @@ impl FlatIndex {
         let dir_region_end = if dir_cap == 0 {
             dir_off.checked_add(nkeys.checked_mul(4)?)?
         } else {
-            rd_usize(sec, 80)?.checked_add(dir_cap.checked_mul(8)?)?
+            rd_u64(sec, 80)? as usize + dir_cap.checked_mul(8)?
         };
         let dir_end = dir_region_end;
         let recs_end = recs_off.checked_add(recs_cap)?;
@@ -2260,7 +1791,7 @@ impl FlatIndex {
             (recs_off, recs_end),
         ];
         for (a, b) in regions {
-            if a < HEADER || b > len || a > b {
+            if a < HEADER || b > sec.len() || a > b {
                 return None;
             }
         }
@@ -2288,14 +1819,15 @@ impl FlatIndex {
                 return None;
             }
             let offs_end = fence_offs_off.checked_add(fence_n.checked_add(1)?.checked_mul(4)?)?;
-            if fence_offs_off < HEADER || offs_end > len {
+            if fence_offs_off < HEADER || offs_end > sec.len() {
                 return None;
             }
+            let offs = sec.get(fence_offs_off..offs_end)?;
             // The last offset is the blob length, and the blob sits directly
             // after the offsets.
-            let blob_len = word(fence_offs_off.checked_add(fence_n * 4)?)? as usize;
+            let blob_len = rd_u32(offs, fence_n * 4)? as usize;
             let blob_end = offs_end.checked_add(blob_len)?;
-            if blob_end > len {
+            if blob_end > sec.len() {
                 return None;
             }
             // The fence region may not overlap the others either.
@@ -2323,7 +1855,7 @@ impl FlatIndex {
         // verifies. Here: the row starts inside the section, past the header.
         let (crc_off, piece_shift) = match checksum_words(sec).ok()? {
             Some((off, shift)) => {
-                if off < HEADER || off > len {
+                if off < HEADER || off > sec.len() {
                     return None;
                 }
                 (off, shift)
@@ -2334,13 +1866,12 @@ impl FlatIndex {
             hash: (hash_off, hash_end),
             dir: (dir_off, dir_end),
             dir_cap,
-            dir_base: rd_usize(sec, 80)?,
+            dir_base: rd_u64(sec, 80)? as usize,
             recs: (recs_off, recs_end),
             hash_cap,
             mask: hash_cap - 1,
             nkeys,
             mean_record_len: (recs_len / nkeys.max(1)).max(1),
-            ask_span: (recs_len / nkeys.max(1)).clamp(1, ASK_RECORD_MAX) - 1,
             recs_off,
             recs_cap,
             bump,
@@ -2365,18 +1896,14 @@ impl FlatIndex {
 
     /// The key and extents of the record at `off` within the record region.
     #[inline]
-    fn record<'a, S: Sect<'a>>(&self, sec: S, off: usize) -> Option<(&'a [u8], Exts<'a>)> {
+    fn record<'a>(&self, sec: &'a [u8], off: usize) -> Option<(&'a [u8], Exts<'a>)> {
         self.record_full(sec, off).map(|(k, e, _)| (k, e))
     }
 
     /// `record`, plus the record's tail: the bytes of its inline runs, sized
     /// from the extents that name `Ext::INLINE`. Empty for a record without
     /// one, which is every record `Store` writes.
-    fn record_full<'a, S: Sect<'a>>(
-        &self,
-        sec: S,
-        off: usize,
-    ) -> Option<(&'a [u8], Exts<'a>, &'a [u8])> {
+    fn record_full<'a>(&self, sec: &'a [u8], off: usize) -> Option<(&'a [u8], Exts<'a>, &'a [u8])> {
         // Records are laid out 4-aligned within the section and the section is
         // written at an 8-aligned file offset, so the extent borrow inside
         // `parse_record` is aligned by construction. It checks anyway, and the
@@ -2384,14 +1911,14 @@ impl FlatIndex {
         // aligned the section, records were aligned relative to the section
         // and not absolutely, and this is what turned undefined behaviour
         // into a miss.
-        let recs = sec.part(self.recs.0, self.recs.1)?;
-        recs.record(off).map(|(k, e, t, _)| (k, e, t))
+        let recs = sec.get(self.recs.0..self.recs.1)?;
+        parse_record(recs, off).map(|(k, e, t, _)| (k, e, t))
     }
 
     /// Extents for `key`, borrowed from the mapping. No allocation, no decode.
-    pub fn lookup<'a, S: Sect<'a>>(
+    pub fn lookup<'a>(
         &self,
-        sec: S,
+        sec: &'a [u8],
         key: &[u8],
         hash_of: fn(&[u8]) -> u64,
     ) -> Option<Exts<'a>> {
@@ -2406,23 +1933,14 @@ impl FlatIndex {
     /// returned the rebuilt extent read the C mix at about 0.85x of the
     /// shape before compact records (`docs/engine.md`).
     #[inline]
-    pub fn with_lookup<'a, R, S: Sect<'a>>(
+    pub fn with_lookup<'a, R>(
         &self,
-        sec: S,
+        sec: &'a [u8],
         key: &[u8],
         hash_of: fn(&[u8]) -> u64,
         f: impl FnOnce(&[Ext], &'a [u8]) -> R,
     ) -> Option<R> {
         self.with_lookup_hashed(sec, key, hash_of(key), f)
-    }
-
-    /// The address of the hash region's first slot in `sec`, the section
-    /// this index was parsed from, and the mask a hash takes a slot by:
-    /// what `slot_pos` computes from at every ask, taken once by a
-    /// segment for its reads' asks (`Seg::prefetch_slot`). `None` for an
-    /// index whose hash region is not inside the section.
-    pub fn slot_table(&self, sec: &[u8]) -> Option<(usize, usize)> {
-        (self.hash.1 <= sec.len()).then(|| (sec.as_ptr() as usize + self.hash.0, self.mask))
     }
 
     /// Where in the section the first slot a lookup of hash `h` reads
@@ -2434,61 +1952,28 @@ impl FlatIndex {
         (self.hash.1 <= sec_len && at + SLOT <= self.hash.1).then_some(at)
     }
 
-    /// A hint to fetch the lines of the record at `off` in `recs` past
-    /// the line it starts on, out to the region's mean record length and
-    /// at most `ASK_RECORD_MAX` bytes; nothing is read, and an address the
-    /// hint names stays inside `recs`. A record shorter than the mean asks
-    /// for a line of the next record at most, and one longer is read past
-    /// the hint as before.
-    #[inline(always)]
-    pub(crate) fn ask_record(&self, recs: &[u8], off: usize) {
-        #[cfg(debug_assertions)]
-        RECORDS_ASKED.with(|c| c.set(c.get() + 1));
-        #[cfg(target_arch = "x86_64")]
-        {
-            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
-            // A slot names an offset under 2^56, so neither sum wraps; an
-            // empty region's `last` does, and a slot into one fails the
-            // record's read after the hint.
-            let end = (off + self.ask_span).min(recs.len().wrapping_sub(1));
-            let p = recs.as_ptr();
-            let mut a = off + 64;
-            // SAFETY: a prefetch is a hint that faults on no address; the
-            // ones named are inside `recs` wherever it holds the record.
-            unsafe {
-                while a < end {
-                    _mm_prefetch(p.wrapping_add(a) as *const i8, _MM_HINT_T0);
-                    a += 64;
-                }
-                _mm_prefetch(p.wrapping_add(end) as *const i8, _MM_HINT_T0);
-            }
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = (recs, off, self.ask_span);
-    }
-
     /// `with_lookup` for a key whose hash the caller has already taken, as
     /// a point read over several sources takes it once for all of them.
     #[inline]
-    pub fn with_lookup_hashed<'a, R, S: Sect<'a>>(
+    pub fn with_lookup_hashed<'a, R>(
         &self,
-        sec: S,
+        sec: &'a [u8],
         key: &[u8],
         h: u64,
         f: impl FnOnce(&[Ext], &'a [u8]) -> R,
     ) -> Option<R> {
-        let hash = sec.part(self.hash.0, self.hash.1)?;
-        let recs = sec.part(self.recs.0, self.recs.1)?;
+        let hash = sec.get(self.hash.0..self.hash.1)?;
+        let recs = sec.get(self.recs.0..self.recs.1)?;
         let tag = ((h >> 56) | 1) & 0xff;
         let mut s = (h as usize) & self.mask;
         for _ in 0..self.hash_cap {
-            let packed = hash.u64_at(s * SLOT)?;
+            let packed = rd_u64(hash, s * SLOT)?;
             if packed == 0 {
                 return None;
             }
             if packed >> 56 == tag {
                 let off = (packed & 0x00ff_ffff_ffff_ffff) as usize;
-                if let Some((k, exts, tail, _)) = recs.record(off) {
+                if let Some((k, exts, tail, _)) = parse_record(recs, off) {
                     if k == key {
                         return Some(match exts {
                             Exts::One(e) => f(std::slice::from_ref(&e), tail),
@@ -2502,79 +1987,10 @@ impl FlatIndex {
         None
     }
 
-    /// A key's record where it is the common one, the compact record with
-    /// a fixed run (`compact_fixed_tomb_at`): its run where it lies, the
-    /// count of values in it and its tombstone flag. `Some(None)` for a
-    /// key the index does not hold. `None` where a record the probe has to
-    /// judge is any other shape, which `with_lookup_hashed` reads.
-    ///
-    /// The same record `with_lookup_hashed` finds, without the extent it
-    /// rebuilds from the record's header for `Blob::read_exts` to walk the
-    /// run by: that path was 354 of a point read's 959 instructions over a
-    /// store just loaded, by callgrind at a hundred thousand keys
-    /// (`bench/examples/point_ops.rs`), for one slot, one key compare and
-    /// one slice.
-    ///
-    /// The record's lines past its first are asked for the moment its slot
-    /// names it, out to the region's mean record length (`ask_record`):
-    /// the value's place is the header's arithmetic, so without the ask the
-    /// value's lines are a third miss behind the slot's and the header's,
-    /// and the clean read pass read a fifth to a third faster with it.
-    #[inline(always)]
-    pub(crate) fn find_fixed_hashed<'a>(
+    /// `lookup`, with the record's tail of inline runs.
+    pub fn lookup_full<'a>(
         &self,
         sec: &'a [u8],
-        key: &[u8],
-        h: u64,
-    ) -> Option<Option<CompactFixed<'a>>> {
-        let hash = sec.get(self.hash.0..self.hash.1)?;
-        let recs = sec.get(self.recs.0..self.recs.1)?;
-        let tag = ((h >> 56) | 1) & 0xff;
-        let mut s = (h as usize) & self.mask;
-        for _ in 0..self.hash_cap {
-            let packed = rd_u64(hash, s * SLOT)?;
-            if packed == 0 {
-                return Some(None);
-            }
-            if packed >> 56 == tag {
-                let off = (packed & 0x00ff_ffff_ffff_ffff) as usize;
-                self.ask_record(recs, off);
-                let c = compact_fixed_tomb_at(recs, off)?;
-                if key_eq(c.key, key) {
-                    return Some(Some(c));
-                }
-            }
-            s = (s + 1) & self.mask;
-        }
-        Some(None)
-    }
-
-    /// A point read's values where the key's record is the common one
-    /// (`find_fixed_hashed`): each value handed to `f` from the record
-    /// where it lies, and the count; `Some(0)` for a key the index does
-    /// not hold, and `None`, with nothing handed to `f`, for a record of
-    /// any other shape. The same values as `with_lookup_hashed` and
-    /// `Blob::read_exts` hand over for such a record. A run's tombstone
-    /// flag is read past, as `Blob::read_exts` reads past it: which
-    /// sources' values are live is the caller's to say.
-    #[inline]
-    pub fn read_fixed_hashed(
-        &self,
-        sec: &[u8],
-        key: &[u8],
-        h: u64,
-        f: &mut impl FnMut(&[u8]),
-    ) -> Option<u64> {
-        Some(match self.find_fixed_hashed(sec, key, h)? {
-            Some(c) => each_fixed(c.run, c.records, f),
-            None => 0,
-        })
-    }
-
-    /// `lookup`, with the record's tail of inline runs.
-    pub fn lookup_full<'a, S: Sect<'a>>(
-        &self,
-        sec: S,
         key: &[u8],
         hash_of: fn(&[u8]) -> u64,
     ) -> Option<(Exts<'a>, &'a [u8])> {
@@ -2582,20 +1998,20 @@ impl FlatIndex {
     }
 
     /// `lookup_full` for a key whose hash the caller has already taken.
-    pub fn lookup_full_hashed<'a, S: Sect<'a>>(
+    pub fn lookup_full_hashed<'a>(
         &self,
-        sec: S,
+        sec: &'a [u8],
         key: &[u8],
         h: u64,
     ) -> Option<(Exts<'a>, &'a [u8])> {
-        let hash = sec.part(self.hash.0, self.hash.1)?;
+        let hash = sec.get(self.hash.0..self.hash.1)?;
         let tag = ((h >> 56) | 1) & 0xff;
         let mut s = (h as usize) & self.mask;
         // Bounded by the table size: a full table would otherwise spin here,
         // and the table is only ever half full, but the bound comes out of a
         // file so it is enforced rather than trusted.
         for _ in 0..self.hash_cap {
-            let packed = hash.u64_at(s * SLOT)?;
+            let packed = rd_u64(hash, s * SLOT)?;
             if packed == 0 {
                 return None;
             }
@@ -2638,7 +2054,7 @@ impl FlatIndex {
     pub const DIR_STATE_AT: usize = 152;
 
     /// The record at `rank` in key order.
-    pub fn at<'a, S: Sect<'a>>(&self, sec: S, rank: usize) -> Option<(&'a [u8], Exts<'a>)> {
+    pub fn at<'a>(&self, sec: &'a [u8], rank: usize) -> Option<(&'a [u8], Exts<'a>)> {
         self.at_full(sec, rank).map(|(k, e, _)| (k, e))
     }
 
@@ -2649,19 +2065,19 @@ impl FlatIndex {
     /// over one level-0 piece at 0.88x of the same scans over full
     /// records, with the instructions level.
     #[inline]
-    pub fn with_record_at<'a, R, S: Sect<'a>>(
+    pub fn with_record_at<'a, R>(
         &self,
-        sec: S,
+        sec: &'a [u8],
         rank: usize,
         f: impl FnOnce(&[Ext], &'a [u8]) -> R,
     ) -> Option<R> {
         if rank >= self.nkeys {
             return None;
         }
-        let recs = sec.part(self.recs.0, self.recs.1)?;
-        let dir = sec.part(self.dir.0, self.dir.1)?;
-        let off = dir.u32_at(rank * 4)? as usize;
-        let (_, exts, tail, _) = recs.record(off)?;
+        let recs = sec.get(self.recs.0..self.recs.1)?;
+        let dir = sec.get(self.dir.0..self.dir.1)?;
+        let off = rd_u32(dir, rank * 4)? as usize;
+        let (_, exts, tail, _) = parse_record(recs, off)?;
         Some(match exts {
             Exts::One(e) => f(std::slice::from_ref(&e), tail),
             Exts::Borrowed(exts) => f(exts, tail),
@@ -2670,20 +2086,20 @@ impl FlatIndex {
 
     /// The key at `rank` alone; see `record_key`.
     #[inline]
-    pub fn key_at<'a, S: Sect<'a>>(&self, sec: S, rank: usize) -> Option<&'a [u8]> {
+    pub fn key_at<'a>(&self, sec: &'a [u8], rank: usize) -> Option<&'a [u8]> {
         if rank >= self.nkeys {
             return None;
         }
-        let recs = sec.part(self.recs.0, self.recs.1)?;
-        let dir = sec.part(self.dir.0, self.dir.1)?;
-        let off = dir.u32_at(rank * 4)? as usize;
-        recs.key(off)
+        let recs = sec.get(self.recs.0..self.recs.1)?;
+        let dir = sec.get(self.dir.0..self.dir.1)?;
+        let off = rd_u32(dir, rank * 4)? as usize;
+        record_key(recs, off)
     }
 
     /// `at`, with the record's tail of inline runs.
-    pub fn at_full<'a, S: Sect<'a>>(
+    pub fn at_full<'a>(
         &self,
-        sec: S,
+        sec: &'a [u8],
         rank: usize,
     ) -> Option<(&'a [u8], Exts<'a>, &'a [u8])> {
         let (recs, dir) = self.regions(sec)?;
@@ -2698,10 +2114,10 @@ impl FlatIndex {
     /// 1.6ns a mapped stride walk of the same bytes takes, and the record
     /// read is not most of it. A caller walking a range slices here once and
     /// calls `at_full_in`; a caller resolving one rank keeps `at_full`.
-    pub fn regions<'a, S: Sect<'a>>(&self, sec: S) -> Option<(S, S)> {
+    pub fn regions<'a>(&self, sec: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
         Some((
-            sec.part(self.recs.0, self.recs.1)?,
-            sec.part(self.dir.0, self.dir.1)?,
+            sec.get(self.recs.0..self.recs.1)?,
+            sec.get(self.dir.0..self.dir.1)?,
         ))
     }
 
@@ -2710,11 +2126,6 @@ impl FlatIndex {
     /// (`db::Seg::foot`).
     pub fn hash_bytes(&self) -> usize {
         self.hash.1.saturating_sub(self.hash.0)
-    }
-
-    /// The record region's bytes, the second of the two.
-    pub fn record_bytes(&self) -> usize {
-        self.recs.1.saturating_sub(self.recs.0)
     }
 
     /// Where the hash region and the record region lie in the section, as
@@ -2730,20 +2141,15 @@ impl FlatIndex {
     /// between them streams. Records ascend with rank in a segment; where
     /// a store's index has republished one into the slack the span is
     /// clipped to the first, since this is a hint and not a read.
-    pub fn record_span<'a, S: Sect<'a>>(
-        &self,
-        dir: S,
-        rank: usize,
-        n: usize,
-    ) -> Option<(usize, usize)> {
+    pub fn record_span(&self, dir: &[u8], rank: usize, n: usize) -> Option<(usize, usize)> {
         if rank >= self.nkeys {
             return None;
         }
         // A caller's span can be a scan's whole limit, `usize::MAX`
         // included: the sum saturates rather than wraps.
         let last = rank.saturating_add(n).min(self.nkeys - 1);
-        let a = dir.u32_at(rank * 4)? as usize;
-        let b = dir.u32_at(last * 4)? as usize;
+        let a = rd_u32(dir, rank * 4)? as usize;
+        let b = rd_u32(dir, last * 4)? as usize;
         Some((a, b.max(a)))
     }
 
@@ -2766,11 +2172,11 @@ impl FlatIndex {
     /// Where the record at `rank` lies by the directory: the one word, for
     /// a hint that estimates the span past it rather than reading a second
     /// word for it. `None` past the last rank or off the directory.
-    pub fn record_off<'a, S: Sect<'a>>(&self, dir: S, rank: usize) -> Option<usize> {
+    pub fn record_off(&self, dir: &[u8], rank: usize) -> Option<usize> {
         if rank >= self.nkeys {
             return None;
         }
-        Some(dir.u32_at(rank * 4)? as usize)
+        Some(rd_u32(dir, rank * 4)? as usize)
     }
 
     /// The record region's bytes over its keys, at least one.
@@ -2784,17 +2190,17 @@ impl FlatIndex {
     /// into the section's slack, so a cursor that advanced by record length
     /// would read the wrong bytes there.
     #[inline]
-    pub fn at_full_in<'a, S: Sect<'a>>(
+    pub fn at_full_in<'a>(
         &self,
-        recs: S,
-        dir: S,
+        recs: &'a [u8],
+        dir: &'a [u8],
         rank: usize,
     ) -> Option<(&'a [u8], Exts<'a>, &'a [u8])> {
         if rank >= self.nkeys {
             return None;
         }
-        let off = dir.u32_at(rank * 4)? as usize;
-        recs.record(off).map(|(k, e, t, _)| (k, e, t))
+        let off = rd_u32(dir, rank * 4)? as usize;
+        parse_record(recs, off).map(|(k, e, t, _)| (k, e, t))
     }
 
     /// Where a key that is *not* present would claim a hash slot.
@@ -2834,7 +2240,7 @@ impl FlatIndex {
     }
 
     /// The rank a key sits at, or would be inserted at to keep the order.
-    pub fn rank_for<'a, S: Sect<'a>>(&self, sec: S, key: &[u8]) -> usize {
+    pub fn rank_for(&self, sec: &[u8], key: &[u8]) -> usize {
         self.seek_with(sec, key, true).min(self.nkeys)
     }
 
@@ -2995,18 +2401,18 @@ impl FlatIndex {
 
     /// Position of the first key at or after `key`.
     /// The fence key at entry `i`, borrowed from the blob.
-    fn fence_key<'a, S: Sect<'a>>(&self, sec: S, i: usize) -> Option<&'a [u8]> {
+    fn fence_key<'a>(&self, sec: &'a [u8], i: usize) -> Option<&'a [u8]> {
         if i >= self.fence_n {
             return None;
         }
-        let offs = sec.part(self.fence_offs.0, self.fence_offs.1)?;
-        let a = offs.u32_at(i * 4)? as usize;
-        let b = offs.u32_at((i + 1) * 4)? as usize;
+        let offs = sec.get(self.fence_offs.0..self.fence_offs.1)?;
+        let a = rd_u32(offs, i * 4)? as usize;
+        let b = rd_u32(offs, (i + 1) * 4)? as usize;
         if a > b {
             return None;
         }
-        let blob = sec.part(self.fence_blob.0, self.fence_blob.1)?;
-        blob.range(a, b)
+        let blob = sec.get(self.fence_blob.0..self.fence_blob.1)?;
+        blob.get(a..b)
     }
 
     /// The rank range a key can lie in, according to the fence.
@@ -3015,7 +2421,7 @@ impl FlatIndex {
     /// greater than the target bounds the answer to one stride. The narrowing
     /// is a binary search over a few hundred kilobytes of contiguous keys
     /// rather than over tens of megabytes of scattered records.
-    fn fence_window<'a, S: Sect<'a>>(&self, sec: S, key: &[u8]) -> (usize, usize) {
+    fn fence_window(&self, sec: &[u8], key: &[u8]) -> (usize, usize) {
         if self.fence_n == 0 || self.fence_stride == 0 {
             return (0, self.nkeys);
         }
@@ -3038,7 +2444,7 @@ impl FlatIndex {
     }
 
     /// `fence` selects the arm, so both can be run over one file.
-    pub fn seek_with<'a, S: Sect<'a>>(&self, sec: S, key: &[u8], fence: bool) -> usize {
+    pub fn seek_with(&self, sec: &[u8], key: &[u8], fence: bool) -> usize {
         if fence && self.fence_n > 0 {
             let (lo, hi) = self.fence_window(sec, key);
             let r = self.search(sec, key, lo, hi);
@@ -3057,7 +2463,7 @@ impl FlatIndex {
     }
 
     /// Is `r` the first rank whose key is not less than `key`?
-    fn brackets<'a, S: Sect<'a>>(&self, sec: S, key: &[u8], r: usize) -> bool {
+    fn brackets(&self, sec: &[u8], key: &[u8], r: usize) -> bool {
         if r > self.nkeys {
             return false;
         }
@@ -3077,28 +2483,10 @@ impl FlatIndex {
         true
     }
 
-    fn search<'a, S: Sect<'a>>(&self, sec: S, key: &[u8], mut lo: usize, mut hi: usize) -> usize {
-        // The two regions once, before the loop, and `key_at`'s body over
-        // them in it: resolved at every probe, the section's base was one
-        // more value the loop kept across each compare's call. A region
-        // that will not resolve is a key that will not read at every
-        // probe, which narrows `hi` to `lo`: the answer is `lo`. (The
-        // parse holds every region inside the section, so this is the
-        // answer `key_at`'s loop gave on a path nothing reaches.)
-        let (Some(recs), Some(dir)) = (
-            sec.part(self.recs.0, self.recs.1),
-            sec.part(self.dir.0, self.dir.1),
-        ) else {
-            return lo;
-        };
+    fn search(&self, sec: &[u8], key: &[u8], mut lo: usize, mut hi: usize) -> usize {
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let at = if mid < self.nkeys {
-                dir.u32_at(mid * 4).and_then(|off| recs.key(off as usize))
-            } else {
-                None
-            };
-            match at.map(|k| k.cmp(key)) {
+            match self.key_at(sec, mid).map(|k| k.cmp(key)) {
                 Some(std::cmp::Ordering::Less) => lo = mid + 1,
                 // A record that will not decode sorts as "not less", which
                 // keeps the search terminating on damaged input.
@@ -3110,183 +2498,40 @@ impl FlatIndex {
 }
 
 #[cfg(test)]
-mod verify_tests {
-    use super::*;
-
-    /// The row's pieces verified four at a time name the first piece that
-    /// differs, wherever it falls among the four, through a section held
-    /// whole and through one asked for by the piece; a section whose first
-    /// piece is short of the object's page, as one written at an offset
-    /// is, and whose count of pieces is no multiple of four, verifies whole.
-    #[test]
-    fn a_damaged_piece_is_named_wherever_it_falls_among_the_four() {
-        let base = 1234u64;
-        let piece = 1usize << PIECE_SHIFT;
-        let len = piece * 10 + 777;
-        let mut body: Vec<u8> = (0..len as u32)
-            .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
-            .collect();
-        set_checksum_words(&mut body, len);
-        let row = checksum_row(&body, PIECE_SHIFT, base);
-        let mut sec = body.clone();
-        sec.extend_from_slice(&row);
-        let n = row.len() / 4;
-        assert_eq!(n, 11, "eleven pieces, the first short of a page");
-        assert_eq!(verify_pieces(&sec, len, PIECE_SHIFT, base), Ok(()));
-        assert_eq!(verify_pieces_in(&sec[..], len, PIECE_SHIFT, base), Ok(()));
-        let starts: Vec<(usize, usize)> = pieces(len, PIECE_SHIFT, base).collect();
-        for (k, &(a, b)) in starts.iter().enumerate() {
-            // Past the header words, which name the row.
-            let at = if k == 0 { b - 1 } else { (a + b) / 2 };
-            let mut bad = sec.clone();
-            bad[at] ^= 0x10;
-            assert_eq!(
-                verify_pieces(&bad, len, PIECE_SHIFT, base),
-                Err(k),
-                "piece {k}"
-            );
-            assert_eq!(
-                verify_pieces_in(&bad[..], len, PIECE_SHIFT, base),
-                Err(k),
-                "piece {k}, by the piece"
-            );
-            // Two pieces damaged: the first is named.
-            if k + 2 < n {
-                let (c, d) = starts[k + 2];
-                bad[(c + d) / 2] ^= 0x01;
-                assert_eq!(
-                    verify_pieces(&bad, len, PIECE_SHIFT, base),
-                    Err(k),
-                    "pieces {k} and {}",
-                    k + 2
-                );
-            }
-        }
-    }
-}
-
-#[cfg(test)]
 mod fill_tests {
     use super::*;
 
     /// The lookahead fill places every key where the plain fill does, so
-    /// the slots are the same bytes either way, and each key is asked for
-    /// once, in order, by both: the streamed finish fills asking ahead and
-    /// `encode` plainly.
+    /// the section is the same bytes either way, and each key is asked
+    /// for once, in order, by both.
     #[test]
     fn the_lookahead_fill_writes_the_plain_fills_bytes() {
         for n in [0usize, 1, 7, 16, 17, 33, 5000] {
             let keys: Vec<Vec<u8>> = (0..n).map(|i| format!("key-{i:08}").into_bytes()).collect();
-            let cap = hash_cap_for(n).expect("a table within the limits");
             let mut outs = Vec::new();
             for lookahead in [false, true] {
                 let mut asked = Vec::new();
-                let mut t = vec![0u8; cap * SLOT];
-                fill_hash(
-                    &mut t,
-                    cap - 1,
+                let r = stream_trailer(
                     n,
-                    |i| {
+                    n * 20,
+                    &|i| &keys[i][..],
+                    &mut |i| {
                         asked.push(i);
-                        (key_hash(&keys[i]), (i * 20) as u32)
+                        ((i * 20) as u32, key_hash(&keys[i]))
                     },
+                    7,
                     lookahead,
-                );
+                )
+                .expect("a section within the limits");
                 assert_eq!(
                     asked,
                     (0..n).collect::<Vec<_>>(),
                     "{n} keys, each asked once in order"
                 );
-                outs.push(t);
+                outs.push(r);
             }
             assert_eq!(outs[0], outs[1], "{n} keys");
         }
-    }
-
-    /// `stream_section_len` is the length of the section the composer
-    /// lays out, told only the key count, the records' bytes and the
-    /// fence keys' bytes: at the counts where the fence stride, the
-    /// hash's capacity and the padding change, with keys of every
-    /// length from none to forty bytes and records that leave every
-    /// alignment.
-    #[test]
-    fn the_sections_length_is_the_composers() {
-        for n in [
-            0usize, 1, 2, 3, 15, 16, 17, 47, 48, 49, 255, 256, 257, 4097, 20_000,
-        ] {
-            for (spread, recs_pad) in [(1usize, 0usize), (41, 1), (13, 3), (7, 6)] {
-                let keys: Vec<Vec<u8>> = (0..n)
-                    .map(|i| (0..(i * 7 + n) % spread).map(|b| b as u8).collect())
-                    .collect();
-                let recs_len = n * 20 + recs_pad;
-                let (_, trailer, total) = stream_trailer(
-                    n,
-                    recs_len,
-                    &|i| &keys[i][..],
-                    &mut |i| ((i * 20) as u32, key_hash(&keys[i])),
-                    1,
-                )
-                .expect("a section within the limits");
-                let fence = fence_blob_len(n, |i| keys[i].len());
-                assert_eq!(
-                    stream_section_len(n, recs_len, fence),
-                    Some(total),
-                    "{n} keys over {recs_len} bytes of records, fence keys of {fence} bytes"
-                );
-                assert_eq!(total, HEADER + recs_len + trailer.len(), "{n} keys");
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod record_tests {
-    use super::*;
-
-    /// The lean encoder writes `record_into`'s bytes over a slice of any
-    /// prior contents -- every key length either side of the four-byte
-    /// pad, every tail length either side of it, compact and full, no
-    /// extent, one and several -- and reports the same tail offset.
-    #[test]
-    fn the_lean_record_is_record_intos_bytes() {
-        let ext = |len: u32, block: u32, count: u32| Ext {
-            block,
-            off: 0,
-            len,
-            last: 0,
-            count,
-        };
-        let mut cases = 0;
-        for klen in [0usize, 1, 2, 3, 4, 5, 7, 8, 12, 15, 16, 17, 20, 31, 64] {
-            let key: Vec<u8> = (0..klen).map(|i| 0x41 + i as u8).collect();
-            for tlen in [0usize, 1, 2, 3, 4, 5, 99, 100, 101, 102, 103, 4096] {
-                let tail: Vec<u8> = (0..tlen).map(|i| (i * 7 + 3) as u8).collect();
-                let one = [ext(tlen as u32, Ext::INLINE, 1 | Ext::FIXED)];
-                let two = [ext(tlen as u32, Ext::INLINE, 1), ext(9, 4, 2)];
-                let exts: [&[Ext]; 3] = [&[], &one, &two];
-                for e in exts {
-                    for compact in [false, true] {
-                        let Some(len) = record_len_for(klen, e, tlen, compact) else {
-                            continue;
-                        };
-                        for junk in [0x00u8, 0xa5, 0xff] {
-                            let mut a = vec![junk; len];
-                            let mut b = vec![junk ^ 0x5a; len];
-                            let ta = record_into(&mut a, &key, e, &tail, compact);
-                            let tb = record_into_lean(&mut b, &key, e, &tail, compact);
-                            assert_eq!(
-                                (ta, &a),
-                                (tb, &b),
-                                "key {klen}, tail {tlen}, {} extents, compact {compact}",
-                                e.len()
-                            );
-                            cases += 1;
-                        }
-                    }
-                }
-            }
-        }
-        assert!(cases > 1000, "{cases} cases");
     }
 }
 
@@ -3529,7 +2774,7 @@ mod tests {
         assert_eq!(ix.len(), all.len());
         assert_eq!(ix.generation, 7);
         for (k, e) in &all {
-            let got = ix.lookup(&sec[..], k, h).expect("present");
+            let got = ix.lookup(&sec, k, h).expect("present");
             assert_eq!(got, e.as_slice(), "extents differ for {k:?}");
         }
     }
@@ -3541,7 +2786,7 @@ mod tests {
         let ix = FlatIndex::parse(&sec).unwrap();
         for i in 0..2000 {
             let k = format!("absent{i:012}").into_bytes();
-            assert!(ix.lookup(&sec[..], &k, h).is_none());
+            assert!(ix.lookup(&sec, &k, h).is_none());
         }
     }
 
@@ -3556,7 +2801,7 @@ mod tests {
         let all = corpus(1000);
         let sec = padded(encode(&refs(&all), 1, None, h, 0, false).unwrap());
         let ix = FlatIndex::parse(&sec).unwrap();
-        let (recs, dir) = ix.regions(&sec[..]).unwrap();
+        let (recs, dir) = ix.regions(&sec).unwrap();
         let nkeys = ix.len();
         assert_eq!(nkeys, all.len());
         for r in [0usize, nkeys / 2, nkeys - 1] {
@@ -3589,16 +2834,16 @@ mod tests {
         let sec = padded(encode(&refs(&all), 1, None, h, 0, false).unwrap());
         let ix = FlatIndex::parse(&sec).unwrap();
         for (i, (k, e)) in all.iter().enumerate() {
-            let (gk, ge) = ix.at(&sec[..], i).expect("rank present");
+            let (gk, ge) = ix.at(&sec, i).expect("rank present");
             assert_eq!(gk, k.as_slice());
             assert_eq!(ge, e.as_slice());
-            assert_eq!(ix.key_at(&sec[..], i), Some(k.as_slice()));
-            let lent = ix.with_record_at(&sec[..], i, |exts, _| exts.to_vec());
+            assert_eq!(ix.key_at(&sec, i), Some(k.as_slice()));
+            let lent = ix.with_record_at(&sec, i, |exts, _| exts.to_vec());
             assert_eq!(lent.as_deref(), Some(e.as_slice()));
         }
-        assert!(ix.at(&sec[..], all.len()).is_none());
-        assert!(ix.key_at(&sec[..], all.len()).is_none());
-        assert!(ix.with_record_at(&sec[..], all.len(), |_, _| ()).is_none());
+        assert!(ix.at(&sec, all.len()).is_none());
+        assert!(ix.key_at(&sec, all.len()).is_none());
+        assert!(ix.with_record_at(&sec, all.len(), |_, _| ()).is_none());
     }
 
     /// The fence is an optimisation, so the only thing that makes it safe is
@@ -3624,8 +2869,8 @@ mod tests {
             probes.push(vec![0xff; 32]);
             for p in &probes {
                 assert_eq!(
-                    ix.seek_with(&sec[..], p, true),
-                    ix.seek_with(&sec[..], p, false),
+                    ix.seek_with(&sec, p, true),
+                    ix.seek_with(&sec, p, false),
                     "n={n} disagreed on {p:?}"
                 );
             }
@@ -3655,7 +2900,7 @@ mod tests {
             .step_by(53)
             .map(|(k, _)| {
                 let ix = FlatIndex::parse(&clean).unwrap();
-                ix.seek_with(&clean[..], k, false)
+                ix.seek_with(&clean, k, false)
             })
             .collect();
         let mut damaged = 0usize;
@@ -3668,7 +2913,7 @@ mod tests {
             damaged += 1;
             for ((k, _), want) in all.iter().step_by(53).zip(&truth) {
                 assert_eq!(
-                    ix.seek_with(&sec[..], k, true),
+                    ix.seek_with(&sec, k, true),
                     *want,
                     "byte {i} of the fence changed a seek"
                 );
@@ -3683,10 +2928,10 @@ mod tests {
         let sec = padded(encode(&refs(&all), 1, None, h, 0, false).unwrap());
         let ix = FlatIndex::parse(&sec).unwrap();
         for (i, (k, _)) in all.iter().enumerate() {
-            assert_eq!(ix.seek_with(&sec[..], k, true), i);
+            assert_eq!(ix.seek_with(&sec, k, true), i);
         }
-        assert_eq!(ix.seek_with(&sec[..], b"\x00", true), 0);
-        assert_eq!(ix.seek_with(&sec[..], b"\xff", true), all.len());
+        assert_eq!(ix.seek_with(&sec, b"\x00", true), 0);
+        assert_eq!(ix.seek_with(&sec, b"\xff", true), all.len());
     }
 
     /// The reason this module exists rather than a struct with a `decode`:
@@ -3701,12 +2946,12 @@ mod tests {
                 d[i] ^= bit;
                 if let Some(ix) = FlatIndex::parse(&d) {
                     for (k, _) in all.iter().take(40) {
-                        let _ = ix.lookup(&sec[..], k, h);
+                        let _ = ix.lookup(&sec, k, h);
                     }
                     for r in 0..ix.len().min(40) {
-                        let _ = ix.at(&sec[..], r);
+                        let _ = ix.at(&sec, r);
                     }
-                    let _ = ix.seek_with(&sec[..], b"key000000000100", true);
+                    let _ = ix.seek_with(&sec, b"key000000000100", true);
                 }
             }
         }
@@ -3719,10 +2964,10 @@ mod tests {
         for cut in 0..sec.len() {
             if let Some(ix) = FlatIndex::parse(&sec[..cut]) {
                 for (k, _) in all.iter().take(20) {
-                    let _ = ix.lookup(&sec[..], k, h);
+                    let _ = ix.lookup(&sec, k, h);
                 }
                 for r in 0..ix.len().min(20) {
-                    let _ = ix.at(&sec[..], r);
+                    let _ = ix.at(&sec, r);
                 }
             }
         }
@@ -3733,8 +2978,8 @@ mod tests {
         let sec = padded(encode(&refs(&[]), 3, None, h, 0, false).unwrap());
         let ix = FlatIndex::parse(&sec).unwrap();
         assert_eq!(ix.len(), 0);
-        assert!(ix.lookup(&sec[..], b"anything", h).is_none());
-        assert_eq!(ix.seek_with(&sec[..], b"anything", true), 0);
+        assert!(ix.lookup(&sec, b"anything", h).is_none());
+        assert_eq!(ix.seek_with(&sec, b"anything", true), 0);
     }
 
     #[test]
@@ -3912,20 +3157,6 @@ impl MappedBlocks {
         Some(MappedBlocks { off: BLK_HEADER, n })
     }
 
-    /// `parse` over a section held by the piece: the header's words and
-    /// the section's length say the same, and the entries' alignment,
-    /// which `parse` checks once, is checked where an entry is read
-    /// (`get`), since asking for the entries here would be asking for the
-    /// table whole.
-    pub fn parse_in<'a, S: Sect<'a>>(sec: S) -> Option<MappedBlocks> {
-        if sec.u32_at(0)? != BLK_MAGIC || sec.u32_at(4)? as usize != BLK_ENTRY {
-            return None;
-        }
-        let n = sec.u64_at(8)? as usize;
-        let end = BLK_HEADER.checked_add(n.checked_mul(BLK_ENTRY)?)?;
-        (end <= sec.size()).then_some(MappedBlocks { off: BLK_HEADER, n })
-    }
-
     pub fn len(&self) -> usize {
         self.n
     }
@@ -3942,7 +3173,7 @@ impl MappedBlocks {
     /// too short to hold the row, or when the chunk is out of range -- each a
     /// reason to fall back to the whole-block checksum rather than to accept
     /// an unverified read.
-    pub fn chunk_crc<'a, S: Sect<'a>>(&self, sec: S, i: usize, j: usize) -> Option<u32> {
+    pub fn chunk_crc(&self, sec: &[u8], i: usize, j: usize) -> Option<u32> {
         if i >= self.n || j >= crate::block::MAX_CHUNK_CRCS {
             return None;
         }
@@ -3950,15 +3181,15 @@ impl MappedBlocks {
         let at = base
             .checked_add(i.checked_mul(CRC_ROW)?)?
             .checked_add(j * 4)?;
-        sec.u32_at(at)
+        rd_u32(sec, at)
     }
 
-    pub fn get<'a, S: Sect<'a>>(&self, sec: S, i: usize) -> Option<crate::block::BlockLoc> {
+    pub fn get(&self, sec: &[u8], i: usize) -> Option<crate::block::BlockLoc> {
         if i >= self.n {
             return None;
         }
         let at = self.off.checked_add(i.checked_mul(BLK_ENTRY)?)?;
-        let bytes = sec.range(at, at.checked_add(BLK_ENTRY)?)?;
+        let bytes = sec.get(at..at.checked_add(BLK_ENTRY)?)?;
         if !(bytes.as_ptr() as usize).is_multiple_of(std::mem::align_of::<BlockRec>()) {
             return None;
         }
@@ -3999,12 +3230,12 @@ mod block_tests {
         assert_eq!(meta.len(), blocks.len());
         for (i, row) in rows.iter().enumerate() {
             assert!(
-                meta.get(&sec[..], i).expect("block").chunk_crc,
+                meta.get(&sec, i).expect("block").chunk_crc,
                 "flag lost at {i}"
             );
             for (j, want) in row.iter().enumerate() {
                 assert_eq!(
-                    meta.chunk_crc(&sec[..], i, j),
+                    meta.chunk_crc(&sec, i, j),
                     Some(*want),
                     "block {i} chunk {j}"
                 );
@@ -4049,7 +3280,7 @@ mod block_tests {
         let m = MappedBlocks::parse(&sec).expect("parse");
         assert_eq!(m.len(), blocks.len());
         for (i, b) in blocks.iter().enumerate() {
-            let g = m.get(&sec[..], i).expect("present");
+            let g = m.get(&sec, i).expect("present");
             assert_eq!(
                 (
                     g.off,
@@ -4072,7 +3303,7 @@ mod block_tests {
                 "block {i}"
             );
         }
-        assert!(m.get(&sec[..], blocks.len()).is_none());
+        assert!(m.get(&sec, blocks.len()).is_none());
     }
 
     /// Why `BlockRec` exists rather than mapping `BlockLoc` directly: a damaged
@@ -4087,7 +3318,7 @@ mod block_tests {
             d[i] ^= 0xff;
             if let Some(m) = MappedBlocks::parse(&d) {
                 for j in 0..m.len().min(200) {
-                    if let Some(b) = m.get(&d[..], j) {
+                    if let Some(b) = m.get(&d, j) {
                         std::hint::black_box((b.solo, b.chunked, b.off));
                     }
                 }

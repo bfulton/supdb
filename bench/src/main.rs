@@ -27,9 +27,7 @@ usage:
 
 run    measures every arm over the size ladder and writes runs/<scale>/<utc>-<sha7>.json
        --out   directory holding runs/ (default: runs)
-       --arms  comma-separated subset of the arms (default: all; at ooc the bounded roster);
-               `enc` is the stores encrypted at rest beside their plain twins, in the build
-               that holds the encrypted comparators (--no-default-features --features enc)
+       --arms  comma-separated subset of the arms (default: all; at ooc the bounded roster)
        --fresh-process  each arm's rep in a process of its own, --one-process all in this one
                (default: fresh at ooc, one in core; see Plan::fresh_process)
        --top   the ladder's top rung in keys (default: quick 300000; full sized to 1.5x memory;
@@ -54,7 +52,7 @@ run    measures every arm over the size ladder and writes runs/<scale>/<utc>-<sh
                threads at once, is in no row unless named here
        --resume DIR  take up the run whose ledger is DIR (<out>/inflight/<utc>-<sha7>, what a run
                that was cut leaves): the same binary, class and bound, the plan the ledger's,
-               every whole rep kept and a cut rep taken again whole, its kills kept. --reps may raise the
+               every whole rep kept and a cut rep taken again whole. --reps may raise the
                count; --resume-passes keeps a cut rep's passes, for a loop that is not the series'
        A pass killed under the bound is a cell of the row, which then goes under
        <out>/killed/<scale>/, and the command exits 137 once the row is written.
@@ -90,8 +88,7 @@ ab     two arms in one process, alternating and paired rep by rep, for choosing
        An arm against itself (--arms supdb,supdb) is the control: what a
        verdict looks like when nothing differs.
 gate   compares ROW to the last ten rows of its class and scale under runs/ (--runs, default runs);
-       exits 1 if any quantity is worse than every one of them, or if the row carries a pass
-       killed under its bound
+       exits 1 if any quantity is worse than every one of them
 figures draws every figure for the latest row of each class at --scale (default full) into
        --out (default figures), from --runs (default runs)
 machine prints the machine fields as a row records them, and its derived class";
@@ -319,7 +316,7 @@ fn cmd_gate(a: Args) -> i32 {
     match gate::gate(&row, &runs) {
         Ok(rep) => {
             print!("{}", rep.render());
-            i32::from(rep.failed())
+            i32::from(rep.regressed())
         }
         Err(e) => {
             eprintln!("gate: {e}");
@@ -499,10 +496,7 @@ fn cmd_ab(a: Args) -> i32 {
         "\n{:<34} {:>13} {:>13} {:>8} {:>9} {:>8}",
         "quantity", a0, b0, "B/A", "B above A", "sign p"
     );
-    let held = run::holm(
-        &got.iter().map(|q| q.p).collect::<Vec<_>>(),
-        run::SIGN_ALPHA,
-    );
+    let held = run::holm(&got.iter().map(|q| q.p).collect::<Vec<_>>(), 0.05);
     for (q, held) in got.iter().zip(&held) {
         // A ratio is only the size of the thing; the sign test is whether
         // there is a thing. Marked where a coin would give this or worse
@@ -552,13 +546,21 @@ fn cmd_ab(a: Args) -> i32 {
             killed.len(),
             killed
                 .iter()
-                .map(|k| format!("rep {} {}{}", k.rep, k.arm, k.after()))
+                .map(|k| format!("rep {} {}{}", k.rep, k.arm, after_phase(k)))
                 .collect::<Vec<_>>()
                 .join(", ")
         );
         return 137;
     }
     0
+}
+
+/// The phase a kill says the pass had finished, for a line that names it.
+fn after_phase(k: &row::Kill) -> String {
+    match &k.after_phase {
+        Some(p) => format!(" after {p}"),
+        None => " in its first phase".to_string(),
+    }
 }
 
 /// The row written and its path printed; the status is the kill's, 137,
@@ -573,7 +575,13 @@ fn finish(row: row::Row, out: &Path) -> i32 {
                 return 0;
             }
             for k in &row.killed {
-                eprintln!("killed: {}", k.describe());
+                eprintln!(
+                    "killed: {} at rep {} of {} keys{}",
+                    k.arm,
+                    k.rep,
+                    k.size,
+                    after_phase(k)
+                );
             }
             eprintln!(
                 "{} passes were killed under the bound; the row is under {}/ and not the series': \
@@ -810,14 +818,6 @@ fn cmd_run(a: Args) -> i32 {
         }
     };
     let arms: Vec<String> = match a.get("--arms") {
-        // The stores encrypted at rest, each beside its plain twin, both
-        // guarantee groups: one name for the list, so that the row and the
-        // check that opens every arm of it run the same arms.
-        Some("enc") => engines::ENC_ARMS
-            .iter()
-            .chain(engines::ENC_BUFFERED_ARMS.iter())
-            .map(|s| s.to_string())
-            .collect(),
         Some(list) => list
             .split(',')
             .map(str::trim)

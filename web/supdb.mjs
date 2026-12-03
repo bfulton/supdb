@@ -316,35 +316,6 @@ export class SupdbReader {
   }
 }
 
-/// The host's imports over a byte source read synchronously: the object's
-/// length, and a read of `len` bytes at `off` into the module's memory at
-/// `ptr`, by `readInto(off, dst)`, which throws for a byte it cannot give
-/// (`onError` is told which). A wasm `u32` arrives in JavaScript signed, so
-/// each is normalized to unsigned here, at the boundary: an offset at or
-/// past 2^31 arrived negative, and every read there was refused. The read
-/// goes into a detached buffer first: a view of wasm memory is invalidated
-/// whenever the memory grows, which it does, during open, between this
-/// call being set up and being made.
-export function hostImports(length, readInto, memory, onError) {
-  return {
-    supdb_host_len: () => length,
-    supdb_host_read: (off, ptr, len) => {
-      off >>>= 0;
-      ptr >>>= 0;
-      len >>>= 0;
-      try {
-        const tmp = new Uint8Array(len);
-        readInto(off, tmp);
-        new Uint8Array(memory().buffer).set(tmp, ptr);
-        return 0;
-      } catch (e) {
-        onError(e);
-        return 1;
-      }
-    },
-  };
-}
-
 async function instantiate(wasm, host) {
   const imports = { env: host };
   const src =
@@ -394,15 +365,24 @@ export async function openMemory(wasm, bytes) {
 export async function openSyncHandle(wasm, handle) {
   const size = handle.getSize();
   let mem = null;
-  const host = hostImports(
-    size,
-    (off, tmp) => {
-      const got = handle.read(tmp, { at: off });
-      if (got !== tmp.length) throw new Error(`short read at ${off}`);
+  const host = {
+    supdb_host_len: () => size,
+    supdb_host_read: (off, ptr, len) => {
+      try {
+        // Read into a detached buffer first. `read` wants a view it can write
+        // into, and a view of wasm memory is invalidated whenever the memory
+        // grows -- which it does, during open, between this call being set up
+        // and being made.
+        const tmp = new Uint8Array(len);
+        const got = handle.read(tmp, { at: off });
+        if (got !== len) return 1;
+        new Uint8Array(mem.buffer).set(tmp, ptr);
+        return 0;
+      } catch {
+        return 1;
+      }
     },
-    () => mem,
-    () => {},
-  );
+  };
   const instance = await instantiate(wasm, host);
   mem = instance.exports.memory;
   const mod = new Module(instance, "opfs");
@@ -427,16 +407,24 @@ export async function openSyncHandle(wasm, handle) {
 /// cache throws `SupdbCacheMiss` rather than serve a byte it does not hold.
 export async function openCached(wasm, cache) {
   let mem = null;
-  const host = hostImports(
-    cache.length,
-    (off, tmp) => cache.readInto(off, tmp),
-    () => mem,
-    // Surfaced on the JS side too: the module reports "host refused",
-    // and this names which byte was not resident.
-    (e) => {
-      cache.lastReadError = e;
+  const host = {
+    supdb_host_len: () => cache.length,
+    supdb_host_read: (off, ptr, len) => {
+      try {
+        // Via a detached buffer, same reason as openSyncHandle: the wasm
+        // memory can grow between planning this call and making it.
+        const tmp = new Uint8Array(len);
+        cache.readInto(off, tmp);
+        new Uint8Array(mem.buffer).set(tmp, ptr);
+        return 0;
+      } catch (e) {
+        // Surfaced on the JS side too: the module reports "host refused",
+        // and this names which byte was not resident.
+        cache.lastReadError = e;
+        return 1;
+      }
     },
-  );
+  };
   const instance = await instantiate(wasm, host);
   mem = instance.exports.memory;
   const mod = new Module(instance, "cached");
@@ -465,17 +453,12 @@ export async function openCached(wasm, cache) {
 /// This is the asynchronous half, and the only asynchronous half. It is a
 /// worker-only call: `createSyncAccessHandle` does not exist on the main
 /// thread.
-///
-/// `decrypt`, for an encrypted object, is what turns the downloaded bytes
-/// into the file's: `(bytes) => decryptObject(bytes, key)` from `crypt.mjs`.
-/// The file in OPFS is then the plaintext.
-export async function fetchIntoOpfs(url, name, { decrypt } = {}) {
+export async function fetchIntoOpfs(url, name) {
   const root = await navigator.storage.getDirectory();
   const file = await root.getFileHandle(name, { create: true });
   const res = await fetch(url);
   if (!res.ok) throw new Error(`supdb: ${url} answered ${res.status}`);
-  let bytes = new Uint8Array(await res.arrayBuffer());
-  if (decrypt) bytes = await decrypt(bytes);
+  const bytes = new Uint8Array(await res.arrayBuffer());
   const handle = await file.createSyncAccessHandle();
   handle.truncate(0);
   handle.write(bytes, { at: 0 });
@@ -620,16 +603,20 @@ export class SparseReader {
 /// after open is one round trip -- the records -- instead of two.
 export async function openSparse(wasm, cache, opts = {}) {
   let mem = null;
-  const host = hostImports(
-    cache.length,
-    (off, tmp) => cache.readInto(off, tmp),
-    () => mem,
-    // Surfaced on the JS side too: the module reports "host refused",
-    // and this names which byte was not resident.
-    (e) => {
-      cache.lastReadError = e;
+  const host = {
+    supdb_host_len: () => cache.length,
+    supdb_host_read: (off, ptr, len) => {
+      try {
+        const tmp = new Uint8Array(len);
+        cache.readInto(off, tmp);
+        new Uint8Array(mem.buffer).set(tmp, ptr);
+        return 0;
+      } catch (e) {
+        cache.lastReadError = e;
+        return 1;
+      }
     },
-  );
+  };
   const instance = await instantiate(wasm, host);
   mem = instance.exports.memory;
   const mod = new Module(instance, "sparse");

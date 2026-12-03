@@ -10,14 +10,6 @@ from either source.
 - A durable commit is one log append and one `fdatasync`: the WAL's, or, for
   keys arriving above the store's greatest, the segment they are written
   into. Batches are atomic, and `Txn` builds one.
-- The log is laid in 4096-byte pages, each beginning with a header that
-  names the commits a sync had made durable when it was written; the page
-  a commit begins in is given a new one at each commit. Damage to a commit
-  a header names is refused at the `open`, the directory as found, and so
-  is the log cut short of a commit a header it keeps names. Damage to the
-  last commit synced, which no header names yet, reads as the log's end, as
-  a torn write does, and so does a cut that takes the headers naming what
-  it took.
 - Data lives in immutable sealed segments behind a flat hash index. Compaction
   partitions by key range, so a read routes to one partition and the recent
   pieces over it.
@@ -27,15 +19,6 @@ from either source.
 - Every data block and every piece of the key index is checksummed: a damaged
   key index fails the open, and a damaged block fails the read that reaches
   it, rather than answering wrongly.
-- A finished segment can be published encrypted and read in place, natively
-  and in the browser: an authenticated envelope around the file, under a
-  cipher the caller supplies, decrypted once and read after that at the
-  plain file's speed.
-- A live store opens under a key, either of two ways: the kernel encrypts
-  its directory and the store reads as it does without one, or the store
-  seals everything it writes under a cipher the caller supplies, on any
-  filesystem, and reads through a cache of plaintext of a size the caller
-  sets, so a store larger than memory runs in it.
 
 ## Benchmarks
 
@@ -113,13 +96,9 @@ tx.append(b"user:42", b"logged out");
 tx.delete(b"config");
 tx.commit()?;
 
-db.put_if(b"config", None, b"v3")?;  // only where the newest value is the one named
-
 db.read_all(b"user:42", |v| println!("{}", String::from_utf8_lossy(v)))?;
 let n = db.count(b"user:42")?;       // costs a lookup, not a read
 db.scan(b"user:", 100, |key, value| { /* in key order */ })?;
-let page = db.scan_page(b"user:", 100, |key, value| { /* the same */ })?;
-// page.next: where the next page starts; None once a page comes back short
 db.close()?;
 ```
 
@@ -149,8 +128,6 @@ A checkpoint: the store as of the call, made a store of its own at a path
 that does not exist yet. The segments are hard-linked where the path is on
 the store's filesystem, so it costs a flush and takes no space until the
 live store's merges retire what the two share; elsewhere they are copied.
-A checkpoint is of a store in the clear: under either encryption it is
-refused.
 
 ```rust
 db.checkpoint(std::path::Path::new("./store-backup"))?;
@@ -175,9 +152,6 @@ w.finish(1)?;
 let seg = Blob::open(MmapBytes::open(path)?)?;
 seg.read_all(b"term", |v| { /* zero-copy borrow into the mapping */ })?;
 ```
-
-`finish` syncs the file's bytes. The directory entry is the caller's to make
-durable, by an fsync of the directory.
 
 A segment's head reserve is what lets a reader's first probe cover the index
 without a second round trip, and it has to be sized before the first key is
@@ -210,228 +184,14 @@ const values = reader.lookup(key);      // then read synchronously, with no miss
 budgeted page cache over HTTP or S3 -- and why the reader has to run in a
 Worker.
 
-A segment published encrypted, and read at the plain file's speed:
-
-```rust
-use supdb::crypt::{self, EncryptOptions, Encrypted};
-use supdb::{Blob, MmapBytes};
-
-// `key` is your cipher behind `supdb::crypt::Aead`: supdb ships none.
-// `examples/crypt.rs` is the adapter for AES-256-GCM.
-let mut out = std::fs::File::create("./day.sup.enc")?;
-crypt::encrypt(&MmapBytes::open(path)?, &mut out, &key, &EncryptOptions::default())?;
-
-let stored = MmapBytes::open(std::path::Path::new("./day.sup.enc"))?;
-let seg = Blob::open(Encrypted::open(stored, key)?)?;   // a wrong key fails here
-seg.read_all(b"term", |v| { /* a borrow, as from the plain file */ })?;
-```
-
-```js
-import { decryptingFetcher, importKey } from "./crypt.mjs";
-
-const cache = await CachedBytes.open({
-  name: "day",
-  fetcher: decryptingFetcher(httpRangeFetcher(url), await importKey(rawAesKey)),
-  budgetBytes: 32 << 20,
-});
-```
-
-A reader decrypts each part of the file once, the first time a read touches
-it, keeps it, and lends it from then on as a mapping lends: after that first
-touch a read costs what it costs on the plain file. The first touch runs at
-your cipher's speed, so the cipher matters; `cargo run --release --example
-crypt_cost` prints its rate and every read's cost beside the plain read's.
-What a reader keeps is memory the size of what it has read
-(`ReadOptions::keep_bytes` bounds it, down to nothing for a file larger than
-memory, where each read decrypts what it touches). In the browser the
-decryption happens once, at the fetch, costs no extra round trip, and the
-cache holds plaintext.
-
-The envelope hides the file's bytes and refuses any change to them: a byte
-altered, a part moved or taken from another file, a file cut short. Written
-with `crypt::encrypt_for` and a name of yours for the object (its path, its
-URL), it opens only where the reader names the same one
-(`Encrypted::open_for`, and `{ context }` in the browser), so another
-object's envelope under the same key is refused in its place; written with
-none, any envelope under the key reads as the object. It does not hide the
-file's length, and an older envelope of the same name served whole in place
-of a newer one is still a valid envelope. It covers a finished file; a live
-store takes a key in one of two other ways, below. The `supdb::crypt` module
-docs have the layout and how many files one key should be used for.
-
-A live store is kept under a key one of two ways, and `Options::encryption`
-says which: `Encryption::None`, the default, `Encryption::Kernel` or
-`Encryption::Cipher`. Under the kernel's:
-
-```rust
-use supdb::{Db, DirKey, Encryption, Options};
-
-let opts = Options {
-    encryption: Encryption::Kernel(DirKey::new(key_bytes)),   // 32 bytes, yours to keep
-    ..Options::default()
-};
-let mut db = Db::create(std::path::Path::new("./store"), opts)?;
-```
-
-The kernel encrypts the store's directory (Linux's file encryption): every
-file the store writes is ciphertext on the device and plaintext in the page
-cache, so the store reads exactly as it does without a key, by borrowing
-from its files' mappings. `create` encrypts the directory before it writes
-anything and refuses where it cannot, so a store given a key never writes
-plaintext; `open` refuses a directory that is not under the key it was
-given. It needs a filesystem with the feature (ext4 or f2fs with `encrypt`
-on) and protects the device: file contents and names, not sizes, and not
-against whoever can read the files while the kernel holds the key
-(`supdb::dirkey::lock` gives it up). The `supdb::dirkey` module docs have
-the rest.
-
-Under a cipher you supply:
-
-```rust
-use supdb::{Db, Encryption, Options, StoreCipher};
-
-// `Gcm` is your cipher behind `supdb::crypt::Aead`, as for an envelope:
-// once under your key, and as the constructor of one from a key the store
-// draws. `cache_bytes` is the plaintext the store may hold in memory.
-let cipher = StoreCipher::new(Gcm::new(&my_key), Gcm::new)
-    .key_id(1)
-    .cache_bytes(4 << 30);
-let opts = Options {
-    encryption: Encryption::Cipher(cipher),
-    ..Options::default()
-};
-let mut db = Db::create(std::path::Path::new("./store"), opts)?;
-```
-
-Everything the store writes to its directory is sealed and authenticated:
-the segments, the log and the manifest. What that hides is the store's
-contents, not its files' names or their sizes; a segment's file goes under
-a name of the store's own making, where a plain store's carries the first
-bytes of keys. Your cipher wraps one key, the
-store's own, at `create` and at each `open`, so your key can be slow to
-reach or kept elsewhere; the store draws a key for each file and makes
-their ciphers with your constructor. It needs no filesystem feature and no
-privilege. `create` wants an empty directory; `open` refuses a store that
-is not under the cipher it was given, and a store under a cipher is refused
-where none is given. `supdb::cipher_key_id` reads back the `key_id` of a
-directory without the key, and `supdb::cipher_rewrap` hands a store from
-one of your keys to another by rewriting that one wrapped key. That is not
-a revocation: the store's own key does not change, so whoever holds the old
-key and an earlier copy of the marker (a backup, a snapshot) can still read
-the store, what it writes later included.
-
-The cipher is in your process, so the kernel's page cache cannot hold the
-store's plaintext, and the store keeps a cache of its own: a chunk of a
-file is decrypted where it is first read, borrowed from in place as a
-plain store borrows from the page cache, and given back once the cache is
-past `cache_bytes` and the chunk has not been read lately. A store runs in
-the cache it is given whatever its size, at the rate of its misses, and an
-`open` decrypts what an open reads of each file, not the store. Unset, the
-cache follows the room: the memory the process may use, less what the
-process itself holds and a margin, read again as the store runs. What the
-store holds in plaintext is memory the kernel cannot take back, as it can
-take back a plain store's page cache, so the store gives way itself as the
-process grows. A size you set is held whatever the process does beside it,
-except while one read holds more than it: what a read is lent stays until
-the read ends or rests, and a key's values are read in one piece, so a key
-whose values outrun the cache holds it past its size for that read.
-A file being written is in memory whole until it is sealed into the
-directory, so beside the cache the store holds what it has in flight, a
-seal's or a merge's output (`Options::seal_bytes`, `partition_bytes`). The
-store's own work waits for a cache that has run past its budget, and a read
-of yours waits only for one further past it. What the cache does not count is what any store holds
-in the process: its unsealed writes and the block cache, which has a bound
-of its own (`Options::scan_cache_bytes`).
-
-What the store holds decrypted is the process's own memory. The kernel may
-write it to swap, and it and the store's keys are left out of a core file
-on Linux only as far as an advice goes: where either matters, the
-machine's swap is encrypted or off.
-
-A file's bytes are checked where they are decrypted. What a change to the
-directory made without the key does, each held by the test named
-(`tests/cipher.rs`, or the `vault` module's own):
-
-- a byte changed in the marker: the `open` is refused
-  (`the_marker_refuses_what_is_not_the_store`);
-- a byte changed in a segment or its ordered index: the read that first
-  wants it answers with an error, and so does every read and every write
-  after it; one
-  changed in a form file takes that form out of service and the store reads
-  the segment instead (`a_changed_byte_is_refused_or_is_where_the_log_ends`,
-  `a_changed_byte_in_a_form_file_takes_the_form_out_of_service_and_not_the_store`);
-- a segment's ordered index, or another segment's envelope, put under a
-  segment's name: its first chunk fails its check; a segment put under its
-  index's name fails there, and the index is made again from the segment
-  (`a_file_in_another_kinds_place_fails_its_check`);
-- a byte changed in the newer manifest slot: the `open` takes the older
-  slot, as after a torn write, and opens as the state it names, or is
-  refused where the log no longer reaches back to it
-  (`a_fall_back_under_a_cipher_past_a_slot_whose_log_retired_is_refused`);
-- a byte changed in a log record: the `open` is refused where a page's
-  header names the commit, and otherwise -- the last commit synced -- the
-  log ends before that record, as at a torn write, and the store opens as
-  a state it acknowledged
-  (`damage_to_a_paged_log_is_refused_where_a_header_names_it_under_a_cipher`,
-  `a_changed_byte_is_refused_or_is_where_the_log_ends`);
-- a byte changed in a log file's header: the `open` is refused, the
-  directory as found; a header the store wrote for another file, which a
-  crash at a rotation leaves, reads as a log with nothing in it
-  (`a_changed_byte_in_a_logs_header_is_refused`,
-  `a_loose_log_chained_in_place_opens_either_side_of_the_write`);
-- a log file put back from a history the store left behind after a cut of
-  it, where a later log file holds records at the sequences it holds past
-  the manifest: the `open` is refused, the directory as found
-  (`a_retired_log_put_back_from_another_history_is_refused`).
-
-The layout of a store under a cipher is not yet one a release promises to
-read: its marker names the layout's version, and a build refuses a store
-of a version it does not read, by name, before it touches anything. An
-envelope names its version the same way, and is refused the same way.
-
-What is not detected is the store taken back to an earlier state of
-itself: the directory, or files of it, put back from an older copy, or the
-log cut at a record's end. Nothing in a directory can say that a newer one
-existed. Nor is a log file put back from a history the store left behind
-after such a cut where no later log file holds the sequences it holds, the
-newest file for one: the store can open as a mix of the two histories.
-
-What it costs beside the cipher: an ordered load is written to the log as
-well as to its segment, and it is Linux only. Every option a store in the
-clear runs with, a store under a cipher runs with, the compact form's
-controller under `ZPages::Auto` among them; `ZPages::Always` builds the
-compact form there as anywhere, in either of its layouts. One mechanism
-that reads a file as its mapping lies does not act under a cipher: the
-copy of the ordered index's heads is not made. And `Db::checkpoint` is
-refused, under a cipher as under `Encryption::Kernel`, before it touches
-the store or the destination. `Db::cipher_counts` says what
-the cache holds, has decrypted and has given back. `cargo run --release
---example cipher_store` has the adapter and opens a store under a cache
-smaller than it, and the `supdb::db::vault` module docs have the layout,
-the keys and what is and is not refused.
-
-Which of the two a store wants: `Encryption::Kernel` keeps the kernel's
-page cache and every read path as it is, on ext4 or f2fs with `encrypt`
-on; it does not authenticate, and the files read as plaintext to whatever
-can read them while the kernel holds the key. `Encryption::Cipher` goes
-wherever Linux does, authenticates, leaves files that are ciphertext
-wherever they are copied, and reads through a cache you size. It is one or
-the other: a store under both would encrypt every byte twice for nothing,
-so the option takes one, and a store kept one way is refused when it is
-opened the other.
-
 ## Building
 
 ```sh
 sh scripts/deps.sh             # the pinned toolchain and what else the checks need, where missing
 cargo build --release
 cargo test --profile checked  # the release profile with overflow checks and debug assertions on
-sh scripts/check.sh            # build, test, stride, lint, wasm, bench, lists -- the default set
+sh scripts/check.sh            # build, test, lint, wasm, bench -- what CI runs
 sh scripts/check.sh quick      # one quick-scale measurement, on an otherwise idle machine
-sh scripts/check.sh fscrypt    # a store under a key, on a filesystem scripts/fscrypt.sh makes
-sh scripts/check.sh cost       # what a store in the clear pays an operation, against the base
-sh scripts/check.sh cross-arm  # the library's tests for aarch64, under qemu-user
-sh scripts/check.sh machine    # the suite's machine capture, on an Apple Silicon host
 sh web/build.sh                # the browser module
 ```
 
@@ -439,11 +199,11 @@ sh web/build.sh                # the browser module
 
 | where | what |
 |---|---|
-| `bench/DESIGN.md` | the benchmark suite: workloads, arms, the ladder, the gate, the figures, and the quantities the design is willing to lose |
+| `bench/DESIGN.md` | the benchmark suite: workloads, arms, the ladder, the gate, the figures |
 | `docs/engine.md` | the engine's design and the measurements each decision cites |
 | `docs/index-theory.md` | the index layout, and what theory predicts that measurement does not show |
 | `web/README.md` | the browser reader |
-| `ROADMAP.md` | what the engine and the suite still need |
+| `ROADMAP.md` | what the engine and the suite still need, and the losses accepted by design |
 
 ## Status
 
@@ -454,12 +214,6 @@ open, naming both versions, before it sweeps, replays or rewrites
 anything; it never opens a store it would misread. Each file also carries
 a magic that moves whenever an older reader would misread it, so a reader
 refuses the file rather than serving wrong bytes.
-
-The layout on disk is not settled. A store is a directory of files today,
-and a later release may keep it another way and refuse this one's stores
-by their version, as a release already may a store under a cipher.
-`ROADMAP.md` has the store kept in one file, and the export and import
-that carry a store across such a release.
 
 A store is open in one place at a time. A second open, from another process
 or from the same one, fails at once while the first holds the store's

@@ -4,9 +4,8 @@ name: apple-silicon
 # a parsing question, not a timing one, so a hosted -- and therefore
 # virtualised -- Apple Silicon runner answers it. It was silently wrong once:
 # the detector read a /sys path that does not exist on macOS and defaulted to
-# a 64-byte line on a machine whose lines are 128. The check is the
-# `machine` group of scripts/check.sh: `bench machine` exits non-zero if the
-# line size was defaulted rather than read, and the capture has to say 128.
+# a 64-byte line on a machine whose lines are 128. `bench machine` exits
+# non-zero here if the line size was defaulted rather than read.
 #
 # Timing on Apple Silicon is `quiet-bench`, on a self-hosted Mac.
 
@@ -16,7 +15,6 @@ on:
       - 'bench/src/machine.rs'
       - 'bench/src/env.rs'
       - '.github/workflows/apple-silicon.yml'
-      - 'scripts/check.sh'
   workflow_dispatch:
 
 permissions:
@@ -35,9 +33,7 @@ jobs:
     # minutes, and three times that on a slow runner.
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - uses: actions/checkout@v7
       # The toolchain rust-toolchain.toml names, the one the local gate runs
       # under; no workflow names a version or a channel of its own.
       - name: The pinned toolchain
@@ -52,9 +48,17 @@ jobs:
       # `workspace -> target`, the target a path inside its workspace: see
       # the `test` job of ci.yml. The key is the one every job that builds
       # the suite's binary alone shares: see the `quick` job there.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bench -> target
           shared-key: bench
-      - name: The machine capture, read
-        run: sh scripts/check.sh machine
+      - name: Build
+        working-directory: bench
+        run: cargo build --release --bin bench
+      - name: Detect
+        working-directory: bench
+        run: |
+          set -eu
+          ./target/release/bench machine | tee machine.json
+          grep -q '"cache_line_detected": true' machine.json
+          grep -q '"cache_line": 128' machine.json

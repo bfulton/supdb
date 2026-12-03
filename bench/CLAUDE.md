@@ -29,9 +29,7 @@ changed, and because its largest run, at 100 MB, never left the page cache.
 **Interleave the arms.** Every arm in one process, round-robin within a
 rep. Blocked execution confounds a comparison with anything that drifts
 across the run; two runs on instances of the same nominal machine have
-moved untouched comparator arms by half. And each rep in an order of its
-own (`run::rep_order`): round-robin in one order gives every arm one
-predecessor for the whole run (a predecessor every rep, below).
+moved untouched comparator arms by half.
 
 **Never compare two separate runs.** The only comparison is within a row.
 Across rows, a quantity is compared only to its own history in its own
@@ -266,9 +264,7 @@ resident to 2.1 GB. The runner now releases freed memory after every
 store a pass drops, and the pass line prints what the process holds as
 the next pass opens, so a climb shows while it is happening.
 `a_dropped_stores_freed_memory_is_returned_before_the_next_pass`
-reproduces the shape and released 0 of its 300 MB without the release;
-it has a binary of its own (`tests/trim.rs`), since the release is the
-process's and any test beside it that runs a pass trims its blocks first.
+reproduces the shape and released 0 of its 300 MB without the release.
 It came back inside one store's life: the shuffled load's merges at ten
 million keys left 742 MB of freed memory in the arenas with the engine
 holding 11, and under a bound of 1 GiB the lag sweep's full rewrite put
@@ -318,45 +314,6 @@ quantities the step moved, against a window that predates it, and is
 banked on its controls -- floors and comparators in band -- so the next
 window carries the new definition; the engine's part of the step was
 read by alternating two binaries in one sitting, never from the row.
-
-**The harness's copy carried a vector's bookkeeping, and one arm's did
-not.** `consume` copied each value into a thread-local `Vec` behind a
-`RefCell`: a borrow flag set and cleared, the vector's length and
-capacity checked, and a call into libc's copy with a run-time length, on
-every value of every arm that lends one. FASTER's arm, whose read copies
-the value out itself, copies a constant hundred bytes into a fixed array
-and paid none of it. Counted by callgrind over the clean point reads of
-`examples/point_ops.rs` (`valgrind --tool=callgrind --collect-atstart=no
---toggle-collect='point_ops::phase_reads_clean'
-target/release/examples/point_ops ARM 100000 1 zipf 1`, at `d4aabaf` and
-at the commit of this entry), the bookkeeping was 42 instructions of
-`supdb-ingest`'s 539 a read and 38 of `lmdb-nosync`'s 1,895, beside
-FASTER's 415: a thirteenth of supdb's read, and a third of what
-separated it from FASTER's, in a cell read as the engine's. The copy goes
-into a fixed thread-local array now, at a constant size where the value is
-the suite's (`run::VALUE_SIZE`) and at its own length otherwise, the
-vector kept for a value longer than the array. RocksDB's count is no
-measure of it: between the two binaries its read moved by ninety
-instructions the other way in its memtable's own search, so the step is
-read there in the harness's symbols, libc's copy gone at 55 a read and 14
-in its place. Two readings on the way were short of it. A scratch
-version built to check an estimate off the listing counted 25, with every
-length's path inline, where the one that landed, the other lengths behind
-a call, counts 42. And reading the value where it lies, a fold of its
-words with no copy at all, counted 32 *more* than the vector's copy at a
-run-time length, a loop a word at a time against libc's vector moves; in
-FASTER's arm, over a buffer of a constant hundred bytes, the same fold
-counted 13. Every arm's read and scan
-series step with it, comparators included, by a few percent of a point
-read, and the first row after it banks on its controls as a definition
-step. The entry on allocation above says an overhead every arm pays is
-invisible in every ratio. It is not quite: an equal cost is a larger share
-of the faster arm's cell, so it draws every ratio toward one, and an arm
-that does not pay it is flattered by the whole of it. The rule: what the harness adds to an operation is counted
-in instructions beside the operation, per arm, and held to the arm that
-pays least; and a test holds the copy to having been made
-(`a_consumed_value_is_copied_into_the_threads_buffer`), since a `consume`
-that copied nothing would post a rate like any other.
 
 **A host that moved on an axis no floor read.** A quick row read the
 buffered arm's load at three hundred thousand keys at 0.41x of LMDB,
@@ -503,17 +460,11 @@ run of fresh processes starts at rep one (`run::first_rep`). The row's
 cells enter it through one function, live or replayed, and a run writes
 them to a ledger as it goes (`ledger`), so a run cut by anything --
 the kill, a timeout, a hand, the disk -- is taken up from its last
-whole rep (`bench run --resume`). A cut rep taken again dropped its
-kills with its passes at first, so a retake the bound let through banked
-a roster it had killed beside the series; the ledger keeps a cut rep's
-kills under names of their own now (`Ledger::forget_rep`), the row
-carries them marked `retaken`, and the gate fails a row on any kill. The
-rule: a pass that was made
+whole rep (`bench run --resume`). The rule: a pass that was made
 independent so that it could be isolated is a checkpoint, and a run is
 what its ledger holds; a result the run discards is work the run does
-not do; a failure a process boundary was built to contain is
-reported by the boundary, not relayed through it; and a retake drops
-what it will measure again and keeps what no retake undoes.
+not do; and a failure a process boundary was built to contain is
+reported by the boundary, not relayed through it.
 
 **A run the session does not hold is the container's to end.** A roster
 of two hours was started detached, with a message scheduled for its end,
@@ -854,40 +805,6 @@ arm is `Guarantee::Memory` now, alone there, and the check is as it was.
 Its cells beside the buffered group's are a reader's comparison, made
 with the difference said, never the suite's.
 
-**A difference excused by arm is not an axis dropped.** The engine's arm
-of FASTER's guarantee (`supdb-held`, the log held in the process) differs
-from `faster` on the two axes that first fix skipped: it scans in order
-and reopens a store. A row with both was refused where it starts, as it
-should have been, so the pair was read by pairings alone and no row
-held the engine beside FASTER under one promise. The check takes a list
-now of the differences it lets stand (`engines::ALLOWED_GAPS`): an arm,
-and the axes that arm has no setting for, excused only where that arm is
-the one without the feature. What separates it from the fix above is what
-the next mistake looks like under each. An axis skipped says nothing of
-who may differ on it, so the next arm to differ there passes unseen, in
-any group; an entry names one arm, so a second arm without a scan is
-refused beside `supdb-held` until somebody writes it down and says why no
-setting equalizes it. Three things came with the list. An entry is for
-what an arm cannot have, never for a setting nobody matched: durability,
-checksums and reading one's own writes are on no entry, and a comparator
-that can turn one off turns it off. With a difference excused for one
-arm, matching is no longer transitive -- two arms may each match `faster`
-and not each other -- so the check asks every pair of a group where it
-had asked neighbours. And no real arm makes the check's red inputs, the
-roster being green by construction, so the excusing is a function of two
-names and two feature sets that the test hands hand-built ones: the
-excused pair either way round, the same gap on an arm the list does not
-name, the listed arm with the feature its neighbour lacks, each other
-axis, and the group of three. What the excused arm lacks the other runs
-alone: `supdb-held` has the scans, E and the recoveries in the row with
-nothing beside them and no figure, the group's figures being the cells
-both have, and what a killed process cost it there is a quantity
-(`unrecovered_batches`, its whole shuffled load where nothing sealed),
-where for a durable arm it is a failure. The roster's own test of legend
-names is what said the figures had to know the arm at all
-(`every_roster_arm_has_a_legend_name`): the filtered run of the new tests
-was green with it red.
-
 **A cell an arm cannot have is no sample, not a NaN one.** A phase a
 pass leaves out leaves a NaN where its rate would be, which was every
 phase `bench ab --passes` left out and nothing in a row, since a row was
@@ -901,33 +818,6 @@ of some passes (`bench run --passes`) both write rows the gate and the
 figures read. The check that found it was the quick group, the only one
 that reads a row it has just written.
 
-**An arm sized for the roster it was written in, run in another.** The
-bounded roster had no FASTER, and nothing said why: its arm sized FASTER's
-index and in-memory log for the store alone, a log of at least 1 GiB, so
-no bound the bounded rows use could hold it. FASTER allocates both at open,
-reads its log's files with `O_DIRECT` and reads nothing of the group it
-runs in, so the pass tells it the bound beside the key count
-(`engines::set_store_bound`) and it divides the bound
-(`engines::faster_sizes`). The first division left an eighth of the bound
-for the process and was killed seven seconds into the load at ten million
-keys under 1 GiB; the process's mappings mid-load, read beside FASTER's
-source, named the 64 MiB page of overflow buckets the index allocates and
-zeroes at open, which the division had not counted, and the probe's whole
-process held 140-170 MiB beyond the index and the log
-(`POINT_OPS_BOUND=1073741824 point_ops faster 10000000 1`). With the page
-counted and a quarter left, its passes peaked at 876-877 MiB of 1,024
-(`memory.max_usage_in_bytes` of each pass's group, read from outside the
-run). The engine's arm beside it came with the same assumption the other
-way: `supdb-held` is the buffered arm under FASTER's promise, the buffered
-arm leaves partitioning a flush to the background, and no bounded row had
-run that shape -- beside `supdb` it read the lag sweep's scans three to six
-times slower, and the bound killed it at the full rewrite in one run of
-two. The bounded roster has `supdb-heldpart`, `supdb` under the held log.
-The rule: an arm moved into a roster is run there before it is believed to
-fit, its memory is sized from what the process measures to hold and never
-from a share chosen beforehand, and the engine's arm of a guarantee is the
-shape the roster it sits in runs everywhere else.
-
 **A comparator's own benchmark can be the broken one.** FASTER's C++
 benchmark at the pinned commit tests `result == Status::Ok` after an
 upsert (`cc/benchmark-dir/benchmark.h`, since a commit of February 2025)
@@ -938,41 +828,6 @@ four times faster than the store's own tool. A comparator held to its own
 tool is held to the tool as somebody last ran it; read the loop before
 the rate. The upstream repository is no longer maintained, which is why
 the pin is its last commit and why nobody else will have met this.
-
-**A comparator's wrapper is not the comparator, and a comparator's
-unreleased line is what it is.** The encrypted comparators (`src/enc.rs`,
-feature `enc`) were first built the way a Rust user reaches them. LMDB's
-encryption came through `heed3`, and its three-thread scan pass died with
-`MDB_PAGE_NOTFOUND` at ten thousand keys, while the unit test, one thread
-and three thousand keys, passed. The threaded read pass beside it had
-answered, at a tenth of the plain line's rate, and the harness checks no
-value it reads: whether those reads were right is not known. Two things
-were under it, read off LMDB's source and then held by a mutant. An
-encrypted environment shares one buffer of decrypted pages a chunk between
-its transactions and records a page as decrypted in the transaction's own
-copy of the chunk's bits, so a second transaction decrypts the page again
-into the buffer the first is reading; LMDB's sample module writes the
-plaintext from the input, each byte over itself, and the wrapper copies the
-ciphertext into the output and decrypts it there. And the wrapper makes its
-cipher from the key at every page. The arm is on LMDB's C API now, with a
-hook in the sample's shape and a context a thread, and a test of three
-threads that compares every value, which the in-place hook fails with that
-error. Then the pairing at a million keys died in the shuffled load,
-`MDB_PROBLEM` at a commit, and that one is LMDB's alone: the plain line
-loads it, transactions of a hundred keys load it, and the reproduction is
-forty lines of the C API (`a_write_transaction_over_two_thousand_chunks`).
-The arm is not given smaller transactions for it. And the `rocksdb` crate
-has no way to hand RocksDB an Env but its own two, so the encrypted Env is
-given the crate's private shape, a transmute whose size the compiler checks
-and whose meaning a test of what the device holds does. The rules: a
-comparator is built on the interface its authors ship where the wrapper
-adds work or removes a guarantee, and the difference is written at the arm;
-a comparator arm's test reads back every value it wrote, under threads,
-since the suite's passes read without checking and a comparator that
-answers wrong answers fast; a comparator that fails the suite's shape is
-measured where it runs and said to stop where it stops, never reshaped
-until it passes; and a search of the device for plaintext has its control,
-the plain twin's files, which has to find it.
 
 **A verdict that was its pipe's, and a yardstick that did less than the
 arm.** `scripts/comparators.sh` printed its table through `tee`, and a
@@ -1002,130 +857,6 @@ the source line. The job keeps its db_bench by a restore step and a
 save step of its own, since the one cache action that does both saves
 only where the job passed, and a job that fails on its table had built
 the tool for nothing.
-
-**A predecessor every rep.** The arms ran in the roster's order in every
-rep, so an arm's pass followed the same arm's pass for the whole run, and
-the rows read the durable ordered load at ten and thirty thousand keys at
-0.88x to 0.92x of RocksDB's where pairings of the two read it 1.04x to
-1.09x in both orders. Neither engine had moved. With four arms of one load
-path set after LMDB's, FASTER's, RocksDB's and each other's passes in one
-run, the load straight after FASTER's pass read 9.80, 9.80 and 9.85 ms
-whichever of the four stood there and the others 8.1 to 8.7 with one at
-9.3, and at thirty thousand keys 26.0 and 24.8 against 21.8 to 23.5
-(`SUPDB_LOAD_PHASES=1 bench run --scale quick --top 10000 --bottom 10000
---reps 12 --arms
-lmdb,supdb-settle,faster,supdb-nosnap,rocksdb-tuned,supdb-noadvice,supdb-nocache
---out DIR`, and with the four supdb arms in two other placements, at
-`4c1acb2`). `supdb` is first in the roster and FASTER last, so since
-FASTER joined, every rep of every rung set the shipping arm's load after
-FASTER's pass and RocksDB's after LMDB's. The rows had said so in a cell
-nobody compared: `supdb`'s load at 0.80x to 0.91x of `supdb-nocache`'s at
-ten thousand keys in the last three, the same code seven places on.
-
-By the load's own phases the excess is a third the harness's and two
-thirds the commits': the batches' building 1.3 ms against 0.9, the values
-copied out of a pool of eight megabytes whose lines the pass before left
-cold (the copies were 1.9 ms of a load under `perf` after FASTER's pass,
-1.25 after LMDB's and 0.46 in a run of loads alone), and the commits 7.3
-ms against 6.5, half of that the loop's CPU and half its fdatasyncs'
-waits. What the waits are is not known. Not the discards of FASTER's
-store: the device counted 96 MB discarded in the 50 ms before the load
-and none inside it, with the same writes and flushes in the window after
-either arm (`/sys/block/vda/stat` sampled across the phase marks). Not an
-unlink of that size before the syncs, which a probe of ten synced appends
-read no slower for, nor the memory FASTER frees; not the core's speed
-after FASTER's long waits, a fixed piece of work reading 2% slower after
-300 ms asleep; and the caches flushed before those appends cost them 0.3
-ms of the 1.4.
-
-A rep runs its arms in an order of its own now (`run::rep_order`): it
-starts one arm on from the rep before and steps by a stride of its own, so
-an arm follows a different arm in each rep, and two arms alternate. In the
-first row run so, each arm's slowest load at ten thousand keys was the rep
-that set it after FASTER -- 11.7 ms for `supdb`, 13.3 for `supdb-nocache`,
-11.6 for `supdb-settle`, against 8.0 to 9.9 in their other reps -- and the
-median carried none of it. The first row after it is a definition step,
-banked on its controls: every arm's first phase now follows FASTER's pass
-in one rep of its reps where one arm's did in all of them.
-
-The first test of position ran two arms in both orders, read each arm's
-load the same either way and called position cleared: in a round of two
-each arm follows the other whatever the order. And the first mechanism,
-the discards, was a story about what a large removal does; the device's
-own counter over the window refuted it in one run. The rules: an order
-that repeats makes a pass's predecessor a constant of its arm, which no
-count of reps averages out, so the order is part of what a rep varies; a
-question about position is asked with one code path in several positions
-of one run, never with two arms; identical code in two arms of a row is a
-control the row carries, and it is read when a cell and its pairing
-disagree; and a difference between a row and a pairing of the same two
-arms is the harness's until the row's shape is reproduced in the pairing.
-
-**A pass an arm skips.** A pairing of the held arm against FASTER at a
-hundred thousand keys read C at 1.09-1.23x FASTER's with the row's passes
-and at 0.86-0.93x with `scan-threaded` left out, in eight alternated
-sittings of thirty reps, both orders, every sitting the same way (`bench ab
---arms supdb-heldnoframes,faster --size 100000 --reps 30 --passes
-load,read,read-threaded,scan[,scan-threaded],mixes`, at `55a6359`), and the
-gets took the same instructions either way, 28,485,756 under callgrind
-toggled on the arm's `get` over a whole pairing at thirty thousand keys.
-FASTER has no ordered scan, so it skips the scan passes, E, `scan-mixed`
-and the lag sweep's scans, and every pass after one of those follows
-something else for it: its first mix its threaded reads, its scrambled
-family its D. The probe that reads its arms by turns in one process said
-what the threaded scans leave (`examples/point_ops.rs`,
-`POINT_OPS_SCAN_THREADS=3`, one round, the first touches): FASTER's first
-reads beside a store three threads had scanned went from 108-230 ns to
-152-298, its index pushed out of the last-level cache by scans that never
-read it. Cut to C's windows on the writer's thread, a profile put the whole
-excess on one instruction, the wait on the partition's slot-table load,
-2,952 samples against 1,484, the record's load beside it unchanged: the
-scans re-read the records a hundred times and never the slots. The first
-step was a sweep before each mix family of a buffer twice the cache, read a
-line at a time on a thread a CPU, and it moved FASTER's scrambled C and not
-the held arm's C, which read 5.95-5.99 million a second after the threaded
-scans and 7.06-7.34 without them with the sweep in both: read once, the
-buffer did not displace lines the reads before had reused, and the cache's
-replacement policy is not the runner's to know. What every arm's mixes
-begin on now is the store read through by the arm's own reads, the read
-pass's count, outside the clock and before each family (`run::rewarm`),
-which is what FASTER's mixes always began on; the held arm's C read
-1.25-1.33x and FASTER's 1.02-1.11x with it, alternated in both orders, the
-cells before it 0.91-1.13x (DESIGN.md, the pass an arm skips). The rule
-that places it is the skipping arm's: the step brings every arm to the
-state that arm already begins the phase in and changes nothing about how
-that arm is measured, counted by that arm's own cells with and without it.
-FASTER's mixes read 0.84-1.19x of themselves in eight pairs beside its
-control's 0.94-1.13x, and its lag bursts 1.09-1.69x, faster in all eight,
-so the families are read through and the bursts are not. The threaded
-mixes' store is loaded fresh for every arm, and a sibling's pairing still
-read our threaded cells a fifth higher without the scan passes, which the
-step does not claim. And the order the step picks is a choice of shape:
-on a store both arms meet cold FASTER's first touches led ours in the
-probe, 142-163 ns against 158-204, so the row carries that shape too, a
-cell of its own beside the warm one (`read-cold`, DESIGN.md), and C is
-named warm. The cold cell took four readings to earn its premise, each a
-count that said the last was not what it claimed: a control read between
-churned rounds began on the churn's caches; one read after a fresh load
-was LMDB's first faults; one read first after the read-through had the
-core's own lines and let a liar through four times in twenty; and a
-control retaken alone, after the cold rounds, read faster than they had
-and let one through again. And the churn's buffer, held for the process,
-moved FASTER's lag bursts after the cell by up to a third, which a buffer
-given back at the cell's end does not. The
-rules: a pass an arm cannot run makes the pass after it a different
-machine for that arm, so every timed phase whose predecessor differs by arm
-is listed and priced for the step; the step is placed by a rule stated
-before the cells are read, held to the skipping arm's own cells, never by
-which arm a cell favours; a cell whose premise is a state is held to a
-count of that state per pass, against a control that differs from it in
-the one thing the premise names, and a liar is handed to it in a binary of
-its own; a cell gives back what it made before the cell after it; a
-step that makes the machine one state is the arm's own work where the
-state is the arm's own memory, since a buffer of
-no store's leaves what the cache's policy keeps; and a cell whose two
-pass lists disagree is read by the instruction that took the difference
-before a mechanism is named for it.
 
 **One profile, two builds.** The engine's Rust and the comparators' C and
 C++ were compiled under one release profile, which was taken for one build,
@@ -1201,52 +932,6 @@ position independence for a library -- is read for what each compiler
 infers from it, by compiling one function both ways under each, before the
 build is called one policy.
 
-**The device bytes that were the process's.** `DESIGN.md` called the
-load's `device_bytes_per_byte` the device's write counter, and it was the
-process's `write_bytes` from `/proc/self/io`: a count of pages dirtied,
-charged as a page goes from clean to dirty. Read beside the device's own
-counter (sectors written in the `stat` of the store's block device) over
-the roster's loads, the two agreed where every page is dirtied once and
-synced once -- `lmdb-nosync` 1.2076 and 1.2076 at ten thousand keys, four
-reps of four -- and parted wherever a page is dirtied again after a sync:
-durable LMDB read 2.006 by the process at three hundred thousand keys and
-1.362 by its device, the count charging the whole folio each commit
-re-dirtied where the device writes the blocks that changed. And it parts
-the other way where a page is dropped dirty: 32 MiB written and removed
-before writeback is 32 MiB to the process and 16 KB to the device
-(`tests/devbytes.rs`). The quantity is read at the device now, and the
-device's counter is the machine's: read across the load alone it took
-the writeback the pass before had left -- `lmdb-nosync` 1.27-1.30 at ten
-thousand keys where synced first it is 1.2076 in every rep, and one rep
-of `supdb` at 259 bytes a byte, the 300 MB of the scan floor's file going
-out in its window -- and it missed what the engine leaves to writeback,
-which for supdb is its ordered indexes, 2.3 MB at three hundred thousand
-keys (written unsynced on purpose, `Options::ord_durable`; a probe synced
-the store's files one at a time and read the device after each). So the
-filesystem is synced before the load's first batch and after the arm's
-`sync`, both outside the clock, and the comparators' reps then agree to
-three or four places at three hundred thousand keys and within a fortieth
-at ten thousand, where a few journal blocks are a percent of the store (`SUPDB_LOAD_BYTES=1 SUPDB_DEVBYTES_SYNC=none|after|both
-bench run --scale quick --reps 3 --passes load --out DIR`, at `fee70e8`).
-The sync ahead of the load changes the state the timed load starts in,
-and was priced by alternating runs with and without it, three of each, in
-two sittings with the order reversed (`SUPDB_DEVBYTES_SYNC=after|both
-bench run --scale quick --reps 3 --passes load --out DIR`, at `dba6b69`):
-the ordered load's ratio, median over arms, read 0.98-1.01 by rung in the
-first sitting and 0.96-1.04 in the second, the shuffled load, which no
-sync reaches, 0.98-1.01 and 1.00-1.04, and the three arms that leaned
-past a twentieth both times leaned both ways on one load path (`supdb`
-0.90 and 0.94 at ten thousand keys, `supdb-settle` 1.22 and 1.10), which
-is position. No effect resolved. Off Linux, and on a filesystem with no
-block device under it, the quantity is omitted, never taken from another
-counter. The first row read at the device is a definition step for this
-quantity, banked on its controls. The rules: a quantity named for a
-counter is read from that counter, and a counter that is the machine's is
-read across a window the work has been made to fill and nothing else to
-enter; and the process's count is still printed beside the device's
-(`SUPDB_LOAD_PHASES`), since where they part says which pages were
-written twice.
-
 ## One repository
 
 The suite was a separate repository carrying the engine as a submodule for
@@ -1303,21 +988,7 @@ clock and no host in it but what the row records, and its test draws the
 same rows twice and holds the bytes equal, since a check that compares a
 drawing to a redrawing is only as good as the drawing's determinism. The
 rule: a derived file may be committed when a check regenerates it and
-fails on a difference, and never otherwise. The build was a third input
-nobody had listed. The curves were ordered by the rosters, and the
-rosters name the arms of FASTER's guarantee only where FASTER is built
-(`cfg(faster)`, Linux on x86-64): the first rows banked with
-`supdb-heldnoframes` in them drew it by its place in the roster on the
-host that measured them and by its name on ARM and macOS, and the
-committed figures failed their check on both legs of the pull request
-that banked them, with the test that draws the same rows twice green on
-all three, since a host agrees with itself. The order is the rosters' as
-a host that builds every arm has them (`engines::drawn_order`), a test
-holds it on the hosts without FASTER, and the failure was made here
-before the fix by building the suite with the arm off. A function "of
-the rows alone" is held to that by drawing on a build that differs, and
-a check that runs on three hosts is read on all three before a row's
-commit is called drawn.
+fails on a difference, and never otherwise.
 
 **Rows from the hosted runners.** `bank-row.yml` runs the quick ladder on
 each hosted runner after a merge to `main` and proposes the rows as one

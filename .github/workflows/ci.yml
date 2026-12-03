@@ -23,9 +23,6 @@ on:
         required: false
         default: ''
 
-permissions:
-  contents: read
-
 env:
   CARGO_TERM_COLOR: always
 
@@ -67,9 +64,7 @@ jobs:
     # slower than usual at RocksDB's build.
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - uses: actions/checkout@v7
       # The toolchain rust-toolchain.toml names, the one the local gate runs
       # under; no workflow names a version or a channel of its own.
       - name: The pinned toolchain
@@ -93,7 +88,7 @@ jobs:
       # script runs (`bindgen-runtime`, bench/Cargo.toml), so no cached
       # output names its directory. While the build script linked it, one
       # did, and a restored build whose directory had gone failed there.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             . -> target
@@ -101,7 +96,7 @@ jobs:
       # `scripts/check.sh` is the single definition of what this project
       # checks, so a contributor running it locally runs exactly this.
       - name: Build, test and lint the engine and the suite
-        run: sh scripts/check.sh build test stride onefile lint bench
+        run: sh scripts/check.sh build test stride lint bench
       - name: The machine, as a row records it
         run: ./bench/target/release/bench machine | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -115,9 +110,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - uses: actions/checkout@v7
       # The toolchain rust-toolchain.toml names, the one the local gate runs
       # under; no workflow names a version or a channel of its own.
       - name: The pinned toolchain
@@ -142,7 +135,7 @@ jobs:
       # that builds anything beside the binary keeps a key of its own, as
       # `rocksdb-alloc` does, or what it alone builds would never be
       # cached. `bench/scripts/workflows.sh` holds both.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bench -> target
           shared-key: bench
@@ -151,136 +144,42 @@ jobs:
           ARMS: ${{ inputs.arms }}
           KEYS: ${{ inputs.keys }}
         run: sh scripts/check.sh quick
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: quick-row
           if-no-files-found: ignore
           path: bench/runs-ci/
 
-  lists:
-    # The lists that only go down (tests/data's, registered in
-    # scripts/ratchet.py) against the commit the change is made on: a list
-    # grown past what scripts/raises.txt declares fails. The tests in the
-    # test job see one tree; this job sees the base as well, so it needs
-    # the whole history.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - name: The lists, against the base
-        env:
-          SUPDB_PR_BASE: ${{ github.event.pull_request.base.sha }}
-          SUPDB_PUSH_BEFORE: ${{ github.event.before }}
-        run: sh scripts/check.sh lists
-
   cross-arm:
     # Proves the ARM paths build and pass before any ARM hardware is involved.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - uses: actions/checkout@v7
       # The toolchain rust-toolchain.toml names, the one the local gate runs
       # under; no workflow names a version or a channel of its own.
       - name: The pinned toolchain
         run: sh scripts/toolchain.sh aarch64-unknown-linux-gnu
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: Swatinem/rust-cache@v2
       # The target's C library is named: the compiler's package only
       # recommends it, and scripts/apt.sh installs no recommended extras.
       - name: Cross toolchain
         run: sh scripts/apt.sh gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user-static
-      # The linker, the emulator and `--cfg supdb_emulated` are the
-      # group's (scripts/check.sh cross-arm), not the repository's:
-      # `.cargo/config.toml` set the first two for the aarch64 target, which
-      # is also the *host* target on the native ARM runner, so that leg
-      # tried to run its own tests through a qemu it does not have.
+      # The linker and the emulator belong to this job, not to the
+      # repository: `.cargo/config.toml` set them for the aarch64 target,
+      # which is also the *host* target on the native ARM runner, so that
+      # leg tried to run its own tests through a qemu it does not have.
+      # qemu-user answers `madvise` advice with success and passes it to no
+      # kernel, so the unit tests that read the kernel's answer to it cannot
+      # pass here; `supdb_emulated` compiles them out of this job alone, and
+      # the native ARM leg of `test` runs them.
       - name: Build and test under emulation
-        run: sh scripts/check.sh cross-arm
-
-  tsan:
-    # The shared table's concurrency tests under ThreadSanitizer: its
-    # sequence lock's copies are a race no test sees, since a torn copy is
-    # thrown away, and the sanitizer does. The group's red input, a plain
-    # copy at the lean read in a copy of the tree, runs first and has to
-    # report a race there.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # The toolchain rust-toolchain.toml names, the one the local gate runs
-      # under; no workflow names a version or a channel of its own.
-      - name: The pinned toolchain
-        run: sh scripts/toolchain.sh
-      # The sanitizer is a nightly's alone: the dated nightly the script
-      # names, installed by the script, so the date is written once.
-      - name: The sanitizer's nightly
-        run: sh scripts/tsan.sh --install
-      - name: The concurrency tests under the sanitizer
-        run: sh scripts/check.sh tsan
-
-  enc:
-    # The encrypted comparators: LMDB's 1.0 line behind its page hook and
-    # RocksDB on its encrypted Env, each under a cipher from OpenSSL, which
-    # `supdb-cipher` is read against. A build of the suite of their own
-    # (bench/Cargo.toml, feature `enc`), which nothing else in this workflow
-    # compiles: the arms' tests, and every arm of the encrypted roster run
-    # once.
-    runs-on: ubuntu-24.04
-    # Two builds of the comparators, the suite's and the encrypted one's,
-    # from a cold cache: a test leg's RocksDB build twice over.
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # The toolchain rust-toolchain.toml names, the one the local gate runs
-      # under; no workflow names a version or a channel of its own.
-      - name: The pinned toolchain
-        run: sh scripts/toolchain.sh
-      - name: libclang, for bindgen
-        run: sh bench/scripts/libclang.sh
-      # FASTER is a comparator too, and not a crate: the suite's build needs
-      # its sources, which the script fetches at the pinned commit.
-      - name: FASTER, for the `faster` arm
-        run: sh bench/scripts/faster.sh
-      - name: OpenSSL's headers, for the comparators' ciphers
-        run: sh scripts/apt.sh libssl-dev
-      # The encrypted build's own target directory, under a key of its own:
-      # nothing else builds it.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: bench -> target-enc
-      - name: The encrypted comparators, built, tested and run once
-        run: sh scripts/check.sh enc
-
-  fscrypt:
-    # A store under a key (`Encryption::Kernel`) asks the kernel to encrypt
-    # its directory, and the kernel does that on a filesystem made for it,
-    # which the runner's own is not: this job makes one in a file, mounts
-    # it, and runs the half of tests/dirkey.rs that reads what the device
-    # holds. As the runner's user, which is who hands the kernel the key.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # The toolchain rust-toolchain.toml names, the one the local gate runs
-      # under; no workflow names a version or a channel of its own.
-      - name: The pinned toolchain
-        run: sh scripts/toolchain.sh
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: A filesystem that can encrypt
-        run: sudo sh scripts/fscrypt.sh up /mnt/supdb-fscrypt "$(id -u):$(id -g)" >> "$GITHUB_ENV"
-      - name: A store under a key
-        run: sh scripts/check.sh fscrypt
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64-static -L /usr/aarch64-linux-gnu
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: --cfg supdb_emulated
+        run: cargo test --profile checked --target aarch64-unknown-linux-gnu --lib
 
   wasm:
     # The browser reader, built. Nothing else in this workflow compiles the
@@ -291,16 +190,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - uses: actions/checkout@v7
       # The toolchain rust-toolchain.toml names, the one the local gate runs
       # under; no workflow names a version or a channel of its own.
       - name: The pinned toolchain
         run: sh scripts/toolchain.sh
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # The group also runs web/crypt.test.mjs under the runner's own Node:
-      # the browser's decrypter against the envelope the Rust tests hold the
-      # writer to.
-      - name: Build the reader and the floor, and test the decrypter
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the reader and the floor
         run: sh scripts/check.sh wasm

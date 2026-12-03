@@ -63,7 +63,7 @@ fn coding() -> u8 {
 /// The block coding's encoder (`--parse CHAINS`): none `lz4_flex`'s greedy
 /// one, the build's default; else the engine's parsing encoder, zero its
 /// shipped lazy parse and a count its greedy parse over that many chain
-/// positions (`FillScratch::parse`, `FillScratch::parse_chains`).
+/// positions (`Options::zpages_parse`, `Options::zpages_parse_chains`).
 static PARSE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
 
 fn parse_into(s: &mut FillScratch) {
