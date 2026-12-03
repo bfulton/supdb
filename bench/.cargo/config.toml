@@ -44,8 +44,8 @@ rustflags = ["-Ctarget-feature=+crc,+aes,+sha2"]
 # `cc` set. The RocksDB macro is C++ alone.
 [env]
 CFLAGS_x86_64_unknown_linux_gnu = "-march=x86-64-v3 -mpclmul -fomit-frame-pointer -momit-leaf-frame-pointer -fno-stack-protector -fcf-protection=none -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-semantic-interposition"
-CXXFLAGS_x86_64_unknown_linux_gnu = "-march=x86-64-v3 -mpclmul -fomit-frame-pointer -momit-leaf-frame-pointer -fno-stack-protector -fcf-protection=none -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-semantic-interposition"
+CXXFLAGS_x86_64_unknown_linux_gnu = "-march=x86-64-v3 -mpclmul -fomit-frame-pointer -momit-leaf-frame-pointer -fno-stack-protector -fcf-protection=none -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-semantic-interposition -DROCKSDB_AUXV_GETAUXVAL_PRESENT -DROCKSDB_FALLOCATE_PRESENT -DROCKSDB_RANGESYNC_PRESENT -DROCKSDB_PTHREAD_ADAPTIVE_MUTEX -DROCKSDB_MALLOC_USABLE_SIZE -DHAVE_UINT128_EXTENSION -faligned-new -DHAVE_ALIGNED_NEW"
 CFLAGS_aarch64_unknown_linux_gnu = "-march=armv8-a+crc+crypto -fno-omit-frame-pointer -momit-leaf-frame-pointer -fno-stack-protector -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-semantic-interposition"
-CXXFLAGS_aarch64_unknown_linux_gnu = "-march=armv8-a+crc+crypto -fno-omit-frame-pointer -momit-leaf-frame-pointer -fno-stack-protector -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-semantic-interposition -DROCKSDB_AUXV_GETAUXVAL_PRESENT"
+CXXFLAGS_aarch64_unknown_linux_gnu = "-march=armv8-a+crc+crypto -fno-omit-frame-pointer -momit-leaf-frame-pointer -fno-stack-protector -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-semantic-interposition -DROCKSDB_AUXV_GETAUXVAL_PRESENT -DROCKSDB_FALLOCATE_PRESENT -DROCKSDB_RANGESYNC_PRESENT -DROCKSDB_PTHREAD_ADAPTIVE_MUTEX -DROCKSDB_MALLOC_USABLE_SIZE -DHAVE_UINT128_EXTENSION -faligned-new -DHAVE_ALIGNED_NEW"
 CFLAGS_aarch64_apple_darwin = "-fno-omit-frame-pointer -momit-leaf-frame-pointer -fno-stack-protector -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0"
-CXXFLAGS_aarch64_apple_darwin = "-fno-omit-frame-pointer -momit-leaf-frame-pointer -fno-stack-protector -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0"
+CXXFLAGS_aarch64_apple_darwin = "-fno-omit-frame-pointer -momit-leaf-frame-pointer -fno-stack-protector -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -DHAVE_FULLFSYNC -DHAVE_UINT128_EXTENSION -faligned-new -DHAVE_ALIGNED_NEW"
