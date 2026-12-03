@@ -1,5 +1,0 @@
-bench ab: supdb-ingestcipher against supdb-ingest at 300000 keys, scans of 100, 3 pairs after a warmup, passes recover
-     1s  rep 0/3 (warmup)
-     3s  rep 1/3
-     4s  rep 2/3
-     6s  rep 3/3

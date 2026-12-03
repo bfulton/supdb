@@ -1,9 +1,0 @@
-name h54-full-ids-b
-dir /home/user/h54/bench
-cmd ./target/release/bench run --scale full --reps 7 --top 3000000 --arms supdb,lmdb,rocksdb-tuned,supdb-ingest,lmdb-nosync,rocksdb-tuned-nosync --keys ids --out /home/user/base/h54rows
-tmpdir /home/user/base/tmp/h54-full-ids-b
-/dev/vda        252G   50G   19G  73% /
-env-check: (end)
-start 2026-12-02T01:30:31Z
-end 2026-12-02T02:01:45Z
-exit 1

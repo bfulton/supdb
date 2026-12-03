@@ -1,9 +1,0 @@
-name h54-quick-num-3
-dir /home/user/h54/bench
-cmd ./target/release/bench run --resume runs-ci/inflight/20261202T195320Z-5488cd3
-tmpdir /home/user/base/tmp/h54-quick-num-3
-/dev/vda        252G   56G   13G  82% /
-env-check: (end)
-start 2026-12-02T20:11:18Z
-end 2026-12-02T20:14:53Z
-exit 1

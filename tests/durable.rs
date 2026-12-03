@@ -17245,7 +17245,7 @@ fn forged_anchors_in_a_torn_value_do_not_refuse_the_store() {
 
 // ---------------------------------------------------------------------
 // The paged log's honest power cuts, by model (`release/findings/
-// wal-pages.md`, the coordinator's first note): from the writes and the
+// wal-pages.md` at `1c46db23`): from the writes and the
 // syncs as the store issued them, every state a power cut may leave at
 // each cut point, under each policy, across seals, rotations, recycled
 // files and a resume; each opens and holds every commit a returned sync

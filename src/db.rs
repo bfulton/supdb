@@ -6821,8 +6821,8 @@ impl Wal {
 
     /// Where a write at the file's end is to name more in the header of
     /// the page it begins in than the header names: every commit before it
-    /// that a sync covered (`release/findings/wal-pages.md`, the header
-    /// raised at each append). The write then begins at the page's start,
+    /// that a sync covered (`release/findings/wal-pages.md` at `1c46db23`,
+    /// the header raised at each append). The write then begins at the page's start,
     /// the offset returned, with the header returned, the page's bytes on
     /// the file after it (`tail`) and its own: one write, whose bytes
     /// before the file's end are the ones there but the header's. A power

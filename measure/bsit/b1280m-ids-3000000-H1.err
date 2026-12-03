@@ -1,6 +1,0 @@
-bench: bound 1342177280 bytes in group /sys/fs/cgroup/memory/process_api/01a22f3f-da65-7684-ad7e-ce0b7c2c0dae/claude-code-bash/supdb-bench-16699
-bench: each pass in a group of its own with the bound on it, this process in none
-bench ab: supdb against lmdb-nordahead at 3000000 keys (ids for keys), scans of 100, 3 pairs, each pass in a process of its own, under a bound of 1342177280 bytes, passes load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag, ops divided by 10
-   236s  rep 1/3
-   518s  rep 2/3
-   763s  rep 3/3

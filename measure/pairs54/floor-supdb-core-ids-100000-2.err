@@ -1,9 +1,0 @@
-bench ab: supdb against supdb at 100000 keys (ids for keys), scans of 100, 7 pairs after a warmup, passes load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag,recover
-     4s  rep 0/7 (warmup)
-     8s  rep 1/7
-    13s  rep 2/7
-    17s  rep 3/7
-    20s  rep 4/7
-    24s  rep 5/7
-    28s  rep 6/7
-    32s  rep 7/7
