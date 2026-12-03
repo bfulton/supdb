@@ -184,6 +184,31 @@ fn cold_samples(dir: &Path) -> std::collections::BTreeMap<String, Vec<f64>> {
         .collect()
 }
 
+/// What a run's stderr says of an arm's cold cell at a rung: that it ran,
+/// by the line that carries its measure, and that it was left out, by the
+/// line that says so. The two begin alike, `coldread ARM SIZE:`, so a look
+/// for that much alone read a cell left out as one that ran, on every
+/// machine that reads no last-level cache.
+fn cold_lines(err: &str, arm: &str, size: u64) -> (bool, bool) {
+    let head = format!("coldread {arm} {size}:");
+    let of = |what: &str| err.lines().any(|l| l.contains(&head) && l.contains(what));
+    (of("ns a get cold"), of("left out"))
+}
+
+/// The two lines a run prints for the cell, as `run` formats them, each
+/// read for what it is and neither for the other.
+#[test]
+fn a_cold_cell_left_out_is_not_read_as_one_that_ran() {
+    let ran = "coldread supdb 10000: 412 ns a get cold, 301 unchurned, cold slower in 31 of 32 rounds of 256 gets";
+    let left = "coldread supdb 10000: left out, the machine read no last-level cache";
+    assert_eq!(cold_lines(ran, "supdb", 10000), (true, false));
+    assert_eq!(cold_lines(left, "supdb", 10000), (false, true));
+    assert_eq!(cold_lines("", "supdb", 10000), (false, false));
+    // Another arm's line, and another rung's, are not this cell's.
+    assert_eq!(cold_lines(ran, "lmdb", 10000), (false, false));
+    assert_eq!(cold_lines(ran, "supdb", 100000), (false, false));
+}
+
 /// A run's cold reads enter its row, a sample a rep, for an arm that scans
 /// and for one that does not; a pairing carries them under the row's name;
 /// and a run that leaves them out carries none, as no run does on a machine
@@ -219,9 +244,10 @@ fn a_runs_cold_reads_enter_its_row_and_a_pairing_carries_them() {
     let (_, err) = text(&o);
     assert!(o.status.success(), "{err}");
     assert_eq!(
-        err.contains("coldread supdb 10000:"),
-        has,
-        "the cold reads ran where the machine has the cell: {err}"
+        cold_lines(&err, "supdb", 10000),
+        (has, !has),
+        "the cold reads ran where the machine has the cell, and said they were left out where \
+         it has not: {err}"
     );
     let cold = cold_samples(&out.join("passes").join("quick"));
     if has {
