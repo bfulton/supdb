@@ -129,6 +129,16 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   0.89x and the pass after a full rewrite at 0.88x at three hundred
   thousand keys. Done when each is paired in the row's order and won or
   decomposed.
+- [ ] **The held arm under a bound beside FASTER.** In the bounded rows
+  at `5488cd3c` FASTER leads the held arm of that roster
+  (`supdb-heldpart`) with every rep apart: the shuffled load 2.0x to 2.4x
+  at three million keys and 2.4x to 2.7x at ten million over numbered
+  keys, 1.4x to 1.7x over ids; the lag sweep's bursts at ten million 1.4x
+  to 1.7x and its full rewrite at three million 1.1x to 1.6x; A, B and F at three million 1.1x to 1.6x and the scrambled
+  mixes 1.05x to 1.5x; and the read's p99 at both rungs. Done when each
+  reads level or ahead in both orders of a pairing under both bounds, or
+  the difference is stated in `bench/DESIGN.md` as what the held arm's
+  ordered scans and reopen cost it.
 - [ ] **Buffered bursts at a million keys and up.** The full row at
   `a728c4c` reads the buffered arm's lag bursts at 0.62x to 0.84x of
   RocksDB's at one and three million keys, and its one-percent burst below
@@ -175,10 +185,14 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   ten million keys under 1 GiB it reads 0.6x to 0.9x of LMDB: the merge
   debt written beside it, and a working set larger than the bound. At
   three million keys under 1.25 GiB, where the store fits, the same pass
-  over ids reads 0.4x of LMDB, at the freeze as at the head (4.3e6 to
-  4.7e6 entries a second, and 3.7e6 to 6.8e6, against 1.1e7 to 1.3e7: the
-  bounded rows of ids at `b3a043dc` and at `5488cd3c`), where over
-  numbered keys it is ahead. In the head's row the arm without the
+  over ids reads a sixth to two fifths of LMDB's, at the freeze as at the
+  head: 2.1e6 and 4.2e6 entries a second with the suite at `b3a043dc` and
+  3.1e6 and 5.4e6 at `4485d54e`, against LMDB's 1.3e7 to 1.4e7, in four
+  alternated sittings (`bench ab --arms supdb,lmdb-nordahead --size
+  3000000 --bound 1342177280 --ops-div 10 --reps 3 --keys ids --passes
+  load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag`),
+  and 3.7e6 to 6.8e6 against 1.1e7 to 1.3e7 in the bounded row of ids at
+  `5488cd3c`; over numbered keys it is ahead. In the head's row the arm without the
   engine's advice (`supdb-noadvice`) reads that pass at 1.5e7 to 2.3e7,
   ahead of LMDB and three and a half times the default arm, so the advice
   is the first thing to price there. Under 1 GiB the head's row reads the
@@ -539,8 +553,9 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   slower.
 - [ ] **Keys that are no run of numbers.** The sparse stride form is not the
   default anywhere, the block form's threaded scans trail LMDB over ids, and
-  `supdb-nocache` was killed once. Every ids row is at `a728c4c`, before #28
-  to #35. Over ids LMDB without sync leads the buffered arm's scrambled E
+  `supdb-nocache` was killed once. Rows of ids are banked at `5488cd3c`,
+  the full row and the bounded rows under both bounds, with no kill; the
+  rows before them are at `a728c4c`, before #28 to #35. Over ids LMDB without sync leads the buffered arm's scrambled E
   at ten thousand keys by 1.20x and 1.28x in a pairing's two orders, and at
   thirty thousand by 1.07x and 1.11x, as it did at the freeze (1.29x and
   1.34x, 1.07x and 1.15x), where over numbered keys the cell reads level
@@ -549,8 +564,8 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   --keys ids --passes
   load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled
   --reps 10`, and at 30000, at `4485d54e` and with the suite at
-  `b3a043dc`). Done when an ids row is taken again, each has its pairing,
-  and the scrambled E leads over ids under both policies.
+  `b3a043dc`). Done when each lead a comparator holds in those rows has its
+  pairing, and the scrambled E leads over ids under both policies.
   Design: `docs/engine.md`, "Out of core: keys that are no run of numbers".
 - [ ] **A budget read where the load ends.** The selector's buy reads the
   budget with the process at its smallest. Done when it counts what the
