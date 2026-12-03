@@ -453,17 +453,12 @@ export async function openCached(wasm, cache) {
 /// This is the asynchronous half, and the only asynchronous half. It is a
 /// worker-only call: `createSyncAccessHandle` does not exist on the main
 /// thread.
-///
-/// `decrypt`, for an encrypted object, is what turns the downloaded bytes
-/// into the file's: `(bytes) => decryptObject(bytes, key)` from `crypt.mjs`.
-/// The file in OPFS is then the plaintext.
-export async function fetchIntoOpfs(url, name, { decrypt } = {}) {
+export async function fetchIntoOpfs(url, name) {
   const root = await navigator.storage.getDirectory();
   const file = await root.getFileHandle(name, { create: true });
   const res = await fetch(url);
   if (!res.ok) throw new Error(`supdb: ${url} answered ${res.status}`);
-  let bytes = new Uint8Array(await res.arrayBuffer());
-  if (decrypt) bytes = await decrypt(bytes);
+  const bytes = new Uint8Array(await res.arrayBuffer());
   const handle = await file.createSyncAccessHandle();
   handle.truncate(0);
   handle.write(bytes, { at: 0 });

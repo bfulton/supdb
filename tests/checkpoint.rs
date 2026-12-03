@@ -64,7 +64,7 @@ fn small(background: bool) -> Options {
         partition_bytes: Some(32 << 10),
         l0_trigger: 2,
         publish_in_background: background,
-        ..common::options()
+        ..Options::default()
     }
 }
 
@@ -168,8 +168,7 @@ fn a_checkpoint_reads_what_the_store_read_at_the_call_and_is_a_store_of_its_own(
 #[test]
 fn a_checkpoint_shares_its_segments_and_outlives_the_merges_that_retire_them() {
     let (d, c) = dirs("outlives");
-    // One inode under two names: a store of files (`common::files`).
-    let mut db = a_store_with_everything(&d, common::files(small(true)));
+    let mut db = a_store_with_everything(&d, small(true));
     db.checkpoint(&c).unwrap();
     let at_call = dump(&db);
     let shared = seg_names(&c);
@@ -239,10 +238,6 @@ fn a_checkpoint_at_a_path_that_exists_is_refused_and_nothing_changes() {
     let mut db = a_store_with_everything(&d, small(true));
     db.flush().unwrap();
     db.settle().unwrap();
-    // The form files a forced form builds behind the landings joined too,
-    // as the stride switch has it (`common::options`): a build in flight
-    // renames its temp name over the listing below.
-    db.zpages_settle().unwrap();
     let before = dump(&db);
     let files = |p: &Path| -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(p)
@@ -337,7 +332,7 @@ fn a_checkpoint_carries_on_from_the_stores_sequence() {
     let opts = || Options {
         seal_bytes: 16 << 10,
         compact: false,
-        ..common::options()
+        ..Options::default()
     };
     let mut db = Db::create(&d, opts()).unwrap();
     for round in 0..4u32 {
@@ -393,9 +388,9 @@ fn a_checkpoint_carries_on_from_the_stores_sequence() {
 #[test]
 fn a_checkpoint_of_an_empty_store_is_an_empty_store() {
     let (d, c) = dirs("empty");
-    let mut db = Db::create(&d, common::options()).unwrap();
+    let mut db = Db::create(&d, Options::default()).unwrap();
     db.checkpoint(&c).unwrap();
-    let mut ck = Db::open(&c, common::options()).unwrap();
+    let mut ck = Db::open(&c, Options::default()).unwrap();
     assert_eq!(dump(&ck), Vec::new());
     ck.append(b"k", b"v");
     ck.commit().unwrap();
@@ -423,8 +418,7 @@ fn a_checkpoint_on_another_filesystem_is_a_copy() {
     }
     let c = shm.join(format!("supdb-next-checkpoint-copy-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&c);
-    // Each file under its name in both directories: a store of files.
-    let mut db = a_store_with_everything(&d, common::files(small(true)));
+    let mut db = a_store_with_everything(&d, small(true));
     db.checkpoint(&c).unwrap();
     let at_call = dump(&db);
     for name in seg_names(&c) {

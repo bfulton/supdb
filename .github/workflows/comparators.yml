@@ -23,70 +23,24 @@ env:
 
 jobs:
   check:
-    # One image, named once: the key of the kept db_bench below carries it,
-    # since the binary is that image's compiler's.
-    strategy:
-      matrix:
-        runner: [ubuntu-24.04]
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-latest
     timeout-minutes: 300
     steps:
-      - uses: actions/checkout@v7
-      # The toolchain rust-toolchain.toml names, the one the local gate runs
-      # under; no workflow names a version or a channel of its own.
-      - name: The pinned toolchain
-        run: sh scripts/toolchain.sh
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - name: libclang, for bindgen
         run: sh bench/scripts/libclang.sh
-      # FASTER is a comparator too, and not a crate: the script fetches its
-      # sources at the pinned commit and installs the libraries they link.
-      # It does nothing off Linux x86-64, where there is no `faster` arm.
-      - name: FASTER, for the `faster` arm
-        run: sh bench/scripts/faster.sh
-      # db_bench is five minutes of RocksDB's C++, a third of this job, and
-      # a function of the tree the lockfile pins, the flags in
-      # comparators.sh and this image's compiler: the script keeps the
-      # binary in the directory this step carries from run to run, under a
-      # key made of the three. GitHub removes a cache nothing has read for
-      # seven days and this job's schedule is weekly, so a scheduled run
-      # may find it gone and build. Restored here and saved by a step of
-      # its own after the table: the one action that does both saves only
-      # where the job passed, and a cell under the margin fails the job.
-      - uses: actions/cache/restore@v6
-        id: tools
-        with:
-          path: bench/comparators-tools
-          key: comparators-tools-${{ matrix.runner }}-${{ runner.arch }}-${{ hashFiles('bench/Cargo.lock', 'bench/scripts/comparators.sh') }}
-      # Only where db_bench is to be built: a kept one has gflags linked
-      # into it and needs neither. cmake is on the image, and is installed
-      # only where it is not.
       - name: cmake and gflags, for db_bench
-        if: steps.tools.outputs.cache-hit != 'true'
         run: |
           set -eu
-          if command -v cmake >/dev/null; then
-            sh scripts/apt.sh libgflags-dev
-          else
-            sh scripts/apt.sh cmake libgflags-dev
-          fi
-      # `workspace -> target`, the target a path inside its workspace: see
-      # the `test` job of ci.yml. The key is the one every job that builds
-      # the suite's binary alone shares: see the `quick` job there.
+          sudo apt-get update
+          sudo apt-get install -y cmake libgflags-dev
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: bench -> target
-          shared-key: bench
+          workspaces: bench -> bench/target
       - name: The tools, the suite's two arms, and the table
-        env:
-          COMPARATORS_TOOLS: ${{ github.workspace }}/bench/comparators-tools
         run: sh bench/scripts/comparators.sh comparators-ci
-      # The db_bench this run built, whatever the table said of the cells.
-      - uses: actions/cache/save@v6
-        if: always() && steps.tools.outputs.cache-hit != 'true' && hashFiles('bench/comparators-tools/db_bench-*') != ''
-        with:
-          path: bench/comparators-tools
-          key: ${{ steps.tools.outputs.cache-primary-key }}
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: comparators
