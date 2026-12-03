@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="760" height="420" viewBox="0 0 760 420" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" fill="#1b1b1b">
 <rect width="760" height="420" fill="white"/>
-<text x="72" y="28" font-size="15" font-weight="600">At 3×10⁵ keys supdb is 1.8× ahead of LMDB and 5.5× ahead of RocksDB</text>
+<text x="72" y="28" font-size="15" font-weight="600">At 3×10⁵ keys supdb is 2.4× ahead of LMDB and 5.3× ahead of RocksDB</text>
 <text x="72" y="47" font-size="12">Point reads, aggregate throughput on 2 threads, durable per batch, to 3×10⁵ keys</text>
-<text x="72" y="64" font-size="11" fill="#6b6b6b">aarch64/unknown/4c/16g/hyper-v · 8047cc6 · 2026-12-03 · median with 95% CI over 5 reps</text>
+<text x="72" y="64" font-size="11" fill="#6b6b6b">aarch64/unknown/4c/16g/hyper-v · 33eb928 · 2026-12-03 · median with 95% CI over 5 reps</text>
 <line x1="72" y1="372" x2="610" y2="372" stroke="#c8c8c8" stroke-width="1"/>
 <line x1="72" y1="88" x2="72" y2="372" stroke="#c8c8c8" stroke-width="1"/>
 <line x1="98.3" y1="372" x2="98.3" y2="378" stroke="#c8c8c8" stroke-width="1"/>
@@ -14,52 +14,49 @@
 <text x="610" y="408" font-size="11" text-anchor="end" fill="#6b6b6b">keys</text>
 <line x1="67" y1="372.0" x2="72" y2="372.0" stroke="#c8c8c8" stroke-width="1"/>
 <text x="63" y="376.0" font-size="11" text-anchor="end" fill="#6b6b6b">0</text>
-<line x1="67" y1="301.0" x2="72" y2="301.0" stroke="#c8c8c8" stroke-width="1"/>
-<text x="63" y="305.0" font-size="11" text-anchor="end" fill="#6b6b6b">5M</text>
-<line x1="67" y1="230.0" x2="72" y2="230.0" stroke="#c8c8c8" stroke-width="1"/>
-<text x="63" y="234.0" font-size="11" text-anchor="end" fill="#6b6b6b">10M</text>
-<line x1="67" y1="159.0" x2="72" y2="159.0" stroke="#c8c8c8" stroke-width="1"/>
-<text x="63" y="163.0" font-size="11" text-anchor="end" fill="#6b6b6b">15M</text>
+<line x1="67" y1="277.3" x2="72" y2="277.3" stroke="#c8c8c8" stroke-width="1"/>
+<text x="63" y="281.3" font-size="11" text-anchor="end" fill="#6b6b6b">10M</text>
+<line x1="67" y1="182.7" x2="72" y2="182.7" stroke="#c8c8c8" stroke-width="1"/>
+<text x="63" y="186.7" font-size="11" text-anchor="end" fill="#6b6b6b">20M</text>
 <line x1="67" y1="88.0" x2="72" y2="88.0" stroke="#c8c8c8" stroke-width="1"/>
-<text x="63" y="92.0" font-size="11" text-anchor="end" fill="#6b6b6b">20M</text>
+<text x="63" y="92.0" font-size="11" text-anchor="end" fill="#6b6b6b">30M</text>
 <text x="10" y="80" font-size="11" text-anchor="start" fill="#6b6b6b">reads/s</text>
-<path d="M98.3,314.5 L255.1,329.3 L426.9,341.8 L583.7,351.1 L583.7,352.0 L426.9,344.8 L255.1,331.7 L98.3,318.1 Z" fill="#8c8c8c" fill-opacity="0.10"/>
-<path d="M98.3,249.6 L255.1,273.6 L426.9,289.8 L583.7,303.4 L583.7,311.7 L426.9,293.7 L255.1,279.0 L98.3,253.3 Z" fill="#8c8c8c" fill-opacity="0.10"/>
-<path d="M98.3,125.7 L255.1,154.0 L426.9,208.2 L583.7,244.4 L583.7,267.7 L426.9,244.8 L255.1,169.5 L98.3,140.8 Z" fill="#2b6cb0" fill-opacity="0.10"/>
-<path d="M98.3,122.5 L255.1,150.8 L426.9,206.6 L583.7,244.8 L583.7,263.5 L426.9,233.9 L255.1,172.1 L98.3,134.4 Z" fill="#2b6cb0" fill-opacity="0.10"/>
-<path d="M98.3,129.3 L255.1,159.7 L426.9,209.5 L583.7,243.7 L583.7,261.4 L426.9,241.7 L255.1,168.4 L98.3,137.6 Z" fill="#2b6cb0" fill-opacity="0.10"/>
-<path d="M98.3,124.3 L255.1,151.9 L426.9,225.1 L583.7,244.6 L583.7,266.2 L426.9,244.1 L255.1,165.4 L98.3,135.7 Z" fill="#2b6cb0" fill-opacity="0.10"/>
-<path d="M98.3,125.8 L255.1,159.3 L426.9,216.7 L583.7,250.7 L583.7,266.4 L426.9,255.4 L255.1,170.1 L98.3,136.7 Z" fill="#2b6cb0" fill-opacity="0.10"/>
-<path d="M98.3,127.8 L255.1,159.7 L426.9,229.3 L583.7,243.4 L583.7,265.7 L426.9,244.5 L255.1,171.3 L98.3,140.4 Z" fill="#2b6cb0" fill-opacity="0.10"/>
-<path d="M98.3,126.9 L255.1,152.3 L426.9,199.5 L583.7,250.3 L583.7,262.1 L426.9,229.8 L255.1,170.2 L98.3,140.3 Z" fill="#8c8c8c" fill-opacity="0.10"/>
-<path d="M98.3,124.1 L255.1,164.8 L426.9,220.8 L583.7,241.3 L583.7,266.1 L426.9,232.4 L255.1,167.8 L98.3,134.8 Z" fill="#1b1b1b" fill-opacity="0.10"/>
-<path d="M98.3,316.4 L255.1,331.0 L426.9,343.6 L583.7,351.7 " fill="none" stroke="#8c8c8c" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="7,4"/>
-<path d="M98.3,252.4 L255.1,273.9 L426.9,291.9 L583.7,309.1 " fill="none" stroke="#8c8c8c" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
-<path d="M98.3,133.7 L255.1,162.8 L426.9,218.7 L583.7,260.9 " fill="none" stroke="#2b6cb0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="2,3"/>
-<path d="M98.3,130.4 L255.1,165.6 L426.9,228.2 L583.7,260.5 " fill="none" stroke="#2b6cb0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="7,4"/>
-<path d="M98.3,133.5 L255.1,166.3 L426.9,231.9 L583.7,254.5 " fill="none" stroke="#2b6cb0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
-<path d="M98.3,132.8 L255.1,159.1 L426.9,233.8 L583.7,256.5 " fill="none" stroke="#2b6cb0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="6,2"/>
-<path d="M98.3,129.7 L255.1,162.7 L426.9,232.0 L583.7,255.8 " fill="none" stroke="#2b6cb0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="8,2"/>
-<path d="M98.3,134.4 L255.1,163.8 L426.9,239.6 L583.7,249.9 " fill="none" stroke="#2b6cb0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="4,2"/>
-<path d="M98.3,133.9 L255.1,163.7 L426.9,221.6 L583.7,260.4 " fill="none" stroke="#8c8c8c" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="2,3"/>
-<path d="M98.3,127.3 L255.1,166.5 L426.9,229.5 L583.7,260.6 " fill="none" stroke="#1b1b1b" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="618.0" y="253.9" font-size="11" fill="#2b6cb0">supdb (forms at ingest)</text>
-<line x1="612.0" y1="254.5" x2="616.0" y2="262.9" stroke="#2b6cb0" stroke-width="0.75"/>
-<text x="618.0" y="266.9" font-size="11" fill="#2b6cb0">supdb (no advice)</text>
-<line x1="612.0" y1="255.8" x2="616.0" y2="275.9" stroke="#2b6cb0" stroke-width="0.75"/>
-<text x="618.0" y="279.9" font-size="11" fill="#2b6cb0">supdb (settle at commit, no forms)</text>
-<line x1="612.0" y1="256.5" x2="616.0" y2="288.9" stroke="#2b6cb0" stroke-width="0.75"/>
-<text x="618.0" y="292.9" font-size="11" fill="#2b6cb0">supdb (a snapshot per handle)</text>
-<line x1="612.0" y1="260.4" x2="616.0" y2="301.9" stroke="#8c8c8c" stroke-width="0.75"/>
-<text x="618.0" y="305.9" font-size="11" fill="#8c8c8c">supdb (no compact form)</text>
-<line x1="612.0" y1="260.5" x2="616.0" y2="314.9" stroke="#2b6cb0" stroke-width="0.75"/>
-<text x="618.0" y="318.9" font-size="11" fill="#2b6cb0">supdb (no block cache)</text>
-<line x1="612.0" y1="260.6" x2="616.0" y2="327.9" stroke="#1b1b1b" stroke-width="0.75"/>
-<text x="618.0" y="331.9" font-size="11" fill="#1b1b1b">supdb</text>
-<line x1="612.0" y1="260.9" x2="616.0" y2="340.9" stroke="#2b6cb0" stroke-width="0.75"/>
-<text x="618.0" y="344.9" font-size="11" fill="#2b6cb0">supdb (256 MB block cache)</text>
-<line x1="612.0" y1="309.1" x2="616.0" y2="353.9" stroke="#8c8c8c" stroke-width="0.75"/>
-<text x="618.0" y="357.9" font-size="11" fill="#8c8c8c">LMDB</text>
-<line x1="612.0" y1="351.7" x2="616.0" y2="366.9" stroke="#8c8c8c" stroke-width="0.75"/>
-<text x="618.0" y="370.9" font-size="11" fill="#8c8c8c">RocksDB</text>
+<path d="M98.3,321.1 L255.1,327.5 L426.9,335.6 L583.7,344.1 L583.7,345.9 L426.9,338.0 L255.1,329.6 L98.3,322.7 Z" fill="#8c8c8c" fill-opacity="0.10"/>
+<path d="M98.3,277.7 L255.1,288.8 L426.9,303.7 L583.7,311.0 L583.7,312.0 L426.9,304.4 L255.1,289.9 L98.3,278.6 Z" fill="#8c8c8c" fill-opacity="0.10"/>
+<path d="M98.3,159.0 L255.1,188.0 L426.9,204.2 L583.7,226.0 L583.7,239.9 L426.9,224.3 L255.1,195.3 L98.3,166.6 Z" fill="#2b6cb0" fill-opacity="0.10"/>
+<path d="M98.3,156.9 L255.1,188.4 L426.9,204.3 L583.7,224.9 L583.7,234.5 L426.9,210.9 L255.1,198.7 L98.3,172.2 Z" fill="#2b6cb0" fill-opacity="0.10"/>
+<path d="M98.3,156.4 L255.1,191.6 L426.9,206.8 L583.7,226.5 L583.7,240.5 L426.9,218.2 L255.1,195.5 L98.3,166.5 Z" fill="#2b6cb0" fill-opacity="0.10"/>
+<path d="M98.3,158.7 L255.1,185.9 L426.9,207.6 L583.7,222.1 L583.7,232.5 L426.9,226.0 L255.1,193.8 L98.3,169.6 Z" fill="#2b6cb0" fill-opacity="0.10"/>
+<path d="M98.3,161.5 L255.1,189.8 L426.9,206.5 L583.7,223.6 L583.7,232.1 L426.9,325.0 L255.1,201.7 L98.3,182.6 Z" fill="#2b6cb0" fill-opacity="0.10"/>
+<path d="M98.3,155.2 L255.1,189.6 L426.9,207.0 L583.7,225.7 L583.7,232.2 L426.9,222.2 L255.1,195.5 L98.3,164.8 Z" fill="#2b6cb0" fill-opacity="0.10"/>
+<path d="M98.3,155.0 L255.1,186.7 L426.9,206.7 L583.7,226.9 L583.7,232.9 L426.9,224.1 L255.1,195.7 L98.3,161.4 Z" fill="#8c8c8c" fill-opacity="0.10"/>
+<path d="M98.3,160.9 L255.1,190.9 L426.9,207.5 L583.7,224.4 L583.7,238.2 L426.9,215.5 L255.1,198.9 L98.3,166.6 Z" fill="#1b1b1b" fill-opacity="0.10"/>
+<path d="M98.3,322.1 L255.1,329.1 L426.9,336.1 L583.7,344.6 " fill="none" stroke="#8c8c8c" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="7,4"/>
+<path d="M98.3,278.2 L255.1,289.3 L426.9,304.2 L583.7,311.7 " fill="none" stroke="#8c8c8c" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M98.3,163.8 L255.1,191.5 L426.9,209.7 L583.7,232.8 " fill="none" stroke="#2b6cb0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="2,3"/>
+<path d="M98.3,165.8 L255.1,192.3 L426.9,209.5 L583.7,227.0 " fill="none" stroke="#2b6cb0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="7,4"/>
+<path d="M98.3,159.9 L255.1,193.1 L426.9,209.7 L583.7,229.3 " fill="none" stroke="#2b6cb0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M98.3,163.9 L255.1,190.8 L426.9,209.6 L583.7,226.9 " fill="none" stroke="#2b6cb0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="6,2"/>
+<path d="M98.3,163.6 L255.1,195.0 L426.9,210.0 L583.7,228.5 " fill="none" stroke="#2b6cb0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="8,2"/>
+<path d="M98.3,162.6 L255.1,194.7 L426.9,207.8 L583.7,231.6 " fill="none" stroke="#2b6cb0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="4,2"/>
+<path d="M98.3,156.2 L255.1,190.7 L426.9,211.9 L583.7,228.5 " fill="none" stroke="#8c8c8c" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="2,3"/>
+<path d="M98.3,162.9 L255.1,197.7 L426.9,207.8 L583.7,228.1 " fill="none" stroke="#1b1b1b" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="618.0" y="230.9" font-size="11" fill="#2b6cb0">supdb (a snapshot per handle)</text>
+<line x1="612.0" y1="227.0" x2="616.0" y2="239.9" stroke="#2b6cb0" stroke-width="0.75"/>
+<text x="618.0" y="243.9" font-size="11" fill="#2b6cb0">supdb (no block cache)</text>
+<line x1="612.0" y1="228.1" x2="616.0" y2="252.9" stroke="#1b1b1b" stroke-width="0.75"/>
+<text x="618.0" y="256.9" font-size="11" fill="#1b1b1b">supdb</text>
+<line x1="612.0" y1="228.5" x2="616.0" y2="265.9" stroke="#8c8c8c" stroke-width="0.75"/>
+<text x="618.0" y="269.9" font-size="11" fill="#8c8c8c">supdb (no compact form)</text>
+<line x1="612.0" y1="228.5" x2="616.0" y2="278.9" stroke="#2b6cb0" stroke-width="0.75"/>
+<text x="618.0" y="282.9" font-size="11" fill="#2b6cb0">supdb (settle at commit, no forms)</text>
+<line x1="612.0" y1="229.3" x2="616.0" y2="291.9" stroke="#2b6cb0" stroke-width="0.75"/>
+<text x="618.0" y="295.9" font-size="11" fill="#2b6cb0">supdb (no advice)</text>
+<line x1="612.0" y1="231.6" x2="616.0" y2="304.9" stroke="#2b6cb0" stroke-width="0.75"/>
+<text x="618.0" y="308.9" font-size="11" fill="#2b6cb0">supdb (forms at ingest)</text>
+<line x1="612.0" y1="232.8" x2="616.0" y2="317.9" stroke="#2b6cb0" stroke-width="0.75"/>
+<text x="618.0" y="321.9" font-size="11" fill="#2b6cb0">supdb (256 MB block cache)</text>
+<line x1="612.0" y1="311.7" x2="616.0" y2="330.9" stroke="#8c8c8c" stroke-width="0.75"/>
+<text x="618.0" y="334.9" font-size="11" fill="#8c8c8c">LMDB</text>
+<text x="618.0" y="348.6" font-size="11" fill="#8c8c8c">RocksDB</text>
 </svg>
