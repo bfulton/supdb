@@ -5312,6 +5312,11 @@ struct MixKinds {
     /// pass before it, and pays for what that pass left.
     get_first: f64,
     get_max: f64,
+    /// The same of its commits: the mix's first sync is the first the
+    /// device takes after the passes before it, and its flush covers what
+    /// they wrote and nobody synced.
+    commit_first: f64,
+    commit_max: f64,
     irq0: [u64; 2],
     /// The engine's seals and the milliseconds its commits spent freezing
     /// at the mix's start (`seals`, `freeze_ms`; zeros for an engine that
@@ -5339,6 +5344,8 @@ impl MixKinds {
             scan_max: 0.0,
             get_first: 0.0,
             get_max: 0.0,
+            commit_first: 0.0,
+            commit_max: 0.0,
             irq0: if on { irq_counts() } else { [0; 2] },
             seals0: if on { seal_counts(e) } else { [0.0; 2] },
         }
@@ -5346,13 +5353,6 @@ impl MixKinds {
 
     fn start(&self) -> Option<Instant> {
         self.on.then(Instant::now)
-    }
-
-    fn add(slot: &mut (u64, f64), t0: Option<Instant>) {
-        if let Some(t0) = t0 {
-            slot.0 += 1;
-            slot.1 += t0.elapsed().as_secs_f64();
-        }
     }
 
     /// A get's time, into the gets' sum and beside it the first and the
@@ -5366,6 +5366,20 @@ impl MixKinds {
             self.get_max = self.get_max.max(d);
             self.gets.0 += 1;
             self.gets.1 += d;
+        }
+    }
+
+    /// A commit's time, into the commits' sum and beside it the first and
+    /// the longest.
+    fn add_commit(&mut self, t0: Option<Instant>) {
+        if let Some(t0) = t0 {
+            let d = t0.elapsed().as_secs_f64();
+            if self.commits.0 == 0 {
+                self.commit_first = d;
+            }
+            self.commit_max = self.commit_max.max(d);
+            self.commits.0 += 1;
+            self.commits.1 += d;
         }
     }
 
@@ -5388,7 +5402,7 @@ impl MixKinds {
             let irq = irq_counts();
             let seals = seal_counts(e);
             eprintln!(
-                "mixkinds {arm} {mix} size {size} ops {ops} gets {} {:.3} scans {} {:.3} first_us {:.1} {:.1} {:.1} {:.1} max_us {:.1} commits {} {:.3} total {:.3} tlb {} cal {} seals {} freeze {:.3} get_first_us {:.1} get_max_us {:.1}",
+                "mixkinds {arm} {mix} size {size} ops {ops} gets {} {:.3} scans {} {:.3} first_us {:.1} {:.1} {:.1} {:.1} max_us {:.1} commits {} {:.3} total {:.3} tlb {} cal {} seals {} freeze {:.3} get_first_us {:.1} get_max_us {:.1} commit_first_us {:.1} commit_max_us {:.1}",
                 self.gets.0,
                 self.gets.1 * 1e3,
                 self.scans.0,
@@ -5406,7 +5420,9 @@ impl MixKinds {
                 seals[0] - self.seals0[0],
                 seals[1] - self.seals0[1],
                 self.get_first * 1e6,
-                self.get_max * 1e6
+                self.get_max * 1e6,
+                self.commit_first * 1e6,
+                self.commit_max * 1e6
             );
         }
     }
@@ -5593,7 +5609,7 @@ fn ycsb(
             let n = wbuf.len() as u64;
             let t0 = kinds.start();
             flush_ycsb(&mut wbuf, e, wbuf_is_insert)?;
-            MixKinds::add(&mut kinds.commits, t0);
+            kinds.add_commit(t0);
             if wbuf_is_insert {
                 committed += n;
                 if dist == KeyDist::Latest {
@@ -5604,7 +5620,7 @@ fn ycsb(
     }
     let t0 = kinds.start();
     flush_ycsb(&mut wbuf, e, wbuf_is_insert)?;
-    MixKinds::add(&mut kinds.commits, t0);
+    kinds.add_commit(t0);
     let total = t.elapsed().as_secs_f64();
     kinds.report(&*e, arm, mix, size, ops, total);
     Ok(total)
