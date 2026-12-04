@@ -10561,9 +10561,10 @@ pub(crate) struct RunWalk {
     end: u64,
     payload: u64,
     /// The furthest file offset a marker standing whole past `end` says a
-    /// returned sync had covered (`DIRECT_MARK_NAMED`); zero where none
-    /// stands there. Past `end`, a commit a sync covered is not read
-    /// (`RunWalk::whole`).
+    /// returned sync had covered (`DIRECT_MARK_NAMED`): the record
+    /// section's start where those markers name nothing, and zero where
+    /// none stands there. Past `end`, a commit a sync covered is not
+    /// read (`RunWalk::whole`).
     named: u64,
 }
 
@@ -21209,6 +21210,84 @@ mod store_format {
         let walk = SegmentWriter::walk_run(&run).unwrap();
         assert_eq!((walk.len(), walk.named), (1950, 0));
         drop(walk);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A value may hold a marker's bytes, and a crash may leave one past
+    /// where the walk ends: it names nothing, since what a marker names
+    /// is believed only under the CRC of the batch its length says lies
+    /// before it and of its own words.
+    #[test]
+    fn a_value_that_holds_a_markers_bytes_names_nothing() {
+        let d = fresh("format-run-forged");
+        let opts = Options {
+            sync: SyncPolicy::EveryN(u32::MAX),
+            ..Options::default()
+        };
+        // A marker's head and tag, a CRC, a length that lies inside the
+        // file, a count, and half the section named.
+        let mut forged = [0u8; DIRECT_MARK_LEN];
+        forged[4..8].copy_from_slice(&DIRECT_MARK_NAMED);
+        forged[8..12].copy_from_slice(&0x5eed_5eedu32.to_le_bytes());
+        forged[12..16].copy_from_slice(&8u32.to_le_bytes());
+        forged[16..20].copy_from_slice(&1u32.to_le_bytes());
+        forged[20..24].copy_from_slice(&(u32::MAX / 2).to_le_bytes());
+        let key = |i: u32| format!("key-{i:08}");
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for b in 0..8u32 {
+            for j in 0..200u32 {
+                let v: &[u8] = if b >= 4 { &forged } else { b"value-of-sixteen" };
+                db.append(key(b * 200 + j).as_bytes(), v);
+            }
+            db.commit().unwrap();
+        }
+        db.crash();
+        let run = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .find(|e| {
+                e.file_name().to_string_lossy().starts_with("direct-")
+                    && e.metadata().unwrap().len() > 0
+            })
+            .expect("premise: a run under its temp name")
+            .path();
+        let mut file = std::fs::read(&run).unwrap();
+        let walk = SegmentWriter::walk_run(&run).unwrap();
+        assert_eq!(
+            (walk.len(), walk.named),
+            (1600, 0),
+            "premise: the run whole"
+        );
+        let end = walk.end as usize;
+        drop(walk);
+        assert!(
+            file.windows(DIRECT_MARK_LEN)
+                .filter(|w| *w == forged)
+                .count()
+                == 800,
+            "premise: the values lie in the file as written"
+        );
+        // A sector that never reached the device, in the second commit;
+        // nothing was synced, so it is a tail.
+        let hole = RunWalk::BASE + (end - RunWalk::BASE) / 5;
+        file[hole..hole + 512].fill(0);
+        std::fs::write(&run, &file).unwrap();
+        let walk = SegmentWriter::walk_run(&run).unwrap();
+        // The markers past the hole stand and name nothing, which is the
+        // section's start; no value is taken for one.
+        assert_eq!((walk.len(), walk.named), (200, RunWalk::BASE as u64));
+        assert!(walk.whole(&run).is_ok());
+        drop(walk);
+        let db = Db::open(&d, opts).expect("a tail with a value that holds a marker's bytes");
+        let held = (0..1600u32)
+            .filter(|&i| {
+                let mut got = 0;
+                db.read_all(key(i).as_bytes(), |_| got += 1).unwrap();
+                got == 1
+            })
+            .count();
+        assert_eq!(held, 200);
+        db.crash();
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -43223,9 +43302,9 @@ impl Db {
         // store is this version's from its first write on, and a release
         // from before must be refused by the manifest before it reads a
         // log it would take for a damaged one.
-        let upgrade = slots.iter().any(|m| {
-            m.version < 3 || m.format < STORE_FORMAT || m.format == STORE_FORMAT_ONE_BEFORE
-        });
+        let upgrade = slots
+            .iter()
+            .any(|m| m.version < 3 || !matches!(m.format, STORE_FORMAT | STORE_FORMAT_ONE));
         // Only the newest slot's pending names are in doubt: the slot
         // before it was written by a publish that waited for that seal's
         // durable landing.
