@@ -60239,12 +60239,14 @@ impl Maint {
                         };
                         renames.push((si, (bounds[j].clone(), hi)));
                     }
-                    if self.apply_promotion(renames)? {
-                        let counts = &self.shared.seal_counts;
-                        SealCounts::add(&counts.promoted, pieces.len() as u64);
-                        SealCounts::add(&counts.promoted_open, open_cut);
-                    } else {
-                        rest.push(f);
+                    match self.promotion_names(renames)? {
+                        Some(named) => {
+                            let counts = &self.shared.seal_counts;
+                            SealCounts::add(&counts.promoted, pieces.len() as u64);
+                            SealCounts::add(&counts.promoted_open, open_cut);
+                            self.apply_promotion(named)?;
+                        }
+                        None => rest.push(f),
                     }
                 }
                 None => rest.push(f),
@@ -60342,48 +60344,21 @@ impl Maint {
             };
             renames.push((si, (lo, hi)));
         }
-        self.apply_promotion(renames)
+        match self.promotion_names(renames)? {
+            Some(named) => {
+                self.apply_promotion(named)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     /// Give each segment its new fence and level by hard link, publish,
     /// then unlink the old names.
-    ///
-    /// False, and nothing done, where a segment's new name and its old one
-    /// are one name in the directory: two names past what a directory
-    /// takes whose short forms' hashes collide (`vault::fitted`), which a
-    /// link cannot tell apart. The range is left to the merge, whose
-    /// outputs take ids of their own.
-    fn apply_promotion(&mut self, renames: Vec<(usize, Fence)>) -> Result<bool> {
-        let mut old_names = Vec::with_capacity(renames.len());
+    /// The renames are `promotion_names`' of the store as it stands.
+    fn apply_promotion(&mut self, named: Vec<(usize, String, String)>) -> Result<()> {
+        let mut old_names = Vec::with_capacity(named.len());
         let mut segs = self.segs().to_vec();
-        let mut named: Vec<(usize, String, String)> = Vec::with_capacity(renames.len());
-        for (si, (lo, hi)) in renames {
-            let old = segs[si].name.clone();
-            // Keep the id and covered-sequence fields verbatim; only the
-            // prefix and the fences change.
-            let stem = old.trim_end_matches(".sup");
-            let fields: Vec<&str> = stem.split('-').collect();
-            if fields.len() < 3 {
-                return Err(err("promotion: segment name is malformed"));
-            }
-            let new = format!(
-                "par-{}-{}-{}-{}.sup",
-                fields[1],
-                fields[2],
-                hex(&lo),
-                hi.as_deref().map(hex).unwrap_or_default()
-            );
-            if new == old {
-                continue;
-            }
-            if vault::one_name(&self.dir, &old, &new) {
-                self.z_refused(&format!(
-                    "promotion: {old} and its new name are one name in the directory"
-                ));
-                return Ok(false);
-            }
-            named.push((si, old, new));
-        }
         for (si, old, new) in named {
             vault::hard_link(self.dir.join(&old), self.dir.join(&new))?;
             // A segment is immutable once open, so the promoted one is
@@ -60416,7 +60391,51 @@ impl Maint {
         for old in old_names {
             self.retire_seg(&old);
         }
-        Ok(true)
+        Ok(())
+    }
+
+    /// A promotion's renames as names: each segment whose fences change,
+    /// with its name and the one it takes -- the id and the covered
+    /// sequence kept, the prefix and the fences new. Nothing, and the
+    /// promotion refused, where a segment's new name and its old one are
+    /// one name in the directory: two names past what a directory takes
+    /// whose short forms' hashes collide (`vault::fitted`), which a link
+    /// cannot tell apart. The range is then left to the merge, whose
+    /// outputs take ids of their own.
+    fn promotion_names(
+        &self,
+        renames: Vec<(usize, Fence)>,
+    ) -> Result<Option<Vec<(usize, String, String)>>> {
+        let segs = self.segs();
+        let mut named: Vec<(usize, String, String)> = Vec::with_capacity(renames.len());
+        for (si, (lo, hi)) in renames {
+            let old = segs[si].name.clone();
+            // Keep the id and covered-sequence fields verbatim; only the
+            // prefix and the fences change.
+            let stem = old.trim_end_matches(".sup");
+            let fields: Vec<&str> = stem.split('-').collect();
+            if fields.len() < 3 {
+                return Err(err("promotion: segment name is malformed"));
+            }
+            let new = format!(
+                "par-{}-{}-{}-{}.sup",
+                fields[1],
+                fields[2],
+                hex(&lo),
+                hi.as_deref().map(hex).unwrap_or_default()
+            );
+            if new == old {
+                continue;
+            }
+            if vault::one_name(&self.dir, &old, &new) {
+                self.z_refused(&format!(
+                    "promotion: {old} and its new name are one name in the directory"
+                ));
+                return Ok(None);
+            }
+            named.push((si, old, new));
+        }
+        Ok(Some(named))
     }
 
     /// Name the live set durably. Everything before this call is a file on
