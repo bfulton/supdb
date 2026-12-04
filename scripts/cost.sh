@@ -95,7 +95,7 @@ if [ -n "${COST_TARGET:-}${COST_BASE_TARGET:-}${COST_HEAD_TARGET:-}" ]; then
     echo "cost: COST_TARGET, COST_BASE_TARGET and COST_HEAD_TARGET are gone: both sides build in $T, at a fixed path, since a target's path is in the binaries; nothing built"
     exit 2
 fi
-PROBES=${*:-read read_z read_s scan scan_long scan_z scan_long_z scan_s scan_long_s load_durable load_buffered commit_durable commit_buffered work merge land seal scan_at shared_read shared_read_mixed shared_update shared_update_mixed}
+PROBES=${*:-read read_z read_s scan scan_long scan_z scan_long_z scan_s scan_long_s load_durable load_buffered commit_durable commit_buffered work merge land seal scan_at shared_read shared_read_mixed shared_update shared_update_mixed shared_rmw shared_rmw_resized shared_rmw_appended}
 WHOLE=0
 [ $# -ne 0 ] || WHOLE=1
 GET='<supdb_bench::engines::Supdb as supdb_bench::engines::Engine>::get'
@@ -132,6 +132,17 @@ probe() { # name -> "ops|toggle|binary|args"; the toggle one argument, spaces an
     shared_read_mixed) echo "20000|shared_copy::reads|shared_copy|20000 mixed random wide 1" ;;
     shared_update) echo "20000|shared_copy::updates|shared_copy|20000 fixed random wide 1" ;;
     shared_update_mixed) echo "20000|shared_copy::updates|shared_copy|20000 mixed random wide 1" ;;
+    # A handle's read-modify-write of a key the shared table holds whole,
+    # its closure run inside the hold of the key's lock, each kind a phase
+    # of the same example and a probe: over a value of the length the key
+    # holds, overwritten where it lies (MemTable::lean_overwrite); over one
+    # of another length, which reads the key's one value and lays its own
+    # down (MemTable::rmw_shared); and over keys appended to, a key's first
+    # reading two values by the loop. The example holds each phase to its
+    # path by the table's count of overwrites in place.
+    shared_rmw) echo "20000|shared_copy::rmws|shared_copy|20000 fixed random wide 1" ;;
+    shared_rmw_resized) echo "20000|shared_copy::rmws_resized|shared_copy|20000 fixed random wide 1" ;;
+    shared_rmw_appended) echo "20000|shared_copy::rmws_appended|shared_copy|20000 fixed random wide 1" ;;
     *) echo "cost: no probe $1" >&2; return 2 ;;
     esac
 }

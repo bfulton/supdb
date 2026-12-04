@@ -220,6 +220,15 @@ supdb::db::MemTable::lean_overwrite
 supdb::db::MemTable::write_shared
 supdb::db::MemTable::rewrite_in_place
 supdb::db::MemTable::copy_chain
+# A handle's read-modify-write (shared_rmw, shared_rmw_resized,
+# shared_rmw_appended): `Reader::rmw`, one function to a closure's type,
+# with the lean overwrite and the layered path (`MemTable::rmw_shared`)
+# inlined into it where a binary has one such closure, as the probe's and
+# the suite's have, and with them the loop that gives a key's values to
+# the closure under the guard an unwind drops (`give_held`); the put's
+# chunk is laid by the second line.
+supdb::db::Reader::rmw
+supdb::db::MemTable::chunks_shared
 # The writer (load_durable, load_buffered, work, merge): a commit, its log,
 # the memtable and the ordered run's stream.
 supdb::db::Db::commit

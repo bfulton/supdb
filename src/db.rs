@@ -19735,11 +19735,13 @@ impl Drop for Unwound<'_> {
 
 /// A key's values `live`, newest first, given to `f` oldest first inside
 /// the hold of the stripe `lock`, taken at `v`, which an unwind out of `f`
-/// gives back (`Unwound`). One value, which is what a key holds after a
-/// put or a read-modify-write, is one call and no loop; the loop for more
-/// is written with its test at its foot, since with a guard to unwind to
-/// the compiler leaves a `for` over the values with its test at the head
-/// and its closure's two words in memory.
+/// gives back (`Unwound`). The loop counts the values' bytes down to none
+/// and tests at its foot: the loop the compiler made of a `for` over the
+/// values in reverse before there was a guard to unwind to. With one it
+/// leaves that `for` with its test at the head and its closure's two words
+/// in memory, and a loop over an index with a pointer kept beside the
+/// index (`scripts/cost.sh`'s `shared_rmw_resized` and
+/// `shared_rmw_appended`).
 ///
 /// # Safety
 /// Every element of `live` is written.
@@ -19750,17 +19752,17 @@ unsafe fn give_held(
     live: &[std::mem::MaybeUninit<&[u8]>],
     f: &mut dyn FnMut(&[u8]),
 ) {
+    const EACH: usize = std::mem::size_of::<std::mem::MaybeUninit<&[u8]>>();
     let back = Unwound(lock, v);
-    if let [one] = live {
-        // SAFETY: written, as the caller says.
-        f(unsafe { one.assume_init() });
-    } else if !live.is_empty() {
-        let mut i = live.len();
+    let first = live.as_ptr();
+    let mut left = std::mem::size_of_val(live);
+    if left != 0 {
         loop {
-            i -= 1;
-            // SAFETY: inside `live`, and written, as the caller says.
-            f(unsafe { live.get_unchecked(i).assume_init() });
-            if i == 0 {
+            // SAFETY: an element of `live` ends `left` bytes into it, and
+            // it is written, as the caller says.
+            f(unsafe { first.byte_add(left - EACH).read().assume_init() });
+            left -= EACH;
+            if left == 0 {
                 break;
             }
         }
