@@ -3383,3 +3383,484 @@ fn a_synced_commit_gone_from_a_loose_file_is_refused_by_a_later_files_headers() 
     );
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The head of a run's commit marker as it lies in the file: a record
+/// head no key writes, then the tag of a marker that names what a sync
+/// had covered.
+const NAMED_MARK: [u8; 8] = *b"\0\0\0\0SUPE";
+const MARK_LEN: usize = 24;
+
+/// Where each commit marker of a run's file starts. The tests' keys are
+/// digits and their values one byte repeated, so nothing but a marker
+/// holds its head.
+fn marks_of(file: &[u8]) -> Vec<usize> {
+    (0..file.len().saturating_sub(MARK_LEN - 1))
+        .filter(|&q| file[q..q + 8] == NAMED_MARK)
+        .collect()
+}
+
+/// `commits` commits of `per` keys in key order, each acknowledged, the
+/// run they open left under its temp name by a crash; the run's file and
+/// its bytes.
+fn a_run_left(d: &Path, opts: &Options, commits: u64, per: u64) -> (PathBuf, Vec<u8>) {
+    let mut db = Db::create(d, opts.clone()).unwrap();
+    db.hold_seal_landing(true);
+    for b in 0..commits {
+        for j in 0..per {
+            db.append(&key(b * per + j), &VALUE);
+        }
+        db.commit().expect("acknowledged");
+    }
+    db.crash();
+    let runs = begun_runs(d);
+    assert_eq!(runs.len(), 1, "premise: one run under its temp name");
+    let p = d.join(&runs[0]);
+    let bytes = std::fs::read(&p).unwrap();
+    (p, bytes)
+}
+
+/// The commits of `per` keys the store holds, each whole or absent, and
+/// the ones it holds a prefix: how many.
+fn commits_held(db: &Db, commits: u64, per: u64) -> u64 {
+    let mut held = Vec::new();
+    for b in 0..commits {
+        let n = (0..per)
+            .filter(|&j| {
+                let v = values(db, &key(b * per + j));
+                assert!(
+                    v.is_empty() || v == vec![VALUE.to_vec()],
+                    "commit {b}, key {j}: not the value written"
+                );
+                !v.is_empty()
+            })
+            .count() as u64;
+        assert!(n == 0 || n == per, "commit {b} is there in part, {n} keys");
+        held.push(n == per);
+    }
+    let p = held.iter().take_while(|&&h| h).count();
+    assert!(
+        held[p..].iter().all(|&h| !h),
+        "the store holds a commit past one it lacks: {held:?}"
+    );
+    p as u64
+}
+
+/// The refusal of a run with a durable commit missing, in the words the
+/// log's page headers refuse in.
+fn refused_as_named(d: &Path, opts: &Options, what: &str) {
+    let found = files_of(d);
+    match Db::open(d, opts.clone()) {
+        Ok(_) => panic!("{what}: a store opened without commits a sync had covered"),
+        Err(e) => assert!(
+            e.to_string()
+                .contains("the run of ordered ingest in direct-")
+                && e.to_string()
+                    .contains("a commit marker past it says every byte below")
+                && e.to_string()
+                    .contains("a durable commit is missing; nothing was removed"),
+            "{what}: refused in the markers' words: {e}"
+        ),
+    }
+    assert!(
+        files_of(d) == found,
+        "{what}: the refused open changed the directory"
+    );
+}
+
+/// A run of ordered ingest is its own log: under `SyncPolicy::Always`
+/// each commit is a marker and a sync of the run's file, and nothing of
+/// it is in the WAL. One bit flipped in a commit a sync covered, with
+/// nothing logged after the run, was read as the file's end: the open
+/// cut the file at the last marker before the damage, made a segment of
+/// what was left and removed the temp name, and the store served a
+/// fifth of what it had acknowledged with nothing to say the rest had
+/// been. Each marker names how far a returned sync had covered the file
+/// when it was written, so damage a later marker names is refused, and
+/// the directory is left as the open found it.
+#[test]
+fn damage_a_runs_marker_names_is_refused_and_nothing_touched() {
+    let d = dir("run-named-past");
+    let opts = torn(Options {
+        sync: SyncPolicy::Always,
+        ..common::options()
+    });
+    let (commits, per) = (40u64, 50u64);
+    let (run, file) = a_run_left(&d, &opts, commits, per);
+    let marks = marks_of(&file);
+    assert_eq!(marks.len() as u64, commits, "premise: a marker a commit");
+    // The commits are of one length, so the first record's place is a
+    // commit's length before the first marker. Each marker names the end
+    // of the one before it, from there: what the commit before it synced.
+    let first = marks[0] - (marks[1] - marks[0] - MARK_LEN);
+    for (i, &q) in marks.iter().enumerate() {
+        let named = u32::from_le_bytes(file[q + 20..q + 24].try_into().unwrap()) as usize;
+        let before = if i == 0 {
+            0
+        } else {
+            marks[i - 1] + MARK_LEN - first
+        };
+        assert_eq!(
+            named, before,
+            "marker {i} names what the commit before it synced"
+        );
+    }
+    let mut at: Vec<(usize, String)> = Vec::new();
+    // A quarter and three fifths of the way in, as the defect was found.
+    at.push((file.len() / 4, "a quarter in".into()));
+    at.push((file.len() * 3 / 5, "three fifths in".into()));
+    // A byte of every commit but the last, and of its marker.
+    for (i, &q) in marks.iter().enumerate().take(marks.len() - 1) {
+        let from = if i == 0 {
+            first
+        } else {
+            marks[i - 1] + MARK_LEN
+        };
+        at.push((
+            from + (q - from) * (i % 7) / 7,
+            format!("commit {i}'s records"),
+        ));
+        at.push((
+            q + 4 * (i % 6),
+            format!("commit {i}'s marker, word {}", i % 6),
+        ));
+    }
+    // Every word of one marker: its head, its tag, its CRC, its length,
+    // its count and what it names.
+    for w in 0..6 {
+        at.push((marks[20] + 4 * w + 1, format!("marker 20, word {w}")));
+    }
+    // Beside a file no manifest names, which an open that has taken the
+    // store sweeps: the refusal comes before the sweep.
+    std::fs::write(d.join("seg-00000000000000ff.sup"), b"an orphan").unwrap();
+    for (p, what) in &at {
+        let mut bad = file.clone();
+        bad[*p] ^= 0x40;
+        std::fs::write(&run, &bad).unwrap();
+        refused_as_named(&d, &opts, &format!("{what} (byte {p})"));
+    }
+    // A commit's worth of zeroes where a commit was, and the file cut
+    // inside a commit with the later ones gone: the first is refused by
+    // the markers past it, and the second is a tail, which no marker
+    // names.
+    let mut bad = file.clone();
+    bad[marks[9] + MARK_LEN..marks[10] + MARK_LEN].fill(0);
+    std::fs::write(&run, &bad).unwrap();
+    refused_as_named(&d, &opts, "commit 10 zeroed");
+
+    // The last commit synced is the one nothing names yet: damage to it
+    // reads as the file's end, as the log's last page does.
+    let last = *marks.last().unwrap();
+    for p in [last - 100, last + 9] {
+        let mut bad = file.clone();
+        bad[p] ^= 0x40;
+        let c = copy_of(&d, "last");
+        std::fs::write(c.join(run.file_name().unwrap()), &bad).unwrap();
+        let db = Db::open(&c, opts.clone()).expect("damage nothing names is the file's end");
+        assert_eq!(commits_held(&db, commits, per), commits - 1);
+        db.crash();
+        let _ = std::fs::remove_dir_all(&c);
+    }
+    // And the file as the writer left it holds every commit.
+    std::fs::write(&run, &file).unwrap();
+    let db = Db::open(&d, opts.clone()).unwrap();
+    assert_eq!(commits_held(&db, commits, per), commits);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Under a policy that does not sync every commit, a marker names what
+/// the last sync that returned had covered and no more, so what a
+/// machine's crash may do past it is still a tail: a hole where a page
+/// never reached the device, before later pages that did, opens as the
+/// commits before the hole. Damage before what a sync covered is refused
+/// by the markers written after that sync.
+#[test]
+fn a_hole_past_what_a_sync_covered_is_a_tail_and_damage_before_it_refused() {
+    let (commits, per) = (12u64, 200u64);
+    // Nothing synced: no marker names anything.
+    let d = dir("run-hole-buffered");
+    let opts = torn(buffered());
+    let (run, file) = a_run_left(&d, &opts, commits, per);
+    let marks = marks_of(&file);
+    assert_eq!(marks.len() as u64, commits);
+    assert!(
+        marks.iter().all(|&q| file[q + 20..q + 24] == [0; 4]),
+        "premise: no sync returned, and no marker names one"
+    );
+    let mut holed = file.clone();
+    let hole = (marks[4] + MARK_LEN + 4096) & !4095;
+    assert!(hole + 4096 < marks[5], "premise: a page inside commit 5");
+    holed[hole..hole + 4096].fill(0);
+    std::fs::write(&run, &holed).unwrap();
+    let db = Db::open(&d, opts.clone()).expect("a hole no sync covered is a tail");
+    assert_eq!(commits_held(&db, commits, per), 5);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+
+    // A sync behind the sixth commit, and six more with none.
+    let d = dir("run-hole-explicit");
+    let opts = torn(explicit());
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.hold_seal_landing(true);
+    for b in 0..commits {
+        for j in 0..per {
+            db.append(&key(b * per + j), &VALUE);
+        }
+        db.commit().unwrap();
+        if b == 5 {
+            db.sync().unwrap();
+        }
+    }
+    db.crash();
+    let run = d.join(&begun_runs(&d)[0]);
+    let file = std::fs::read(&run).unwrap();
+    let marks = marks_of(&file);
+    assert_eq!(marks.len() as u64, commits);
+    let synced = u32::from_le_bytes(file[marks[6] + 20..marks[6] + 24].try_into().unwrap());
+    assert!(
+        synced != 0
+            && marks[6..]
+                .iter()
+                .all(|&q| file[q + 20..q + 24] == synced.to_le_bytes())
+            && marks[..6].iter().all(|&q| file[q + 20..q + 24] == [0; 4]),
+        "premise: the markers behind the sync name the sixth commit's end, the ones before nothing"
+    );
+    // A hole past the sync, in the ninth commit.
+    let c = copy_of(&d, "hole");
+    let mut holed = file.clone();
+    let hole = (marks[7] + MARK_LEN + 4096) & !4095;
+    assert!(hole + 4096 < marks[8]);
+    holed[hole..hole + 4096].fill(0);
+    std::fs::write(c.join(run.file_name().unwrap()), &holed).unwrap();
+    let db = Db::open(&c, opts.clone()).expect("a hole past the sync is a tail");
+    assert_eq!(commits_held(&db, commits, per), 8);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&c);
+    // The same hole before it, in the third.
+    let mut holed = file.clone();
+    let hole = (marks[1] + MARK_LEN + 4096) & !4095;
+    assert!(hole + 4096 < marks[2]);
+    holed[hole..hole + 4096].fill(0);
+    std::fs::write(&run, &holed).unwrap();
+    refused_as_named(&d, &opts, "a hole in the third commit, behind a sync");
+    // And a bit of the commit the sync was made behind.
+    let mut bad = file.clone();
+    bad[marks[5] - 77] ^= 1;
+    std::fs::write(&run, &bad).unwrap();
+    refused_as_named(&d, &opts, "a bit of the sixth commit, behind a sync");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[derive(Clone, Copy)]
+enum RunCut {
+    Always,
+    EveryN(u32),
+    Explicit(u32),
+}
+
+/// What a machine's crash may leave of a run's file, page by page: the
+/// file as the page cache held it after each commit, the bytes a sync
+/// that returned had covered as they are, and every page past them any
+/// of its versions since that sync or zeroes, with one torn at a sector;
+/// and the file cut anywhere past what the sync covered. Every such
+/// state opens, holds every commit a sync acknowledged, and holds a
+/// prefix of what was committed: a marker names what a returned sync
+/// covered and nothing past it, so no state a crash leaves is refused.
+fn run_cut_matrix(tag: &str, policy: RunCut, seed: u64) {
+    const PAGE: usize = 4096;
+    const SECTOR: usize = 512;
+    let d = dir(&format!("run-pages-{tag}"));
+    let crash = dir(&format!("run-pages-{tag}-cut"));
+    let opts = torn(Options {
+        sync: match policy {
+            RunCut::Always => SyncPolicy::Always,
+            RunCut::EveryN(n) => SyncPolicy::EveryN(n),
+            RunCut::Explicit(_) => SyncPolicy::Explicit,
+        },
+        ..common::options()
+    });
+    let steps = 21usize;
+    // Commits of three keys to three hundred and sixty: the largest
+    // spans ten pages.
+    let size = |i: usize| [9u64, 3, 120, 21, 360, 6, 45][i % 7];
+    let starts: Vec<u64> = (0..=steps)
+        .scan(0u64, |at, i| {
+            let s = *at;
+            *at += size(i);
+            Some(s)
+        })
+        .collect();
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.hold_seal_landing(true);
+    // Per step: the run's file, how much of it a returned sync covered,
+    // the step that sync returned in, and the commits acknowledged.
+    let mut snaps: Vec<Vec<u8>> = Vec::new();
+    let mut floors: Vec<(usize, usize)> = Vec::new();
+    let mut acked: Vec<usize> = Vec::new();
+    let (mut floor, mut ack) = ((0usize, 0usize), 0usize);
+    let mut name = None;
+    for i in 0..steps {
+        for k in starts[i]..starts[i + 1] {
+            db.append(&key(k), &VALUE);
+        }
+        db.commit().unwrap();
+        let synced = match policy {
+            RunCut::Always => true,
+            RunCut::EveryN(n) => (i as u32 + 1).is_multiple_of(n),
+            RunCut::Explicit(n) => {
+                let due = (i as u32 + 1).is_multiple_of(n);
+                if due {
+                    db.sync().unwrap();
+                }
+                due
+            }
+        };
+        let runs = begun_runs(&d);
+        assert_eq!(
+            runs.len(),
+            1,
+            "{tag}: premise: one run, under its temp name"
+        );
+        let file = std::fs::read(d.join(&runs[0])).unwrap();
+        name = Some(runs[0].clone());
+        if synced {
+            assert_eq!(db.runs_unsynced().0, Some(false), "{tag}: premise: synced");
+            floor = (file.len(), i);
+            ack = i + 1;
+        }
+        if let Some(prev) = snaps.last() {
+            assert!(
+                file.len() >= prev.len() && file[..floors[i - 1].0] == prev[..floors[i - 1].0],
+                "{tag}: premise: what a sync covered is written once"
+            );
+        }
+        snaps.push(file);
+        floors.push(floor);
+        acked.push(ack);
+    }
+    db.crash();
+    let name = name.unwrap();
+    let others: Vec<(String, Vec<u8>)> = files_of(&d)
+        .into_iter()
+        .filter(|(n, _)| *n != name)
+        .collect();
+    let mut rng = seed | 1;
+    let mut below = |n: usize| {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((rng >> 33) as usize) % n
+    };
+    let page_of = |s: Option<usize>, p: usize, len: usize| -> Vec<u8> {
+        let mut page = vec![0u8; PAGE];
+        if let Some(s) = s {
+            let f = &snaps[s];
+            let (a, b) = (p * PAGE, (p * PAGE + PAGE).min(f.len()));
+            if a < b {
+                page[..b - a].copy_from_slice(&f[a..b]);
+            }
+        }
+        page.truncate(len.saturating_sub(p * PAGE).min(PAGE));
+        page
+    };
+    let (mut states, mut short, mut holes) = (0u64, 0u64, 0u64);
+    for (c, after) in (1..steps).flat_map(|c| [(c, false), (c, true)]) {
+        let (durable, s0) = if after { floors[c] } else { floors[c - 1] };
+        let acked = if after { acked[c] } else { acked[c - 1] };
+        let whole = &snaps[c];
+        let pages = whole.len().div_ceil(PAGE);
+        for k in 0..24 {
+            // A version of every page: the step's own, `s0`'s, any
+            // between, or none.
+            let mut file = Vec::with_capacity(whole.len());
+            let mut holed = false;
+            let torn_page = (k % 2 == 1).then(|| below(pages));
+            for p in 0..pages {
+                let pick = |b: &mut dyn FnMut(usize) -> usize| -> Option<usize> {
+                    match b(c - s0 + 2) {
+                        0 => None,
+                        v => Some(s0 + v - 1),
+                    }
+                };
+                let v = match k {
+                    0 => Some(c),
+                    1 => Some(s0),
+                    _ => pick(&mut below),
+                };
+                let mut page = page_of(v, p, whole.len());
+                if torn_page == Some(p) {
+                    let other = page_of(pick(&mut below), p, whole.len());
+                    let at = (1 + below(PAGE / SECTOR - 1)) * SECTOR;
+                    let at = at.min(page.len());
+                    page[at..].copy_from_slice(&other[at..]);
+                }
+                holed |= v.is_none_or(|v| v < c);
+                file.extend_from_slice(&page);
+            }
+            // What a returned sync covered is on the device.
+            file[..durable].copy_from_slice(&whole[..durable]);
+            if k % 5 == 4 {
+                file.truncate(durable + below(file.len() - durable + 1));
+            }
+            let _ = std::fs::remove_dir_all(&crash);
+            std::fs::create_dir_all(&crash).unwrap();
+            for (n, bytes) in &others {
+                std::fs::write(crash.join(n), bytes).unwrap();
+            }
+            std::fs::write(crash.join(&name), &file).unwrap();
+            let what = format!(
+                "{tag}: cut {} step {c}'s sync, state {k}, seed {seed:#x}",
+                if after { "after" } else { "before" }
+            );
+            let db = match Db::open(&crash, opts.clone()) {
+                Ok(db) => db,
+                Err(e) => panic!("{what}: a state a crash leaves refused: {e}"),
+            };
+            // The commits held, each whole, and a prefix.
+            let mut held = 0usize;
+            for i in 0..steps {
+                let n = (starts[i]..starts[i + 1])
+                    .filter(|&k| !values(&db, &key(k)).is_empty())
+                    .count() as u64;
+                assert!(n == 0 || n == size(i), "{what}: commit {i} in part");
+                assert!(n == 0 || held == i, "{what}: commit {i} past one missing");
+                held += usize::from(n == size(i));
+            }
+            assert!(
+                held >= acked,
+                "{what}: {held} commits held of {acked} a sync acknowledged"
+            );
+            drop(db);
+            states += 1;
+            short += u64::from(held <= c);
+            holes += u64::from(holed && held > acked);
+        }
+    }
+    assert!(
+        states > 900 && short > 0,
+        "{tag}: the states were built: {states}, {short} short of the cut's commit"
+    );
+    if !matches!(policy, RunCut::Always) {
+        assert!(
+            holes > 0,
+            "{tag}: no state kept a commit past the sync beside a page that lacked one"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&crash);
+}
+
+#[test]
+fn a_runs_file_cut_at_any_page_opens_under_always() {
+    run_cut_matrix("always", RunCut::Always, 0x52c7_0001);
+}
+
+#[test]
+fn a_runs_file_cut_at_any_page_opens_under_every_n() {
+    run_cut_matrix("every3", RunCut::EveryN(3), 0x52c7_0003);
+}
+
+#[test]
+fn a_runs_file_cut_at_any_page_opens_under_explicit() {
+    run_cut_matrix("explicit4", RunCut::Explicit(4), 0x52c7_0004);
+}
