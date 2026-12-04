@@ -4522,7 +4522,12 @@ static GUARDS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 /// The guard of `path`: its name with `.guard` after it, in the same
 /// directory, so a store under a cipher passes it to the directory where
 /// it passes the file (`passes`).
+///
+/// The name is the one the directory holds the file under (`fit`), so a
+/// guard of a file whose own name is past what a directory takes stands
+/// beside its short form, and the open that strips the suffix finds that.
 pub(crate) fn guard_path(path: &Path) -> PathBuf {
+    let path = fit(path);
     let mut g = path.as_os_str().to_os_string();
     g.push(GUARD_SUFFIX);
     PathBuf::from(g)
@@ -4554,6 +4559,8 @@ pub(crate) fn guard(path: &Path) -> Result<()> {
 
 /// A guard an open found beside its file, kept as `guard` keeps one.
 pub(crate) fn adopt_guard(path: &Path) {
+    let fitted = fit(path);
+    let path: &Path = &fitted;
     let mut gs = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
     if !gs.iter().any(|p| p == path) {
         gs.push(path.to_path_buf());
@@ -4571,6 +4578,8 @@ pub(crate) fn forget_guards(dir: &Path) {
 
 /// Whether `path` stands guarded, for a test.
 pub(crate) fn guarded(path: &Path) -> bool {
+    let fitted = fit(path);
+    let path: &Path = &fitted;
     GUARDS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -5479,6 +5488,15 @@ pub(crate) mod tests {
             "a name the directory takes whole"
         );
         assert!(!one_name_by(&a, short, |_| 9));
+        // A guard stands beside the name the directory holds, so the open
+        // that strips its suffix finds the file's.
+        let dir = Path::new("/nowhere/a-store");
+        let guard = guard_path(&dir.join(&a));
+        assert_eq!(guard, dir.join(format!("{fa}{GUARD_SUFFIX}")));
+        assert_eq!(
+            guard_path(&dir.join(short)),
+            dir.join(format!("{short}{GUARD_SUFFIX}"))
+        );
     }
     use crate::bytes::Bytes;
 
