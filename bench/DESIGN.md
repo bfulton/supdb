@@ -1120,7 +1120,30 @@ of the bound for the process, and the rest to the log in whole pages.
 The in-core roster's arm of the guarantee, `supdb-held`, is the buffered
 arm's shape, which leaves partitioning a flush to the background and had
 never run under a bound, so the bounded roster has the shape it runs
-everywhere else. The bound is chosen so that
+everywhere else. That shape pays its shuffled load for its scans. With
+the partitioning the flush is 2.4 to 2.9 s of a shuffled load of 4.1 to
+4.5 at three million keys under 1.25 GiB, and without it 0.6 to 1.7 of
+2.4 to 3.2: `supdb-heldpart` reads 0.66 to 0.73 million keys a second and
+`supdb-held` 0.93 to 1.23, which beside FASTER, which has no ordered
+scan, reads 0.94 to 1.16 against 0.91 to 1.01. At ten million keys the
+two read 0.57 and 0.95, and `supdb-held` 1.17 and 1.30 beside FASTER's
+1.07 and 1.11 (`SUPDB_LOAD_PHASES=1 bench ab --arms
+supdb-heldpart,supdb-held --size 3000000 --bound 1342177280 --passes
+load,read,scan,mixes --reps 2 --ops-div 10`, and `--arms supdb-held,faster
+--passes load --reps 3`, each in both orders, and at `--size 10000000
+--reps 1`, at `035e0e59`). The read, the scan and the mixes after the load
+do not tell the two apart at three million keys, where the arm run first
+leads by a tenth in either order. What the partitioning buys is the scans
+a smaller bound leaves: at ten million keys under 1 GiB the lag sweep's
+scan after the load reads 2.5 and 3.1 million entries a second with it and
+0.27 and 0.30 without, at seven and thirteen times the major faults, and
+the scan after the one-percent burst 7.9 and 8.2 million against 0.56 and
+0.39 (`bench ab --arms supdb-heldpart,supdb-held --size 10000000 --bound
+1073741824 --ops-div 10 --reps 1 --passes load,lag`, and in the other
+order). So the shuffled load under a bound is a price the roster's held
+arm pays FASTER for scans in order under that bound, and what the
+partitioning itself costs is open (`ROADMAP.md`, "The held arm under a
+bound beside FASTER"). The bound is chosen so that
 the top rung is out of core for every engine: a store of ten million keys
 is 1.3 GB in LMDB and 1.4 in supdb's raw form, so under 1.5 GiB LMDB's
 fits and supdb's sits at the edge of its budget, and under 1.25 GiB both
