@@ -1486,3 +1486,94 @@ fn a_piece_cut_at_fences_a_re_cut_replaced_reads_older_than_the_pieces_after_it(
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Keys that agree in their first sixteen bytes are cut between as keys
+/// that part within them are. A fence was a key's first sixteen bytes, so
+/// a store of URLs, of paths or of ids behind a tenant's prefix had no
+/// fence its cuts could land on and stayed one partition whatever it
+/// grew to: every merge rewrote the store, and nothing merged beside
+/// another. Four hundred thousand keys of each shape, loaded, flushed and
+/// settled, come to a dozen partitions or more, none past twice
+/// `partition_bytes`; the numbered keys are the control, which partitioned
+/// before a fence could be longer than a word.
+#[test]
+fn keys_sharing_a_long_prefix_partition_as_keys_that_part_early_do() {
+    let shapes: [(&str, fn(u32) -> String); 3] = [
+        ("numbered", |i| format!("{i:016}")),
+        ("urls", |i| format!("https://example.com/u/{i:016}")),
+        ("tenant", |i| format!("tenant-00000042/{i:016}")),
+    ];
+    const PARTITION: usize = 4 << 20;
+    for (name, key) in shapes {
+        let d = scratch(&format!("long-prefix-{name}"));
+        let mut db = Db::create(
+            &d,
+            Options {
+                sync: supdb::SyncPolicy::EveryN(1_000_000),
+                seal_bytes: 2 << 20,
+                partition_bytes: Some(PARTITION),
+                ..common::options()
+            },
+        )
+        .unwrap();
+        let n = 400_000u32;
+        let value = [b'v'; 100];
+        // In an order that is not the keys', so that the load seals
+        // pieces over every range and the merges cut them.
+        for j in 0..n {
+            let i = (j as u64 * 2_654_435_761 % n as u64) as u32;
+            db.put(key(i).as_bytes(), &value);
+            if j % 1000 == 999 {
+                db.commit().unwrap();
+            }
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let parts = db.partition_ranges();
+        let largest = parts.iter().map(|p| p.bytes).max().unwrap_or(0);
+        assert!(
+            parts.len() >= 12 && largest <= 2 * PARTITION as u64,
+            "{name}: {} partitions, the largest of {largest} bytes",
+            parts.len()
+        );
+        assert_eq!(
+            parts.iter().map(|p| p.keys).sum::<usize>(),
+            n as usize,
+            "{name}: the partitions' keys"
+        );
+        // The partitions tile the key space, each fence above the last.
+        assert!(parts[0].lo.is_empty() && parts[parts.len() - 1].hi.is_none());
+        for w in parts.windows(2) {
+            assert_eq!(
+                w[0].hi.as_ref(),
+                Some(&w[1].lo),
+                "{name}: a boundary is one value"
+            );
+            assert!(w[0].lo < w[1].lo, "{name}: fences in order");
+        }
+        // Every key reads at its partition, and a scan crosses every
+        // boundary once.
+        for i in (0..n).step_by(997) {
+            let mut seen = 0;
+            db.read_all(key(i).as_bytes(), vf(&mut |_| seen += 1))
+                .unwrap();
+            assert_eq!(seen, 1, "{name}: key {i}");
+        }
+        let mut count = 0u32;
+        let mut last: Vec<u8> = Vec::new();
+        db.scan(
+            b"",
+            usize::MAX,
+            kv(&mut |k, _| {
+                assert!(last.as_slice() < k, "{name}: the scan's order");
+                last = k.to_vec();
+                count += 1;
+            }),
+        )
+        .unwrap();
+        assert_eq!(count, n, "{name}: the scan's keys");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
