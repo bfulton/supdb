@@ -483,6 +483,16 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   implementer and part `/proc/cpuinfo` does print), the rows already
   banked keep the class they have, and a test holds both.
 
+- [ ] **A verdict on a hosted class.** `ci`'s `quick` and the bank's rows
+  land on whichever host the hour gives the runner's label, five x86 CPU
+  models so far, and a class short of the window's ten rows is a thin band:
+  read, reported, and failed on by a kill alone (`bench/DESIGN.md`, "The
+  gate"). No hosted class holds ten quick rows, and no class of the `full`
+  scale does, so a pull request's measurement gives no verdict of the engine
+  there, and a step is caught where a class is deep. Done when a hosted
+  `quick` fails a forged step and passes two sittings of one engine, on a
+  class with no rows of its own.
+
 - [ ] **The paged log's walk at the plain walk's count.** An open walks a
   paged log where it lies (`Wal::replay_frames`, `Laid`), with no copy of
   it; what the pages still cost a replayed record is the walk's own

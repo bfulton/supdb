@@ -40,8 +40,10 @@ class.
 **Never run two timing benchmarks at once.** Four cores measuring each
 other is not a measurement. This includes your own agents.
 
-**Two rows is not a band.** The gate says "no band yet" below
-three prior rows rather than pretending.
+**Two rows is not a band, and three are not a window.** The gate says "no
+band yet" below three prior rows rather than pretending, and below ten it
+prints what it read against the rows there are and fails nothing on them
+(`DESIGN.md`, "The gate").
 
 **An A/B of two engine revisions is two runs, however you interleave
 them.** There is no arm for "the other revision", so the only honest shape
@@ -1269,6 +1271,29 @@ the device it watches, since a sampler that wrote its samples to the
 store's filesystem every 50 ms made the first sync slow in six passes of
 six.
 
+**A band of three rows fails the fourth sitting of the same engine.**
+`ci`'s `quick` read red twice on one hosted class against its three banked
+rows, at main's head and on the pull request that banked the next rows, one
+engine source under both: sixteen of 2,288 quantities, then fifteen, no
+cell in both, each sitting's cells at 0.94-0.98 of the three rows' median
+and read by the other at 0.99-1.08 (`bench gate ROW` over the `quick-row`
+artifacts of `ci`'s runs 47367585233 and 47412032200). In the first sitting
+LMDB's same cells read 0.97 of their rows' median beside supdb's 0.96,
+inside their own three rows' error bars, so the control that reads the
+machine withheld nothing. A threaded scan's reps agree to a percent inside
+a sitting and its sittings stand several apart, and the gate's rule holds a
+row to the spread of the sittings it has: with three, a fourth is outside
+them somewhere in two thousand cells. Replayed over the series, a
+comparator read below its last three rows in 20 of 46 rows and below its
+last ten in 7 (`python3 scripts/band_depth.py`, at `0a502e0`). The gate
+gives a verdict against a window now and a report against less
+(`DESIGN.md`, "The gate"). The rules: a band's depth is a count of
+sittings, and a rule that reads error bars is replayed over rows of one
+engine before it gates anything; a control is read for what it had to stand
+on, here a comparator whose own band was as thin as the arm's; and a red
+that names other cells each time is the instrument's until one cell
+repeats.
+
 ## One repository
 
 The suite was a separate repository carrying the engine as a submodule for
@@ -1346,7 +1371,11 @@ each hosted runner after a merge to `main` that changes more than rows
 and figures, and proposes the rows as one pull request, the figures redrawn and each row's gate verdict in the body;
 merging it is a person's decision, as `quiet-bench.yml`'s rule already
 says, and the workflow never runs on a pull request or a self-hosted
-runner. The runner label is not the class: the three most recent quick
+runner. The request changes rows and figures alone, which `ci` reads in
+its `scope` job (`scripts/ci_scope.sh`, held to this workflow's
+`paths-ignore`) and answers with the suite's group on one platform and
+`lists`: the engine's jobs and the `quick` measurement would say of it
+what they said of its base. The runner label is not the class: the three most recent quick
 jobs on `ubuntu-latest` ran on an EPYC 9V45, an EPYC 7763 and an EPYC
 9V74, three classes under one label, so a band for a hosted class forms
 as its own rows arrive, slowly for that label and faster for the ARM and
