@@ -64,8 +64,8 @@
 //!   compact form where it has one (`zfile`), under the same key, each
 //!   envelope bound to its kind and its token (`crypt::encrypt_for`), so
 //!   that none opens in another's place. The
-//!   names say nothing: a segment's own name carries its fences, sixteen
-//!   bytes of two keys, and lives in the manifest. No manifest names the
+//!   names say nothing: a segment's own name carries its fences, the
+//!   first bytes of two keys, and lives in the manifest. No manifest names the
 //!   two beside a segment: each is a function of its segment, checked
 //!   against it where it is opened and made again where it is missing.
 //! - `manifest`, `manifest.alt`: the slots, each sealed under the store's
@@ -4763,7 +4763,7 @@ pub(crate) fn shown(dir: impl AsRef<Path>, name: &str) -> String {
 
 /// What the cache and the store's messages call the engine's file `name`,
 /// whose envelope is `disk` where it has one. The engine's names carry
-/// keys -- a partition's are its fences, sixteen bytes of two keys, which
+/// keys -- a partition's are its fences, the first bytes of two keys, which
 /// a store under a cipher keeps out of its directory -- and a message is
 /// written to whatever logs it. So the label is the name's first field and
 /// its extension, which say what kind of file it is (the cache's counts of

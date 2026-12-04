@@ -1514,6 +1514,18 @@ sittings. Three changes to that read:
   same way as the bytes do, so a step of the search is two integer
   compares; and the placed partition's fences are not compared again, the
   partitions tiling the key space.
+- **A fence past a word.** A boundary between two partitions is a prefix
+  of the first key above it that sorts above the last key below it:
+  sixteen bytes where the two keys part within them, and otherwise one
+  byte past what they share (`db::fence_above`), up to `db::FENCE_CAP`.
+  The slicer holds each key as that fence, so a cut lands between any two
+  keys a fence parts. A state with such a fence keeps every fence's word
+  and marks the long ones, and a key that ties with one in its word is
+  placed among them by their bytes past it (`db::place_by_tails`); a
+  state with none takes the search by words as it did, on the test it
+  already made. A segment's name carries its fences whole, the manifest
+  holds the name, and a directory holds a name too long for it under a
+  short form (`vault::fitted`).
 - **The partition asked for ahead.** The read waits on three lines in
   turn, the table's slot, the partition's slot and its record, where
   FASTER's waits on two, and the partition's slot is a function of the key
