@@ -44,6 +44,11 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
   write a second definition. `quick` is a timing run, outside the default
   set, and needs the machine to itself. Nothing edits the tree until a
   gate's last line: later groups compile the tree as it stands.
+- `tests/source.rs` holds `.github/workflows` to that: a key, a step, an
+  environment or a condition a workflow gains is on the test's lists or
+  fails it, and no condition decides in the YAML whether a check runs. A
+  change to a workflow or to `scripts/check.sh` runs the `test` group
+  before it is pushed.
 - Every gate here has broken the same way: a check that was not running, or
   one reporting a verdict it had not earned. A script's verdict is its own
   exit, "differs" is told apart from "did not run", and both fail.

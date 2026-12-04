@@ -88,9 +88,7 @@ row's class is the runner's CPU model, and the hosted runners rotate between
 several, so the gate reads a row against its class once three rows of it
 are committed and fails one only once ten are; the `bank-row` workflow
 proposes the hosted rows as a pull request after each merge that changes
-more than rows and figures, and merging one is a person's decision. A
-change of rows and figures alone runs the suite's checks in `ci` and none
-of the engine's.
+more than rows and figures, and merging one is a person's decision.
 
 ## Usage
 
