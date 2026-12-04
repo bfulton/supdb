@@ -18574,7 +18574,8 @@ fn a_commit_that_answers_err_behind_a_stopped_seal_queue_committed_nothing() {
     // The seal's own fsync, and the landing after it: the step a commit
     // makes after its batch is committed, inline, and the segment work's
     // own on its thread.
-    let faults: [(&str, fn(&Db)); 2] = [
+    type Fault = (&'static str, fn(&Db));
+    let faults: [Fault; 2] = [
         ("sync", |db| db.fail_next_seal_sync()),
         ("landing", |db| db.fail_next_landing()),
     ];
@@ -18749,7 +18750,8 @@ fn a_due_commits_batch_is_read_by_no_handle_when_a_step_of_its_barrier_fails() {
     // it: the loose file will not open, its name a link to itself. The
     // commit keeps it, since its batch's frames are on the log's file and
     // a later sync would carry them to the device.
-    let steps: [(&str, fn(&mut Db)); 3] = [
+    type Step = (&'static str, fn(&mut Db));
+    let steps: [Step; 3] = [
         ("loose", |db| db.fail_next_loose_wal_sync()),
         ("dir", |db| {
             db.fail_next_wal_dir_sync();
