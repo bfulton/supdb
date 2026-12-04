@@ -2807,6 +2807,8 @@ fn read_phase(
     let mut kb = [0u8; KEY_SIZE];
     let mut g = KeyGen::new(KeyDist::Uniform, size, READ_SEED);
     let c0 = counting.begin();
+    let tail = std::env::var_os("SUPDB_READ_TAIL").is_some();
+    let u0 = if tail { thread_usage() } else { [0; 4] };
     phase_mark(arm, "read", "start");
     let t = Instant::now();
     for _ in 0..reads {
@@ -2818,6 +2820,26 @@ fn read_phase(
     let read_s = t.elapsed().as_secs_f64();
     phase_mark(arm, "read", "end");
     counting.end(c0, "read", "", None, reads);
+    // The pass's reads by percentile, where the row carries the ninety-ninth
+    // alone, and the reading thread's faults of each kind beside them: the
+    // percentile the faults begin at is one minus their share of the reads,
+    // and a pass in a process of its own makes the first touch of every
+    // page it reads.
+    if tail {
+        let u = thread_usage();
+        let us = |p: f64| h.percentile(p) as f64 / 1000.0;
+        eprintln!(
+            "readtail {arm} size {size} reads {reads} p50_us {:.2} p90_us {:.2} p99_us {:.2} p999_us {:.2} p9999_us {:.2} max_us {:.2} minflt {} majflt {}",
+            us(50.0),
+            us(90.0),
+            us(99.0),
+            us(99.9),
+            us(99.99),
+            us(100.0),
+            u[2] - u0[2],
+            u[3] - u0[3]
+        );
+    }
     zpages_refusal(arm, size, ZStage::Read, e.zpages_state())?;
     Ok(read_s)
 }
