@@ -1140,3 +1140,27 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   control read as dear as its cold rounds on a quiet machine is named by
   a count taken in the pass that shows it; and a cell the machine refuses
   is a recorded absence in its row, with the run going on.
+- [ ] **Readers beside writers that no writer waits for.** Five tests in
+  `tests/db.rs` start readers that loop until a stop the writer sets when
+  its rounds are done, wait for none of them, and hold the sum of their
+  reads to a threshold:
+  `readers_on_threads_keep_answering_through_the_ordered_index`,
+  `readers_through_seals_and_merges`, `reader_threads_over_blocks_tuned`
+  (its lending arms wait once, mid-run, for a scan of each reader's),
+  `reader_handles_across_seals_see_every_value_once_and_in_order` and
+  `readers_on_threads_keep_answering_beside_three_frozen_tables`. A reader
+  given no core passes them where the others read enough, and all of them
+  starved fails them with nothing wrong. Five more cannot fail so and hold
+  nothing beside the writes: `a_retire_list_frees_each_item_once_and_never_early`
+  (`src/db.rs`), whose "never early" is checked in its sweepers' loop
+  alone; the fuzz's `run_concurrent`, whose every value check is its
+  readers'; and
+  `handles_share_the_table_and_the_writer_takes_it_back_round_after_round`
+  (`tests/share.rs`),
+  `handles_on_threads_write_one_live_table_and_every_write_lands` and
+  `handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole`
+  (`tests/shared.rs`), which wait for the watcher's first read after the
+  writers are joined. Each is read off its source; none has been run with
+  its readers starved. Done when each holds its readers' reads beside its
+  writes by a count the writer waits on, as `shared_table::Beside` does,
+  and fails with the wait taken out.
