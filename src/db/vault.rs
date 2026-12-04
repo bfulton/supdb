@@ -1252,10 +1252,20 @@ pub(crate) fn fitted(name: &str) -> std::borrow::Cow<'_, str> {
 
 #[cold]
 fn fitted_slow(name: &str) -> String {
+    fitted_by(name, name_hash(name))
+}
+
+/// FNV-1a over a name's bytes: what a short form carries of the whole.
+fn name_hash(name: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in name.as_bytes() {
         h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
     }
+    h
+}
+
+/// The short form of `name` around the hash `h` of it.
+fn fitted_by(name: &str, h: u64) -> String {
     let head = match name.match_indices('-').nth(2) {
         Some((i, _)) if i <= 64 => &name[..i],
         _ => &name[..name.floor_char_boundary(64)],
@@ -1275,10 +1285,12 @@ pub(crate) fn one_name(dir: &Path, a: &str, b: &str) -> bool {
     if a.len() > NAME_FITS && b.len() > NAME_FITS && lock(&ONE_NAME_IN).as_deref() == Some(dir) {
         return true;
     }
-    a.len() > NAME_FITS
-        && b.len() > NAME_FITS
-        && matches!(stored(dir), Stored::Files)
-        && fitted_slow(a) == fitted_slow(b)
+    matches!(stored(dir), Stored::Files) && one_name_by(a, b, name_hash)
+}
+
+/// `one_name` for a store of files, by the hash `hash` of a name.
+fn one_name_by(a: &str, b: &str, hash: impl Fn(&str) -> u64) -> bool {
+    a.len() > NAME_FITS && b.len() > NAME_FITS && fitted_by(a, hash(a)) == fitted_by(b, hash(b))
 }
 
 /// A test's: the directory in which every two long names of one segment
@@ -5429,6 +5441,45 @@ pub(crate) fn hold(dir: impl AsRef<Path>) -> Option<pager::Hold> {
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod tests {
     use super::*;
+
+    /// A name past what a directory takes stands there under its kind,
+    /// id and sequence and a hash of the whole; a name within it stands
+    /// as it is. Two long names of one segment are one name there exactly
+    /// where their hashes collide, which is made here by a hash that
+    /// answers every name alike, and never where the names' segments
+    /// differ.
+    #[test]
+    fn a_long_name_stands_under_its_fields_and_a_hash_of_the_whole() {
+        let short = "par-00000007-0000000000000042-6b30-6b31.sup";
+        assert_eq!(fitted(short), short);
+        let long = |id: u32, hi: u8| {
+            format!(
+                "par-{id:08}-0000000000000042-{}-{}.sup",
+                "6b".repeat(120),
+                hex2(hi)
+            )
+        };
+        fn hex2(b: u8) -> String {
+            format!("{b:02x}")
+        }
+        let (a, b) = (long(7, 1), long(7, 2));
+        let fa = fitted(&a).into_owned();
+        assert!(
+            fa.len() < 64
+                && fa.starts_with("par-00000007-0000000000000042-=")
+                && fa.ends_with(".sup")
+        );
+        assert_ne!(fa, fitted(&b), "two names, two hashes");
+        assert_eq!(fa, fitted(&a), "a function of the name");
+        assert!(!one_name_by(&a, &b, name_hash), "no collision");
+        assert!(one_name_by(&a, &b, |_| 9), "a collision built");
+        assert!(!one_name_by(&a, &long(8, 1), |_| 9), "another segment's");
+        assert!(
+            !one_name_by(short, &b, |_| 9),
+            "a name the directory takes whole"
+        );
+        assert!(!one_name_by(&a, short, |_| 9));
+    }
     use crate::bytes::Bytes;
 
     /// A test's: the next `remove_file` of this path fails between its
