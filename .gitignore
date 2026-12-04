@@ -11,5 +11,8 @@ perf.data*
 /web/supdb.wasm
 /web/floor/target
 
+# What Python leaves beside a script it imports.
+__pycache__/
+
 # Subagent worktrees: separate checkouts, never part of this tree
 .claude/worktrees/
