@@ -19016,10 +19016,12 @@ impl MemTable {
         if self.rewrites && !self.closed.load(AtomicOrdering::SeqCst) {
             // The old value read out first, under the lock no writer of
             // this key can take, then overwritten where it lies.
+            let back = Unwound(c.lock, v);
             for old in live[..n].iter().rev() {
                 // SAFETY: the first `n` are written.
                 f(unsafe { old.assume_init() });
             }
+            std::mem::forget(back);
             if self.rewrite_in_place(head, value) {
                 c.lock.store(v + 2, AtomicOrdering::Release);
                 l.rewrites += 1;
@@ -19037,11 +19039,14 @@ impl MemTable {
             return SharedRmw::Whole(false);
         };
         // The old values are read before the head moves off them; the
-        // bytes stay where they are past it, under this thread's pin.
+        // bytes stay where they are past it, under this thread's pin. An
+        // unwind here leaves the chunk laid and no head on it.
+        let back = Unwound(c.lock, v);
         for old in live[..n].iter().rev() {
             // SAFETY: the first `n` are written.
             f(unsafe { old.assume_init() });
         }
+        std::mem::forget(back);
         c.head.store(chunk + 1, AtomicOrdering::Release);
         c.count.store(1, AtomicOrdering::Relaxed);
         c.lock.store(v + 2, AtomicOrdering::Release);
@@ -19340,9 +19345,11 @@ impl MemTable {
             return LeanWrite::Other;
         }
         if let Some(f) = f {
+            let back = Unwound(lock, v);
             // SAFETY: the value's bytes, which no writer of the key can
             // change while this one holds its lock.
             f(unsafe { std::slice::from_raw_parts(old, len) });
+            std::mem::forget(back);
         }
         std::sync::atomic::fence(AtomicOrdering::Release);
         if self.rewrite_hold.load(AtomicOrdering::Acquire) & 1 != 0 {
@@ -19717,6 +19724,20 @@ impl MemTable {
         self.shared
             .as_deref()
             .is_none_or(|st| self.entries.len() == st.claimed.load(AtomicOrdering::SeqCst))
+    }
+}
+
+/// A stripe held across a caller's closure (`shared_lock`'s word and the
+/// even word it took): dropped by an unwind out of the closure, it gives
+/// the stripe back as taken, so that a closure that panics leaves its key
+/// unwritten and free, and not held for good against every writer and
+/// reader of it. Forgotten where the closure returns, it is no instruction.
+struct Unwound<'a>(&'a AtomicU32, u32);
+
+impl Drop for Unwound<'_> {
+    #[cold]
+    fn drop(&mut self) {
+        self.0.store(self.1, AtomicOrdering::Release);
     }
 }
 
@@ -28068,11 +28089,16 @@ impl Reader {
     /// chain a tombstone ends, which every put leaves -- the two are one
     /// probe and one hold of the key's stripe (`MemTable::rmw_shared`), as
     /// FASTER's `Rmw` is one operation; `f` runs inside the hold and must
-    /// not write the store. Otherwise the read is made and then the put on
+    /// not read or write the store, through this handle or another: a read
+    /// or a write of a key under the same hold waits for the hold `f` is
+    /// inside. Otherwise the read is made and then the put on
     /// condition that the key's newest value is still the one read, as
     /// `put_if` puts, both again where another writer's write of the key
     /// came between, and `f` is given the values of the read the put was
-    /// made over. The condition is `put_if`'s and no more: a write between
+    /// made over. A panic out of `f` passes through and leaves the key
+    /// free: nothing is put where `f` ran inside the hold, and the put
+    /// stands where `f` was given the values after it. The condition is
+    /// `put_if`'s and no more: a write between
     /// the two that leaves the newest value equal to the one read, the same
     /// value put or appended again, is not seen, and `f` was then given
     /// the values as they stood before it. `false` where the live table is
@@ -67468,8 +67494,8 @@ mod threading {
 #[cfg(test)]
 mod shared_table {
     use super::{
-        slot_of, BlockShape, LeanRead, LeanWrite, MemTable, Readers, SharedWrite, TableLocal,
-        LEAN_COPY, NO_CHUNK, RECYCLE_BATCH, SLOT_TENTATIVE,
+        slot_of, BlockShape, LeanRead, LeanWrite, MemTable, Readers, SharedRmw, SharedWrite,
+        TableLocal, LEAN_COPY, NO_CHUNK, RECYCLE_BATCH, SLOT_TENTATIVE,
     };
     use std::sync::atomic::Ordering::{Acquire, Relaxed};
 
@@ -67610,6 +67636,45 @@ mod shared_table {
             at = m.chunk_prev(at);
         }
         n
+    }
+
+    /// A closure that panics inside the layered read-modify-write of a
+    /// table that does not rewrite, past the chunk laid for the put and
+    /// before the head moves to it: the key's stripe is given back as it
+    /// was taken and the head stays, and the same call with a closure that
+    /// returns is made.
+    #[test]
+    fn a_closure_that_panics_inside_a_layered_rmw_gives_the_stripe_back() {
+        let m = table(1 << 20);
+        assert!(!m.rewrites, "the table this path is for");
+        let mut l = TableLocal::default();
+        let k = key(7);
+        let h = m.hash(&k);
+        assert!(m.write_shared(&mut l, None, h, &k, SharedWrite::Put(b"first")));
+        let st = m.shared.as_deref().unwrap();
+        let (id, e) = m.probe_entry(h, &k).unwrap();
+        let lock = m.key_cells(st, id, e).lock;
+        let before = lock.load(Acquire);
+        assert_eq!(before & 1, 0);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            m.rmw_shared(&mut l, None, h, &k, b"second", &mut |old| {
+                assert_eq!(old, b"first");
+                std::panic::panic_any("the closure's")
+            });
+        }));
+        assert_eq!(
+            caught.unwrap_err().downcast_ref::<&str>().copied(),
+            Some("the closure's")
+        );
+        assert_eq!(lock.load(Acquire), before, "the stripe as it was taken");
+        assert_eq!(head_value(&m, &k), Some(Some(b"first".to_vec())));
+        let mut got = Vec::new();
+        let done = m.rmw_shared(&mut l, None, h, &k, b"second", &mut |old| {
+            got.push(old.to_vec())
+        });
+        assert!(matches!(done, SharedRmw::Whole(true)));
+        assert_eq!(got, vec![b"first".to_vec()]);
+        assert_eq!(head_value(&m, &k), Some(Some(b"second".to_vec())));
     }
 
     /// Four writers released together put one set of keys over and over --

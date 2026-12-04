@@ -1089,6 +1089,94 @@ fn a_handles_rmw_reads_what_the_key_held_and_puts_its_value() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A closure that panics inside a read-modify-write leaves its key as it
+/// was and free: the panic passes through `rmw`, nothing is put, and the
+/// next read and the next writes of the key, by this handle and by
+/// another, are made. Both holds a closure runs inside: the lean
+/// overwrite's, which a value of the length the key holds takes, and the
+/// layered path's, which a value of another length takes.
+#[test]
+fn a_closure_that_panics_inside_an_rmw_leaves_its_key_free() {
+    let _w = Watchdog::arm("a key was still held a minute after its rmw's closure panicked");
+    let d = scratch("rmw-panic");
+    let db = Db::create(&d, options(1 << 20)).unwrap();
+    let r = db.reader().unwrap();
+    let other = db.reader().unwrap();
+    for (key, first, second, lean) in [
+        (&b"the same length"[..], &b"aaaa"[..], &b"bbbb"[..], 1),
+        (b"another length", b"aaaa", b"longer", 0),
+    ] {
+        let what = String::from_utf8_lossy(key);
+        assert!(r.put(key, first).unwrap());
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            r.rmw(key, second, |old| {
+                assert_eq!(old, first, "{what}");
+                std::panic::panic_any("the closure's")
+            })
+        }));
+        assert_eq!(
+            caught.unwrap_err().downcast_ref::<&str>().copied(),
+            Some("the closure's"),
+            "{what}: the closure's own panic comes out of the rmw"
+        );
+        assert_eq!(
+            handle_values(&r, key),
+            vec![first.to_vec()],
+            "{what}: nothing was put"
+        );
+        // The premise: the same rmw, with a closure that returns, is made
+        // inside the hold this case is for.
+        let ops0 = r.shared_lean_ops();
+        let mut got = Vec::new();
+        assert!(r.rmw(key, second, |x| got.push(x.to_vec())).unwrap());
+        assert_eq!(
+            r.shared_lean_ops() - ops0,
+            lean,
+            "{what}: the lean overwrites"
+        );
+        assert_eq!(got, vec![first.to_vec()], "{what}");
+        assert!(other.put(key, b"last").unwrap(), "{what}");
+        assert_eq!(handle_values(&other, key), vec![b"last".to_vec()], "{what}");
+    }
+    drop((r, other));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A closure that panics in a read-modify-write of a key the table has no
+/// record of, whose read is made below the table and whose put is made
+/// before the closure is given the values: the panic passes through, the
+/// put stands and the key is free.
+#[test]
+fn a_closure_that_panics_past_an_rmws_put_leaves_the_put_and_its_key_free() {
+    let _w = Watchdog::arm("a key was still held a minute after its rmw's closure panicked");
+    let (d, db, keys, _) = partitioned("rmw-panic-below", options(1 << 20));
+    let r = db.reader().unwrap();
+    let other = db.reader().unwrap();
+    let key = &keys[0][..];
+    let below0 = r.shared_rmw_below();
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        r.rmw(key, b"second", |old| {
+            assert_eq!(old, key);
+            std::panic::panic_any("the closure's")
+        })
+    }));
+    assert_eq!(
+        caught.unwrap_err().downcast_ref::<&str>().copied(),
+        Some("the closure's")
+    );
+    assert_eq!(r.shared_rmw_below() - below0, 1, "the read was below");
+    assert_eq!(handle_values(&r, key), vec![b"second".to_vec()]);
+    let mut got = Vec::new();
+    assert!(r.rmw(key, b"third", |x| got.push(x.to_vec())).unwrap());
+    assert_eq!(got, vec![b"second".to_vec()]);
+    assert!(other.put(key, b"last").unwrap());
+    assert_eq!(handle_values(&other, key), vec![b"last".to_vec()]);
+    drop((r, other));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Handles on threads read-modify-write one key the live table holds,
 /// each putting a value of its own: every value but the last is read by
 /// exactly one of them, and the last by none -- each read is of the value
