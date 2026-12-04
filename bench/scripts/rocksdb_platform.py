@@ -18,15 +18,19 @@ Every macro the detection defines is in the host target's `CXXFLAGS_*` or is
 one `librocksdb-sys` defines itself (`CRATE`, each name checked against its
 build script), and every RocksDB macro in those flags is one the detection
 defines: a macro this host's RocksDB does not find is refused there as one it
-finds is required. A flag of the detection's that is not a macro is either
-the one the config also carries (`-faligned-new`, the C++ feature
-`HAVE_ALIGNED_NEW` names) or held to the suite's one code-generation policy
-(`POLICY`); any other is refused, so a new one is read before it is taken or
-left. The libraries the suite does not link are left out of the detection.
+finds is required. Every other token of the detection's is one this script
+has read: the one the config also carries (`-faligned-new`, the C++ feature
+`HAVE_ALIGNED_NEW` names), the crate's own standard, a warning, the target's
+deployment version that `cc` sets for every library of the binary, or one
+held to the suite's one code-generation policy (`POLICY`). Any other is
+refused, whatever its prefix, so a new one is read before it is taken or
+left. The libraries the suite does not link are left out of the detection,
+each by a switch the detection is checked to read.
 
 The comparison is held to failing on its own inputs first, each run: the
 flags short of one macro, with one macro the host does not find, and the
-detection with a flag the script has not read.
+detection's own line with a flag the script has not read, read through the
+same parse.
 
 Exit 0 with the macros named, 1 where the flags and the detection differ, 2
 where the detection did not run.
@@ -56,11 +60,22 @@ POLICY = {"-fno-builtin-memcmp"}
 # The flags of the detection the config carries that are not macros.
 FEATURES = {"-faligned-new"}
 
-# What the suite does not link, kept out of the detection.
+# The detection's tokens that change no instruction of the suite's build:
+# the standard `librocksdb-sys` gives every file itself (checked against its
+# build script), a warning, and the macOS deployment version, which `cc` sets
+# for every C and C++ library of the binary from the target.
+CRATE_STD = "-std=c++17"
+WARNINGS = {"-Wshorten-64-to-32"}
+DEPLOYMENT = re.compile(r"-mmacosx-version-min=[0-9.]+")
+
+# What the suite does not link, kept out of the detection: each by its
+# `ROCKSDB_DISABLE_*` switch, and io_uring by the one switch the detection
+# reads for it (`librocksdb-sys` builds without its `io-uring` feature).
 DISABLED = [
     "SNAPPY", "GFLAGS", "ZLIB", "BZIP", "LZ4", "ZSTD", "NUMA", "TBB", "JEMALLOC",
-    "TCMALLOC", "LIBURING", "MEMKIND", "BENCHMARK", "BACKTRACE",
+    "TCMALLOC", "MEMKIND", "BENCHMARK", "BACKTRACE",
 ]
+SWITCHES = {f"ROCKSDB_DISABLE_{d}": "1" for d in DISABLED} | {"ROCKSDB_USE_IO_URING": "0"}
 
 
 def fail(code, msg):
@@ -95,11 +110,16 @@ def config_flags(target):
 
 
 def detect(crate_dir):
-    """The flags RocksDB's own build gives the host, from its detection."""
+    """The line of C++ flags RocksDB's own build gives the host."""
     env = {k: v for k, v in os.environ.items() if k not in ("CFLAGS", "CXXFLAGS", "LDFLAGS")}
-    env.update({f"ROCKSDB_DISABLE_{d}": "1" for d in DISABLED})
+    env.update(SWITCHES)
     env.update({"PORTABLE": "1", "CC": "cc", "CXX": "c++"})
     script = crate_dir / "rocksdb" / "build_tools" / "build_detect_platform"
+    # A switch the detection no longer reads leaves its library detected.
+    text = script.read_text()
+    for name in sorted(SWITCHES):
+        if f"${name}" not in text:
+            fail(2, f"the detection does not read {name}; the switch list is stale")
     with tempfile.TemporaryDirectory() as d:
         out = Path(d) / "make_config.mk"
         r = subprocess.run(["bash", str(script), str(out)], cwd=d, env=env,
@@ -109,7 +129,13 @@ def detect(crate_dir):
         m = re.search(r"^PLATFORM_CXXFLAGS=(.*)$", out.read_text(), re.M)
     if not m:
         fail(2, "the detection wrote no PLATFORM_CXXFLAGS")
-    return [t for t in m.group(1).split() if t.startswith("-D") or t.startswith("-f")]
+    return m.group(1)
+
+
+def parse(line):
+    """The detection's tokens, less those that change no instruction."""
+    return [t for t in line.split()
+            if t != CRATE_STD and t not in WARNINGS and not DEPLOYMENT.fullmatch(t)]
 
 
 def macro(flag):
@@ -127,12 +153,13 @@ def verdict(detected, flags, crate):
     ours = {m for m in given_macros if m.startswith(("ROCKSDB_", "HAVE_"))}
     extra = sorted(ours - det_macros)
     extra += sorted(f for f in FEATURES & set(flags) if f not in detected)
-    unread = sorted(t for t in detected if t.startswith("-f") and t not in FEATURES | POLICY)
+    unread = sorted(t for t in detected if not t.startswith("-D") and t not in FEATURES | POLICY)
     return missing, extra, unread
 
 
-def held_to_failing(detected, flags, crate):
+def held_to_failing(line, flags, crate):
     """The comparison fails on each kind of difference it is for."""
+    detected = parse(line)
     required = [t for t in detected if t.startswith("-D") and macro(t) not in crate]
     if not required:
         fail(2, "the detection named no macro of its own to require")
@@ -141,8 +168,9 @@ def held_to_failing(detected, flags, crate):
         fail(1, f"the comparison passed flags short of {required[0]}")
     if not verdict(detected, flags + ["-DROCKSDB_NOT_ON_THIS_HOST"], crate)[1]:
         fail(1, "the comparison passed a macro the detection does not define")
-    if not verdict(detected + ["-fsomething-unread"], flags, crate)[2]:
-        fail(1, "the comparison passed a detected flag it has not read")
+    for unread in ("-fsomething-unread", "-msomething-unread", "-Isomewhere", "-pthread"):
+        if not verdict(parse(f"{line} {unread}"), flags, crate)[2]:
+            fail(1, f"the comparison passed a detected {unread} it has not read")
 
 
 def main():
@@ -154,12 +182,15 @@ def main():
     for name in sorted(CRATE[system]):
         if f'config.define("{name}"' not in build_rs:
             fail(1, f"librocksdb-sys's build script no longer defines {name}; CRATE is stale")
+    if f'"{CRATE_STD}"' not in build_rs:
+        fail(1, f"librocksdb-sys's build script no longer gives {CRATE_STD}")
     target = host_target()
-    detected = detect(crate_dir)
+    line = detect(crate_dir)
+    detected = parse(line)
     if not any(macro(t).startswith("OS_") for t in detected if t.startswith("-D")):
         fail(2, f"the detection named no OS: {detected}")
     flags = config_flags(target)
-    held_to_failing(detected, flags, CRATE[system])
+    held_to_failing(line, flags, CRATE[system])
     missing, extra, unread = verdict(detected, flags, CRATE[system])
     if missing or extra or unread:
         for what, names in [
