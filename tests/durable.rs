@@ -18214,11 +18214,18 @@ fn a_handle_reads_no_batch_before_its_commits_sync_returned() {
 }
 
 /// The same of the calls that commit what is staged on their way: a
-/// `sync` and a `flush` whose log sync fails leave no handle reading the
-/// batch they were to commit.
+/// `sync`, a `flush` and a `seal` whose log sync fails leave no handle
+/// reading the batch they were to commit.
 #[test]
-fn a_sync_and_a_flush_show_no_handle_a_batch_whose_sync_failed() {
-    for (tag, flush) in [("sync", false), ("flush", true)] {
+fn a_sync_a_flush_and_a_seal_show_no_handle_a_batch_whose_sync_failed() {
+    for (tag, call) in [
+        (
+            "sync",
+            (|db| db.sync()) as fn(&mut Db) -> std::io::Result<()>,
+        ),
+        ("flush", |db| db.flush()),
+        ("seal", |db| db.seal()),
+    ] {
         let d = dir(&format!("dur-contract-staged-sync-{tag}"));
         let mut db = Db::create(&d, logged()).unwrap();
         let keys = committed_shapes(&mut db);
@@ -18226,8 +18233,7 @@ fn a_sync_and_a_flush_show_no_handle_a_batch_whose_sync_failed() {
         let rd = db.reader().unwrap();
         db.fail_next_wal_sync();
         db.append(b"never-durable", b"x");
-        let r = if flush { db.flush() } else { db.sync() };
-        r.expect_err("the injected sync failure");
+        call(&mut db).expect_err("the injected sync failure");
         assert_eq!(rd.count(b"never-durable").unwrap(), 0, "{tag}: a handle");
         assert_eq!(whole(&rd), before, "{tag}: a handle");
         assert_eq!(whole(&db), before, "{tag}: the writer");
@@ -18739,12 +18745,17 @@ fn a_due_commits_batch_is_read_by_no_handle_when_a_step_of_its_barrier_fails() {
     let n =
         put_until_rotated(&mut Db::create(&probe, shape(SyncPolicy::EveryN(u32::MAX))).unwrap());
     let _ = std::fs::remove_dir_all(&probe);
-    let steps: [(&str, fn(&mut Db)); 2] = [
+    // The third is no sync's failure and nothing below the commit keeps
+    // it: the loose file will not open, its name a link to itself. The
+    // commit keeps it, since its batch's frames are on the log's file and
+    // a later sync would carry them to the device.
+    let steps: [(&str, fn(&mut Db)); 3] = [
         ("loose", |db| db.fail_next_loose_wal_sync()),
         ("dir", |db| {
             db.fail_next_wal_dir_sync();
             db.fail_next_dir_guard(true);
         }),
+        ("unopened", |_| {}),
     ];
     for (tag, fail) in steps {
         let d = dir(&format!("dur-contract-barrier-{tag}"));
@@ -18762,9 +18773,34 @@ fn a_due_commits_batch_is_read_by_no_handle_when_a_step_of_its_barrier_fails() {
         let rd = db.reader().unwrap();
         let before = whole(&rd);
         fail(&mut db);
+        let live = db.wal_durable().0;
+        let loose: Vec<PathBuf> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("wal-"))
+                    && std::fs::canonicalize(p).ok() != std::fs::canonicalize(&live).ok()
+            })
+            .collect();
+        assert_eq!(loose.len(), 1, "{tag}: premise, one closed log file");
+        let aside = loose[0].with_extension("aside");
+        if tag == "unopened" {
+            std::fs::rename(&loose[0], &aside).unwrap();
+            std::os::unix::fs::symlink(&loose[0], &loose[0]).unwrap();
+        }
         db.put(b"d-due", b"v");
-        let e = db.commit().expect_err("the due commit's barrier failed");
-        assert!(e.to_string().contains("injected"), "{tag}: {e}");
+        let r = db.commit();
+        if tag == "unopened" {
+            std::fs::remove_file(&loose[0]).unwrap();
+            std::fs::rename(&aside, &loose[0]).unwrap();
+        }
+        let e = r.expect_err("the due commit's barrier failed");
+        assert!(
+            e.to_string().contains("injected") || tag == "unopened",
+            "{tag}: {e}"
+        );
         assert_eq!(
             rd.count(b"d-due").unwrap(),
             0,

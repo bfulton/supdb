@@ -146,7 +146,11 @@ checkpoint.
   which the first test written against the contract found. `Txn` stages
   puts and deletes and commits them as one batch behind one barrier, reads
   through it see its own staged writes, and drop is abort with nothing to
-  undo. The engine is single-writer and a read borrows it, so no read
+  undo. A commit that answers `Err` has committed none of its batch and
+  left none of it staged (`Db::commit`), and `Db::rollback` drops what is
+  staged: the live table is left for one that holds what its last commit
+  covered, since a table is never written again below what a reader may
+  hold of it. The engine is single-writer and a read borrows it, so no read
   observes a batch half-applied. That is the transactions axis of the
   matched comparison, which LMDB held over every Supdb arm until now.
   Measured, all of it costs this: the commit frame is free (a tie on the

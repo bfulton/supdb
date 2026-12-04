@@ -544,11 +544,10 @@ pub enum SyncPolicy {
     /// A write of the held batches the device refuses is put back: every
     /// batch held before it stays held, and the next write of the log
     /// writes them again. At the cap, the commit that crossed it answers
-    /// the error and its own batch is not held: it stays staged, seen by
-    /// no handle, and the next commit closes it with its own as one batch,
-    /// visible and held from that commit on, as a failed commit's batch is
-    /// under `Always`; a store dropped before that commit takes it with
-    /// it. At a `sync` the sync answers the error and has promised
+    /// the error and commits nothing: its own batch is not held, and is
+    /// dropped, seen by no handle and carried by no later commit, as a
+    /// failed commit's batch is under `Always` (`Db::commit`). At a `sync`
+    /// the sync answers the error and has promised
     /// nothing; the next `sync` writes the batches again and promises
     /// them. At a rotation the log stays on the file the batches committed
     /// under, and the next commit, `sync` or `flush` answers the error. A
@@ -6292,11 +6291,11 @@ impl Wal {
     /// and the held batches written out once they pass the cap (`spill`).
     ///
     /// A spill at the cap that fails leaves the batches held before this
-    /// one held, as a failed spill leaves them, and this one staged again,
-    /// its commit frame taken back as `put_back` takes it under the other
-    /// policies: the commit answers the error, its batch is in no mark a
-    /// drop or a spill would write, and the next commit closes it with its
-    /// own as one batch.
+    /// one held, as a failed spill leaves them, and this one's commit frame
+    /// taken back as `put_back` takes it under the other policies: the
+    /// commit answers the error, its batch is in no mark a drop or a spill
+    /// would write, and the writer drops its frames with the batch
+    /// (`unstage`).
     fn write(&mut self) -> Result<()> {
         let Some(cap) = self.hold else {
             return self.put_out(0);
@@ -6306,7 +6305,8 @@ impl Wal {
         if took {
             // Under a cipher, a store whose read met a changed byte holds
             // no commit, as it seals none (`LogCipher::seal_into`): the
-            // batch stays staged and the commit answers the failure.
+            // commit answers the failure, and its batch is the writer's to
+            // drop.
             if let Some(enc) = &self.enc {
                 if let Err(e) = enc.refused() {
                     self.unframe_commit();
@@ -6610,21 +6610,18 @@ impl Wal {
 
     /// A write the device refused, put back as it was before it: the
     /// batch's commit frame taken off what is pending, and the sequence
-    /// number it took given back, so the batch's records stay staged and
-    /// join whatever the next commit closes, under that commit's frame,
-    /// with no gap in the sequence -- the records are in the memtable
-    /// already, uncommitted, and the next commit makes them visible with
-    /// its own; and whatever reached the file cut back off it, the cursor
-    /// at `written`, so the next write lands where this one should have.
+    /// number it took given back, so that what is pending is the batch's
+    /// record frames again, which the commit that failed drops with its
+    /// batch (`unstage`, `Db::drop_staged`); and whatever reached the file
+    /// cut back off it, the cursor at `written`, so the next write lands
+    /// where this one should have, with no gap in the sequence.
     /// A log that holds its committed batches (`SyncPolicy::Explicit`)
     /// writes them at a spill, a sync or its drop, every one committed:
     /// they stay held as they were, nothing taken off them, and the cut
     /// alone puts the file back, so that the next spill writes them where
     /// this one should have and not behind what it left on the file.
-    /// Two batches under two frames would need each commit frame's CRC
-    /// taken from its own batch's start, a position kept on every commit,
-    /// where this costs nothing until a write fails. A file that cannot
-    /// be cut back is marked (`stray`), for the writer to keep the error.
+    /// A file that cannot be cut back is marked (`stray`), for the writer
+    /// to keep the error.
     #[cold]
     #[inline(never)]
     fn put_back(&mut self, e: std::io::Error) -> std::io::Error {
@@ -42070,9 +42067,10 @@ impl Db {
         e
     }
 
-    /// A failed write of the log: put back by `Wal::write`, and the next
-    /// commit writes the batch again, unless its bytes could not be cut
-    /// back off the file, which is kept (`Db::lost`).
+    /// A failed write of the log: put back by `Wal::write`, for the commit
+    /// to drop its batch or, of batches the log held, for the next write
+    /// to make again; unless its bytes could not be cut back off the file,
+    /// which is kept (`Db::lost`).
     #[cold]
     #[inline(never)]
     fn wal_write_failed(&mut self, e: std::io::Error) -> std::io::Error {
@@ -45821,38 +45819,20 @@ impl Db {
     }
 
     /// The look at the handles failed (`share_look`), which seals where it
-    /// changes the live table's kind and so commits what is staged: with
-    /// a batch still staged the commit fails and drops it; with none, the
-    /// batch is committed, or there was none, and the failure is the next
-    /// commit's (`Db::owe`). A failure the store keeps is this commit's
-    /// answer either way.
+    /// changes the live table's kind, and a seal commits what is staged as
+    /// a commit does: a failure before that leaves the batch staged, for
+    /// this commit to go on and commit, and one after it has committed the
+    /// batch, so either way the failure is the next commit's (`Db::owe`)
+    /// and this one goes on. A failure the store keeps is this commit's
+    /// answer, with what is staged dropped.
     #[cold]
     #[inline(never)]
     fn share_look_failed(&mut self, e: std::io::Error) -> Result<()> {
-        if self.lost.is_some() || self.anything_staged() {
+        if self.lost.is_some() {
             return Err(self.fail_staged(e));
         }
         self.owe(e);
         Ok(())
-    }
-
-    /// Whether a write no commit has covered is staged: a frame in the
-    /// log's staging, or an entry or a chunk of the live table past its
-    /// last commit. Never of a shared table, whose every write is in it
-    /// as it lands, nor of a table a `sync` handed to a seal, which the
-    /// writer writes no more.
-    fn anything_staged(&self) -> bool {
-        if self.wal.staged() {
-            return true;
-        }
-        let mem = self.mem();
-        if self.mem_handed.is_some() || mem.shared.is_some() {
-            return false;
-        }
-        if mem.ordered {
-            return mem.len() > self.direct.as_ref().map_or(0, |d| d.committed);
-        }
-        mem.log_len() > mem.committed_log()
     }
 
     /// A commit's failure before its batch was committed: what was staged
@@ -52002,7 +51982,9 @@ impl Db {
 
 /// A transaction: puts and deletes staged in memory and applied at `commit`
 /// as one WAL batch behind one commit frame and one barrier, so a crash
-/// leaves all of them or none of them (`Wal::replay`). Reads through it see
+/// leaves all of them or none of them (`Wal::replay`), and so does a
+/// commit that fails: it commits nothing and leaves nothing staged, what
+/// the writer had staged before `begin` included (`Db::commit`). Reads through it see
 /// the store as of `begin` plus its own staged writes, in order. Dropping it
 /// without `commit` is `abort`: nothing has reached the WAL or the memtable,
 /// so there is nothing to undo -- which is what staging buys, for one copy
