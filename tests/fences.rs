@@ -1933,3 +1933,244 @@ fn keys_that_tie_past_a_word_read_right_under_a_cipher() {
     };
     tied_keys_through_a_stores_life("cipher", &opts, false);
 }
+
+/// The files of a store's directory copied as they stand, the store's
+/// segment work paused for the copy: what a kill there leaves.
+fn copy_as_killed(db: &Db, from: &std::path::Path, to: &std::path::Path) {
+    let paused = db.pause_segment_work();
+    let _ = std::fs::remove_dir_all(to);
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap().flatten() {
+        if e.file_type().unwrap().is_file() {
+            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        }
+    }
+    drop(paused);
+}
+
+/// The names a directory holds partitions under that are shorter than the
+/// partitions' own: `par-<id>-<sequence>-=<hash>.sup`.
+fn short_names(d: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(d)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("par-") && n.contains("-="))
+        .collect();
+    v.sort();
+    v
+}
+
+/// A store of files whose partitions' names are past what a directory
+/// takes, at each state a kill leaves that the short names are part of.
+///
+/// Its keys agree for three hundred bytes, so every fence is longer than
+/// that and every partition but the first and the last stands in the
+/// directory under a short name, the whole one in the slot.
+///
+/// - A merge held at its landing: its outputs stand under short names no
+///   slot knows, beside the inputs the slot names. The open sweeps them
+///   by the names the directory gives them, and the store reads as the
+///   model says.
+/// - A promotion's two windows, made by hand as a link leaves them: a
+///   second short name on a partition's file that the slot does not name,
+///   which is the new name before its publish and the old one after. The
+///   open removes it and keeps the file under the name the slot holds.
+/// - A partition the slot names gone from the directory: refused, by its
+///   words, with every file left as it was found.
+#[test]
+fn a_kill_leaves_partitions_under_short_names_that_the_open_sweeps_or_keeps_by_the_slot() {
+    let d = scratch("short-names");
+    let c = scratch("short-names-kill");
+    let opts = || Options {
+        seal_bytes: 64 << 10,
+        partition_bytes: Some(1024),
+        l0_trigger: 2,
+        ..common::files(common::options())
+    };
+    let prefix = b"tenant-00000042/".repeat(19)[..300].to_vec();
+    let key = |i: u32| [prefix.as_slice(), format!("{i:05}").as_bytes()].concat();
+    let mut db = Db::create(&d, opts()).unwrap();
+    let mut model = Model::new();
+    for j in 0..3000u32 {
+        let k = key(j * 7 % 3000);
+        db.put(&k, b"v0");
+        model.insert(k, b"v0".to_vec());
+        if j % 500 == 499 {
+            db.commit().unwrap();
+        }
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let parts = db.partition_ranges();
+    assert!(
+        parts.len() >= 4 && parts.iter().filter(|p| p.fitted).count() >= parts.len() - 2,
+        "premise: partitions under short names: {} of {}",
+        parts.iter().filter(|p| p.fitted).count(),
+        parts.len()
+    );
+    let standing = short_names(&d);
+    assert!(standing.len() >= parts.len() - 2, "premise: {standing:?}");
+    assert!(standing.iter().all(|n| n.len() < 64), "{standing:?}");
+
+    // A merge over every range, held at its landing, and the kill there.
+    db.hold_merge_landing(true);
+    for j in (0..3000u32).step_by(2) {
+        let k = key(j);
+        db.put(&k, b"v1");
+        model.insert(k, b"v1".to_vec());
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    for j in (1..3000u32).step_by(2) {
+        let k = key(j);
+        db.put(&k, b"v2");
+        model.insert(k, b"v2".to_vec());
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    wait_for("a merge at its landing hold", || {
+        db.merge_waits_at_landing()
+    });
+    copy_as_killed(&db, &d, &c);
+    db.hold_merge_landing(false);
+    db.settle().unwrap();
+    hold_store("the store that went on", &db, &model);
+    drop(db);
+    let unnamed: Vec<String> = short_names(&c)
+        .into_iter()
+        .filter(|n| !standing.contains(n))
+        .collect();
+    assert!(
+        !unnamed.is_empty(),
+        "premise: the merge's outputs stand under short names no slot holds"
+    );
+    let db = Db::open(&c, opts()).expect("the kill at a merge's landing opens");
+    hold_store("opened at a merge's landing", &db, &model);
+    let left = short_names(&c);
+    assert!(
+        unnamed.iter().all(|n| !left.contains(n)),
+        "the open left a merge's unnamed outputs: {unnamed:?} in {left:?}"
+    );
+    drop(db);
+
+    // A second short name on a partition's file, as a promotion's link
+    // leaves one on either side of its publish.
+    let db = Db::open(&c, opts()).unwrap();
+    db.close().unwrap();
+    let named = short_names(&c);
+    let victim = named
+        .first()
+        .expect("premise: a partition under a short name")
+        .clone();
+    let (stem, _) = victim.split_once("-=").unwrap();
+    let other = format!("{stem}-=00000000deadbeef.sup");
+    assert!(!named.contains(&other));
+    std::fs::hard_link(c.join(&victim), c.join(&other)).unwrap();
+    let db = Db::open(&c, opts()).expect("a store with a promotion's second link opens");
+    hold_store("opened with a second link", &db, &model);
+    assert!(
+        !c.join(&other).exists(),
+        "the open left the link no slot names"
+    );
+    assert!(
+        c.join(&victim).exists(),
+        "the open removed the name the slot holds"
+    );
+    db.close().unwrap();
+
+    // A partition the slot names, gone: refused, and nothing touched.
+    let listing = |d: &std::path::Path| -> Vec<(String, u64)> {
+        let mut v: Vec<(String, u64)> = std::fs::read_dir(d)
+            .unwrap()
+            .flatten()
+            .map(|e| {
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    e.metadata().unwrap().len(),
+                )
+            })
+            .filter(|(n, _)| n != "LOCK")
+            .collect();
+        v.sort();
+        v
+    };
+    let victim = short_names(&c)[0].clone();
+    std::fs::remove_file(c.join(&victim)).unwrap();
+    let before = listing(&c);
+    let e = Db::open(&c, opts())
+        .err()
+        .expect("a store missing a partition is refused");
+    assert!(
+        e.to_string()
+            .contains("which is missing from the directory"),
+        "refused otherwise: {e}"
+    );
+    assert_eq!(listing(&c), before, "the refusal changed the directory");
+    let _ = std::fs::remove_dir_all(&c);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A store a build from before a fence could pass a word left: keys that
+/// agree past sixteen bytes in one partition under the open fences,
+/// whatever its size. It opens and reads as it did, and its next merge
+/// cuts it. Made here by a partition size no store of the test's reaches,
+/// which leaves what that build's cuts left, one partition named `--`.
+#[test]
+fn one_partition_of_tied_keys_from_before_opens_and_is_cut_at_its_next_merge() {
+    let d = scratch("from-before");
+    let wide = || Options {
+        seal_bytes: 64 << 10,
+        partition_bytes: Some(1 << 30),
+        l0_trigger: 2,
+        ..common::options()
+    };
+    let key = |i: u32| format!("https://example.com/u/{i:016}").into_bytes();
+    let mut db = Db::create(&d, wide()).unwrap();
+    let mut model = Model::new();
+    for j in 0..6000u32 {
+        let k = key(j * 11 % 6000);
+        db.put(&k, b"v0");
+        model.insert(k, b"v0".to_vec());
+    }
+    db.commit().unwrap();
+    db.close().unwrap();
+    let db = Db::open(&d, wide()).unwrap();
+    let parts = db.partition_ranges();
+    assert!(
+        parts.len() == 1 && parts[0].lo.is_empty() && parts[0].hi.is_none(),
+        "premise: one partition under the open fences: {parts:?}"
+    );
+    hold_store("as it was left", &db, &model);
+    db.close().unwrap();
+    let mut db = Db::open(
+        &d,
+        Options {
+            partition_bytes: Some(1024),
+            ..wide()
+        },
+    )
+    .unwrap();
+    hold_store("opened", &db, &model);
+    for round in 0..2u8 {
+        for j in (0..6000u32).step_by(5) {
+            let k = key(j);
+            db.put(&k, &[b'a' + round]);
+            model.insert(k, vec![b'a' + round]);
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+    }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let parts = db.partition_ranges();
+    assert!(
+        parts.len() >= 4 && parts.iter().skip(1).all(|p| p.lo.len() > 16),
+        "the next merge left {} partitions",
+        parts.len()
+    );
+    hold_store("cut by its next merge", &db, &model);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
