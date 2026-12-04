@@ -33,6 +33,20 @@
 # its own file; clang inlines them, on Linux and macOS, and rustc's LTO makes
 # every function of the binary internal. So GCC is told the same
 # (`-fno-semantic-interposition`), and Apple's clang needs nothing.
+#
+# RocksDB's platform. RocksDB reads what the host has from macros its own
+# build defines after testing the host (`build_tools/build_detect_platform`,
+# and the same tests in its CMake file), and `librocksdb-sys` defines a few of
+# them: on macOS it left out `HAVE_FULLFSYNC`, so the durable arm's log sync
+# was `fsync`, which leaves the write in the drive's cache, where the engine's
+# and LMDB's are `F_FULLFSYNC`; on Linux it left out the preallocation of the
+# log and table files and the cache's charge of the bytes an allocation was
+# given. The rest of the C++ flags name every macro RocksDB's own build
+# defines on the target and the crate does not, and
+# `scripts/rocksdb_platform.py`, in `lint`, holds the list to RocksDB's own
+# detection run on the host. `-fno-builtin-memcmp`, which RocksDB's build adds
+# under GCC on Linux, is code generation and is left to the policy above: it
+# would reach FASTER's key compare through these flags too.
 
 [target.x86_64-unknown-linux-gnu]
 rustflags = ["-Ctarget-cpu=x86-64-v3", "-Ctarget-feature=+pclmulqdq"]
@@ -41,7 +55,7 @@ rustflags = ["-Ctarget-cpu=x86-64-v3", "-Ctarget-feature=+pclmulqdq"]
 rustflags = ["-Ctarget-feature=+crc,+aes,+sha2"]
 
 # `cc` reads these by target, after its own flags, so each overrides what
-# `cc` set. The RocksDB macro is C++ alone.
+# `cc` set. The RocksDB macros are C++ alone.
 [env]
 CFLAGS_x86_64_unknown_linux_gnu = "-march=x86-64-v3 -mpclmul -fomit-frame-pointer -momit-leaf-frame-pointer -fno-stack-protector -fcf-protection=none -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-semantic-interposition"
 CXXFLAGS_x86_64_unknown_linux_gnu = "-march=x86-64-v3 -mpclmul -fomit-frame-pointer -momit-leaf-frame-pointer -fno-stack-protector -fcf-protection=none -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-semantic-interposition -DROCKSDB_AUXV_GETAUXVAL_PRESENT -DROCKSDB_FALLOCATE_PRESENT -DROCKSDB_RANGESYNC_PRESENT -DROCKSDB_PTHREAD_ADAPTIVE_MUTEX -DROCKSDB_MALLOC_USABLE_SIZE -DHAVE_UINT128_EXTENSION -faligned-new -DHAVE_ALIGNED_NEW"
