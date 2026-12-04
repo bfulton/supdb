@@ -43,14 +43,37 @@
 //
 // Backed by OPFS so it survives reloads: a data file of `slots * pageSize`
 // bytes -- the budget is a real file size, not an accounting fiction -- and a
-// small JSON meta file mapping slots to page numbers. Reference bits are not
-// persisted; they are an eviction hint, not state. Name the cache after the
-// immutable object version (URL or ETag): the meta records the object length
-// and refuses to resume over a mismatch. Only inside a Web Worker, like every
-// sync access handle.
+// small map file saying which page each slot holds. Reference bits are not
+// persisted; they are an eviction hint, not state.
+//
+// A worker can be killed between any two writes, so the order of the writes
+// is what keeps the two files in agreement: the map as written never names
+// a slot whose bytes are not that page's. Before a slot that holds a page
+// is written over, the map is written without it; a page's slot is named
+// only by a map written after the page's bytes; a map this open cannot
+// resume is emptied before a byte of the data file changes. The map is
+// words at fixed places, written over in place, so a write of it cut short
+// is some slots of the new map beside the rest of the old, and both are
+// true; cut short in an empty file, it is slots that hold nothing, or a
+// head without its last word, which is no map.
+//
+// Name the cache after the immutable object version (URL or ETag). The map
+// records the object's length, and every range answer's `total` is held to
+// it: an answer for an object of another length drops the cache and throws
+// `SupdbCacheStale`, before a byte of the answer is kept. A resumed cache
+// asks the server nothing until a page is missing, so an object replaced by
+// one of the same length under a reused name is not seen. Only inside a Web
+// Worker, like every sync access handle.
 
 const PAGE = 1 << 16;
-const META_VERSION = 1;
+
+// The map file, in 32-bit words of the machine's order: the page size, the
+// slot count, the object's length in two words and this magic, then for
+// each slot the number of the page it holds plus one, or 0 for none. The
+// magic is the head's last word and 0 is no page, so that a map cut short
+// in an empty file reads as no map, or as a map with empty slots.
+const META_MAGIC = 0x53504332; // "SPC2"
+const META_HEAD = 5;
 
 function miss(at, page) {
   const e = new Error(
@@ -105,49 +128,48 @@ export class CachedBytes {
     c.data = await dataFile.createSyncAccessHandle();
     c.meta = await metaFile.createSyncAccessHandle();
 
-    // slotPage[s] = page number resident in slot s, or -1. ref = CLOCK bits.
-    c.slotPage = new Int32Array(c.slots).fill(-1);
+    // slotPage[s] = the page resident in slot s, plus one; 0 for none; -1
+    // while `install` has taken the slot and not yet written it, which a
+    // map written then reads back as none. A view of the map as it is
+    // written. ref = CLOCK bits.
+    c.words = new Uint32Array(META_HEAD + c.slots);
+    c.mapBytes = new Uint8Array(c.words.buffer);
+    c.slotPage = new Int32Array(c.words.buffer, META_HEAD * 4, c.slots);
     c.ref = new Uint8Array(c.slots);
     c.hand = 0;
     c.slotOf = new Map();
+    c.stale = null;
 
     if (!c.resume()) {
-      // A fresh cache. The first fetch is page 0 -- the superblock lives
-      // there and every open starts with it -- and its Content-Range answer
-      // is where the object's length comes from.
+      // A fresh cache. Whatever map is there goes first: it may be a whole
+      // one of another geometry, and its slots are about to be written
+      // over. The first fetch is page 0 -- the superblock lives there and
+      // every open starts with it -- and its Content-Range answer is where
+      // the object's length comes from.
+      c.meta.truncate(0);
       c.data.truncate(c.slots * c.ps);
       const r = await c.fetch(0, c.ps); // clamped inside once total is known
       c.length = r.total;
-      c.install(0, r.bytes.subarray(0, Math.min(r.bytes.length, c.length)), new Set([0]));
+      c.install(0, 1, r.bytes.subarray(0, Math.min(r.bytes.length, c.length)), new Set([0]));
       c.persist();
     }
     return c;
   }
 
-  /// Try to pick up where a previous session left off. False if the meta is
-  /// absent, damaged, or describes a different geometry or object.
+  /// Try to pick up where a previous session left off. False if the map is
+  /// absent, of another format or describes a different geometry.
   resume() {
     try {
-      const size = this.meta.getSize();
-      if (size === 0) return false;
-      const buf = new Uint8Array(size);
-      this.meta.read(buf, { at: 0 });
-      const m = JSON.parse(new TextDecoder().decode(buf));
-      if (
-        m.v !== META_VERSION ||
-        m.pageSize !== this.ps ||
-        m.slots !== this.slots ||
-        !Number.isInteger(m.length) ||
-        !Array.isArray(m.slotPage) ||
-        m.slotPage.length !== this.slots
-      ) {
-        return false;
-      }
-      this.length = m.length;
+      // A map file too short to fill this leaves zeroes, which are no map.
+      const bytes = new Uint8Array(this.words.byteLength);
+      this.meta.read(bytes, { at: 0 });
+      const w = new Uint32Array(bytes.buffer);
+      if (w[0] !== this.ps || w[1] !== this.slots || w[4] !== META_MAGIC) return false;
+      this.words.set(w);
+      this.length = w[2] + w[3] * 2 ** 32;
       for (let s = 0; s < this.slots; s++) {
-        const p = m.slotPage[s];
-        this.slotPage[s] = p;
-        if (p >= 0) this.slotOf.set(p, s);
+        const p = this.slotPage[s];
+        if (p > 0) this.slotOf.set(p - 1, s);
       }
       return true;
     } catch {
@@ -155,18 +177,40 @@ export class CachedBytes {
     }
   }
 
+  /// Write the map as it stands, over the one in the file.
+  write() {
+    const w = this.words;
+    w[0] = this.ps;
+    w[1] = this.slots;
+    w[2] = this.length >>> 0;
+    w[3] = Math.floor(this.length / 2 ** 32);
+    w[4] = META_MAGIC;
+    this.meta.write(this.mapBytes, { at: 0 });
+  }
+
   persist() {
-    const doc = JSON.stringify({
-      v: META_VERSION,
-      pageSize: this.ps,
-      slots: this.slots,
-      length: this.length,
-      slotPage: Array.from(this.slotPage),
-    });
-    const bytes = new TextEncoder().encode(doc);
-    this.meta.truncate(0);
-    this.meta.write(bytes, { at: 0 });
+    // A dropped cache stays dropped: a map written now would name the old
+    // length again, and the next open would resume under it.
+    if (this.stale) return;
+    this.write();
     this.meta.flush();
+  }
+
+  /// The object under this cache's name is not the one cached: forget
+  /// every page, here and in OPFS, and say so. The error is kept, and every
+  /// later `ensure` throws it.
+  drop(total) {
+    const e = new Error(
+      `supdb cache: "${this.name}" holds an object of ${this.length} bytes and its fetcher ` +
+        `now answers for one of ${total}. The cache is dropped: open it again, and name ` +
+        `a cache after the object's version`,
+    );
+    e.name = "SupdbCacheStale";
+    this.stale = e;
+    this.slotOf.clear();
+    this.meta.truncate(0);
+    this.meta.flush();
+    return e;
   }
 
   async fetch(off, len) {
@@ -174,6 +218,7 @@ export class CachedBytes {
     const r = await this.fetcher(off, len);
     this.stats.fetchCalls += 1;
     this.stats.fetchedBytes += r.bytes.length;
+    if (this.length !== undefined && r.total !== this.length) throw this.drop(r.total);
     return r;
   }
 
@@ -189,6 +234,7 @@ export class CachedBytes {
   /// Asynchronous, and the only place a fetch happens. Runs of missing pages
   /// coalesce into one request each.
   async ensure(ranges) {
+    if (this.stale) throw this.stale;
     const needed = new Set();
     for (const [off, len] of ranges) {
       if (len === 0) continue;
@@ -222,51 +268,74 @@ export class CachedBytes {
       if (r.bytes.length !== want) {
         throw new Error(`supdb cache: asked ${want} bytes at ${off}, got ${r.bytes.length}`);
       }
-      for (let i = 0; i < n; i++) {
-        this.install(p0 + i, r.bytes.subarray(i * this.ps, Math.min((i + 1) * this.ps, want)), needed);
-      }
+      this.install(p0, n, r.bytes, needed);
     }
     this.persist();
   }
 
-  /// Put one page's bytes into a slot, evicting by CLOCK if none is free.
-  /// Pages in `pinned` are never evicted -- they belong to the plan being
-  /// installed, and a plan must not evict itself.
-  install(page, bytes, pinned) {
-    let s = -1;
-    for (let step = 0; step < 2 * this.slots + 1; step++) {
-      const cand = this.hand;
-      this.hand = (this.hand + 1) % this.slots;
-      const resident = this.slotPage[cand];
-      if (resident === -1) {
+  /// Put `n` pages from page `p0` on, the bytes of `bytes`, into slots,
+  /// evicting by CLOCK where none is free. Pages in `pinned` are never
+  /// evicted -- they belong to the plan being installed, and a plan must not
+  /// evict itself.
+  ///
+  /// Nothing here awaits, and the order is the cache's whole defence against
+  /// a worker killed part way: the slots are taken, the map is written
+  /// without the pages they held, and only then are the slots written. It
+  /// returns or throws with no page forgotten here that the map in the file
+  /// still names.
+  install(p0, n, bytes, pinned) {
+    const slots = new Array(n);
+    let evicted = false;
+    for (let i = 0; i < n; i++) {
+      let s = -1;
+      for (let step = 0; step < 2 * this.slots + 1; step++) {
+        const cand = this.hand;
+        this.hand = (this.hand + 1) % this.slots;
+        const resident = this.slotPage[cand] - 1;
+        if (resident === -1) {
+          s = cand;
+          break;
+        }
+        // -2: a slot this call has already taken.
+        if (resident === -2 || pinned.has(resident)) continue;
+        if (this.ref[cand]) {
+          this.ref[cand] = 0;
+          continue;
+        }
+        this.slotOf.delete(resident);
+        this.stats.evicted += 1;
+        evicted = true;
         s = cand;
         break;
       }
-      if (pinned.has(resident)) continue;
-      if (this.ref[cand]) {
-        this.ref[cand] = 0;
-        continue;
+      if (s === -1) {
+        // Cannot happen while ensure() checks needed.size <= slots, and if it
+        // ever does, failing is better than evicting a pinned page.
+        for (let j = 0; j < i; j++) this.slotPage[slots[j]] = 0;
+        if (evicted) this.write();
+        const e = new Error("supdb cache: every slot is pinned");
+        e.name = "SupdbCacheBudget";
+        throw e;
       }
-      this.slotOf.delete(resident);
-      this.stats.evicted += 1;
-      s = cand;
-      break;
+      this.slotPage[s] = -1;
+      slots[i] = s;
     }
-    if (s === -1) {
-      // Cannot happen while ensure() checks needed.size <= slots, and if it
-      // ever does, failing is better than evicting a pinned page.
-      const e = new Error("supdb cache: every slot is pinned");
-      e.name = "SupdbCacheBudget";
-      throw e;
+    if (evicted) this.write();
+    for (let i = 0; i < n; i++) {
+      const s = slots[i];
+      // Always a full page on disk, zero-padded at the object's tail: reads
+      // are clamped to the object length, so the padding is never served.
+      let out = bytes.subarray(i * this.ps, Math.min((i + 1) * this.ps, bytes.length));
+      if (out.length !== this.ps) {
+        const pad = new Uint8Array(this.ps);
+        pad.set(out, 0);
+        out = pad;
+      }
+      this.data.write(out, { at: s * this.ps });
+      this.slotPage[s] = p0 + i + 1;
+      this.slotOf.set(p0 + i, s);
+      this.ref[s] = 1;
     }
-    // Always a full page on disk, zero-padded at the object's tail: reads
-    // are clamped to the object length, so the padding is never served.
-    const out = new Uint8Array(this.ps);
-    out.set(bytes, 0);
-    this.data.write(out, { at: s * this.ps });
-    this.slotPage[s] = page;
-    this.slotOf.set(page, s);
-    this.ref[s] = 1;
   }
 
   /// Synchronous read into `out` (a Uint8Array sized to the read). Never
