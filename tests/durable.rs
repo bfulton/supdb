@@ -18479,11 +18479,11 @@ fn a_rollback_drops_a_runs_staged_batch() {
 /// any of the batch reaches the log. Every batch whose commit answered
 /// `Ok` is in the reopened store and none whose commit answered `Err`.
 /// Every one of them was in the log once, whatever its commit answered.
-fn a_stopped_seal_queue_refuses_whole_batches(tag: &str, opts: Options) {
+fn a_stopped_seal_queue_refuses_whole_batches(tag: &str, opts: Options, fail: fn(&Db)) {
     let d = dir(&format!("dur-contract-wedged-{tag}"));
     let crash = dir(&format!("dur-contract-wedged-{tag}-crash"));
     let mut db = Db::create(&d, opts.clone()).unwrap();
-    db.fail_next_seal_sync();
+    fail(&db);
     let val = vec![b'v'; 256];
     let (mut oks, mut errs) = (Vec::new(), Vec::new());
     let mut refused_at_the_door = 0;
@@ -18565,14 +18565,24 @@ fn a_commit_that_answers_err_behind_a_stopped_seal_queue_committed_nothing() {
         seal_bytes: 8 << 10,
         ..logged()
     };
-    a_stopped_seal_queue_refuses_whole_batches(
-        "inline",
-        Options {
-            publish_in_background: false,
-            ..small.clone()
-        },
-    );
-    a_stopped_seal_queue_refuses_whole_batches("away", small);
+    // The seal's own fsync, and the landing after it: the step a commit
+    // makes after its batch is committed, inline, and the segment work's
+    // own on its thread.
+    let faults: [(&str, fn(&Db)); 2] = [
+        ("sync", |db| db.fail_next_seal_sync()),
+        ("landing", |db| db.fail_next_landing()),
+    ];
+    for (what, fail) in faults {
+        a_stopped_seal_queue_refuses_whole_batches(
+            &format!("inline-{what}"),
+            Options {
+                publish_in_background: false,
+                ..small.clone()
+            },
+            fail,
+        );
+        a_stopped_seal_queue_refuses_whole_batches(&format!("away-{what}"), small.clone(), fail);
+    }
 }
 
 /// A transaction aborted leaves the store as `begin` found it, what the
@@ -18701,4 +18711,74 @@ fn a_batch_that_overwrote_in_place_is_kept_out_by_the_store() {
     );
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The mark follows every step of the barrier a due commit makes, not the
+/// live file's fdatasync alone: where the sync of a file a rotation left
+/// loose fails, or the directory's fsync the new file's name is owed with
+/// its guards, the due commit answers the failure, no handle reads its
+/// batch, and the failure is kept. Under `EveryN` at the commit that is
+/// due, the count set so that the log rotates loose before it.
+#[test]
+fn a_due_commits_batch_is_read_by_no_handle_when_a_step_of_its_barrier_fails() {
+    let shape = |sync| Options {
+        sync,
+        ..rotated_loose_opts()
+    };
+    let val = "x".repeat(100);
+    let put_until_rotated = |db: &mut Db| {
+        let mut i = 0u32;
+        while db.seal_waits().wal_rotations == 0 {
+            put_commit(db, &format!("b{i:07}"), &val).unwrap();
+            i += 1;
+            assert!(i < 10_000, "the log never rotated");
+        }
+        i
+    };
+    let probe = dir("dur-contract-barrier-probe");
+    let n =
+        put_until_rotated(&mut Db::create(&probe, shape(SyncPolicy::EveryN(u32::MAX))).unwrap());
+    let _ = std::fs::remove_dir_all(&probe);
+    let steps: [(&str, fn(&mut Db)); 2] = [
+        ("loose", |db| db.fail_next_loose_wal_sync()),
+        ("dir", |db| {
+            db.fail_next_wal_dir_sync();
+            db.fail_next_dir_guard(true);
+        }),
+    ];
+    for (tag, fail) in steps {
+        let d = dir(&format!("dur-contract-barrier-{tag}"));
+        let mut db = Db::create(&d, shape(SyncPolicy::EveryN(n + 2))).unwrap();
+        assert_eq!(
+            put_until_rotated(&mut db),
+            n,
+            "{tag}: the same writes rotate alike"
+        );
+        assert!(
+            db.seal_waits().rotated_unsynced > 0,
+            "{tag}: premise, a loose rotation"
+        );
+        put_commit(&mut db, "c-not-due", "v").expect("the commit before the due one");
+        let rd = db.reader().unwrap();
+        let before = whole(&rd);
+        fail(&mut db);
+        db.put(b"d-due", b"v");
+        let e = db.commit().expect_err("the due commit's barrier failed");
+        assert!(e.to_string().contains("injected"), "{tag}: {e}");
+        assert_eq!(
+            rd.count(b"d-due").unwrap(),
+            0,
+            "{tag}: a handle reads a batch whose barrier failed"
+        );
+        assert_eq!(whole(&rd), before, "{tag}: a handle after the failure");
+        assert_eq!(whole(&db), before, "{tag}: the writer after the failure");
+        kept(
+            put_commit(&mut db, "e-after", "v"),
+            &format!("{tag}: a commit after"),
+        );
+        assert_eq!(whole(&rd), before, "{tag}: nor the batch after it");
+        drop(rd);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
