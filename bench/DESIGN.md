@@ -397,6 +397,19 @@ since the engine's builds left the bytes, and it is the price of the
 first commit after a wave of builds, which a mix of a sixth of a second
 states as a third of itself.
 
+A divided read pass's p99 is its first touches, where the arm reads
+through a mapping. The reading thread of the held arm's pass takes about
+5,730 minor faults at three million keys under 1.25 GiB whatever its
+count of reads, and FASTER's none: 1.9% of the divided pass's 300,000
+reads and 0.19% of a whole pass's three million. Divided, its p99 reads
+2.6 to 3.5 µs beside FASTER's 0.83 to 0.96; whole, 0.83 to 0.96 beside
+0.83 to 0.92 (`SUPDB_READ_TAIL=1 bench ab --arms supdb-heldpart,faster
+--size 3000000 --bound 1342177280 --passes read --reps 3 --ops-div 10`,
+and `--ops-div 1`, each twice, at `ee598891`, whose `readtail` line is
+the pass's percentiles and its thread's faults). So a bounded row's read
+p99 is read beside the pass's faults as a share of its reads before it
+is called the read path's.
+
 The load's two byte quantities are taken apart, and they are not the same
 question. Device bytes written per byte stored is a flow: the device's
 write counter across the load, what the engine made the disk do to take

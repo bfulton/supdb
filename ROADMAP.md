@@ -139,6 +139,45 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   reads level or ahead in both orders of a pairing under both bounds, or
   the difference is stated in `bench/DESIGN.md` as what the held arm's
   ordered scans and reopen cost it.
+  The shuffled load and the p99 are decomposed, under 1.25 GiB; the bursts
+  and the mixes are not. The shuffled load's difference is the drain: the
+  suite's `sync` of a supdb arm is a `flush`, which seals and partitions
+  (`engines.rs`, `Supdb::sync`), and FASTER's is a checkpoint of its log.
+  The commits take 1.3 to 1.6 s against FASTER's 1.05 to 1.35 at three
+  million keys and 5.0 to 5.3 against 7.0 to 7.1 at ten; the sync is 3.1 to
+  3.8 s of the held arm's 5.0 to 6.0 at three million and 12 of 19 at ten,
+  against FASTER's 1.9 to 2.5 and 1.7 to 2.0 (`SUPDB_LOAD_PHASES=1 bench ab
+  --arms supdb-heldpart,faster --size 3000000 --bound 1342177280 --passes
+  load --reps 3`, three times, and `--size 10000000 --reps 1`, twice, at
+  `f3380150`). Through that sync its caller is idle while the merges write
+  510 to 640 MB at three million keys, where the ordered load of the same
+  keys puts 456 to 458 on the device (that command with both arms the held
+  one and one rep, under `strace -f -tt -T -y`). With a sync that does not
+  drain (`drain: false` in `create_held_part`, a working tree over that
+  commit, the two binaries by turns in both orders) the held arm's shuffled
+  load reads 1.10 to 1.45 million a second against FASTER's 0.74 to 0.87 at
+  three million keys and 1.32 to 1.37 against 0.97 to 1.03 at ten, where
+  with the drain it read 0.50 to 0.58 against 0.68 to 0.79 and 0.52 to 0.53
+  against 0.92 to 0.93 in the same sitting. That lead is one sitting's on
+  one host: FASTER's own cell reads 1.2 to 1.8 million in the rows on the
+  2.10GHz hosts and 0.8 to 1.2 on the 2.30GHz ones, where the held arm's
+  reads 0.5 to 0.8 in all four. So there are two things to do, or one of
+  them: an arm under the held log whose `sync` is matched to FASTER's, as
+  `supdb-nodrain` is matched to RocksDB's, beside the one that drains; and
+  a drain that writes the store once. The read's p99 at three million keys
+  is the divided pass's first touches of the store's mapping, about 5,730
+  of them whatever the count of reads, and reads 0.83 to 0.96 µs beside
+  FASTER's 0.83 to 0.92 in a whole pass (`bench/DESIGN.md`); which pages
+  they are, and whether an ask at the open takes them off the reads, is
+  not read yet. At ten million keys the p99 is a major fault, which the
+  reading thread takes on 1.3% to 10% of its reads, and it lands deeper
+  among them as their share grows: 17 µs at 1.3% of the reads, 53 to 75 at
+  2.3% to 3.3%, 74 to 89 at 3.5% to 4.0% and 86 to 106 at 6.7% to 10%, in
+  the four rows and in `SUPDB_READ_TAIL=1 bench ab --arms
+  supdb-heldpart,faster --size 10000000 --bound 1342177280 --passes read
+  --reps 3 --ops-div 10` at `ee598891`, against FASTER's 40 to 73, whose
+  every read past its memory is a read of the device: its median is 26 µs
+  where the held arm's is 0.5.
 - [ ] **Buffered bursts at a million keys and up.** The full row at
   `a728c4c` reads the buffered arm's lag bursts at 0.62x to 0.84x of
   RocksDB's at one and three million keys, and its one-percent burst below
