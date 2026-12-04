@@ -1371,11 +1371,7 @@ each hosted runner after a merge to `main` that changes more than rows
 and figures, and proposes the rows as one pull request, the figures redrawn and each row's gate verdict in the body;
 merging it is a person's decision, as `quiet-bench.yml`'s rule already
 says, and the workflow never runs on a pull request or a self-hosted
-runner. The request changes rows and figures alone, which `ci` reads in
-its `scope` job (`scripts/ci_scope.sh`, held to this workflow's
-`paths-ignore`) and answers with the suite's group on one platform and
-`lists`: the engine's jobs and the `quick` measurement would say of it
-what they said of its base. The runner label is not the class: the three most recent quick
+runner. The runner label is not the class: the three most recent quick
 jobs on `ubuntu-latest` ran on an EPYC 9V45, an EPYC 7763 and an EPYC
 9V74, three classes under one label, so a band for a hosted class forms
 as its own rows arrive, slowly for that label and faster for the ARM and

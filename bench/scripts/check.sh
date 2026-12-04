@@ -58,7 +58,6 @@ for g in $groups; do
       python3 scripts/bank_commit.py --self-test
       python3 scripts/embeds.py --self-test
       python3 scripts/band_depth.py --self-test
-      sh scripts/ci_scope.sh --self-test
       python3 scripts/rocksdb_platform.py
       ;;
     figures)

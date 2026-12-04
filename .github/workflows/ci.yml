@@ -6,9 +6,6 @@ name: ci
 # builds and passes its own tests against this engine, and the `quick` job
 # measures: one quick-scale run of every arm, gated against the committed
 # series in bench/runs/, with the figures drawn from the row it wrote.
-#
-# A change of banked rows and drawn figures alone, a bank's merge, is asked
-# the second question and not the others (`scope`).
 
 on:
   push:
@@ -33,35 +30,6 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  scope:
-    # What the change can move: `rows` when its every path is a banked row
-    # or a drawn figure, `code` otherwise and on any doubt
-    # (bench/scripts/ci_scope.sh). A bank's request is hundreds of files and
-    # none the engine reads, and it ran the whole of this workflow: an hour
-    # of the engine's tests on three platforms saying what they said of its
-    # base, and a `quick` measurement of the base's engine again, on a
-    # hosted runner's class of the hour. For `rows` the suite's own checks
-    # run, on one platform, which are the ones that read rows and figures,
-    # and `lists`. An empty answer is `code` to every job below.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    outputs:
-      scope: ${{ steps.read.outputs.scope }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - name: Rows and figures alone, or code
-        id: read
-        env:
-          EVENT: ${{ github.event_name }}
-          BEFORE: ${{ github.event.before }}
-        run: |
-          scope=$(sh bench/scripts/ci_scope.sh "$EVENT" "$BEFORE")
-          echo "$scope"
-          echo "$scope" >> "$GITHUB_OUTPUT"
-
   test:
     # Three platforms, none of them here for speed -- these runners are
     # virtualised and their timings mean nothing.
@@ -86,15 +54,10 @@ jobs:
     # failed in their set-up on a tree that had not changed. The image is
     # this workflow's to choose, as the ARM leg's already was; moving to a
     # newer one is a change made here, with the scripts it needs.
-    #
-    # A change of rows and figures alone runs the suite's group, on the
-    # first leg (`scope`). The legs are chosen here and not by a job's
-    # `if`, which is read before there is a matrix to ask.
-    needs: scope
     strategy:
       fail-fast: false
       matrix:
-        runner: ${{ fromJSON(needs.scope.outputs.scope == 'rows' && '["ubuntu-24.04"]' || '["ubuntu-24.04", "ubuntu-24.04-arm", "macos-latest"]') }}
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
     runs-on: ${{ matrix.runner }}
     # Every job here has a limit, since one without runs to GitHub's six
     # hours: `cross-arm` sat that long in its `apt-get` once, and the run
@@ -138,14 +101,7 @@ jobs:
       # `scripts/check.sh` is the single definition of what this project
       # checks, so a contributor running it locally runs exactly this.
       - name: Build, test and lint the engine and the suite
-        env:
-          SCOPE: ${{ needs.scope.outputs.scope }}
-        run: |
-          if [ "$SCOPE" = rows ]; then
-            sh scripts/check.sh bench
-          else
-            sh scripts/check.sh build test stride onefile lint bench
-          fi
+        run: sh scripts/check.sh build test stride onefile lint bench
       - name: The machine, as a row records it
         run: ./bench/target/release/bench machine | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -157,8 +113,6 @@ jobs:
     # rows the class has, and proves the runner, the gate and the renderer
     # work end to end. The row and the figures are published as artifacts;
     # committing a row is a person's decision.
-    needs: scope
-    if: needs.scope.outputs.scope != 'rows'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -226,8 +180,6 @@ jobs:
 
   cross-arm:
     # Proves the ARM paths build and pass before any ARM hardware is involved.
-    needs: scope
-    if: needs.scope.outputs.scope != 'rows'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -257,8 +209,6 @@ jobs:
     # thrown away, and the sanitizer does. The group's red input, a plain
     # copy at the lean read in a copy of the tree, runs first and has to
     # report a race there.
-    needs: scope
-    if: needs.scope.outputs.scope != 'rows'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -283,8 +233,6 @@ jobs:
     # (bench/Cargo.toml, feature `enc`), which nothing else in this workflow
     # compiles: the arms' tests, and every arm of the encrypted roster run
     # once.
-    needs: scope
-    if: needs.scope.outputs.scope != 'rows'
     runs-on: ubuntu-24.04
     # Two builds of the comparators, the suite's and the encrypted one's,
     # from a cold cache: a test leg's RocksDB build twice over.
@@ -319,8 +267,6 @@ jobs:
     # which the runner's own is not: this job makes one in a file, mounts
     # it, and runs the half of tests/dirkey.rs that reads what the device
     # holds. As the runner's user, which is who hands the kernel the key.
-    needs: scope
-    if: needs.scope.outputs.scope != 'rows'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -343,8 +289,6 @@ jobs:
     # `extern` block for the host imports stopped linking ("undefined
     # symbol: supdb_host_read") and no CI run noticed, because no CI run had
     # ever built it.
-    needs: scope
-    if: needs.scope.outputs.scope != 'rows'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
