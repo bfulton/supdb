@@ -2173,3 +2173,53 @@ fn one_partition_of_tied_keys_from_before_opens_and_is_cut_at_its_next_merge() {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// An ordered load of keys that agree for three hundred bytes is promoted
+/// piece by piece, as one of keys that part early is: each piece's first
+/// key is above the last key before it, and the fence between them is the
+/// first key cut one byte past what the two share. Cut to its first
+/// sixteen bytes it was at or below the key before, every promotion was
+/// refused, and each seal's landing merged the range it fell in.
+#[test]
+fn an_ordered_load_of_keys_tied_past_a_word_is_promoted_by_link() {
+    let d = scratch("promote-tied");
+    let mut db = Db::create(
+        &d,
+        Options {
+            seal_bytes: 64 << 10,
+            partition_bytes: Some(64 << 10),
+            l0_trigger: 2,
+            promote: true,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let prefix = b"tenant-00000042/".repeat(19)[..300].to_vec();
+    let mut model = Model::new();
+    for round in 0..6u32 {
+        for i in 0..400u32 {
+            let k = [
+                prefix.as_slice(),
+                format!("{:08}", round * 400 + i).as_bytes(),
+            ]
+            .concat();
+            db.put(&k, b"v");
+            model.insert(k, b"v".to_vec());
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+    }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let promoted = db.promotions().0;
+    let parts = db.partition_ranges();
+    assert!(
+        promoted >= 3 && parts.iter().skip(1).all(|p| p.lo.len() > 300),
+        "{promoted} pieces promoted into {} partitions",
+        parts.len()
+    );
+    hold_store("promoted", &db, &model);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}

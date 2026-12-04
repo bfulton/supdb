@@ -271,6 +271,7 @@ src/db.rs	const REST_HERE	attn/rest word	code	1	stays	the forms word under a cip
 src/db.rs	const RUN_LOGGED	run logged	code	1	S4 (conditional; else stays)	
 src/db.rs	const WAL_SEALED_LEN	sealed log/manifest	code	1	S6	sealed log header length
 src/db.rs	const WAL_SEALED_LEN	vault::WRAPPED	code	1	S6	sealed log header length
+src/db.rs	load	vault::ONE_NAME_IN	test	2	stays	long_names: the seam that takes two long names of one segment for one name in a test's directory, set and cleared around the load whose promotions it refuses
 src/db.rs	manifest_image	sealed log/manifest	code	1	S6	v.persist + seal_manifest (tokens part goes at S3)
 src/db.rs	manifest_image	vault/pager method	code	1	S6	v.persist + seal_manifest (tokens part goes at S3)
 src/db.rs	manifest_image	vault::Stored	code	3	S6	the three ways a store is kept, each with its manifest's image: files, v.persist + seal_manifest, the table's places behind the manifest (tokens part goes at S3)

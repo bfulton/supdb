@@ -9298,6 +9298,85 @@ mod fence_cuts {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod long_names {
+    use super::*;
+
+    /// An ordered load of keys that agree for three hundred bytes, sealed
+    /// piece by piece: the pieces promoted, the partitions' fences, and
+    /// whether every key reads its value.
+    fn load(name: &str, collide: bool) -> (u64, Vec<PartitionRange>, bool) {
+        let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+        let dir = dir.canonicalize().unwrap_or(dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        if collide {
+            *vault::ONE_NAME_IN.lock().unwrap() = Some(dir.clone());
+        }
+        let mut db = Db::create(
+            &dir,
+            Options {
+                seal_bytes: 64 << 10,
+                partition_bytes: Some(64 << 10),
+                l0_trigger: 2,
+                promote: true,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        let prefix = b"tenant-00000042/".repeat(19)[..300].to_vec();
+        let key = |i: u32| [prefix.as_slice(), format!("{i:08}").as_bytes()].concat();
+        for round in 0..6u32 {
+            for i in 0..400u32 {
+                db.put(&key(round * 400 + i), b"v");
+            }
+            db.commit().unwrap();
+            db.seal().unwrap();
+            db.settle().unwrap();
+        }
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let whole = (0..2400u32).all(|i| {
+            let mut n = 0;
+            db.read_all(&key(i), |_: &[u8]| n += 1).unwrap();
+            n == 1
+        });
+        let out = (db.promotions().0, db.partition_ranges(), whole);
+        drop(db);
+        if collide {
+            *vault::ONE_NAME_IN.lock().unwrap() = None;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    }
+
+    /// A promotion whose segment's old and new names are one name in the
+    /// directory -- two past what a directory takes whose short forms
+    /// collide -- is refused before anything is linked, and the range is
+    /// merged: every key reads, the partitions tile, and no piece is
+    /// promoted between two long names. The collision is a seam's
+    /// (`vault::ONE_NAME_IN`), since two names with one hash cannot be
+    /// made; the same load without it promotes, which is the premise.
+    #[test]
+    fn a_promotion_between_two_names_that_are_one_in_the_directory_is_left_to_the_merge() {
+        let (promoted, parts, whole) = load("long-names-free", false);
+        assert!(
+            promoted >= 3 && whole,
+            "premise: the load promotes: {promoted}"
+        );
+        assert!(parts.iter().skip(1).all(|p| p.lo.len() > 300));
+        let (collided, parts, whole) = load("long-names-collide", true);
+        assert!(whole, "a key lost where a promotion was refused");
+        assert!(
+            collided < promoted,
+            "promotions between long names went on: {collided} of {promoted}"
+        );
+        assert!(parts.len() >= 2 && parts[0].lo.is_empty() && parts[parts.len() - 1].hi.is_none());
+        for w in parts.windows(2) {
+            assert_eq!(w[0].hi.as_ref(), Some(&w[1].lo), "the partitions tile");
+        }
+    }
+}
+
 #[cfg(test)]
 mod merge_fences {
     use super::*;

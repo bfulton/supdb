@@ -1256,10 +1256,6 @@ fn fitted_slow(name: &str) -> String {
     for &b in name.as_bytes() {
         h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
     }
-    #[cfg(test)]
-    if FIT_COLLIDES.load(Ordering::Relaxed) {
-        h = 0;
-    }
     let head = match name.match_indices('-').nth(2) {
         Some((i, _)) if i <= 64 => &name[..i],
         _ => &name[..name.floor_char_boundary(64)],
@@ -1275,17 +1271,20 @@ fn fitted_slow(name: &str) -> String {
 /// the directory at `dir`: two past what a directory takes whose short
 /// forms are the same, in a store of files.
 pub(crate) fn one_name(dir: &Path, a: &str, b: &str) -> bool {
+    #[cfg(test)]
+    if a.len() > NAME_FITS && b.len() > NAME_FITS && lock(&ONE_NAME_IN).as_deref() == Some(dir) {
+        return true;
+    }
     a.len() > NAME_FITS
         && b.len() > NAME_FITS
         && matches!(stored(dir), Stored::Files)
         && fitted_slow(a) == fitted_slow(b)
 }
 
-/// A test's: every long name's hash the same, so two long names of one
-/// segment collide in the directory.
+/// A test's: the directory in which every two long names of one segment
+/// are taken for one name (`one_name`), as two whose hashes collide are.
 #[cfg(test)]
-pub(crate) static FIT_COLLIDES: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub(crate) static ONE_NAME_IN: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// `path` as the directory holds it (`fitted`): itself, but for a file of
 /// a store of files whose name is past what a directory takes.
