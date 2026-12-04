@@ -1324,11 +1324,47 @@ mod tests {
         let openers = t.thread_writers(WRITERS).unwrap();
         // After the load, whose inserts are one writer's and race nobody.
         live.wide_inserts.store(wide, Relaxed);
+        // The readers read beside the writers' rounds: each says what it
+        // has read after every pass of the keys, and each writer waits,
+        // before its first round and after every round, until every reader
+        // has read a pass more than at that writer's last wait (`another`).
+        // A reader reads nothing before a writer's first wait, so that
+        // writers that wait for nothing have readers that read nothing: a
+        // reader nobody waited for met the stop before its first read where
+        // its thread had no core until the writers were done.
+        let read = [AtomicU64::new(0), AtomicU64::new(0)];
+        let ended = [
+            std::sync::atomic::AtomicBool::new(false),
+            std::sync::atomic::AtomicBool::new(false),
+        ];
+        let waited = std::sync::atomic::AtomicBool::new(false);
+        // A reader's thread, running: dropped at its end, by its return or
+        // a failure of its own, so that no writer waits on a reader gone.
+        struct Reading<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Reading<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Relaxed);
+            }
+        }
+        let another = |seen: &mut [u64; 2]| {
+            waited.store(true, Relaxed);
+            for (r, seen) in seen.iter_mut().enumerate() {
+                while read[r].load(Relaxed) == *seen && !ended[r].load(Relaxed) {
+                    std::thread::yield_now();
+                }
+                *seen = read[r].load(Relaxed);
+            }
+        };
         std::thread::scope(|s| {
             let readers: Vec<_> = (0..2)
-                .map(|_| {
+                .map(|r| {
                     let (live, base, stop) = (live.clone(), base.clone(), &stop);
+                    let (read, ended, waited) = (&read, &ended, &waited);
                     s.spawn(move || {
+                        let _reading = Reading(&ended[r]);
+                        while !waited.load(Relaxed) && !stop.load(Relaxed) {
+                            std::thread::yield_now();
+                        }
                         let mut kb = [0u8; 16];
                         let mut reads = 0u64;
                         while !stop.load(Relaxed) {
@@ -1338,6 +1374,7 @@ mod tests {
                                 OUT.with(|o| assert!(uniform(&o.borrow()[..]), "a torn read"));
                                 reads += 1;
                             }
+                            read[r].store(reads, Relaxed);
                         }
                         reads
                     })
@@ -1347,10 +1384,14 @@ mod tests {
                 .into_iter()
                 .enumerate()
                 .map(|(w, open)| {
-                    let go = &go;
+                    let (go, another) = (&go, &another);
                     s.spawn(move || {
                         let mut wr = open().unwrap();
                         let mut kb = [0u8; 16];
+                        // Before the release, which stays the last thing
+                        // ahead of the first round's race to the entries.
+                        let mut seen = [0u64; 2];
+                        another(&mut seen);
                         go.wait();
                         for round in 0..ROUNDS {
                             let v = [(1 + w as u64 * ROUNDS + round) as u8; VALUE];
@@ -1363,6 +1404,7 @@ mod tests {
                                     wr.update_batch(&[(&kb, &v)]).unwrap();
                                 }
                             }
+                            another(&mut seen);
                         }
                     })
                 })
@@ -1380,7 +1422,10 @@ mod tests {
             }
             for r in reads {
                 match r {
-                    Ok(n) => assert!(n > 0, "a reader read nothing"),
+                    Ok(n) => assert!(
+                        n >= (ROUNDS + 1) * KEYS,
+                        "a reader read {n} times, and not a pass of the keys at each of a writer's waits"
+                    ),
                     Err(p) => std::panic::resume_unwind(p),
                 }
             }
