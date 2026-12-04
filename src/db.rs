@@ -20622,6 +20622,25 @@ struct Manifest {
     extents: Vec<onefile::Row>,
 }
 
+/// Room for the names a manifest's count gives, held to what a body of
+/// `body` bytes could hold, a name being its two bytes of length at the
+/// least: a count that outruns its body, which a checksum made over it
+/// does not refuse, sizes nothing, and the walk refuses it at the name the
+/// body lacks.
+fn names_for(count: usize, body: usize) -> Vec<String> {
+    #[cfg(test)]
+    NAMES_SIZED.with(|n| n.set(n.get() + 1));
+    Vec::with_capacity(count.min(body / 2))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's: the times this thread sized a manifest's names by its
+    /// body (`names_for`), which is how a parse is seen to have sized them
+    /// so on a machine that would have given the count its room.
+    static NAMES_SIZED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// One manifest file parsed, either version. A file that fails its CRC is
 /// a torn write and is refused.
 fn manifest_parse(buf: &[u8]) -> Result<Manifest> {
@@ -20668,7 +20687,7 @@ fn manifest_parse(buf: &[u8]) -> Result<Manifest> {
     }
     let covered = u64::from_le_bytes(body[..8].try_into().unwrap());
     let n = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
-    let mut names = Vec::with_capacity(n);
+    let mut names = names_for(n, body.len());
     let mut pending = Vec::new();
     let mut p = 12usize;
     for _ in 0..n {
@@ -21068,6 +21087,39 @@ mod store_format {
             "the word says nothing"
         );
         assert_eq!(read(&before), (fields, false), "no word says nothing");
+    }
+
+    /// A count of names its body cannot hold, behind a checksum made over
+    /// it: refused as a slot cut short, and nothing sized from the count,
+    /// which is four thousand million names where the word is all ones.
+    #[test]
+    fn a_manifest_whose_count_outruns_its_body_is_refused_and_sizes_nothing() {
+        let names = vec!["par-00000001-0000000000000009--.sup".to_string()];
+        let mut m = manifest_encode_with(9, 7, &names, &[], Some(STORE_FORMAT), 31, false);
+        assert_eq!(manifest_parse(&m).unwrap().names, names, "as written");
+        // The count, behind the header's 25 bytes and the covered sequence.
+        assert_eq!(m[33..37], 1u32.to_le_bytes());
+        m[33..37].copy_from_slice(&u32::MAX.to_le_bytes());
+        let body = m.len() - 25;
+        assert!(
+            names_for(u32::MAX as usize, body).capacity() <= body,
+            "room for no more names than the body's bytes"
+        );
+        let refused = |b: &[u8]| manifest_parse(b).err().map(|e| e.to_string());
+        assert_eq!(
+            refused(&m).as_deref(),
+            Some("manifest failed its checksum"),
+            "the premise: the count is under the checksum"
+        );
+        let crc = block::crc32_resume(crc32(&9u64.to_le_bytes()), &m[25..]);
+        m[21..25].copy_from_slice(&crc.to_le_bytes());
+        let sized = NAMES_SIZED.with(|n| n.get());
+        assert_eq!(refused(&m).as_deref(), Some("manifest is truncated"));
+        assert_eq!(
+            NAMES_SIZED.with(|n| n.get()),
+            sized + 1,
+            "the parse sized its names by the body"
+        );
     }
 
     /// A store written before versions were recorded -- every slot without
