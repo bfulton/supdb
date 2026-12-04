@@ -1019,11 +1019,12 @@ gives RocksDB every macro its own build defines on the target, and
 `scripts/rocksdb_platform.py`, in `lint`, holds that list to RocksDB's own
 detection run on the host. On Linux the macros change no instruction of the
 suite's RocksDB operations and no sync's cost (see the pull request that
-brought them). The macOS rows before the change, `quick/20261203T023728Z-d01d0aa`
-and `quick/20261203T061025Z-8047cc6`, hold RocksDB's durable cells with
-`fsync`: those cells are not the durable group's, and its unsynced cells and
-LMDB's are unaffected. The first macOS row after the change is a definition
-step for RocksDB's durable cells. On Linux the preallocation moves one
+brought them). The macOS rows before the change, the four from
+`quick/20261203T023728Z-d01d0aa` to `quick/20261204T034539Z-a7408a6`, hold
+RocksDB's durable cells with `fsync`: those cells are not the durable
+group's, and its unsynced cells and LMDB's are unaffected. The first macOS
+row after the change, `quick/20261204T061236Z-bcdbe9b`, is a definition step
+for RocksDB's durable cells. On Linux the preallocation moves one
 quantity: RocksDB gives its live log 1.1 times the write buffer ahead
 (`fallocate` with `FALLOC_FL_KEEP_SIZE`, 147,639,500 bytes for the arm's
 128 MiB) and gives back what it did not write when it closes the file, so

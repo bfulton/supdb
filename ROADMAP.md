@@ -420,16 +420,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   above `1701c3f`'s in two sittings, and the read counts no more than
   main's with ThreadSanitizer's group green.
 
-- [ ] **RocksDB's durable cells on macOS with the drive flushed.** The
-  macOS rows banked before RocksDB was built with its own build's macros
-  (`quick/20261203T023728Z-d01d0aa`, `quick/20261203T061025Z-8047cc6`) hold
-  `rocksdb-tuned`'s commits synced with `fsync`, which leaves them in the
-  drive's cache, beside an engine and an LMDB that flush it: its durable
-  load, A and F read at 0.39x to 0.73x of its unsynced arm where LMDB's
-  read 0.06x to 0.31x of its own and the engine's 0.04x to 0.38x. Done when
-  a hosted macOS row taken after the change is banked with RocksDB's
-  durable-to-unsynced ratios in line with the other two engines'.
-
 ## Low priority
 
 - [ ] **The ARM Linux runners' class names no CPU.** The suite reads the
