@@ -90,7 +90,7 @@
 //!   taken over a shared live table, which isolates no read from a write.
 //!   No draw of the seed's own moves.
 //! - `ZFUZZ_SHAPES`: the key shapes a seed may draw from, as indexes from 0
-//!   to 7 separated by commas.
+//!   to 9 separated by commas.
 //! - `ZFUZZ_SETTLEBUILDS=1`: the `z` store's commits near reads file their
 //!   batches and build the blocks they filed into, under a small cache
 //!   budget (`Options::forms_settle_every`, `forms_settle_builds`).
@@ -1035,13 +1035,23 @@ fn claim(z: &Db, cfg: &Cfg) -> Result<Option<Reader>, String> {
     }
 }
 
+/// `Stats::tailed` for the partitions `db` holds now.
+fn count_tailed(st: &mut Stats, db: &Db) {
+    for p in db.partition_ranges() {
+        if p.lo.len() > 16 || p.hi.as_ref().is_some_and(|h| h.len() > 16) {
+            st.tailed[0] += 1;
+            st.tailed[1] += u64::from(p.fitted);
+        }
+    }
+}
+
 fn key_pool(rng: &mut Rng, n: usize) -> Vec<Vec<u8>> {
     let mut set: BTreeSet<Vec<u8>> = BTreeSet::new();
     let shapes = 1 + rng.below(3);
     let allowed: Vec<usize> = std::env::var("ZFUZZ_SHAPES")
         .ok()
         .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
-        .unwrap_or_else(|| (0..8).collect());
+        .unwrap_or_else(|| (0..10).collect());
     let chosen: Vec<usize> = (0..shapes)
         .map(|_| allowed[rng.below(allowed.len())])
         .collect();
@@ -1075,7 +1085,34 @@ fn key_pool(rng: &mut Rng, n: usize) -> Vec<Vec<u8>> {
                     format!("{}", rng.below(1000)).into_bytes()
                 }
             }
-            _ => format!("user{:08}", rng.below(100_000_000)).into_bytes(),
+            7 => format!("user{:08}", rng.below(100_000_000)).into_bytes(),
+            // Keys that agree for sixteen bytes, seventeen, sixty-four and
+            // three hundred, and part in a short tail over the bytes at
+            // the ends: a key that is the prefix alone, one that is a
+            // prefix of the next, and tails that differ only in length
+            // among them, so that a partition's fence is longer than a
+            // word and a key ties with it there.
+            8 => {
+                let mut v = match rng.below(4) {
+                    0 => b"sixteen bytes../".to_vec(),
+                    1 => b"seventeen bytes./".to_vec(),
+                    2 => {
+                        b"https://example.com/a/path/of/sixty-four/bytes/shared/by/all/of/".to_vec()
+                    }
+                    _ => b"tenant-00000042/".repeat(19)[..300].to_vec(),
+                };
+                let l = rng.below(9);
+                v.extend((0..l).map(|_| [0u8, 1, b'a', 0xfe, 0xff][rng.below(5)]));
+                v
+            }
+            // Runs of `0xff`, of every length to past two words, most with
+            // a few bytes after: keys no key sorts above but a longer one.
+            _ => {
+                let mut v = vec![0xffu8; rng.below(40)];
+                let l = rng.below(7);
+                v.extend((0..l).map(|_| [0u8, 0x7f, 0xfe, 0xff][rng.below(4)]));
+                v
+            }
         };
         set.insert(k);
     }
@@ -2265,6 +2302,11 @@ struct Stats {
     /// wrote over room a file had given back, summed over its opens: what
     /// says a run under `ZFUZZ_ONEFILE` was of a store in one file.
     one: u64,
+    /// Partitions either store held with a fence longer than a word, and
+    /// of those the ones a directory holds under a shorter name than
+    /// their own, as each close and the seed's end found them: what says
+    /// a range cut between keys that agree past sixteen bytes.
+    tailed: [u64; 2],
     /// The reads and scans the `z` store answered through a form file,
     /// summed over its opens: what says a run with the compact form
     /// forced read through one.
@@ -2670,6 +2712,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
     let mut handles: Vec<Handle> = Vec::new();
     let mut st = Stats {
         reopens: 0,
+        tailed: [0; 2],
         abandons: 0,
         bindings: 0,
         beside: 0,
@@ -3028,6 +3071,8 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     if let Some(c) = z.one_counts() {
                         st.one += c.files + c.reused;
                     }
+                    count_tailed(&mut st, &z);
+                    count_tailed(&mut st, &r);
                     st.zreads += z.zpage_counts().reads + z.zpage_counts().scans;
                     st.switches += z.forms_off_counts()[..2].iter().sum::<u64>();
                     st.in_place += z.puts_in_place();
@@ -3266,6 +3311,8 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
     if let Some(c) = z.one_counts() {
         st.one += c.files + c.reused;
     }
+    count_tailed(&mut st, &z);
+    count_tailed(&mut st, &r);
     st.zreads += z.zpage_counts().reads + z.zpage_counts().scans;
     st.switches += z.forms_off_counts()[..2].iter().sum::<u64>();
     st.in_place += z.puts_in_place();
@@ -3384,6 +3431,7 @@ fn run_range() {
     let ran = seeds.len();
     let (mut evicted, mut fills, mut zreads) = (0u64, 0u64, 0u64);
     let mut one = 0u64;
+    let mut tailed = [0u64; 2];
     for seed in seeds {
         // The seeds whose held log builds no frames, from the draws alone.
         let drawn = seed_draws(seed, want_cache).0;
@@ -3410,6 +3458,8 @@ fn run_range() {
                 evicted += s.evicted;
                 fills += s.fills;
                 one += s.one;
+                tailed[0] += s.tailed[0];
+                tailed[1] += s.tailed[1];
                 zreads += s.zreads;
                 switches += s.switches;
                 recuts += s.recuts;
@@ -3476,6 +3526,19 @@ fn run_range() {
     if bad.is_empty() && paged[0] > 0 && paged[1..].contains(&0) {
         bad.push(format!(
             "the paged walks met no deleted key in one of the places a store holds one: {paged:?}"
+        ));
+    }
+    eprintln!(
+        "seeds {from}..{to}: partitions with a fence past a word {}, under a shorter name in the directory {}",
+        tailed[0], tailed[1]
+    );
+    // A long range draws keys that agree past sixteen bytes in many of
+    // its seeds: one that cut between none of them, or gave no directory
+    // a name it could not hold whole, tested nothing of either.
+    if bad.is_empty() && ran >= 100 && std::env::var("ZFUZZ_SHAPES").is_err() && tailed.contains(&0)
+    {
+        bad.push(format!(
+            "no partition was fenced past a word, or none named past a directory's length, in {ran} seeds: {tailed:?}"
         ));
     }
     if share_mode() > 0 {

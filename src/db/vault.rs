@@ -1271,6 +1271,12 @@ fn fitted_slow(name: &str) -> String {
     format!("{head}-={h:016x}{ext}")
 }
 
+/// Whether the directory at `dir` holds the engine's file `name` under a
+/// shorter name (`fitted`): a name past `NAME_FITS`, in a store of files.
+pub(crate) fn fits_short(dir: &Path, name: &str) -> bool {
+    name.len() > NAME_FITS && matches!(stored(dir), Stored::Files)
+}
+
 /// Whether the engine's names `a` and `b`, which differ, are one name in
 /// the directory at `dir`: two past what a directory takes whose short
 /// forms are the same, in a store of files.
