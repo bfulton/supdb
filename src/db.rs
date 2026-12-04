@@ -21918,7 +21918,7 @@ impl KeyList {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn push(&mut self, k: &[u8]) {
         self.bytes.extend_from_slice(k);
         self.offs.push(self.bytes.len());
