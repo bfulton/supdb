@@ -398,27 +398,28 @@ fn get_uvarint(buf: &[u8], p: &mut usize) -> Option<u64> {
 /// the seal they go to, or the first sync the policy makes of an ordered
 /// run's file, which syncs the log first, makes them durable.
 ///
-/// Under `Always` and `EveryN` a write of the log the device refuses
-/// fails the commit that made it, and the batch stays staged: the next commit writes
-/// it again with its own, from that commit on both are visible together,
-/// and they reach the device together, as durable as that commit's policy
-/// makes it -- synced by it under `Always`, by the next sync `EveryN`
-/// makes otherwise -- while a `sync` writes and syncs them whatever the
-/// policy, and a `flush` makes them durable with the rest of the store.
-/// An ordered run's batch under a cipher is the one
-/// exception to the visibility: the run's table marks it before the log
-/// is written, so a reader sees it from the commit that failed, while it
-/// is on no device. Its durability follows the same rule: the run's next
-/// commit writes it with its own, durable as that commit's policy makes
-/// it, and a commit with nothing new for the run, a `sync` or a `flush`
-/// writes and syncs it whatever the policy. A failed sync of the log -- its
+/// A commit that answers `Err` has committed none of its batch and left
+/// none of it staged (`Db::commit`). A write of the log the device refuses
+/// fails the commit that made it: whatever reached the file is cut back
+/// off it, the batch's frames are dropped with the batch, and the next
+/// commit writes its own batch where this one's would have stood, with no
+/// gap in the sequence. So does a `sync`, a `flush` or a `seal` that finds
+/// a batch staged and fails to commit it. A handle reads a batch from the
+/// table's mark, which a commit that syncs writes once its sync has
+/// returned: under `Always`, and at the commit `EveryN` syncs, no handle
+/// reads a batch the device does not hold, and between the syncs of
+/// `EveryN` and under `Explicit` a handle reads a batch from its commit.
+/// A failed sync of the log -- its
 /// fdatasync or a closed file's -- is never retried, since Linux reports a
 /// writeback error once and a later sync of the same file answers `Ok` over
 /// bytes the device does not hold: every commit, `sync` and `flush` after it
 /// answers with that error until the store is reopened, while reads go on,
 /// and the open finds a prefix of what was acknowledged before the failure
-/// and whatever the device kept of the rest. So does a failed write whose
-/// bytes cannot be cut back off the log. Nor is the directory's fsync a new
+/// and whatever the device kept of the rest. The batch whose commit made
+/// the failed sync is the one batch whose fate a commit's `Err` leaves
+/// open: this process reads none of it from then on, and whether a
+/// reopened store holds it is the device's to say. So does a failed write
+/// whose bytes cannot be cut back off the log. Nor is the directory's fsync a new
 /// name needs -- a log file a rotation began, a run's temp name -- retried
 /// where it fails: each name it was for is given a second entry, a hard
 /// link beside it under the name with `.guard` after it, and the directory
@@ -452,24 +453,21 @@ fn get_uvarint(buf: &[u8], p: &mut usize) -> Option<u64> {
 /// it was synced, and the open removes a run that begins past where the
 /// history it finds ends, or refuses the store where the run says nothing
 /// before it could be lost. Its table marks a
-/// batch before the batch's sync, so a reader sees the batch from its
-/// commit, whatever that commit answers. A write of the run's file the device refuses is answered by
-/// the commit that syncs it -- under `Always` its own, under `EveryN` the
-/// next that syncs -- and the batch is owed: nothing the write left on the file
-/// past what the file held counts, the run's next commit takes it with its
-/// own, as durable as that commit's policy makes it, and no commit with
-/// nothing new, `sync` or `flush` answers `Ok` before it has written the
-/// batch again, at the offset the file is good to, and synced it, whatever
-/// the policy.
+/// batch once the commit has written it, and synced it where the policy
+/// syncs, so a reader sees no batch of a run whose commit failed. A write
+/// of the run's file the device refuses fails the commit that made it --
+/// under `Always` and at the commit `EveryN` syncs the one whose batch it
+/// was, and between those the commit whose sync or write first meets it --
+/// and is kept as a failed sync is: the run's writer has taken part of the
+/// batch and cannot give it back, so the batch is read by no handle and
+/// written by no later call, nothing the write left on the file past the
+/// last commit's marker counts at the open, and every commit, `sync` and
+/// `flush` after it answers the failure until the store is reopened. Under
+/// a cipher the same holds of a write of the log that was to carry the
+/// run's batch.
 /// A failed fdatasync of the run's file, the commit's own or the one a
 /// thread makes behind the writer, is kept as the log's is, and the run is
 /// never closed into a segment over it.
-/// A run that closes -- at a write below its greatest key, a seal, a
-/// flush -- while it owes a batch writes the batch into its segment with
-/// the rest, and the batch is as durable as that segment once it lands;
-/// a write failure no commit had answered yet is answered by nothing
-/// then, the bytes it failed on being the segment's, or by the close's
-/// own failure where the close fails.
 ///
 /// A seal that fails to make its segments durable -- a failed fsync of
 /// their data or of the directory that names them, a failed envelope
@@ -488,11 +486,14 @@ fn get_uvarint(buf: &[u8], p: &mut usize) -> Option<u64> {
 /// which settles first) answers it in words that say a seal failed and
 /// why, until the store is reopened, and so does every call
 /// that has to land a seal: with the segment work on a thread of its own
-/// (`Options::publish_in_background`), a `seal` or a commit at the seal
-/// threshold once the frozen tables have no room; with the segment work
-/// inline, every `seal` and every commit at the seal threshold. A commit
-/// that answers it so has written its batch to the log first, as its
-/// policy makes it. A `sync` answers a seal's failure only where it reaches
+/// (`Options::publish_in_background`), a `seal` once the frozen tables
+/// have no room; with the segment work inline, every `seal`. A commit at
+/// the seal threshold with no seal to take its table is refused before
+/// anything of its batch reaches the log, and commits nothing
+/// (`Db::commit`): the commit that first finds its seal refused has
+/// committed its batch and answers `Ok`, and every commit after it answers
+/// the failure for as long as the live table stands at the threshold. A
+/// `sync` answers a seal's failure only where it reaches
 /// what the `sync` promises (`Db::sync`): a hashed table's commits are in
 /// the log, which stays; a run closed with commits no sync covered is
 /// synced by the next sync through a handle the writer has held on its
@@ -3102,8 +3103,12 @@ pub struct Options {
     /// it; and the shape refuses the engine's threads that read a live
     /// table's values beside the writer: the block cache and its upkeep
     /// thread (`scan_block_cache`, `Upkeep::Inline` alone), the run keeper
-    /// and the kept merge snapshot. Off: `supdb-held`'s shape, a put
-    /// appending.
+    /// and the kept merge snapshot. A batch with such a put holds no copy
+    /// of the value it overwrote, so it cannot be dropped: a commit of it
+    /// that fails, and a `Db::rollback` of it, is kept as a failed sync is,
+    /// and the store commits nothing more until it is reopened, which
+    /// finds none of the batch (`Db::drop_staged`). Off: `supdb-held`'s
+    /// shape, a put appending.
     #[doc(hidden)]
     pub put_in_place: bool,
     /// EXPERIMENT: the live table takes writes from handles on any thread
@@ -3121,7 +3126,11 @@ pub struct Options {
     /// since nothing logs a handle's write, and nothing that reads a live
     /// table's values beside the writer or keeps a copy of them:
     /// `Upkeep::Inline`, and `scan_block_cache`, `direct_ingest`,
-    /// `put_in_place` and `adaptive_shape` off. Off: the one writer's table, and a handle that
+    /// `put_in_place` and `adaptive_shape` off. A shared table stages
+    /// nothing, the writer's own writes included: each is in the table as
+    /// it lands, there is no batch for a commit to fail or a
+    /// `Db::rollback` to drop, and a commit's `Err` is of a write the
+    /// store did not take. Off: the one writer's table, and a handle that
     /// writes is refused.
     #[doc(hidden)]
     pub shared_writers: bool,
@@ -6334,6 +6343,34 @@ impl Wal {
         debug_assert_eq!(self.pending[at + FRAME_HEADER + 8], WAL_COMMIT);
         self.pending.truncate(at);
         self.seq -= 1;
+    }
+
+    /// The batch being staged taken back: its record frames off what is
+    /// pending and the sequence numbers they took given back, so the next
+    /// record staged takes the number the first of them had, and the log
+    /// is as the last commit left it. What a commit that fails and a
+    /// rollback do (`Db::drop_staged`); a failed write has taken its
+    /// commit frame back already (`put_back`, `write`). A log with no
+    /// frames forgets that anything was staged and keeps the numbers
+    /// spent: nothing holds its sequence to a count, since no frame of it
+    /// is ever read.
+    #[cold]
+    #[inline(never)]
+    fn unstage(&mut self) {
+        self.unframed_staged = false;
+        if self.pending.len() > self.batch_at {
+            // A record frame is its length, a zero word and its sequence
+            // number (`wal_record`): the first one staged holds the
+            // number the batch began at.
+            let at = self.batch_at + FRAME_HEADER;
+            debug_assert_ne!(self.pending[at + 8], WAL_COMMIT);
+            self.seq = u64::from_le_bytes(
+                self.pending[at..at + 8]
+                    .try_into()
+                    .expect("a frame's sequence number"),
+            );
+            self.pending.truncate(self.batch_at);
+        }
     }
 
     /// The batches the log holds written to its file, unsynced, in the
@@ -11395,16 +11432,6 @@ impl SegmentWriter {
     /// nothing; it is kept (`sync_lost`).
     pub(crate) fn owes(&self) -> bool {
         self.out.owed_to > self.out.synced
-    }
-
-    /// Everything handed to the writer owed to the file, as a write that
-    /// failed leaves it (`AlignedWriter::owe`), for a commit whose sync of
-    /// them was never reached: the next call with nothing new for the run
-    /// writes and syncs them (`Db::run_again`).
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn owe_unsynced(&mut self) {
-        self.out.owe();
     }
 
     /// Whether the writer has anything a call with nothing new for the run
@@ -17480,10 +17507,24 @@ impl MemTable {
         if self.shared.is_some() {
             return;
         }
+        let (log, len, wm) = self.staged_at(w);
         let n = self.mark.load(AtomicOrdering::Relaxed) + 1;
         let m = &self.marks[(n & 1) as usize];
-        m.log.store(self.log_len(), AtomicOrdering::Release);
-        m.len.store(self.len(), AtomicOrdering::Release);
+        m.log.store(log, AtomicOrdering::Release);
+        m.len.store(len, AtomicOrdering::Release);
+        m.wm.store(wm, AtomicOrdering::Release);
+        self.mark.store(n, AtomicOrdering::Release);
+    }
+
+    /// Writer: the three quantities a commit made now would mark
+    /// (`commit`), which are the last commit's wherever nothing has been
+    /// written since: what the writer names to its upkeep at a commit
+    /// whose mark waits for its sync (`Db::hand_over_upkeep`).
+    #[inline(always)]
+    fn staged_at(&self, w: Writing<'_>) -> (usize, usize, u64) {
+        if self.shared.is_some() {
+            return self.committed_at();
+        }
         // With references a head is a position in one of two arenas or
         // in the file, none of them one order, and an entry has the one
         // chunk it was appended with: what hides a staged entry from a
@@ -17493,8 +17534,7 @@ impl MemTable {
         } else {
             self.vals.tail(w) as u64
         };
-        m.wm.store(wm, AtomicOrdering::Release);
-        self.mark.store(n, AtomicOrdering::Release);
+        (self.log_len(), self.len(), wm)
     }
 
     /// The last commit's log length, entry count and watermark, all three
@@ -17690,6 +17730,77 @@ impl MemTable {
             "a delete never reaches an ordered memtable: the store leaves order first"
         );
         self.write(w, hash, key, None, rd)
+    }
+
+    /// Writer: every write of this table a commit has covered made again
+    /// in `fresh`, an empty table of the one writer's, and the bytes the
+    /// writes are charged toward the seal as the store charges them
+    /// (`Db::append_pinned`, `put_pinned`, `delete`): each entry the last
+    /// commit counted, its chain below that commit's watermark, oldest
+    /// first. What a rollback leaves the store reading (`Db::drop_staged`):
+    /// a table is never written again below what a reader may hold of it
+    /// (`Slab::truncate`), and a handle under `Isolation::Dirty` holds
+    /// every staged entry and chunk, so the batch is dropped by leaving
+    /// the table that holds it and not by cutting it out.
+    ///
+    /// A tombstone with a value laid directly behind it is a put's
+    /// (`push_tomb_chunk`) and is made again as one, so that the next put
+    /// of the key finds the shape it overwrites (`MemTable::overwrite`).
+    /// `fresh` is left marked committed to its end.
+    #[cold]
+    #[inline(never)]
+    fn copy_committed(&self, mut w: Writing<'_>, fresh: &MemTable, rd: &Readers) -> usize {
+        debug_assert!(
+            !self.ordered && !self.stream && self.shared.is_none(),
+            "the one writer's hashed table"
+        );
+        debug_assert!(!fresh.ordered && fresh.shared.is_none() && fresh.is_empty());
+        let (_, len, wm) = self.committed_at();
+        let mut bytes = 0;
+        let mut offs: Vec<u64> = Vec::new();
+        for id in 0..len.min(self.len()) {
+            let e = self.entry(id);
+            let key = self.key_of(e);
+            offs.clear();
+            let mut at = MemTable::head(e);
+            while at != NO_CHUNK {
+                if at < wm {
+                    offs.push(at);
+                }
+                at = self.chunk_prev(at);
+            }
+            debug_assert!(
+                !offs.is_empty(),
+                "an entry a commit counted holds a chunk of it"
+            );
+            let hash = fresh.hash(key);
+            let mut i = offs.len();
+            while i > 0 {
+                i -= 1;
+                let at = offs[i];
+                if !self.is_tomb(at) {
+                    let v = self.value_at(at as usize);
+                    fresh.append(w.by_ref(), hash, key, v, rd);
+                    bytes += key.len() + v.len();
+                } else if i > 0
+                    && offs[i - 1] == at + CHUNK_HDR as u64
+                    && !self.is_tomb(offs[i - 1])
+                {
+                    i -= 1;
+                    let v = self.value_at(offs[i] as usize);
+                    fresh.put(w.by_ref(), hash, key, v, rd, false);
+                    bytes += key.len() + 16 + key.len() + v.len();
+                } else {
+                    fresh.delete(w.by_ref(), hash, key, rd);
+                    bytes += key.len() + 16;
+                }
+            }
+        }
+        // Every write laid here is one a commit covered: marked so, before
+        // any reader has the table, or a handle would read none of it and
+        // the next drop would copy nothing.
+        fresh.commit(w);
+        bytes
     }
 
     /// Writer: a new entry, its key and first chunk written, published by
@@ -22651,6 +22762,9 @@ struct SealCounts {
     /// Seals a commit under the threshold started because no seal was
     /// writing (`Options::seal_idle`).
     idle_seals: AtomicU64,
+    /// Batches dropped out of the live table: a failed commit's and a
+    /// rollback's (`Db::drop_staged`).
+    batches_dropped: AtomicU64,
     /// Drains answered once their seal was readable, with its fsync and
     /// its manifest left to the segment work's loop
     /// (`Options::drain_answers_readable`).
@@ -22728,6 +22842,7 @@ impl SealCounts {
             seal_sorts: get(&self.seal_sorts),
             seal_laid: get(&self.seal_laid),
             idle_seals: get(&self.idle_seals),
+            batches_dropped: get(&self.batches_dropped),
             drains_early: get(&self.drains_early),
             drains_beside: get(&self.drains_beside),
             closes_inline: get(&self.closes_inline),
@@ -22803,6 +22918,9 @@ pub struct SealWaits {
     /// Seals started by a commit under the threshold because no seal was
     /// writing (`Options::seal_idle`).
     pub idle_seals: u64,
+    /// Batches dropped out of the live table, by a commit that failed
+    /// and by `Db::rollback`.
+    pub batches_dropped: u64,
     /// Drains answered once their seal was readable
     /// (`Options::drain_answers_readable`).
     pub drains_early: u64,
@@ -27139,6 +27257,11 @@ pub struct Db {
     /// The puts that overwrote a value where it lay
     /// (`Options::put_in_place`, `Db::puts_in_place`).
     puts_in_place: u64,
+    /// Where the last of them was made: the live table's number
+    /// (`State::lives`) and its count of commits (`MemTable::mark`). A
+    /// table at both holds a put no commit has covered over a value one
+    /// had, which a rollback cannot give back (`Db::drop_staged`).
+    in_place_at: (u64, u64),
     /// The segment ordered ingest streams into, while one is open. The
     /// memtable is ordered exactly while a run is forming or open.
     direct: Option<Direct>,
@@ -27214,6 +27337,10 @@ pub struct Db {
     /// comes after its commit's batch is written and must not be read as
     /// that batch failing.
     pending_err: Option<std::io::Error>,
+    /// `pending_err` is a write's refusal for its size (`refuse_write`),
+    /// which goes with the batch it was part of where that batch is
+    /// dropped (`rollback`); any other error kept there is answered.
+    pending_refusal: bool,
     /// The first error after which the device may not hold what the store
     /// told it to: a failed fdatasync or fsync of the log -- the live file,
     /// a loose one, the directory a rotation owes its new file -- or a
@@ -36690,7 +36817,12 @@ impl Reader {
         // position short of the commit's, which no reader is at, and the
         // blocks stay dirty for the whole pass or the writer's look that
         // follows, which publishes them at its own.
-        let at = self.mem().committed_log().min(self.log_bound.get());
+        // By the commit named and not by the table's mark, which a commit
+        // that syncs writes only once its sync has returned
+        // (`Db::commit`): the thread files such a commit through the
+        // barrier, and forms stamped at the mark before it would be the
+        // commit before's, with this one's writes in them.
+        let at = self.commit_at().0;
         if !self.fs().log_short.get()
             && self.publish_dirty(false, at)
             && !self.forms_position_held()
@@ -42632,6 +42764,7 @@ impl Db {
             drain_run: None,
             mem_bytes: 0,
             puts_in_place: 0,
+            in_place_at: (u64::MAX, u64::MAX),
             direct: None,
             mem_handed: None,
             read_mode: (0, 0, true),
@@ -42648,6 +42781,7 @@ impl Db {
             share_quiet: false,
             share_flip: std::cell::Cell::new(false),
             pending_err: None,
+            pending_refusal: false,
             lost: None,
             fail_log_sync: 0,
             fail_guard: 0,
@@ -44053,6 +44187,7 @@ impl Db {
             drain_run: None,
             mem_bytes,
             puts_in_place: 0,
+            in_place_at: (u64::MAX, u64::MAX),
             direct: None,
             mem_handed: None,
             read_mode: (0, 0, true),
@@ -44069,6 +44204,7 @@ impl Db {
             share_quiet: false,
             share_flip: std::cell::Cell::new(false),
             pending_err: None,
+            pending_refusal: false,
             lost: None,
             fail_log_sync: 0,
             fail_guard: 0,
@@ -44141,7 +44277,8 @@ impl Db {
     ///
     /// A key longer than [`MAX_KEY_LEN`] bytes or a value longer than
     /// [`MAX_VALUE_LEN`] is refused: nothing of it is written, and the next
-    /// `commit` answers `InvalidInput`.
+    /// `commit` answers `InvalidInput` and commits nothing of the batch
+    /// the write was part of (`commit`).
     pub fn append(&mut self, key: &[u8], value: &[u8]) {
         let _op = self.op();
         if let Err(e) = write_fits(key, value) {
@@ -44154,7 +44291,8 @@ impl Db {
     /// the pin and its fence a record were three percent of an ordered
     /// load's writer. A batch with a key or a value past the limits
     /// `append` names is refused whole: none of it is written, and the next
-    /// `commit` answers `InvalidInput`.
+    /// `commit` answers `InvalidInput` and commits nothing, as it does for
+    /// one write refused.
     pub fn append_batch(&mut self, items: &[(&[u8], &[u8])]) {
         let _op = self.op();
         if !batch_fits(items) {
@@ -44165,13 +44303,18 @@ impl Db {
         }
     }
 
-    /// A write refused before anything of it was taken (`write_fits`),
-    /// answered by the next `commit`, as every error a write cannot return
-    /// is (`pending_err`).
+    /// A write refused before anything of it was taken (`write_fits`):
+    /// the commit that would have carried it answers the refusal and
+    /// commits nothing, as it answers every error a write cannot return
+    /// (`pending_err`), so a batch with a write the store did not take is
+    /// never committed short of it.
     #[cold]
     #[inline(never)]
     fn refuse_write(&mut self, e: std::io::Error) {
-        self.pending_err.get_or_insert(e);
+        if self.pending_err.is_none() {
+            self.pending_err = Some(e);
+            self.pending_refusal = true;
+        }
     }
 
     /// A batch `batch_fits` refused, answered as `refuse_write` answers a
@@ -45164,6 +45307,10 @@ impl Db {
         ) {
             self.mem_bytes += std::mem::size_of::<u32>();
             self.puts_in_place += 1;
+            self.in_place_at = (
+                self.state().lives,
+                self.r.mem().mark.load(AtomicOrdering::Relaxed),
+            );
         } else {
             self.mem_bytes += key.len() + 16 + key.len() + value.len();
         }
@@ -45406,44 +45553,64 @@ impl Db {
         }
     }
 
-    /// The durability point: WAL append + fdatasync -- or, under ordered
-    /// ingest, the batch streamed to the direct segment and that synced --
-    /// with the fdatasync where the policy says (`SyncPolicy`). A run's
-    /// commit that is not due for a sync still writes its batch to the
-    /// run's file, so a process's death takes nothing acknowledged.
-    /// If the memtable has crossed the seal threshold, seal after the
-    /// commit -- after, so the batch's durability never waits on a segment
-    /// write.
+    /// The durability point, and the batch's one way into the store: WAL
+    /// append + fdatasync -- or, under ordered ingest, the batch streamed
+    /// to the direct segment and that synced -- with the fdatasync where
+    /// the policy says (`SyncPolicy`). A run's commit that is not due for
+    /// a sync still writes its batch to the run's file, so a process's
+    /// death takes nothing acknowledged. If the memtable has crossed the
+    /// seal threshold, seal after the commit -- after, so the batch's
+    /// durability never waits on a segment write.
     ///
-    /// An error from the log's write leaves the batch staged for the next
-    /// commit, `sync` or `flush` to write -- durable as that commit's
-    /// policy makes it, and whatever the policy at a `sync` or a `flush`
-    /// -- and invisible to readers until
-    /// then -- except an ordered run's under a cipher, which readers see
-    /// from the failed commit on, before any device holds it, since the
-    /// run marks its table before its log write (`SyncPolicy`).
-    /// An error from its sync is kept: this commit and
-    /// every commit, `sync` and `flush` after it answer with it until the
-    /// store is reopened (`SyncPolicy`).
+    /// `Ok` is the batch committed: every write staged since the last
+    /// commit, whole, as durable as the policy makes it.
     ///
-    /// Under ordered ingest the batch is visible from this commit, and an
-    /// error from the write of the run's file leaves it owed to the file:
-    /// the next commit takes it with its own, and no commit, `sync` or
-    /// `flush` answers `Ok` over it unsynced where its policy syncs. An
-    /// error from the run's fdatasync is kept as the log's is
-    /// (`SyncPolicy`).
+    /// `Err` is the batch not committed, none of it, and none of it left
+    /// staged: what was staged is dropped as `rollback` drops it, so no
+    /// later commit carries it and the caller that wants the batch stages
+    /// it again. That holds whatever failed: a write the store refused
+    /// for its size (`append`), which fails the commit that would have
+    /// carried it; a write of the log the device refused; a failure the
+    /// store kept for its next commit, below. The one exception is a
+    /// failed sync -- the log's fdatasync, a closed file's, an ordered
+    /// run's, the directory barrier a new name needs where no guard can
+    /// be made -- and a failed write of an ordered run's file: the batch
+    /// is dropped from what this process reads, but its bytes may be on
+    /// the device, so whether a reopened store holds it is not known
+    /// until it is reopened, and the failure is kept: this commit and
+    /// every commit, `sync` and `flush` after it answer with it until
+    /// then (`SyncPolicy`).
     ///
-    /// The first commit after a failure of the store's segment work -- a
-    /// seal's the segment work met on its own, a merge's -- that no
-    /// `flush` or `seal` has answered yet answers it once, its batch left
-    /// staged for the next commit (`SyncPolicy`).
+    /// Under a policy that syncs at this commit -- `Always`, and `EveryN`
+    /// at the commit that is due -- no other handle reads the batch until
+    /// its sync has returned `Ok`: the table's mark follows the barrier.
+    /// Between the syncs of `EveryN`, and under `Explicit`, a handle
+    /// reads a batch from its commit, before any sync covers it, which is
+    /// what those policies mean. A handle under `Isolation::Dirty` reads
+    /// what is staged under every policy.
+    ///
+    /// What the store does after a commit -- the seal at the threshold,
+    /// a finished seal's or merge's landing, the upkeep of its forms --
+    /// is no part of the commit, and a failure of it does not fail the
+    /// commit that came before it: it is kept for the next `commit`,
+    /// which answers it once and commits nothing, as the first commit
+    /// after a failure the segment work met on its own does. A store
+    /// whose seal queue has stopped (`SyncPolicy`) refuses so every
+    /// commit made while its live table stands at the seal threshold
+    /// with no seal to take it, before anything of the batch reaches the
+    /// log.
+    ///
+    /// A store whose handles write its live table
+    /// (`Options::shared_writers`, or a table shared on demand) stages
+    /// nothing: each write is in the table as it lands, as a handle's is,
+    /// and a commit's `Err` there is of a write the store did not take.
     pub fn commit(&mut self) -> Result<()> {
         let _op = self.op();
         if let Some(e) = self.pending_err.take() {
-            return Err(self.answer_pending(e));
+            return Err(self.refuse_commit(e));
         }
         if let Some(e) = self.shared.take_maint_err() {
-            return Err(e);
+            return Err(self.refuse_for_maint(e));
         }
         // Nothing is staged after a hand-off -- the sync that handed the
         // table committed everything, and a write since would have taken
@@ -45452,7 +45619,9 @@ impl Db {
         if self.mem_handed.is_some() {
             return Ok(());
         }
-        self.share_look()?;
+        if let Err(e) = self.share_look() {
+            self.share_look_failed(e)?;
+        }
         let t = std::time::Instant::now();
         // Nothing lent while a shared table stands (`Reader::sharing`):
         // the thread's pass reads the live table's values beside its
@@ -45462,8 +45631,9 @@ impl Db {
         if self.mem().ordered {
             self.commit_direct()?;
         } else {
-            self.log_commit()?;
-            self.r.mem().commit(self.wkey.writing());
+            if let Err(e) = self.log_commit() {
+                return Err(self.fail_staged(e));
+            }
             self.unsynced = self.unsynced.saturating_add(1);
             let due = match self.opts.sync {
                 SyncPolicy::Always => true,
@@ -45472,16 +45642,37 @@ impl Db {
             };
             // The upkeep handed over before the barrier, so the thread
             // works while the device syncs -- unless a seal's phase is to
-            // be landed, whose publish would take it straight back.
+            // be landed, whose publish would take it straight back. It is
+            // named the batch's own position, which the mark below takes
+            // (`hand_over_upkeep`).
             let (readable, sealed) = self.seal_due();
             if background && !(readable || sealed) {
                 self.hand_over_upkeep(due);
             }
             if due {
-                self.sync_wal()?;
+                if let Err(e) = self.sync_wal() {
+                    return Err(self.sync_failed(e));
+                }
             }
+            // The mark, behind the sync where the commit syncs: what a
+            // handle reads as committed is what the policy has made
+            // durable. Before it, a failed sync left the batch read by
+            // every handle and on no device.
+            self.r.mem().commit(self.wkey.writing());
             self.rotate_wal_by_size();
         }
+        // The batch is committed, and nothing from here fails the commit.
+        if let Err(e) = self.after_commit(t, background) {
+            self.owe(e);
+        }
+        Ok(())
+    }
+
+    /// What a commit does once its batch is committed: a finished seal
+    /// landed, the upkeep of the forms, and the seal at the threshold. A
+    /// failure here is the next commit's to answer (`Db::owe`).
+    #[inline(always)]
+    fn after_commit(&mut self, t: std::time::Instant, background: bool) -> Result<()> {
         // A finished seal is joined before the maintenance, not after
         // it: its publish empties the writer's tables, and joined after
         // the maintenance it emptied what the maintenance had just
@@ -45567,12 +45758,309 @@ impl Db {
         Ok(())
     }
 
+    /// A commit refused by a failure kept for it (`pending_err`): the
+    /// failure is the answer, and what was staged is dropped.
+    #[cold]
+    #[inline(never)]
+    fn refuse_commit(&mut self, e: std::io::Error) -> std::io::Error {
+        let e = self.answer_pending(e);
+        self.pending_refusal = false;
+        self.fail_staged(e)
+    }
+
+    /// A commit refused by a failure of the store's segment work that no
+    /// call has answered yet (`Shared::take_maint_err`), or of what a
+    /// commit before this one did after its batch was committed
+    /// (`Db::owe`): answered once, with what was staged dropped. Where
+    /// the seal queue has stopped and the live table still stands at its
+    /// threshold with no seal to take it, the next commit is refused the
+    /// same way, before any of its batch reaches the log, and so every
+    /// commit until the store is reopened or its table is under the
+    /// threshold again.
+    #[cold]
+    #[inline(never)]
+    fn refuse_for_maint(&mut self, e: std::io::Error) -> std::io::Error {
+        let e = self.fail_staged(e);
+        if self.lost.is_none() && self.seal_refused() {
+            self.shared.put_maint_err(self.shared.wedged_err());
+        }
+        e
+    }
+
+    /// Whether a seal the live table is due would be refused: the seal
+    /// queue stopped (`Shared::seal_wedged`), the table at its threshold,
+    /// and no room for it among the frozen tables -- none ever, with the
+    /// segment work inline, which lands a seal before it freezes the
+    /// next.
+    #[cold]
+    #[inline(never)]
+    fn seal_refused(&self) -> bool {
+        if !self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
+            return false;
+        }
+        let threshold = self.threshold_for(self.opts.seal_idle && self.read_mode.2);
+        if self.mem_bytes < threshold && !self.mem().shared_full() {
+            return false;
+        }
+        matches!(self.maint, MaintHome::Here(_)) || !self.frozen_room().1
+    }
+
+    /// A failure of what a commit did after its batch was committed
+    /// (`after_commit`), or of the look that came before it and left
+    /// nothing staged (`share_look_failed`): kept for the next commit to
+    /// answer, as a failure of the segment work's own is
+    /// (`Shared::put_maint_err`), since the commit it followed is
+    /// committed and answers `Ok`. A failure the store keeps for every
+    /// call (`Db::lost`) is kept already.
+    #[cold]
+    #[inline(never)]
+    fn owe(&mut self, e: std::io::Error) {
+        if self.lost.is_none() {
+            self.shared.put_maint_err(e);
+        }
+    }
+
+    /// The look at the handles failed (`share_look`), which seals where it
+    /// changes the live table's kind and so commits what is staged: with
+    /// a batch still staged the commit fails and drops it; with none, the
+    /// batch is committed, or there was none, and the failure is the next
+    /// commit's (`Db::owe`). A failure the store keeps is this commit's
+    /// answer either way.
+    #[cold]
+    #[inline(never)]
+    fn share_look_failed(&mut self, e: std::io::Error) -> Result<()> {
+        if self.lost.is_some() || self.anything_staged() {
+            return Err(self.fail_staged(e));
+        }
+        self.owe(e);
+        Ok(())
+    }
+
+    /// Whether a write no commit has covered is staged: a frame in the
+    /// log's staging, or an entry or a chunk of the live table past its
+    /// last commit. Never of a shared table, whose every write is in it
+    /// as it lands, nor of a table a `sync` handed to a seal, which the
+    /// writer writes no more.
+    fn anything_staged(&self) -> bool {
+        if self.wal.staged() {
+            return true;
+        }
+        let mem = self.mem();
+        if self.mem_handed.is_some() || mem.shared.is_some() {
+            return false;
+        }
+        if mem.ordered {
+            return mem.len() > self.direct.as_ref().map_or(0, |d| d.committed);
+        }
+        mem.log_len() > mem.committed_log()
+    }
+
+    /// A commit's failure before its batch was committed: what was staged
+    /// is dropped (`drop_staged`), and the failure is the answer. Where
+    /// it cannot be dropped the store keeps that (`Db::lost`), and no
+    /// commit after this one answers `Ok`.
+    #[cold]
+    #[inline(never)]
+    fn fail_staged(&mut self, e: std::io::Error) -> std::io::Error {
+        let _ = self.drop_staged();
+        e
+    }
+
+    /// A failed sync of a commit's batch, or a failure on the way to it
+    /// once the batch's frames were on the log's file: kept
+    /// (`Db::lost`), since the frames may reach the device behind any
+    /// later sync, and the batch dropped from what this process reads.
+    /// What a reopened store holds of it is the device's to say.
+    #[cold]
+    #[inline(never)]
+    fn sync_failed(&mut self, e: std::io::Error) -> std::io::Error {
+        let e = self.keep_lost(e);
+        self.fail_staged(e)
+    }
+
+    /// A failed commit of an ordered run's batch (`commit_direct`). With
+    /// no run open the failure came before any file took a record -- the
+    /// run's file could not be made -- and the batch is dropped as any
+    /// is. With one open, its writer has taken some of the batch: the
+    /// failure is kept (`Db::lost`), the run is left as it stands, and
+    /// the batch, which no mark covers, is read by no handle and written
+    /// by no later call.
+    #[cold]
+    #[inline(never)]
+    fn run_commit_failed(&mut self, e: std::io::Error) -> std::io::Error {
+        if self.lost.is_some() {
+            return e;
+        }
+        if self.direct.is_some() {
+            return self.keep_lost(e);
+        }
+        self.fail_staged(e)
+    }
+
+    /// Drop what is staged: every write since the last commit, as if none
+    /// had been made. The store reads as that commit left it, to this
+    /// writer as to every handle, and the next commit carries nothing of
+    /// the dropped batch. A write refused for its size in the dropped
+    /// batch (`append`) is forgotten with it.
+    ///
+    /// `Err` is a failure the store had kept for its next call, which
+    /// this call answers as a commit would have; the batch is dropped all
+    /// the same. Two batches cannot be dropped, and the store keeps the
+    /// failure and answers no commit after it (`SyncPolicy`): one whose
+    /// puts overwrote values where they lay (`Options::put_in_place`),
+    /// which holds no copy of what it overwrote, and one of an ordered
+    /// run that cannot close for want of room behind a seal queue that
+    /// stopped.
+    ///
+    /// A store whose handles write its live table
+    /// (`Options::shared_writers`, or a table shared on demand) stages
+    /// nothing, and there is nothing for this to drop: each write is in
+    /// the table as it lands.
+    pub fn rollback(&mut self) -> Result<()> {
+        let _op = self.op();
+        let pending = self.pending_err.take();
+        let refusal = std::mem::take(&mut self.pending_refusal);
+        let dropped = self.drop_staged();
+        if let Some(l) = &self.lost {
+            let e = lost_answer(l);
+            self.pending_err = Some(lost_answer(l));
+            return Err(e);
+        }
+        match pending {
+            Some(e) if !refusal => Err(e),
+            _ => dropped,
+        }
+    }
+
+    /// What is staged, dropped: the log's staging emptied
+    /// (`Wal::unstage`), and the live table left for one that holds what
+    /// its last commit covered and nothing else.
+    ///
+    /// Left, not cut back: a table is never written again below what a
+    /// reader may hold of it (`Slab::truncate`), and a handle under
+    /// `Isolation::Dirty` holds every staged entry and chunk, as a probe
+    /// of the index under any isolation holds an entry before it is held
+    /// to its commit's count (`MemTable::get_with`). So a hashed table's
+    /// committed writes are made again in a fresh one
+    /// (`MemTable::copy_committed`), which is published in its place, the
+    /// writer's forms dropped with the table they were of; and an ordered
+    /// run's table is cut to its last commit and closed, as a write the
+    /// run cannot take closes it (`leave_direct`). Nothing where nothing
+    /// is staged in the table.
+    ///
+    /// `Err` where the batch cannot be dropped, with the failure kept
+    /// (`Db::lost`): see `rollback`.
+    #[cold]
+    #[inline(never)]
+    fn drop_staged(&mut self) -> Result<()> {
+        self.wal.unstage();
+        if self.mem_handed.is_some() {
+            return Ok(());
+        }
+        let mem = self.mem().clone();
+        if mem.shared.is_some() {
+            return Ok(());
+        }
+        if mem.ordered {
+            return self.drop_staged_run();
+        }
+        if mem.log_len() == mem.committed_log() {
+            return Ok(());
+        }
+        if self.in_place_at == (self.state().lives, mem.mark.load(AtomicOrdering::Relaxed)) {
+            return Err(self.keep_lost(err(
+                "put_in_place: a staged put overwrote a committed value where it lay, and \
+                 the batch cannot be dropped; the store commits nothing more until it is \
+                 reopened",
+            )));
+        }
+        let fresh = MemTable::new(self.opts.block_shape(&self.shared.block_pool));
+        let bytes = mem.copy_committed(self.wkey.writing(), &fresh, &self.r.shared.readers);
+        // The writer's own tables and snapshot name the table that goes,
+        // and its scans may have filed the staged writes into them.
+        *self.fs().scan_keys.borrow_mut() = None;
+        self.fs().snap_added.borrow_mut().clear();
+        self.fs().snap_stale.borrow_mut().clear();
+        self.drop_blocks_for(10);
+        self.set_mem(std::sync::Arc::new(fresh));
+        self.mem_bytes = bytes;
+        self.recount_max_key();
+        SealCounts::add(&self.shared.seal_counts.batches_dropped, 1);
+        Ok(())
+    }
+
+    /// `max_key` counted again from what the store holds, after a batch
+    /// was dropped: the dropped writes raised it, and nothing of them is
+    /// in any source or in the log, so the keys they named are no bar to
+    /// a run of ordered ingest -- the batch staged again in order goes to
+    /// a run as it would have. The greatest key of the segments, of every
+    /// frozen table and of the live one, as the open counts it
+    /// (`max_key_of`).
+    #[cold]
+    #[inline(never)]
+    fn recount_max_key(&mut self) {
+        let st = self.state();
+        let mut best = Db::max_key_of(&st.segs, &st.mem);
+        for t in st.frozen.iter() {
+            for e in (0..t.len()).map(|i| t.entry(i)) {
+                let k = t.key_of(e);
+                if k > best.as_slice() {
+                    best = k.to_vec();
+                }
+            }
+        }
+        self.max_key = best;
+        self.max_key_stale = false;
+    }
+
+    /// `drop_staged` for an ordered run's table: its entries past the
+    /// run's last commit cut off, and the run closed over the rest, the
+    /// table frozen for its seal -- or, with nothing committed, replaced
+    /// by an empty one. Room for the frozen table is waited for first, as
+    /// `leave_direct` waits; behind a seal queue that stopped there is
+    /// none to come, and the failure is kept with the run left as it is.
+    /// A store that has kept a failure leaves an open run alone: its
+    /// writer may hold part of a batch (`run_commit_failed`).
+    #[cold]
+    #[inline(never)]
+    fn drop_staged_run(&mut self) -> Result<()> {
+        let committed = self.direct.as_ref().map_or(0, |d| d.committed);
+        if self.mem().len() == committed {
+            return Ok(());
+        }
+        if self.direct.is_some() {
+            if self.lost.is_some() {
+                return Ok(());
+            }
+            while let Err(e) = self.land_seal() {
+                self.rehold();
+                let room = self.state().frozen.len() < FROZEN_CAP;
+                if !room && self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
+                    return Err(self.keep_lost(e));
+                }
+                self.owe(e);
+                if room {
+                    break;
+                }
+            }
+            self.r
+                .mem()
+                .truncate_entries(self.wkey.writing(), committed);
+        }
+        SealCounts::add(&self.shared.seal_counts.batches_dropped, 1);
+        if let Err(e) = self.close_direct_with_room() {
+            return Err(self.keep_lost(e));
+        }
+        self.recount_max_key();
+        Ok(())
+    }
+
     /// What is staged made durable where it is going: the batch's records
     /// to the direct segment under an ordered memtable, the WAL's pending
     /// frames otherwise. What `sync` and `flush` do before anything else.
     fn commit_staged(&mut self) -> Result<()> {
         if let Some(e) = self.pending_err.take() {
-            return Err(self.answer_pending(e));
+            return Err(self.refuse_commit(e));
         }
         // As in `commit`: nothing is staged after a hand-off.
         if self.mem_handed.is_some() {
@@ -45588,9 +46076,13 @@ impl Db {
             // left -- is paid here; one the log holds nothing for is
             // skipped. A failed one is never owed: it is kept
             // (`Db::lost`), and this call answered it above.
+            // A failure drops the batch and marks nothing, as a commit's
+            // does, and the mark follows the sync where one is due
+            // (`commit`).
             let staged = self.wal.staged();
-            self.log_commit()?;
-            self.r.mem().commit(self.wkey.writing());
+            if let Err(e) = self.log_commit() {
+                return Err(self.fail_staged(e));
+            }
             if staged {
                 self.unsynced = self.unsynced.saturating_add(1);
             }
@@ -45605,8 +46097,11 @@ impl Db {
                     || !self.loose_runs.is_empty()
                     || self.wal_dir_unsynced)
             {
-                self.sync_wal()?;
+                if let Err(e) = self.sync_wal() {
+                    return Err(self.sync_failed(e));
+                }
             }
+            self.r.mem().commit(self.wkey.writing());
             Ok(())
         }
     }
@@ -45627,33 +46122,46 @@ impl Db {
     /// -- written to the direct segment, opened here on the first: each
     /// key and its one value, then a commit marker, then the sync the
     /// policy asks for. The segment is their log; the WAL never sees them.
+    ///
+    /// A failure with a batch to commit is the batch's
+    /// (`run_commit_failed`): it is not committed, and the table is not
+    /// marked. A failure with nothing new for the run is of batches
+    /// already committed, owed by the run's file from a `sync` or a
+    /// `flush` whose write failed, and they stay owed, for the next call
+    /// with nothing new to write again.
     fn commit_direct(&mut self) -> Result<()> {
-        if self.direct.as_ref().map_or(0, |d| d.committed) == self.mem().len() {
-            // Nothing new for the run's file. Under a cipher a batch whose
-            // log write failed is the run's and in the table, and its
-            // frames wait in the log, put back without their commit frame
-            // (`Wal::put_back`): this call is the commit that closes them
-            // and writes them again. Nothing else leaves frames staged
-            // under an ordered table: a run opens only over a log with
-            // nothing staged (`direct_can_open`), and every write that
-            // stages a frame leaves the run first (`leave_direct`), so
-            // frames staged here are a logged run's and the test asks
-            // nothing of the table. What a log that holds its commits
-            // keeps (`SyncPolicy::Explicit`) is committed batches, which a
-            // run may open over: no frame of the run's, and nothing to
-            // close.
-            // A batch whose write or sync failed is owed by the run's file
-            // (`SegmentWriter::owes`), and this call writes it again; the
-            // writer's one byte of attention says whether to ask
-            // (`SegmentWriter::attends`).
-            if self.direct.as_ref().is_some_and(|d| d.w.0.attends()) {
-                return self.run_attended();
-            }
-            if self.wal.staged() {
-                return self.log_run_again();
+        if self.direct.as_ref().map_or(0, |d| d.committed) != self.mem().len() {
+            if let Err(e) = self.commit_run_batch() {
+                return Err(self.run_commit_failed(e));
             }
             return Ok(());
         }
+        self.commit_run_nothing()
+    }
+
+    /// `commit_direct` with nothing new for the run's file.
+    fn commit_run_nothing(&mut self) -> Result<()> {
+        // Nothing staged for the log either: a run opens only over a log
+        // with nothing staged (`direct_can_open`), every write that stages
+        // a frame leaves the run first (`leave_direct`), and under a
+        // cipher a run's frames are staged and written inside the commit
+        // of their batch (`log_run`), whose failure is kept
+        // (`run_commit_failed`). What a log that holds its commits keeps
+        // (`SyncPolicy::Explicit`) is committed batches, which a run may
+        // open over: no frame of the run's, and nothing to close.
+        // Batches whose write a `sync` or a `flush` failed are owed by the
+        // run's file (`SegmentWriter::owes`), and this call writes them
+        // again; the writer's one byte of attention says whether to ask
+        // (`SegmentWriter::attends`).
+        if self.direct.as_ref().is_some_and(|d| d.w.0.attends()) {
+            return self.run_attended();
+        }
+        Ok(())
+    }
+
+    /// `commit_direct` with a batch for the run's file.
+    #[inline(always)]
+    fn commit_run_batch(&mut self) -> Result<()> {
         if self.direct.is_none() {
             // In the file made ahead where it is ready (`Options::run_spare`):
             // its name is behind a directory sync already, so the run asks
@@ -45835,7 +46343,6 @@ impl Db {
         }
         d.committed = mem.len();
         d.unsynced = true;
-        mem.commit(wk.writing());
         self.unsynced = self.unsynced.saturating_add(1);
         let due = match self.r.opts.sync {
             SyncPolicy::Always => true,
@@ -45855,18 +46362,11 @@ impl Db {
                 // so whatever was written before this run and left unsynced
                 // -- the log's frames, a run that closed loose -- is synced
                 // first; nothing, under a policy that syncs every commit. A
-                // log sync that fails is the answer with nothing of the run
-                // synced, and the batch, committed and visible, is owed by
-                // the run's file (`SegmentWriter::owe_unsynced`), so a call
-                // with nothing new after it writes and syncs it, the log
-                // first, where it would answer `Ok` with nothing synced.
+                // log sync that fails is the commit's failure, with
+                // nothing of the run synced and the batch not committed
+                // (`run_commit_failed`).
                 if self.owes_sync() {
-                    if let Err(e) = self.sync_wal() {
-                        if let Some(d) = self.direct.as_mut() {
-                            d.w.0.owe_unsynced();
-                        }
-                        return Err(e);
-                    }
+                    self.sync_wal()?;
                 }
                 self.sync_run()?;
             }
@@ -45884,22 +46384,28 @@ impl Db {
             // the WAL lost none.
             d.w.write_out()?;
         }
-        // One test for a run with nothing after its commit, which is the
-        // run of a plain store with its values copied: the two things a
-        // commit may owe are behind it.
-        if after == 0 {
-            return Ok(());
-        }
-        if after & RUN_LOGGED != 0 {
+        // Under a cipher the batch's frames go to the log, synced where
+        // the policy says, before the table's mark: one test for a run
+        // with nothing after its commit, which is the run of a plain
+        // store with its values copied.
+        if after != 0 && after & RUN_LOGGED != 0 {
             let mem = self.r.mem().clone();
-            return self.log_run(&mem, due);
+            self.log_run(&mem, due)?;
         }
+        // The mark, behind every write and sync the commit makes: a
+        // handle reads the batch once the commit has done what its policy
+        // promises of it, and never a batch whose commit failed
+        // (`Db::commit`). It stood before the sync, so a batch whose sync
+        // failed was read by every handle.
+        self.r.mem().commit(self.wkey.writing());
         Ok(())
     }
 
     /// A commit of an ordered run under a cipher, made durable: the
     /// batch's records as frames in the log, sealed and written as any
-    /// commit's are, and synced where the policy says (`due`).
+    /// commit's are, and synced where the policy says (`due`). A failure
+    /// is the commit's, and is kept (`run_commit_failed`): the frames a
+    /// failed write put back are never written.
     ///
     /// A plain store's run is its own log: its file is in the directory
     /// from its first record, a commit is a marker and a sync of that
@@ -45914,14 +46420,12 @@ impl Db {
     /// (`close_run`), and retire behind the manifest that names it, as a
     /// seal's do. A crash before that replays them.
     ///
-    /// After the table's mark: a reader sees the batch before the log
-    /// holds it, as it sees a plain run's before its sync.
+    /// Before the table's mark: a reader sees the batch once the log
+    /// holds it, synced where the policy syncs, as it sees a plain run's
+    /// once its file does (`commit_direct`).
     #[cold]
     #[inline(never)]
     fn log_run(&mut self, mem: &MemTable, due: bool) -> Result<()> {
-        // Moved before the write: a failed write leaves the frames staged
-        // in the log (`Wal::put_back`), and the next call closes them
-        // under its own commit frame, so they are never staged twice.
         let from = match self.direct.as_mut() {
             Some(d) => std::mem::replace(&mut d.logged, mem.len()),
             None => return Ok(()),
@@ -45946,47 +46450,33 @@ impl Db {
         Ok(())
     }
 
-    /// A run's batch whose log write failed, closed and written by a
-    /// call with nothing new for the run (`commit_direct`): `log_run` with
-    /// no entry past what it logged, so the commit frame closes the frames
-    /// put back, and synced whatever the policy, since the commit that
-    /// failed may have owed the sync and its count is spent.
-    #[cold]
-    #[inline(never)]
-    fn log_run_again(&mut self) -> Result<()> {
-        let mem = self.r.mem().clone();
-        self.log_run(&mem, true)
-    }
-
     /// A call with nothing new for the run whose writer has something to
-    /// attend to (`SegmentWriter::attends`): the batch owed written again
-    /// (`run_again`), and otherwise what the call does for a writer with
-    /// nothing to attend to, since a seam armed or a lost sync (kept by the
-    /// store, `Db::lost`) owes nothing.
+    /// attend to (`SegmentWriter::attends`): the batches owed written again
+    /// (`run_again`), and otherwise nothing, since a seam armed or a lost
+    /// sync (kept by the store, `Db::lost`) owes nothing.
     #[cold]
     #[inline(never)]
     fn run_attended(&mut self) -> Result<()> {
         if self.direct.as_ref().is_some_and(|d| d.w.0.owes()) {
             return self.run_again();
         }
-        if self.wal.staged() {
-            return self.log_run_again();
-        }
         Ok(())
     }
 
-    /// A run's batch owed by its file (`SegmentWriter::owes`), written
-    /// again and synced by a call with nothing new for the run -- a commit
-    /// of nothing, a `sync`, a `flush` -- whatever the policy, since the
-    /// commit that failed may have owed the sync and its count is spent;
-    /// and under a cipher logged as well, where that commit's failure left
-    /// it unlogged, and the log synced, where that commit logged it under
-    /// a policy that did not sync. In the clear that sync stands in for
-    /// the policy's, so whatever was written before the run and left
-    /// unsynced (`owes_sync`) is synced first, as a due commit syncs it,
-    /// and a log sync that fails is the answer with nothing of the run
-    /// synced: the batch still owed, whether or not `sync_wal` kept the
-    /// error, so the next call syncs the log first again.
+    /// Batches of the run owed by its file (`SegmentWriter::owes`) --
+    /// committed, and left unwritten or unsynced by a `sync` or a `flush`
+    /// whose write of the run's file failed -- written again and synced by
+    /// a call with nothing new for the run: a commit of nothing, a `sync`,
+    /// a `flush`, whatever the policy, since the count the policy syncs by
+    /// is spent. In the clear that sync stands in for the policy's, so
+    /// whatever was written before the run and left unsynced
+    /// (`owes_sync`) is synced first, as a due commit syncs it, and a log
+    /// sync that fails is the answer with nothing of the run synced: the
+    /// batches still owed, whether or not `sync_wal` kept the error, so
+    /// the next call syncs the log first again. Under a cipher the
+    /// batches were logged by their commits, as their policy left them,
+    /// and the log is their durable form: synced here where it holds
+    /// frames no sync covered.
     #[cold]
     #[inline(never)]
     fn run_again(&mut self) -> Result<()> {
@@ -45995,21 +46485,15 @@ impl Db {
         }
         self.sync_run()?;
         self.unsynced = 0;
-        let logged = self.direct.as_ref().map_or(0, |d| d.logged);
-        if self.mem().after & RUN_LOGGED != 0 {
-            if logged < self.mem().len() || self.wal.staged() {
-                return self.log_run_again();
-            }
-            // Logged by the commit that failed, as its policy left it: the
-            // log is the batch's durable form, and this call's `Ok` is
-            // the promise. The directory a rotation owes its new file is
-            // not asked apart: a loose rotation leaves its file in
-            // `loose_wals` beside it, a chained one pays it at once or
-            // keeps its failure (`rotate_wal`), and `sync_wal` pays it
-            // before it empties `loose_wals`.
-            if self.wal.frames_unsynced() || !self.loose_wals.is_empty() {
-                self.sync_wal()?;
-            }
+        // The directory a rotation owes its new file is not asked apart:
+        // a loose rotation leaves its file in `loose_wals` beside it, a
+        // chained one pays it at once or keeps its failure
+        // (`rotate_wal`), and `sync_wal` pays it before it empties
+        // `loose_wals`.
+        if self.mem().after & RUN_LOGGED != 0
+            && (self.wal.frames_unsynced() || !self.loose_wals.is_empty())
+        {
+            self.sync_wal()?;
         }
         Ok(())
     }
@@ -46054,10 +46538,12 @@ impl Db {
         Ok(())
     }
 
-    /// A failed sync of the run's batch: a write's failure is the answer
-    /// and the batch is owed; an fdatasync's, the writer's or its
-    /// helper's, is kept (`Db::lost`), since no later sync of the file is
-    /// one the device's answer can be trusted for.
+    /// A failed sync of the run's file: a write's failure is the answer,
+    /// and what it was to write is owed (`run_again`) where it was
+    /// committed already, or the commit's failure where it is the batch
+    /// being committed (`run_commit_failed`); an fdatasync's, the writer's
+    /// or its helper's, is kept (`Db::lost`), since no later sync of the
+    /// file is one the device's answer can be trusted for.
     #[cold]
     #[inline(never)]
     fn run_failed(&mut self, e: std::io::Error) -> std::io::Error {
@@ -46496,7 +46982,7 @@ impl Db {
     fn seal_live(&mut self, force: bool) -> Result<()> {
         let _op = self.op();
         if let Some(e) = self.pending_err.take() {
-            return Err(self.answer_pending(e));
+            return Err(self.refuse_commit(e));
         }
         // Sharing on demand: a seal makes the next table, so it is where
         // leaving the shared form costs nothing, and with no handle that
@@ -46520,17 +47006,25 @@ impl Db {
             self.commit_direct()?;
             return self.close_direct();
         }
+        // What is staged commits as a commit commits it: a failure drops
+        // the batch and marks nothing, and the mark follows the sync
+        // (`commit`).
         if self.opts.seal_rotates_wal {
-            self.log_commit()?;
+            if let Err(e) = self.log_commit() {
+                return Err(self.fail_staged(e));
+            }
+            if let Err(e) = self.sync_wal() {
+                return Err(self.sync_failed(e));
+            }
             self.r.mem().commit(self.wkey.writing());
-            self.sync_wal()?;
         } else {
-            // What is staged commits as any commit does, synced when the
-            // policy is due and not otherwise: the seal no longer rotates
-            // the file, so nothing about the seal needs the log synced.
+            // Synced when the policy is due and not otherwise: the seal no
+            // longer rotates the file, so nothing about the seal needs the
+            // log synced.
             let staged = self.wal.staged();
-            self.log_commit()?;
-            self.r.mem().commit(self.wkey.writing());
+            if let Err(e) = self.log_commit() {
+                return Err(self.fail_staged(e));
+            }
             if staged {
                 self.unsynced = self.unsynced.saturating_add(1);
             }
@@ -46540,8 +47034,11 @@ impl Db {
                 SyncPolicy::Explicit => false,
             };
             if due {
-                self.sync_wal()?;
+                if let Err(e) = self.sync_wal() {
+                    return Err(self.sync_failed(e));
+                }
             }
+            self.r.mem().commit(self.wkey.writing());
         }
         // A closed live table is replaced whatever it holds: nothing writes
         // into it again, and a write it refused waits on this seal for the
@@ -47481,7 +47978,9 @@ impl Db {
         Ok(())
     }
 
-    /// Make everything written durable and seal nothing: the WAL's pending
+    /// Make everything written durable and seal nothing: what is staged
+    /// committed as `commit` commits it -- dropped, none of it committed,
+    /// where that fails -- the WAL's pending
     /// frames written and fsynced, whatever the policy left unsynced of
     /// the log synced, and an open ordered run's commits written and its
     /// file synced, whichever table is live; the memtable left where it
@@ -50096,6 +50595,14 @@ impl Db {
         self.wal.fail_next = Some(after);
     }
 
+    /// A test's: the failure `fail_next_wal_write` armed, disarmed where
+    /// no write of the log has taken it -- a commit whose batch went to an
+    /// ordered run's file, or stayed held.
+    #[doc(hidden)]
+    pub fn fail_no_wal_write(&mut self) {
+        self.wal.fail_next = None;
+    }
+
     /// A test's: under a cipher, the live log's next record fails to
     /// seal, as a commit too large for one record would, and nothing of
     /// it is written. The commit that makes the write answers the error.
@@ -51620,8 +52127,11 @@ impl Txn<'_> {
         db.commit()
     }
 
-    /// Discard every staged operation. Dropping the transaction does the
-    /// same; this is the name for doing it on purpose.
+    /// Discard every operation the transaction staged, none of which has
+    /// reached the log or the memtable: the store is as `begin` found it,
+    /// what the writer had staged before `begin` included, which stays
+    /// staged (`Db::rollback` drops that). Dropping the transaction does
+    /// the same; this is the name for doing it on purpose.
     pub fn abort(self) {}
 }
 
@@ -53393,8 +53903,11 @@ impl Db {
         };
         // The commit's three quantities and the store's keys, read
         // before any field of the writer's moves.
+        // The quantities of the commit being made, which its mark takes
+        // once its sync has returned where it syncs (`commit`): the batch
+        // is closed and in the log, and nothing is written past it.
         let (gen, log, len, wm, keys, lives) = {
-            let st = self.state();
+            let st = self.r.state();
             let mem = &st.mem;
             let keys: usize = st
                 .segs
@@ -53402,7 +53915,7 @@ impl Db {
                 .filter(|s| s.level > 0)
                 .map(|s| s.blob.keys())
                 .sum();
-            let (log, len, wm) = mem.committed_at();
+            let (log, len, wm) = mem.staged_at(self.wkey.writing());
             (st.gen, log, len, wm, keys, st.lives)
         };
         // The batch is the live table's log since the last hand-over: by
@@ -54143,7 +54656,8 @@ impl Db {
     /// The writer's tables dropped whole by the site that asked -- 1 the
     /// log read when the rebase refused, 2 a settle's error, 3 a refill,
     /// 4 a direct run's close, 5 a freeze, 6 a freeze's carry, 7 the
-    /// upkeep's abandon, 8 the forms given up -- and the rebase's refusals
+    /// upkeep's abandon, 8 the forms given up, 10 a batch dropped
+    /// (`Db::drop_staged`) -- and the rebase's refusals
     /// by the check that made them, in the order they stand in
     /// `Reader::rebase_tables`: a probe's counts.
     #[doc(hidden)]

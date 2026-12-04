@@ -879,18 +879,19 @@ fn kept_as(r: std::io::Result<()>, kind: std::io::ErrorKind, what: &str) {
 const SEAL: usize = usize::MAX;
 
 /// A store whose next log write fails after `after` bytes, through `put`,
-/// whose batches go to the log alone: the commit answers the error, the
-/// commits after it are acknowledged, and every one of them -- the failed
-/// batch too, written again by the next commit and visible from that
-/// commit on, once -- reads back live and from a
+/// whose batches go to the log alone: the commit answers the error and
+/// commits nothing, its batch dropped and read by nothing after it
+/// (`Db::commit`); the commits after it are acknowledged, and every one of
+/// them reads back live and from a
 /// copy of the files, which under `Always` is what a kill and a power cut
-/// both leave. With `reopened`, the store is opened from a kill's copy
+/// both leave, the first of them written where the failed batch would have
+/// stood. With `reopened`, the store is opened from a kill's copy
 /// before the failure, so its log is the file an open appends to
 /// (`O_APPEND`), where a write lands at the file's end whatever the
 /// cursor says and only the cut back of the file keeps the next one from
 /// landing behind the failed write's bytes; otherwise its log is the file
 /// the creation made, written at its cursor.
-fn a_failed_write_is_written_again(tag: &str, opts: Options, after: usize, reopened: bool) {
+fn a_failed_write_drops_its_batch(tag: &str, opts: Options, after: usize, reopened: bool) {
     let d = dir(&format!("dur-walwrite-{tag}"));
     let crash = dir(&format!("dur-walwrite-{tag}-crash"));
     assert!(
@@ -933,10 +934,17 @@ fn a_failed_write_is_written_again(tag: &str, opts: Options, after: usize, reope
         read_vec(&h, b"k1").is_empty(),
         "{tag}: a batch whose commit failed is not visible to a handle"
     );
+    assert!(
+        read_vec(&db, b"k1").is_empty(),
+        "{tag}: nor staged, for the writer to read"
+    );
     put_commit(&mut db, "k2", "v2").unwrap();
     put_commit(&mut db, "k3", "v3").unwrap();
     for (r, what) in [(&*db, "the writer"), (&h, "a handle")] {
-        reads(r, "k1", "v1", &format!("{tag}, live through {what}"));
+        assert!(
+            read_vec(r, b"k1").is_empty(),
+            "{tag}, live through {what}: no later commit carried the failed batch"
+        );
         reads(r, "k2", "v2", &format!("{tag}, live through {what}"));
     }
     drop(h);
@@ -951,7 +959,10 @@ fn a_failed_write_is_written_again(tag: &str, opts: Options, after: usize, reope
         let db = Db::open(at, opts.clone()).unwrap_or_else(|e| panic!("{tag}: {what} opens: {e}"));
         let what = format!("{tag}, {what}");
         reads(&db, "k0", "v0", &format!("{what}: before the failure"));
-        reads(&db, "k1", "v1", &format!("{what}: the batch written again"));
+        assert!(
+            read_vec(&db, b"k1").is_empty(),
+            "{what}: the batch whose commit failed"
+        );
         reads(
             &db,
             "k2",
@@ -972,7 +983,7 @@ fn a_failed_write_is_written_again(tag: &str, opts: Options, after: usize, reope
 /// A write that failed whole: nothing of it on the file.
 #[test]
 fn a_failed_log_write_loses_no_commit_acknowledged_after_it() {
-    a_failed_write_is_written_again("zero", base(), 0, false);
+    a_failed_write_drops_its_batch("zero", base(), 0, false);
 }
 
 /// A write that put part of the batch on the file and then failed: the
@@ -984,7 +995,7 @@ fn a_failed_log_write_loses_no_commit_acknowledged_after_it() {
 #[test]
 fn a_log_write_that_failed_part_way_loses_no_commit_acknowledged_after_it() {
     for after in [1usize, 5, 20] {
-        a_failed_write_is_written_again(&format!("part-{after}"), base(), after, false);
+        a_failed_write_drops_its_batch(&format!("part-{after}"), base(), after, false);
     }
 }
 
@@ -994,7 +1005,7 @@ fn a_log_write_that_failed_part_way_loses_no_commit_acknowledged_after_it() {
 #[test]
 fn a_log_write_that_failed_part_way_in_a_reopened_store_loses_no_commit_acknowledged_after_it() {
     for after in [1usize, 5, 20] {
-        a_failed_write_is_written_again(&format!("reopened-part-{after}"), base(), after, true);
+        a_failed_write_drops_its_batch(&format!("reopened-part-{after}"), base(), after, true);
     }
 }
 
@@ -1004,10 +1015,10 @@ fn a_log_write_that_failed_part_way_in_a_reopened_store_loses_no_commit_acknowle
 #[test]
 fn a_failed_log_write_loses_no_commit_acknowledged_after_it_under_a_cipher() {
     for after in [0usize, 5, 40] {
-        a_failed_write_is_written_again(&format!("cipher-{after}"), under_cipher(), after, false);
+        a_failed_write_drops_its_batch(&format!("cipher-{after}"), under_cipher(), after, false);
     }
     for after in [5usize, 40] {
-        a_failed_write_is_written_again(
+        a_failed_write_drops_its_batch(
             &format!("cipher-reopened-{after}"),
             under_cipher(),
             after,
@@ -1022,13 +1033,14 @@ fn a_failed_log_write_loses_no_commit_acknowledged_after_it_under_a_cipher() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_log_record_that_fails_to_seal_loses_no_commit_acknowledged_after_it() {
-    a_failed_write_is_written_again("cipher-seal", under_cipher(), SEAL, false);
+    a_failed_write_drops_its_batch("cipher-seal", under_cipher(), SEAL, false);
 }
 
-/// A commit with nothing new staged after a failed one writes the failed
-/// batch, and its `Ok` is that batch's durability.
+/// A commit with nothing staged after a failed one commits nothing: the
+/// failed batch is not staged for it. It wrote the failed batch once, and
+/// its `Ok` was that batch's durability, the caller's commit of nothing.
 #[test]
-fn a_commit_with_nothing_staged_after_a_failed_write_makes_the_batch_durable() {
+fn a_commit_with_nothing_staged_after_a_failed_write_commits_nothing() {
     let mut arms = vec![("plain", base())];
     if cfg!(target_os = "linux") {
         arms.push(("cipher", under_cipher()));
@@ -1040,16 +1052,20 @@ fn a_commit_with_nothing_staged_after_a_failed_write_makes_the_batch_durable() {
         put_commit(&mut db, "k0", "v0").unwrap();
         db.fail_next_wal_write(5);
         assert!(put_commit(&mut db, "k1", "v1").is_err(), "{tag}");
+        let (_, _, written) = db.wal_durable();
         db.commit().unwrap();
+        assert_eq!(
+            db.wal_durable().2,
+            written,
+            "{tag}: a commit of nothing after the failure wrote nothing"
+        );
         copy_live(&db, &d, &crash);
         drop(db);
         let db = Db::open(&crash, opts).unwrap();
         reads(&db, "k0", "v0", tag);
-        reads(
-            &db,
-            "k1",
-            "v1",
-            &format!("{tag}: committed by the commit after"),
+        assert!(
+            read_vec(&db, b"k1").is_empty(),
+            "{tag}: the failed batch, after a commit of nothing"
         );
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
@@ -1060,176 +1076,87 @@ fn a_commit_with_nothing_staged_after_a_failed_write_makes_the_batch_durable() {
 /// Under a cipher an ordered run's commits go to the log as well
 /// (`Db::log_run`), and its own file is a memory file until the run
 /// closes, so the log is where they are durable. A run's batch whose log
-/// write failed is in the table and counted as the run's, and is written
-/// to the log by whatever comes next -- a commit with nothing new, a
-/// `sync`, or a commit of the run's next batch -- once, under that call's
-/// commit frame, durable at that call's `Ok` as that call's policy makes
-/// it: a commit with nothing new, a `sync` (`then` 1) and a `flush` (4)
-/// sync it whatever the policy, a commit of the run's next batch (2) syncs
-/// it where the policy syncs that commit, and 3 is that commit under the
-/// buffered policy, which leaves it unsynced, with a `flush` after it.
-/// Unlike a batch
-/// of the log alone it is visible from the commit that failed, since the
-/// run marks its table before the log is written (`SyncPolicy`).
+/// write failed is not committed: no handle reads it, since the run's
+/// table is marked once the log holds the batch (`SyncPolicy`); and the
+/// run's writer has taken the batch and cannot give it back, so the
+/// failure is kept: every commit, `sync` and `flush` after it answers it,
+/// nothing of the batch is written by any of them, and the store reopened
+/// holds the run's commits before it and none of the batch. The batch was
+/// marked before its log write once, read from the commit that failed,
+/// and written by whichever call came next.
 #[cfg(target_os = "linux")]
-fn a_runs_batch_is_written_again(tag: &str, then: u8, opts: Options) {
-    {
-        let d = dir(&format!("dur-walwrite-run-{tag}"));
-        let crash = dir(&format!("dur-walwrite-run-{tag}-crash"));
-        let mut db = Db::create(&d, opts.clone()).unwrap();
-        db.append(b"a0", b"v0");
-        db.commit().unwrap();
-        assert_eq!(db.direct_runs(), (1, 1), "{tag}: the premise, a logged run");
-        db.commit().unwrap();
-        db.sync().unwrap();
-        assert_eq!(
-            db.direct_runs(),
-            (1, 1),
-            "{tag}: a commit and a sync with nothing new write nothing to the log"
-        );
-        db.fail_next_wal_write(5);
-        db.append(b"a1", b"v1");
+fn a_runs_batch_whose_log_write_failed_is_kept(tag: &str, opts: Options) {
+    let d = dir(&format!("dur-walwrite-run-{tag}"));
+    let crash = dir(&format!("dur-walwrite-run-{tag}-crash"));
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.append(b"a0", b"v0");
+    db.commit().unwrap();
+    assert_eq!(db.direct_runs(), (1, 1), "{tag}: the premise, a logged run");
+    db.commit().unwrap();
+    db.sync().unwrap();
+    assert_eq!(
+        db.direct_runs(),
+        (1, 1),
+        "{tag}: a commit and a sync with nothing new write nothing to the log"
+    );
+    let h = db.reader().unwrap();
+    db.fail_next_wal_write(5);
+    db.append(b"a1", b"v1");
+    assert!(
+        db.commit().is_err(),
+        "{tag}: the failure is the commit's answer"
+    );
+    assert!(
+        read_vec(&h, b"a1").is_empty(),
+        "{tag}: a run's batch whose commit failed is read by no handle"
+    );
+    let runs = db.direct_runs();
+    kept(db.commit(), &format!("{tag}: a commit of nothing after"));
+    kept(db.sync(), &format!("{tag}: a sync after"));
+    db.append(b"a2", b"v2");
+    kept(db.commit(), &format!("{tag}: the run's next commit"));
+    kept(db.flush(), &format!("{tag}: a flush after"));
+    assert_eq!(
+        db.direct_runs(),
+        runs,
+        "{tag}: no call after the failure wrote the batch to the log"
+    );
+    for k in [&b"a1"[..], b"a2"] {
         assert!(
-            db.commit().is_err(),
-            "{tag}: the failure is the commit's answer"
+            read_vec(&h, k).is_empty(),
+            "{tag}: nor is it read after them"
         );
-        let h = db.reader().unwrap();
+    }
+    reads(&h, "a0", "v0", &format!("{tag}: reads go on"));
+    drop(h);
+    copy_live(&db, &d, &crash);
+    drop(db);
+    for (at, what) in [(&crash, "a kill's copy"), (&d, "the closed store")] {
+        let db = Db::open(at, opts.clone()).unwrap_or_else(|e| panic!("{tag}, {what}: opens: {e}"));
         reads(
-            &h,
-            "a1",
-            "v1",
-            &format!("{tag}: a run's batch is visible from its failed commit"),
+            &db,
+            "a0",
+            "v0",
+            &format!("{tag}, {what}: before the failure"),
         );
-        drop(h);
-        match then {
-            0 => db.commit().expect("a commit with nothing new"),
-            1 => db.sync().expect("a sync"),
-            4 => db.flush().expect("a flush"),
-            _ => {
-                db.append(b"a2", b"v2");
-                db.commit().expect("the run's next commit");
-                if then == 3 {
-                    // The buffered policy: the run's next commit writes the
-                    // batch with its own and syncs neither, as it syncs no
-                    // commit of its own; the flush after it makes both
-                    // durable with the rest of the run.
-                    let (_, synced, written) = db.wal_durable();
-                    assert!(
-                        synced < written,
-                        "{tag}: the run's next commit, durable as its policy makes it, \
-                         left the log unsynced (synced {synced}, written {written})"
-                    );
-                    let runs = db.direct_runs();
-                    db.flush().expect("a flush after the run's next commit");
-                    assert_eq!(
-                        db.direct_runs(),
-                        runs,
-                        "{tag}: the flush wrote nothing more to the log"
-                    );
-                }
-            }
-        }
-        let runs = db.direct_runs();
-        if then < 3 {
-            assert_eq!(
-                db.levels(),
-                (0, 0),
-                "{tag}: the run is open, the log alone holds it"
+        for k in [&b"a1"[..], b"a2"] {
+            assert!(
+                read_vec(&db, k).is_empty(),
+                "{tag}, {what}: a batch whose commit failed"
             );
         }
-        // A power cut: the log as far as a sync covered it, which is
-        // every byte the call answered `Ok` for -- any call's under
-        // `Always`, the `sync`'s under the buffered policy.
-        let (log, synced, _) = db.wal_durable();
-        copy_live(&db, &d, &crash);
         drop(db);
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(crash.join(log.file_name().unwrap()))
-            .unwrap()
-            .set_len(synced)
-            .unwrap();
-        let db = Db::open(&crash, opts.clone())
-            .unwrap_or_else(|e| panic!("{tag}: the crash opens: {e}"));
-        reads(&db, "a0", "v0", &format!("{tag}: before the failure"));
-        reads(&db, "a1", "v1", &format!("{tag}: the batch written again"));
-        if then == 2 || then == 3 {
-            reads(&db, "a2", "v2", &format!("{tag}: the commit after"));
-        }
-        assert_eq!(
-            runs,
-            (1, 2),
-            "{tag}: the run's batch went to the log at that call, once"
-        );
-        drop(db);
-        let db = Db::open(&d, opts).unwrap();
-        reads(&db, "a1", "v1", &format!("{tag}: the closed store"));
-        drop(db);
-        let _ = std::fs::remove_dir_all(&d);
-        let _ = std::fs::remove_dir_all(&crash);
     }
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&crash);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_runs_batch_whose_log_write_failed_under_a_cipher_is_written_by_a_commit_of_nothing() {
-    a_runs_batch_is_written_again("commit", 0, under_cipher());
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn a_runs_batch_whose_log_write_failed_under_a_cipher_is_written_by_a_sync() {
-    a_runs_batch_is_written_again("sync", 1, under_cipher());
-}
-
-/// Under the buffered policy a `sync` is the call whose `Ok` promises
-/// the batch: the write again syncs whatever the policy, since the commit
-/// that failed may have owed the sync and its count is spent.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_runs_batch_whose_log_write_failed_under_a_buffered_cipher_is_written_by_a_sync() {
-    a_runs_batch_is_written_again(
-        "sync-buffered",
-        1,
-        Options {
-            sync: SyncPolicy::EveryN(u32::MAX),
-            ..under_cipher()
-        },
-    );
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn a_runs_batch_whose_log_write_failed_under_a_cipher_is_written_by_the_runs_next_commit() {
-    a_runs_batch_is_written_again("next", 2, under_cipher());
-}
-
-/// Under the buffered policy the run's next commit writes the batch again
-/// with its own and is as durable as that policy makes it: the frames are
-/// on the file and not synced, and the `flush` after it is the call whose
-/// `Ok` promises both (`SyncPolicy`).
-#[cfg(target_os = "linux")]
-#[test]
-fn a_runs_batch_whose_log_write_failed_under_a_buffered_cipher_is_written_by_the_runs_next_commit()
-{
-    a_runs_batch_is_written_again(
-        "next-buffered",
-        3,
-        Options {
-            sync: SyncPolicy::EveryN(u32::MAX),
-            ..under_cipher()
-        },
-    );
-}
-
-/// A `flush` writes the run's batch again and syncs it whatever the
-/// policy, before the run closes into a segment.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_runs_batch_whose_log_write_failed_under_a_buffered_cipher_is_written_by_a_flush() {
-    a_runs_batch_is_written_again(
-        "flush-buffered",
-        4,
+fn a_runs_batch_whose_log_write_failed_under_a_cipher_is_kept_and_read_by_no_handle() {
+    a_runs_batch_whose_log_write_failed_is_kept("always", under_cipher());
+    a_runs_batch_whose_log_write_failed_is_kept(
+        "buffered",
         Options {
             sync: SyncPolicy::EveryN(u32::MAX),
             ..under_cipher()
@@ -1267,7 +1194,10 @@ fn a_sync_after_a_failed_log_write_makes_every_commit_before_it_durable() {
     );
     let db = Db::open(&crash, opts).unwrap();
     reads(&db, "k0", "v0", "sync");
-    reads(&db, "k1", "v1", "sync: the batch written again");
+    assert!(
+        read_vec(&db, b"k1").is_empty(),
+        "sync: the batch whose commit failed, which no later commit carried"
+    );
     reads(&db, "k2", "v2", "sync: committed before it");
     reads(&db, "k3", "v3", "sync: committed before it");
     drop(db);
@@ -1322,7 +1252,10 @@ fn a_store_whose_log_rotated_after_a_failed_write_opens_with_every_acknowledged_
     );
     let db = Db::open(&crash, opts).unwrap_or_else(|e| panic!("the crash opens: {e}"));
     reads(&db, "a0000000", "v", "rotation");
-    reads(&db, "a0000001", "v", "rotation: the batch written again");
+    assert!(
+        read_vec(&db, b"a0000001").is_empty(),
+        "rotation: the batch whose commit failed"
+    );
     for k in &acked {
         reads(&db, k, &val, "rotation: acknowledged under Always");
     }
@@ -1694,12 +1627,12 @@ fn put_back(r: std::io::Result<()>, what: &str) {
 
 /// The commit whose batch crosses the cap, and whose spill of every held
 /// batch fails after `after` bytes: it answers the error, the batch held
-/// before it stays held, and its own batch is staged again, seen by no
-/// handle and in no held mark. With `then`, a commit after it closes the
-/// failed batch with its own and both are visible, written and, after a
-/// `sync`, on a copy of the files; without, the store is dropped, which
-/// writes what it holds, and the open finds the batch held before and not
-/// the one whose commit failed.
+/// before it stays held, and its own batch is dropped (`Db::commit`), seen
+/// by no handle and in no held mark. With `then`, a commit after it
+/// carries its own batch alone, which is visible, written and, after a
+/// `sync`, on a copy of the files beside the batch held before; without,
+/// the store is dropped, which writes what it holds, and the open finds
+/// the batch held before and not the one whose commit failed.
 fn a_failed_spill_at_the_cap(tag: &str, after: usize, then: bool) {
     let d = dir(&format!("dur-held-cap-{tag}"));
     let crash = dir(&format!("dur-held-cap-{tag}-crash"));
@@ -1725,22 +1658,35 @@ fn a_failed_spill_at_the_cap(tag: &str, after: usize, then: bool) {
         "{tag}: a batch whose commit failed is not visible to a handle"
     );
     held_reads(&h, "k0", &format!("{tag}: committed before"));
+    assert!(
+        read_vec(&db, b"k1").is_empty(),
+        "{tag}: nor staged, for the writer to read"
+    );
     if then {
         held_commit(&mut db, "k2").unwrap();
-        assert_eq!(db.wal_held().spills, 1, "{tag}: the next commit spilled");
+        held_commit(&mut db, "k3").unwrap();
+        assert!(db.wal_held().spills >= 1, "{tag}: a commit after spilled");
         for (r, what) in [(&*db, "the writer"), (&h, "a handle")] {
-            for k in ["k0", "k1", "k2"] {
+            for k in ["k0", "k2", "k3"] {
                 held_reads(r, k, &format!("{tag}, live through {what}"));
             }
+            assert!(
+                read_vec(r, b"k1").is_empty(),
+                "{tag}, live through {what}: no later commit carried the failed batch"
+            );
         }
         drop(h);
         db.sync().unwrap();
         copy_live(&db, &d, &crash);
         drop(db);
         let db = Db::open(&crash, opts).unwrap();
-        for k in ["k0", "k1", "k2"] {
+        for k in ["k0", "k2", "k3"] {
             held_reads(&db, k, &format!("{tag}: synced after the failure"));
         }
+        assert!(
+            read_vec(&db, b"k1").is_empty(),
+            "{tag}: the batch whose commit failed, after the sync"
+        );
         drop(db);
     } else {
         drop(h);
@@ -1758,7 +1704,7 @@ fn a_failed_spill_at_the_cap(tag: &str, after: usize, then: bool) {
 }
 
 #[test]
-fn a_held_commit_whose_spill_at_the_cap_fails_is_staged_again() {
+fn a_held_commit_whose_spill_at_the_cap_fails_drops_its_batch() {
     for after in [0usize, 5, 700] {
         a_failed_spill_at_the_cap(&format!("then-{after}"), after, true);
         a_failed_spill_at_the_cap(&format!("dropped-{after}"), after, false);
@@ -1909,8 +1855,9 @@ fn fill_past_rotation(db: &mut Db) {
 
 /// The rotation's spill of the held batches fails, put back: the log stays
 /// on the file the batches committed under, the next call answers the
-/// failure, and the rotation after it writes them there; a `sync` then
-/// promises every commit acknowledged, on both files.
+/// failure -- a commit, which commits nothing of its own batch
+/// (`Db::commit`) -- and the rotation after it writes them there; a `sync`
+/// then promises every commit acknowledged, on both files.
 #[test]
 fn a_held_rotation_whose_write_fails_stays_on_its_file_and_is_answered_by_the_next_call() {
     let d = dir("dur-held-rot");
@@ -1932,18 +1879,26 @@ fn a_held_rotation_whose_write_fails_stays_on_its_file_and_is_answered_by_the_ne
         held_commit(&mut db, "r1"),
         "the call after the failed rotation",
     );
+    assert!(
+        read_vec(&db, b"r1").is_empty(),
+        "the commit that answered the rotation's failure committed nothing"
+    );
     held_commit(&mut db, "r2").unwrap();
     assert_eq!(db.seal_waits().wal_rotations, 1, "the rotation made again");
-    for k in ["r0", "r1", "r2"] {
+    for k in ["r0", "r2"] {
         held_reads(&db, k, "live");
     }
     db.sync().unwrap();
     copy_live(&db, &d, &crash);
     drop(db);
     let db = Db::open(&crash, opts).unwrap();
-    for k in ["r0", "r1", "r2"] {
+    for k in ["r0", "r2"] {
         held_reads(&db, k, "synced across the rotation");
     }
+    assert!(
+        read_vec(&db, b"r1").is_empty(),
+        "the batch whose commit answered the failure, across the rotation"
+    );
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
     let _ = std::fs::remove_dir_all(&crash);
@@ -2052,11 +2007,14 @@ fn a_failed_seal_drops_no_held_batch_it_would_have_covered() {
         "the seal's fsync was failed; the case was reached"
     );
     // The first commit after a failure the segment work met on its own
-    // answers it, its batch given to the log first (`SyncPolicy`).
+    // answers it and commits nothing (`Db::commit`); the batch staged
+    // again commits.
     assert!(
         held_commit(&mut db, "z").is_err(),
         "the commit after answers the seal's failure"
     );
+    assert!(read_vec(&db, b"z").is_empty(), "and its batch is dropped");
+    held_commit(&mut db, "z").expect("the batch staged again");
     let h = db.wal_held();
     assert_eq!(h.dropped, 0, "the failed seal dropped held batches: {h:?}");
     assert!(db.flush().is_err(), "the flush answers the seal's failure");
@@ -2086,11 +2044,12 @@ fn a_failed_seal_drops_no_held_batch_it_would_have_covered() {
 /// the first commit after it, whichever moment of that turn the commit
 /// comes in: held past the landing that failed, the seal counted out of
 /// those in flight and the turn's rest to come (`Db::hold_failed_seal_collect`),
-/// the commit answers the failure and its batch stays staged, seen by no
-/// handle, for the `sync` after it to write and promise; and before the
-/// failure, with the seal held ahead of its fsync, a commit answers `Ok`
-/// and its batch is the log's as its policy makes it. Under the default
-/// policy and the held log.
+/// the commit answers the failure and commits nothing, its batch dropped
+/// and read by nothing, the `sync` after it included (`Db::commit`); and
+/// before the failure, with the seal held ahead of its fsync, a commit
+/// answers `Ok` and its batch is the log's as its policy makes it. Under
+/// the default policy and the held log. The batch stayed staged once, and
+/// the `sync` after wrote it and promised it.
 #[test]
 fn a_commit_after_a_seal_failed_on_the_segment_works_turn_answers_it() {
     for (tag, opts) in [("default", base()), ("held", held_opts())] {
@@ -2135,11 +2094,20 @@ fn a_commit_after_a_seal_failed_on_the_segment_works_turn_answers_it() {
             read_vec(&h, b"after").is_empty(),
             "{tag}: the batch its commit answered is seen"
         );
-        drop(h);
+        assert!(
+            read_vec(&db, b"after").is_empty(),
+            "{tag}: the batch its commit answered is still staged"
+        );
         db.hold_failed_seal_collect(false);
         db.sync()
             .expect("a sync answers nothing of a seal's failure");
-        held_reads(&db, "after", &format!("{tag}: written by the sync"));
+        assert!(
+            read_vec(&h, b"after").is_empty(),
+            "{tag}: the sync after wrote the batch its commit answered"
+        );
+        drop(h);
+        held_commit(&mut db, "again").expect("a commit after it");
+        db.sync().expect("and its sync");
         copy_live(&db, &d, &crash);
         drop(db);
         std::fs::OpenOptions::new()
@@ -2149,9 +2117,13 @@ fn a_commit_after_a_seal_failed_on_the_segment_works_turn_answers_it() {
             .set_len(0)
             .unwrap();
         let db = Db::open(&crash, opts).unwrap();
-        for k in keys.iter().map(String::as_str).chain(["before", "after"]) {
+        for k in keys.iter().map(String::as_str).chain(["before", "again"]) {
             held_reads(&db, k, &format!("{tag}: after the power cut"));
         }
+        assert!(
+            read_vec(&db, b"after").is_empty(),
+            "{tag}: the batch whose commit answered the failure, after the power cut"
+        );
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
         let _ = std::fs::remove_dir_all(&crash);
@@ -2520,25 +2492,19 @@ fn injected(r: std::io::Result<()>, what: &str) {
     }
 }
 
-/// `a_run_write_that_failed`'s ways to write the owed batch again.
-#[derive(Clone, Copy, Debug)]
-enum Again {
-    /// A commit with nothing new.
-    Nothing,
-    /// A `sync`.
-    Sync,
-    /// The run's next commit, with a batch of its own.
-    Next,
-}
-
-/// A run's commit whose write fails in its sync arm -- the batch counted
-/// and visible, its tail held for the file -- answers the device's error,
-/// and the batch is owed: the call after it, whichever `again` names,
-/// writes it at the offset the file is good to and syncs it before it
-/// answers `Ok`, and a power cut after that Ok -- the run's file cut to
-/// what its fdatasyncs covered -- reads it back once. With `partial`, the
-/// failed write left half of a part on the file first.
-fn a_run_write_that_failed(tag: &str, opts: Options, again: Again, partial: bool) {
+/// A run's commit whose write of the run's file fails commits nothing:
+/// the commit answers the device's error, no handle reads its batch, and
+/// the run's writer has taken part of the batch and cannot give it back,
+/// so the failure is kept -- a commit of nothing, a `sync`, the run's next
+/// commit and a `flush` all answer it, and none of them writes the batch
+/// (`Db::commit`). The store reopened, from a kill's copy and from a power
+/// cut that leaves the run's file as far as its fdatasyncs covered, holds
+/// the run's commits before the failure and nothing of the batch, whatever
+/// the failed write left on the file past the last commit's marker. With
+/// `partial`, the failed write left half of a part on the file first. The
+/// batch was owed once, marked and read from its failed commit, and
+/// written by whichever call came next.
+fn a_run_write_that_failed(tag: &str, opts: Options, partial: bool) {
     let d = dir(&format!("dur-runwrite-{tag}"));
     let crash = dir(&format!("dur-runwrite-{tag}-crash"));
     assert!(matches!(opts.sync, SyncPolicy::Always), "the premise");
@@ -2546,6 +2512,9 @@ fn a_run_write_that_failed(tag: &str, opts: Options, again: Again, partial: bool
     db.append(b"k1", b"v1");
     db.commit().unwrap();
     assert!(open_run(&d), "{tag}: the premise, a run");
+    let h = db.reader().unwrap();
+    let ino = run_ino(&db, &d);
+    let synced = db.run_synced_bytes().expect("a run open");
     if partial {
         db.fail_next_run_write_partial();
     } else {
@@ -2553,28 +2522,26 @@ fn a_run_write_that_failed(tag: &str, opts: Options, again: Again, partial: bool
     }
     db.append(b"k2", b"v2");
     injected(db.commit(), &format!("{tag}: the failed write's commit"));
-    match again {
-        Again::Nothing => db.commit().expect("a commit of nothing writes the batch"),
-        Again::Sync => db.sync().expect("a sync writes the batch"),
-        Again::Next => {
-            db.append(b"k3", b"v3");
-            db.commit().expect("the run's next commit writes both");
-        }
-    }
-    assert_eq!(db.levels(), (0, 0), "{tag}: the run is open");
-    // Paid: the writer asks nothing more of a call with nothing new, so
-    // the commits after it take the path they took before the failure.
-    assert_eq!(
-        db.run_attends(),
-        Some(false),
-        "{tag}: the run's writer still attends after the batch was paid"
+    assert!(
+        read_vec(&h, b"k2").is_empty(),
+        "{tag}: a batch whose commit failed is read by no handle"
     );
-    let ino = run_ino(&db, &d);
-    let synced = db.run_synced_bytes().expect("a run open");
-    power_cut(&db, &d, &crash, ino, synced);
-    let h = db.reader().unwrap();
-    reads(&h, "k2", "v2", &format!("{tag}: live"));
+    kept(db.commit(), &format!("{tag}: a commit of nothing after"));
+    kept(db.sync(), &format!("{tag}: a sync after"));
+    db.append(b"k3", b"v3");
+    kept(db.commit(), &format!("{tag}: the run's next commit"));
+    kept(db.flush(), &format!("{tag}: a flush after"));
+    assert_eq!(
+        db.run_synced_bytes(),
+        Some(synced),
+        "{tag}: nothing of the run was synced after the failure"
+    );
+    for k in [&b"k2"[..], b"k3"] {
+        assert!(read_vec(&h, k).is_empty(), "{tag}: nor read after them");
+    }
+    reads(&h, "k1", "v1", &format!("{tag}: reads go on"));
     drop(h);
+    power_cut(&db, &d, &crash, ino, synced);
     db.crash();
     for (at, what) in [(&crash, "the power cut"), (&d, "the kill")] {
         let db = Db::open(at, opts.clone()).unwrap_or_else(|e| panic!("{tag}: {what} opens: {e}"));
@@ -2584,14 +2551,11 @@ fn a_run_write_that_failed(tag: &str, opts: Options, again: Again, partial: bool
             "v1",
             &format!("{tag}, {what}: before the failure"),
         );
-        reads(
-            &db,
-            "k2",
-            "v2",
-            &format!("{tag}, {what}: the batch written again"),
-        );
-        if matches!(again, Again::Next) {
-            reads(&db, "k3", "v3", &format!("{tag}, {what}: the commit after"));
+        for k in [&b"k2"[..], b"k3"] {
+            assert!(
+                read_vec(&db, k).is_empty(),
+                "{tag}, {what}: a batch whose commit failed"
+            );
         }
         drop(db);
     }
@@ -2600,71 +2564,69 @@ fn a_run_write_that_failed(tag: &str, opts: Options, again: Again, partial: bool
 }
 
 #[test]
-fn a_run_write_that_failed_is_written_again_by_a_commit_of_nothing() {
+fn a_run_write_that_failed_is_kept_and_its_batch_committed_by_nothing() {
     for (tag, o) in run_arms() {
-        a_run_write_that_failed(&format!("nothing-{tag}"), o, Again::Nothing, false);
-    }
-}
-
-#[test]
-fn a_run_write_that_failed_is_written_again_by_a_sync() {
-    for (tag, o) in run_arms() {
-        a_run_write_that_failed(&format!("sync-{tag}"), o, Again::Sync, false);
-    }
-}
-
-#[test]
-fn a_run_write_that_failed_is_written_again_by_the_runs_next_commit() {
-    for (tag, o) in run_arms() {
-        a_run_write_that_failed(&format!("next-{tag}"), o, Again::Next, false);
+        a_run_write_that_failed(&format!("whole-{tag}"), o, false);
     }
 }
 
 /// A write that lands part of a batch and then fails leaves bytes on the
-/// file the writer does not count; the write after it lands at the offset
-/// the file is good to, over them, and not where the failed write left
-/// the file's cursor.
+/// file past the last commit's marker, which count for nothing at the
+/// open.
 #[test]
-fn a_run_write_that_failed_part_way_loses_no_commit_acknowledged_after_it() {
+fn a_run_write_that_failed_part_way_leaves_nothing_of_its_batch() {
     for (tag, o) in run_arms() {
-        a_run_write_that_failed(&format!("partial-{tag}"), o.clone(), Again::Next, true);
-        a_run_write_that_failed(&format!("partial-sync-{tag}"), o, Again::Sync, true);
+        a_run_write_that_failed(&format!("partial-{tag}"), o, true);
     }
 }
 
 /// The run's first write, its file's head with the first batch, fails:
-/// the batch is owed as any other, and the run goes on.
+/// kept as any write of the run's file is, and the store reopens with
+/// nothing of the run, whose file holds no commit.
 #[test]
-fn a_runs_first_write_that_failed_is_written_again() {
+fn a_runs_first_write_that_failed_is_kept() {
     for (tag, o) in run_arms() {
         let d = dir(&format!("dur-runwrite-first-{tag}"));
         let mut db = Db::create(&d, o.clone()).unwrap();
+        let h = db.reader().unwrap();
         db.fail_next_run_write();
         db.append(b"k1", b"v1");
         injected(db.commit(), &format!("{tag}: the run's first commit"));
+        assert!(read_vec(&h, b"k1").is_empty(), "{tag}: read by no handle");
         db.append(b"k2", b"v2");
-        db.commit()
-            .unwrap_or_else(|e| panic!("{tag}: the commit after: {e}"));
+        kept(db.commit(), &format!("{tag}: the commit after"));
+        kept(db.sync(), &format!("{tag}: a sync after"));
+        drop(h);
         db.crash();
-        let db = Db::open(&d, o).unwrap();
-        reads(&db, "k1", "v1", &format!("{tag}: the first batch"));
-        reads(&db, "k2", "v2", &format!("{tag}: the commit after"));
+        let mut db = Db::open(&d, o).unwrap();
+        for k in [&b"k1"[..], b"k2"] {
+            assert!(
+                read_vec(&db, k).is_empty(),
+                "{tag}: a batch whose commit failed, reopened"
+            );
+        }
+        db.append(b"k1", b"v1");
+        db.commit().expect("a reopened store commits again");
+        reads(&db, "k1", "v1", &format!("{tag}: reopened"));
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
 
 /// A commit whose batch carries the run's file across a write piece, and
-/// whose piece write fails: the commit answers the device's error, the
-/// piece is held, and the next commit -- a key of its own, no order
-/// broken -- writes it and its own batch, and a power cut after that Ok
-/// reads both back.
+/// whose piece write fails: the commit answers the device's error and
+/// commits nothing, the failure kept (`a_run_write_that_failed`), and the
+/// store reopened holds the run's commit before it and nothing of the
+/// batch, whose pieces on the file end in no marker.
 fn a_failed_run_piece_write(tag: &str, opts: Options) {
     let d = dir(&format!("dur-runpiece-{tag}"));
     let crash = dir(&format!("dur-runpiece-{tag}-crash"));
     let mut db = Db::create(&d, opts.clone()).unwrap();
     db.append(b"a0000000", b"v");
     db.commit().unwrap();
+    let h = db.reader().unwrap();
+    let ino = run_ino(&db, &d);
+    let synced = db.run_synced_bytes().expect("a run open");
     db.fail_next_run_write();
     let val = vec![b'x'; 100];
     // About 3.4 MB of records: the batch crosses the 1 MiB write piece, so
@@ -2673,22 +2635,36 @@ fn a_failed_run_piece_write(tag: &str, opts: Options) {
         db.append(format!("a{i:07}").as_bytes(), &val);
     }
     injected(db.commit(), &format!("{tag}: the piece's failed write"));
+    assert!(
+        read_vec(&h, b"a0000001").is_empty() && read_vec(&h, b"a0029999").is_empty(),
+        "{tag}: a batch whose commit failed is read by no handle"
+    );
     db.append(b"b0000001", b"v");
-    db.commit()
-        .unwrap_or_else(|e| panic!("{tag}: the commit after the failed piece: {e}"));
-    assert_eq!(db.levels(), (0, 0), "{tag}: the run is open");
-    let ino = run_ino(&db, &d);
-    let synced = db.run_synced_bytes().expect("a run open");
+    kept(
+        db.commit(),
+        &format!("{tag}: the commit after the failed piece"),
+    );
+    kept(db.flush(), &format!("{tag}: a flush after"));
+    reads(&h, "a0000000", "v", &format!("{tag}: reads go on"));
+    drop(h);
     power_cut(&db, &d, &crash, ino, synced);
     db.crash();
-    let db = Db::open(&crash, opts).unwrap_or_else(|e| panic!("{tag}: the cut opens: {e}"));
-    let what = format!("{tag}: the batch taken again and the commit after it");
-    reads(&db, "a0000000", "v", &what);
-    let x = String::from_utf8(val).unwrap();
-    reads(&db, "a0000001", &x, &what);
-    reads(&db, "a0029999", &x, &what);
-    reads(&db, "b0000001", "v", &what);
-    drop(db);
+    for (at, what) in [(&crash, "the power cut"), (&d, "the kill")] {
+        let db = Db::open(at, opts.clone()).unwrap_or_else(|e| panic!("{tag}: {what} opens: {e}"));
+        reads(
+            &db,
+            "a0000000",
+            "v",
+            &format!("{tag}, {what}: before the failure"),
+        );
+        for k in [&b"a0000001"[..], b"a0029999", b"b0000001"] {
+            assert!(
+                read_vec(&db, k).is_empty(),
+                "{tag}, {what}: a batch whose commit failed"
+            );
+        }
+        drop(db);
+    }
     let _ = std::fs::remove_dir_all(&d);
     let _ = std::fs::remove_dir_all(&crash);
 }
@@ -2744,38 +2720,9 @@ fn a_short_run_write_is_written_whole_at_the_offset_it_reached() {
 }
 
 #[test]
-fn a_failed_run_piece_write_is_held_and_written_by_the_next_commit() {
+fn a_failed_run_piece_write_is_kept_and_its_batch_committed_by_nothing() {
     for (tag, o) in run_arms() {
         a_failed_run_piece_write(tag, o);
-    }
-}
-
-/// A run with a failed write, closed by a flush: the close computes its
-/// offsets from what the writer counts, and the flush answers `Ok` only
-/// over a segment that holds every batch, under every close the arms keep.
-#[test]
-fn a_run_write_that_failed_part_way_is_flushed_whole() {
-    for (tag, o) in run_arms() {
-        let d = dir(&format!("dur-runflush-{tag}"));
-        let mut db = Db::create(&d, o.clone()).unwrap();
-        db.append(b"k1", b"v1");
-        db.commit().unwrap();
-        db.fail_next_run_write_partial();
-        db.append(b"k2", b"v2");
-        injected(db.commit(), &format!("{tag}: the failed write's commit"));
-        db.append(b"k3", b"v3");
-        db.commit()
-            .unwrap_or_else(|e| panic!("{tag}: the commit after: {e}"));
-        db.flush()
-            .unwrap_or_else(|e| panic!("{tag}: the flush: {e}"));
-        assert!(!open_run(&d) || db.levels() != (0, 0), "{tag}: flushed");
-        db.crash();
-        let db = Db::open(&d, o).unwrap_or_else(|e| panic!("{tag}: opens: {e}"));
-        for (k, v) in [("k1", "v1"), ("k2", "v2"), ("k3", "v3")] {
-            reads(&db, k, v, &format!("{tag}: flushed"));
-        }
-        drop(db);
-        let _ = std::fs::remove_dir_all(&d);
     }
 }
 
@@ -2890,57 +2837,58 @@ fn a_run_whose_fdatasync_failed_is_not_closed_into_a_named_segment() {
 }
 
 /// Under a cipher the run's file is a memory file and its commits go to
-/// the log as well (`Db::log_run`); a failed write of the run's file is
-/// owed as in the clear, and the call that writes it again writes the
-/// batch to the log too, so a power cut -- the memory file gone, the log
-/// cut to what a sync covered -- reads it back.
+/// the log as well (`Db::log_run`); a failed write of the run's file fails
+/// the commit before its batch is logged, and is kept as in the clear: no
+/// handle reads the batch, no call after it writes it to the file or the
+/// log, and a power cut -- the memory file gone, the log cut to what a
+/// sync covered -- reads the run's commits before it and none of the
+/// batch.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_run_write_that_failed_under_a_cipher_is_written_again() {
-    for (tag, again) in [
-        ("nothing", Again::Nothing),
-        ("sync", Again::Sync),
-        ("next", Again::Next),
-    ] {
-        let tag = format!("cipher-{tag}");
-        let d = dir(&format!("dur-runwrite-{tag}"));
-        let crash = dir(&format!("dur-runwrite-{tag}-crash"));
-        let opts = under_cipher();
-        let mut db = Db::create(&d, opts.clone()).unwrap();
-        db.append(b"k1", b"v1");
-        db.commit().unwrap();
-        assert_eq!(db.direct_runs(), (1, 1), "{tag}: the premise, a logged run");
-        db.fail_next_run_write();
-        db.append(b"k2", b"v2");
-        injected(db.commit(), &format!("{tag}: the failed write's commit"));
-        match again {
-            Again::Nothing => db.commit().expect("a commit of nothing"),
-            Again::Sync => db.sync().expect("a sync"),
-            Again::Next => {
-                db.append(b"k3", b"v3");
-                db.commit().expect("the run's next commit");
-            }
-        }
-        let (log, synced, _) = db.wal_durable();
-        copy_live(&db, &d, &crash);
-        db.crash();
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(crash.join(log.file_name().unwrap()))
-            .unwrap()
-            .set_len(synced)
-            .unwrap();
-        let db =
-            Db::open(&crash, opts.clone()).unwrap_or_else(|e| panic!("{tag}: the cut opens: {e}"));
-        reads(&db, "k1", "v1", &format!("{tag}: before the failure"));
-        reads(&db, "k2", "v2", &format!("{tag}: the batch written again"));
-        if matches!(again, Again::Next) {
-            reads(&db, "k3", "v3", &format!("{tag}: the commit after"));
-        }
-        drop(db);
-        let _ = std::fs::remove_dir_all(&d);
-        let _ = std::fs::remove_dir_all(&crash);
+fn a_run_write_that_failed_under_a_cipher_is_kept_and_never_logged() {
+    let tag = "cipher";
+    let d = dir(&format!("dur-runwrite-{tag}"));
+    let crash = dir(&format!("dur-runwrite-{tag}-crash"));
+    let opts = under_cipher();
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.append(b"k1", b"v1");
+    db.commit().unwrap();
+    assert_eq!(db.direct_runs(), (1, 1), "{tag}: the premise, a logged run");
+    let h = db.reader().unwrap();
+    db.fail_next_run_write();
+    db.append(b"k2", b"v2");
+    injected(db.commit(), &format!("{tag}: the failed write's commit"));
+    assert!(read_vec(&h, b"k2").is_empty(), "{tag}: read by no handle");
+    kept(db.commit(), &format!("{tag}: a commit of nothing after"));
+    kept(db.sync(), &format!("{tag}: a sync after"));
+    db.append(b"k3", b"v3");
+    kept(db.commit(), &format!("{tag}: the run's next commit"));
+    assert_eq!(
+        db.direct_runs(),
+        (1, 1),
+        "{tag}: the batch whose commit failed was never logged"
+    );
+    drop(h);
+    let (log, synced, _) = db.wal_durable();
+    copy_live(&db, &d, &crash);
+    db.crash();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(crash.join(log.file_name().unwrap()))
+        .unwrap()
+        .set_len(synced)
+        .unwrap();
+    let db = Db::open(&crash, opts.clone()).unwrap_or_else(|e| panic!("{tag}: the cut opens: {e}"));
+    reads(&db, "k1", "v1", &format!("{tag}: before the failure"));
+    for k in [&b"k2"[..], b"k3"] {
+        assert!(
+            read_vec(&db, k).is_empty(),
+            "{tag}: a batch whose commit failed"
+        );
     }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&crash);
 }
 
 /// Under a cipher a failed fdatasync of the run's memory file is kept as
@@ -3338,21 +3286,24 @@ enum Fails {
     /// A whole piece of a batch, written by the commit before its sync:
     /// the writer holds every byte from there for the next sync.
     Piece,
-    /// The tail a sync writes (`Always` only): owed, the writer not held.
-    Tail,
 }
 
-/// The run's file after the batch whose write failed is owed or held:
-/// a key below the run's greatest closes the run, and the close writes
-/// the batch into its segment with the rest. Once the segment has landed
-/// (`settle`), a power cut -- the log cut to what its fdatasyncs covered
-/// -- and a kill each read every key back, the batch whose write failed
-/// among them, whether a commit had answered its failure (`Always`) or
-/// none had (`EveryN`).
+/// The run's file after a batch whose write failed at a commit the
+/// buffered policy does not sync, which answered `Ok` with the failure
+/// held for the call that syncs: a key below the run's greatest closes the
+/// run, and the close writes the batch into its segment with the rest.
+/// Once the segment has landed (`settle`), a power cut -- the log cut to
+/// what its fdatasyncs covered -- and a kill each read every key back, the
+/// batch whose write failed among them. Under a policy that syncs the
+/// commit, the write's failure is the commit's, which commits nothing and
+/// is kept (`a_run_write_that_failed`), and no run closes over it.
 fn a_run_closed_over_a_failed_write(tag: &str, opts: Options, fails: Fails) {
     let d = dir(&format!("dur-runclose-{tag}"));
     let crash = dir(&format!("dur-runclose-{tag}-crash"));
-    let always = matches!(opts.sync, SyncPolicy::Always);
+    assert!(
+        !matches!(opts.sync, SyncPolicy::Always),
+        "{tag}: the premise, a commit the policy does not sync"
+    );
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let val = vec![b'x'; 100];
     let x = String::from_utf8(val.clone()).unwrap();
@@ -3365,44 +3316,14 @@ fn a_run_closed_over_a_failed_write(tag: &str, opts: Options, fails: Fails) {
     }
     db.fail_next_run_write();
     // About 3.4 MB of records, past the 1 MiB write piece in every arm, so
-    // the failed write is the commit's own and not the close's; the tail's
-    // batch is one record, which only its sync writes.
-    let last = if matches!(fails, Fails::Tail) {
-        first
-    } else {
-        first + 29_999
-    };
+    // the failed write is the commit's own and not the close's.
+    let last = first + 29_999;
     for i in first..=last {
         db.append(format!("a{i:07}").as_bytes(), &val);
     }
-    let r = db.commit();
-    if always {
-        injected(r, &format!("{tag}: the failed write's commit"));
-    } else {
-        r.unwrap_or_else(|e| panic!("{tag}: a commit the policy does not sync: {e}"));
-    }
+    db.commit()
+        .unwrap_or_else(|e| panic!("{tag}: a commit the policy does not sync: {e}"));
     assert!(db.run_synced_bytes().is_some(), "{tag}: the premise, a run");
-    if always && matches!(fails, Fails::Head) {
-        // The run's next commit writes the head and the stream behind it
-        // and syncs them, and the stream's blocks the file then holds are
-        // given up to it: read back through the
-        // file, at the offset the stream landed at.
-        db.append(b"b0000000", b"v");
-        db.commit()
-            .unwrap_or_else(|e| panic!("{tag}: the commit after the failed head: {e}"));
-        reads(
-            &db,
-            "a0000000",
-            &x,
-            &format!("{tag}: live, through the file"),
-        );
-        reads(
-            &db,
-            "a0029999",
-            &x,
-            &format!("{tag}: live, through the file"),
-        );
-    }
     // Below the run's greatest key: the run closes.
     db.put(b"0000", b"below");
     db.commit()
@@ -3454,129 +3375,20 @@ fn a_run_closed_over_a_failed_write_writes_the_batch_into_its_segment() {
         arms.push(("cipher", under_cipher()));
     }
     for (tag, o) in arms {
-        for (p, sync) in [
-            ("always", SyncPolicy::Always),
-            ("buf", SyncPolicy::EveryN(u32::MAX)),
-        ] {
-            let fails: &[Fails] = if p == "always" {
-                &[Fails::Head, Fails::Piece, Fails::Tail]
-            } else {
-                &[Fails::Head, Fails::Piece]
+        for f in [Fails::Head, Fails::Piece] {
+            let opts = Options {
+                sync: SyncPolicy::EveryN(u32::MAX),
+                ..o.clone()
             };
-            for &f in fails {
-                let opts = Options { sync, ..o.clone() };
-                a_run_closed_over_a_failed_write(&format!("{p}-{f:?}-{tag}"), opts, f);
-            }
+            a_run_closed_over_a_failed_write(&format!("buf-{f:?}-{tag}"), opts, f);
         }
     }
 }
 
-/// Under a cipher a run's batch whose piece write failed at a commit the
-/// buffered policy does not sync, and whose log write failed in the same
-/// commit, is owed twice: the run's file holds the failure for the next
-/// sync, and the log has the frames put back. The commit of nothing that
-/// answers `Ok` has written and synced both, so a crash after it -- which
-/// takes every memory file the store had -- reads the batch back from
-/// the log.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_cipher_runs_batch_owed_to_its_file_and_its_log_is_logged_again() {
-    let d = dir("dur-runlog-cipher-both");
-    let opts = Options {
-        sync: SyncPolicy::EveryN(u32::MAX),
-        ..under_cipher()
-    };
-    let mut db = Db::create(&d, opts.clone()).unwrap();
-    db.append(b"a0000000", b"v");
-    db.commit().unwrap();
-    db.sync().unwrap();
-    assert_eq!(db.direct_runs(), (1, 1), "the premise, a logged run");
-    db.fail_next_run_write();
-    db.fail_next_wal_write(0);
-    let val = vec![b'x'; 100];
-    for i in 1..30_000u32 {
-        db.append(format!("a{i:07}").as_bytes(), &val);
-    }
-    assert!(
-        db.commit().is_err(),
-        "the log's failed write is the commit's answer"
-    );
-    injected(db.commit(), "the run's held failure, answered by the sync");
-    db.commit()
-        .expect("a commit of nothing writes the run's batch and logs it");
-    let crash = dir("dur-runlog-cipher-both-crash");
-    let (log, synced, _) = db.wal_durable();
-    copy_live(&db, &d, &crash);
-    db.crash();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(crash.join(log.file_name().unwrap()))
-        .unwrap()
-        .set_len(synced)
-        .unwrap();
-    let db = Db::open(&crash, opts).unwrap_or_else(|e| panic!("the crash opens: {e}"));
-    let x = String::from_utf8(val).unwrap();
-    reads(&db, "a0000000", "v", "before the failure");
-    reads(&db, "a0000001", &x, "the batch both failed");
-    reads(&db, "a0029999", &x, "the batch both failed");
-    drop(db);
-    let _ = std::fs::remove_dir_all(&d);
-    let _ = std::fs::remove_dir_all(&crash);
-}
-
-/// Under a cipher a run's batch whose log write failed, and whose run
-/// write did not, is logged by the commit of nothing after it even where
-/// the run's writer has something to attend to that owes nothing -- here
-/// a test's armed failure of its next fdatasync: the writer's one byte of
-/// attention sends the call to the cold path, which still closes the
-/// frames the log put back, and a crash after its `Ok` reads the batch.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_cipher_runs_unlogged_batch_is_logged_by_a_commit_of_nothing_beside_an_armed_writer() {
-    let d = dir("dur-runlog-cipher-armed");
-    let opts = Options {
-        sync: SyncPolicy::EveryN(u32::MAX),
-        ..under_cipher()
-    };
-    let mut db = Db::create(&d, opts.clone()).unwrap();
-    db.append(b"a0000000", b"v");
-    db.commit().unwrap();
-    db.sync().unwrap();
-    assert_eq!(db.direct_runs(), (1, 1), "the premise, a logged run");
-    db.fail_next_wal_write(0);
-    db.append(b"a0000001", b"w");
-    assert!(
-        db.commit().is_err(),
-        "the log's failed write is the commit's answer"
-    );
-    db.fail_next_run_sync();
-    assert_eq!(
-        db.run_attends(),
-        Some(true),
-        "the premise: the writer attends"
-    );
-    db.commit()
-        .expect("a commit of nothing logs the batch the log put back");
-    let crash = dir("dur-runlog-cipher-armed-crash");
-    let (log, synced, _) = db.wal_durable();
-    copy_live(&db, &d, &crash);
-    db.crash();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(crash.join(log.file_name().unwrap()))
-        .unwrap()
-        .set_len(synced)
-        .unwrap();
-    let db = Db::open(&crash, opts).unwrap_or_else(|e| panic!("the crash opens: {e}"));
-    reads(&db, "a0000000", "v", "before the failure");
-    reads(&db, "a0000001", "w", "the batch the log put back");
-    drop(db);
-    let _ = std::fs::remove_dir_all(&d);
-    let _ = std::fs::remove_dir_all(&crash);
-}
-
 /// A run's batch written again by a call with nothing new pays the
 /// policy's count: the commits after it count from it, as from any sync.
+/// The batch is one a commit the policy did not sync answered `Ok` for,
+/// its write's failure held and answered by the `sync` after it.
 #[test]
 fn a_run_written_again_restarts_the_policys_count() {
     let d = dir("dur-run-again-count");
@@ -3587,12 +3399,15 @@ fn a_run_written_again_restarts_the_policys_count() {
     let mut db = Db::create(&d, opts).unwrap();
     db.append(b"a0000000", b"v");
     db.commit().unwrap();
+    db.sync().unwrap();
     db.fail_next_run_write();
     let val = vec![b'x'; 100];
     for i in 1..30_000u32 {
         db.append(format!("a{i:07}").as_bytes(), &val);
     }
-    injected(db.commit(), "the policy's sync answers the held failure");
+    db.commit()
+        .expect("a commit the policy does not sync holds its write's failure");
+    injected(db.sync(), "the sync answers the held failure");
     db.commit().expect("a commit of nothing writes the batch");
     let synced = db.run_synced_bytes();
     db.append(b"b0000000", b"v");
@@ -5513,8 +5328,8 @@ fn a_failed_log_write_in_a_recycled_log_loses_no_commit_acknowledged_after_it() 
         recycle_wal: true,
         ..base()
     };
-    a_failed_write_is_written_again("recycled", opts.clone(), 5, false);
-    a_failed_write_is_written_again("recycled-reopened", opts, 5, true);
+    a_failed_write_drops_its_batch("recycled", opts.clone(), 5, false);
+    a_failed_write_drops_its_batch("recycled-reopened", opts, 5, true);
 }
 
 /// The log-errors section's rotation after a failed write, with the power
@@ -5561,11 +5376,9 @@ fn a_store_whose_log_rotated_after_a_failed_write_survives_a_power_cut() {
         let db =
             Db::open(&crash, opts).unwrap_or_else(|e| panic!("{tag}: the power cut opens: {e}"));
         reads(&db, "a0000000", "v", tag);
-        reads(
-            &db,
-            "a0000001",
-            "v",
-            &format!("{tag}: the batch written again"),
+        assert!(
+            read_vec(&db, b"a0000001").is_empty(),
+            "{tag}: the batch whose commit failed"
         );
         for k in &acked {
             reads(&db, k, &val, &format!("{tag}: acknowledged under Always"));
@@ -6148,47 +5961,6 @@ fn a_sync_with_only_the_run_owing_syncs_nothing_of_the_log() {
     );
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
-}
-
-/// A due commit whose write of the run fails spends nothing of the
-/// policy's count: under `EveryN(3)` the third commit's sync fails at the
-/// write, and the fourth, which takes the third's batch with its own, is
-/// the policy's sync -- a power cut after it keeps all four commits,
-/// where a count started over would leave the first, second and fourth
-/// unsynced past the policy's bound.
-#[test]
-fn a_run_commit_after_a_failed_due_write_is_due() {
-    let d = dir("dur-srdue-after-fail");
-    let crash = dir("dur-srdue-after-fail-crash");
-    let opts = sr_opts(SyncPolicy::EveryN(3), base());
-    let mut db = Db::create(&d, opts.clone()).unwrap();
-    sr_commits(&mut db, 0, 200, 100);
-    let ino = run_ino(&db, &d);
-    db.fail_next_run_write();
-    for k in 200..300 {
-        db.append(&sr_key(k), &sr_val(k));
-    }
-    injected(db.commit(), "the due commit's write");
-    let synced = db.run_synced_bytes().expect("the run is open");
-    for k in 300..400 {
-        db.append(&sr_key(k), &sr_val(k));
-    }
-    db.commit()
-        .expect("the commit after the failure writes both batches");
-    let now = db.run_synced_bytes().expect("the run is open");
-    assert!(
-        now > synced,
-        "the commit after a failed due write was not the policy's sync: synced {synced} -> {now}"
-    );
-    power_cut(&db, &d, &crash, ino, now);
-    drop(db);
-    let opened = Db::open(&crash, opts).unwrap();
-    if let Some(f) = sr_missing(&opened, 400, "a power cut after the due commit") {
-        panic!("{f}");
-    }
-    drop(opened);
-    let _ = std::fs::remove_dir_all(&d);
-    let _ = std::fs::remove_dir_all(&crash);
 }
 
 /// A run closed under `EveryN(u32::MAX)` -- by a key below its greatest,
@@ -8319,8 +8091,10 @@ fn a_seal_of_a_run_whose_close_cannot_be_made_leaves_the_run_open() {
 /// backpressure, the queue alive -- and the segment work's own error
 /// waiting for the writer, as a merge's failure leaves it: a write that
 /// ends an ordered run waits for room as any close does, and is taken.
-/// The error is the next commit's answer, once, and the store goes on;
-/// nothing is kept as lost.
+/// The error is the next commit's answer, once, and that commit commits
+/// nothing, the write that ended the run dropped with its batch
+/// (`Db::commit`); staged again, it commits, and the store goes on.
+/// Nothing is kept as lost.
 #[test]
 fn a_write_that_ends_a_run_beside_a_segment_work_error_waits_for_room_and_is_taken() {
     let d = dir("dur-ss-roomerr");
@@ -8354,10 +8128,15 @@ fn a_write_that_ends_a_run_beside_a_segment_work_error_waits_for_room_and_is_tak
     db.put_segment_work_err(cause);
     // Let go once the writer, waiting for room, has met the error.
     let release = db.release_seal_landing_once_taken();
-    ss_put(&mut db, &mut model, &ss_key(7), "low");
+    db.append(&ss_key(7), b"low");
     release.join().unwrap();
     assert!(!db.seals_wedged(), "no seal failed");
     assert!(db.run_synced_bytes().is_none(), "the run closed");
+    assert_eq!(
+        read_vec(&db, &ss_key(7)),
+        vec![b"low".to_vec()],
+        "the write that ended the run was taken"
+    );
     match db.commit() {
         Ok(()) => panic!("the commit after the error answered Ok"),
         Err(e) => assert!(
@@ -8365,8 +8144,14 @@ fn a_write_that_ends_a_run_beside_a_segment_work_error_waits_for_room_and_is_tak
             "the next commit answers the segment work's error: {e}"
         ),
     }
-    db.commit()
-        .expect("the commit after that writes the batch and answers Ok");
+    assert!(
+        read_vec(&db, &ss_key(7)).is_empty(),
+        "the commit that answered the error committed nothing and staged nothing"
+    );
+    db.commit().expect("the commit after that answers Ok");
+    assert!(read_vec(&db, &ss_key(7)).is_empty(), "and carried nothing");
+    ss_put(&mut db, &mut model, &ss_key(7), "low");
+    db.commit().expect("the write staged again commits");
     ss_put(&mut db, &mut model, &ss_key(8), "after");
     db.commit().expect("and the commits after it");
     db.sync().expect("a sync after it");
@@ -8496,8 +8281,10 @@ fn a_write_after_a_hand_off_over_a_stopped_queue_without_room_is_answered_until_
 /// segment one more that never lands. Inline the wait for room is the
 /// queue's own join, which answers the stopped queue every time it is
 /// asked, so the close goes on where there is room. The next commit
-/// answers the failure once and the commits after it are durable in the
-/// log; a `sync` answers nothing of it, a `flush` answers it every time.
+/// answers the failure once and commits nothing, the write that ended the
+/// run dropped with it (`Db::commit`); staged again, it commits, and the
+/// commits after it are durable in the log; a `sync` answers nothing of
+/// it, a `flush` answers it every time.
 #[test]
 fn a_write_that_ends_a_run_over_a_stopped_queue_with_room_is_taken() {
     for background in [false, true] {
@@ -8559,13 +8346,21 @@ fn a_write_that_ends_a_run_over_a_stopped_queue_with_room_is_taken() {
         db.commit()
             .unwrap_or_else(|e| panic!("{tag}: the commit of the run's batch: {e}"));
         assert!(db.run_synced_bytes().is_some(), "{tag}: a run is open");
-        ss_put(&mut db, &mut model, &ss_key(7), "low");
+        db.append(&ss_key(7), b"low");
         assert!(db.run_synced_bytes().is_none(), "{tag}: the run closed");
         if !background {
             ss_wedged(db.commit(), cause, &format!("{tag}: the next commit"));
+            assert_eq!(
+                read_vec(&db, &ss_key(7)),
+                vec![b"h".to_vec()],
+                "{tag}: the commit that answered the failure committed nothing, and \
+                 the key reads as its last commit left it"
+            );
+            db.append(&ss_key(7), b"low");
         }
         db.commit()
             .unwrap_or_else(|e| panic!("{tag}: the commit after that answers Ok: {e}"));
+        model.entry(ss_key(7)).or_default().push(b"low".to_vec());
         ss_put(&mut db, &mut model, &ss_key(8), "after");
         db.commit().unwrap();
         db.sync()
@@ -8820,12 +8615,16 @@ fn a_presync_that_fails_before_its_seals_publish_stops_every_manifest_inline() {
 /// With the segment work inline (`Options::publish_in_background` off) the
 /// writer lands its seals itself, and every call that would land one
 /// answers a stopped queue: the settle that meets the failure answers it
-/// in the seal's own words, and from then every `Db::seal`, every commit
-/// that crosses the seal threshold -- its batch in the log first, as its
-/// policy makes it -- every settle and every flush answers it in words
-/// that say a seal failed and why, while a commit under the threshold and
-/// a `sync` answer `Ok`. A reopen reads every acknowledged commit and the
-/// batches the threshold's commits answered with the failure.
+/// in the seal's own words, and from then every `Db::seal`, every settle
+/// and every flush answers it in words that say a seal failed and why,
+/// while a commit under the threshold and a `sync` answer `Ok`. The
+/// commit that crosses the seal threshold has committed its batch when it
+/// finds its seal refused, and answers `Ok`; every commit after it, the
+/// table at its threshold with no seal to take it, answers the failure
+/// and commits nothing, with nothing of its batch in the log
+/// (`Db::commit`). A reopen reads every commit that answered `Ok` and
+/// none that answered the failure: a commit at the threshold once wrote
+/// its batch to the log and then answered the failure.
 #[test]
 fn a_stopped_queue_is_answered_by_every_seal_inline() {
     let d = dir("dur-ss-inline-answers");
@@ -8862,18 +8661,29 @@ fn a_stopped_queue_is_answered_by_every_seal_inline() {
     );
     batch(&mut db, &mut model, 1000, 10).unwrap();
     ss_wedged(db.seal(), cause, "a seal after the failure");
-    // A batch past the threshold: its commit writes it to the log and then
-    // answers the seal it cannot land.
-    ss_wedged(
-        batch(&mut db, &mut model, 2000, 3000),
-        cause,
-        "a commit that crosses the seal threshold",
-    );
-    ss_wedged(
-        batch(&mut db, &mut model, 6000, 10),
-        cause,
-        "the commit after that, still past the threshold",
-    );
+    // A batch past the threshold: committed, and then its seal refused.
+    batch(&mut db, &mut model, 2000, 3000)
+        .unwrap_or_else(|e| panic!("the commit that crosses the seal threshold is committed: {e}"));
+    // Every commit after it is refused before its batch reaches the log,
+    // and its batch is dropped: none of them is in the model.
+    for (from, what) in [
+        (6000, "the commit after that, at the threshold"),
+        (7000, "and the one after it"),
+        (8000, "and the one after that"),
+    ] {
+        let mut refused = model.clone();
+        let (_, _, log) = db.wal_durable();
+        ss_wedged(batch(&mut db, &mut refused, from, 10), cause, what);
+        assert_eq!(
+            db.wal_durable().2,
+            log,
+            "{what}: refused with nothing of its batch in the log"
+        );
+        assert!(
+            read_vec(&db, &ss_key(from)).is_empty(),
+            "{what}: nor staged"
+        );
+    }
     ss_sync_answers_nothing(db.sync(), "a sync after the failure");
     ss_wedged(db.settle(), cause, "a settle after the failure");
     ss_wedged(db.flush(), cause, "a flush after the failure");
@@ -13884,12 +13694,15 @@ fn dl_until_due_within(db: &mut Db, next: &mut u32, max: u32) -> u32 {
 }
 
 /// A due commit whose log sync could not open a loose file -- an error of
-/// the open, not of a sync, so nothing keeps it -- answers it and syncs
-/// nothing of the run, and the run's next due commit syncs the log first
-/// again: the note is cleared only once the log is synced, and a power cut
-/// after that commit keeps every commit before it.
+/// the open, not of a sync -- answers it, syncs nothing of the run, and
+/// commits nothing: its batch is in the run's file, so the failure is
+/// kept as a failed write of the file is (`Db::commit`), no handle reads
+/// the batch, every commit and `sync` after it answers the kept failure,
+/// and the store reopened from a kill's copy holds every commit before
+/// it. The batch was marked and read from the commit that failed, and the
+/// run's next due commit carried it to the device.
 #[test]
-fn a_runs_due_commit_whose_log_sync_could_not_open_a_loose_file_syncs_it_at_the_next() {
+fn a_runs_due_commit_whose_log_sync_could_not_open_a_loose_file_commits_nothing() {
     let d = dir("dur-duelog-unopened");
     let crash = dir("dur-duelog-unopened-crash");
     let shape = |sync| Options {
@@ -13977,23 +13790,28 @@ fn a_runs_due_commit_whose_log_sync_could_not_open_a_loose_file_syncs_it_at_the_
                 .count()
         };
         assert_eq!(synced_loose(&db), 0, "the premise, the loose file unsynced");
-        // The policy's count did not start over: the next commit is due.
-        sr_commits_answer(&mut db, 30, 40).unwrap();
-        next = 40;
-        assert_ne!(db.run_synced_bytes(), Some(0), "the next commit was due");
-        assert_eq!(
-            synced_loose(&db),
-            1,
-            "the next due commit synced the loose file before the run"
+        let h = db.reader().unwrap();
+        assert!(
+            (20..30).all(|k| read_vec(&h, &sr_key(k)).is_empty()),
+            "a handle reads the batch of the due commit that failed"
         );
-        dl_power_cut(&db, &d, &crash, &[]);
+        assert!(
+            sr_missing(&h, 20, "the run's commits before it").is_none(),
+            "reads go on"
+        );
+        drop(h);
+        kept(sr_commits_answer(&mut db, 30, 40), "the run's next commit");
+        kept(db.sync(), "a sync after");
+        assert_eq!(db.run_synced_bytes(), Some(0), "nothing of the run synced");
+        copy_live(&db, &d, &crash);
     }));
     db.hold_seal_durable(false);
     if let Err(p) = caught {
         std::panic::resume_unwind(p);
     }
+    let _ = next;
     drop(db);
-    let opened = Db::open(&crash, opts).unwrap_or_else(|e| panic!("the cut opens: {e}"));
+    let opened = Db::open(&crash, opts).unwrap_or_else(|e| panic!("the copy opens: {e}"));
     let log_missing = logged
         .iter()
         .filter(|k| read_vec(&opened, k).is_empty())
@@ -14001,10 +13819,14 @@ fn a_runs_due_commit_whose_log_sync_could_not_open_a_loose_file_syncs_it_at_the_
     assert_eq!(
         log_missing,
         0,
-        "the run's next due commit lost {log_missing} of the {} keys the loose file held",
+        "a kill after the failure lost {log_missing} of the {} keys the loose file held",
         logged.len()
     );
-    assert!(sr_missing(&opened, next, "the run's keys").is_none());
+    assert!(sr_missing(&opened, 20, "the run's commits before the failure").is_none());
+    assert!(
+        (20..40).all(|k| read_vec(&opened, &sr_key(k)).is_empty()),
+        "the batches whose commits answered the failure"
+    );
     drop(opened);
     let _ = std::fs::remove_dir_all(&d);
     let _ = std::fs::remove_dir_all(&crash);
@@ -17962,4 +17784,921 @@ fn a_spare_from_another_life_names_nothing_in_the_log_it_becomes() {
     for p in [&liar_dir, &d, &crash] {
         let _ = std::fs::remove_dir_all(p);
     }
+}
+
+// ---------------------------------------------------------------------
+// The commit's contract (`Db::commit`): `Err` is none of the batch
+// committed and none of it staged, a batch is read by no other handle
+// before the sync its commit makes has returned, and `rollback` drops
+// what is staged.
+// ---------------------------------------------------------------------
+
+/// The contract's stores: every write through the log, so that a test
+/// says where it wants a run of ordered ingest.
+fn logged() -> Options {
+    Options {
+        direct_ingest: false,
+        ..base()
+    }
+}
+
+/// Every key the store reads with its values, by a scan of the whole of
+/// it: what a batch dropped must leave exactly as it was.
+fn whole(r: &Reader) -> BTreeMap<Vec<u8>, Vec<Vec<u8>>> {
+    let mut out: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
+    r.scan(
+        b"",
+        usize::MAX,
+        kv(&mut |k, v| out.entry(k.to_vec()).or_default().push(v.to_vec())),
+    )
+    .unwrap();
+    out
+}
+
+/// `whole`, and every key of `keys` held to it by a point read and a
+/// count: a chain a drop left wrong is a point read's to find where the
+/// scan's snapshot was made before it.
+fn whole_checked(r: &Reader, keys: &[&[u8]], what: &str) -> BTreeMap<Vec<u8>, Vec<Vec<u8>>> {
+    let all = whole(r);
+    for k in keys {
+        let want = all.get(*k).cloned().unwrap_or_default();
+        assert_eq!(
+            read_vec(r, k),
+            want,
+            "{what}: {:?} by a point read",
+            show(k)
+        );
+        assert_eq!(
+            r.count(k).unwrap(),
+            want.len() as u64,
+            "{what}: {:?} by its count",
+            show(k)
+        );
+    }
+    all
+}
+
+fn show(k: &[u8]) -> String {
+    String::from_utf8_lossy(&k[..k.len().min(24)]).into_owned()
+}
+
+/// A table of every shape a chain takes, committed: a key appended to
+/// once and several times, a put, a put over appends, a delete, an append
+/// after a delete, a put after a put, the empty value and the empty key.
+/// The keys it wrote.
+fn committed_shapes(db: &mut Db) -> Vec<&'static [u8]> {
+    db.append(b"one", b"1");
+    db.append(b"many", b"a");
+    db.append(b"many", b"b");
+    db.put(b"put", b"p0");
+    db.append(b"put-over", b"x");
+    db.append(b"gone", b"g");
+    db.append(b"back", b"old");
+    db.commit().unwrap();
+    db.append(b"many", b"c");
+    db.put(b"put-over", b"p1");
+    db.delete(b"gone");
+    db.delete(b"back");
+    db.append(b"back", b"new");
+    db.put(b"put", b"p1");
+    db.put(b"put", b"p2");
+    db.append(b"empty-value", b"");
+    db.append(b"", b"empty-key");
+    db.commit().unwrap();
+    vec![
+        b"one",
+        b"many",
+        b"put",
+        b"put-over",
+        b"gone",
+        b"back",
+        b"empty-value",
+        b"",
+    ]
+}
+
+/// A batch over `committed_shapes`' keys and new ones, staged and not
+/// committed: an append to a key the table holds and to one it does not,
+/// a put over each kind, a delete of each kind. The new keys it names.
+fn staged_shapes(db: &mut Db) -> Vec<&'static [u8]> {
+    db.append(b"one", b"staged");
+    db.append(b"many", b"staged");
+    db.put(b"put", b"staged");
+    db.delete(b"put-over");
+    db.append(b"gone", b"staged");
+    db.delete(b"back");
+    db.put(b"", b"staged");
+    db.append(b"new-append", b"staged");
+    db.append(b"new-append", b"staged-2");
+    db.put(b"new-put", b"staged");
+    db.delete(b"new-delete");
+    vec![b"new-append", b"new-put", b"new-delete"]
+}
+
+/// The store reopened from `at` holds exactly `want`.
+fn reopens_as(at: &Path, opts: &Options, want: &BTreeMap<Vec<u8>, Vec<Vec<u8>>>, what: &str) {
+    let db = Db::open(at, opts.clone()).unwrap_or_else(|e| panic!("{what}: opens: {e}"));
+    assert_eq!(&whole(&db), want, "{what}: the store reopened");
+    drop(db);
+}
+
+/// A commit whose log write the device refuses commits nothing and leaves
+/// nothing staged: the batch reads back through no handle and not through
+/// the writer, the next commit carries none of it, and neither a kill's
+/// copy nor the closed store holds it. The batch stayed staged once, and
+/// the next commit, of another key, committed it.
+fn a_failed_log_write_drops_its_batch(tag: &str, opts: Options, after: usize) {
+    let d = dir(&format!("dur-contract-write-{tag}"));
+    let crash = dir(&format!("dur-contract-write-{tag}-crash"));
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let mut keys = committed_shapes(&mut db);
+    let h = db.reader().unwrap();
+    let before = whole_checked(&db, &keys, tag);
+    assert_eq!(
+        whole(&h),
+        before,
+        "{tag}: premise, a handle reads the commits"
+    );
+    let dropped = db.seal_waits().batches_dropped;
+    keys.extend(staged_shapes(&mut db));
+    db.fail_next_wal_write(after);
+    let e = db
+        .commit()
+        .expect_err("the injected write failure is the commit's answer");
+    assert!(
+        e.to_string().contains("the log's write failed"),
+        "{tag}: the commit's answer is the write's: {e}"
+    );
+    assert_eq!(
+        db.seal_waits().batches_dropped,
+        dropped + 1,
+        "{tag}: the batch was dropped out of the table"
+    );
+    assert_eq!(
+        whole_checked(&db, &keys, &format!("{tag}, the writer after the failure")),
+        before,
+        "{tag}: the writer reads none of the failed batch"
+    );
+    assert_eq!(
+        whole_checked(&h, &keys, &format!("{tag}, a handle after the failure")),
+        before,
+        "{tag}: a handle reads none of the failed batch"
+    );
+    // The next commit, of a key of its own, carries nothing else.
+    db.append(b"unrelated", b"y");
+    db.commit().unwrap();
+    keys.push(b"unrelated");
+    let mut want = before.clone();
+    want.insert(b"unrelated".to_vec(), vec![b"y".to_vec()]);
+    for (r, who) in [(&*db, "the writer"), (&h, "a handle")] {
+        assert_eq!(
+            whole_checked(r, &keys, &format!("{tag}, {who} after the next commit")),
+            want,
+            "{tag}: the next commit carried only its own batch, through {who}"
+        );
+    }
+    // And a batch over the same keys commits whole after it.
+    staged_shapes(&mut db);
+    db.commit().unwrap();
+    let after_all = whole_checked(&db, &keys, &format!("{tag}, the batch staged again"));
+    assert_eq!(read_vec(&db, b"new-put"), vec![b"staged".to_vec()], "{tag}");
+    assert_eq!(
+        whole(&h),
+        after_all,
+        "{tag}: a handle reads the batch staged again"
+    );
+    drop(h);
+    copy_live(&db, &d, &crash);
+    drop(db);
+    reopens_as(&crash, &opts, &after_all, &format!("{tag}, a kill's copy"));
+    reopens_as(&d, &opts, &after_all, &format!("{tag}, the closed store"));
+    for p in [&d, &crash] {
+        let _ = std::fs::remove_dir_all(p);
+    }
+}
+
+#[test]
+fn a_commit_whose_log_write_fails_commits_nothing_and_stages_nothing() {
+    a_failed_log_write_drops_its_batch("whole", logged(), 0);
+    a_failed_log_write_drops_its_batch("short", logged(), 5);
+    a_failed_log_write_drops_its_batch(
+        "everyn",
+        Options {
+            sync: SyncPolicy::EveryN(4),
+            ..logged()
+        },
+        0,
+    );
+    a_failed_log_write_drops_its_batch(
+        "inline",
+        Options {
+            upkeep: supdb::Upkeep::Inline,
+            publish_in_background: false,
+            ..logged()
+        },
+        7,
+    );
+}
+
+/// The shape as it was found: a failed batch of one key, and the next
+/// commit of another key. The failed batch's key is in the store neither
+/// live nor after a crash.
+#[test]
+fn the_commit_after_a_failed_one_does_not_carry_its_batch() {
+    let d = dir("dur-contract-carried");
+    let crash = dir("dur-contract-carried-crash");
+    let opts = logged();
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.append(b"zz-first", b"1");
+    db.commit().unwrap();
+    db.append(b"aa-from-failed-batch", b"x");
+    db.fail_next_wal_write(0);
+    db.commit().expect_err("the injected failure");
+    db.append(b"bb-unrelated", b"y");
+    db.commit().unwrap();
+    assert_eq!(db.count(b"aa-from-failed-batch").unwrap(), 0, "live");
+    copy_live(&db, &d, &crash);
+    drop(db);
+    for at in [&crash, &d] {
+        let db = Db::open(at, opts.clone()).unwrap();
+        assert_eq!(
+            db.count(b"aa-from-failed-batch").unwrap(),
+            0,
+            "the failed batch's key after the reopen of {}",
+            at.display()
+        );
+        assert_eq!(db.count(b"bb-unrelated").unwrap(), 1);
+        assert_eq!(db.count(b"zz-first").unwrap(), 1);
+        drop(db);
+    }
+    for p in [&d, &crash] {
+        let _ = std::fs::remove_dir_all(p);
+    }
+}
+
+/// A batch with a write the store refuses for its size commits nothing:
+/// the commit answers the refusal, none of the batch's other writes is
+/// committed by it or by the commit after, and none is in a reopened
+/// store. The other writes were committed by the next commit once, which
+/// the caller made with nothing staged.
+fn a_refused_write_fails_its_whole_batch(tag: &str, opts: Options, refuse: impl Fn(&mut Db)) {
+    let d = dir(&format!("dur-contract-refused-{tag}"));
+    let crash = dir(&format!("dur-contract-refused-{tag}-crash"));
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let mut keys = committed_shapes(&mut db);
+    let before = whole_checked(&db, &keys, tag);
+    db.append(b"a1", b"x");
+    keys.extend(staged_shapes(&mut db));
+    refuse(&mut db);
+    db.append(b"a3", b"x");
+    keys.extend([&b"a1"[..], b"a3"]);
+    let e = db.commit().expect_err("a refused write fails its commit");
+    assert_eq!(
+        e.kind(),
+        std::io::ErrorKind::InvalidInput,
+        "{tag}: the refusal is the answer: {e}"
+    );
+    assert_eq!(
+        whole_checked(&db, &keys, &format!("{tag}, after the refusal")),
+        before,
+        "{tag}: none of the refused batch is read"
+    );
+    db.commit()
+        .unwrap_or_else(|e| panic!("{tag}: a commit of nothing after the refusal: {e}"));
+    assert_eq!(
+        whole_checked(&db, &keys, &format!("{tag}, after a commit of nothing")),
+        before,
+        "{tag}: the commit after the refusal carried nothing"
+    );
+    let h = db.reader().unwrap();
+    assert_eq!(whole(&h), before, "{tag}: nor does a handle read any of it");
+    drop(h);
+    copy_live(&db, &d, &crash);
+    drop(db);
+    reopens_as(&crash, &opts, &before, &format!("{tag}, a kill's copy"));
+    reopens_as(&d, &opts, &before, &format!("{tag}, the closed store"));
+    for p in [&d, &crash] {
+        let _ = std::fs::remove_dir_all(p);
+    }
+}
+
+#[test]
+fn a_batch_with_a_refused_write_commits_nothing() {
+    let long = vec![b'k'; 70_000];
+    for (tag, opts) in [("logged", logged()), ("default", base())] {
+        let k = long.clone();
+        a_refused_write_fails_its_whole_batch(&format!("{tag}-append"), opts.clone(), move |db| {
+            db.append(&k, b"x")
+        });
+        let k = long.clone();
+        a_refused_write_fails_its_whole_batch(&format!("{tag}-put"), opts.clone(), move |db| {
+            db.put(&k, b"x")
+        });
+        let k = long.clone();
+        a_refused_write_fails_its_whole_batch(&format!("{tag}-delete"), opts.clone(), move |db| {
+            db.delete(&k)
+        });
+        let k = long.clone();
+        a_refused_write_fails_its_whole_batch(
+            &format!("{tag}-append-batch"),
+            opts.clone(),
+            move |db| db.append_batch(&[(b"in-batch", b"x"), (&k, b"x")]),
+        );
+        let k = long.clone();
+        a_refused_write_fails_its_whole_batch(&format!("{tag}-put-batch"), opts, move |db| {
+            db.put_batch(&[(b"in-batch", b"x"), (&k, b"x")])
+        });
+    }
+}
+
+/// Under a policy that syncs at the commit, a handle reads nothing of a
+/// batch whose sync failed, and neither does the writer: the mark follows
+/// the barrier. The failure is kept, every commit after it answers it,
+/// and the reopened store holds what the device kept, which here is
+/// nothing of the batch. The batch was marked before its sync once, and a
+/// handle read a key no device held.
+fn a_failed_sync_shows_no_handle_its_batch(tag: &str, opts: Options, commits_before: usize) {
+    let d = dir(&format!("dur-contract-sync-{tag}"));
+    let crash = dir(&format!("dur-contract-sync-{tag}-crash"));
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let mut keys = committed_shapes(&mut db);
+    // Everything so far behind a sync: what the device keeps once the
+    // failed sync has lost what no sync covered (`Db::fail_next_wal_sync`).
+    db.sync().unwrap();
+    let synced = whole_checked(&db, &keys, tag);
+    // And the commits the policy leaves unsynced before the one that is
+    // due, which the failed sync was to cover with its own.
+    let (_, was_synced, _) = db.wal_durable();
+    for i in 0..commits_before {
+        db.append(b"filler", format!("{i}").as_bytes());
+        db.commit().unwrap();
+    }
+    keys.push(b"filler");
+    assert_eq!(
+        db.wal_durable().1,
+        was_synced,
+        "{tag}: premise, the commits before the due one synced nothing"
+    );
+    let before = whole_checked(&db, &keys, tag);
+    let rd = db.reader().unwrap();
+    let dirty = db.reader().unwrap();
+    dirty.set_isolation(supdb::Isolation::Dirty);
+    db.fail_next_wal_sync();
+    keys.extend(staged_shapes(&mut db));
+    db.append(b"never-durable", b"x");
+    keys.push(b"never-durable");
+    let e = db.commit().expect_err("the injected sync failure");
+    assert_eq!(
+        e.kind(),
+        std::io::ErrorKind::StorageFull,
+        "{tag}: the commit's answer is the sync's: {e}"
+    );
+    assert_eq!(
+        rd.count(b"never-durable").unwrap(),
+        0,
+        "{tag}: a handle reads a batch whose sync failed"
+    );
+    for (r, who) in [
+        (&rd, "a handle"),
+        (&dirty, "a dirty handle"),
+        (&*db, "the writer"),
+    ] {
+        assert_eq!(
+            whole_checked(r, &keys, &format!("{tag}, {who} after the failed sync")),
+            before,
+            "{tag}: {who} reads none of the batch"
+        );
+    }
+    // Kept: nothing is committed after it.
+    db.append(b"after", b"y");
+    let e2 = db.commit().expect_err("a commit after a failed sync");
+    assert_eq!(e2.kind(), std::io::ErrorKind::StorageFull, "{tag}: {e2}");
+    assert_eq!(
+        rd.count(b"after").unwrap(),
+        0,
+        "{tag}: nor is the batch after it read"
+    );
+    assert_eq!(db.count(b"after").unwrap(), 0, "{tag}: nor staged");
+    drop(rd);
+    drop(dirty);
+    copy_live(&db, &d, &crash);
+    drop(db);
+    reopens_as(&crash, &opts, &synced, &format!("{tag}, a kill's copy"));
+    for p in [&d, &crash] {
+        let _ = std::fs::remove_dir_all(p);
+    }
+}
+
+#[test]
+fn a_handle_reads_no_batch_before_its_commits_sync_returned() {
+    a_failed_sync_shows_no_handle_its_batch("always", logged(), 0);
+    // The third commit of every four is the one that syncs: the batch
+    // that fails is the due one.
+    a_failed_sync_shows_no_handle_its_batch(
+        "everyn-due",
+        Options {
+            sync: SyncPolicy::EveryN(4),
+            ..logged()
+        },
+        3,
+    );
+    a_failed_sync_shows_no_handle_its_batch(
+        "inline",
+        Options {
+            upkeep: supdb::Upkeep::Inline,
+            publish_in_background: false,
+            ..logged()
+        },
+        0,
+    );
+}
+
+/// The same of the calls that commit what is staged on their way: a
+/// `sync` and a `flush` whose log sync fails leave no handle reading the
+/// batch they were to commit.
+#[test]
+fn a_sync_and_a_flush_show_no_handle_a_batch_whose_sync_failed() {
+    for (tag, flush) in [("sync", false), ("flush", true)] {
+        let d = dir(&format!("dur-contract-staged-sync-{tag}"));
+        let mut db = Db::create(&d, logged()).unwrap();
+        let keys = committed_shapes(&mut db);
+        let before = whole_checked(&db, &keys, tag);
+        let rd = db.reader().unwrap();
+        db.fail_next_wal_sync();
+        db.append(b"never-durable", b"x");
+        let r = if flush { db.flush() } else { db.sync() };
+        r.expect_err("the injected sync failure");
+        assert_eq!(rd.count(b"never-durable").unwrap(), 0, "{tag}: a handle");
+        assert_eq!(whole(&rd), before, "{tag}: a handle");
+        assert_eq!(whole(&db), before, "{tag}: the writer");
+        drop(rd);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// An ordered run's commit under a policy that syncs: a handle reads
+/// nothing of a batch whose sync of the run's file failed. The run's
+/// table was marked before the sync.
+#[test]
+fn a_handle_reads_no_batch_of_a_run_before_its_sync_returned() {
+    let d = dir("dur-contract-run-sync");
+    let opts = base();
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    for i in 0..8u32 {
+        db.append(format!("run-{i:04}").as_bytes(), b"v");
+    }
+    db.commit().unwrap();
+    assert!(
+        db.run_attends().is_some(),
+        "premise: a run of ordered ingest"
+    );
+    let rd = db.reader().unwrap();
+    let before = whole(&rd);
+    assert_eq!(before.len(), 8, "premise");
+    db.fail_next_run_sync();
+    for i in 8..16u32 {
+        db.append(format!("run-{i:04}").as_bytes(), b"v");
+    }
+    db.commit()
+        .expect_err("the injected sync failure of the run's file");
+    assert_eq!(
+        whole(&rd),
+        before,
+        "a handle reads a batch of the run whose sync failed"
+    );
+    db.append(b"run-9999", b"v");
+    db.commit().expect_err("kept: no commit after it");
+    assert_eq!(whole(&rd), before, "nor the batch after it");
+    drop(rd);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `rollback` drops what is staged and nothing else, whatever shapes the
+/// batch and the table under it hold: the store reads as its last commit
+/// left it, through the writer and through handles under each isolation,
+/// the next commit carries nothing of the dropped batch, and a reopened
+/// store holds none of it.
+fn a_rollback_drops_what_is_staged(tag: &str, opts: Options) {
+    let d = dir(&format!("dur-contract-rollback-{tag}"));
+    let crash = dir(&format!("dur-contract-rollback-{tag}-crash"));
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    // Nothing staged, nothing committed: nothing to drop.
+    db.rollback().unwrap();
+    let mut keys = committed_shapes(&mut db);
+    let before = whole_checked(&db, &keys, tag);
+    db.rollback().unwrap();
+    assert_eq!(
+        db.seal_waits().batches_dropped,
+        0,
+        "{tag}: a rollback of nothing leaves the table"
+    );
+    let latest = db.reader().unwrap();
+    let snap = db.reader().unwrap();
+    snap.snapshot();
+    let dirty = db.reader().unwrap();
+    dirty.set_isolation(supdb::Isolation::Dirty);
+    for round in 0..3 {
+        keys.extend(staged_shapes(&mut db));
+        assert_ne!(
+            whole(&db),
+            before,
+            "{tag}: premise, the writer reads its batch"
+        );
+        assert_ne!(
+            whole(&dirty),
+            before,
+            "{tag}: premise, a dirty handle reads it"
+        );
+        assert_eq!(whole(&latest), before, "{tag}: premise, a handle does not");
+        db.rollback().unwrap();
+        assert_eq!(
+            db.seal_waits().batches_dropped,
+            round + 1,
+            "{tag}: the batch was dropped out of the table"
+        );
+        for (r, who) in [
+            (&*db, "the writer"),
+            (&latest, "a handle"),
+            (&snap, "a snapshot"),
+            (&dirty, "a dirty handle"),
+        ] {
+            assert_eq!(
+                whole_checked(r, &keys, &format!("{tag}, {who}, round {round}")),
+                before,
+                "{tag}: {who} reads the last commit after the rollback, round {round}"
+            );
+        }
+    }
+    // The next commit carries only what was staged after the rollback.
+    db.append(b"after-rollback", b"y");
+    db.commit().unwrap();
+    keys.push(b"after-rollback");
+    let mut want = before.clone();
+    want.insert(b"after-rollback".to_vec(), vec![b"y".to_vec()]);
+    assert_eq!(
+        whole_checked(&db, &keys, tag),
+        want,
+        "{tag}: the next commit"
+    );
+    assert_eq!(
+        whole(&latest),
+        want,
+        "{tag}: a handle after the next commit"
+    );
+    assert_eq!(whole(&snap), before, "{tag}: the snapshot stands");
+    drop((latest, snap, dirty));
+    // What a kill keeps under a log that holds its commits.
+    db.sync().unwrap();
+    copy_live(&db, &d, &crash);
+    drop(db);
+    reopens_as(&crash, &opts, &want, &format!("{tag}, a kill's copy"));
+    reopens_as(&d, &opts, &want, &format!("{tag}, the closed store"));
+    for p in [&d, &crash] {
+        let _ = std::fs::remove_dir_all(p);
+    }
+}
+
+#[test]
+fn a_rollback_drops_the_staged_batch_and_nothing_else() {
+    a_rollback_drops_what_is_staged("logged", logged());
+    a_rollback_drops_what_is_staged("default", base());
+    a_rollback_drops_what_is_staged(
+        "everyn",
+        Options {
+            sync: SyncPolicy::EveryN(8),
+            ..logged()
+        },
+    );
+    a_rollback_drops_what_is_staged(
+        "held",
+        Options {
+            sync: SyncPolicy::Explicit,
+            ..logged()
+        },
+    );
+    a_rollback_drops_what_is_staged(
+        "inline",
+        Options {
+            upkeep: supdb::Upkeep::Inline,
+            publish_in_background: false,
+            ..logged()
+        },
+    );
+}
+
+/// A rollback forgets a write the dropped batch was refused: the commit
+/// after it answers `Ok` and commits what was staged after the rollback.
+#[test]
+fn a_rollback_forgets_the_refusal_of_a_write_it_drops() {
+    let d = dir("dur-contract-rollback-refusal");
+    let mut db = Db::create(&d, logged()).unwrap();
+    db.append(b"a1", b"x");
+    db.append(&vec![b'k'; 70_000], b"x");
+    db.rollback().unwrap();
+    db.append(b"a2", b"y");
+    db.commit()
+        .expect("the refusal went with the batch it was of");
+    assert_eq!(db.count(b"a1").unwrap(), 0);
+    assert_eq!(db.count(b"a2").unwrap(), 1);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A rollback under ordered ingest: a run's staged batch is dropped with
+/// the run closed over what it had committed, and a run with nothing
+/// committed is dropped whole. The keys come back in order after it, into
+/// a run or the log, and the store reads them once.
+#[test]
+fn a_rollback_drops_a_runs_staged_batch() {
+    let d = dir("dur-contract-rollback-run");
+    let crash = dir("dur-contract-rollback-run-crash");
+    let opts = base();
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let key = |i: u32| format!("run-{i:04}").into_bytes();
+    // A run with nothing committed.
+    for i in 0..8 {
+        db.append(&key(i), b"dropped");
+    }
+    let rd = db.reader().unwrap();
+    db.rollback().unwrap();
+    assert!(
+        whole(&db).is_empty(),
+        "nothing of the run that never committed"
+    );
+    assert!(whole(&rd).is_empty());
+    // A run with a batch committed and one staged: the keys the rollback
+    // dropped, which are no bar to a run of them.
+    for i in 0..8 {
+        db.append(&key(i), b"kept");
+    }
+    db.commit().unwrap();
+    assert!(
+        db.run_attends().is_some(),
+        "the keys a rollback dropped go to a run when they come again"
+    );
+    let before = whole(&db);
+    assert_eq!(before.len(), 8, "premise");
+    for i in 8..16 {
+        db.append(&key(i), b"dropped");
+    }
+    assert_eq!(whole(&db).len(), 16, "premise: the writer reads its batch");
+    db.rollback().unwrap();
+    for (r, who) in [(&*db, "the writer"), (&rd, "a handle")] {
+        assert_eq!(whole(r), before, "{who} reads the run's commit alone");
+    }
+    // The same keys again, committed.
+    for i in 8..16 {
+        db.append(&key(i), b"again");
+    }
+    db.commit().unwrap();
+    let want = whole(&db);
+    assert_eq!(want.len(), 16);
+    assert_eq!(
+        want[&key(8)],
+        vec![b"again".to_vec()],
+        "once, and the value staged again"
+    );
+    assert_eq!(whole(&rd), want);
+    drop(rd);
+    db.sync().unwrap();
+    copy_live(&db, &d, &crash);
+    drop(db);
+    reopens_as(&crash, &opts, &want, "a kill's copy");
+    reopens_as(&d, &opts, &want, "the closed store");
+    for p in [&d, &crash] {
+        let _ = std::fs::remove_dir_all(p);
+    }
+}
+
+/// A commit that answers a failure the store kept for it -- a merge's or
+/// a seal's the segment work met, what a commit before did after its
+/// batch was committed -- commits nothing and stages nothing; and a store
+/// whose seal queue has stopped refuses a commit at its threshold before
+/// any of the batch reaches the log. Every batch whose commit answered
+/// `Ok` is in the reopened store and none whose commit answered `Err`.
+/// Every one of them was in the log once, whatever its commit answered.
+fn a_stopped_seal_queue_refuses_whole_batches(tag: &str, opts: Options) {
+    let d = dir(&format!("dur-contract-wedged-{tag}"));
+    let crash = dir(&format!("dur-contract-wedged-{tag}-crash"));
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.fail_next_seal_sync();
+    let val = vec![b'v'; 256];
+    let (mut oks, mut errs) = (Vec::new(), Vec::new());
+    let mut refused_at_the_door = 0;
+    for i in 0..400u32 {
+        // Shuffled, so that every batch goes through the log.
+        let k = format!("k-{:08x}", i.wrapping_mul(0x9E37_79B9));
+        db.put(k.as_bytes(), &val);
+        let log = db.wal_durable().2;
+        match db.commit() {
+            Ok(()) => oks.push(k),
+            Err(_) => {
+                if db.seals_wedged() && db.wal_durable().2 == log {
+                    refused_at_the_door += 1;
+                }
+                assert_eq!(
+                    db.count(k.as_bytes()).unwrap(),
+                    0,
+                    "{tag}: a batch whose commit failed is not staged: {k}"
+                );
+                errs.push(k);
+            }
+        }
+    }
+    assert!(db.seals_wedged(), "{tag}: premise, the seal queue stopped");
+    assert!(
+        errs.len() > 8 && oks.len() > 8,
+        "{tag}: premise, commits answered both ways: {} ok, {} refused",
+        oks.len(),
+        errs.len()
+    );
+    assert!(
+        refused_at_the_door > 8,
+        "{tag}: a stopped queue's commits are refused with nothing in the log: \
+         {refused_at_the_door} of {}",
+        errs.len()
+    );
+    for k in &oks {
+        assert_eq!(
+            db.count(k.as_bytes()).unwrap(),
+            1,
+            "{tag}: live, committed: {k}"
+        );
+    }
+    for k in &errs {
+        assert_eq!(
+            db.count(k.as_bytes()).unwrap(),
+            0,
+            "{tag}: live, refused: {k}"
+        );
+    }
+    copy_live(&db, &d, &crash);
+    drop(db);
+    for (at, what) in [(&crash, "a kill's copy"), (&d, "the closed store")] {
+        let db = Db::open(at, opts.clone()).unwrap_or_else(|e| panic!("{tag}, {what}: {e}"));
+        for k in &oks {
+            assert_eq!(
+                db.count(k.as_bytes()).unwrap(),
+                1,
+                "{tag}, {what}: a batch whose commit answered Ok: {k}"
+            );
+        }
+        for k in &errs {
+            assert_eq!(
+                db.count(k.as_bytes()).unwrap(),
+                0,
+                "{tag}, {what}: a batch whose commit answered Err: {k}"
+            );
+        }
+        drop(db);
+    }
+    for p in [&d, &crash] {
+        let _ = std::fs::remove_dir_all(p);
+    }
+}
+
+#[test]
+fn a_commit_that_answers_err_behind_a_stopped_seal_queue_committed_nothing() {
+    let small = Options {
+        seal_bytes: 8 << 10,
+        ..logged()
+    };
+    a_stopped_seal_queue_refuses_whole_batches(
+        "inline",
+        Options {
+            publish_in_background: false,
+            ..small.clone()
+        },
+    );
+    a_stopped_seal_queue_refuses_whole_batches("away", small);
+}
+
+/// A transaction aborted leaves the store as `begin` found it, what the
+/// writer had staged before it included.
+#[test]
+fn an_aborted_transaction_leaves_what_was_staged_before_it() {
+    let d = dir("dur-contract-abort");
+    let mut db = Db::create(&d, logged()).unwrap();
+    db.append(b"committed", b"1");
+    db.commit().unwrap();
+    db.append(b"staged-before", b"2");
+    let mut t = db.begin();
+    t.append(b"in-txn", b"3");
+    t.delete(b"committed");
+    assert_eq!(
+        t.count(b"in-txn").unwrap(),
+        1,
+        "the transaction reads its own"
+    );
+    t.abort();
+    assert_eq!(db.count(b"in-txn").unwrap(), 0);
+    assert_eq!(db.count(b"committed").unwrap(), 1);
+    assert_eq!(db.count(b"staged-before").unwrap(), 1, "still staged");
+    db.commit().unwrap();
+    let h = db.reader().unwrap();
+    assert_eq!(h.count(b"staged-before").unwrap(), 1);
+    assert_eq!(h.count(b"in-txn").unwrap(), 0);
+    drop(h);
+    // And a transaction whose commit fails drops what it applied.
+    db.fail_next_wal_write(0);
+    let mut t = db.begin();
+    t.append(b"txn-failed", b"4");
+    t.delete(b"committed");
+    t.commit().expect_err("the injected failure");
+    assert_eq!(db.count(b"txn-failed").unwrap(), 0);
+    assert_eq!(db.count(b"committed").unwrap(), 1);
+    db.commit().unwrap();
+    assert_eq!(db.count(b"txn-failed").unwrap(), 0);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Under the held log a commit that fails at the spill its cap asks for
+/// drops its batch too, with the batches held before it left held.
+#[test]
+fn a_held_logs_failed_commit_drops_its_batch() {
+    let d = dir("dur-contract-held");
+    let crash = dir("dur-contract-held-crash");
+    let opts = Options {
+        sync: SyncPolicy::Explicit,
+        wal_hold_bytes: 4 << 10,
+        ..logged()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let mut keys = committed_shapes(&mut db);
+    let before = whole_checked(&db, &keys, "held");
+    keys.extend(staged_shapes(&mut db));
+    // Past the cap, so that the commit spills, and the spill's write fails.
+    db.append(b"big", &vec![b'b'; 8 << 10]);
+    keys.push(b"big");
+    db.fail_next_wal_write(0);
+    db.commit().expect_err("the spill's injected failure");
+    assert_eq!(
+        whole_checked(&db, &keys, "held, after the failure"),
+        before,
+        "the failed batch is dropped"
+    );
+    db.append(b"after", b"y");
+    db.commit().unwrap();
+    db.sync().unwrap();
+    let mut want = before.clone();
+    want.insert(b"after".to_vec(), vec![b"y".to_vec()]);
+    assert_eq!(whole(&db), want);
+    copy_live(&db, &d, &crash);
+    drop(db);
+    reopens_as(&crash, &opts, &want, "held, a kill's copy");
+    reopens_as(&d, &opts, &want, "held, the closed store");
+    for p in [&d, &crash] {
+        let _ = std::fs::remove_dir_all(p);
+    }
+}
+
+/// A batch whose puts overwrote values where they lay cannot be dropped
+/// (`Options::put_in_place`): the store keeps that, and commits nothing
+/// more, so the batch is in no reopened store. A batch that overwrote
+/// nothing in place is dropped as any is.
+#[test]
+fn a_batch_that_overwrote_in_place_is_kept_out_by_the_store() {
+    let d = dir("dur-contract-in-place");
+    let opts = Options {
+        sync: SyncPolicy::Explicit,
+        put_in_place: true,
+        scan_block_cache: false,
+        upkeep: supdb::Upkeep::Inline,
+        ..logged()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.put(b"k", b"v0");
+    db.commit().unwrap();
+    // Appends alone: dropped.
+    db.append(b"other", b"x");
+    db.rollback().unwrap();
+    assert_eq!(db.count(b"other").unwrap(), 0);
+    assert_eq!(read_vec(&db, b"k"), vec![b"v0".to_vec()]);
+    db.commit().unwrap();
+    // A put over a committed value of its length, where it lies.
+    let in_place = db.puts_in_place();
+    db.put(b"k", b"v1");
+    assert_eq!(
+        db.puts_in_place(),
+        in_place + 1,
+        "premise: overwritten in place"
+    );
+    let e = db.rollback().expect_err("a batch that overwrote in place");
+    assert!(e.to_string().contains("put_in_place"), "{e}");
+    db.put(b"k", b"v2");
+    db.commit()
+        .expect_err("kept: the store commits nothing more");
+    db.flush().expect_err("nor drains");
+    drop(db);
+    let db = Db::open(&d, opts).unwrap();
+    assert_eq!(
+        read_vec(&db, b"k"),
+        vec![b"v0".to_vec()],
+        "the reopened store holds the last commit"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }

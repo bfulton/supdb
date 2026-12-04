@@ -34,7 +34,10 @@
 #            with overflow and invariant checks on, and a bounded seed
 #            range of the differential fuzz with handles that write
 #            (ZFUZZ_SHARE), failing a range whose stores never went to the
-#            shared table and back
+#            shared table and back, and one with batches dropped by a
+#            rollback, a failed commit and a refused write
+#            (ZFUZZ_ROLLBACK), failing a range that dropped none out of a
+#            table
 #   stride   the tests again with the stride form forced (an EXPERIMENT,
 #            `Options::zpages_stride`): every test that forces the compact
 #            form or names no form, under SUPDB_TEST_STRIDE (tests/common),
@@ -189,6 +192,15 @@ for g in $groups; do
       # range that reached no flip, or no close of a table by its scans,
       # fails.
       ZFUZZ_SHARE=all ZFUZZ_CACHE=all ZFUZZ_FROM=0 ZFUZZ_TO=24 \
+        cargo test --profile checked --test fuzz fuzz_range -- --exact
+      # The differential fuzz with batches dropped: by a rollback, by a
+      # commit whose log write fails, and by a commit of a batch with a
+      # write refused for its size, under every sync policy, with the
+      # block cache on and the log held in the seeds that hold it. A
+      # range that dropped no batch out of a table, or never came one of
+      # the three ways, fails.
+      ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1 \
+        ZFUZZ_FROM=0 ZFUZZ_TO=24 \
         cargo test --profile checked --test fuzz fuzz_range -- --exact
       ;;
     stride)

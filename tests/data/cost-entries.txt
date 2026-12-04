@@ -109,6 +109,7 @@ Db::put	work,land
 Db::delete	work
 Db::begin	-	a transaction's handle: Txn's writes are append, put and delete, counted
 Db::commit	load_durable,load_buffered,commit_durable,commit_buffered,work,merge,land
+Db::rollback	-	drops a staged batch, once a batch dropped and never on a commit that succeeds: no probe's operations stage a batch they do not commit
 Db::seal	merge,land
 Db::settle	work,merge,land
 Db::sync	load_durable,load_buffered,work
@@ -174,6 +175,7 @@ Db::open_synced_files	-	a test seam or a counter: reads or sets the store's book
 Db::seal_sync_fault_pending	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::merge_waits_at_landing	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::fail_next_wal_write	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::fail_no_wal_write	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::fail_next_wal_seal	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::fail_next_wal_cut	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::fail_next_wal_sync	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
