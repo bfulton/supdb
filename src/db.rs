@@ -66470,6 +66470,69 @@ mod streaming_writes {
         );
     }
 
+    /// What a marker names is the end of the last marker a returned sync
+    /// covered (`DIRECT_MARK`), and not records a sync wrote ahead of
+    /// their own marker: those are no commit until the marker is behind a
+    /// sync too, and a marker after it that named them would have the
+    /// open refuse the file a crash leaves with that marker's page gone.
+    #[test]
+    fn a_marker_names_the_markers_a_sync_covered_and_no_record_past_them() {
+        let dir = fresh("mark-names-marks");
+        let path = dir.join("direct-00000001.tmp");
+        let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).unwrap();
+        w.set_inline_max(256);
+        w.set_marks(true);
+        let put = |w: &mut SegmentWriter, i: u32| {
+            let key = format!("key-{i:08}");
+            w.begin(key.as_bytes()).unwrap();
+            w.value(format!("value-{i}").as_bytes());
+            w.end_with(false).unwrap();
+        };
+        (0..100).for_each(|i| put(&mut w, i));
+        w.mark().unwrap();
+        w.sync().unwrap();
+        // Records behind a sync, their marker after it; then a batch and
+        // its marker with no sync.
+        (100..200).for_each(|i| put(&mut w, i));
+        w.sync().unwrap();
+        w.mark().unwrap();
+        (200..300).for_each(|i| put(&mut w, i));
+        w.mark().unwrap();
+        w.write_out().unwrap();
+        drop(w);
+        let file = std::fs::read(&path).unwrap();
+        let mut head = [0u8; 8];
+        head[4..].copy_from_slice(&DIRECT_MARK_NAMED);
+        let marks: Vec<usize> = (0..file.len() - 7)
+            .filter(|&q| file[q..q + 8] == head)
+            .collect();
+        assert_eq!(marks.len(), 3);
+        let names = |q: usize| u32::from_le_bytes(file[q + 20..q + 24].try_into().unwrap());
+        let first_end = (marks[0] + DIRECT_MARK_LEN - RunWalk::BASE) as u32;
+        assert_eq!(
+            [names(marks[0]), names(marks[1]), names(marks[2])],
+            [0, first_end, first_end],
+            "each marker names the end of the last marker a sync covered"
+        );
+        let walk = SegmentWriter::walk_run(&path).unwrap();
+        assert_eq!((walk.len(), walk.named), (300, 0));
+        drop(walk);
+        // The second marker's bytes never on the device, the third's
+        // there: the walk ends at the first, which is all the third names.
+        let mut torn = file.clone();
+        torn[marks[1]..marks[1] + DIRECT_MARK_LEN].fill(0);
+        std::fs::write(&path, &torn).unwrap();
+        let walk = SegmentWriter::walk_run(&path).unwrap();
+        assert_eq!(walk.len(), 100);
+        assert_eq!(
+            walk.named, walk.end,
+            "the third marker stands and names the first"
+        );
+        assert!(walk.whole(&path).is_ok());
+        drop(walk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Records a sync wrote ahead of their marker are in that marker's
     /// CRC: the recovery walk hashes every record since the last marker,
     /// and a marker whose CRC left the synced records out would cut the
