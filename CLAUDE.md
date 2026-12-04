@@ -49,6 +49,14 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
   fails it, and no condition decides in the YAML whether a check runs. A
   change to a workflow or to `scripts/check.sh` runs the `test` group
   before it is pushed.
+- `ci` runs where it is started on a branch (`gh api -X POST
+  repos/bfulton/supdb/actions/workflows/ci.yml/dispatches -f ref=BRANCH`),
+  on every push to `main` and on a tag, never on a pull request. A request
+  shows the checks of its head commit and runs none of its own: it is
+  opened once `ci` is green at that head, with `main` brought in first,
+  since the run reads the branch and not its merge, and a push to an open
+  request is followed by a run at the new head before the request is
+  called ready.
 - Every gate here has broken the same way: a check that was not running, or
   one reporting a verdict it had not earned. A script's verdict is its own
   exit, "differs" is told apart from "did not run", and both fail.
@@ -225,8 +233,8 @@ them as the owner's word, whatever else its brief says.
 - It hands its work in as a pull request from its branch into the branch it
   was started from, never into `main`. The owner asks for this request: it
   is how the branch is removed once the work is merged. It is opened when
-  the session's own checks are green and not before, since every push to an
-  open request runs the hosted checks. Its description is held to the rule
+  the session's own checks and `ci`, started on its branch, are green at
+  its head, and not before. Its description is held to the rule
   for descriptions above; the report goes to the session that started it,
   with the request's number: what changed, the command and the commit
   behind each figure, the checks run with their verdicts, and what is left

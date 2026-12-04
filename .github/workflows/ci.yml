@@ -6,12 +6,20 @@ name: ci
 # builds and passes its own tests against this engine, and the `quick` job
 # measures: one quick-scale run of every arm, gated against the committed
 # series in bench/runs/, with the figures drawn from the row it wrote.
+#
+# It runs where it is started on a branch, by hand, on every push to main
+# and on a tag, and not on a pull request. A request shows the checks its
+# head commit carries, so a change is checked whole on its branch, with
+# main brought in, before its request is opened, and a request arrives
+# with nothing left to run: run on the request as well, the same jobs ran
+# again once it was open, and again at each push to it. A run on a branch
+# reads the branch and not its merge into main, which the run after the
+# merge reads.
 
 on:
   push:
     branches: [main]
     tags: ['*']
-  pull_request:
   workflow_dispatch:
     inputs:
       arms:
@@ -106,9 +114,9 @@ jobs:
         run: ./bench/target/release/bench machine | tee -a "$GITHUB_STEP_SUMMARY"
 
   quick:
-    # One quick-scale measurement on a hosted runner. It gates the pull
-    # request on the gate's terms -- worse than every one of the last ten
-    # rows of this runner's class in bench/runs/ -- and until that class has
+    # One quick-scale measurement on a hosted runner. It gates the change
+    # on the gate's terms -- worse than every one of the last ten rows of
+    # this runner's class in bench/runs/ -- and until that class has
     # ten rows it fails on a kill alone, prints what it read against the
     # rows the class has, and proves the runner, the gate and the renderer
     # work end to end. The row and the figures are published as artifacts;
@@ -164,7 +172,9 @@ jobs:
     # scripts/ratchet.py) against the commit the change is made on: a list
     # grown past what scripts/raises.txt declares fails. The tests in the
     # test job see one tree; this job sees the base as well, so it needs
-    # the whole history.
+    # the whole history. A push names its before; a run started on a branch
+    # has no event's value to pass, and its base is where the branch left
+    # main (scripts/base.sh).
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -174,7 +184,6 @@ jobs:
           fetch-depth: 0
       - name: The lists, against the base
         env:
-          SUPDB_PR_BASE: ${{ github.event.pull_request.base.sha }}
           SUPDB_PUSH_BEFORE: ${{ github.event.before }}
         run: sh scripts/check.sh lists
 

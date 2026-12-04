@@ -4864,20 +4864,18 @@ const CI_IF: &[(&str, &str, &str)] = &[(
 /// The workflow's triggers, by path under `on:` and value, matched whole
 /// both ways (a person's inputs to `workflow_dispatch` are read by the
 /// keys above): a trigger dropped or narrowed is a change on which no job
-/// runs, and so a group nobody runs there.
+/// runs, and so a group nobody runs there. A pull request is not one of
+/// them: a request shows the checks of its head commit, which the run
+/// started on its branch made before the request was opened (CLAUDE.md,
+/// "Checks"), and a trigger on the request ran every job a second time.
 const CI_ON: &[(&str, &str, &str)] = &[
     ("push", "", "a push runs every job"),
     ("push.branches", "[main]", "the main line, every push to it"),
     ("push.tags", "['*']", "a tag, every one"),
     (
-        "pull_request",
-        "",
-        "every pull request, whatever its branch",
-    ),
-    (
         "workflow_dispatch",
         "",
-        "a run by hand, which the quick job's arms are for",
+        "a run started on a branch, which is how a change is checked before its request is opened, and what the quick job's arms are for",
     ),
 ];
 
@@ -5300,7 +5298,7 @@ const CI_CHECKS: &[(&str, CiOn)] = &[
 const CI_OTHER: &[(&str, &str)] = &[
     (
         ".github/workflows/bank-row.yml",
-        "after a merge to main, proposes the hosted runners' quick rows as a pull request, which ci.yml then checks",
+        "after a merge to main, proposes the hosted runners' quick rows as a branch for a pull request, which ci.yml checks where it is started on that branch",
     ),
     (
         ".github/workflows/cost.yml",
@@ -6157,7 +6155,7 @@ fn a_ci_step_that_checks_outside_check_sh_fails() {
     // environment the test does not list, a key it does not know, an
     // anchor, and a step that is two things.
     let lists = "        run: sh scripts/check.sh lists\n";
-    let based = "          SUPDB_PR_BASE: ${{ github.event.pull_request.base.sha }}\n          SUPDB_PUSH_BEFORE: ${{ github.event.before }}\n        run: sh scripts/check.sh lists\n";
+    let based = "          SUPDB_PUSH_BEFORE: ${{ github.event.before }}\n        run: sh scripts/check.sh lists\n";
     let cross = "      - name: Build and test under emulation\n";
     let edits: &[(&str, &str, &str)] = &[
         (lists, "        if: false\n        run: sh scripts/check.sh lists\n", "an `if:` the test does not list"),
@@ -6169,7 +6167,7 @@ fn a_ci_step_that_checks_outside_check_sh_fails() {
         (based, "          SUPDB_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}\n        run: sh scripts/check.sh lists\n", "the environment `SUPDB_BASE"),
         (lists, "        env:\n          SUPDB_BASE: HEAD\n        run: sh scripts/check.sh lists\n", "the environment `SUPDB_BASE: HEAD`"),
         (lists, "        env:\n          RATCHET_RED_STEPS: B\n        run: sh scripts/check.sh lists\n", "the environment `RATCHET_RED_STEPS: B`"),
-        (based, "          SUPDB_PR_BASE: ${{ github.event.pull_request.base.sha }}\n          SUPDB_PUSH_BEFORE: ${{ github.event.before }}\n          COST_PROBES: read\n        run: sh scripts/check.sh lists\n", "the environment `COST_PROBES: read`"),
+        (based, "          SUPDB_PUSH_BEFORE: ${{ github.event.before }}\n          COST_PROBES: read\n        run: sh scripts/check.sh lists\n", "the environment `COST_PROBES: read`"),
         ("env:\n  CARGO_TERM_COLOR: always\n", "env:\n  CARGO_TERM_COLOR: always\n  SUPDB_BASE: HEAD\n", "the environment `SUPDB_BASE: HEAD`"),
         ("  wasm:\n", "  wasm:\n    env:\n      COST_BASE: HEAD\n", "the environment `COST_BASE: HEAD`"),
         ("  wasm:\n", "  wasm:\n    defaults:\n      run:\n        working-directory: bench\n", "the key `defaults`"),
@@ -6182,7 +6180,7 @@ fn a_ci_step_that_checks_outside_check_sh_fails() {
         ("  wasm:\n", "  wasm:\n    env: {COST_BASE: HEAD}\n", "a step the test cannot read"),
         ("        if: always()\n", "        if: failure()\n", "an `if:` the test does not list"),
         // A name the test lists, with a value it does not.
-        ("          SUPDB_PR_BASE: ${{ github.event.pull_request.base.sha }}\n", "          SUPDB_PR_BASE: HEAD~1\n", "the environment `SUPDB_PR_BASE: HEAD~1`"),
+        ("          SUPDB_PUSH_BEFORE: ${{ github.event.before }}\n", "          SUPDB_PUSH_BEFORE: HEAD~1\n", "the environment `SUPDB_PUSH_BEFORE: HEAD~1`"),
         // An input the test lists for another action.
         ("          fetch-depth: 0\n", "          fetch-depth: 0\n          path: elsewhere\n", "the input `path` of `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1`"),
         // A list where the workflow has none, and a step's keys with no step.
@@ -6261,7 +6259,18 @@ fn a_ci_step_that_checks_outside_check_sh_fails() {
     assert!(e.contains("the key `env`"), "{e}");
     // The triggers: every one the test lists, with its value, and no other.
     for (from, to, want) in [
-        ("  pull_request:\n", "", "the trigger `pull_request`"),
+        (
+            "  workflow_dispatch:\n",
+            "",
+            "the trigger `workflow_dispatch`",
+        ),
+        // A pull request's trigger back: every job a second time, on a
+        // request whose head its branch's run has already answered for.
+        (
+            "  workflow_dispatch:\n",
+            "  pull_request:\n  workflow_dispatch:\n",
+            "the trigger `pull_request: ` is on no list",
+        ),
         (
             "  push:\n    branches: [main]\n",
             "  push:\n    branches: [never]\n",
