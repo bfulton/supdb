@@ -17740,9 +17740,10 @@ impl MemTable {
     /// every staged entry and chunk, so the batch is dropped by leaving
     /// the table that holds it and not by cutting it out.
     ///
-    /// A tombstone with a value laid directly behind it is a put's
-    /// (`push_tomb_chunk`) and is made again as one, so that the next put
-    /// of the key finds the shape it overwrites (`MemTable::overwrite`).
+    /// A put is made again as its delete and its append, which read as it
+    /// does, and never through `put`: a second caller takes `put` out of
+    /// the store's own (`Db::put_pinned`), 25 instructions a put by
+    /// `cost`.
     /// `fresh` is left marked committed to its end.
     #[cold]
     #[inline(never)]
@@ -17779,14 +17780,6 @@ impl MemTable {
                     let v = self.value_at(at as usize);
                     fresh.append(w.by_ref(), hash, key, v, rd);
                     bytes += key.len() + v.len();
-                } else if i > 0
-                    && offs[i - 1] == at + CHUNK_HDR as u64
-                    && !self.is_tomb(offs[i - 1])
-                {
-                    i -= 1;
-                    let v = self.value_at(offs[i] as usize);
-                    fresh.put(w.by_ref(), hash, key, v, rd, false);
-                    bytes += key.len() + 16 + key.len() + v.len();
                 } else {
                     fresh.delete(w.by_ref(), hash, key, rd);
                     bytes += key.len() + 16;
@@ -45085,6 +45078,10 @@ impl Db {
     /// one opened under a key a handle wrote made a piece open above over
     /// keys the shared table's pieces held beside it: partitions promoted
     /// from them did not tile, and a merge refused its own key.
+    ///
+    /// Out of line: inlined, what it calls is laid out in the append's
+    /// own frame (`append_pinned`), and the append paid for it by `cost`.
+    #[inline(never)]
     fn refresh_max_key(&mut self) {
         self.max_key_stale = false;
         let st = self.state();
