@@ -1591,6 +1591,25 @@ it is either a win or a broken measurement, and a person should know which.
 
 Fewer than three prior rows: no band, and the gate says so.
 
+Fewer than ten: a **thin band**. The row is read against the rows the class
+has, each quantity worse than every one of them is printed as that, and none
+of them fails the row. A cell's CI is of one sitting's reps, and what one
+engine reads from one sitting to the next is in the window's rows and
+nowhere else: three rows are three sittings' spread, and a fourth sitting of
+the same engine lies outside them somewhere in two thousand cells. Replayed
+over the series, each row against only its last rows, of the 46 quick rows
+with ten before them a comparator, code no engine change touches, read below
+every one of its last three rows in 20, of its last five in 9 and of its
+last ten in 7 (`python3 scripts/band_depth.py`, at `0a502e0`). The case that
+asked: two hosted sittings of one engine, each failed against one class's
+three rows, on sixteen and fifteen of 2,288 quantities and no cell in both;
+the first's cells stood at 0.94-0.98 of the three rows' median where the
+second read 1.03-1.08, and the second's rates at 0.94-0.98 where the first
+had read 0.99-1.02 (`bench gate ROW` over the `quick-row` artifacts of
+`ci`'s runs 47367585233 and 47412032200). The controls read at any depth as
+they do in a window, since they fail nothing, and a kill fails the row at
+any depth.
+
 A row with a pass killed under its bound fails whatever its cells read,
 and the gate names each kill: its roster did not fit the bound, which is
 the number to move. That holds a kill in a rep the run cut and took
@@ -1650,6 +1669,12 @@ The price is a verdict withheld when the machine dips and the engine is
 fine. Over the twenty-six rows banked in this class, the floors call the
 machine out of band on five, and in only one of those does that withhold a
 verdict that would otherwise have been given.
+
+The thin band's price is a class's first ten rows, which get a report and no
+verdict: a step lands unfailed where a class is new and is caught where one
+is deep. A hosted runner's label has landed on five CPU models and none
+holds ten rows, so that is where it is paid (ROADMAP, "A verdict on a hosted
+class").
 
 That is the whole rule. The window is the only parameter and it is stated
 once, here.

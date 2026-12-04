@@ -483,23 +483,15 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   implementer and part `/proc/cpuinfo` does print), the rows already
   banked keep the class they have, and a test holds both.
 
-- [ ] **A band of a class's first rows.** `ci`'s `quick` read red on the Xeon
-  6975P-C class twice against its three rows, at `80ca119c` (run 47367585233)
-  and at #77's head (run 47412032200), one engine source under both. The
-  first flagged sixteen of 2,288 quantities, supdb arms' two- and
-  three-thread `scan` and `scan-mixed` rates at a hundred and three hundred
-  thousand keys at 0.96-0.97 of the three rows' median; the second read those
-  cells at 1.04-1.07 and flagged fifteen others, the three-thread scans at
-  ten and thirty thousand keys at 0.94 and 0.97, which the first had read at
-  1.01 and 0.99, and one arm's `device_bytes_per_byte` two thousandths over
-  three rows that agree to one (`bench gate ROW --runs bench/runs` over each
-  run's `quick-row` artifact). A threaded scan's reps agree to a percent
-  within a sitting and its sittings stand several apart, so the error bars of
-  three rows are narrower than the cell, and the comparators' same cells
-  stayed in band and withheld nothing. Done when the gate draws a rate's band
-  from what one engine reads across the class's sittings, or says "no band
-  yet" until its rows can carry one, and both rows read green by it beside a
-  forged step of the same size that reads red.
+- [ ] **A verdict on a hosted class.** `ci`'s `quick` and the bank's rows
+  land on whichever host the hour gives the runner's label, five x86 CPU
+  models so far, and a class short of the window's ten rows is a thin band:
+  read, reported, and failed on by a kill alone (`bench/DESIGN.md`, "The
+  gate"). No hosted class holds ten quick rows, and no class of the `full`
+  scale does, so a pull request's measurement gives no verdict of the engine
+  there, and a step is caught where a class is deep. Done when a hosted
+  `quick` fails a forged step and passes two sittings of one engine, on a
+  class with no rows of its own.
 
 - [ ] **The paged log's walk at the plain walk's count.** An open walks a
   paged log where it lies (`Wal::replay_frames`, `Laid`), with no copy of
