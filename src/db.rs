@@ -19016,12 +19016,8 @@ impl MemTable {
         if self.rewrites && !self.closed.load(AtomicOrdering::SeqCst) {
             // The old value read out first, under the lock no writer of
             // this key can take, then overwritten where it lies.
-            let back = Unwound(c.lock, v);
-            for old in live[..n].iter().rev() {
-                // SAFETY: the first `n` are written.
-                f(unsafe { old.assume_init() });
-            }
-            std::mem::forget(back);
+            // SAFETY: the first `n` are written.
+            unsafe { give_held(c.lock, v, &live[..n], f) };
             if self.rewrite_in_place(head, value) {
                 c.lock.store(v + 2, AtomicOrdering::Release);
                 l.rewrites += 1;
@@ -19041,12 +19037,8 @@ impl MemTable {
         // The old values are read before the head moves off them; the
         // bytes stay where they are past it, under this thread's pin. An
         // unwind here leaves the chunk laid and no head on it.
-        let back = Unwound(c.lock, v);
-        for old in live[..n].iter().rev() {
-            // SAFETY: the first `n` are written.
-            f(unsafe { old.assume_init() });
-        }
-        std::mem::forget(back);
+        // SAFETY: the first `n` are written.
+        unsafe { give_held(c.lock, v, &live[..n], f) };
         c.head.store(chunk + 1, AtomicOrdering::Release);
         c.count.store(1, AtomicOrdering::Relaxed);
         c.lock.store(v + 2, AtomicOrdering::Release);
@@ -19739,6 +19731,41 @@ impl Drop for Unwound<'_> {
     fn drop(&mut self) {
         self.0.store(self.1, AtomicOrdering::Release);
     }
+}
+
+/// A key's values `live`, newest first, given to `f` oldest first inside
+/// the hold of the stripe `lock`, taken at `v`, which an unwind out of `f`
+/// gives back (`Unwound`). One value, which is what a key holds after a
+/// put or a read-modify-write, is one call and no loop; the loop for more
+/// is written with its test at its foot, since with a guard to unwind to
+/// the compiler leaves a `for` over the values with its test at the head
+/// and its closure's two words in memory.
+///
+/// # Safety
+/// Every element of `live` is written.
+#[inline(always)]
+unsafe fn give_held(
+    lock: &AtomicU32,
+    v: u32,
+    live: &[std::mem::MaybeUninit<&[u8]>],
+    f: &mut dyn FnMut(&[u8]),
+) {
+    let back = Unwound(lock, v);
+    if let [one] = live {
+        // SAFETY: written, as the caller says.
+        f(unsafe { one.assume_init() });
+    } else if !live.is_empty() {
+        let mut i = live.len();
+        loop {
+            i -= 1;
+            // SAFETY: inside `live`, and written, as the caller says.
+            f(unsafe { live.get_unchecked(i).assume_init() });
+            if i == 0 {
+                break;
+            }
+        }
+    }
+    std::mem::forget(back);
 }
 
 /// A shared table's stripe taken from even to odd, waiting while another
@@ -67495,7 +67522,7 @@ mod threading {
 mod shared_table {
     use super::{
         slot_of, BlockShape, LeanRead, LeanWrite, MemTable, Readers, SharedRmw, SharedWrite,
-        TableLocal, LEAN_COPY, NO_CHUNK, RECYCLE_BATCH, SLOT_TENTATIVE,
+        TableLocal, LEAN_COPY, LIVE_SMALL, NO_CHUNK, RECYCLE_BATCH, SLOT_TENTATIVE,
     };
     use std::sync::atomic::Ordering::{Acquire, Relaxed};
 
@@ -67675,6 +67702,88 @@ mod shared_table {
         assert!(matches!(done, SharedRmw::Whole(true)));
         assert_eq!(got, vec![b"first".to_vec()]);
         assert_eq!(head_value(&m, &k), Some(Some(b"second".to_vec())));
+    }
+
+    /// The layered read-modify-write gives a key's values oldest first and
+    /// each once, however many its chain holds over its tombstone: none,
+    /// one, and every count up to what the read keeps beside its lock
+    /// (`LIVE_SMALL`). In both tables: one that rewrites in place, whose
+    /// closure runs before the put is tried where the value lies, and one
+    /// that does not, whose closure runs past the chunk laid for the put.
+    /// One value more than the read keeps is no whole read (`Spread`),
+    /// with nothing given and nothing put.
+    #[test]
+    fn a_layered_rmw_gives_every_value_once_and_oldest_first() {
+        for rewrites in [false, true] {
+            let m = if rewrites {
+                rewriting(1 << 20)
+            } else {
+                table(1 << 20)
+            };
+            assert_eq!(m.rewrites, rewrites, "the table each path is for");
+            let mut l = TableLocal::default();
+            // The key's values over its tombstone, oldest first: copied
+            // under the record's lock where the table rewrites, and read
+            // where they lie where it does not.
+            let held = |k: &[u8]| {
+                if rewrites {
+                    let (values, tomb) = copied(&m, k).expect("the key is there");
+                    assert!(tomb, "a put's chain ends at its tombstone");
+                    return values;
+                }
+                let (_, e) = m.probe_entry(m.hash(k), k).expect("the key is there");
+                let (mut at, mut values) = (MemTable::head(e), Vec::new());
+                while !m.is_tomb(at) {
+                    values.push(m.value_at(at as usize).to_vec());
+                    at = m.chunk_prev(at);
+                    assert_ne!(at, NO_CHUNK, "a put's chain ends at its tombstone");
+                }
+                values.reverse();
+                values
+            };
+            for n in 0..=LIVE_SMALL + 1 {
+                let k = key(n as u64);
+                let h = m.hash(&k);
+                // A put, and over it a delete or `n - 1` appends: `n`
+                // values over a tombstone, each of a length and a byte of
+                // its own.
+                let vals: Vec<Vec<u8>> = (0..n).map(|i| vec![b'a' + i as u8; 3 + i]).collect();
+                let first = vals.first().map_or(&b"gone"[..], |v| v);
+                assert!(m.write_shared(&mut l, None, h, &k, SharedWrite::Put(first)));
+                if n == 0 {
+                    assert!(m.write_shared(&mut l, None, h, &k, SharedWrite::Delete));
+                }
+                for v in vals.iter().skip(1) {
+                    assert!(m.write_shared(&mut l, None, h, &k, SharedWrite::Append(v)));
+                }
+                assert_eq!(held(&k), vals, "premise: {n} values over a tombstone");
+                let mut got = Vec::new();
+                let done = m.rmw_shared(&mut l, None, h, &k, b"the put", &mut |old| {
+                    got.push(old.to_vec())
+                });
+                if n > LIVE_SMALL {
+                    assert!(matches!(done, SharedRmw::Spread), "{n} values read whole");
+                    assert!(got.is_empty(), "{n} values: given {}", got.len());
+                    assert_eq!(held(&k), vals, "{n} values: a put with no read");
+                    continue;
+                }
+                assert!(matches!(done, SharedRmw::Whole(true)), "{n} values");
+                assert_eq!(got, vals, "{n} values, rewriting {rewrites}");
+                assert_eq!(held(&k), vec![b"the put".to_vec()], "{n} values");
+            }
+            // And one value of the put's length, which a table that
+            // rewrites overwrites where it lies, after the closure.
+            let k = key(1);
+            let before = l.rewrites;
+            let mut got = Vec::new();
+            let done = m.rmw_shared(&mut l, None, m.hash(&k), &k, b"PUT two", &mut |old| {
+                got.push(old.to_vec())
+            });
+            assert!(matches!(done, SharedRmw::Whole(true)));
+            assert_eq!(got, vec![b"the put".to_vec()]);
+            assert_eq!(held(&k), vec![b"PUT two".to_vec()]);
+            assert_eq!(l.rewrites - before, u64::from(rewrites), "in place");
+        }
     }
 
     /// Four writers released together put one set of keys over and over --
@@ -68449,6 +68558,67 @@ mod shared_table {
             LEAN_COPIED.with(|h| h.borrow().is_none()),
             "the overwrite ran"
         );
+    }
+
+    /// A read-modify-write that overwrites where the value lies holds the
+    /// record's lock from its closure's return to its own release, on the
+    /// lean path and on the layered: parked inside the lock, past the
+    /// closure and before the bytes (`MemTable::hold_rewrite`), it has the
+    /// word odd, and leaves it two on once it is let go. The guard an
+    /// unwind out of the closure drops (`Unwound`) is forgotten where the
+    /// closure returns: one that outlived the return gave the lock back,
+    /// as taken, before the bytes were written, to any reader or writer of
+    /// the key.
+    #[test]
+    fn an_rmw_that_overwrites_holds_its_lock_from_its_closure_to_its_write() {
+        use std::sync::atomic::Ordering::AcqRel;
+        for layered in [false, true] {
+            let m: &'static MemTable = Box::leak(Box::new(rewriting(1 << 20)));
+            let k = key(1);
+            let mut l = TableLocal::default();
+            assert!(m.write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&[1u8; 100])));
+            let before = lock_of(m, &k);
+            assert_eq!(before & 1, 0, "premise: no writer in the record");
+            m.rewrite_hold.fetch_or(1, AcqRel);
+            let writer = std::thread::spawn(move || {
+                let mut l = TableLocal::default();
+                let mut given = Vec::new();
+                let mut give = |v: &[u8]| given.push(v.to_vec());
+                let h = m.hash(&k);
+                let done = if layered {
+                    matches!(
+                        m.rmw_shared(&mut l, None, h, &k, &[2u8; 100], &mut give),
+                        SharedRmw::Whole(true)
+                    )
+                } else {
+                    m.lean_overwrite(&mut l, h, &k, &[2u8; 100], Some(&mut give)) == LeanWrite::Done
+                };
+                (done, given, l.rewrites)
+            });
+            let t = std::time::Instant::now();
+            while m.rewrite_hold.load(Acquire) & 2 == 0 && t.elapsed().as_secs() < 60 {
+                std::thread::yield_now();
+            }
+            // Read, and the hold let go before anything is asserted, so
+            // that a failure leaves no thread parked.
+            let (parked, held) = (m.rewrite_hold.load(Acquire) & 2 != 0, lock_of(m, &k));
+            m.rewrite_hold.fetch_and(!1, AcqRel);
+            let (done, given, rewrites) = writer.join().unwrap();
+            assert!(
+                parked,
+                "premise: the overwrite waits inside its lock (layered {layered})"
+            );
+            assert_eq!(
+                held,
+                before + 1,
+                "the lock while the overwrite waits (layered {layered})"
+            );
+            assert!(done, "layered {layered}");
+            assert_eq!(given, vec![vec![1u8; 100]]);
+            assert_eq!(rewrites, 1, "in place (layered {layered})");
+            assert_eq!(lock_of(m, &k), before + 2);
+            assert_eq!(lean(m, &k), ("done", vec![vec![2u8; 100]]));
+        }
     }
 
     /// A lean overwrite writes a value of its key's value's length where it
