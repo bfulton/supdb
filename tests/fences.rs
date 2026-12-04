@@ -1785,7 +1785,7 @@ fn tied_keys_through_a_stores_life(arm: &str, opts: &dyn Fn() -> Options, expect
             parts.iter().all(|p| p.lo.len() <= 1024),
             "{what}: a fence past the cap"
         );
-        any_fitted |= parts.iter().any(|p| p.fitted);
+        any_fitted |= !short_names(&d).is_empty();
         hold_store(&format!("{what}, loaded"), &db, &model);
 
         // A snapshot of the store as it stands, then writes on either
@@ -1844,7 +1844,7 @@ fn tied_keys_through_a_stores_life(arm: &str, opts: &dyn Fn() -> Options, expect
         snap.release();
         drop(snap);
         let parts = db.partition_ranges();
-        any_fitted |= parts.iter().any(|p| p.fitted);
+        any_fitted |= !short_names(&d).is_empty();
         assert!(parts[0].lo.is_empty() && parts[parts.len() - 1].hi.is_none());
         for w in parts.windows(2) {
             assert_eq!(
@@ -1867,7 +1867,7 @@ fn tied_keys_through_a_stores_life(arm: &str, opts: &dyn Fn() -> Options, expect
                 "{what}: the partitions tile, reopened"
             );
         }
-        any_fitted |= parts.iter().any(|p| p.fitted);
+        any_fitted |= !short_names(&d).is_empty();
         hold_store(&format!("{what}, opened"), &db, &model);
 
         // Writes the log alone holds, over every boundary, and a kill.
@@ -2005,9 +2005,8 @@ fn a_kill_leaves_partitions_under_short_names_that_the_open_sweeps_or_keeps_by_t
     db.settle().unwrap();
     let parts = db.partition_ranges();
     assert!(
-        parts.len() >= 4 && parts.iter().filter(|p| p.fitted).count() >= parts.len() - 2,
-        "premise: partitions under short names: {} of {}",
-        parts.iter().filter(|p| p.fitted).count(),
+        parts.len() >= 4 && parts.iter().skip(1).all(|p| p.lo.len() > 300),
+        "premise: {} partitions fenced past the keys' prefix",
         parts.len()
     );
     let standing = short_names(&d);

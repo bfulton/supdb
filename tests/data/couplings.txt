@@ -93,6 +93,7 @@ src/db.rs	Db::open	pager	code	6	stays	the open names the mode; S5 takes one ciph
 src/db.rs	Db::open	vault (field or module word)	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::open	vault/pager method	code	7	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::open	vault::Held	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
+src/db.rs	Db::open	vault::fitted	code	1	stays	the open gives its listing the slot's name for each segment the directory holds under a shorter one, a name past what a directory takes, before any check or sweep reads the listing
 src/db.rs	Db::open	vault::Vault	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::open	vault::real	code	1	S6	the log's pass-by-name surfaced in the engine (check 2.3)
 src/db.rs	Db::open	vault::refuse_marked	code	2	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
@@ -130,6 +131,7 @@ src/db.rs	Hold::<item>	impl of a seam or encryption type	code	1	R4	impl MergeRes
 src/db.rs	Hold::<item>	pager	code	1	R4	impl MergeRest for &pager::Hold
 src/db.rs	Hold::open_input	vault::stream	code	1	stays	the hold opens a merge's input beside the store's cache where the merge asks it to (MergeRest::open_input, Options::merge_streams_inputs): a plain store's NoRest maps it
 src/db.rs	Maint::answer	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
+src/db.rs	Maint::apply_promotion	vault::one_name	code	1	stays	a promotion asks whether a segment's new name and its old one are one name in the directory, two past what a directory takes whose short forms collide, before it links anything
 src/db.rs	Maint::join_merge	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::join_seal	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::land_front	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)

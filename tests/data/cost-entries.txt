@@ -162,6 +162,7 @@ Db::zpage_left_seals_held	-	a test seam or a counter: reads or sets the store's 
 Db::zpage_leave_seals	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::zpage_stride_nos	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::zpage_stride_foot	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::partition_ranges	-	a test seam: the partitions' fences, bytes and keys, once a call, at no key, entry, block or step of an operation
 Db::segments	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::hold_seal_durable	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::hold_failed_seal_collect	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation

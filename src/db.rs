@@ -7894,9 +7894,6 @@ pub struct PartitionRange {
     pub hi: Option<Vec<u8>>,
     pub bytes: u64,
     pub keys: usize,
-    /// Whether the directory holds the partition under a name shorter
-    /// than its own (`vault::fitted`), in a store of files.
-    pub fitted: bool,
 }
 
 /// A half-open key range `[lo, hi)`, `None` above meaning unbounded. The
@@ -50447,7 +50444,6 @@ impl Db {
                 hi: s.hi.clone(),
                 bytes: vault::len(self.dir.join(&s.name)).unwrap_or(0),
                 keys: s.blob.keys(),
-                fitted: vault::fits_short(&self.dir, &s.name),
             })
             .collect()
     }

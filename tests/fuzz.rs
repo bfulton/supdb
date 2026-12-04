@@ -1035,14 +1035,24 @@ fn claim(z: &Db, cfg: &Cfg) -> Result<Option<Reader>, String> {
     }
 }
 
-/// `Stats::tailed` for the partitions `db` holds now.
-fn count_tailed(st: &mut Stats, db: &Db) {
-    for p in db.partition_ranges() {
-        if p.lo.len() > 16 || p.hi.as_ref().is_some_and(|h| h.len() > 16) {
-            st.tailed[0] += 1;
-            st.tailed[1] += u64::from(p.fitted);
-        }
-    }
+/// `Stats::tailed` for the partitions `db`, the store at `dir`, holds
+/// now: those with a fence past a word, and the names its directory
+/// holds partitions under that are shorter than their own
+/// (`par-<id>-<sequence>-=<hash>.sup`), which a store of files has.
+fn count_tailed(st: &mut Stats, db: &Db, dir: &std::path::Path) {
+    st.tailed[0] += db
+        .partition_ranges()
+        .iter()
+        .filter(|p| p.lo.len() > 16 || p.hi.as_ref().is_some_and(|h| h.len() > 16))
+        .count() as u64;
+    st.tailed[1] += std::fs::read_dir(dir)
+        .map(|d| {
+            d.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with("par-") && n.contains("-="))
+                .count() as u64
+        })
+        .unwrap_or(0);
 }
 
 fn key_pool(rng: &mut Rng, n: usize) -> Vec<Vec<u8>> {
@@ -3071,8 +3081,8 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     if let Some(c) = z.one_counts() {
                         st.one += c.files + c.reused;
                     }
-                    count_tailed(&mut st, &z);
-                    count_tailed(&mut st, &r);
+                    count_tailed(&mut st, &z, &dz);
+                    count_tailed(&mut st, &r, &dr);
                     st.zreads += z.zpage_counts().reads + z.zpage_counts().scans;
                     st.switches += z.forms_off_counts()[..2].iter().sum::<u64>();
                     st.in_place += z.puts_in_place();
@@ -3311,8 +3321,8 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
     if let Some(c) = z.one_counts() {
         st.one += c.files + c.reused;
     }
-    count_tailed(&mut st, &z);
-    count_tailed(&mut st, &r);
+    count_tailed(&mut st, &z, &dz);
+    count_tailed(&mut st, &r, &dr);
     st.zreads += z.zpage_counts().reads + z.zpage_counts().scans;
     st.switches += z.forms_off_counts()[..2].iter().sum::<u64>();
     st.in_place += z.puts_in_place();
