@@ -1374,3 +1374,27 @@ rules: a job that writes for a gate is taken through that gate before its
 output is wanted; and a proposed row is merged or refused while it is the
 newest, since it is the control of the one after it, and a class whose
 rows wait on branches has no band however many runs it has had.
+
+**A comparator built by its wrapper's build.** The hosted macOS row read
+`supdb` behind `rocksdb-tuned` on every write cell, with RocksDB's durable
+arm at half to three quarters of its unsynced arm where LMDB's and the
+engine's ran at a tenth to a third of theirs. RocksDB flushes the drive on
+Apple only where `HAVE_FULLFSYNC` is defined (`env/io_posix.cc`), which its
+own makefile and CMake file define after testing the host and
+`librocksdb-sys`'s build script does not, so the arm's every commit was an
+`fsync`, which on macOS leaves the write in the drive's cache. The engine's
+commits are `F_FULLFSYNC` there through Rust's `sync_data` (read in the
+standard library's source at the pinned toolchain), as are LMDB's and the
+log floor's. The crate left five more of RocksDB's platform macros out on
+Linux; given them, RocksDB's operations took the same instructions to a
+fiftieth of a percent and its fdatasyncs the same time, and two sittings of
+the two binaries alternated read its durable writes a twentieth slower in
+one order and a seventieth faster in the other, with LMDB, identical code in
+both, moving as much by cell (the pull request that gave them). `.cargo/config.toml` names every macro RocksDB's own build
+defines on the target, and `scripts/rocksdb_platform.py` runs that build's
+detection on the host in `lint` and fails where the list differs. The
+rules: a comparator is compiled as its own build compiles it on the host,
+and the wrapper's build script is read against that build's detection, not
+trusted to have made it; and a guarantee a group is matched on is read in
+each platform's syscalls, since the call a library makes for "sync" is a
+choice its build made.
