@@ -113,6 +113,10 @@ fn workload_noun(w: &str) -> &'static str {
         "ycsbs-D" => "YCSB-D, read-latest (95/5 read/insert, latest)",
         "ycsbs-E" => "YCSB-E, short ranges (95/5 scan/insert, scrambled zipfian)",
         "ycsbs-F" => "YCSB-F, read-modify-write (50/50, scrambled zipfian)",
+        "threads-A" => "Reads and updates from several threads (50/50, scrambled zipfian)",
+        "threads-A-uniform" => "Reads and updates from several threads (50/50, uniform)",
+        "threads-RMW" => "Read-modify-writes from several threads (scrambled zipfian)",
+        "threads-RMW-uniform" => "Read-modify-writes from several threads (uniform)",
         _ => "",
     }
 }
@@ -164,19 +168,32 @@ type Groups = BTreeMap<(String, String, String, Guarantee), BTreeMap<String, Vec
 pub struct Rendered {
     pub path: PathBuf,
     pub title: String,
+    /// The guarantee the figure compares within.
+    guarantee: Guarantee,
+    /// When the row it was drawn from was banked.
+    utc: String,
 }
 
-/// Render every figure for the latest row of `scale` in each class under
-/// `runs/`, into `out/<class-slug>/`, and copy the newest class's set --
-/// the class of the row most recently banked -- into `out/latest/`, so a
-/// document can embed a figure by a path that survives a change of host
+/// Render the figures of `scale` for each class under `runs/`, into
+/// `out/<class-slug>/`: each guarantee's from the class's newest row that
+/// draws any of that guarantee. A row is of the arms it ran, and a row of
+/// some of the roster's (`bench run --arms`) is the newest of the
+/// guarantees it carries and of no other: the full rows of the memory
+/// group alone, banked after a row of the whole roster, took the durable
+/// and the buffered figures off the page with them when a class's figures
+/// were its newest row's. Then a copy into `out/latest/`, each guarantee's
+/// figures from the class whose row of them is the newest, so a document
+/// can embed a figure by a path that survives a change of host
 /// (`docs/figures/`, the README). The index lists the classes' own files.
 /// Returns what was written. A function of the rows alone: drawn twice
 /// from the same rows it writes the same bytes, which is what lets the
 /// gate hold a committed set to them (`scripts/figures.sh --check`).
 pub fn render_all(runs: &Path, out: &Path, scale: Scale) -> io::Result<Vec<Rendered>> {
     let dir = runs.join(scale.as_str());
-    let mut latest: BTreeMap<String, Row> = BTreeMap::new();
+    // A class's rows by when they were banked, and whether its keys are
+    // the numbered ones. The rows are read again one at a time below: a
+    // scale's rows together are hundreds of megabytes parsed.
+    let mut classes: BTreeMap<String, (bool, Vec<(String, PathBuf)>)> = BTreeMap::new();
     if let Ok(rd) = std::fs::read_dir(&dir) {
         for e in rd.flatten() {
             let p = e.path();
@@ -184,52 +201,69 @@ pub fn render_all(runs: &Path, out: &Path, scale: Scale) -> io::Result<Vec<Rende
                 continue;
             }
             let r = Row::read(&p)?;
-            let c = r.class();
-            match latest.get(&c) {
-                Some(have) if have.utc >= r.utc => {}
-                _ => {
-                    latest.insert(c, r);
-                }
-            }
+            let class = classes
+                .entry(r.class())
+                .or_insert_with(|| (r.keys.is_numbered(), Vec::new()));
+            class.1.push((r.utc, p));
         }
     }
-    let mut written = Vec::new();
-    for (class, row) in &latest {
+    let mut written: Vec<Rendered> = Vec::new();
+    for (class, (_, rows)) in &mut classes {
+        rows.sort_by(|a, b| b.cmp(a));
         let sub = out.join(class.replace('/', "_"));
         std::fs::create_dir_all(&sub)?;
-        written.extend(render_row(row, &sub)?);
+        let mut drawn: Vec<Guarantee> = Vec::new();
+        for (_, path) in rows.iter() {
+            if GUARANTEES.iter().all(|g| drawn.contains(g)) {
+                break;
+            }
+            let w = render_row(&Row::read(path)?, &sub, &drawn)?;
+            for r in &w {
+                if !drawn.contains(&r.guarantee) {
+                    drawn.push(r.guarantee);
+                }
+            }
+            written.extend(w);
+        }
     }
     if !written.is_empty() {
         write_index(out, &written)?;
     }
-    // The newest class's set, among the classes of the numbered keys: the
-    // series the documents' figures are of. A row of another shape of keys
-    // is a series beside it, drawn under its own class above, and takes
-    // this copy only where no row of numbered keys is there to.
-    let newest = |numbered: bool| {
-        latest
+    // The copy, among the classes of the numbered keys: the series the
+    // documents' figures are of. A row of another shape of keys is a series
+    // beside it, drawn under its own class above, and takes this copy only
+    // where no row of numbered keys is there to.
+    let numbered = classes.values().any(|(numbered, _)| *numbered);
+    let to = out.join(LATEST);
+    for g in GUARANTEES {
+        let newest = classes
             .iter()
-            .filter(|(_, r)| !numbered || r.keys.is_numbered())
-            .max_by_key(|(_, r)| r.utc.clone())
-    };
-    if let Some((class, _)) = newest(true).or_else(|| newest(false)) {
-        let from = out.join(class.replace('/', "_"));
-        let to = out.join(LATEST);
+            .filter(|(_, (n, _))| *n || !numbered)
+            .filter_map(|(class, _)| {
+                let from = out.join(class.replace('/', "_"));
+                written
+                    .iter()
+                    .find(|r| r.guarantee == g && r.path.starts_with(&from))
+                    .map(|r| (r.utc.clone(), from))
+            })
+            .max();
+        let Some((_, from)) = newest else { continue };
         std::fs::create_dir_all(&to)?;
         for r in written.clone() {
-            if r.path.starts_with(&from) {
+            if r.guarantee == g && r.path.starts_with(&from) {
                 let name = r.path.file_name().expect("a figure has a file name");
                 let copy = to.join(name);
                 std::fs::copy(&r.path, &copy)?;
-                written.push(Rendered {
-                    path: copy,
-                    title: r.title,
-                });
+                written.push(Rendered { path: copy, ..r });
             }
         }
     }
     Ok(written)
 }
+
+/// The guarantees a figure compares within, each drawn from its own newest
+/// row (`render_all`).
+const GUARANTEES: [Guarantee; 3] = [Guarantee::Durable, Guarantee::Buffered, Guarantee::Memory];
 
 /// The directory under a scale's figures that holds a copy of the newest
 /// class's set.
@@ -255,7 +289,9 @@ fn arm_order<'a>(present: impl Iterator<Item = &'a String>) -> Vec<String> {
     order
 }
 
-fn render_row(row: &Row, out: &Path) -> io::Result<Vec<Rendered>> {
+/// The row's figures into `out`, but for the guarantees in `drawn`, which
+/// a newer row of its class drew.
+fn render_row(row: &Row, out: &Path, drawn: &[Guarantee]) -> io::Result<Vec<Rendered>> {
     let mut groups: Groups = BTreeMap::new();
     let mut floors = Floors::default();
     for m in row
@@ -263,6 +299,11 @@ fn render_row(row: &Row, out: &Path) -> io::Result<Vec<Rendered>> {
         .iter()
         .filter(|m| !crate::gate::is_audit(&m.workload))
     {
+        // Before its interval is drawn: an older row is read for the
+        // guarantees no newer one drew, which is most often none of its.
+        if m.size.is_some() && drawn.contains(&m.guarantee) {
+            continue;
+        }
         let Some(size) = m.size else {
             if m.arm == FLOOR_ARM {
                 let med = Samples::new(m.samples.clone()).median();
@@ -330,7 +371,12 @@ fn render_row(row: &Row, out: &Path) -> io::Result<Vec<Rendered>> {
         let (svg, title) = figure(row, &workload, &quantity, &unit, guarantee, &curves, floors);
         let path = out.join(name);
         std::fs::write(&path, svg)?;
-        written.push(Rendered { path, title });
+        written.push(Rendered {
+            path,
+            title,
+            guarantee,
+            utc: row.utc.clone(),
+        });
     }
     Ok(written)
 }
@@ -774,6 +820,18 @@ fn write_index(out: &Path, written: &[Rendered]) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    /// Every threaded mix has its words in a figure's headline: the four
+    /// were drawn with none, so a figure said its thread count and not
+    /// which mix or which keys.
+    #[test]
+    fn every_threaded_mix_has_its_words() {
+        let mixes = crate::run::threaded_workloads();
+        assert_eq!(mixes.len(), 4, "{mixes:?}");
+        for w in mixes {
+            assert_ne!(workload_noun(&w), "", "{w} is drawn with no words");
+        }
+    }
+
     /// Every arm a roster names has its name in a legend: `supdb-nozpages`
     /// joined both rosters and was drawn as "?" in every figure after.
     #[test]
@@ -983,6 +1041,100 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A row of one guarantee's arms is the newest of that guarantee alone.
+    /// Banked after a row of the whole roster in its class, it draws its
+    /// own figures and leaves the other guarantee's standing from the row
+    /// before it, and `latest/` takes each guarantee from the class whose
+    /// row of it is the newest. The full rows of the memory group at
+    /// `acf1c2a` took the durable figures the README embeds out of
+    /// `full/latest/` when a class's figures were its newest row's.
+    #[test]
+    fn a_row_of_one_guarantee_leaves_the_others_figures_from_the_row_before() {
+        let root =
+            std::env::temp_dir().join(format!("supdb-next-figgroups-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let runs = root.join("runs");
+        let (dur, mem) = (Guarantee::Durable, Guarantee::Memory);
+        let row = |utc: &str, cpu: &str, sha: &str, groups: &[Guarantee]| {
+            let mut machine = crate::env::capture();
+            machine.cpu_model = cpu.to_string();
+            machine.mem_limit_bytes = None;
+            let m = |arm: &str, guarantee: Guarantee, v: f64| crate::row::Measurement {
+                workload: "read".to_string(),
+                arm: arm.to_string(),
+                guarantee,
+                size: Some(10_000),
+                quantity: "reads_per_s".to_string(),
+                unit: "reads/s".to_string(),
+                samples: vec![v, v * 1.1, v * 0.9],
+            };
+            let mut measurements = Vec::new();
+            if groups.contains(&dur) {
+                measurements.extend([m("supdb", dur, 2.0e6), m("lmdb", dur, 1.0e6)]);
+            }
+            if groups.contains(&mem) {
+                measurements.extend([m("supdb-held", mem, 3.0e6), m("faster", mem, 2.0e6)]);
+            }
+            Row {
+                utc: utc.to_string(),
+                sha: sha.to_string(),
+                rustc: "test".to_string(),
+                scale: Scale::Full,
+                machine,
+                killed: vec![],
+                resumptions: vec![],
+                keys: Default::default(),
+                build: String::new(),
+                measurements,
+            }
+        };
+        // One class: the whole roster, then the memory group alone.
+        let whole = row("20260101T000000Z", "This Host", "aaaaaaa", &[dur, mem]);
+        let part = row("20260103T000000Z", "This Host", "ccccccc", &[mem]);
+        // Another class, between the two: its durable row is the newest.
+        let other = row("20260102T000000Z", "That Host", "bbbbbbb", &[dur]);
+        assert_eq!(whole.class(), part.class());
+        assert_ne!(whole.class(), other.class());
+        for r in [&whole, &part, &other] {
+            r.write(&runs).unwrap();
+        }
+        let out = root.join("figs");
+        render_all(&runs, &out, Scale::Full).unwrap();
+        let (durable, memory) = (
+            "full-read-reads_per_s-durable.svg",
+            "full-read-reads_per_s-memory.svg",
+        );
+        let text = |d: &Path, n: &str| std::fs::read_to_string(d.join(n)).unwrap();
+        let this = out.join(part.class().replace('/', "_"));
+        let that = out.join(other.class().replace('/', "_"));
+        let latest = out.join(LATEST);
+        // The class of the two rows: the memory figure is the newer row's,
+        // the durable one the older's, which the newer does not draw.
+        assert!(
+            text(&this, memory).contains("ccccccc") && !text(&this, memory).contains("aaaaaaa")
+        );
+        assert!(text(&this, durable).contains("aaaaaaa"));
+        assert!(!that.join(memory).exists() && text(&that, durable).contains("bbbbbbb"));
+        // The copy: each guarantee from the class whose row of it is newest.
+        assert_eq!(text(&latest, memory), text(&this, memory));
+        assert_eq!(text(&latest, durable), text(&that, durable));
+        // The index lists each class's files once.
+        let index = text(&out, "index.html");
+        assert_eq!(index.matches(durable).count(), 2, "{index}");
+        assert_eq!(index.matches(memory).count(), 1, "{index}");
+        // With the newer class's durable row gone, the copy's durable
+        // figure is the older row's of the class that has one.
+        std::fs::remove_dir_all(runs.join("full")).unwrap();
+        for r in [&whole, &part] {
+            r.write(&runs).unwrap();
+        }
+        let alone = root.join("figs-alone");
+        render_all(&runs, &alone, Scale::Full).unwrap();
+        assert!(text(&alone.join(LATEST), durable).contains("aaaaaaa"));
+        assert!(text(&alone.join(LATEST), memory).contains("ccccccc"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The memory guarantee's figures are the pair's: drawn where the held
     /// arm and FASTER both have the cell, with the engine's arm as "supdb"
     /// in the headline and FASTER named, and not drawn where one of them
@@ -1032,7 +1184,7 @@ mod tests {
         ]);
         let out = root.join("both");
         std::fs::create_dir_all(&out).unwrap();
-        let drawn = render_row(&both, &out).unwrap();
+        let drawn = render_row(&both, &out, &[]).unwrap();
         let title = |name: &str| {
             drawn
                 .iter()
@@ -1071,7 +1223,7 @@ mod tests {
         ]);
         let out = root.join("alone");
         std::fs::create_dir_all(&out).unwrap();
-        let drawn = render_row(&alone, &out).unwrap();
+        let drawn = render_row(&alone, &out, &[]).unwrap();
         assert_eq!(drawn.len(), 1, "{drawn:?}");
         assert!(drawn[0]
             .path

@@ -488,6 +488,16 @@ const THREADED: [(&str, ThreadedMix, KeyDist); 4] = [
 ];
 const THREADED_MIX_SEED: u64 = 0x7417;
 
+/// The threaded mixes' workloads by name, for the test of the figures'
+/// words.
+#[cfg(test)]
+pub(crate) fn threaded_workloads() -> Vec<String> {
+    THREADED
+        .iter()
+        .map(|(name, _, _)| format!("threads-{name}"))
+        .collect()
+}
+
 /// The seeds the read and scan passes draw their keys with, named once
 /// since `replay_row` draws the same keys for a model of a store.
 const READ_SEED: u64 = 7;
@@ -2807,6 +2817,8 @@ fn read_phase(
     let mut kb = [0u8; KEY_SIZE];
     let mut g = KeyGen::new(KeyDist::Uniform, size, READ_SEED);
     let c0 = counting.begin();
+    let tail = std::env::var_os("SUPDB_READ_TAIL").is_some();
+    let u0 = if tail { thread_usage() } else { [0; 4] };
     phase_mark(arm, "read", "start");
     let t = Instant::now();
     for _ in 0..reads {
@@ -2818,6 +2830,26 @@ fn read_phase(
     let read_s = t.elapsed().as_secs_f64();
     phase_mark(arm, "read", "end");
     counting.end(c0, "read", "", None, reads);
+    // The pass's reads by percentile, where the row carries the ninety-ninth
+    // alone, and the reading thread's faults of each kind beside them: the
+    // percentile the faults begin at is one minus their share of the reads,
+    // and a pass in a process of its own makes the first touch of every
+    // page it reads.
+    if tail {
+        let u = thread_usage();
+        let us = |p: f64| h.percentile(p) as f64 / 1000.0;
+        eprintln!(
+            "readtail {arm} size {size} reads {reads} p50_us {:.2} p90_us {:.2} p99_us {:.2} p999_us {:.2} p9999_us {:.2} max_us {:.2} minflt {} majflt {}",
+            us(50.0),
+            us(90.0),
+            us(99.0),
+            us(99.9),
+            us(99.99),
+            us(100.0),
+            u[2] - u0[2],
+            u[3] - u0[3]
+        );
+    }
     zpages_refusal(arm, size, ZStage::Read, e.zpages_state())?;
     Ok(read_s)
 }
@@ -5312,6 +5344,11 @@ struct MixKinds {
     /// pass before it, and pays for what that pass left.
     get_first: f64,
     get_max: f64,
+    /// The same of its commits: the mix's first sync is the first the
+    /// device takes after the passes before it, and its flush covers what
+    /// they wrote and nobody synced.
+    commit_first: f64,
+    commit_max: f64,
     irq0: [u64; 2],
     /// The engine's seals and the milliseconds its commits spent freezing
     /// at the mix's start (`seals`, `freeze_ms`; zeros for an engine that
@@ -5339,6 +5376,8 @@ impl MixKinds {
             scan_max: 0.0,
             get_first: 0.0,
             get_max: 0.0,
+            commit_first: 0.0,
+            commit_max: 0.0,
             irq0: if on { irq_counts() } else { [0; 2] },
             seals0: if on { seal_counts(e) } else { [0.0; 2] },
         }
@@ -5346,13 +5385,6 @@ impl MixKinds {
 
     fn start(&self) -> Option<Instant> {
         self.on.then(Instant::now)
-    }
-
-    fn add(slot: &mut (u64, f64), t0: Option<Instant>) {
-        if let Some(t0) = t0 {
-            slot.0 += 1;
-            slot.1 += t0.elapsed().as_secs_f64();
-        }
     }
 
     /// A get's time, into the gets' sum and beside it the first and the
@@ -5366,6 +5398,20 @@ impl MixKinds {
             self.get_max = self.get_max.max(d);
             self.gets.0 += 1;
             self.gets.1 += d;
+        }
+    }
+
+    /// A commit's time, into the commits' sum and beside it the first and
+    /// the longest.
+    fn add_commit(&mut self, t0: Option<Instant>) {
+        if let Some(t0) = t0 {
+            let d = t0.elapsed().as_secs_f64();
+            if self.commits.0 == 0 {
+                self.commit_first = d;
+            }
+            self.commit_max = self.commit_max.max(d);
+            self.commits.0 += 1;
+            self.commits.1 += d;
         }
     }
 
@@ -5388,7 +5434,7 @@ impl MixKinds {
             let irq = irq_counts();
             let seals = seal_counts(e);
             eprintln!(
-                "mixkinds {arm} {mix} size {size} ops {ops} gets {} {:.3} scans {} {:.3} first_us {:.1} {:.1} {:.1} {:.1} max_us {:.1} commits {} {:.3} total {:.3} tlb {} cal {} seals {} freeze {:.3} get_first_us {:.1} get_max_us {:.1}",
+                "mixkinds {arm} {mix} size {size} ops {ops} gets {} {:.3} scans {} {:.3} first_us {:.1} {:.1} {:.1} {:.1} max_us {:.1} commits {} {:.3} total {:.3} tlb {} cal {} seals {} freeze {:.3} get_first_us {:.1} get_max_us {:.1} commit_first_us {:.1} commit_max_us {:.1}",
                 self.gets.0,
                 self.gets.1 * 1e3,
                 self.scans.0,
@@ -5406,7 +5452,9 @@ impl MixKinds {
                 seals[0] - self.seals0[0],
                 seals[1] - self.seals0[1],
                 self.get_first * 1e6,
-                self.get_max * 1e6
+                self.get_max * 1e6,
+                self.commit_first * 1e6,
+                self.commit_max * 1e6
             );
         }
     }
@@ -5593,7 +5641,7 @@ fn ycsb(
             let n = wbuf.len() as u64;
             let t0 = kinds.start();
             flush_ycsb(&mut wbuf, e, wbuf_is_insert)?;
-            MixKinds::add(&mut kinds.commits, t0);
+            kinds.add_commit(t0);
             if wbuf_is_insert {
                 committed += n;
                 if dist == KeyDist::Latest {
@@ -5604,7 +5652,7 @@ fn ycsb(
     }
     let t0 = kinds.start();
     flush_ycsb(&mut wbuf, e, wbuf_is_insert)?;
-    MixKinds::add(&mut kinds.commits, t0);
+    kinds.add_commit(t0);
     let total = t.elapsed().as_secs_f64();
     kinds.report(&*e, arm, mix, size, ops, total);
     Ok(total)

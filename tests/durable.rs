@@ -9544,28 +9544,30 @@ fn a_second_seal_landed_by_a_drain_never_overwrites_the_last_durable_slot() {
     let opts = os_opts(&base());
     let (d, mut db, mut model, t) = os_start("os-two-seals", &opts);
     // A seal in flight when the flush's own seal is handed: the drain
-    // lands both (`join_seal(true)`). The first table is large enough that
-    // its seal is still writing when the flush asks for the drain; timing,
-    // so the attempt is repeated until the watch saw it.
-    let mut n = OS_KEYS;
-    let (mut states, mut failures) = (0, Vec::new());
-    for attempt in 0..20u32 {
-        os_round(&mut db, &mut model, &format!("a{attempt}"), n, OS_KEYS / 2);
-        n += OS_KEYS / 2;
-        db.seal().unwrap();
-        os_round(&mut db, &mut model, &format!("b{attempt}"), n, 100);
-        n += 100;
-        OsTracker::arm(&t, true);
-        db.flush().unwrap();
-        OsTracker::arm(&t, false);
-        db.settle().unwrap();
-        let (k, f) = os_check_built(&t, &model, &opts);
-        states += k;
-        failures.extend(f);
-        if t.lock().unwrap().reached(true) {
-            break;
-        }
-    }
+    // lands both (`join_seal(true)`). The first is kept in flight by the
+    // hold on the poll's landings (`Db::hold_readable_landing`), which the
+    // drain's own joins are not held by, set with nothing in flight and
+    // waited for by the count a poll leaves where it met the seal's
+    // readable phase and landed nothing (`a_torn_second_seal_slot`).
+    let n = OS_KEYS;
+    db.hold_readable_landing(true);
+    os_round(&mut db, &mut model, "a", n, 500);
+    let polls = db.seal_waits().readable_held;
+    db.seal().unwrap();
+    wait_for("the first seal's readable phase held", || {
+        db.seal_waits().readable_held > polls
+    });
+    assert!(
+        db.in_flight().0,
+        "the first seal landed under the hold of its landing"
+    );
+    os_round(&mut db, &mut model, "b", n + 500, 100);
+    OsTracker::arm(&t, true);
+    db.flush().unwrap();
+    OsTracker::arm(&t, false);
+    db.hold_readable_landing(false);
+    db.settle().unwrap();
+    let (states, failures) = os_check_built(&t, &model, &opts);
     db.watch_slot_writes(None);
     drop(db);
     let t = OsTracker::taken(t);
@@ -10593,30 +10595,38 @@ fn a_torn_second_seal_slot(tag: &str, base: Options) {
     db.flush().unwrap();
     db.settle().unwrap();
     // A seal in flight when the flush's own seal is handed: the drain
-    // lands both. Timing, so repeated until the tear was met.
-    let mut n = OS_KEYS;
-    let mut answers = Vec::new();
-    let mut torn = false;
-    for attempt in 0..20u32 {
-        os_round(&mut db, &mut model, &format!("a{attempt}"), n, OS_KEYS / 2);
-        n += OS_KEYS / 2;
-        db.seal().unwrap();
-        os_round(&mut db, &mut model, &format!("b{attempt}"), n, 100);
-        n += 100;
-        db.tear_next_slot_write();
-        answers.push(db.flush().err().map(|e| e.to_string()));
-        answers.push(db.settle().err().map(|e| e.to_string()));
-        torn = answers
-            .iter()
-            .flatten()
-            .any(|e| e.contains("a test tore this manifest slot write"));
-        if torn {
-            break;
-        }
-    }
+    // lands both. The first is kept in flight by the hold on the poll's
+    // landings (`Db::hold_readable_landing`), which the drain's own joins
+    // are not held by, set with nothing in flight and waited for by the
+    // count a poll leaves where it met the seal's readable phase and
+    // landed nothing. Left to the poll, the first seal landed ahead of
+    // the flush with its slot synced, the drain landed one seal and no
+    // write met an owed slot: twenty tries of twenty on a hosted macOS
+    // runner with the store in one file.
+    let n = OS_KEYS;
+    db.hold_readable_landing(true);
+    os_round(&mut db, &mut model, "a", n, 500);
+    let polls = db.seal_waits().readable_held;
+    db.seal().unwrap();
+    wait_for("the first seal's readable phase held", || {
+        db.seal_waits().readable_held > polls
+    });
+    assert!(
+        db.in_flight().0,
+        "{tag}: the first seal landed under the hold of its landing"
+    );
+    os_round(&mut db, &mut model, "b", n + 500, 100);
+    db.tear_next_slot_write();
+    let mut answers = vec![db.flush().err().map(|e| e.to_string())];
+    db.hold_readable_landing(false);
+    answers.push(db.settle().err().map(|e| e.to_string()));
+    let torn = answers
+        .iter()
+        .flatten()
+        .any(|e| e.contains("a test tore this manifest slot write"));
     assert!(
         torn,
-        "{tag}: no drain landed a second seal over an owed slot; the case was not reached: \
+        "{tag}: the drain landed no second seal over an owed slot; the case was not reached: \
          {answers:?}"
     );
     copy_live(&db, &d, &c);

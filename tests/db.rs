@@ -22507,10 +22507,23 @@ fn a_store_that_overwrites_its_puts_answers_the_last_put() {
     }
     db.commit().unwrap();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (keys2, stop2) = (keys.clone(), stop.clone());
+    // The handle's thread reads beside the rounds of puts: it says what it
+    // has read after each pass of the keys, and the writer waits before
+    // each round for a pass more than at its last wait. The thread reads
+    // nothing before the writer's first wait, so that a writer that waits
+    // for nothing has a handle that read nothing: a thread nobody waited
+    // for met the stop before its first read where it had no core until
+    // the rounds were done.
+    let read = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let waited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (keys2, stop2, read2, waited2) = (keys.clone(), stop.clone(), read.clone(), waited.clone());
     let reads = std::thread::spawn(move || {
+        use std::sync::atomic::Ordering::Relaxed;
+        while !waited2.load(Relaxed) && !stop2.load(Relaxed) {
+            std::thread::yield_now();
+        }
         let mut n = 0u64;
-        while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+        while !stop2.load(Relaxed) {
             for k in &keys2 {
                 h.read_all(
                     k,
@@ -22523,11 +22536,24 @@ fn a_store_that_overwrites_its_puts_answers_the_last_put() {
                 .unwrap();
                 n += 1;
             }
+            read2.store(n, Relaxed);
         }
         n
     });
+    // The writer's wait: a pass of the handle's more than `seen`, or the
+    // thread's end by a failure of its own, which the join answers.
+    let another = |seen: &mut u64| {
+        use std::sync::atomic::Ordering::Relaxed;
+        waited.store(true, Relaxed);
+        while read.load(Relaxed) == *seen && !reads.is_finished() {
+            std::thread::yield_now();
+        }
+        *seen = read.load(Relaxed);
+    };
     let before = db.puts_in_place();
+    let mut seen = 0u64;
     for round in 1..200u32 {
+        another(&mut seen);
         for k in &keys {
             let v = fill(round, 24);
             db.put(k, &v);
@@ -22536,7 +22562,11 @@ fn a_store_that_overwrites_its_puts_answers_the_last_put() {
         db.commit().unwrap();
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    assert!(reads.join().unwrap() > 0, "the handle read");
+    let n = reads.join().unwrap();
+    assert!(
+        n >= 199 * keys.len() as u64,
+        "the handle read {n} times, and not a pass of the keys at each round's wait"
+    );
     assert_eq!(
         db.puts_in_place(),
         before,
