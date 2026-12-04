@@ -1577,3 +1577,359 @@ fn keys_sharing_a_long_prefix_partition_as_keys_that_part_early_do() {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+type Model = std::collections::BTreeMap<Vec<u8>, Vec<u8>>;
+
+/// A store's answers held to `model` around every fence in `fences` and
+/// over the whole: `read` a key's values, `count` its count, and `scan`
+/// the keys and values from a key on, up to a limit. Around a fence the
+/// keys asked are the fence, the fence cut one byte short and cut to a
+/// word, the fence with a zero and with `0xff` after it, and the keys of
+/// the model on either side of it; each is read and counted, and scanned
+/// from across the boundary.
+fn hold_around(
+    what: &str,
+    model: &Model,
+    fences: &[Vec<u8>],
+    read: &dyn Fn(&[u8]) -> Vec<Vec<u8>>,
+    count: &dyn Fn(&[u8]) -> u64,
+    scan: &dyn Fn(&[u8], usize) -> Vec<(Vec<u8>, Vec<u8>)>,
+) {
+    let want_scan = |from: &[u8], limit: usize| -> Vec<(Vec<u8>, Vec<u8>)> {
+        model
+            .range(from.to_vec()..)
+            .take(limit)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    };
+    let show = |k: &[u8]| {
+        format!(
+            "{} bytes ending {:?}",
+            k.len(),
+            &k[k.len().saturating_sub(8)..]
+        )
+    };
+    assert_eq!(
+        scan(b"", usize::MAX),
+        want_scan(b"", usize::MAX),
+        "{what}: the whole scan"
+    );
+    let ask = |k: &[u8]| {
+        let want: Vec<Vec<u8>> = model.get(k).into_iter().cloned().collect();
+        assert_eq!(read(k), want, "{what}: key of {}", show(k));
+        assert_eq!(count(k), want.len() as u64, "{what}: count of {}", show(k));
+        assert_eq!(scan(k, 5), want_scan(k, 5), "{what}: scan from {}", show(k));
+    };
+    for (i, k) in model.keys().enumerate() {
+        if i % 13 == 0 {
+            ask(k);
+        }
+    }
+    for f in fences {
+        let mut probes: Vec<Vec<u8>> = vec![
+            f.clone(),
+            f[..f.len() - 1].to_vec(),
+            f[..f.len().min(16)].to_vec(),
+            [f.as_slice(), &[0]].concat(),
+            [f.as_slice(), &[0xff]].concat(),
+        ];
+        probes.extend(
+            model
+                .range(..f.clone())
+                .rev()
+                .take(2)
+                .map(|(k, _)| k.clone()),
+        );
+        probes.extend(model.range(f.clone()..).take(2).map(|(k, _)| k.clone()));
+        for p in &probes {
+            ask(p);
+        }
+    }
+}
+
+/// `hold_around` through the writer and through a handle of its own.
+fn hold_store(what: &str, db: &Db, model: &Model) {
+    let fences: Vec<Vec<u8>> = db
+        .partition_ranges()
+        .into_iter()
+        .filter(|p| !p.lo.is_empty())
+        .map(|p| p.lo)
+        .collect();
+    hold_around(
+        &format!("{what}, the writer"),
+        model,
+        &fences,
+        &|k| values_of(db, k),
+        &|k| db.count(k).unwrap(),
+        &|from, limit| {
+            let mut out = Vec::new();
+            db.scan(
+                from,
+                limit,
+                kv(&mut |k, v| out.push((k.to_vec(), v.to_vec()))),
+            )
+            .unwrap();
+            out
+        },
+    );
+    let r = db.reader().unwrap();
+    hold_reader(&format!("{what}, a handle"), &r, model, &fences);
+}
+
+fn hold_reader(what: &str, r: &supdb::Reader, model: &Model, fences: &[Vec<u8>]) {
+    hold_around(
+        what,
+        model,
+        fences,
+        &|k| {
+            let mut out = Vec::new();
+            r.read_all(k, vf(&mut |v| out.push(v.to_vec()))).unwrap();
+            out
+        },
+        &|k| r.count(k).unwrap(),
+        &|from, limit| {
+            let mut out = Vec::new();
+            r.scan(
+                from,
+                limit,
+                kv(&mut |k, v| out.push((k.to_vec(), v.to_vec()))),
+            )
+            .unwrap();
+            out
+        },
+    );
+}
+
+/// The key sets whose every cut falls between two keys that tie in their
+/// first sixteen bytes: keys behind one prefix of sixteen bytes, of
+/// seventeen, of sixty-four and of three hundred; keys each a prefix of
+/// the next, for longer than a fence may be; and the ends of the key
+/// space, the empty key and runs of `0xff` among keys behind `0xff`
+/// prefixes of a word and of forty bytes.
+fn tied_shapes() -> Vec<(&'static str, Vec<Vec<u8>>)> {
+    let behind = |prefix: &[u8], n: u32| -> Vec<Vec<u8>> {
+        (0..n)
+            .map(|i| [prefix, format!("{i:05}").as_bytes()].concat())
+            .collect()
+    };
+    let p300 = b"tenant-00000042/".repeat(19)[..300].to_vec();
+    let mut ends: Vec<Vec<u8>> = vec![Vec::new()];
+    ends.extend((1..=60).map(|n| vec![0xffu8; n]));
+    ends.extend(behind(&[0xff; 16], 2500));
+    ends.extend(behind(&[0xff; 40], 2500));
+    ends.extend((0..500u32).map(|i| format!("{i:03}").into_bytes()));
+    let mut mixed: Vec<Vec<u8>> = vec![Vec::new()];
+    mixed.extend(behind(b"sixteen bytes../", 1500));
+    mixed.extend(behind(b"seventeen bytes./", 1500));
+    mixed.extend(behind(&p300, 1500));
+    mixed.extend((0..1100usize).map(|i| [&b"chain/"[..], &vec![0u8; i]].concat()));
+    mixed.extend((0..700u32).map(|i| format!("short{i:04}").into_bytes()));
+    vec![
+        ("tie-16", behind(b"sixteen bytes../", 5000)),
+        ("tie-17", behind(b"seventeen bytes./", 5000)),
+        (
+            "tie-64",
+            behind(
+                b"https://example.com/a/path/of/sixty-four/bytes/shared/by/all/of/",
+                5000,
+            ),
+        ),
+        ("tie-300", behind(&p300, 5000)),
+        (
+            "prefix-of-next",
+            (0..2500usize)
+                .map(|i| [&b"chain/"[..], &vec![0u8; i]].concat())
+                .collect(),
+        ),
+        ("ends", ends),
+        ("mixed", mixed),
+    ]
+}
+
+/// A store of one of `tied_shapes`' key sets through its life, held to a
+/// model at each stage: loaded out of order and merged into partitions;
+/// overwritten and deleted at its boundaries, sealed into pieces cut at
+/// the fences and merged again, with a handle's snapshot from before
+/// held to the store as it was; closed and opened; written to again and
+/// killed with the writes in its log, and opened.
+fn tied_keys_through_a_stores_life(arm: &str, opts: &dyn Fn() -> Options, expect_fitted: bool) {
+    let mut any_fitted = false;
+    for (shape, keys) in tied_shapes() {
+        let what = format!("{arm} {shape}");
+        let d = scratch(&format!("tied-{arm}-{shape}"));
+        let mut db = Db::create(&d, opts()).unwrap();
+        let mut model = Model::new();
+        let n = keys.len();
+        for j in 0..n {
+            let k = &keys[(j * 7919) % n];
+            let v = format!("v0-{j}").into_bytes();
+            db.put(k, &v);
+            model.insert(k.clone(), v);
+            if j % 500 == 499 {
+                db.commit().unwrap();
+            }
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        // The premise: the store is cut, and where the shape is one prefix
+        // every cut is a fence longer than a word, at most a fence's cap.
+        let parts = db.partition_ranges();
+        assert!(parts.len() >= 3, "{what}: {} partitions", parts.len());
+        let long = parts.iter().filter(|p| p.lo.len() > 16).count();
+        if shape.starts_with("tie-") {
+            assert_eq!(long, parts.len() - 1, "{what}: fences past a word");
+        }
+        assert!(long > 0, "{what}: no fence past a word");
+        assert!(
+            parts.iter().all(|p| p.lo.len() <= 1024),
+            "{what}: a fence past the cap"
+        );
+        any_fitted |= parts.iter().any(|p| p.fitted);
+        hold_store(&format!("{what}, loaded"), &db, &model);
+
+        // A snapshot of the store as it stands, then writes on either
+        // side of every boundary: the key that opens each partition
+        // deleted, the key before it overwritten, a key new to the store
+        // put just above and just below each fence, and a third of the
+        // rest overwritten, sealed and merged.
+        let snap = db.reader().unwrap();
+        snap.snapshot();
+        let before = model.clone();
+        let fences: Vec<Vec<u8>> = parts.iter().skip(1).map(|p| p.lo.clone()).collect();
+        for (i, f) in fences.iter().enumerate() {
+            if let Some(first) = model.range(f.clone()..).next().map(|(k, _)| k.clone()) {
+                db.delete(&first);
+                model.remove(&first);
+            }
+            if let Some(last) = model.range(..f.clone()).next_back().map(|(k, _)| k.clone()) {
+                db.put(&last, b"below-a-fence");
+                model.insert(last, b"below-a-fence".to_vec());
+            }
+            for k in [[f.as_slice(), &[0]].concat(), f[..f.len() - 1].to_vec()] {
+                let v = format!("new-{i}").into_bytes();
+                db.put(&k, &v);
+                model.insert(k, v);
+            }
+        }
+        for j in (0..n).step_by(3) {
+            let k = &keys[j];
+            if model.contains_key(k) {
+                let v = format!("v1-{j}").into_bytes();
+                db.put(k, &v);
+                model.insert(k.clone(), v);
+            }
+            if j % 900 == 0 {
+                db.commit().unwrap();
+                db.seal().unwrap();
+            }
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        hold_store(&format!("{what}, pieces over the partitions"), &db, &model);
+        hold_reader(
+            &format!("{what}, the snapshot before the pieces"),
+            &snap,
+            &before,
+            &fences,
+        );
+        db.settle().unwrap();
+        hold_store(&format!("{what}, merged again"), &db, &model);
+        hold_reader(
+            &format!("{what}, the snapshot after the merges"),
+            &snap,
+            &before,
+            &fences,
+        );
+        snap.release();
+        drop(snap);
+        let parts = db.partition_ranges();
+        any_fitted |= parts.iter().any(|p| p.fitted);
+        assert!(parts[0].lo.is_empty() && parts[parts.len() - 1].hi.is_none());
+        for w in parts.windows(2) {
+            assert_eq!(
+                w[0].hi.as_ref(),
+                Some(&w[1].lo),
+                "{what}: the partitions tile"
+            );
+        }
+
+        db.close().unwrap();
+        let mut db = Db::open(&d, opts()).unwrap();
+        // The close may have merged; what the open finds tiles, with
+        // fences past a word, as what the store held did.
+        let parts = db.partition_ranges();
+        assert!(parts.iter().any(|p| p.lo.len() > 16), "{what}: reopened");
+        for w in parts.windows(2) {
+            assert_eq!(
+                w[0].hi.as_ref(),
+                Some(&w[1].lo),
+                "{what}: the partitions tile, reopened"
+            );
+        }
+        any_fitted |= parts.iter().any(|p| p.fitted);
+        hold_store(&format!("{what}, opened"), &db, &model);
+
+        // Writes the log alone holds, over every boundary, and a kill.
+        for (i, f) in parts.iter().skip(1).map(|p| &p.lo).enumerate() {
+            let k = [f.as_slice(), &[1]].concat();
+            let v = format!("logged-{i}").into_bytes();
+            db.put(&k, &v);
+            model.insert(k, v);
+        }
+        db.commit().unwrap();
+        db.sync().unwrap();
+        // A store under a cipher is dropped, with its log as the sync left
+        // it: its registration in the process outlives a kill of it.
+        if arm == "cipher" {
+            drop(db);
+        } else {
+            db.crash();
+        }
+        let mut db = Db::open(&d, opts()).unwrap();
+        hold_store(&format!("{what}, opened after a kill"), &db, &model);
+        db.flush().unwrap();
+        db.settle().unwrap();
+        hold_store(&format!("{what}, settled after a kill"), &db, &model);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    assert_eq!(
+        any_fitted, expect_fitted,
+        "{arm}: whether a directory held a partition under a name shorter than its own"
+    );
+}
+
+fn tied_options() -> Options {
+    Options {
+        seal_bytes: 64 << 10,
+        partition_bytes: Some(1024),
+        l0_trigger: 2,
+        ..common::options()
+    }
+}
+
+/// Keys that tie in their first sixteen bytes on either side of a
+/// partition's boundary read, count and scan as the model says, through
+/// the store's life (`tied_keys_through_a_stores_life`), in a store in
+/// the clear: of files, where the directory holds the partitions whose
+/// names are past its length under shorter ones, or in one file under
+/// that switch.
+#[test]
+fn keys_that_tie_past_a_word_read_right_on_either_side_of_a_fence() {
+    tied_keys_through_a_stores_life("clear", &tied_options, !common::one_file_switch());
+}
+
+/// The same under a cipher, where the store's names are the manifest's
+/// alone and no directory holds one.
+#[test]
+#[cfg(target_os = "linux")]
+fn keys_that_tie_past_a_word_read_right_under_a_cipher() {
+    let opts = || Options {
+        encryption: supdb::Encryption::Cipher(
+            supdb::StoreCipher::new(common::Gcm::new(&[7; 32]), common::Gcm::new).key_id(7),
+        ),
+        ..tied_options()
+    };
+    tied_keys_through_a_stores_life("cipher", &opts, false);
+}
