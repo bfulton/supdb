@@ -1247,6 +1247,28 @@ enter; and the process's count is still printed beside the device's
 (`SUPDB_LOAD_PHASES`), since where they part says which pages were
 written twice.
 
+**A mix's first commit pays the flush of what the passes before it
+wrote.** The bounded rows' B at ten million keys under 1.25 GiB read
+2.24, 1.76 and 0.91 million a second in one row's three reps
+(`runs/ooc/20261127T050109Z-5fea7c0.json`) and 0.70, 0.87 and 0.86 in
+the next's (`runs/ooc/20261201T124253Z-5488cd3.json`), with faults,
+refaults and bytes read the same in every rep, and the two rows, on two
+host classes, were read as a cell that had halved. It
+is one cell in two shapes, and the count that separates them is the
+first commit's time: a sync flushes the device, the flush covers the
+megabytes the engine's last form builds wrote back without asking for
+one, and whether the host has written them out by then is the host's
+(`DESIGN.md`, "Scale", with the commands). The rules: a cell whose reps
+stand apart is no median until the count that separates them is found;
+a mix that writes is read with its first commit apart
+(`SUPDB_MIX_KINDS`, `commit_first_us`); a slow sync is priced after the
+megabytes the device took since its last flush are counted, and the
+device is probed with no engine on it (`scripts/flushprobe.py`) before
+an engine is blamed or cleared; and an instrument's own writes stay off
+the device it watches, since a sampler that wrote its samples to the
+store's filesystem every 50 ms made the first sync slow in six passes of
+six.
+
 ## One repository
 
 The suite was a separate repository carrying the engine as a submodule for

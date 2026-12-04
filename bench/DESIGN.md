@@ -358,6 +358,45 @@ have: the default's forms, maintained at every commit, held about the
 store's own size during a shuffled load until they were gated on a
 reader being there.
 
+A divided pass is a different pass, too, where its first commit pays for
+what the passes before it wrote. A sync asks the device to flush its
+write cache, and a flush covers every byte the device took since the
+last one, whoever wrote it. On this host a sync that follows megabytes
+written back with no flush asked takes 0.7 ms for each of them, 12 ms
+after 16 MB, 35 after 48 and 100 after 145, in sixteen rounds of sixteen
+half a second after the write, in three of four at seven and a half
+seconds and in none of twenty at twenty seconds or more, the guest
+having flushed nothing between: the host writes them out by itself, at a
+moment the guest does not see (`python3 scripts/flushprobe.py DIR 145 7.5
+12`, and the same at 16 and 48 megabytes and at waits of 0.5, 2, 12, 20
+and 40 seconds, twice, at `616682e8`). The default arm's last form builds at ten
+million keys leave 98 to 146 MB written so, seven seconds before B, the
+first mix that writes, and B at a tenth of its operations is 0.10 to
+0.17 s. B's first commit took 0.8 to 2.2 ms in eleven reps of twelve and
+97 ms in the twelfth, which read 0.65 million operations a second beside
+the others' 0.98 to 1.57 (`SUPDB_MIX_KINDS=1 bench ab --arms
+supdb,lmdb-nordahead --size 10000000 --bound 1342177280 --passes
+read,read-threaded,scan,scan-threaded,mixes --reps 3 --ops-div 10`, four
+times, at `f3380150`, whose `commit_first_us` is that commit's time);
+under `strace -f -T` at `5488cd3c`, both arms the default, it took 60 to
+96 ms in five passes of six, the calls of the fast pass and the slow
+ones the same and the device's flush time across the sync equal to the
+sync's. With the
+store's filesystem synced once a second beside the run (`sync -f`), no
+rep of thirty read under 0.96 million a second, at `f3380150` and at
+`5fea7c09` and `5488cd3c`, whose B is then one cell: 1.03 to 1.54 million a second in twelve reps
+of the one and 0.96 to 1.47 in twelve of the other, the two binaries by
+turns in two sittings and both orders, with LMDB's own B beside them at
+0.35 to 0.44 and 0.25 to 0.39. So a bounded row's
+cell for a mix that writes is read by its reps, and each rep by its first
+commit, before its median, and two rows are not compared in such a cell
+at all: the first commit paid in one rep in twelve of those runs and in
+five passes in six under the trace an hour before them, on one host.
+What it pays is the engine's,
+since the engine's builds left the bytes, and it is the price of the
+first commit after a wave of builds, which a mix of a sixth of a second
+states as a third of itself.
+
 The load's two byte quantities are taken apart, and they are not the same
 question. Device bytes written per byte stored is a flow: the device's
 write counter across the load, what the engine made the disk do to take

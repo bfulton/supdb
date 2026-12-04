@@ -138,6 +138,10 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
   reasoning about syscalls, and stamp each hand-off and device wait before
   pricing either. Freeing an inode (rename over, unlink, truncate) is a
   device round trip here.
+- A sync flushes the device, and the flush covers every byte anyone wrote
+  since the last one: count the megabytes the device took since its last
+  flush before a slow sync is priced (`scripts/flushprobe.py` is the
+  device with no engine on it).
 - A pass beside other threads is profiled cut to its window and its thread
   (`SUPDB_LAG_MARK`, `perf record -k CLOCK_MONOTONIC`), with the thread's CPU
   clock beside its wall.

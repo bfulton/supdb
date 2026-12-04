@@ -157,6 +157,23 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   0.88x of `supdb-nozpages` at ten million keys under both bounds. Done when
   it reads level, or the trade is priced against `supdb-noland` in the
   roster. Design: `docs/engine.md`, "Out of core: the second form".
+- [ ] **A build's flush left to the next commit.** A form build that keeps
+  its file in the page cache writes it back and asks the device for no
+  flush (`BuildPlan::sync`), so the next sync pays it: at ten million keys
+  under 1.25 GiB the last builds leave 98 to 146 MB owed seven seconds
+  before B's first commit, which is then 60 to 100 ms in some reps and 1 ms
+  in the rest, the host deciding (`bench/DESIGN.md`, "Scale"). With every
+  build syncing its own file (`plan.sync = true` at both sites that set it
+  from `drop_output`, over `f3380150`) the device owes 0.05 to 0.14 MB at
+  that commit in four passes of four and no read, scan or mix cell read
+  slower in a sitting of two turns each, but the shuffled load's four
+  medians read 0.27 to 0.29 million a second against the head's 0.30 to
+  0.32 (`bench ab --arms supdb,supdb --size 10000000 --bound 1342177280
+  --passes load --reps 2 --ops-div 10`, the two binaries by turns). So the
+  candidate is one flush where the builders' queue empties with no commit
+  behind it. Done when B's first commit reads with its others in every rep
+  of a bounded pairing at ten million keys, with the loads level in both
+  orders.
 - [ ] **A scan pass that reads at a third with every count the same.** In
   the bounded comparison with the freeze at three million keys, three reps
   of sixty over twenty sittings read the lag sweep's first scans, on the
