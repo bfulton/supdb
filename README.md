@@ -87,7 +87,8 @@ A run of every arm takes twenty to thirty minutes on `ubuntu-latest`. The
 row's class is the runner's CPU model, and the hosted runners rotate between
 several, so the gate has a band for a class only once three rows of it are
 committed; the `bank-row` workflow proposes the hosted rows as a pull
-request after each merge, and merging one is a person's decision.
+request after each merge that changes more than rows and figures, and
+merging one is a person's decision.
 
 ## Usage
 

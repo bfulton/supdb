@@ -1023,7 +1023,15 @@ brought them). The macOS rows before the change, `quick/20261203T023728Z-d01d0aa
 and `quick/20261203T061025Z-8047cc6`, hold RocksDB's durable cells with
 `fsync`: those cells are not the durable group's, and its unsynced cells and
 LMDB's are unaffected. The first macOS row after the change is a definition
-step for RocksDB's durable cells.
+step for RocksDB's durable cells. On Linux the preallocation moves one
+quantity: RocksDB gives its live log 1.1 times the write buffer ahead
+(`fallocate` with `FALLOC_FL_KEEP_SIZE`, 147,639,500 bytes for the arm's
+128 MiB) and gives back what it did not write when it closes the file, so
+the store's blocks after the load, read while it is open, count the log's
+whole allocation. RocksDB's `bytes_on_disk_per_byte` at three hundred
+thousand keys read 4.36 after the change and 1.03 before, falling toward
+the stored bytes as the store grows past one write buffer, and the first
+Linux row after it is a definition step for that quantity.
 
 ## Scale
 

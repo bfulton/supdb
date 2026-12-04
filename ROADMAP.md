@@ -432,6 +432,16 @@ a tenth behind its comparator or behind a shape the engine already reaches.
 
 ## Low priority
 
+- [ ] **The ARM Linux runners' class names no CPU.** The suite reads the
+  CPU model from `model name` in `/proc/cpuinfo`, which Linux on ARM does
+  not print, so every ARM Linux row reads `unknown` and two machines share
+  one class: the row `bank-row` run 47198850542 took read an L2 of 3 MiB,
+  an L3 of 96 MiB and an NVMe device where the class's twelve rows read 1
+  MiB, 128 MiB and a rotational disk, and every floor 1.15-3.3x theirs. It
+  was left out. Done when an ARM Linux row's class names its CPU (the
+  implementer and part `/proc/cpuinfo` does print), the rows already
+  banked keep the class they have, and a test holds both.
+
 - [ ] **The paged log's walk at the plain walk's count.** An open walks a
   paged log where it lies (`Wal::replay_frames`, `Laid`), with no copy of
   it; what the pages still cost a replayed record is the walk's own
