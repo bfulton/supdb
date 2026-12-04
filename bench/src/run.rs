@@ -488,6 +488,16 @@ const THREADED: [(&str, ThreadedMix, KeyDist); 4] = [
 ];
 const THREADED_MIX_SEED: u64 = 0x7417;
 
+/// The threaded mixes' workloads by name, for the test of the figures'
+/// words.
+#[cfg(test)]
+pub(crate) fn threaded_workloads() -> Vec<String> {
+    THREADED
+        .iter()
+        .map(|(name, _, _)| format!("threads-{name}"))
+        .collect()
+}
+
 /// The seeds the read and scan passes draw their keys with, named once
 /// since `replay_row` draws the same keys for a model of a store.
 const READ_SEED: u64 = 7;
