@@ -1004,6 +1004,35 @@ engine used the CRC instruction; the first row with the field is a
 definition step, banked on its controls. `bench` refuses a host without the
 level, and the build refuses to run where the file did not reach it.
 
+RocksDB is built with what its own build finds on the host. It reads the
+platform from macros its build defines after testing the host
+(`build_tools/build_detect_platform`, and the same tests in its CMake file),
+and `librocksdb-sys` defines only some of them. On macOS it left out
+`HAVE_FULLFSYNC`, so `rocksdb-tuned` synced its log with `fsync`, which on
+macOS leaves the write in the drive's cache, while the engine (Rust's
+`sync_data` and `sync_all` are `fcntl(F_FULLFSYNC)` on Apple), LMDB
+(`MDB_FDATASYNC`) and the log floor flushed the drive at every commit: the
+durable group was not matched on macOS. On Linux it left out the files'
+preallocation, the range sync, the adaptive mutex, the caches' charge of the
+bytes an allocation was given and the 128-bit arithmetic. `.cargo/config.toml`
+gives RocksDB every macro its own build defines on the target, and
+`scripts/rocksdb_platform.py`, in `lint`, holds that list to RocksDB's own
+detection run on the host. On Linux the macros change no instruction of the
+suite's RocksDB operations and no sync's cost (see the pull request that
+brought them). The macOS rows before the change, `quick/20261203T023728Z-d01d0aa`
+and `quick/20261203T061025Z-8047cc6`, hold RocksDB's durable cells with
+`fsync`: those cells are not the durable group's, and its unsynced cells and
+LMDB's are unaffected. The first macOS row after the change is a definition
+step for RocksDB's durable cells. On Linux the preallocation moves one
+quantity: RocksDB gives its live log 1.1 times the write buffer ahead
+(`fallocate` with `FALLOC_FL_KEEP_SIZE`, 147,639,500 bytes for the arm's
+128 MiB) and gives back what it did not write when it closes the file, so
+the store's blocks after the load, read while it is open, count the log's
+whole allocation. RocksDB's `bytes_on_disk_per_byte` at three hundred
+thousand keys read 4.36 after the change and 1.03 before, falling toward
+the stored bytes as the store grows past one write buffer, and the first
+Linux row after it is a definition step for that quantity.
+
 ## Scale
 
 Three. `quick` gates pull requests; `full` is the number; `ooc` is the
