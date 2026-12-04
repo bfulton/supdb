@@ -9015,7 +9015,7 @@ mod fence_words {
         };
         let alphabet = [0u8, 0, 1, 0x7f, 0x80, 0xfe, 0xff];
         let prefixes: [&[u8]; 3] = [b"", &[0u8; 16], b"https://example.com/"];
-        let mut word = |next: &mut dyn FnMut() -> u64| -> Vec<u8> {
+        let word = |next: &mut dyn FnMut() -> u64| -> Vec<u8> {
             let mut k = prefixes[(next() % 3) as usize].to_vec();
             let n = next() % 24;
             k.extend((0..n).map(|_| alphabet[(next() % alphabet.len() as u64) as usize]));
@@ -21891,16 +21891,16 @@ struct Slicer<'a> {
     /// fences. In order, and equal only along a run of keys no fence
     /// parts (`FENCE_CAP`), which a bound drawn from it cuts ahead of.
     held: KeyList,
-    /// The key pushed last, where it was longer than a word
-    /// (`prev_long`): what the next key's fence is taken above. A key of
-    /// a word or less is its own fence and is not kept, so the suite's
-    /// keys pay no copy for this: the key after such a one is held by its
-    /// first sixteen bytes, or seventeen where those are that key.
+    /// The key pushed last, where it was longer than a word: what the
+    /// next key's fence is taken above. A key of a word or less is its
+    /// own fence and is not kept, and nothing is written for it, so the
+    /// suite's keys take the path they took when a fence was a word
+    /// (`push`): the key after such a one is held by its first sixteen
+    /// bytes, or seventeen where those are that key.
     prev: Vec<u8>,
-    prev_long: bool,
-    /// Whether a key was pushed, and whether the last one pushed was held.
-    any: bool,
-    prev_held: bool,
+    /// The count of keys pushed as it stood once `prev` was: equal to
+    /// `total` exactly while the key pushed last is the one `prev` holds.
+    prev_at: usize,
     /// Where the lists it makes get their buffers (`blocks::Maps`).
     mapped: blocks::Maps,
     total: usize,
@@ -21923,9 +21923,7 @@ impl<'a> Slicer<'a> {
             from: 0,
             held: KeyList::new(mapped),
             prev: Vec::new(),
-            prev_long: false,
-            any: false,
-            prev_held: false,
+            prev_at: usize::MAX,
             mapped,
             total: 0,
             slices: Vec::new(),
@@ -21933,15 +21931,37 @@ impl<'a> Slicer<'a> {
         }
     }
 
-    /// The next distinct key, above every key pushed before it.
+    /// The next distinct key, above every key pushed before it. A key of
+    /// a word or less is held whole, by the steps that held its first
+    /// sixteen bytes when a fence was no longer; a longer one goes round
+    /// (`push_long`).
+    #[inline]
     fn push(&mut self, k: &[u8]) {
-        let held = match self.fences {
+        if k.len() > FENCE_MAX {
+            return self.push_long(k);
+        }
+        self.push_as(k, false);
+    }
+
+    /// `push` for a key longer than a word: held as the fence that opens
+    /// at it (`hold_long`), and kept for the next key's fence to be taken
+    /// above.
+    #[inline(never)]
+    fn push_long(&mut self, k: &[u8]) {
+        self.push_as(k, true);
+        self.prev.clear();
+        self.prev.extend_from_slice(k);
+        self.prev_at = self.total;
+    }
+
+    #[inline(always)]
+    fn push_as(&mut self, k: &[u8], long: bool) {
+        match self.fences {
             Some(fs) => {
                 // The fences are a sorted run of disjoint ranges: a key at
                 // or past the walked fence's high end closes it, and one
                 // below the next fence's low end is in no fence, a key no
                 // slice takes, as a key outside every fence always was.
-                let mut held = false;
                 while let Some((lo, hi)) = fs.get(self.fi) {
                     if hi.as_ref().is_some_and(|h| k >= h.as_slice()) {
                         self.close_fence();
@@ -21956,46 +21976,36 @@ impl<'a> Slicer<'a> {
                     if self.held.is_empty() {
                         self.from = self.total;
                     }
-                    self.hold(k);
-                    held = true;
+                    if long {
+                        self.hold_long(k);
+                    } else {
+                        self.held.push(k);
+                    }
                     break;
                 }
-                held
             }
-            None => {
-                self.hold(k);
-                true
-            }
-        };
-        self.prev_long = k.len() > FENCE_MAX;
-        if self.prev_long {
-            self.prev.clear();
-            self.prev.extend_from_slice(k);
+            None if long => self.hold_long(k),
+            None => self.held.push(k),
         }
-        self.prev_held = held;
-        self.any = true;
         self.total += 1;
     }
 
-    /// `k` held as the fence that opens at it above the key pushed before
-    /// it. A key no fence of `FENCE_CAP` bytes parts from the one before
-    /// is held as that one was, in its run, so that a bound drawn from
-    /// either cuts ahead of both; the first of a walk has no key held
-    /// before it, and is held cut to the cap, which is at or below it and
-    /// cuts nothing.
-    #[inline]
-    fn hold(&mut self, k: &[u8]) {
-        if k.len() <= FENCE_MAX {
-            return self.held.push(k);
-        }
-        let n = if self.prev_long {
+    /// `k`, longer than a word, held as the fence that opens at it above
+    /// the key pushed before it. A key no fence of `FENCE_CAP` bytes parts
+    /// from the one before is held as that one was, in its run, so that a
+    /// bound drawn from either cuts ahead of both; the first of a walk has
+    /// no key held before it, and is held cut to the cap, which is at or
+    /// below it and cuts nothing.
+    fn hold_long(&mut self, k: &[u8]) {
+        let n = if self.prev_at == self.total {
             fence_len_above(&self.prev, k)
-        } else if !self.any {
+        } else if self.total == 0 {
             // No key before it: any prefix is above nothing.
             Some(FENCE_MAX)
-        } else if self.prev_held && !self.held.is_empty() {
+        } else if !self.held.is_empty() && self.from + self.held.len() == self.total {
             // The key before is a word or less and is the last held,
-            // whole, in the fence this one is held in: sixteen bytes of
+            // whole, in the fence this one is held in -- the keys held of
+            // a fence are a run of ranks from its first: sixteen bytes of
             // this one are above it unless they are it.
             let last = self.held.get(self.held.len() - 1);
             Some(FENCE_MAX + usize::from(last == &k[..FENCE_MAX]))
