@@ -50574,10 +50574,12 @@ impl Db {
 
     /// A test's: the failure `fail_next_wal_write` armed, disarmed where
     /// no write of the log has taken it -- a commit whose batch went to an
-    /// ordered run's file, or stayed held.
+    /// ordered run's file, or stayed held. Whether it was still armed:
+    /// false says a write took it, the commit's own or one made behind
+    /// the commit.
     #[doc(hidden)]
-    pub fn fail_no_wal_write(&mut self) {
-        self.wal.fail_next = None;
+    pub fn fail_no_wal_write(&mut self) -> bool {
+        self.wal.fail_next.take().is_some()
     }
 
     /// A test's: under a cipher, the live log's next record fails to

@@ -1583,9 +1583,25 @@ fn drop_batch(
                 let res = d.commit();
                 // A commit that wrote nothing to the log left the seam
                 // armed for a write that is no part of this.
-                d.fail_no_wal_write();
+                let armed = d.fail_no_wal_write();
                 match res {
-                    Ok(()) => ok[i] = true,
+                    Ok(()) => {
+                        ok[i] = true;
+                        // A write made behind the commit took the failure
+                        // (a held log's spill): the batch is committed,
+                        // and the next commit answers it, here one with
+                        // nothing staged.
+                        if !armed {
+                            match d.commit() {
+                                Err(e) if e.to_string().contains("injected") => {}
+                                other => {
+                                    return Err(format!(
+                                        "a log write that failed behind a commit was answered by the next as {other:?}"
+                                    ))
+                                }
+                            }
+                        }
+                    }
                     Err(e) if e.to_string().contains("injected") => {}
                     Err(e) => return Err(format!("a commit under a failed log write: {e}")),
                 }
