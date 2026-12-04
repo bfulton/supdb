@@ -21964,15 +21964,15 @@ struct Slicer<'a> {
     fi: usize,
     from: usize,
     /// Its keys, each as the fence that opens at it; every key, with no
-    /// fences. In order, and equal only along a run of keys no fence
-    /// parts (`FENCE_CAP`), which a bound drawn from it cuts ahead of.
+    /// fences. In order, and equal only along a run a bound drawn from it
+    /// cuts ahead of (`hold_long`).
     held: KeyList,
     /// The key pushed last, where it was longer than a word: what the
     /// next key's fence is taken above. A key of a word or less is its
     /// own fence and is not kept, and nothing is written for it, so the
     /// suite's keys take the path they took when a fence was a word
     /// (`push`): the key after such a one is held by its first sixteen
-    /// bytes, or seventeen where those are that key.
+    /// bytes.
     prev: Vec<u8>,
     /// The count of keys pushed as it stood once `prev` was: equal to
     /// `total` exactly while the key pushed last is the one `prev` holds.
@@ -22067,29 +22067,20 @@ impl<'a> Slicer<'a> {
     }
 
     /// `k`, longer than a word, held as the fence that opens at it above
-    /// the key pushed before it. A key no fence of `FENCE_CAP` bytes parts
-    /// from the one before is held as that one was, in its run, so that a
-    /// bound drawn from either cuts ahead of both; the first of a walk has
-    /// no key held before it, and is held cut to the cap, which is at or
-    /// below it and cuts nothing.
+    /// the key pushed before it where that key was longer than a word
+    /// too, and otherwise by its first sixteen bytes, which are above a
+    /// key of a word or less unless they are that key. Held equal to the
+    /// key before it -- so, or because no fence of `FENCE_CAP` bytes
+    /// parts the two, where it is held as that one was -- it is in that
+    /// key's run, and a bound drawn from the run cuts ahead of the whole
+    /// of it, at the fence its first key opens. The first of a walk has
+    /// no key held before it; no fence parting it from the key before, it
+    /// is held cut to the cap, which is at or below it and cuts nothing.
     fn hold_long(&mut self, k: &[u8]) {
         let n = if self.prev_at == self.total {
             fence_len_above(&self.prev, k)
-        } else if self.total == 0 {
-            // No key before it: any prefix is above nothing.
-            Some(FENCE_MAX)
-        } else if !self.held.is_empty() && self.from + self.held.len() == self.total {
-            // The key before is a word or less and is the last held,
-            // whole, in the fence this one is held in -- the keys held of
-            // a fence are a run of ranks from its first: sixteen bytes of
-            // this one are above it unless they are it.
-            let last = self.held.get(self.held.len() - 1);
-            Some(FENCE_MAX + usize::from(last == &k[..FENCE_MAX]))
         } else {
-            // A word or less, and not held to be read, outside every
-            // fence or in the one this key closed: a longer key above it
-            // is above it by its first seventeen bytes whatever it is.
-            Some(FENCE_MAX + 1)
+            Some(FENCE_MAX)
         };
         match n {
             Some(n) => self.held.push(&k[..n]),
