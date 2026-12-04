@@ -1308,6 +1308,21 @@ fn fit(path: &Path) -> std::borrow::Cow<'_, Path> {
     fit_slow(path)
 }
 
+/// `$path` rebound to the path the directory holds it under (`fit`), the
+/// one made for a long name kept in `$keep`: a compare and a branch for
+/// every path a directory takes as it is, which is what the door's every
+/// call pays for it.
+macro_rules! fit {
+    ($path:ident, $keep:ident) => {
+        let $path: &Path = if $path.as_os_str().len() <= NAME_FITS {
+            $path
+        } else {
+            $keep = fit_slow($path);
+            &$keep
+        };
+    };
+}
+
 #[inline(never)]
 fn fit_slow(path: &Path) -> std::borrow::Cow<'_, Path> {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -4244,8 +4259,8 @@ impl std::fmt::Debug for File {
 /// `File::create`: the file made, or cut to nothing, and open for writing.
 pub(crate) fn create(path: impl AsRef<Path>) -> Result<File> {
     let path = path.as_ref();
-    let fitted = fit(path);
-    let path: &Path = &fitted;
+    let fitted;
+    fit!(path, fitted);
     let f = match behind(path) {
         Behind::Plain => OsFile::create(path),
         Behind::Vault(v, name) if passes(&name) => OsFile::create(v.real.join(name)),
@@ -4261,8 +4276,9 @@ pub(crate) fn create(path: impl AsRef<Path>) -> Result<File> {
 /// file it would otherwise learn of a page at a time (`Coming`). Nothing
 /// for a plain store, whose files are the page cache's.
 pub(crate) fn expect(path: impl AsRef<Path>, bytes: u64) {
-    let fitted = fit(path.as_ref());
-    let path: &Path = &fitted;
+    let path = path.as_ref();
+    let fitted;
+    fit!(path, fitted);
     match behind(path) {
         Behind::Plain => {}
         Behind::Vault(v, name) => {
@@ -4278,8 +4294,8 @@ pub(crate) fn expect(path: impl AsRef<Path>, bytes: u64) {
 /// opens.
 pub(crate) fn create_rw(path: impl AsRef<Path>) -> Result<File> {
     let path = path.as_ref();
-    let fitted = fit(path);
-    let path: &Path = &fitted;
+    let fitted;
+    fit!(path, fitted);
     let plain = |p: &Path| {
         OpenOptions::new()
             .read(true)
@@ -4301,8 +4317,8 @@ pub(crate) fn create_rw(path: impl AsRef<Path>) -> Result<File> {
 /// `File::open`: a file that exists, for reading.
 pub(crate) fn open(path: impl AsRef<Path>) -> Result<File> {
     let path = path.as_ref();
-    let fitted = fit(path);
-    let path: &Path = &fitted;
+    let fitted;
+    fit!(path, fitted);
     let f = match behind(path) {
         Behind::Plain => OsFile::open(path),
         Behind::Vault(v, name) if passes(&name) => OsFile::open(v.real.join(name)),
@@ -4319,8 +4335,8 @@ pub(crate) fn open(path: impl AsRef<Path>) -> Result<File> {
 /// nowhere.
 pub(crate) fn open_write(path: impl AsRef<Path>) -> Result<File> {
     let path = path.as_ref();
-    let fitted = fit(path);
-    let path: &Path = &fitted;
+    let fitted;
+    fit!(path, fitted);
     let plain = |p: &Path| OpenOptions::new().write(true).open(p);
     let f = match behind(path) {
         Behind::Plain => plain(path),
@@ -4338,8 +4354,8 @@ pub(crate) fn open_write(path: impl AsRef<Path>) -> Result<File> {
 /// says, cut nowhere: a run's file an open resumes (`SegmentWriter::resume_run`).
 pub(crate) fn open_rw(path: impl AsRef<Path>) -> Result<File> {
     let path = path.as_ref();
-    let fitted = fit(path);
-    let path: &Path = &fitted;
+    let fitted;
+    fit!(path, fitted);
     let plain = |p: &Path| OpenOptions::new().read(true).write(true).open(p);
     let f = match behind(path) {
         Behind::Plain => plain(path),
@@ -4359,8 +4375,8 @@ pub(crate) fn open_rw(path: impl AsRef<Path>) -> Result<File> {
 /// append-mode write goes to the file's end whatever the cursor says.
 pub(crate) fn open_append(path: impl AsRef<Path>) -> Result<File> {
     let path = path.as_ref();
-    let fitted = fit(path);
-    let path: &Path = &fitted;
+    let fitted;
+    fit!(path, fitted);
     let plain = |p: &Path| {
         OpenOptions::new()
             .read(true)
@@ -4402,8 +4418,8 @@ pub(crate) fn open_lock(path: impl AsRef<Path>) -> Result<File> {
 /// nowhere if it is: a manifest slot.
 pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {
     let path = path.as_ref();
-    let fitted = fit(path);
-    let path: &Path = &fitted;
+    let fitted;
+    fit!(path, fitted);
     if IO_SEAMS.load(Ordering::Relaxed) & SEAM_TRACE != 0 {
         io_trace("open_slot", &real(path));
     }
@@ -4452,8 +4468,8 @@ pub(crate) fn sync_slot(
 pub(crate) fn read(path: impl AsRef<Path>) -> Result<Vec<u8>> {
     use crate::bytes::Bytes;
     let path = path.as_ref();
-    let fitted = fit(path);
-    let path: &Path = &fitted;
+    let fitted;
+    fit!(path, fitted);
     match behind(path) {
         Behind::Plain => std::fs::read(path),
         Behind::Vault(v, name) if passes(&name) => std::fs::read(v.real.join(name)),
@@ -4483,8 +4499,9 @@ pub(crate) fn read(path: impl AsRef<Path>) -> Result<Vec<u8>> {
 /// copy as it lies, so a path under one is refused.
 pub(crate) fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<u64> {
     let (from, to) = (from.as_ref(), to.as_ref());
-    let (fitted_from, fitted_to) = (fit(from), fit(to));
-    let (from, to): (&Path, &Path) = (&fitted_from, &fitted_to);
+    let (fitted_from, fitted_to);
+    fit!(from, fitted_from);
+    fit!(to, fitted_to);
     match (behind(from), behind(to)) {
         (Behind::Plain, Behind::Plain) => std::fs::copy(from, to),
         // A file of a store's data file is copied out of it, into a file
@@ -4559,8 +4576,8 @@ pub(crate) fn guard(path: &Path) -> Result<()> {
 
 /// A guard an open found beside its file, kept as `guard` keeps one.
 pub(crate) fn adopt_guard(path: &Path) {
-    let fitted = fit(path);
-    let path: &Path = &fitted;
+    let fitted;
+    fit!(path, fitted);
     let mut gs = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
     if !gs.iter().any(|p| p == path) {
         gs.push(path.to_path_buf());
@@ -4578,8 +4595,8 @@ pub(crate) fn forget_guards(dir: &Path) {
 
 /// Whether `path` stands guarded, for a test.
 pub(crate) fn guarded(path: &Path) -> bool {
-    let fitted = fit(path);
-    let path: &Path = &fitted;
+    let fitted;
+    fit!(path, fitted);
     GUARDS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -4616,8 +4633,9 @@ fn unguard(path: &Path) -> Result<()> {
 /// `std::fs::rename`.
 pub(crate) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
     let (from, to) = (from.as_ref(), to.as_ref());
-    let (fitted_from, fitted_to) = (fit(from), fit(to));
-    let (from, to): (&Path, &Path) = (&fitted_from, &fitted_to);
+    let (fitted_from, fitted_to);
+    fit!(from, fitted_from);
+    fit!(to, fitted_to);
     if GUARDED.load(Ordering::Relaxed) != 0 {
         unguard(from)?;
     }
@@ -4662,8 +4680,8 @@ pub(crate) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()>
 /// memory back under the mapping (`Mapped`).
 pub(crate) fn open_mapped(path: impl AsRef<Path>) -> Result<(File, Mapped)> {
     let path = path.as_ref();
-    let fitted = fit(path);
-    let path: &Path = &fitted;
+    let fitted;
+    fit!(path, fitted);
     match behind(path) {
         Behind::Plain => Ok((File::os(OsFile::open(path)?), Mapped(None))),
         Behind::Vault(v, name) if passes(&name) => {
@@ -4683,8 +4701,9 @@ pub(crate) fn open_mapped(path: impl AsRef<Path>) -> Result<(File, Mapped)> {
 /// `std::fs::hard_link`.
 pub(crate) fn hard_link(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
     let (from, to) = (from.as_ref(), to.as_ref());
-    let (fitted_from, fitted_to) = (fit(from), fit(to));
-    let (from, to): (&Path, &Path) = (&fitted_from, &fitted_to);
+    let (fitted_from, fitted_to);
+    fit!(from, fitted_from);
+    fit!(to, fitted_to);
     match (behind(from), behind(to)) {
         (Behind::Plain, Behind::Plain) => std::fs::hard_link(from, to),
         (Behind::Vault(v, a), Behind::Vault(w, b))
@@ -4721,8 +4740,8 @@ pub(crate) fn hard_link(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<
 /// `std::fs::remove_file`.
 pub(crate) fn remove_file(path: impl AsRef<Path>) -> Result<()> {
     let path = path.as_ref();
-    let fitted = fit(path);
-    let path: &Path = &fitted;
+    let fitted;
+    fit!(path, fitted);
     if GUARDED.load(Ordering::Relaxed) != 0 {
         unguard(path)?;
     }
@@ -4746,8 +4765,8 @@ pub(crate) fn remove_file(path: impl AsRef<Path>) -> Result<()> {
 /// `Path::exists`.
 pub(crate) fn exists(path: impl AsRef<Path>) -> bool {
     let path = path.as_ref();
-    let fitted = fit(path);
-    let path: &Path = &fitted;
+    let fitted;
+    fit!(path, fitted);
     match behind(path) {
         Behind::Plain => path.exists(),
         Behind::Vault(v, name) if passes(&name) => v.real.join(name).exists(),
@@ -4760,8 +4779,8 @@ pub(crate) fn exists(path: impl AsRef<Path>) -> bool {
 /// cipher the envelope a slot read named for it.
 pub(crate) fn on_device(path: impl AsRef<Path>) -> bool {
     let path = path.as_ref();
-    let fitted = fit(path);
-    let path: &Path = &fitted;
+    let fitted;
+    fit!(path, fitted);
     note("on_device", path);
     match behind(path) {
         Behind::Plain => path.exists(),
@@ -4814,8 +4833,8 @@ pub(crate) fn holds_envelopes(dir: impl AsRef<Path>) -> Result<bool> {
 /// `Path::is_file`.
 pub(crate) fn is_file(path: impl AsRef<Path>) -> bool {
     let path = path.as_ref();
-    let fitted = fit(path);
-    let path: &Path = &fitted;
+    let fitted;
+    fit!(path, fitted);
     match behind(path) {
         Behind::Plain => path.is_file(),
         Behind::Vault(v, name) if passes(&name) => v.real.join(name).is_file(),
@@ -4827,8 +4846,8 @@ pub(crate) fn is_file(path: impl AsRef<Path>) -> bool {
 /// The file's length, as `std::fs::metadata` has it.
 pub(crate) fn len(path: impl AsRef<Path>) -> Result<u64> {
     let path = path.as_ref();
-    let fitted = fit(path);
-    let path: &Path = &fitted;
+    let fitted;
+    fit!(path, fitted);
     match behind(path) {
         Behind::Plain => Ok(std::fs::metadata(path)?.len()),
         Behind::Vault(v, name) if passes(&name) => Ok(std::fs::metadata(v.real.join(name))?.len()),
@@ -4880,8 +4899,8 @@ pub(crate) fn sync_dir(dir: impl AsRef<Path>) -> Result<()> {
 /// index, before the slot that names them durable.
 pub(crate) fn sync_file(path: impl AsRef<Path>) -> Result<()> {
     let path = path.as_ref();
-    let fitted = fit(path);
-    let path: &Path = &fitted;
+    let fitted;
+    fit!(path, fitted);
     open(path)?.sync_all()?;
     if IO_SEAMS.load(Ordering::Relaxed) & SEAM_TRACE != 0 {
         io_trace("sync_file", path);
@@ -5253,8 +5272,8 @@ pub(crate) fn trace_io(dir: &Path, on: bool) -> Vec<(&'static str, PathBuf)> {
 /// is where nothing is.
 pub(crate) fn real(path: impl AsRef<Path>) -> PathBuf {
     let path = path.as_ref();
-    let fitted = fit(path);
-    let path: &Path = &fitted;
+    let fitted;
+    fit!(path, fitted);
     match behind(path) {
         Behind::Vault(v, name) if passes(&name) => v.real.join(name),
         _ => path.to_path_buf(),
@@ -5363,8 +5382,8 @@ pub(crate) fn ride(path: impl AsRef<Path>) {
 /// the file from a sample (`zfile::file_facts`).
 pub(crate) fn clear_file(path: impl AsRef<Path>) -> bool {
     let path = path.as_ref();
-    let fitted = fit(path);
-    let path: &Path = &fitted;
+    let fitted;
+    fit!(path, fitted);
     match behind(path) {
         Behind::Plain => path.is_file(),
         Behind::One(o, name) => o.holds(&name) || path.is_file(),
@@ -5378,8 +5397,8 @@ pub(crate) fn clear_file(path: impl AsRef<Path>) -> bool {
 /// engine names refuses it.
 pub(crate) fn map_clear(path: impl AsRef<Path>) -> Result<MmapBytes> {
     let path = path.as_ref();
-    let fitted = fit(path);
-    let path: &Path = &fitted;
+    let fitted;
+    fit!(path, fitted);
     match behind(path) {
         Behind::Plain => MmapBytes::open(path),
         Behind::One(o, name) => match o.map(&name) {
@@ -5399,8 +5418,8 @@ pub(crate) fn map_clear(path: impl AsRef<Path>) -> Result<MmapBytes> {
 /// of the store's reader table or a hold (`hold`).
 pub(crate) fn map(path: impl AsRef<Path>) -> Result<MmapBytes> {
     let path = path.as_ref();
-    let fitted = fit(path);
-    let path: &Path = &fitted;
+    let fitted;
+    fit!(path, fitted);
     match behind(path) {
         Behind::Plain => MmapBytes::open(path),
         Behind::Vault(v, name) if passes(&name) => MmapBytes::open(&v.real.join(name)),
@@ -5418,8 +5437,8 @@ pub(crate) fn map(path: impl AsRef<Path>) -> Result<MmapBytes> {
 /// plain store's file is its mapping, as `map` answers.
 pub(crate) fn stream(path: impl AsRef<Path>, hold: &pager::Hold) -> Result<MmapBytes> {
     let path = path.as_ref();
-    let fitted = fit(path);
-    let path: &Path = &fitted;
+    let fitted;
+    fit!(path, fitted);
     if let Some((v, name)) = locate(path) {
         if !passes(&name) {
             if let Some(s) = v.stream_of(&name, hold)? {

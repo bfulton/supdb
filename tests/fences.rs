@@ -1498,7 +1498,8 @@ fn a_piece_cut_at_fences_a_re_cut_replaced_reads_older_than_the_pieces_after_it(
 /// before a fence could be longer than a word.
 #[test]
 fn keys_sharing_a_long_prefix_partition_as_keys_that_part_early_do() {
-    let shapes: [(&str, fn(u32) -> String); 3] = [
+    type Shape = (&'static str, fn(u32) -> String);
+    let shapes: [Shape; 3] = [
         ("numbered", |i| format!("{i:016}")),
         ("urls", |i| format!("https://example.com/u/{i:016}")),
         ("tenant", |i| format!("tenant-00000042/{i:016}")),
@@ -1580,6 +1581,9 @@ fn keys_sharing_a_long_prefix_partition_as_keys_that_part_early_do() {
 
 type Model = std::collections::BTreeMap<Vec<u8>, Vec<u8>>;
 
+/// Keys with their values, as a scan hands them over.
+type Entries = Vec<(Vec<u8>, Vec<u8>)>;
+
 /// A store's answers held to `model` around every fence in `fences` and
 /// over the whole: `read` a key's values, `count` its count, and `scan`
 /// the keys and values from a key on, up to a limit. Around a fence the
@@ -1593,9 +1597,9 @@ fn hold_around(
     fences: &[Vec<u8>],
     read: &dyn Fn(&[u8]) -> Vec<Vec<u8>>,
     count: &dyn Fn(&[u8]) -> u64,
-    scan: &dyn Fn(&[u8], usize) -> Vec<(Vec<u8>, Vec<u8>)>,
+    scan: &dyn Fn(&[u8], usize) -> Entries,
 ) {
-    let want_scan = |from: &[u8], limit: usize| -> Vec<(Vec<u8>, Vec<u8>)> {
+    let want_scan = |from: &[u8], limit: usize| -> Entries {
         model
             .range(from.to_vec()..)
             .take(limit)

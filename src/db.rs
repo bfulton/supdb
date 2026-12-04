@@ -7744,24 +7744,40 @@ fn place_by_tails<'a>(words: &[(u128, u8)], key: &[u8], hi: impl Fn(usize) -> &'
 }
 
 /// The partition of `np` that holds `key`: by `words` where they are the
-/// upper fences of all but the last (`fence_words_of`); where they are
-/// those and the mark that one is longer than a word, by the words and
-/// then the bytes past them (`place_by_tails`, `hi` a fence's bytes by its
-/// index); else by `bytes`, the search of the fences' bytes. The first
-/// test is the one a store whose fences each fit a word passes, and it
-/// asks nothing more of such a store than it did.
+/// upper fences of all but the last (`fence_words_of`), else by `slow`,
+/// which a state with a fence past a word, or with a fence missing, takes
+/// (`State::part_of_slow`). The test is the one a store whose fences each
+/// fit a word passed before a fence could be longer, and it asks nothing
+/// more of such a store than it did.
 #[inline(always)]
-fn part_by<'a>(
+fn part_by(
     words: Option<&[(u128, u8)]>,
+    np: usize,
+    key: &[u8],
+    slow: impl FnOnce() -> usize,
+) -> usize {
+    match words {
+        Some(w) if w.len() + 1 == np => place_by_words(w, key),
+        _ => slow(),
+    }
+}
+
+/// `part_by`'s other searches, for words that are not the upper fences of
+/// all but the last of `np` partitions: where they are those and the mark
+/// that one is longer than a word (`fence_words_of`), by the words and
+/// then the bytes past them (`place_by_tails`, `hi` a fence's bytes by its
+/// index); else by `bytes`, the search of the fences' bytes.
+fn part_by_tails<'a>(
+    words: &[(u128, u8)],
     np: usize,
     key: &[u8],
     hi: impl Fn(usize) -> &'a [u8],
     bytes: impl FnOnce() -> usize,
 ) -> usize {
-    match words {
-        Some(w) if w.len() + 1 == np => place_by_words(w, key),
-        Some(w) if w.len() == np => place_by_tails(&w[..np - 1], key, hi),
-        _ => bytes(),
+    if np > 0 && words.len() == np {
+        place_by_tails(&words[..np - 1], key, hi)
+    } else {
+        bytes()
     }
 }
 
@@ -8955,19 +8971,25 @@ mod fence_words {
     /// word of the fences a key ties with.
     #[test]
     fn a_fence_past_a_word_is_searched_by_its_word_and_then_its_tail() {
-        let hi = |_: usize| -> &[u8] { unreachable!("no fence has a tail") };
+        let part_by = |w: Option<&[(u128, u8)]>, np: usize, key: &[u8], slow: usize| {
+            part_by(w, np, key, || {
+                part_by_tails(
+                    w.unwrap_or_default(),
+                    np,
+                    key,
+                    |_| unreachable!("no fence has a tail"),
+                    || slow,
+                )
+            })
+        };
         let w = fence_words_of([Some(&b"b"[..]), None].into_iter());
         assert!(w.is_empty(), "a partition before the last with no fence");
         let w = fence_words_of([Some(&b"b"[..]), Some(&b"d"[..])].into_iter());
         assert_eq!(w.len(), 2);
-        assert_eq!(part_by(Some(&w), 3, b"c", hi, || 99), 1, "by the words");
-        assert_eq!(part_by(Some(&[]), 3, b"c", hi, || 99), 99, "no words");
-        assert_eq!(
-            part_by(Some(&w[..1]), 3, b"c", hi, || 99),
-            99,
-            "not every fence"
-        );
-        assert_eq!(part_by(None, 3, b"c", hi, || 99), 99, "words not asked for");
+        assert_eq!(part_by(Some(&w), 3, b"c", 99), 1, "by the words");
+        assert_eq!(part_by(Some(&[]), 3, b"c", 99), 99, "no words");
+        assert_eq!(part_by(Some(&w[..1]), 3, b"c", 99), 99, "not every fence");
+        assert_eq!(part_by(None, 3, b"c", 99), 99, "words not asked for");
         let fences: [&[u8]; 3] = [b"b", b"seventeen bytes .1", b"seventeen bytes .5"];
         let w = fence_words_of(fences.iter().map(|f| Some(*f)));
         assert_eq!(w.len(), 4, "the fences' words and the mark");
@@ -8986,7 +9008,7 @@ mod fence_words {
             (b"z", 3),
         ] {
             assert_eq!(
-                part_by(Some(&w), 4, key, hi, || 99),
+                super::part_by(Some(&w), 4, key, || part_by_tails(&w, 4, key, hi, || 99)),
                 at,
                 "key {:?}",
                 String::from_utf8_lossy(key)
@@ -9044,13 +9066,15 @@ mod fence_words {
             }
             for k in &keys {
                 let by_bytes = fences.partition_point(|h| h.as_slice() <= k.as_slice());
-                let got = part_by(
-                    Some(&words),
-                    np,
-                    k,
-                    |i| fences[i].as_slice(),
-                    || unreachable!("every fence has a word"),
-                );
+                let got = part_by(Some(&words), np, k, || {
+                    part_by_tails(
+                        &words,
+                        np,
+                        k,
+                        |i| fences[i].as_slice(),
+                        || unreachable!("every fence has a word"),
+                    )
+                });
                 assert_eq!(got, by_bytes, "key {k:?} over fences {fences:?}");
                 placed += by_bytes;
                 tied += usize::from(
@@ -21894,6 +21918,7 @@ impl KeyList {
         }
     }
 
+    #[inline]
     fn push(&mut self, k: &[u8]) {
         self.bytes.extend_from_slice(k);
         self.offs.push(self.bytes.len());
@@ -22010,8 +22035,10 @@ impl<'a> Slicer<'a> {
     /// The next distinct key, above every key pushed before it. A key of
     /// a word or less is held whole, by the steps that held its first
     /// sixteen bytes when a fence was no longer; a longer one goes round
-    /// (`push_long`).
-    #[inline]
+    /// (`push_long`). A function of its own, as it was, with the list's
+    /// push inside it, so that a count by function reads it against
+    /// itself (`scripts/cost.sh`).
+    #[inline(never)]
     fn push(&mut self, k: &[u8]) {
         if k.len() > FENCE_MAX {
             return self.push_long(k);
@@ -31400,8 +31427,18 @@ impl State {
         if np <= 1 {
             return 0;
         }
-        part_by(
-            Some(&*self.fence_words),
+        part_by(Some(&*self.fence_words), np, key, || self.part_of_slow(key))
+    }
+
+    /// `part_of` for a state whose fences are not each a word
+    /// (`part_by_tails`): out of the read's line, which a store whose
+    /// fences each fit a word never leaves.
+    #[cold]
+    #[inline(never)]
+    fn part_of_slow(&self, key: &[u8]) -> usize {
+        let np = self.parts;
+        part_by_tails(
+            &self.fence_words,
             np,
             key,
             |i| self.segs[i].hi.as_deref().unwrap_or_default(),
