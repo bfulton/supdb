@@ -10747,7 +10747,8 @@ pub struct SegmentWriter {
     mark_crc: u32,
     mark_start: usize,
     /// Where the last marker a returned sync covered ends, in the record
-    /// section: what the next marker names (`DIRECT_MARK_NAMED`).
+    /// section, as of the last marker made: what a marker names
+    /// (`marker_bytes`).
     mark_synced: u32,
     /// LZ4 the blocks, as `Store` does when `SegmentOptions::compress` is set. A
     /// block above the chunk size is compressed chunk by chunk with its own
@@ -11135,8 +11136,23 @@ impl SegmentWriter {
     /// sync covered ends, and the CRC of the batch and those three. The
     /// count is a word's: a record is longer than a byte and the section
     /// is addressed in thirty-two bits (`flatindex::MAX_RECS`).
-    fn marker_bytes(&self) -> [u8; DIRECT_MARK_LEN] {
+    ///
+    /// What it names is decided here, from what a sync keeps already
+    /// (`AlignedWriter::synced`, the bytes on the file at the last sync
+    /// that returned): where those reach the last marker's end, that
+    /// marker is behind a returned sync and is the one named; where they
+    /// do not, what the marker before named stands. A sync writes every
+    /// byte handed before its barrier and the file holds no byte not
+    /// handed, so the bytes a sync covered reach a marker's end only if
+    /// the sync came after the marker. Kept out of the sync, which a
+    /// store pays at every durable commit of any kind.
+    #[inline(always)]
+    fn marker_bytes(&mut self) -> [u8; DIRECT_MARK_LEN] {
         debug_assert!(self.key_count() <= u32::MAX as usize);
+        let batch = (self.recs_len - self.mark_start) as u64;
+        if self.out.synced >= self.pos - batch {
+            self.mark_synced = self.mark_start as u32;
+        }
         let mut m = [0u8; DIRECT_MARK_LEN];
         m[4..8].copy_from_slice(&DIRECT_MARK_NAMED);
         m[12..16].copy_from_slice(&((self.recs_len - self.mark_start) as u32).to_le_bytes());
@@ -11416,9 +11432,6 @@ impl SegmentWriter {
         if let Err(e) = r.and_then(|()| self.out.synced_all()) {
             return Err(self.out.lose(e));
         }
-        // Every marker so far is behind a sync that returned: the next
-        // one says so (`DIRECT_MARK_NAMED`).
-        self.mark_synced = self.mark_start as u32;
         Ok(())
     }
 

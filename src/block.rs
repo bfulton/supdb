@@ -142,9 +142,21 @@ pub fn crc32_combine(crc1: u32, crc2: u32, len2: u64) -> u32 {
     if len2 == 0 {
         return crc1;
     }
+    // Zero shifted past anything is zero: the first input's CRC is the
+    // empty input's at the start of every batch, piece and row a writer
+    // chains, where the walk over the length's bits bought nothing.
+    if crc1 == 0 {
+        return crc2;
+    }
+    crc32_shift(crc1, len2) ^ crc2
+}
+
+/// `crc` shifted past `len` zero bytes: the product of the operators for
+/// the powers of two in `len`.
+fn crc32_shift(crc: u32, len: u64) -> u32 {
     let shifts = CRC_SHIFTS.get_or_init(crc32c_shift_matrices);
-    let mut c = crc1;
-    let mut n = len2;
+    let mut c = crc;
+    let mut n = len;
     let mut k = 0usize;
     while n != 0 {
         if n & 1 != 0 {
@@ -153,7 +165,7 @@ pub fn crc32_combine(crc1: u32, crc2: u32, len2: u64) -> u32 {
         n >>= 1;
         k += 1;
     }
-    c ^ crc2
+    c
 }
 
 /// The operator for shifting a CRC-32C past `2^k` zero bytes, for every
@@ -643,6 +655,65 @@ mod checksum_tests {
             z.len() as u64,
         );
         assert_eq!(c, crc32(&data));
+    }
+
+    /// A first input whose CRC is zero is combined without the shift:
+    /// zero shifted past any length is zero, so the answer is the second
+    /// CRC. Held to the shift itself over lengths of many set bits, and
+    /// to a first input that is not empty and hashes to zero, where the
+    /// answer is still the concatenation's CRC.
+    #[test]
+    fn a_zero_first_crc_combines_to_the_second() {
+        use super::{crc32, crc32_combine, crc32_resume, crc32_shift};
+        for &n in &[
+            1u64,
+            3,
+            0xff,
+            0x5555,
+            0xffff,
+            0x00ff_ffff,
+            0xdead_beef,
+            u64::MAX,
+        ] {
+            assert_eq!(crc32_shift(0, n), 0, "zero shifted past {n:#x}");
+            for &c in &[1u32, 0x8000_0000, 0xdead_beef, u32::MAX] {
+                assert_eq!(crc32_combine(0, c, n), crc32_shift(0, n) ^ c);
+                assert_ne!(crc32_shift(c, n), 0, "the shift is invertible");
+                assert_eq!(crc32_combine(c, 0, n), crc32_shift(c, n));
+            }
+        }
+        // Four bytes whose CRC is zero. Over four bytes the CRC is linear
+        // in them but for two constants: `!l(x ^ !0)`, with `l` the map
+        // read off below a column a bit. Solved for `l(y) == !0` by
+        // elimination, the bytes are `y ^ !0`.
+        let l = |x: u32| crc32_resume(u32::MAX, &x.to_le_bytes()) ^ u32::MAX;
+        assert_eq!(l(0), 0);
+        let mut rows: Vec<(u32, u32)> = (0..32).map(|i| (l(1 << i), 1u32 << i)).collect();
+        let (mut want, mut y) = (u32::MAX, 0u32);
+        for bit in (0..32).rev() {
+            let at = (0..rows.len())
+                .find(|&i| rows[i].0 >> bit & 1 == 1)
+                .expect("the map is invertible");
+            let (v, from) = rows.swap_remove(at);
+            for r in rows.iter_mut().filter(|r| r.0 >> bit & 1 == 1) {
+                *r = (r.0 ^ v, r.1 ^ from);
+            }
+            if want >> bit & 1 == 1 {
+                want ^= v;
+                y ^= from;
+            }
+        }
+        assert_eq!(want, 0);
+        let a = (y ^ u32::MAX).to_le_bytes();
+        assert_eq!(crc32(&a), 0, "four bytes that hash to zero");
+        let b: Vec<u8> = (0..5_000u32).map(|i| (i * 7 + 3) as u8).collect();
+        let whole = [&a[..], &b[..]].concat();
+        assert_ne!(crc32(&whole), 0);
+        assert_eq!(
+            crc32_combine(crc32(&a), crc32(&b), b.len() as u64),
+            crc32(&whole)
+        );
+        assert_eq!(crc32_resume(crc32(&a), &b), crc32(&whole));
     }
 
     #[test]
