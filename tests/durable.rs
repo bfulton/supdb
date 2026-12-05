@@ -16828,6 +16828,51 @@ enum CutLanding {
     /// thread and the directory by the landing, the slot before it still
     /// the one on the device.
     Slot,
+    /// Parked before its slot's write as `Slot` parks it, and let go from
+    /// inside the next step's sync (`Db::watch_log_sync`): the step's
+    /// frames written, the files before the live one synced, and the slot
+    /// written and synced before the live file's fdatasync is issued. A
+    /// step that syncs nothing runs beside the park as under `Slot`.
+    Inside,
+}
+
+/// What a moment of the matrix is of.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CutMoment {
+    /// A step's commit and its syncs, returned.
+    Step,
+    /// A step's window: its landing, or a seal let go as far as its park.
+    Window,
+    /// Inside a step's sync, the writer waiting before the live file's
+    /// fdatasync and the seal still at its slot's gate.
+    Held,
+    /// Inside the same sync, the seal let go there and its slot landed.
+    Landed,
+}
+
+/// A moment the watch of the log's sync took: the store's files, the log's
+/// syncs traced this life, and how far the trace of the other fsyncs had
+/// come.
+type Taken = (
+    BTreeMap<String, Vec<u8>>,
+    Vec<(PathBuf, Option<u64>)>,
+    usize,
+);
+
+/// What the watch of the log's sync (`Db::watch_log_sync`) did in one
+/// step of a run that lets its seals go inside a sync.
+#[derive(Default)]
+struct InsideSync {
+    /// Set by a step that has a seal at its slot's gate: the next sync of
+    /// the live file is the one the seal is let go inside.
+    armed: bool,
+    /// The moments on each side of the landing, where the watch ran armed.
+    held: Option<Taken>,
+    landed: Option<Taken>,
+    /// The premises, read at the hold: the seal stood at its gate, and
+    /// frames of the live file were behind no sync.
+    parked: bool,
+    unsynced: bool,
 }
 
 /// What lets a parked seal go, taken by whoever runs it first.
@@ -16929,6 +16974,11 @@ impl SlotGate {
         }
     }
 
+    /// Whether the segment work stands at the gate now.
+    fn parked(&self) -> bool {
+        *self.at.lock().unwrap_or_else(|e| e.into_inner()) == GATE_PARKED
+    }
+
     /// Whether the segment work came to stand at the gate within `secs`.
     fn parked_within(&self, secs: u64) -> bool {
         let at = self.at.lock().unwrap_or_else(|e| e.into_inner());
@@ -16969,17 +17019,46 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
         .collect();
     let _ = Db::trace_dir_io(&d, true);
     let gate = std::sync::Arc::new(SlotGate::default());
-    let watch_slots = |db: &Db| {
-        if landing == CutLanding::Slot {
+    let gated = matches!(landing, CutLanding::Slot | CutLanding::Inside);
+    let inside = std::sync::Arc::new(std::sync::Mutex::new(InsideSync::default()));
+    let watch_slots = |db: &mut Db| {
+        if gated {
             let g = gate.clone();
             db.watch_slot_writes(Some(std::sync::Arc::new(
                 move |_: &supdb::db::SlotWrite| g.at_slot_write(),
             )));
         }
+        if landing == CutLanding::Inside {
+            // On the writer's thread, inside the sync: the moment at the
+            // hold, the seal at its gate, which holds the segment work's
+            // thread so that nothing is paused; the seal let go; and the
+            // moment with its slot landed, taken once the segment work has
+            // left the landing it stood in, which is when it answers a
+            // pause.
+            let (g, taken, at) = (gate.clone(), inside.clone(), d.clone());
+            db.watch_log_sync(Some(std::sync::Arc::new(move |db: &Db| {
+                let mut t = taken.lock().unwrap_or_else(|e| e.into_inner());
+                if !std::mem::take(&mut t.armed) {
+                    return;
+                }
+                let take = |db: &Db| {
+                    let files = files_now(&at);
+                    let io = Db::trace_dir_io(&at, true).len();
+                    (files, db.wal_syncs_traced(), io)
+                };
+                t.parked = g.parked();
+                t.unsynced = db.wal_unsynced();
+                t.held = Some(take(db));
+                g.set(GATE_OPEN);
+                let paused = db.pause_segment_work();
+                t.landed = paused.is_some().then(|| take(db));
+                drop(paused);
+            })));
+        }
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     db.trace_wal_syncs(true);
-    watch_slots(&db);
+    watch_slots(&mut db);
     // Two moments a step: the step's own, its commit and its syncs with
     // whatever seal the commit began held before its first write, and its
     // window's, the writer quiet: the seal landed and the store settled,
@@ -16993,11 +17072,14 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
     let mut ios: Vec<usize> = Vec::new();
     let mut settled: Vec<bool> = Vec::new();
     let mut acked: Vec<usize> = Vec::new();
+    // And what each moment is of, and its step's number.
+    let mut kinds: Vec<(CutMoment, usize)> = Vec::new();
     let mut life_before: Vec<(PathBuf, Option<u64>)> = Vec::new();
     let mut ack = 0usize;
     let mut pages_laid = 0u64;
     let mut landings = 0u64;
     let mut parks = 0u64;
+    let mut let_go_inside = 0u64;
     // The segment work paused over the copy, but where the test's own gate
     // holds its thread, which a pause would wait for.
     let moment = |db: &Db, life_before: &[(PathBuf, Option<u64>)], pause: bool| {
@@ -17028,10 +17110,15 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
             let _ = std::fs::remove_dir_all(&killed_at);
             db = Db::open(&d, opts.clone()).unwrap();
             db.trace_wal_syncs(true);
-            watch_slots(&db);
+            watch_slots(&mut db);
         }
         let published = db.seal_waits().publishes;
         db.hold_seal_landing(true);
+        // A seal at its slot's gate is let go inside this step's sync,
+        // where the step makes one.
+        let ack_before = ack;
+        inside.lock().unwrap_or_else(|e| e.into_inner()).armed =
+            landing == CutLanding::Inside && park.is_some();
         put_batch(&mut db, b, n);
         // `EveryN` counts the commits since the store opened.
         let since_open = if i32_ >= resume_at {
@@ -17048,11 +17135,54 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
             }
             _ => {}
         }
-        let at_gate = landing == CutLanding::Slot && park.is_some();
+        let took = {
+            let mut t = inside.lock().unwrap_or_else(|e| e.into_inner());
+            t.armed = false;
+            t.held
+                .take()
+                .map(|h| (h, t.landed.take(), t.parked, t.unsynced))
+        };
+        let landed_inside = took.is_some();
+        if let Some((held, landed, parked, unsynced)) = took {
+            let mut p = park.take().expect("armed over a park");
+            p.lift();
+            assert!(
+                p.stands() && parked,
+                "{tag}: premise: the seal parked before step {i} stood at its gate until the \
+                 step's sync held"
+            );
+            assert!(
+                unsynced,
+                "{tag}: premise: step {i}'s sync held with frames of the live file behind no sync"
+            );
+            let landed = landed.unwrap_or_else(|| {
+                panic!("{tag}: premise: the segment work answered a pause inside step {i}'s sync")
+            });
+            assert_ne!(
+                held.0, landed.0,
+                "{tag}: premise: the seal let go inside step {i}'s sync wrote its slot there"
+            );
+            for ((files, t, io), kind, whole) in [
+                (held, CutMoment::Held, false),
+                (landed, CutMoment::Landed, true),
+            ] {
+                let mut trace = life_before.clone();
+                trace.extend(t);
+                snaps.push(files);
+                traces.push(trace);
+                ios.push(io);
+                settled.push(whole);
+                acked.push(ack_before);
+                kinds.push((kind, i));
+            }
+            let_go_inside += 1;
+        }
+        let at_gate = gated && park.is_some();
         let (files, t, io) = moment(&db, &life_before, !at_gate);
-        assert_eq!(
-            db.seal_waits().publishes,
-            published,
+        // A landing inside the step plans its merges, which may land
+        // beside the rest of it.
+        assert!(
+            landed_inside || db.seal_waits().publishes == published,
             "{tag}: premise: nothing lands beside step {i}'s commit and its syncs"
         );
         if let Some(p) = &park {
@@ -17067,13 +17197,22 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
         ios.push(io);
         settled.push(park.is_none());
         acked.push(ack);
+        kinds.push((CutMoment::Step, i));
         // The window. A seal this step's commit began is parked part way
         // where the run parks its seals and the next step is one that can
         // run beside it: let go as far as the park, and the moment taken
         // there, the seal's own writes so far in it.
         let next = i32_ + 1;
+        // A seal at its gate through a step that synced nothing stays
+        // there for the next step, until one lets it go inside its sync;
+        // a seal this step's commit began waits behind it, held before
+        // its first write.
+        if landing == CutLanding::Inside && park.is_some() && next < steps && next != resume_at {
+            continue;
+        }
         if landing != CutLanding::Quiet
             && park.is_none()
+            && !landed_inside
             && db.in_flight().0
             && next < steps
             && next != resume_at
@@ -17089,7 +17228,7 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
                     db.hold_seal_landing(false);
                     wait_for("the seal's readable landing", || db.levels() != before);
                 }
-                CutLanding::Slot => {
+                CutLanding::Slot | CutLanding::Inside => {
                     let g = gate.clone();
                     gate.set(GATE_ARMED);
                     park = Some(Park::new(CUT_PARK_SECS, move || g.set(GATE_OPEN)));
@@ -17103,7 +17242,7 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
             }
             // A pause waits out the readable landing the segment work is
             // in, its fsync of the directory with it.
-            let (files, t, io) = moment(&db, &life_before, landing != CutLanding::Slot);
+            let (files, t, io) = moment(&db, &life_before, !gated);
             assert!(
                 park.as_ref().is_some_and(Park::stands) && db.in_flight().0,
                 "{tag}: premise: the seal step {i} began stands parked"
@@ -17113,7 +17252,7 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
             let begun = db.seal_waits().publishes - published;
             assert_eq!(
                 begun,
-                u64::from(landing == CutLanding::Slot),
+                u64::from(gated),
                 "{tag}: premise: the seal step {i} began is parked short of its slot"
             );
             landings += begun;
@@ -17123,6 +17262,7 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
             ios.push(io);
             settled.push(false);
             acked.push(ack);
+            kinds.push((CutMoment::Window, i));
             continue;
         }
         // The landing's moment, a parked seal's too. A landing plans the
@@ -17151,6 +17291,7 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
         ios.push(io);
         settled.push(true);
         acked.push(ack);
+        kinds.push((CutMoment::Window, i));
     }
     pages_laid += db.wal_held().pages;
     drop(db);
@@ -17162,6 +17303,17 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
         landing != CutLanding::Quiet,
         "{tag}: premise: seals parked beside a step where the run parks them"
     );
+    assert_eq!(
+        let_go_inside > 0,
+        landing == CutLanding::Inside,
+        "{tag}: premise: seals let go inside a step's sync where the run lets them go there"
+    );
+    if landing == CutLanding::Inside {
+        assert_eq!(
+            let_go_inside, parks,
+            "{tag}: premise: every parked seal is let go inside a sync"
+        );
+    }
     let mut draw = Draw(seed | 1);
     let (mut states, mut enumerated, mut drawn, mut tore) = (0u64, 0u64, 0u64, 0u64);
     let (mut cuts_made, mut unsynced_cut) = (0u64, 0u64);
@@ -17188,18 +17340,22 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
                 .all(|p| **p == d || (p.parent() == Some(d.as_path()) && p.is_file())),
         "{tag}: premise: every directory fsynced is the store's own: {dirs:?}"
     );
-    // Two cuts in each step, its writes in the page cache (moment c, an
-    // even one). Before its first sync: the syncs that returned before the
-    // step (trace c - 1), and none of the files the step began, since a
-    // step begins a file only after its commit's sync (a rotation's, a
-    // seal's) and the file's header names what that sync covered. After
-    // its last sync: the step's syncs too (trace c), every file the
-    // snapshot holds. And one cut after a window, an odd moment whose
-    // files are not the step's, with what the landing wrote and retired,
-    // or what a parked seal had written by its park: the cuts inside a
-    // landing's own steps are its own tests'.
+    // Two cuts in each step, its writes in the page cache (moment c, a
+    // step's). Before its first sync: the syncs that returned before the
+    // moment before it (trace c - 1), and none of the files the step began
+    // since, as a step begins a file only after its commit's sync (a
+    // rotation's, a seal's) and the file's header names what that sync
+    // covered. After its last sync: the step's syncs too (trace c), every
+    // file the snapshot holds. And one cut after every other moment whose
+    // files are not the moment before's: a window's, with what the landing
+    // wrote and retired, or what a parked seal had written by its park;
+    // and the two a sync was held for, the step's frames written and the
+    // syncs before the live file's returned, with the seal at its slot's
+    // gate and then with its slot landed. The cuts inside a landing's own
+    // steps are its own tests'.
     for (c, after) in (1..snaps.len()).flat_map(|c| [(c, false), (c, true)]) {
-        let window = c % 2 == 1;
+        let (kind, step) = kinds[c];
+        let window = kind != CutMoment::Step;
         if window && (!after || snaps[c] == snaps[c - 1]) {
             continue;
         }
@@ -17393,11 +17549,13 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
             let what = format!(
                 "{tag}: cut {} step {}'s {}, state {k} ({}), seed {seed:#x}",
                 if after { "after" } else { "before" },
-                c / 2,
-                match (window, settled[c]) {
-                    (false, _) => "syncs",
-                    (true, true) => "landing",
-                    (true, false) => "park",
+                step,
+                match (kind, settled[c]) {
+                    (CutMoment::Step, _) => "syncs",
+                    (CutMoment::Window, true) => "landing",
+                    (CutMoment::Window, false) => "park",
+                    (CutMoment::Held, _) => "sync held before the live file's",
+                    (CutMoment::Landed, _) => "slot landed inside its sync",
                 },
                 if k >= n_states {
                     "torn"
@@ -17435,7 +17593,7 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
             };
             let ack = if after { acked[c] } else { acked[c - 1] };
             every_key_of(&db, &batches[..ack], &what);
-            let shown = a_prefix_of(&db, &batches[..=c / 2], &what);
+            let shown = a_prefix_of(&db, &batches[..=step], &what);
             assert!(
                 shown >= ack,
                 "{what}: {shown} batches of {ack} acknowledged"
@@ -17457,7 +17615,8 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
     );
     eprintln!(
         "cutmatrix {tag}: {states} states over {cuts_made} cuts past {landings} landings, \
-         {parks} of them parked beside a step, {unsynced_cut} states with a file cut short, \
+         {parks} of them parked beside a step and {let_go_inside} let go inside one's sync, \
+         {unsynced_cut} states with a file cut short, \
          {enumerated} enumerated, {drawn} drawn (seed {seed:#x}), {tore} torn at a sector, \
          {pages_laid} page headers laid"
     );
@@ -17547,6 +17706,22 @@ fn every_honest_power_cut_of_a_paged_log_opens_beside_a_seal_before_its_slot() {
     }
 }
 
+/// The matrix with each seal parked before its slot's write and let go
+/// from inside the sync of the step after the one that began it: a slot
+/// written and synced between a commit's write of the log and its sync,
+/// and under `Explicit` between the write of the batches the log held and
+/// the sync that acknowledges them.
+#[test]
+fn every_honest_power_cut_of_a_paged_log_opens_with_a_slot_landed_inside_a_sync() {
+    for (tag, policy, seed) in [
+        ("always-inside", CutPolicy::Always, 0x5a6e_0031),
+        ("every3-inside", CutPolicy::EveryN(3), 0x5a6e_0033),
+        ("explicit4-inside", CutPolicy::Explicit(4), 0x5a6e_0034),
+    ] {
+        cut_matrix(tag, base(), policy, CutLanding::Inside, seed);
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn every_honest_power_cut_of_a_paged_log_opens_beside_a_parked_seal_under_a_cipher() {
@@ -17562,6 +17737,12 @@ fn every_honest_power_cut_of_a_paged_log_opens_beside_a_parked_seal_under_a_ciph
             CutPolicy::Explicit(4),
             CutLanding::Slot,
             0x5a6e_0026,
+        ),
+        (
+            "cipher-explicit-inside",
+            CutPolicy::Explicit(4),
+            CutLanding::Inside,
+            0x5a6e_0036,
         ),
     ] {
         cut_matrix(tag, under_cipher(), policy, landing, seed);

@@ -5613,10 +5613,12 @@ const DIR_LOST_MARK: &str = "dir-lost";
 const GUARD_FAIL_LINK: u8 = 1;
 const GUARD_FAIL_SYNC: u8 = 2;
 
-/// `Db::fail_log_sync`'s bits, a test's: which sync of the log fails next.
+/// `Db::fail_log_sync`'s bits, a test's: which sync of the log fails next,
+/// and whether a test watches the live file's (`Db::watch_log_sync`).
 const FAIL_SYNC_LIVE: u8 = 1;
 const FAIL_SYNC_LOOSE: u8 = 2;
 const FAIL_SYNC_DIR: u8 = 4;
+const WATCH_SYNC_LIVE: u8 = 8;
 
 /// What every commit, sync and flush answers once the store has kept an
 /// error it cannot take back (`Db::lost`): the kept error, in words that
@@ -20781,6 +20783,11 @@ pub struct SegmentWorkPaused {
 #[doc(hidden)]
 pub type SlotWatch = std::sync::Arc<dyn Fn(&SlotWrite) + Send + Sync>;
 
+/// A test's: run on the writer's thread before each fdatasync of the live
+/// log file a sync by policy makes (`Db::watch_log_sync`).
+#[doc(hidden)]
+pub type LogSyncWatch = std::sync::Arc<dyn Fn(&Db) + Send + Sync>;
+
 /// Every spare in `dir` removed, at open: the shape before the slots
 /// linked the manifest a publish replaced under a spare name,
 /// `manifest.prev-` and a number, for its segment work to unlink when
@@ -28249,8 +28256,13 @@ pub struct Db {
     /// A test's: the next sync of the live log (`FAIL_SYNC_LIVE`), of a
     /// loose file (`FAIL_SYNC_LOOSE`) or of the directory a rotation owes
     /// its new file (`FAIL_SYNC_DIR`) fails, as a failed fdatasync or fsync
-    /// would; see `Db::fail_next_wal_sync`.
+    /// would; see `Db::fail_next_wal_sync`. And whether a test watches the
+    /// live file's sync (`WATCH_SYNC_LIVE`), in the one byte the sync
+    /// tests already.
     fail_log_sync: u8,
+    /// A test's: called before the live log file's fdatasync while
+    /// `WATCH_SYNC_LIVE` is set (`Db::watch_log_sync`).
+    log_sync_watch: Option<LogSyncWatch>,
     /// A test's: which step of the next guarding of the names a failed
     /// barrier was for fails (`GUARD_FAIL_LINK`, `GUARD_FAIL_SYNC`), which
     /// the store keeps (`Db::lost`).
@@ -42784,15 +42796,22 @@ impl Db {
         if let Err(e) = self.wal.spill() {
             return Err(self.wal_write_failed(e));
         }
-        let r = if self.fail_log_sync & FAIL_SYNC_LIVE != 0 {
-            self.fail_log_sync &= !FAIL_SYNC_LIVE;
-            // What a failed fdatasync leaves: the frames written, the held
-            // ones just now among them, and not on the device.
-            self.wal.lose_unsynced()?;
-            Err(std::io::Error::new(
-                std::io::ErrorKind::StorageFull,
-                "injected: the log's fdatasync failed",
-            ))
+        // One test for either of a test's words on this sync: its watch,
+        // told first, and its failure.
+        let r = if self.fail_log_sync & (FAIL_SYNC_LIVE | WATCH_SYNC_LIVE) != 0 {
+            self.log_sync_watched();
+            if self.fail_log_sync & FAIL_SYNC_LIVE != 0 {
+                self.fail_log_sync &= !FAIL_SYNC_LIVE;
+                // What a failed fdatasync leaves: the frames written, the
+                // held ones just now among them, and not on the device.
+                self.wal.lose_unsynced()?;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "injected: the log's fdatasync failed",
+                ))
+            } else {
+                self.wal.sync()
+            }
         } else {
             self.wal.sync()
         };
@@ -42805,6 +42824,20 @@ impl Db {
         self.wal.drop_synced();
         self.unsynced = 0;
         Ok(())
+    }
+
+    /// A test's watch of the live log file's sync told, where one is set:
+    /// on the writer's thread, between everything a sync by policy writes
+    /// and syncs before the live file -- the files rotations closed loose,
+    /// the header chained, the batches a log that holds its commits kept
+    /// (`Wal::spill`) -- and the live file's fdatasync, with the store as
+    /// the writer has it there.
+    #[cold]
+    #[inline(never)]
+    fn log_sync_watched(&self) {
+        if let Some(w) = self.log_sync_watch.clone() {
+            w(self);
+        }
     }
 
     /// Whether anything written before the run in progress is behind no
@@ -43704,6 +43737,7 @@ impl Db {
             pending_refusal: false,
             lost: None,
             fail_log_sync: 0,
+            log_sync_watch: None,
             fail_guard: 0,
             wal_trace: None,
             wal_opened: None,
@@ -45153,6 +45187,7 @@ impl Db {
             pending_refusal: false,
             lost: None,
             fail_log_sync: 0,
+            log_sync_watch: None,
             fail_guard: 0,
             wal_trace: None,
             wal_opened,
@@ -51729,6 +51764,24 @@ impl Db {
     #[doc(hidden)]
     pub fn fail_next_wal_sync(&mut self) {
         self.fail_log_sync |= FAIL_SYNC_LIVE;
+    }
+
+    /// A test's: `f` called on the writer's thread before every fdatasync
+    /// of the live log file a sync by policy makes (`Db::sync_wal`), with
+    /// the store as it stands there: this sync's writes made, the files
+    /// before the live one synced, and nothing of the live file's frames
+    /// behind a sync. The writer waits for it to return, so a test holds a
+    /// commit between its write of the log and its sync for as long as the
+    /// call takes, and reads or lets go from inside it what it means to
+    /// have happen there. `None` stops it.
+    #[doc(hidden)]
+    pub fn watch_log_sync(&mut self, f: Option<LogSyncWatch>) {
+        if f.is_some() {
+            self.fail_log_sync |= WATCH_SYNC_LIVE;
+        } else {
+            self.fail_log_sync &= !WATCH_SYNC_LIVE;
+        }
+        self.log_sync_watch = f;
     }
 
     /// A test's: from `on`, record every fdatasync of a log file that
