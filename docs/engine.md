@@ -1519,13 +1519,12 @@ sittings. Three changes to that read:
   sixteen bytes where the two keys part within them, and otherwise one
   byte past what they share (`db::fence_above`), up to `db::FENCE_CAP`.
   The slicer holds each key as that fence, so a cut lands between any two
-  keys a fence parts. A state with such a fence keeps every fence's word
-  and marks the long ones, and a key that ties with one in its word is
-  placed among them by their bytes past it (`db::place_by_tails`); a
-  state with none takes the search by words as it did, on the test it
-  already made. A segment's name carries its fences whole, the manifest
-  holds the name, and a directory holds a name too long for it under a
-  short form (`vault::fitted`).
+  keys a fence parts. A state with such a fence holds no words and is
+  searched by its fences' bytes, as one always was, so the search by
+  words and the read around it are the source they were. A segment's
+  name carries its fences whole, the manifest holds the name, and a
+  directory holds a name too long for it under a short form
+  (`vault::fitted`).
 - **The partition asked for ahead.** The read waits on three lines in
   turn, the table's slot, the partition's slot and its record, where
   FASTER's waits on two, and the partition's slot is a function of the key

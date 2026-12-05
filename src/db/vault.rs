@@ -1416,6 +1416,17 @@ fn behind_slow(path: &Path) -> Behind {
     }
 }
 
+/// A door function gone round again with the path a directory holds a
+/// long-named file under (`Behind::Fitted`): out of the function's line
+/// and through a pointer, so that the function is no caller of itself and
+/// the compiler lays it out, and into its callers, as it did before it
+/// had this arm.
+#[cold]
+#[inline(never)]
+fn round<R>(short: &Path, again: fn(&Path) -> R) -> R {
+    again(short)
+}
+
 /// `path` as its directory holds it: the short form's path for a file of
 /// the directory's own whose name is past what a directory takes
 /// (`Behind::Fitted`), and itself otherwise. For the guards, which keep
@@ -4457,7 +4468,7 @@ pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {
             .open(p)
     };
     let f = match behind(path) {
-        Behind::Fitted(p) => return open_slot(p),
+        Behind::Fitted(p) => return round(&p, |p| open_slot(p)),
         Behind::Plain => plain(path),
         Behind::Vault(v, name) if passes(&name) => plain(&v.real.join(name)),
         Behind::Vault(v, name) => match v.rewrite(&name, false) {
@@ -5446,7 +5457,7 @@ pub(crate) fn map_clear(path: impl AsRef<Path>) -> Result<MmapBytes> {
 pub(crate) fn map(path: impl AsRef<Path>) -> Result<MmapBytes> {
     let path = path.as_ref();
     match behind(path) {
-        Behind::Fitted(p) => map(p),
+        Behind::Fitted(p) => round(&p, |p| map(p)),
         Behind::Plain => MmapBytes::open(path),
         Behind::Vault(v, name) if passes(&name) => MmapBytes::open(&v.real.join(name)),
         Behind::Vault(v, name) => Ok(MmapBytes::paged(v.page_of(&name)?)),
