@@ -2539,7 +2539,10 @@ fn a_run_write_that_failed(tag: &str, opts: Options, partial: bool) {
     dirty.set_isolation(supdb::Isolation::Dirty);
     let dropped = db.seal_waits().batches_dropped;
     let cut = dir(&format!("dur-runwrite-{tag}-cut"));
-    let real_d = std::fs::canonicalize(&d).unwrap();
+    // The trace is kept by the path the store was given, not the
+    // filesystem's name for it, which differ where a temp directory
+    // stands behind a link.
+    let real_d = d.clone();
     let (name, ino) = (run_tmp_name(&db, &d), run_ino(&db, &d));
     let synced = db.run_synced_bytes().expect("a run open");
     db.hold_seal_durable(true);
@@ -2737,7 +2740,10 @@ fn a_failed_run_piece_write(tag: &str, opts: Options) {
     let ino = run_ino(&db, &d);
     let synced = db.run_synced_bytes().expect("a run open");
     let cut = dir(&format!("dur-runpiece-{tag}-cut"));
-    let real_d = std::fs::canonicalize(&d).unwrap();
+    // The trace is kept by the path the store was given, not the
+    // filesystem's name for it, which differ where a temp directory
+    // stands behind a link.
+    let real_d = d.clone();
     let name = run_tmp_name(&db, &d);
     db.hold_seal_durable(true);
     let _ = Db::trace_dir_io(&real_d, true);
@@ -14640,7 +14646,10 @@ fn dw_whole_batch_cut(tag: &str, sync: SyncPolicy, before: u32) {
     let (mut db, opts, one, logged) = dl_reopened_loose_with(&d, DW_PIECE as usize, sync);
     let loose = dl_closed_logs(&d, &db);
     assert!(!loose.is_empty(), "{tag}: the premise, a closed log file");
-    let real_d = std::fs::canonicalize(&d).unwrap();
+    // The trace is kept by the path the store was given, not the
+    // filesystem's name for it, which differ where a temp directory
+    // stands behind a link.
+    let real_d = d.clone();
     db.hold_seal_durable(true);
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         db.seal().unwrap();
