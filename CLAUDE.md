@@ -44,6 +44,30 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
   write a second definition. `quick` is a timing run, outside the default
   set, and needs the machine to itself. Nothing edits the tree until a
   gate's last line: later groups compile the tree as it stands.
+- `tests/source.rs` holds `.github/workflows` to that: a key, a step, an
+  environment or a condition a workflow gains is on the test's lists or
+  fails it, and no condition decides in the YAML whether a check runs. A
+  change to a workflow or to `scripts/check.sh` runs the `test` group
+  before it is pushed.
+- A change is checked and measured once: by `ci`, started on its branch
+  (`gh api -X POST repos/bfulton/supdb/actions/workflows/ci.yml/dispatches
+  -f ref=BRANCH`) with `main` brought in first, since the run reads the
+  branch and not its merge. No workflow runs on a pull request or on a
+  push to `main`: a request shows the checks of its head commit and is
+  opened once they are green there, a push to an open request is followed
+  by a run at the new head before the request is called ready, and a merge
+  starts nothing. A request `main` moved under after its run brings `main`
+  in and runs again before it is merged: nothing reads the merged tree
+  afterwards.
+- The rows a run's `quick` legs measured are its artifacts. A request's
+  first commit takes into the series the rows of the requests merged
+  before it (`python3 bench/scripts/hosted_rows.py`, each row read by
+  `bench gate`, then `sh bench/scripts/figures.sh`), so no request is of
+  rows alone. A row that is not history is named once, with why, in
+  `bench/runs/left-out.txt`.
+- A run restores the build caches of its own branch and of `main`, and
+  only a run started on `main` saves `main`'s: one is started there after
+  a merge that moves the toolchain or a lockfile.
 - Every gate here has broken the same way: a check that was not running, or
   one reporting a verdict it had not earned. A script's verdict is its own
   exit, "differs" is told apart from "did not run", and both fail.
@@ -220,8 +244,8 @@ them as the owner's word, whatever else its brief says.
 - It hands its work in as a pull request from its branch into the branch it
   was started from, never into `main`. The owner asks for this request: it
   is how the branch is removed once the work is merged. It is opened when
-  the session's own checks are green and not before, since every push to an
-  open request runs the hosted checks. Its description is held to the rule
+  the session's own checks and `ci`, started on its branch, are green at
+  its head, and not before. Its description is held to the rule
   for descriptions above; the report goes to the session that started it,
   with the request's number: what changed, the command and the commit
   behind each figure, the checks run with their verdicts, and what is left

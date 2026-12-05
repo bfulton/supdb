@@ -5,14 +5,13 @@
 #   sh scripts/check.sh lint     # one group
 #   sh scripts/check.sh test wasm
 #
-# CI calls the same groups, and nothing else: every check a workflow that
-# runs on a change's event makes (.github/workflows/ci.yml, and
-# apple-silicon.yml for the machine group) is `sh scripts/check.sh <group>`,
-# its other steps install or prepare, and tests/source.rs holds each such
-# workflow to that and all of them to running every group below or saying
-# why not; every other workflow under .github/workflows is one it lists as
-# checking no change, held to triggers that are no change's, and a file it
-# does not list is red. It reads every key of such a workflow by the whole
+# CI calls the same groups, and nothing else: every check the workflow that
+# checks a change makes (.github/workflows/ci.yml) is
+# `sh scripts/check.sh <group>`, its other steps install or prepare, and
+# tests/source.rs holds it to that and to running every group below or
+# saying why not; every other workflow under .github/workflows is one it
+# lists as checking no change, held to triggers that are no change's, and a
+# file it does not list is red. It reads every key of such a workflow by the whole
 # path to it, not the commands alone (a job named
 # `inputs` is a job): the triggers are the ones it lists, by value, so no
 # change goes unchecked for want of an event; an environment entry is one it
@@ -147,9 +146,8 @@
 #            on the four-core host that first ran it)
 #   machine  the suite's machine capture on an Apple Silicon host: `bench
 #            machine` read its line size and read 128. Not in the default
-#            set: it is that host's alone, and refuses any other.
-#            .github/workflows/apple-silicon.yml runs it on a macOS runner
-#            where a pull request changes the capture
+#            set: it is that host's alone, and refuses any other. `ci`'s
+#            `machine` job runs it on a macOS runner
 #
 # A check that compares the tree with the commit the change is made on (the
 # lists, the cost) takes that commit from scripts/base.sh alone, which

@@ -483,6 +483,25 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   implementer and part `/proc/cpuinfo` does print), the rows already
   banked keep the class they have, and a test holds both.
 
+- [ ] **A verdict on a hosted class.** `ci`'s `quick` lands on whichever
+  host the hour gives each runner's label, five x86 CPU models so far, and
+  a class short of the window's ten rows is a thin band: read, reported,
+  and failed on by a kill alone (`bench/DESIGN.md`, "The gate"). No hosted
+  class holds ten quick rows, and no class of the `full` scale does, so a
+  change's measurement gives no verdict of the engine there, and a step is
+  caught where a class is deep. Done when a hosted
+  `quick` fails a forged step and passes two sittings of one engine, on a
+  class with no rows of its own.
+
+- [ ] **The merged tree is read only as a branch's.** `ci` runs once a
+  change, on its branch with `main` brought in, and nothing runs after the
+  merge, so a request merged over a `main` that moved after its run leaves
+  a tree no run read. A rule holds it today: such a request brings `main`
+  in and runs again (`CLAUDE.md`, "Checks"). Done when the repository
+  refuses that merge itself: `main`'s ruleset requires `ci`'s checks at
+  the request's head commit and a branch that holds `main`'s head, and a
+  request made stale by another's merge is shown refused.
+
 - [ ] **The paged log's walk at the plain walk's count.** An open walks a
   paged log where it lies (`Wal::replay_frames`, `Laid`), with no copy of
   it; what the pages still cost a replayed record is the walk's own

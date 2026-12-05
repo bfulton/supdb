@@ -40,8 +40,10 @@ class.
 **Never run two timing benchmarks at once.** Four cores measuring each
 other is not a measurement. This includes your own agents.
 
-**Two rows is not a band.** The gate says "no band yet" below
-three prior rows rather than pretending.
+**Two rows is not a band, and three are not a window.** The gate says "no
+band yet" below three prior rows rather than pretending, and below ten it
+prints what it read against the rows there are and fails nothing on them
+(`DESIGN.md`, "The gate").
 
 **An A/B of two engine revisions is two runs, however you interleave
 them.** There is no arm for "the other revision", so the only honest shape
@@ -203,7 +205,7 @@ reason; `99.9 / 100.0` is not `0.999` in binary.
 **A cache line size that is guessed is not a measurement.** The detector
 once read a `/sys` path that does not exist on macOS and defaulted to 64
 on a machine whose lines are 128. `cache_line_detected` records whether it
-was read, and `apple-silicon.yml` fails if it was not.
+was read, and `ci`'s `machine` job fails if it was not.
 
 **Per-record allocation in the harness is paid by every arm equally, and
 so is invisible in every ratio.** `Batch` builds a batch without allocating
@@ -1269,6 +1271,29 @@ the device it watches, since a sampler that wrote its samples to the
 store's filesystem every 50 ms made the first sync slow in six passes of
 six.
 
+**A band of three rows fails the fourth sitting of the same engine.**
+`ci`'s `quick` read red twice on one hosted class against its three banked
+rows, at main's head and on the pull request that banked the next rows, one
+engine source under both: sixteen of 2,288 quantities, then fifteen, no
+cell in both, each sitting's cells at 0.94-0.98 of the three rows' median
+and read by the other at 0.99-1.08 (`bench gate ROW` over the `quick-row`
+artifacts of `ci`'s runs 47367585233 and 47412032200). In the first sitting
+LMDB's same cells read 0.97 of their rows' median beside supdb's 0.96,
+inside their own three rows' error bars, so the control that reads the
+machine withheld nothing. A threaded scan's reps agree to a percent inside
+a sitting and its sittings stand several apart, and the gate's rule holds a
+row to the spread of the sittings it has: with three, a fourth is outside
+them somewhere in two thousand cells. Replayed over the series, a
+comparator read below its last three rows in 20 of 46 rows and below its
+last ten in 7 (`python3 scripts/band_depth.py`, at `0a502e0`). The gate
+gives a verdict against a window now and a report against less
+(`DESIGN.md`, "The gate"). The rules: a band's depth is a count of
+sittings, and a rule that reads error bars is replayed over rows of one
+engine before it gates anything; a control is read for what it had to stand
+on, here a comparator whose own band was as thin as the arm's; and a red
+that names other cells each time is the instrument's until one cell
+repeats.
+
 ## One repository
 
 The suite was a separate repository carrying the engine as a submodule for
@@ -1341,12 +1366,24 @@ the rows alone" is held to that by drawing on a build that differs, and
 a check that runs on three hosts is read on all three before a row's
 commit is called drawn.
 
-**Rows from the hosted runners.** `bank-row.yml` runs the quick ladder on
-each hosted runner after a merge to `main` that changes more than rows
-and figures, and proposes the rows as one pull request, the figures redrawn and each row's gate verdict in the body;
-merging it is a person's decision, as `quiet-bench.yml`'s rule already
-says, and the workflow never runs on a pull request or a self-hosted
-runner. The runner label is not the class: the three most recent quick
+**Rows from the hosted runners.** `ci`'s `quick` job runs the quick ladder
+on each hosted runner in the one run a change gets, on its branch before
+its request is opened, and publishes each leg's row as an artifact. The
+next request's first commit takes the rows of the requests merged before
+it into the series (`python3 scripts/hosted_rows.py`), each read against
+the series first (`bench gate`) and the figures redrawn, and merging it is
+a person's decision, as `quiet-bench.yml`'s rule already says. A row read
+and found not to be history is named in `runs/left-out.txt` with why, so
+that it is decided once and the script does not offer it again. Nothing
+measures after a merge, and nothing on a pull request or a self-hosted
+runner. A workflow did measure after each merge (`bank-row.yml`), and
+proposed its rows as a request of their own, which `ci` then checked and
+measured as it had the change, with a run on `main` after each of the two
+merges: every job ran four times a change and the quick ladder seven, for
+one measurement of one engine. The rule: a change is measured where it is
+checked, once, and what a measurement leaves for the series rides with the
+next change and never asks for a run of its own. The runner label is not
+the class: the three most recent quick
 jobs on `ubuntu-latest` ran on an EPYC 9V45, an EPYC 7763 and an EPYC
 9V74, three classes under one label, so a band for a hosted class forms
 as its own rows arrive, slowly for that label and faster for the ARM and
@@ -1381,17 +1418,13 @@ among them, the x86 row's memory floor read 0.60 of their median and its
 log floor 0.85, its five chase samples 9.6M to 19.1M a second, with the
 comparators' rates at a median of 1.02, a disturbed machine by the entry
 on a red gate's control, where the ARM row's floors sat within its ten and
-the macOS row's above its two. The commit is GitHub's to make now
-(`scripts/bank_commit.py`, whose self-test `lint` runs): the job pushes
-the branch at the commit the rows were measured at and sends what it
-staged as one `createCommitOnBranch`, which GitHub's reference says it
-signs, then holds the commit that comes back to the staged tree and to a
-signature, and removes the branch where it is neither. The step was run
-against a scratch remote with a stand-in for `gh` that made the commit
-signed, unsigned, of another tree, at another id and not at all, and kept
-the branch in the first case alone; no hosted run of it could be started
-from the session that wrote it, so its first run after a merge is its
-first against GitHub, and a failure there is a red job and no branch. The
+the macOS row's above its two. The commit became GitHub's to make
+(`scripts/bank_commit.py`, removed since with the workflow): the job
+pushed the branch at the commit the rows were measured at and sent what it
+staged as one `createCommitOnBranch`, which GitHub signs, then held the
+commit that came back to the staged tree and to a signature, and removed
+the branch where it was neither. The rows are a session's commit now,
+signed as its others are (`scripts/hosted_rows.py`). The
 rules: a job that writes for a gate is taken through that gate before its
 output is wanted; and a proposed row is merged or refused while it is the
 newest, since it is the control of the one after it, and a class whose

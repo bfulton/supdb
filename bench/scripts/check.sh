@@ -15,7 +15,9 @@
 #        then the gate against runs/ and the figures; proves the runner,
 #        the gate and the renderer work end to end on this host. A timing
 #        run: nothing else may be running on the machine. ARMS=a,b runs
-#        those arms alone, and KEYS=ids the row over random ids
+#        those arms alone, and says so in runs-ci/partial, since a row of
+#        some arms is a look and never the series'; KEYS=ids runs the row
+#        over random ids
 # enc    the encrypted comparators (Cargo.toml, feature `enc`): the binary
 #        built with LMDB's 1.0 line and RocksDB's encrypted Env in the
 #        released LMDB's place, linted, the arms' own tests run and each
@@ -55,8 +57,9 @@ for g in $groups; do
       sh scripts/fmt.sh --check
       sh scripts/workflows.sh
       python3 scripts/policy_defaults.py
-      python3 scripts/bank_commit.py --self-test
+      python3 scripts/hosted_rows.py --self-test
       python3 scripts/embeds.py --self-test
+      python3 scripts/band_depth.py --self-test
       python3 scripts/rocksdb_platform.py
       ;;
     figures)
@@ -118,6 +121,13 @@ for g in $groups; do
       fi
       if [ -n "$keys" ]; then
         set -- "$@" --keys "$keys"
+      fi
+      # A row of some arms is a look: the run says so beside it, before
+      # its first pass, where whoever takes a run's rows for the series
+      # reads it (scripts/hosted_rows.py).
+      if [ -n "$arms" ]; then
+        mkdir -p runs-ci
+        printf '%s\n' "$arms" > runs-ci/partial
       fi
       ./target/release/bench run "$@"
       # Then the gate against the committed series. With no rows yet for

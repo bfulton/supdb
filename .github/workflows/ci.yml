@@ -4,14 +4,26 @@ name: ci
 # the wasm module, the ARM cross-build -- say whether the code is sound. The
 # `bench` group in the same matrix says whether the suite in bench/ still
 # builds and passes its own tests against this engine, and the `quick` job
-# measures: one quick-scale run of every arm, gated against the committed
-# series in bench/runs/, with the figures drawn from the row it wrote.
+# measures: one quick-scale run of every arm on each hosted platform, gated
+# against the committed series in bench/runs/, with the figures drawn from
+# the row it wrote.
+#
+# A change is checked and measured once: by the run started on its branch,
+# with main brought in, before its request is opened. Nothing here runs on
+# a pull request, which shows the checks its head commit carries, and
+# nothing runs on a push to main, whose tree is the one the branch's run
+# read: run on each, and once more for a request of the rows alone, every
+# job ran four times a change and the measurement seven. The rows a run
+# measured are its artifacts, and the next request's first commit adds them
+# to the series (bench/scripts/hosted_rows.py). A tag runs it too.
+#
+# A run restores the build caches of its own branch and of main, and only a
+# run started on main saves main's: one is started there after a merge that
+# moves the toolchain or a lockfile.
 
 on:
   push:
-    branches: [main]
     tags: ['*']
-  pull_request:
   workflow_dispatch:
     inputs:
       arms:
@@ -106,13 +118,22 @@ jobs:
         run: ./bench/target/release/bench machine | tee -a "$GITHUB_STEP_SUMMARY"
 
   quick:
-    # One quick-scale measurement on a hosted runner. It gates the pull
-    # request on the gate's terms -- worse than every one of the last ten
+    # One quick-scale measurement on each hosted platform. It gates the
+    # change on the gate's terms -- worse than every one of the last ten
     # rows of this runner's class in bench/runs/ -- and until that class has
-    # three rows it can only prove the runner, the gate and the renderer
-    # work end to end. The row and the figures are published as artifacts;
-    # committing a row is a person's decision.
-    runs-on: ubuntu-24.04
+    # ten rows it fails on a kill alone, prints what it read against the
+    # rows the class has, and proves the runner, the gate and the renderer
+    # work end to end. Each leg's row and figures are published as an
+    # artifact, which is where the series takes the row from once the
+    # change is merged; a run of some arms says so beside its row
+    # (`partial`), and that row is a look and never the series'.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.runner }}
+    # A leg takes twenty to forty minutes; a job with no limit runs to
+    # GitHub's six hours.
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -154,16 +175,53 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: quick-row
+          name: quick-row-${{ matrix.runner }}
           if-no-files-found: ignore
           path: bench/runs-ci/
+
+  machine:
+    # Does the suite's machine capture read the right numbers on macOS? A
+    # parsing question, not a timing one, so a hosted -- and therefore
+    # virtualised -- Apple Silicon runner answers it. It was silently wrong
+    # once: the detector read a /sys path that does not exist on macOS and
+    # defaulted to a 64-byte line on a machine whose lines are 128. The
+    # group holds `bench machine` to having read its line size, and to 128.
+    runs-on: macos-latest
+    # RocksDB's build and a second of `bench machine`.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The toolchain rust-toolchain.toml names, the one the local gate runs
+      # under; no workflow names a version or a channel of its own.
+      - name: The pinned toolchain
+        run: sh scripts/toolchain.sh
+      - name: libclang, for bindgen
+        run: sh bench/scripts/libclang.sh
+      # FASTER is a comparator too, and not a crate: the script fetches its
+      # sources at the pinned commit and installs the libraries they link.
+      # It does nothing off Linux x86-64, where there is no `faster` arm.
+      - name: FASTER, for the `faster` arm
+        run: sh bench/scripts/faster.sh
+      # `workspace -> target`, the target a path inside its workspace: see
+      # the `test` job. The key is the one every job that builds the
+      # suite's binary alone shares: see the `quick` job.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: bench -> target
+          shared-key: bench
+      - name: The machine capture, read
+        run: sh scripts/check.sh machine
 
   lists:
     # The lists that only go down (tests/data's, registered in
     # scripts/ratchet.py) against the commit the change is made on: a list
     # grown past what scripts/raises.txt declares fails. The tests in the
     # test job see one tree; this job sees the base as well, so it needs
-    # the whole history.
+    # the whole history. A run started on a branch has no event's value to
+    # pass, and its base is where the branch left main (scripts/base.sh); a
+    # tag's push names its before.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -173,7 +231,6 @@ jobs:
           fetch-depth: 0
       - name: The lists, against the base
         env:
-          SUPDB_PR_BASE: ${{ github.event.pull_request.base.sha }}
           SUPDB_PUSH_BEFORE: ${{ github.event.before }}
         run: sh scripts/check.sh lists
 

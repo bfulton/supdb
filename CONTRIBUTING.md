@@ -24,10 +24,11 @@ every arm over a ladder of store sizes and writes one row of raw samples
 under `bench/runs/<scale>/`; `bench/DESIGN.md` is the specification and
 `bench/CLAUDE.md` the rules. Two scales:
 
-- `quick` runs on every pull request, on a hosted runner, about twenty
-  minutes. It gates the change against the last ten rows of that runner's
-  class in `bench/runs/`, and until a class has three rows it can only prove
-  the suite runs end to end.
+- `quick` runs in every run of `ci`, on each of the three hosted
+  platforms, twenty to forty minutes. It gates the change against the last
+  ten rows of that runner's class in `bench/runs/`, and until a class has
+  ten rows it prints what it read against the rows there are and fails on
+  a killed pass alone.
 - `full` sizes its ladder past the machine's memory and takes hours. Run it
   on a quiet machine (`sh scripts/check.sh quick` for the shape; `bench run
   --scale full` for the run), and commit the row if it is worth keeping:
@@ -44,9 +45,19 @@ moved and why in the description; the row's `sha` names the commit that
 produced it, so a suite change that moves a number draws a new band from
 the first rows after it and nothing has to be pinned.
 
-The gate runs on pull requests and tags, not on pushes to `main`: the pull
-request run has already tested the tree the merge produces, and a tag is a
-revision somebody means to cite.
+A change is checked and measured once, by `ci`, which runs where it is
+started on a branch and on a tag, and on no pull request and no push to
+`main`. Merge `main` into your branch, start `ci` on it (Actions, `ci`,
+"Run workflow", your branch) and open the pull request when the run is
+green: the request shows its head commit's checks and runs none of its
+own, and its merge starts nothing. A pull request from a fork is run by a
+maintainer, on a branch of this repository.
+
+The rows the run measured are its artifacts, and they are committed with
+the next change, in its first commit: `python3 bench/scripts/hosted_rows.py`
+takes the rows of the requests merged since, and `sh
+bench/scripts/figures.sh` redraws the figures. A row from a machine that
+was disturbed is left out, by a line in `bench/runs/left-out.txt`.
 
 ## What goes where
 

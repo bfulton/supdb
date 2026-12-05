@@ -2,7 +2,7 @@
 <rect width="760" height="420" fill="white"/>
 <text x="72" y="28" font-size="15" font-weight="600">At 3×10⁵ keys supdb is 1.2× ahead of FASTER</text>
 <text x="72" y="47" font-size="12">Read-modify-writes from several threads (scrambled zipfian), aggregate throughput on 2 threads, in memory until a checkpoint, to 3×10⁵ keys</text>
-<text x="72" y="64" font-size="11" fill="#6b6b6b">x86_64/amd-epyc-7763-64-core-processor/4c/16g/hyper-v · bcdbe9b · 2026-12-04 · median with 95% CI over 5 reps</text>
+<text x="72" y="64" font-size="11" fill="#6b6b6b">x86_64/amd-epyc-9v74-80-core-processor/4c/16g/hyper-v · f22b2fc · 2026-12-04 · median with 95% CI over 5 reps</text>
 <line x1="72" y1="372" x2="610" y2="372" stroke="#c8c8c8" stroke-width="1"/>
 <line x1="72" y1="88" x2="72" y2="372" stroke="#c8c8c8" stroke-width="1"/>
 <line x1="98.3" y1="372" x2="98.3" y2="378" stroke="#c8c8c8" stroke-width="1"/>
@@ -21,10 +21,10 @@
 <line x1="67" y1="88.0" x2="72" y2="88.0" stroke="#c8c8c8" stroke-width="1"/>
 <text x="63" y="92.0" font-size="11" text-anchor="end" fill="#6b6b6b">15M</text>
 <text x="10" y="80" font-size="11" text-anchor="start" fill="#6b6b6b">ops/s</text>
-<path d="M98.3,202.6 L255.1,222.0 L426.9,266.0 L583.7,246.6 L583.7,262.9 L426.9,274.7 L255.1,249.3 L98.3,223.7 Z" fill="#8c8c8c" fill-opacity="0.10"/>
-<path d="M98.3,195.5 L255.1,179.1 L426.9,235.3 L583.7,219.3 L583.7,231.0 L426.9,273.3 L255.1,223.8 L98.3,212.5 Z" fill="#1b1b1b" fill-opacity="0.10"/>
-<path d="M98.3,206.7 L255.1,228.6 L426.9,272.8 L583.7,257.7 " fill="none" stroke="#8c8c8c" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
-<path d="M98.3,196.5 L255.1,203.0 L426.9,238.1 L583.7,229.3 " fill="none" stroke="#1b1b1b" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="618.0" y="233.3" font-size="11" fill="#1b1b1b">supdb (in memory until a sync)</text>
-<text x="618.0" y="261.7" font-size="11" fill="#8c8c8c">FASTER</text>
+<path d="M98.3,169.0 L255.1,170.5 L426.9,216.6 L583.7,241.9 L583.7,248.9 L426.9,237.9 L255.1,204.1 L98.3,185.3 Z" fill="#8c8c8c" fill-opacity="0.10"/>
+<path d="M98.3,167.8 L255.1,151.7 L426.9,177.9 L583.7,219.6 L583.7,233.8 L426.9,245.7 L255.1,177.3 L98.3,207.8 Z" fill="#1b1b1b" fill-opacity="0.10"/>
+<path d="M98.3,180.8 L255.1,178.5 L426.9,223.9 L583.7,248.3 " fill="none" stroke="#8c8c8c" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M98.3,173.3 L255.1,171.5 L426.9,222.6 L583.7,226.6 " fill="none" stroke="#1b1b1b" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="618.0" y="230.6" font-size="11" fill="#1b1b1b">supdb (in memory until a sync)</text>
+<text x="618.0" y="252.3" font-size="11" fill="#8c8c8c">FASTER</text>
 </svg>

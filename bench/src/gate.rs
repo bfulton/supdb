@@ -6,6 +6,14 @@
 //! CIs. A row better than every prior CI is flagged, not failed: it is
 //! either a win or a broken measurement, and a person should know which.
 //! Fewer than `MIN_HISTORY` prior rows: no band, and the gate says so.
+//! Fewer than `WINDOW`: a band the gate reports against and fails nothing
+//! on (`Verdict::Thin`). A cell's error bars are of one sitting, and what
+//! one engine reads from sitting to sitting is in the window's rows and
+//! nowhere else: two hosted sittings of one engine were each failed
+//! against a class's three rows, on cells the other read at or above
+//! those rows' median, and over the series the comparators, code no
+//! engine change touches, read below three rows in three times the rows
+//! they read below ten in (DESIGN.md, "The gate").
 //!
 //! One thing stands between that rule and a verdict: the machine. A row
 //! is compared to rows of its class, and the class is the CPU model, the
@@ -146,6 +154,9 @@ pub enum Verdict {
     /// Entirely on the better side of every prior CI.
     Flagged,
     Within,
+    /// Entirely on the worse side of every prior CI, of fewer rows than
+    /// the window: reported, and failed on by nobody.
+    Thin,
     /// Fewer than `MIN_HISTORY` prior rows carry this quantity.
     InsufficientHistory(usize),
 }
@@ -297,6 +308,13 @@ impl Report {
         for f in &self.findings {
             let (tag, note) = match &f.verdict {
                 Verdict::Regressed => ("REGRESSED", String::new()),
+                Verdict::Thin => (
+                    "thin band",
+                    format!(
+                        " (worse than each of the {} rows the class has of it, which are not the window)",
+                        f.prior_rows
+                    ),
+                ),
                 Verdict::NoVerdict => (
                     "no verdict",
                     " (worse than the window, and so are the floors)".into(),
@@ -335,6 +353,7 @@ impl Report {
             })
             .count();
         let no_verdict = self.count(|v| *v == Verdict::NoVerdict);
+        let thin = self.count(|v| *v == Verdict::Thin);
         let flagged = self.count(|v| *v == Verdict::Flagged);
         if insufficient == total {
             out.push_str(&format!(
@@ -343,6 +362,11 @@ impl Report {
         } else if insufficient > 0 {
             out.push_str(&format!(
                 "  no band yet for {insufficient} of {total} quantities (fewer than {MIN_HISTORY} prior rows)\n"
+            ));
+        }
+        if thin > 0 {
+            out.push_str(&format!(
+                "  thin band for {thin} of {total} quantities: worse than every row the class has of them, fewer than the window of {WINDOW}; reported, and no verdict\n"
             ));
         }
         let withheld = if no_verdict > 0 {
@@ -544,6 +568,20 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
             f.verdict = Verdict::NoVerdict;
         }
     }
+    // A verdict takes the window. What is left worse than every row of a
+    // class that has fewer is reported as that, the byte ratios with the
+    // rates: a count three rows agree on to a thousandth read two over
+    // them in a fourth sitting of one engine. The controls keep their
+    // reading, since they fail nothing at any depth.
+    for f in &mut findings {
+        if f.verdict == Verdict::Regressed
+            && !is_floor(&f.workload)
+            && !is_comparator(&f.arm)
+            && f.prior_rows < WINDOW
+        {
+            f.verdict = Verdict::Thin;
+        }
+    }
 
     Ok(Report {
         class: row.class(),
@@ -682,7 +720,7 @@ mod tests {
         for i in 0..n_prior {
             let jitter = (i % 3) as f64 * 0.5;
             let r = row(
-                &format!("2026010{}T000000Z", i + 1),
+                &format!("202601{:02}T000000Z", i + 1),
                 4,
                 [100.0 + jitter, 101.0, 99.0 + jitter, 100.5, 100.0],
                 [5.0, 5.2, 4.9 + jitter * 0.1, 5.1, 5.0],
@@ -746,31 +784,43 @@ mod tests {
                 .push(floor("mem-floor", "ops_per_s", "chases/s", 3_000_000.0));
             r
         };
-        for i in 0..6 {
-            build(&format!("2026010{}T000000Z", i + 1), 100.0, 80.0, 40.0)
-                .write(&dir)
-                .unwrap();
+        // The scans fall for both, the reads for the arm alone: in a
+        // window, and against a row fewer, where the comparator reads and
+        // withholds as it does in one and the arm's own fall is a thin
+        // band's.
+        for depth in [WINDOW, WINDOW - 1] {
+            for i in 0..depth {
+                build(&format!("202601{:02}T000000Z", i + 1), 100.0, 80.0, 40.0)
+                    .write(&dir)
+                    .unwrap();
+            }
+            let new = build("20260201T000000Z", 60.0, 50.0, 25.0);
+            let rep = gate(&new, &dir).unwrap();
+            let text = rep.render();
+            let find = |wl: &str, arm: &str| {
+                rep.findings
+                    .iter()
+                    .find(|f| f.workload == wl && f.arm == arm)
+                    .unwrap_or_else(|| panic!("{wl}/{arm} is a finding:\n{text}"))
+            };
+            assert_eq!(rep.prior_rows, depth, "{text}");
+            assert_eq!(find("scan", "supdb").verdict, Verdict::NoVerdict, "{text}");
+            assert_eq!(find("scan", "lmdb").verdict, Verdict::Regressed, "{text}");
+            let own = if depth == WINDOW {
+                Verdict::Regressed
+            } else {
+                Verdict::Thin
+            };
+            assert_eq!(find("read", "supdb").verdict, own, "{text}");
+            assert_eq!(
+                rep.regressed(),
+                depth == WINDOW,
+                "the arm's own regression still fails in a window\n{text}"
+            );
+            assert_eq!(rep.comparators_low().len(), 1, "{text}");
+            assert!(text.contains("comparators: 1 below their window"), "{text}");
+            let _ = std::fs::remove_dir_all(&dir);
         }
-        // The scans fall for both, the reads for the arm alone.
-        let new = build("20260201T000000Z", 60.0, 50.0, 25.0);
-        let rep = gate(&new, &dir).unwrap();
-        let text = rep.render();
-        let find = |wl: &str, arm: &str| {
-            rep.findings
-                .iter()
-                .find(|f| f.workload == wl && f.arm == arm)
-                .unwrap_or_else(|| panic!("{wl}/{arm} is a finding:\n{text}"))
-        };
-        assert_eq!(find("scan", "supdb").verdict, Verdict::NoVerdict, "{text}");
-        assert_eq!(find("scan", "lmdb").verdict, Verdict::Regressed, "{text}");
-        assert_eq!(find("read", "supdb").verdict, Verdict::Regressed, "{text}");
-        assert!(
-            rep.regressed(),
-            "the arm's own regression still fails\n{text}"
-        );
-        assert_eq!(rep.comparators_low().len(), 1, "{text}");
-        assert!(text.contains("comparators: 1 below their window"), "{text}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A comparator below its window never fails the gate by itself: the
@@ -807,8 +857,8 @@ mod tests {
                 measurements: vec![q("supdb", 100.0), q("lmdb", lmdb)],
             }
         };
-        for i in 0..6 {
-            build(&format!("2026010{}T000000Z", i + 1), 80.0)
+        for i in 0..WINDOW {
+            build(&format!("202601{:02}T000000Z", i + 1), 80.0)
                 .write(&dir)
                 .unwrap();
         }
@@ -825,7 +875,7 @@ mod tests {
     /// named, and the same row without its kills passes.
     #[test]
     fn a_row_with_a_kill_fails_the_gate_a_retaken_reps_included() {
-        let dir = fixture_with_control(6);
+        let dir = fixture_with_control(WINDOW);
         let clean = with_control(
             row(
                 "20260201T000000Z",
@@ -893,7 +943,7 @@ mod tests {
 
     #[test]
     fn a_floor_below_the_window_withholds_every_machine_verdict() {
-        let dir = fixture_with_control(6);
+        let dir = fixture_with_control(WINDOW);
         let new = with_control(
             row(
                 "20260201T000000Z",
@@ -923,7 +973,7 @@ mod tests {
     /// cannot excuse it.
     #[test]
     fn a_byte_ratio_is_judged_whatever_the_floors_say() {
-        let dir = fixture_with_control(6);
+        let dir = fixture_with_control(WINDOW);
         let new = with_control(
             row(
                 "20260201T000000Z",
@@ -950,7 +1000,7 @@ mod tests {
     /// The control in band is the case the gate exists for.
     #[test]
     fn a_regression_on_a_machine_in_band_still_fails() {
-        let dir = fixture_with_control(6);
+        let dir = fixture_with_control(WINDOW);
         let new = with_control(
             row(
                 "20260201T000000Z",
@@ -973,7 +1023,7 @@ mod tests {
     /// A floor is the machine's, so it is reported and never failed on.
     #[test]
     fn a_floor_alone_never_fails_the_gate() {
-        let dir = fixture_with_control(6);
+        let dir = fixture_with_control(WINDOW);
         let new = with_control(
             row(
                 "20260201T000000Z",
@@ -996,7 +1046,7 @@ mod tests {
     /// gate says so rather than passing everything.
     #[test]
     fn a_window_without_floors_says_it_has_no_control() {
-        let (dir, _) = fixture(6);
+        let (dir, _) = fixture(WINDOW);
         let new = row(
             "20260201T000000Z",
             4,
@@ -1011,7 +1061,7 @@ mod tests {
 
     #[test]
     fn a_row_within_the_band_passes() {
-        let (dir, _) = fixture(6);
+        let (dir, _) = fixture(WINDOW);
         let new = row(
             "20260201T000000Z",
             4,
@@ -1030,7 +1080,7 @@ mod tests {
 
     #[test]
     fn slower_reads_regress_and_higher_p99_regresses() {
-        let (dir, _) = fixture(6);
+        let (dir, _) = fixture(WINDOW);
         let new = row(
             "20260201T000000Z",
             4,
@@ -1050,7 +1100,7 @@ mod tests {
 
     #[test]
     fn better_than_every_prior_is_flagged_not_failed() {
-        let (dir, _) = fixture(6);
+        let (dir, _) = fixture(WINDOW);
         let new = row(
             "20260201T000000Z",
             4,
@@ -1065,6 +1115,86 @@ mod tests {
             rep.render()
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A verdict takes the window. Against one row fewer, a row worse
+    /// than every one of them is reported as that and fails nothing, its
+    /// byte ratio with its rate; the tenth row makes both a regression.
+    /// Short of the window the controls read as they do in it, and a kill
+    /// fails the row at any depth.
+    #[test]
+    fn a_band_short_of_the_window_is_reported_and_fails_nothing() {
+        let slow = |wal: f64| {
+            with_control(
+                row(
+                    "20260201T000000Z",
+                    4,
+                    [80.0, 81.0, 79.0, 80.5, 80.0],
+                    [5.0, 5.1, 5.0, 5.2, 4.9],
+                ),
+                wal,
+                9.0e9,
+                3_000_000.0,
+                1.60,
+            )
+        };
+        let thin = |rep: &Report| -> Vec<String> {
+            rep.findings
+                .iter()
+                .filter(|f| f.verdict == Verdict::Thin)
+                .map(|f| f.quantity.clone())
+                .collect()
+        };
+
+        let dir = fixture_with_control(WINDOW - 1);
+        let rep = gate(&slow(1_000_000.0), &dir).unwrap();
+        let text = rep.render();
+        assert_eq!(rep.prior_rows, WINDOW - 1, "{text}");
+        assert!(!rep.failed(), "{text}");
+        assert_eq!(
+            thin(&rep),
+            ["reads_per_s", "bytes_on_disk_per_byte"],
+            "{text}"
+        );
+        assert!(text.contains("  thin band for 2 of 6 quantities"), "{text}");
+        assert!(text.contains("  thin band read "), "{text}");
+        assert!(!text.contains("REGRESSED"), "{text}");
+        // A floor below those rows withholds the rate, as it does in a
+        // window, and the byte ratio is still the rows' to read.
+        let rep = gate(&slow(500_000.0), &dir).unwrap();
+        let text = rep.render();
+        assert!(!rep.failed(), "{text}");
+        assert_eq!(rep.host_out_of_band().len(), 1, "{text}");
+        assert_eq!(thin(&rep), ["bytes_on_disk_per_byte"], "{text}");
+        let read = rep
+            .findings
+            .iter()
+            .find(|f| f.quantity == "reads_per_s")
+            .unwrap();
+        assert_eq!(read.verdict, Verdict::NoVerdict, "{text}");
+        // A kill is no cell's to answer for.
+        let mut killed = slow(1_000_000.0);
+        killed.killed = vec![crate::row::Kill {
+            arm: "supdb".into(),
+            size: 10_000,
+            rep: 1,
+            after_phase: None,
+            rss_bytes: None,
+            cache_bytes: None,
+            utc: "u".into(),
+            retaken: false,
+        }];
+        assert!(gate(&killed, &dir).unwrap().failed());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = fixture_with_control(WINDOW);
+        let rep = gate(&slow(1_000_000.0), &dir).unwrap();
+        let text = rep.render();
+        assert_eq!(rep.prior_rows, WINDOW, "{text}");
+        assert!(rep.regressed(), "{text}");
+        assert!(thin(&rep).is_empty(), "{text}");
+        assert!(text.contains("REGRESSED: 2 of 6 quantities"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1088,7 +1218,7 @@ mod tests {
 
     #[test]
     fn another_class_is_not_history() {
-        let (dir, _) = fixture(6);
+        let (dir, _) = fixture(WINDOW);
         // Same numbers, eight cores: a different class, so no history.
         let new = row(
             "20260201T000000Z",
@@ -1111,7 +1241,7 @@ mod tests {
     #[test]
     fn another_key_shape_is_not_history() {
         use crate::workload::KeyShape;
-        let (dir, _) = fixture(6);
+        let (dir, _) = fixture(WINDOW);
         let ids = |utc: &str, reads: [f64; 5]| {
             let mut r = row(utc, 4, reads, [5.0, 5.1, 5.0, 5.2, 4.9]);
             r.keys = KeyShape::Ids;
@@ -1125,19 +1255,20 @@ mod tests {
         assert_eq!(rep.prior_rows, 0);
         assert!(!rep.regressed());
         // Its own shape's rows are its history.
-        for i in 0..4 {
+        for i in 0..WINDOW {
             ids(&format!("20260110T{i:02}0000Z"), slow)
                 .write(&dir)
                 .unwrap();
         }
         let rep = gate(&first, &dir).unwrap();
-        assert_eq!(rep.prior_rows, 4);
+        assert_eq!(rep.prior_rows, WINDOW);
         assert!(!rep.regressed());
         let worse = ids("20260202T000000Z", [1.0, 1.01, 0.99, 1.0, 1.02]);
         let rep = gate(&worse, &dir).unwrap();
-        assert_eq!(rep.prior_rows, 4);
+        assert_eq!(rep.prior_rows, WINDOW);
         assert!(rep.regressed());
-        // And a numbered row sees the six numbered rows, not the four.
+        // And a numbered row sees the numbered rows, not the rows of ids
+        // at a tenth of its rate, which would flag it better than each.
         let numbered = row(
             "20260203T000000Z",
             4,
@@ -1145,8 +1276,13 @@ mod tests {
             [5.0, 5.1, 5.0, 5.2, 4.9],
         );
         let rep = gate(&numbered, &dir).unwrap();
-        assert_eq!(rep.prior_rows, 6);
+        assert_eq!(rep.prior_rows, WINDOW);
         assert!(!rep.regressed());
+        assert!(
+            rep.findings.iter().all(|f| f.verdict == Verdict::Within),
+            "{}",
+            rep.render()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1222,8 +1358,8 @@ mod tests {
                 .push(floor("seek-floor-again", "p50_us", "us", seek_p50));
             r
         };
-        for i in 0..6 {
-            build(&format!("2026010{}T000000Z", i + 1), 100.0, 900.0, 1e6)
+        for i in 0..WINDOW {
+            build(&format!("202601{:02}T000000Z", i + 1), 100.0, 900.0, 1e6)
                 .write(&dir)
                 .unwrap();
         }

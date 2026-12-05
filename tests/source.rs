@@ -4840,11 +4840,6 @@ const CI_ENV: &[(&str, &str, &str)] = &[
         "the quick group's keys, numbered or ids, as the person who dispatched the run named them",
     ),
     (
-        "SUPDB_PR_BASE",
-        "${{ github.event.pull_request.base.sha }}",
-        "the event's value scripts/base.sh decides the base from",
-    ),
-    (
         "SUPDB_PUSH_BEFORE",
         "${{ github.event.before }}",
         "the event's value scripts/base.sh decides the base from",
@@ -4864,20 +4859,19 @@ const CI_IF: &[(&str, &str, &str)] = &[(
 /// The workflow's triggers, by path under `on:` and value, matched whole
 /// both ways (a person's inputs to `workflow_dispatch` are read by the
 /// keys above): a trigger dropped or narrowed is a change on which no job
-/// runs, and so a group nobody runs there.
+/// runs, and so a group nobody runs there. A change is checked and
+/// measured once, by the run started on its branch before its request is
+/// opened (CLAUDE.md, "Checks"). A pull request is not a trigger: a request
+/// shows the checks of its head commit, and a trigger on it ran every job a
+/// second time. A push to main is not one either: its tree is the one the
+/// branch's run read, and a trigger on it ran every job a third time.
 const CI_ON: &[(&str, &str, &str)] = &[
-    ("push", "", "a push runs every job"),
-    ("push.branches", "[main]", "the main line, every push to it"),
+    ("push", "", "a tag's push runs every job"),
     ("push.tags", "['*']", "a tag, every one"),
-    (
-        "pull_request",
-        "",
-        "every pull request, whatever its branch",
-    ),
     (
         "workflow_dispatch",
         "",
-        "a run by hand, which the quick job's arms are for",
+        "a run started on a branch, which is how a change is checked and measured, and what the quick job's arms are for",
     ),
 ];
 
@@ -5025,17 +5019,6 @@ fn ci_steps(yaml: &str, on: &[(&str, &str, &str)]) -> CiRead {
         while stack.last().is_some_and(|(n, _)| *n >= kind) {
             stack.pop();
         }
-        // The paths a pull request's trigger is narrowed to: an item each,
-        // held to `on` as a trigger's value.
-        if item
-            && stack
-                .iter()
-                .map(|(_, k)| k.as_str())
-                .eq(["on", "pull_request", "paths"])
-        {
-            triggers.push((ln, "pull_request.paths.-".to_string(), rest.to_string()));
-            continue;
-        }
         let Some((key, v)) = rest.split_once(':').filter(|(k, v)| {
             !k.is_empty()
                 && k.chars()
@@ -5097,7 +5080,6 @@ fn ci_steps(yaml: &str, on: &[(&str, &str, &str)]) -> CiRead {
             [] => TOP.contains(&key),
             ["on"] => ON.contains(&key),
             ["on", "push"] => ["branches", "tags"].contains(&key),
-            ["on", "pull_request"] => key == "paths",
             // A token that reads the tree and writes nothing.
             ["permissions"] => key == "contents" && v == "read",
             ["on", "workflow_dispatch"] => key == "inputs",
@@ -5248,60 +5230,25 @@ fn ci_check_with(yaml: &str, check_sh: &str, not_run: &[(&str, &str)]) -> Result
 /// The workflow that checks every change.
 const CI_YML: &str = ".github/workflows/ci.yml";
 
-/// The triggers of apple-silicon.yml, as CI_ON is ci.yml's: its group reads
-/// the machine capture, so it runs where the capture's code or the
-/// workflow changes, and by hand.
-const APPLE_ON: &[(&str, &str, &str)] = &[
-    (
-        "pull_request",
-        "",
-        "a pull request that changes what it reads",
-    ),
-    ("pull_request.paths", "", "the files the capture is"),
-    (
-        "pull_request.paths.-",
-        "'bench/src/machine.rs'",
-        "the capture",
-    ),
-    (
-        "pull_request.paths.-",
-        "'bench/src/env.rs'",
-        "what the capture reads the host through",
-    ),
-    (
-        "pull_request.paths.-",
-        "'.github/workflows/apple-silicon.yml'",
-        "the workflow itself",
-    ),
-    (
-        "pull_request.paths.-",
-        "'scripts/check.sh'",
-        "the group the workflow runs",
-    ),
-    ("workflow_dispatch", "", "a run by hand"),
-];
-
 /// A workflow's triggers: the path under `on:`, the value, and why.
 type CiOn = &'static [(&'static str, &'static str, &'static str)];
 
-/// The workflows that check a change, each held as ci.yml is, with its
-/// triggers: every run step a group's call or listed set-up, and the
-/// groups any of them runs counted together.
-const CI_CHECKS: &[(&str, CiOn)] = &[
-    (CI_YML, CI_ON),
-    (".github/workflows/apple-silicon.yml", APPLE_ON),
-];
+/// The workflows that check a change, each with its triggers: every run
+/// step a group's call or listed set-up, and the groups any of them runs
+/// counted together. There is one: a second, which ran the machine group
+/// on a pull request that changed the capture, was a check a request ran
+/// for itself, and is ci.yml's `machine` job.
+const CI_CHECKS: &[(&str, CiOn)] = &[(CI_YML, CI_ON)];
 
-/// The workflows that check no change, each with why: a measurement or a
-/// proposal, run by hand, on a schedule or after a merge to main. Their
-/// triggers are read and held to that (workflow_dispatch, schedule, and a
-/// push to main alone); one that runs on a change's event is a check, and
-/// belongs on CI_CHECKS.
+/// The workflows that check no change, each with why: a measurement, run
+/// by hand or on a schedule, and the one that clears a closed request's
+/// caches. Their triggers are read and held to that (workflow_dispatch,
+/// schedule, a pull request's closing); one that runs on a change's event
+/// is a check, and belongs on CI_CHECKS, and none runs on a push: a merge
+/// starts nothing, since the branch's run measured what it merged, where a
+/// workflow that measured again after each merge proposed its rows as a
+/// request of their own, which was checked and measured again in turn.
 const CI_OTHER: &[(&str, &str)] = &[
-    (
-        ".github/workflows/bank-row.yml",
-        "after a merge to main, proposes the hosted runners' quick rows as a pull request, which ci.yml then checks",
-    ),
     (
         ".github/workflows/cost.yml",
         "the count of what a store in the clear pays, by hand: most of an hour under valgrind, and a verdict by function a person reads",
@@ -5362,17 +5309,10 @@ fn other_triggers(name: &str, yaml: &str) -> Vec<String> {
         .copied()
         .find(|&i| i > *at)
         .unwrap_or(lines.len());
-    // Each trigger by its indent under `on:`, and push's branches. A push
-    // to main may also leave out the pushes whose every path it lists
-    // (`paths-ignore`), which narrows it and widens nothing: the key and the
-    // list under it are read, and nothing else under a push is. A push's
-    // options are read at its first option's indent alone, so that text
-    // inside a path (a block scalar's lines) is never read as an option.
+    // Each trigger by its indent under `on:`. A push is none of them, to
+    // main or to anything else, whatever narrows it.
     let mut ind = None;
     let mut trig = String::new();
-    let mut push_key = String::new();
-    let mut push_opt: Option<usize> = None;
-    let mut push_main = false;
     for (i, l) in lines.iter().enumerate().take(end).skip(at + 1) {
         let t = l.trim_start();
         if t.is_empty() || t.starts_with('#') {
@@ -5383,9 +5323,12 @@ fn other_triggers(name: &str, yaml: &str) -> Vec<String> {
         let key = t.split(':').next().unwrap_or("").trim();
         if d == first {
             trig = key.to_string();
-            push_key.clear();
-            push_opt = None;
-            if !["workflow_dispatch", "schedule", "push", "pull_request"].contains(&key)
+            if key == "push" && !t.starts_with('-') {
+                errs.push(format!(
+                    "{name} line {}: a push starts no workflow but a tag's run of ci.yml: a change is checked and measured once, on its branch, and a merge runs nothing again",
+                    i + 1
+                ));
+            } else if !["workflow_dispatch", "schedule", "pull_request"].contains(&key)
                 || t.starts_with('-')
             {
                 errs.push(format!(
@@ -5403,24 +5346,6 @@ fn other_triggers(name: &str, yaml: &str) -> Vec<String> {
                 "{name} line {}: a line the test cannot read: {l}",
                 i + 1
             ));
-        } else if trig == "push" {
-            let opt = *push_opt.get_or_insert(d);
-            let listed = t.starts_with("- ");
-            if d == opt && !listed {
-                push_key = key.to_string();
-            }
-            let narrows = if d == opt {
-                push_main |= t == "branches: [main]";
-                t == "branches: [main]" || t == "paths-ignore:"
-            } else {
-                d > opt && listed && push_key == "paths-ignore"
-            };
-            if !narrows {
-                errs.push(format!(
-                    "{name} line {}: a push to anything but main is a change's event: {t}",
-                    i + 1
-                ));
-            }
         } else if trig == "pull_request" && t != "types: [closed]" {
             errs.push(format!(
                 "{name} line {}: a pull request's event other than its closing alone is a change's: {t}",
@@ -5451,15 +5376,6 @@ fn other_triggers(name: &str, yaml: &str) -> Vec<String> {
     }
     if ind.is_none() {
         errs.push(format!("{name}: an `on:` with no trigger"));
-    }
-    if lines[*at + 1..end]
-        .iter()
-        .any(|l| l.trim_start().starts_with("push:"))
-        && !push_main
-    {
-        errs.push(format!(
-            "{name}: a push to every branch is a change's event"
-        ));
     }
     errs
 }
@@ -5912,51 +5828,13 @@ fn a_workflow_the_test_does_not_hold_fails() {
             "{name}: {e}"
         );
     }
-    // apple-silicon.yml is held as ci.yml is: a check of its own in place
-    // of the group's call, a working directory, a trigger narrowed or
-    // widened.
-    let apple = ".github/workflows/apple-silicon.yml";
-    let at = text(apple);
-    for (from, to, want) in [
-        (
-            "run: sh scripts/check.sh machine",
-            "run: cargo test --profile checked",
-            "is no call of scripts/check.sh",
-        ),
-        (
-            "run: sh scripts/check.sh machine",
-            "run: sh scripts/check.sh machine\n        working-directory: bench",
-            "the key `working-directory`",
-        ),
-        (
-            "      - 'bench/src/env.rs'\n",
-            "",
-            "the trigger `pull_request.paths.-` the test lists",
-        ),
-        (
-            "      - 'bench/src/env.rs'\n",
-            "      - 'bench/src/env.rs'\n      - 'src/**'\n",
-            "the trigger `pull_request.paths.-: 'src/**'`",
-        ),
-        (
-            "  workflow_dispatch:\n",
-            "  workflow_dispatch:\n  push:\n",
-            "the trigger `push: ` is on no list",
-        ),
-        ("contents: read", "contents: write", "the key `contents`"),
-    ] {
-        let e =
-            ci_check_files(&with(apple, &ci_edit(&at, from, to)), &sh, CI_NOT_RUN).expect_err(to);
-        assert!(
-            e.contains(&format!("{apple}: ")) && e.contains(want),
-            "{to}: {e}"
-        );
-    }
+    // The machine group is ci.yml's own job now, where a second workflow
+    // ran it on a pull request: its call gone, nobody runs the group.
     let e = ci_check_files(
         &with(
-            apple,
+            CI_YML,
             &ci_edit(
-                &at,
+                &yaml,
                 "run: sh scripts/check.sh machine",
                 "run: sh bench/scripts/libclang.sh",
             ),
@@ -5967,6 +5845,22 @@ fn a_workflow_the_test_does_not_hold_fails() {
     .expect_err("machine run by nobody");
     assert!(
         e.contains("the group `machine` of scripts/check.sh runs in no CI job"),
+        "{e}"
+    );
+    // That second workflow back, as it stood: a check a request runs for
+    // itself is a workflow the test does not list.
+    let apple = ".github/workflows/apple-silicon.yml";
+    let e = ci_check_files(
+        &with(
+            apple,
+            "name: apple-silicon\non:\n  pull_request:\n    paths:\n      - 'bench/src/machine.rs'\n  workflow_dispatch:\njobs:\n  detect:\n    runs-on: macos-latest\n    timeout-minutes: 60\n    steps:\n      - run: sh scripts/check.sh machine\n",
+        ),
+        &sh,
+        CI_NOT_RUN,
+    )
+    .expect_err("a second workflow that checks");
+    assert!(
+        e.contains(&format!("{apple}: a workflow the test does not list")),
         "{e}"
     );
     // A workflow that checks nothing, given a change's event.
@@ -6015,33 +5909,15 @@ fn a_workflow_the_test_does_not_hold_fails() {
             ci_check_files(&with(caches, &ci_edit(&ct, from, to)), &sh, CI_NOT_RUN).expect_err(to);
         assert!(e.contains(caches), "{to}: {e}");
     }
-    // A push to main is not a change's event, and bank-row's is that.
-    let ok = ci_edit(
-        &ot,
-        "  workflow_dispatch:\n",
-        "  workflow_dispatch:\n  push:\n    branches: [main]\n",
-    );
-    ci_check_files(&with(other, &ok), &sh, CI_NOT_RUN).expect("a push to main");
-    // And one that leaves out the pushes of some paths alone narrows it.
-    let ok = ci_edit(
-        &ot,
-        "  workflow_dispatch:\n",
-        "  workflow_dispatch:\n  push:\n    branches: [main]\n    paths-ignore:\n      - 'bench/runs/**'\n",
-    );
-    ci_check_files(&with(other, &ok), &sh, CI_NOT_RUN).expect("a push to main of some paths");
-    // What widens a push to main stays refused beside the paths it leaves out.
+    // A push starts none of them, to main or anywhere, whatever narrows
+    // it: the workflow that measured again after every merge to main had
+    // each of these.
     for to in [
+        "  workflow_dispatch:\n  push:\n    branches: [main]\n",
+        "  workflow_dispatch:\n  push:\n    branches: [main]\n    paths-ignore:\n      - 'bench/runs/**'\n",
         "  workflow_dispatch:\n  push:\n    paths-ignore:\n      - 'bench/runs/**'\n",
-        "  workflow_dispatch:\n  push:\n    branches: [main]\n    paths-ignore:\n      - 'x'\n    branches-ignore:\n      - 'y'\n",
-        "  workflow_dispatch:\n  push:\n    branches:\n      - '**'\n    paths-ignore:\n      - 'x'\n",
-        "  workflow_dispatch:\n  push:\n    branches: [main]\n    tags:\n      - '*'\n",
-        // A list the test would take for the paths' when it is not theirs.
-        "  workflow_dispatch:\n  push:\n    branches: [main]\n      - '**'\n    paths-ignore:\n      - 'x'\n",
-        // An option's words inside a path: a block scalar's lines are text.
-        "  workflow_dispatch:\n  push:\n    paths-ignore:\n      - |\n        branches: [main]\n",
-        "  workflow_dispatch:\n  push:\n    paths-ignore:\n      - >-\n        branches: [main]\n",
-        // And an option the test would read below the push's own.
-        "  workflow_dispatch:\n  push:\n    paths-ignore:\n      - 'x'\n      branches: [main]\n",
+        "  workflow_dispatch:\n  push:\n    branches:\n      - '**'\n",
+        "  workflow_dispatch:\n  push:\n    tags:\n      - '*'\n",
     ] {
         let e = ci_check_files(
             &with(other, &ci_edit(&ot, "  workflow_dispatch:\n", to)),
@@ -6049,7 +5925,10 @@ fn a_workflow_the_test_does_not_hold_fails() {
             CI_NOT_RUN,
         )
         .expect_err(to);
-        assert!(e.contains(other), "{to}: {e}");
+        assert!(
+            e.contains(other) && e.contains("a push starts no workflow"),
+            "{to}: {e}"
+        );
     }
     // A listed workflow gone.
     let gone: Vec<(String, String)> = files.iter().filter(|(n, _)| n != other).cloned().collect();
@@ -6058,13 +5937,12 @@ fn a_workflow_the_test_does_not_hold_fails() {
         e.contains(&format!("{other}: listed by the test and not in the tree")),
         "{e}"
     );
-    let gone: Vec<(String, String)> = files.iter().filter(|(n, _)| n != apple).cloned().collect();
-    let e = ci_check_files(&gone, &sh, CI_NOT_RUN).expect_err("apple gone");
+    let gone: Vec<(String, String)> = files.iter().filter(|(n, _)| n != CI_YML).cloned().collect();
+    let e = ci_check_files(&gone, &sh, CI_NOT_RUN).expect_err("ci.yml gone");
     assert!(
-        e.contains(&format!("{apple}: listed by the test and not in the tree")),
+        e.contains(&format!("{CI_YML}: listed by the test and not in the tree")),
         "{e}"
     );
-    let _ = yaml;
 }
 
 /// `yaml` with the first occurrence of `from` replaced by `to`.
@@ -6157,7 +6035,7 @@ fn a_ci_step_that_checks_outside_check_sh_fails() {
     // environment the test does not list, a key it does not know, an
     // anchor, and a step that is two things.
     let lists = "        run: sh scripts/check.sh lists\n";
-    let based = "          SUPDB_PR_BASE: ${{ github.event.pull_request.base.sha }}\n          SUPDB_PUSH_BEFORE: ${{ github.event.before }}\n        run: sh scripts/check.sh lists\n";
+    let based = "          SUPDB_PUSH_BEFORE: ${{ github.event.before }}\n        run: sh scripts/check.sh lists\n";
     let cross = "      - name: Build and test under emulation\n";
     let edits: &[(&str, &str, &str)] = &[
         (lists, "        if: false\n        run: sh scripts/check.sh lists\n", "an `if:` the test does not list"),
@@ -6169,7 +6047,7 @@ fn a_ci_step_that_checks_outside_check_sh_fails() {
         (based, "          SUPDB_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}\n        run: sh scripts/check.sh lists\n", "the environment `SUPDB_BASE"),
         (lists, "        env:\n          SUPDB_BASE: HEAD\n        run: sh scripts/check.sh lists\n", "the environment `SUPDB_BASE: HEAD`"),
         (lists, "        env:\n          RATCHET_RED_STEPS: B\n        run: sh scripts/check.sh lists\n", "the environment `RATCHET_RED_STEPS: B`"),
-        (based, "          SUPDB_PR_BASE: ${{ github.event.pull_request.base.sha }}\n          SUPDB_PUSH_BEFORE: ${{ github.event.before }}\n          COST_PROBES: read\n        run: sh scripts/check.sh lists\n", "the environment `COST_PROBES: read`"),
+        (based, "          SUPDB_PUSH_BEFORE: ${{ github.event.before }}\n          COST_PROBES: read\n        run: sh scripts/check.sh lists\n", "the environment `COST_PROBES: read`"),
         ("env:\n  CARGO_TERM_COLOR: always\n", "env:\n  CARGO_TERM_COLOR: always\n  SUPDB_BASE: HEAD\n", "the environment `SUPDB_BASE: HEAD`"),
         ("  wasm:\n", "  wasm:\n    env:\n      COST_BASE: HEAD\n", "the environment `COST_BASE: HEAD`"),
         ("  wasm:\n", "  wasm:\n    defaults:\n      run:\n        working-directory: bench\n", "the key `defaults`"),
@@ -6182,7 +6060,7 @@ fn a_ci_step_that_checks_outside_check_sh_fails() {
         ("  wasm:\n", "  wasm:\n    env: {COST_BASE: HEAD}\n", "a step the test cannot read"),
         ("        if: always()\n", "        if: failure()\n", "an `if:` the test does not list"),
         // A name the test lists, with a value it does not.
-        ("          SUPDB_PR_BASE: ${{ github.event.pull_request.base.sha }}\n", "          SUPDB_PR_BASE: HEAD~1\n", "the environment `SUPDB_PR_BASE: HEAD~1`"),
+        ("          SUPDB_PUSH_BEFORE: ${{ github.event.before }}\n", "          SUPDB_PUSH_BEFORE: HEAD~1\n", "the environment `SUPDB_PUSH_BEFORE: HEAD~1`"),
         // An input the test lists for another action.
         ("          fetch-depth: 0\n", "          fetch-depth: 0\n          path: elsewhere\n", "the input `path` of `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1`"),
         // A list where the workflow has none, and a step's keys with no step.
@@ -6261,13 +6139,28 @@ fn a_ci_step_that_checks_outside_check_sh_fails() {
     assert!(e.contains("the key `env`"), "{e}");
     // The triggers: every one the test lists, with its value, and no other.
     for (from, to, want) in [
-        ("  pull_request:\n", "", "the trigger `pull_request`"),
         (
-            "  push:\n    branches: [main]\n",
-            "  push:\n    branches: [never]\n",
-            "the trigger `push.branches: [never]`",
+            "  workflow_dispatch:\n",
+            "",
+            "the trigger `workflow_dispatch`",
+        ),
+        // A pull request's trigger back: every job a second time, on a
+        // request whose head its branch's run has already answered for.
+        (
+            "  workflow_dispatch:\n",
+            "  pull_request:\n  workflow_dispatch:\n",
+            "the trigger `pull_request: ` is on no list",
+        ),
+        // A push to main back: every job once more after the merge, over
+        // the tree the branch's run read.
+        (
+            "  push:\n    tags: ['*']\n",
+            "  push:\n    branches: [main]\n    tags: ['*']\n",
+            "the trigger `push.branches: [main]` is on no list",
         ),
         ("    tags: ['*']\n", "", "the trigger `push.tags`"),
+        // The token that reads the tree, given a write.
+        ("contents: read", "contents: write", "the key `contents`"),
         (
             "  workflow_dispatch:\n",
             "  workflow_dispatch:\n    branches: [main]\n",
