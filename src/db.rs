@@ -455,16 +455,18 @@ fn get_uvarint(buf: &[u8], p: &mut usize) -> Option<u64> {
 /// before it could be lost. Its table marks a
 /// batch once the commit has written it, and synced it where the policy
 /// syncs, so a reader sees no batch of a run whose commit failed. A write
-/// of the run's file the device refuses fails the commit that made it --
-/// under `Always` and at the commit `EveryN` syncs the one whose batch it
-/// was, and between those the commit whose sync or write first meets it --
-/// and is kept as a failed sync is: the run's writer has taken part of the
-/// batch and cannot give it back, so the batch is read by no handle and
-/// written by no later call, nothing the write left on the file past the
-/// last commit's marker counts at the open, and every commit, `sync` and
-/// `flush` after it answers the failure until the store is reopened. Under
-/// a cipher the same holds of a write of the log that was to carry the
-/// run's batch.
+/// of the run's file the device refuses fails the commit that syncs it,
+/// and that commit drops its batch as a refused write of the log drops
+/// one: the file is cut back to the run's last commit, behind a sync where
+/// anything was cut, the run is closed there, the batch is read by no
+/// handle and written by no later call, and the next commit commits
+/// (`Db::unwrite_run_batch`). Under a cipher the same holds of a write of
+/// the log that was to carry the run's batch. Between two syncs of
+/// `EveryN`, and under `Explicit`, a refused write is held by the run's
+/// writer and its commit answers `Ok`, as a commit no sync covers may; the
+/// commit that syncs then meets it with that earlier commit's bytes off
+/// the file behind its own, which cannot be written apart, and this one
+/// write is kept as a failed sync is, as is a step of the cut that fails.
 /// A failed fdatasync of the run's file, the commit's own or the one a
 /// thread makes behind the writer, is kept as the log's is, and the run is
 /// never closed into a segment over it.
@@ -46730,7 +46732,8 @@ impl Db {
     /// store kept for its next commit, below. The one exception is a
     /// failed sync -- the log's fdatasync, a closed file's, an ordered
     /// run's, the directory barrier a new name needs where no guard can
-    /// be made -- and a failed write of an ordered run's file: the batch
+    /// be made -- and a write an ordered run's writer held from a commit
+    /// before this one (`SyncPolicy`): the batch
     /// is dropped from what this process reads, but its bytes may be on
     /// the device, so whether a reopened store holds it is not known
     /// until it is reopened, and the failure is kept: this commit and
@@ -47032,10 +47035,11 @@ impl Db {
     /// A failed commit of an ordered run's batch (`commit_direct`). With
     /// no run open the failure came before any file took a record -- the
     /// run's file could not be made -- and the batch is dropped as any
-    /// is. With one open, its writer has taken some of the batch: the
-    /// failure is kept (`Db::lost`), the run is left as it stands, and
-    /// the batch, which no mark covers, is read by no handle and written
-    /// by no later call.
+    /// is. With one open, its writer has taken some of the batch, and the
+    /// batch is taken back out of the run (`unwrite_run_batch`); where
+    /// that cannot be done the failure is kept (`Db::lost`), the run is
+    /// left as it stands, and the batch, which no mark covers, is read by
+    /// no handle and written by no later call.
     #[cold]
     #[inline(never)]
     fn run_commit_failed(&mut self, e: std::io::Error) -> std::io::Error {
@@ -49254,9 +49258,9 @@ impl Db {
     /// from until a manifest names the segment (`SyncPolicy`). After a
     /// failed sync of the log or
     /// of an ordered run's file every `sync` answers that error until the
-    /// store is reopened (`SyncPolicy`); after a failed write of the run's
-    /// file a `sync` writes the batch again and syncs it, or answers the
-    /// write's error.
+    /// store is reopened (`SyncPolicy`); a write of the run's file held
+    /// from a commit that did not sync is written again and synced here,
+    /// or its error answered.
     ///
     /// A seal that fails, at any step, stops the seal queue until the store
     /// is reopened (`SyncPolicy`), and a `sync` answers the failure where

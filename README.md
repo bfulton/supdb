@@ -14,10 +14,10 @@ from either source.
   of it staged, so no later commit carries it: a write refused for its size
   fails the commit that would have carried it, and a store that cannot land
   a seal refuses a commit before anything of the batch reaches the log.
-  `rollback` drops what is staged. The one exception is a failed sync, or a
-  failed write of an ordered run's file: the batch is read by nothing from
-  then on, whether a reopened store holds it is not known until it is
-  reopened, and the store answers no commit before then.
+  `rollback` drops what is staged. The one exception is a failed sync: the
+  batch is read by nothing from then on, whether a reopened store holds it
+  is not known until it is reopened, and the store answers no commit before
+  then.
 - Under a policy that syncs at the commit, no other handle reads a batch
   until its sync has returned. Between the syncs of `EveryN`, and under
   `Explicit`, a handle reads a batch from its commit.

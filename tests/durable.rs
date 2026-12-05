@@ -2969,7 +2969,8 @@ fn a_run_write_that_failed_under_a_cipher_drops_its_batch_unlogged() {
         .unwrap()
         .set_len(synced)
         .unwrap();
-    for (at, what) in [(&crash, "the power cut")] {
+    {
+        let (at, what) = (&crash, "the power cut");
         let db = Db::open(at, opts.clone()).unwrap_or_else(|e| panic!("{tag}: {what} opens: {e}"));
         reads(
             &db,
