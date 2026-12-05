@@ -63,7 +63,8 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
   first commit takes into the series the rows of the requests merged
   before it (`python3 bench/scripts/hosted_rows.py`, each row read by
   `bench gate`, then `sh bench/scripts/figures.sh`), so no request is of
-  rows alone.
+  rows alone. A row that is not history is named once, with why, in
+  `bench/runs/left-out.txt`.
 - A run restores the build caches of its own branch and of `main`, and
   only a run started on `main` saves `main`'s: one is started there after
   a merge that moves the toolchain or a lockfile.

@@ -1372,7 +1372,9 @@ its request is opened, and publishes each leg's row as an artifact. The
 next request's first commit takes the rows of the requests merged before
 it into the series (`python3 scripts/hosted_rows.py`), each read against
 the series first (`bench gate`) and the figures redrawn, and merging it is
-a person's decision, as `quiet-bench.yml`'s rule already says. Nothing
+a person's decision, as `quiet-bench.yml`'s rule already says. A row read
+and found not to be history is named in `runs/left-out.txt` with why, so
+that it is decided once and the script does not offer it again. Nothing
 measures after a merge, and nothing on a pull request or a self-hosted
 runner. A workflow did measure after each merge (`bank-row.yml`), and
 proposed its rows as a request of their own, which `ci` then checked and

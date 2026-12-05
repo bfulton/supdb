@@ -56,7 +56,8 @@ maintainer, on a branch of this repository.
 The rows the run measured are its artifacts, and they are committed with
 the next change, in its first commit: `python3 bench/scripts/hosted_rows.py`
 takes the rows of the requests merged since, and `sh
-bench/scripts/figures.sh` redraws the figures.
+bench/scripts/figures.sh` redraws the figures. A row from a machine that
+was disturbed is left out, by a line in `bench/runs/left-out.txt`.
 
 ## What goes where
 

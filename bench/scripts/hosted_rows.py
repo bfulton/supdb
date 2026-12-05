@@ -20,6 +20,10 @@ the first request the series already holds a row of: that one and every one
 before it were read when their rows were taken. A run named is read whatever
 its request.
 
+A row that was read and is not to be history is named in `runs/left-out.txt`,
+one a line with why, so that it is decided once: this script takes no row
+named there, and counts its request as read.
+
 A row is taken as the file the run wrote, under the name its own time and
 commit give it, and only if:
 
@@ -29,7 +33,8 @@ commit give it, and only if:
     its row (`scripts/check.sh quick`): that row is a look;
   the row is of the quick scale and of the run's head commit, and none of
     its passes was killed;
-  `runs/quick/` holds no file of that name, or holds these bytes already.
+  `runs/quick/` holds no file of that name, or holds these bytes already;
+  `runs/left-out.txt` does not name it.
 
 Anything else under a row's name is refused, exit 1, with nothing more
 written: a row of another commit, a file of the row's name with other bytes.
@@ -57,6 +62,8 @@ ROW = re.compile(r"quick/(\d{8}T\d{6}Z-[0-9a-f]{7}\.json)")
 LARGEST = 64 << 20
 # The requests read for one that the series holds a row of.
 REQUESTS = 30
+# The rows read and left out of the series, under the runs directory.
+LEFT_OUT = "left-out.txt"
 
 
 class Refused(Exception):
@@ -111,8 +118,28 @@ def green_run(hub, sha):
     return max(ours, key=lambda r: r["run_started_at"], default=None)
 
 
+def left_out(runs):
+    """{file name: why} for the rows read and left out of the series."""
+    path = os.path.join(runs, LEFT_OUT)
+    out = {}
+    if not os.path.exists(path):
+        return out
+    with open(path) as f:
+        for n, line in enumerate(f, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            name, _, why = line.partition(" ")
+            if not ROW.fullmatch(f"quick/{name}") or not why.strip():
+                raise Refused(f"{path} line {n}: not a row's file name and why: {line}")
+            out[name] = why.strip()
+    return out
+
+
 def held(runs, sha):
-    """Whether the series holds a quick row of the commit."""
+    """Whether the series holds a quick row of the commit, or left one out."""
+    if any(name.endswith(f"-{sha[:7]}.json") for name in left_out(runs)):
+        return True
     d = os.path.join(runs, "quick")
     if not os.path.isdir(d):
         return False
@@ -217,6 +244,7 @@ def bank(hub, runs, named, say=print):
         for rid in named:
             picked.append((f"run {rid}", hub.json(f"actions/runs/{rid}")))
     else:
+        none = []
         for p in merged(hub):
             sha = p["head"]["sha"]
             tag = f"#{p['number']} ({sha[:7]})"
@@ -225,18 +253,26 @@ def bank(hub, runs, named, say=print):
                 break
             run = green_run(hub, sha)
             if run is None:
-                say(f"{tag}: no green run of ci at its head that a branch started")
+                none.append(f"#{p['number']}")
                 continue
             picked.append((f"{tag}, run {run['id']}", run))
+        if none:
+            say(
+                "no green run of ci that a branch started, at the head of: "
+                + ", ".join(none)
+            )
     rows = []
+    out = left_out(runs)
     for tag, run in picked:
         got, notes = rows_of(hub, run)
         say(f"{tag}: {len(got)} row{'' if len(got) == 1 else 's'}")
         for a, name, _, row in got:
             say(describe(a, name, row))
+            if name in out:
+                say(f"    left out ({LEFT_OUT}): {out[name]}")
         for n in notes:
             say(f"  {n}")
-        rows.extend(got)
+        rows.extend(r for r in got if r[1] not in out)
     new, had = take(runs, rows)
     for name in had:
         say(f"  {name}: in the series already")
@@ -246,6 +282,7 @@ def bank(hub, runs, named, say=print):
         for name in new:
             say(f"  ./target/release/bench gate runs/quick/{name} --runs runs")
         say("  sh scripts/figures.sh")
+        say(f"A row that is not to be history is removed and named in runs/{LEFT_OUT}, with why.")
     else:
         say("no row the series lacks")
     return new
@@ -441,6 +478,31 @@ def self_test():
         said = []
         assert bank(hub, root, ["80"], say=said.append) == ["20260102T000000Z-aaaaaaa.json"]
         assert any("a look" in s for s in said) and any("expired" in s for s in said), said
+
+        # A row left out is decided once: it is not taken again, the other
+        # rows of its run are, and a request whose only trace in the series
+        # is a row left out is still one that was read.
+        root = series(os.path.join(t, "seven"), [])
+        with open(os.path.join(root, LEFT_OUT), "w") as f:
+            f.write("# why a row is not history\n\n")
+            f.write("20260102T000100Z-aaaaaaa.json  its floors dipped and its comparators stood\n")
+        said = []
+        assert sorted(bank(world(), root, ["80"], say=said.append)) == [
+            "20260102T000000Z-aaaaaaa.json",
+            "20260102T000200Z-aaaaaaa.json",
+        ]
+        assert any("left out" in s and "its floors dipped" in s for s in said), said
+        root = series(os.path.join(t, "eight"), [])
+        with open(os.path.join(root, LEFT_OUT), "w") as f:
+            f.write("20260102T000100Z-aaaaaaa.json a disturbed machine\n")
+        hub = world()
+        assert bank(hub, root, [], say=lambda _: None) == []
+        assert not any(p.startswith("actions/") for p in hub.asked), hub.asked
+        for bad in ["20260102T000100Z-aaaaaaa.json\n", "the arm row was slow\n"]:
+            root = series(os.path.join(t, f"nine{len(bad)}"), [])
+            with open(os.path.join(root, LEFT_OUT), "w") as f:
+                f.write(bad)
+            refused(world(), root, ["80"], "not a row's file name and why")
 
         # The refusals, each with nothing written.
         root = series(os.path.join(t, "five"), [])
