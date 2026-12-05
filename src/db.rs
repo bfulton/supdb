@@ -18343,6 +18343,7 @@ impl MemTable {
     /// records read through the run's mapping from here on
     /// (`ByteArena::recycle_below`), the mapping covering `written` and
     /// `run_flushed` published at it first. Returns the blocks taken.
+    #[inline(never)]
     fn recycle_stream(&self, w: Writing<'_>, written: u64, rd: &Readers) -> usize {
         debug_assert!(self.stream && self.recycle);
         let base = self.stream_base.load(AtomicOrdering::Relaxed);
@@ -20175,6 +20176,7 @@ struct RunMap {
 /// short, doubling from a megabyte, the one replaced retired under the
 /// readers' epoch (`MemTable::set_run`); the caller publishes the length
 /// after, before any reference that needs it.
+#[inline(never)]
 fn grow_run_map(
     w: Writing<'_>,
     mem: &MemTable,
@@ -26933,8 +26935,13 @@ impl Shared {
         }
     }
 
-    /// The segment work's error, if one is waiting.
+    /// The segment work's error, if one is waiting. Read before it is
+    /// swapped: every commit asks, and almost none finds one, so the
+    /// common ask is a load and not a locked exchange.
     fn take_maint_err(&self) -> Option<std::io::Error> {
+        if self.maint_err.load(AtomicOrdering::Acquire).is_null() {
+            return None;
+        }
         let p = self
             .maint_err
             .swap(std::ptr::null_mut(), AtomicOrdering::AcqRel);
@@ -28958,6 +28965,7 @@ impl Reader {
     /// one the writer named and otherwise the last. The writer's commits go on while the thread works,
     /// and a builder the thread starts at a later commit than the tables
     /// are filed to builds forms with writes the tables file again.
+    #[inline(always)]
     fn commit_at(&self) -> (usize, usize, u64) {
         if self.slot.is_none() && self.log_bound.get() != usize::MAX {
             return (self.log_bound.get(), self.len_bound.get(), self.wm.get());
@@ -31640,6 +31648,7 @@ impl Reader {
     /// the idle seals are off and the cap stands, so a backlog a
     /// point-read phase leaves is the cap's and not `seal_bytes` of one;
     /// see `Options::seal_idle`.
+    #[inline(never)]
     fn threshold_for(&self, idle: bool) -> usize {
         let _e = self.enter();
         let st = self.state();
@@ -42277,6 +42286,7 @@ impl Db {
     /// (`rotate_wal`). The closed file waits in `closed_wals` for the next
     /// seal to retire. The commit's batch is written before this, so an
     /// error here is the next call's.
+    #[inline(never)]
     fn rotate_wal_by_size(&mut self) {
         if self.opts.seal_rotates_wal || self.wal.written < self.opts.seal_bytes as u64 {
             return;
@@ -42489,6 +42499,7 @@ impl Db {
     /// open refuses a gap before it. One definition for both, since a run
     /// that said "synced" over something a sync would still have to do is
     /// a store that refuses to open after a crash it should have survived.
+    #[inline(never)]
     fn owes_sync(&self) -> bool {
         self.log_unsynced()
             || self.wal_dir_unsynced
@@ -42693,6 +42704,7 @@ impl Db {
 
     /// Whether the commit is in a write-only stretch, counted at its look
     /// (`Db::read_mode`).
+    #[inline(never)]
     fn note_read_mode(&mut self) {
         let own = &self.mode_note;
         let scans = self.shared.mode_scans.load(AtomicOrdering::Relaxed) + own.scans.get();
@@ -45742,10 +45754,6 @@ impl Db {
     /// one opened under a key a handle wrote made a piece open above over
     /// keys the shared table's pieces held beside it: partitions promoted
     /// from them did not tile, and a merge refused its own key.
-    ///
-    /// Out of line: inlined, what it calls is laid out in the append's
-    /// own frame (`append_pinned`), and the append paid for it by `cost`.
-    #[inline(never)]
     fn refresh_max_key(&mut self) {
         self.max_key_stale = false;
         let st = self.state();
@@ -46327,98 +46335,100 @@ impl Db {
             }
             self.rotate_wal_by_size();
         }
-        // The batch is committed, and nothing from here fails the commit.
-        if let Err(e) = self.after_commit(t, background) {
-            self.owe(e);
-        }
-        Ok(())
-    }
-
-    /// What a commit does once its batch is committed: a finished seal
-    /// landed, the upkeep of the forms, and the seal at the threshold. A
-    /// failure here is the next commit's to answer (`Db::owe`).
-    #[inline(always)]
-    fn after_commit(&mut self, t: std::time::Instant, background: bool) -> Result<()> {
-        // A finished seal is joined before the maintenance, not after
-        // it: its publish empties the writer's tables, and joined after
-        // the maintenance it emptied what the maintenance had just
-        // filled, so a pass that followed the burst's last commit met a
-        // store with no forms and built every block it walked -- the
-        // fully-unmerged lag point at ten thousand keys read 14 µs a
-        // scan for it against 1.0 with the tables in place, and which
-        // it read turned on whether the seal had landed by the eighth
-        // commit's check or the ninth. The fill is the maintenance's
-        // own, under its regime: a batch at the settle bound fills, and
-        // a publish makes nothing due that a scan has not.
-        let (readable, sealed) = self.seal_due();
-        if readable || sealed {
-            self.with_maint(|m| m.collect_seal())?;
-        }
-        // The merge a flush handed to the background, published at the
-        // first commit after it finishes, and before the maintenance for
-        // the seal's reason above.
-        if self.flush_merge_finished() {
-            self.with_maint(|m| m.join_finished())?;
-        }
-        let lent = if background {
-            if let Some(e) = self.shared.upkeep.take_err() {
-                return Err(e);
-            }
-            self.finish_hand()?
-        } else {
-            self.maintain_forms()?;
-            false
-        };
-        // Taking the upkeep home drops the commit no pass has begun on:
-        // handed back, or what the thread was given waits for the first
-        // read.
-        if lent && self.fs_home() {
-            self.hand_over_upkeep(false);
-        }
-        // The thread frees what it replaced at its own passes: freed here
-        // while it is lent, a form it had just replaced could go under a
-        // read of its own.
-        if self.fs_home() {
-            self.sweep_retired_forms();
-        }
-        self.phase_ns[0] += t.elapsed().as_nanos() as u64;
-        // A direct run closes when a seal would: it joins whole, as a
-        // seal's piece does by promotion, so the two paths leave one shape.
-        self.note_read_mode();
-        let threshold = self.threshold_for(self.opts.seal_idle && self.read_mode.2);
-        // A shared table counts nothing toward the threshold, which is its
-        // cap: it seals where a write found it full.
-        let due = self.mem_bytes >= threshold || self.mem().shared_full();
-        // For a store that shares on demand as for one that always does:
-        // a shared table made after this commit takes the threshold this
-        // commit found. No test tells the two apart where the threshold is
-        // the option's, which is every store a test makes.
-        if self.opts.shared_writers || self.shared.shares {
-            self.shared
-                .shared_cap
-                .store(self.opts.shared_cap(threshold), AtomicOrdering::Relaxed);
-        }
-        if due || self.seal_while_idle() {
-            if !due {
-                SealCounts::add(&self.shared.seal_counts.idle_seals, 1);
-            }
-            let ts = std::time::Instant::now();
-            self.seal()?;
-            SealCounts::add(
-                &self.shared.seal_counts.freeze_ns,
-                ts.elapsed().as_nanos() as u64,
-            );
-            // The freeze's publish took the upkeep back, and a burst's
-            // last commit that seals would leave the new state's upkeep
-            // to the first read after it. One that left it lent names the
-            // new state's commit to the thread and wakes it, since the
-            // carry across the freeze is the thread's to make.
-            if background {
-                if !self.fs_home() {
-                    self.hand_over_upkeep(false);
-                    self.shared.upkeep.wake();
+        // The batch is committed, and nothing from here fails the commit:
+        // a finished seal landed, the upkeep of the forms, and the seal at
+        // the threshold, whose failure is the next commit's to answer
+        // (`Db::owed`).
+        macro_rules! tail {
+            ($e:expr) => {
+                match $e {
+                    Ok(v) => v,
+                    Err(e) => return self.owed(e),
                 }
-                self.finish_hand()?;
+            };
+        }
+        {
+            // A finished seal is joined before the maintenance, not after
+            // it: its publish empties the writer's tables, and joined after
+            // the maintenance it emptied what the maintenance had just
+            // filled, so a pass that followed the burst's last commit met a
+            // store with no forms and built every block it walked -- the
+            // fully-unmerged lag point at ten thousand keys read 14 µs a
+            // scan for it against 1.0 with the tables in place, and which
+            // it read turned on whether the seal had landed by the eighth
+            // commit's check or the ninth. The fill is the maintenance's
+            // own, under its regime: a batch at the settle bound fills, and
+            // a publish makes nothing due that a scan has not.
+            let (readable, sealed) = self.seal_due();
+            if readable || sealed {
+                tail!(self.with_maint(|m| m.collect_seal()));
+            }
+            // The merge a flush handed to the background, published at the
+            // first commit after it finishes, and before the maintenance for
+            // the seal's reason above.
+            if self.flush_merge_finished() {
+                tail!(self.with_maint(|m| m.join_finished()));
+            }
+            let lent = if background {
+                if let Some(e) = self.shared.upkeep.take_err() {
+                    return self.owed(e);
+                }
+                tail!(self.finish_hand())
+            } else {
+                tail!(self.maintain_forms());
+                false
+            };
+            // Taking the upkeep home drops the commit no pass has begun on:
+            // handed back, or what the thread was given waits for the first
+            // read.
+            if lent && self.fs_home() {
+                self.hand_over_upkeep(false);
+            }
+            // The thread frees what it replaced at its own passes: freed here
+            // while it is lent, a form it had just replaced could go under a
+            // read of its own.
+            if self.fs_home() {
+                self.sweep_retired_forms();
+            }
+            self.phase_ns[0] += t.elapsed().as_nanos() as u64;
+            // A direct run closes when a seal would: it joins whole, as a
+            // seal's piece does by promotion, so the two paths leave one shape.
+            self.note_read_mode();
+            let threshold = self.threshold_for(self.opts.seal_idle && self.read_mode.2);
+            // A shared table counts nothing toward the threshold, which is its
+            // cap: it seals where a write found it full.
+            let due = self.mem_bytes >= threshold || self.mem().shared_full();
+            // For a store that shares on demand as for one that always does:
+            // a shared table made after this commit takes the threshold this
+            // commit found. No test tells the two apart where the threshold is
+            // the option's, which is every store a test makes.
+            if self.opts.shared_writers || self.shared.shares {
+                self.shared
+                    .shared_cap
+                    .store(self.opts.shared_cap(threshold), AtomicOrdering::Relaxed);
+            }
+            if due || self.seal_while_idle() {
+                if !due {
+                    SealCounts::add(&self.shared.seal_counts.idle_seals, 1);
+                }
+                let ts = std::time::Instant::now();
+                tail!(self.seal());
+                SealCounts::add(
+                    &self.shared.seal_counts.freeze_ns,
+                    ts.elapsed().as_nanos() as u64,
+                );
+                // The freeze's publish took the upkeep back, and a burst's
+                // last commit that seals would leave the new state's upkeep
+                // to the first read after it. One that left it lent names the
+                // new state's commit to the thread and wakes it, since the
+                // carry across the freeze is the thread's to make.
+                if background {
+                    if !self.fs_home() {
+                        self.hand_over_upkeep(false);
+                        self.shared.upkeep.wake();
+                    }
+                    tail!(self.finish_hand());
+                }
             }
         }
         Ok(())
@@ -46443,7 +46453,6 @@ impl Db {
     /// same way, before any of its batch reaches the log, and so every
     /// commit until the store is reopened or its table is under the
     /// threshold again.
-    #[cold]
     #[inline(never)]
     fn refuse_for_maint(&mut self, e: std::io::Error) -> std::io::Error {
         let e = self.fail_staged(e);
@@ -46472,7 +46481,7 @@ impl Db {
     }
 
     /// A failure of what a commit did after its batch was committed
-    /// (`after_commit`), or of the look that came before it and left
+    /// (`Db::commit`), or of the look that came before it and left
     /// nothing staged (`share_look_failed`): kept for the next commit to
     /// answer, as a failure of the segment work's own is
     /// (`Shared::put_maint_err`), since the commit it followed is
@@ -46486,6 +46495,14 @@ impl Db {
         }
     }
 
+    /// `owe` for a commit's own tail: the failure kept, and the commit's
+    /// answer, which is `Ok`.
+    #[inline(never)]
+    fn owed(&mut self, e: std::io::Error) -> Result<()> {
+        self.owe(e);
+        Ok(())
+    }
+
     /// The look at the handles failed (`share_look`), which seals where it
     /// changes the live table's kind, and a seal commits what is staged as
     /// a commit does: a failure before that leaves the batch staged, for
@@ -46493,7 +46510,6 @@ impl Db {
     /// batch, so either way the failure is the next commit's (`Db::owe`)
     /// and this one goes on. A failure the store keeps is this commit's
     /// answer, with what is staged dropped.
-    #[cold]
     #[inline(never)]
     fn share_look_failed(&mut self, e: std::io::Error) -> Result<()> {
         if self.lost.is_some() {
@@ -46507,7 +46523,6 @@ impl Db {
     /// is dropped (`drop_staged`), and the failure is the answer. Where
     /// it cannot be dropped the store keeps that (`Db::lost`), and no
     /// commit after this one answers `Ok`.
-    #[cold]
     #[inline(never)]
     fn fail_staged(&mut self, e: std::io::Error) -> std::io::Error {
         let _ = self.drop_staged();
@@ -46519,7 +46534,6 @@ impl Db {
     /// (`Db::lost`), since the frames may reach the device behind any
     /// later sync, and the batch dropped from what this process reads.
     /// What a reopened store holds of it is the device's to say.
-    #[cold]
     #[inline(never)]
     fn sync_failed(&mut self, e: std::io::Error) -> std::io::Error {
         let e = self.keep_lost(e);
@@ -46648,8 +46662,16 @@ impl Db {
     #[inline(never)]
     fn recount_max_key(&mut self) {
         let st = self.state();
-        let mut best = Db::max_key_of(&st.segs, &st.mem);
-        for t in st.frozen.iter() {
+        let mut best: Vec<u8> = Vec::new();
+        for s in st.segs.iter() {
+            let b = s.raw();
+            if let Some(k) = b.keys().checked_sub(1).and_then(|i| b.key_at(i)) {
+                if k > best.as_slice() {
+                    best = k.to_vec();
+                }
+            }
+        }
+        for t in st.frozen.iter().chain(std::iter::once(&st.mem)) {
             for e in (0..t.len()).map(|i| t.entry(i)) {
                 let k = t.key_of(e);
                 if k > best.as_slice() {
@@ -47164,6 +47186,7 @@ impl Db {
     /// that rests on what POSIX says of a directory and not on what two
     /// filesystems happen to do. A store whose commits never sync owes
     /// the name to nothing, and its landings' directory fsyncs carry it.
+    #[inline(never)]
     fn sync_run(&mut self) -> Result<()> {
         let Some(d) = self.direct.as_mut() else {
             return Ok(());
@@ -48122,6 +48145,7 @@ impl Db {
         Ok(true)
     }
 
+    #[inline(never)]
     fn seal_table(&mut self, table: std::sync::Arc<MemTable>) -> Result<()> {
         // The file this seal retires, when it rotates one; otherwise the
         // seal ends at the live file's sequence and the files a size
@@ -49090,6 +49114,7 @@ impl Db {
     /// made in between copied its forms before the writer's last ones
     /// reached it, so the freeze then carries nothing, and the writer's
     /// tables start afresh.
+    #[inline(never)]
     fn freeze(&mut self) -> std::sync::Arc<MemTable> {
         self.rehold();
         let table = self.mem().clone();
@@ -54162,7 +54187,11 @@ impl Lend {
         done(self.state.load(AtomicOrdering::Acquire))
     }
 
+    /// Read before it is swapped, as `Shared::take_maint_err` is.
     fn take_err(&self) -> Option<std::io::Error> {
+        if self.err.load(AtomicOrdering::Acquire).is_null() {
+            return None;
+        }
         let p = self.err.swap(std::ptr::null_mut(), AtomicOrdering::AcqRel);
         // SAFETY: made by `Box::into_raw` in `put_back`, swapped out once.
         (!p.is_null()).then(|| *unsafe { Box::from_raw(p) })
