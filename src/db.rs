@@ -7710,19 +7710,46 @@ impl WalBudget {
 /// The length of a commit frame's body: sequence, kind and the batch's CRC.
 const WAL_COMMIT_BODY: usize = 8 + 1 + 4;
 
-/// A conservative key fence, encoded into a segment's file name.
+/// A partition's fence, encoded into its segment's name.
 ///
-/// Exactness is not required and truncation is not a bug: a fence may only
-/// be *widened*, never narrowed, because a wide fence costs an unnecessary
-/// probe while a narrow one loses a key. So the low bound is a 16-byte
-/// prefix of the true minimum (a prefix sorts at or before the key it came
-/// from) and the high bound is a 16-byte prefix of the true maximum with
-/// the last byte carried up (which sorts strictly after every key sharing
-/// that prefix). Keys of any length therefore fit in a bounded file name.
+/// A boundary between two partitions is one value, shared by the two: a
+/// prefix of the first key above it that sorts above the last key below
+/// it. Where sixteen bytes of that key do, the fence is those sixteen
+/// bytes, and the router compares it as one word (`fence_word`); where the
+/// two keys agree for sixteen bytes or more, it is the key's shortest
+/// prefix that sorts above the key before it, one byte past what the two
+/// share (`fence_above`), and a state that holds such a fence is searched
+/// by its fences' bytes (`State::part_of`), as a state with a fence past
+/// a word always was. A fence may
+/// only be *widened*, never narrowed: a wide fence costs an unnecessary
+/// probe while a narrow one loses a key.
 const FENCE_MAX: usize = 16;
 
-fn fence_lo(min_key: &[u8]) -> Vec<u8> {
-    min_key[..min_key.len().min(FENCE_MAX)].to_vec()
+/// The longest fence a cut makes. A segment's name carries its fences in
+/// hex and a manifest holds a name under a sixteen-bit length, so a fence
+/// has a bound, and this one keeps a name in a few kilobytes: two keys
+/// that agree in this many bytes are not cut between, and stay in one
+/// partition as keys agreeing in sixteen once did.
+const FENCE_CAP: usize = 1024;
+
+/// How many bytes of `k` make the fence that opens at it, above `prev`:
+/// one past what the two share, and `FENCE_MAX` at least where `k` has
+/// them. Nothing where `k` is not above `prev`, or where the fence would
+/// pass `FENCE_CAP`.
+#[inline]
+fn fence_len_above(prev: &[u8], k: &[u8]) -> Option<usize> {
+    let lcp = prev.iter().zip(k).take_while(|(a, b)| a == b).count();
+    if lcp == k.len() || prev.get(lcp).is_some_and(|&p| p > k[lcp]) {
+        return None;
+    }
+    let need = (lcp + 1).max(k.len().min(FENCE_MAX));
+    (need <= FENCE_CAP).then_some(need)
+}
+
+/// The fence that opens at `k` above `prev` (`fence_len_above`): a prefix
+/// of `k`, so at or below it, that sorts above `prev`.
+fn fence_above<'a>(prev: &[u8], k: &'a [u8]) -> Option<&'a [u8]> {
+    fence_len_above(prev, k).map(|n| &k[..n])
 }
 
 /// The first of the fences `words` (`fence_word`) above `key`: the
@@ -7860,6 +7887,16 @@ struct LooseRun {
     named: bool,
 }
 
+/// One partition as `Db::partition_ranges` gives it.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartitionRange {
+    pub lo: Vec<u8>,
+    pub hi: Option<Vec<u8>>,
+    pub bytes: u64,
+    pub keys: usize,
+}
+
 /// A half-open key range `[lo, hi)`, `None` above meaning unbounded. The
 /// live partitions tile the key space with these, and every merge output
 /// is named by one.
@@ -7867,6 +7904,15 @@ type Fence = (Vec<u8>, Option<Vec<u8>>);
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// A fence as a segment's name carries it, in hex. The door is told of a
+/// fence that could take a name past what a directory holds
+/// (`vault::fence_named`), which is what lets its every call ask one
+/// question of a path whose names are all short.
+fn fence_hex(b: &[u8]) -> String {
+    vault::fence_named(b.len());
+    hex(b)
 }
 
 fn unhex(s: &str) -> Option<Vec<u8>> {
@@ -8971,6 +9017,276 @@ mod fence_words {
             0,
             "one short of it"
         );
+    }
+}
+
+#[cfg(test)]
+mod fence_cuts {
+    use super::*;
+
+    /// The fence that opens at a key above the one before it is a prefix
+    /// of the key that sorts above the other: sixteen bytes where the two
+    /// part within them, one past what they share where they agree for
+    /// longer, and none where the key is not above, or where they agree
+    /// for a fence's cap.
+    #[test]
+    fn a_fence_opens_one_byte_past_what_two_keys_share() {
+        let f = |p: &[u8], k: &[u8]| fence_above(p, k).map(<[u8]>::to_vec);
+        assert_eq!(f(b"", b"a"), Some(b"a".to_vec()));
+        assert_eq!(f(b"", b""), None, "the empty key above nothing");
+        assert_eq!(f(b"a", b"a"), None);
+        assert_eq!(f(b"b", b"a"), None);
+        assert_eq!(f(b"ab", b"a"), None, "a prefix of the key before");
+        assert_eq!(f(b"a", b"ab"), Some(b"ab".to_vec()));
+        assert_eq!(f(b"a", b"a\0"), Some(b"a\0".to_vec()));
+        let p = b"0123456789abcdef/0001";
+        let k = b"0123456789abcdef/0002";
+        assert_eq!(f(p, k), Some(k.to_vec()));
+        assert_eq!(
+            f(p, b"0123456789abcdeg/0002"),
+            Some(b"0123456789abcdeg".to_vec())
+        );
+        assert_eq!(
+            f(&p[..16], k),
+            Some(k[..17].to_vec()),
+            "a key of a word, then longer"
+        );
+        assert_eq!(f(&[0xff; 20], &[0xff; 21]), Some(vec![0xff; 21]));
+        let mut long = vec![7u8; FENCE_CAP + 8];
+        let before = long.clone();
+        *long.last_mut().unwrap() = 8;
+        assert_eq!(f(&before, &long), None, "past the cap");
+        long[FENCE_CAP - 1] = 9;
+        assert_eq!(
+            f(&before, &long),
+            Some(long[..FENCE_CAP].to_vec()),
+            "at the cap"
+        );
+    }
+
+    /// The slicer's cuts over random keys, whole, with fences and with
+    /// none: the slices take every rank once in order, their fences tile
+    /// the range given, and every key lies inside the fence of the slice
+    /// that takes it. Keys of every length from none to past a word,
+    /// behind shared prefixes of sixteen bytes and more, and in runs no
+    /// fence parts, so that a key held by its word, by a longer prefix and
+    /// by the run before it all meet a bound.
+    #[test]
+    fn the_slicer_cuts_between_any_two_keys_a_fence_parts() {
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let capped = vec![b'c'; FENCE_CAP + 3];
+        let prefixes: [&[u8]; 5] = [
+            b"",
+            b"0123456789abcdef",
+            b"https://example.com/u/",
+            &[0xff; 18],
+            &capped,
+        ];
+        let alphabet = [0u8, 1, b'a', b'b', 0xfe, 0xff];
+        let (mut cut_long, mut slices_made) = (0usize, 0usize);
+        for round in 0..300 {
+            let n = 1 + (next() % 400) as usize;
+            let mut keys: Vec<Vec<u8>> = (0..n)
+                .map(|_| {
+                    let mut k = prefixes[(next() % 5) as usize].to_vec();
+                    let m = next() % 5;
+                    k.extend((0..m).map(|_| alphabet[(next() % 6) as usize]));
+                    k
+                })
+                .collect();
+            keys.sort();
+            keys.dedup();
+            let max_keys = 1 + (next() % 9) as usize;
+            // Given fences: none, or a tiling drawn from the keys' own
+            // fences, with a hole before one of them some rounds.
+            let given: Option<Vec<Fence>> = (round % 3 != 0).then(|| {
+                let mut bounds: Vec<Vec<u8>> = (1..keys.len())
+                    .filter(|_| next() % 7 == 0)
+                    .filter_map(|i| fence_above(&keys[i - 1], &keys[i]).map(<[u8]>::to_vec))
+                    .collect();
+                bounds.dedup();
+                let mut fs: Vec<Fence> = Vec::new();
+                let mut lo = Vec::new();
+                for b in bounds {
+                    fs.push((std::mem::replace(&mut lo, b.clone()), Some(b)));
+                }
+                fs.push((lo, None));
+                if round % 3 == 2 && fs.len() > 2 {
+                    fs.remove(1);
+                }
+                fs
+            });
+            let mut sl = Slicer::new(
+                given.as_deref(),
+                1 + (next() % 6) as usize,
+                max_keys,
+                blocks::Maps::Heap,
+            );
+            for k in &keys {
+                sl.push(k);
+            }
+            let (slices, fences, total) = sl.finish().expect("keys were pushed");
+            assert_eq!(total, keys.len());
+            assert_eq!(slices.len(), fences.len());
+            let inside = |k: &[u8], f: &Fence| {
+                (f.0.is_empty() || k >= f.0.as_slice())
+                    && f.1.as_ref().is_none_or(|h| k < h.as_slice())
+            };
+            let mut taken = vec![false; keys.len()];
+            for (&(a, b), f) in slices.iter().zip(&fences) {
+                assert!(
+                    f.1.as_ref().is_none_or(|h| f.0 < *h),
+                    "a fence of no width: {f:?}"
+                );
+                assert!(
+                    f.0.len() <= FENCE_CAP && f.1.as_ref().is_none_or(|h| h.len() <= FENCE_CAP)
+                );
+                for r in a..b {
+                    assert!(!std::mem::replace(&mut taken[r], true), "rank {r} twice");
+                    assert!(inside(&keys[r], f), "key {:?} outside {f:?}", keys[r]);
+                }
+                cut_long += usize::from(f.0.len() > FENCE_MAX);
+            }
+            slices_made += slices.len();
+            for w in fences.windows(2) {
+                assert!(
+                    w[0].1.as_ref().is_some_and(|h| *h <= w[1].0),
+                    "fences out of order"
+                );
+            }
+            match &given {
+                // Every key inside a given fence is taken, and the
+                // slices' fences tile each given fence.
+                Some(g) => {
+                    for (r, k) in keys.iter().enumerate() {
+                        assert_eq!(taken[r], g.iter().any(|f| inside(k, f)), "key {k:?}");
+                    }
+                    for f in g {
+                        let subs: Vec<&Fence> = fences
+                            .iter()
+                            .filter(|s| inside(&s.0, f) || (s.0.is_empty() && f.0.is_empty()))
+                            .collect();
+                        assert_eq!(subs.first().map(|s| &s.0), Some(&f.0), "{f:?}");
+                        assert_eq!(subs.last().map(|s| &s.1), Some(&f.1), "{f:?}");
+                        for w in subs.windows(2) {
+                            assert_eq!(w[0].1.as_ref(), Some(&w[1].0));
+                        }
+                    }
+                }
+                None => {
+                    assert!(taken.iter().all(|&t| t));
+                    assert!(fences[0].0.is_empty() && fences[fences.len() - 1].1.is_none());
+                    for w in fences.windows(2) {
+                        assert_eq!(w[0].1.as_ref(), Some(&w[1].0));
+                    }
+                }
+            }
+            // A sub-slice holds no more than a cut could keep it to: past
+            // `max_keys` twice over only where no fence parts its keys.
+            if given.is_some() {
+                for &(a, b) in &slices {
+                    if b - a > 2 * max_keys + 1 {
+                        let parted = (a + 1..b)
+                            .filter(|&r| fence_above(&keys[r - 1], &keys[r]).is_some())
+                            .count();
+                        assert!(
+                            parted < b - a - 1,
+                            "a slice of {} keys every fence parts",
+                            b - a
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            cut_long > 500 && slices_made > 2000,
+            "{cut_long} of {slices_made}"
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod long_names {
+    use super::*;
+
+    /// An ordered load of keys that agree for three hundred bytes, sealed
+    /// piece by piece: the pieces promoted, the partitions' fences, and
+    /// whether every key reads its value.
+    fn load(name: &str, collide: bool) -> (u64, Vec<PartitionRange>, bool) {
+        let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+        let dir = dir.canonicalize().unwrap_or(dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        if collide {
+            *vault::ONE_NAME_IN.lock().unwrap() = Some(dir.clone());
+        }
+        let mut db = Db::create(
+            &dir,
+            Options {
+                seal_bytes: 64 << 10,
+                partition_bytes: Some(64 << 10),
+                l0_trigger: 2,
+                promote: true,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        let prefix = b"tenant-00000042/".repeat(19)[..300].to_vec();
+        let key = |i: u32| [prefix.as_slice(), format!("{i:08}").as_bytes()].concat();
+        for round in 0..6u32 {
+            for i in 0..400u32 {
+                db.put(&key(round * 400 + i), b"v");
+            }
+            db.commit().unwrap();
+            db.seal().unwrap();
+            db.settle().unwrap();
+        }
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let whole = (0..2400u32).all(|i| {
+            let mut n = 0;
+            db.read_all(&key(i), |_: &[u8]| n += 1).unwrap();
+            n == 1
+        });
+        let out = (db.promotions().0, db.partition_ranges(), whole);
+        drop(db);
+        if collide {
+            *vault::ONE_NAME_IN.lock().unwrap() = None;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    }
+
+    /// A promotion whose segment's old and new names are one name in the
+    /// directory -- two past what a directory takes whose short forms
+    /// collide -- is refused before anything is linked, and the range is
+    /// merged: every key reads, the partitions tile, and no piece is
+    /// promoted between two long names. The collision is a seam's
+    /// (`vault::ONE_NAME_IN`), since two names with one hash cannot be
+    /// made; the same load without it promotes, which is the premise.
+    #[test]
+    fn a_promotion_between_two_names_that_are_one_in_the_directory_is_left_to_the_merge() {
+        let (promoted, parts, whole) = load("long-names-free", false);
+        assert!(
+            promoted >= 3 && whole,
+            "premise: the load promotes: {promoted}"
+        );
+        assert!(parts.iter().skip(1).all(|p| p.lo.len() > 300));
+        let (collided, parts, whole) = load("long-names-collide", true);
+        assert!(whole, "a key lost where a promotion was refused");
+        assert!(
+            collided < promoted,
+            "promotions between long names went on: {collided} of {promoted}"
+        );
+        assert!(parts.len() >= 2 && parts[0].lo.is_empty() && parts[parts.len() - 1].hi.is_none());
+        for w in parts.windows(2) {
+            assert_eq!(w[0].hi.as_ref(), Some(&w[1].lo), "the partitions tile");
+        }
     }
 }
 
@@ -22070,12 +22386,13 @@ impl MergeRest for &pager::Hold {
     }
 }
 
-/// Cut the ranks `[from, to)`, whose keys lie in the fence `(lo, hi)`, at
-/// `bounds` -- ascending, each a value below `hi` cut to the fence's
-/// length -- and name each slice by the bounds that cut it: `lo` up to the
+/// Cut the ranks `[from, to)`, whose keys lie in the fence `(lo, hi)` and
+/// are given as the fences that open at them (`Slicer::hold`), at
+/// `bounds` -- ascending, each one of those -- and name each slice by the
+/// bounds that cut it: `lo` up to the
 /// first bound that cuts anything, bound to bound, the last bound up to
 /// `hi`. A bound that cuts nothing off what is left -- one at or below the
-/// first key left, as the cut of a key sharing its first bytes with the
+/// first key left, as the fence of a key no fence parts from the
 /// keys before it is -- makes no slice and names none, so the fences tile
 /// `(lo, hi)` whatever was skipped.
 fn cut_by_bounds(
@@ -22128,6 +22445,7 @@ impl KeyList {
         }
     }
 
+    #[inline(always)]
     fn push(&mut self, k: &[u8]) {
         self.bytes.extend_from_slice(k);
         self.offs.push(self.bytes.len());
@@ -22143,6 +22461,14 @@ impl KeyList {
 
     fn get(&self, i: usize) -> &[u8] {
         &self.bytes[self.offs[i]..self.offs[i + 1]]
+    }
+
+    /// The last key pushed again, as the next: for a list that is not
+    /// empty.
+    fn push_last_again(&mut self) {
+        let n = self.len();
+        let last = self.get(n - 1).to_vec();
+        self.push(&last);
     }
 
     /// First rank whose key fails `pred`, for a `pred` that is true on a
@@ -22167,11 +22493,15 @@ type MergeSlices = (Vec<(usize, usize)>, Vec<Fence>, usize);
 
 /// A merge's slices -- the ranks each output piece takes and the fences
 /// it is named by -- from its distinct keys pushed once in key order.
-/// What the cuts read of a key is its first `FENCE_MAX` bytes: a join is
-/// a key at an even rank cut to the fence's length, and a key is below
-/// such a cut exactly when its own first bytes are, so each key is held
-/// cut short, and under given fences only the keys of the fence being
-/// walked are held, its slices taken as the walk leaves it. The merge kept
+/// What the cuts read of a key is the fence that would open at it
+/// (`fence_above` the key before it): a join is the fence of a key at an
+/// even rank, and a key is below such a join exactly when its own fence
+/// is, so each key is held as its fence, and under given fences only the
+/// keys of the fence being walked are held, its slices taken as the walk
+/// leaves it. For keys that part within sixteen bytes that is their first
+/// sixteen, as it was when a fence was no longer; keys that agree further
+/// are held one byte past what they share with the key before, which is
+/// what lets a cut land between them. The merge kept
 /// every key of its inputs whole for this, with an offset each, 24 bytes a
 /// key: the drain after a shuffled load of five million keys merges the
 /// store and held 120 MB for the cuts, the largest owner of a sync a bound
@@ -22185,8 +22515,20 @@ struct Slicer<'a> {
     /// The fence being walked, and the rank of its first key.
     fi: usize,
     from: usize,
-    /// Its keys cut to the fence's length; every key, with no fences.
+    /// Its keys, each as the fence that opens at it; every key, with no
+    /// fences. In order, and equal only along a run a bound drawn from it
+    /// cuts ahead of (`hold_long`).
     held: KeyList,
+    /// The key pushed last, where it was longer than a word: what the
+    /// next key's fence is taken above. A key of a word or less is its
+    /// own fence and is not kept, and nothing is written for it, so the
+    /// suite's keys take the path they took when a fence was a word
+    /// (`push`): the key after such a one is held by its first sixteen
+    /// bytes.
+    prev: Vec<u8>,
+    /// The count of keys pushed as it stood once `prev` was: equal to
+    /// `total` exactly while the key pushed last is the one `prev` holds.
+    prev_at: usize,
     /// Where the lists it makes get their buffers (`blocks::Maps`).
     mapped: blocks::Maps,
     total: usize,
@@ -22208,6 +22550,8 @@ impl<'a> Slicer<'a> {
             fi: 0,
             from: 0,
             held: KeyList::new(mapped),
+            prev: Vec::new(),
+            prev_at: usize::MAX,
             mapped,
             total: 0,
             slices: Vec::new(),
@@ -22215,9 +22559,33 @@ impl<'a> Slicer<'a> {
         }
     }
 
-    /// The next distinct key, above every key pushed before it.
+    /// The next distinct key, above every key pushed before it. A key of
+    /// a word or less is held whole, by the steps that held its first
+    /// sixteen bytes when a fence was no longer; a longer one goes round
+    /// (`push_long`). A function of its own, as it was, with the list's
+    /// push inside it, so that a count by function reads it against
+    /// itself (`scripts/cost.sh`).
+    #[inline(never)]
     fn push(&mut self, k: &[u8]) {
-        let short = &k[..k.len().min(FENCE_MAX)];
+        if k.len() > FENCE_MAX {
+            return self.push_long(k);
+        }
+        self.push_as(k, false);
+    }
+
+    /// `push` for a key longer than a word: held as the fence that opens
+    /// at it (`hold_long`), and kept for the next key's fence to be taken
+    /// above.
+    #[inline(never)]
+    fn push_long(&mut self, k: &[u8]) {
+        self.push_as(k, true);
+        self.prev.clear();
+        self.prev.extend_from_slice(k);
+        self.prev_at = self.total;
+    }
+
+    #[inline(always)]
+    fn push_as(&mut self, k: &[u8], long: bool) {
         match self.fences {
             Some(fs) => {
                 // The fences are a sorted run of disjoint ranges: a key at
@@ -22238,13 +22606,41 @@ impl<'a> Slicer<'a> {
                     if self.held.is_empty() {
                         self.from = self.total;
                     }
-                    self.held.push(short);
+                    if long {
+                        self.hold_long(k);
+                    } else {
+                        self.held.push(k);
+                    }
                     break;
                 }
             }
-            None => self.held.push(short),
+            None if long => self.hold_long(k),
+            None => self.held.push(k),
         }
         self.total += 1;
+    }
+
+    /// `k`, longer than a word, held as the fence that opens at it above
+    /// the key pushed before it where that key was longer than a word
+    /// too, and otherwise by its first sixteen bytes, which are above a
+    /// key of a word or less unless they are that key. Held equal to the
+    /// key before it -- so, or because no fence of `FENCE_CAP` bytes
+    /// parts the two, where it is held as that one was -- it is in that
+    /// key's run, and a bound drawn from the run cuts ahead of the whole
+    /// of it, at the fence its first key opens. The first of a walk has
+    /// no key held before it; no fence parting it from the key before, it
+    /// is held cut to the cap, which is at or below it and cuts nothing.
+    fn hold_long(&mut self, k: &[u8]) {
+        let n = if self.prev_at == self.total {
+            fence_len_above(&self.prev, k)
+        } else {
+            Some(FENCE_MAX)
+        };
+        match n {
+            Some(n) => self.held.push(&k[..n]),
+            None if self.held.is_empty() => self.held.push(&k[..k.len().min(FENCE_CAP)]),
+            None => self.held.push_last_again(),
+        }
     }
 
     /// The walked fence's slices, from the keys it held, and the walk on
@@ -22268,18 +22664,18 @@ impl<'a> Slicer<'a> {
         }
         // Sub-fences tile the fence they came from: the first keeps its
         // low bound, the last its high bound, and the joins are single
-        // shared values, each the key at an even rank cut to the fence's
-        // length. A join is made only where that cut separates the keys on
-        // either side of it: a cut inside a run of keys sharing their first
-        // bytes is at or below the whole run and cuts nothing, so the run
-        // stays in one piece rather than being named by a fence its own
-        // keys are outside of.
+        // shared values, each the fence that opens at the key at an even
+        // rank (`hold`). A join is made only where it separates the keys
+        // on either side of it: one drawn inside a run of keys no fence
+        // parts is at or below the whole run and cuts ahead of it or
+        // nothing, so the run stays in one piece rather than being named
+        // by a fence its own keys are outside of.
         let len = held.len();
         let n = len.div_ceil(self.max_keys.max(1)).max(1);
         let per_sub = len.div_ceil(n);
         let mut sub: Vec<Vec<u8>> = Vec::new();
         for i in 1..n {
-            let b = fence_lo(held.get((i * per_sub).min(len - 1)));
+            let b = held.get((i * per_sub).min(len - 1)).to_vec();
             if sub.last().is_none_or(|p| p != &b) {
                 sub.push(b);
             }
@@ -22320,11 +22716,11 @@ impl<'a> Slicer<'a> {
                 // either side, and the keys are sliced BY the boundaries
                 // rather than the boundaries derived from the slices. A
                 // slice is named by the bounds that cut it and never by
-                // its position among them: a bound is a key cut to the
-                // fence's length, so a run of keys longer than a fence
-                // that share their first bytes gives a bound at or below
-                // the run's first key, which cuts nothing and makes no
-                // slice, and a piece named by position carried the fence
+                // its position among them: a bound is the fence of a key
+                // as it was held, so a run of keys no fence parts
+                // (`FENCE_CAP`) gives a bound at or below the run's first
+                // key, which may cut nothing and make no slice, and a
+                // piece named by position carried the fence
                 // of the slice before it and refused its own first key
                 // ("compaction would write a key outside its fence",
                 // `tests/fences.rs`).
@@ -22333,7 +22729,7 @@ impl<'a> Slicer<'a> {
                 let per = len.div_ceil(parts);
                 let mut bounds: Vec<Vec<u8>> = Vec::new();
                 for i in 1..parts {
-                    let b = fence_lo(self.held.get((i * per).min(len - 1)));
+                    let b = self.held.get((i * per).min(len - 1)).to_vec();
                     if bounds.last().is_none_or(|p| p != &b) {
                         bounds.push(b);
                     }
@@ -22901,8 +23297,8 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
         let (lo, hi) = given[pi].clone();
         let name = format!(
             "par-{id:08}-{end_seq:016}-{}-{}.sup",
-            hex(&lo),
-            hi.as_deref().map(hex).unwrap_or_default()
+            fence_hex(&lo),
+            hi.as_deref().map(fence_hex).unwrap_or_default()
         );
         let tmp = dir.join(format!("compact-{id:08}.tmp"));
         if from >= to {
@@ -23321,6 +23717,7 @@ struct SealCounts {
     merges_quiet: AtomicU64,
     held_landings: AtomicU64,
     readable_held: AtomicU64,
+    looks_held: AtomicU64,
     /// The seal thread's phases, summed over seals: the sort of the frozen
     /// table, the snapshot's build and publish, and the record loop.
     seal_sort_ns: AtomicU64,
@@ -23414,6 +23811,7 @@ impl SealCounts {
             publishes: get(&self.publishes),
             held_landings: get(&self.held_landings),
             readable_held: get(&self.readable_held),
+            looks_held: get(&self.looks_held),
             merges: get(&self.merges),
             plans: get(&self.plans),
             merges_beside: get(&self.merges_beside),
@@ -23474,6 +23872,12 @@ pub struct SealWaits {
     /// test learns that the phase is due, which the seal's segments being
     /// renamed into place does not say.
     pub readable_held: u64,
+    /// Looks at the table of a store kept in one file that a test's hold
+    /// stopped before they read anything (`Db::hold_one_look`): where a
+    /// test learns that the segment work's turn stands past its read of
+    /// what was handed it, so that a seal handed from then on is one the
+    /// look runs ahead of.
+    pub looks_held: u64,
     /// Partition merges landed, and the plans landings made: a seal's
     /// durable landing plans the merges the landed set makes due, and so
     /// does a merge's own under `Options::merge_chains`.
@@ -31735,18 +32139,16 @@ impl Reader {
         let mut prev_last: Option<Vec<u8>> = floor;
         for &si in pieces.iter() {
             let first = first_of(si)?;
-            let b = fence_lo(&first);
-            // Strictly above everything before it, and inside the range.
-            if let Some(pl) = &prev_last {
-                if *pl >= b {
-                    self.z_refused(&format!(
-                        "promotion: {} first {} not above {}",
-                        self.segs()[si].name,
-                        String::from_utf8_lossy(&first),
-                        String::from_utf8_lossy(pl)
-                    ));
-                    return None;
-                }
+            // Strictly above everything before it: the fence that opens
+            // at the piece's first key above the last key before it.
+            if prev_last.as_ref().is_some_and(|pl| *pl >= first) {
+                self.z_refused(&format!(
+                    "promotion: {} first {} not above {}",
+                    self.segs()[si].name,
+                    String::from_utf8_lossy(&first),
+                    String::from_utf8_lossy(prev_last.as_deref().unwrap_or_default())
+                ));
+                return None;
             }
             // Strictly above the range's lower fence too, since the
             // partition keeps `[range.0, bounds[0])`: an empty partition
@@ -31755,21 +32157,40 @@ impl Reader {
             // fence -- a partition of no width, sharing its lower fence
             // with the one after it, that took that one's pieces in every
             // scan across the boundary and listed their values twice
-            // (`tests/fences.rs`). The open fence is the empty vector and
-            // is not compared (`Seg::below_lo`).
-            let under = if range.0.is_empty() {
-                b.is_empty()
-            } else {
-                b <= range.0
+            // (`tests/fences.rs`). So the fence is taken above whichever
+            // of the two is higher, and a key that is the range's lower
+            // fence, the empty key over the open one among them, has none.
+            let below: &[u8] = match &prev_last {
+                Some(pl) if pl.as_slice() > range.0.as_slice() => pl,
+                _ => &range.0,
             };
-            if under || range.1.as_ref().is_some_and(|h| &b >= h) {
-                self.z_refused(&format!(
-                    "promotion: {} first {} outside the range",
-                    self.segs()[si].name,
-                    String::from_utf8_lossy(&first)
-                ));
-                return None;
-            }
+            let b = match fence_above(below, &first) {
+                Some(b) if range.1.as_ref().is_none_or(|h| b < h.as_slice()) => b.to_vec(),
+                Some(_) => {
+                    self.z_refused(&format!(
+                        "promotion: {} first {} outside the range",
+                        self.segs()[si].name,
+                        String::from_utf8_lossy(&first)
+                    ));
+                    return None;
+                }
+                None if first.as_slice() <= range.0.as_slice() => {
+                    self.z_refused(&format!(
+                        "promotion: {} first {} outside the range",
+                        self.segs()[si].name,
+                        String::from_utf8_lossy(&first)
+                    ));
+                    return None;
+                }
+                None => {
+                    self.z_refused(&format!(
+                        "promotion: {} first {} parts from the key before it past a fence's length",
+                        self.segs()[si].name,
+                        String::from_utf8_lossy(&first)
+                    ));
+                    return None;
+                }
+            };
             bounds.push(b);
             prev_last = last_of(si);
         }
@@ -43719,6 +44140,27 @@ impl Db {
                 vault::sync_dir(dir)?;
             }
         }
+        // A segment whose name is past what a directory takes stands
+        // there under a shorter one (`vault::fitted`), and the slot holds
+        // the whole: the listing is given the slot's name for each such
+        // segment it finds, so that every check and sweep below reads the
+        // names the store goes by. One the slot does not name keeps the
+        // directory's, which says its kind, id and sequence, and is swept
+        // or refused by those as any unnamed segment is.
+        if let Some(m) = &manifest {
+            let mut renamed = false;
+            for n in &m.names {
+                if let std::borrow::Cow::Owned(short) = vault::fitted(n) {
+                    if let Ok(i) = listed.binary_search(&short) {
+                        listed[i] = n.clone();
+                        renamed = true;
+                    }
+                }
+            }
+            if renamed {
+                listed.sort_unstable();
+            }
+        }
         let on_disk: Vec<String> = listed
             .iter()
             .filter(|name| {
@@ -45464,7 +45906,7 @@ impl Db {
             })
             .next();
         let name = match &last_lo {
-            Some(lo) => format!("pcs-{id:08}-{sealed:016}-{}-.sup", hex(lo)),
+            Some(lo) => format!("pcs-{id:08}-{sealed:016}-{}-.sup", fence_hex(lo)),
             None => Db::seg_name(id, sealed),
         };
         let w = PieceWriter::resume_run(tmp, &Db::segment_opts(opts), run, run_start)?;
@@ -47356,7 +47798,7 @@ impl Db {
                 "pcs-{:08}-{:016}-{}-.sup",
                 d.id,
                 end_seq,
-                hex(&self.segs()[np - 1].lo)
+                fence_hex(&self.segs()[np - 1].lo)
             )
         };
         let dir = self.dir.clone();
@@ -48583,8 +49025,8 @@ impl Db {
                 } else {
                     format!(
                         "pcs-{id:08}-{end_seq:016}-{}-{}.sup",
-                        hex(lo),
-                        hi.as_deref().map(hex).unwrap_or_default()
+                        fence_hex(lo),
+                        hi.as_deref().map(fence_hex).unwrap_or_default()
                     )
                 };
                 // Before the segment's own rename, so the segment never
@@ -51090,6 +51532,24 @@ impl Db {
             .sum()
     }
 
+    /// The store's partitions in key order, each as its fences, its
+    /// file's bytes and its keys: what a test holds the cuts to, wherever
+    /// the store keeps its files and whatever the directory names them.
+    #[doc(hidden)]
+    pub fn partition_ranges(&self) -> Vec<PartitionRange> {
+        let _op = self.op();
+        self.segs()
+            .iter()
+            .filter(|s| s.level > 0)
+            .map(|s| PartitionRange {
+                lo: s.lo.clone(),
+                hi: s.hi.clone(),
+                bytes: vault::len(self.dir.join(&s.name)).unwrap_or(0),
+                keys: s.blob.keys(),
+            })
+            .collect()
+    }
+
     pub fn segments(&self) -> usize {
         let _op = self.op();
         // The segments and the seals in flight from one state: the frozen
@@ -51605,6 +52065,16 @@ impl Db {
     #[doc(hidden)]
     pub fn hold_readable_landing(&self, on: bool) {
         self.set_seal_hold(SEAL_HOLD_READABLE, on);
+    }
+
+    /// A test's: while `on`, the segment work's turn waits before its look
+    /// at the table of a store kept in one file (`Maint::one_look`), with
+    /// what the turn was handed read and nothing of the look read: a seal
+    /// handed while it waits is one the look, let go, runs ahead of. The
+    /// close's own look is not held.
+    #[doc(hidden)]
+    pub fn hold_one_look(&self, on: bool) {
+        self.set_seal_hold(SEAL_HOLD_LOOK, on);
     }
 
     /// A test's: while `on`, a publish of the forms swaps them into their
@@ -57785,6 +58255,10 @@ const SEAL_HOLD_LOOSE: u8 = 32;
 /// counted out and the rest of the turn to come
 /// (`Db::hold_failed_seal_collect`).
 const SEAL_HOLD_FAILED: u8 = 16;
+/// The segment work's turn held before its look at the table of a store
+/// kept in one file, with nothing of the look read yet
+/// (`Db::hold_one_look`).
+const SEAL_HOLD_LOOK: u8 = 64;
 
 /// A test's holds on the merge (`Shared::merge_hold`): the merge thread
 /// held before it returns its outputs; a planned merge made to wait for the
@@ -58445,10 +58919,12 @@ struct Maint {
     /// holds (`slot_durable`), which is what frees the room no manifest
     /// from it on lists.
     one: Option<std::sync::Arc<onefile::One>>,
-    /// What of the table's rides and syncs the last look had seen
-    /// (`one_look`), and since when a file that rode has waited for a
-    /// sync nothing else made.
-    one_seen: u64,
+    /// What the last look that found nothing left to do had read
+    /// (`one_look`): the table's count of what could give it a file to
+    /// list (`onefile::One::news`), and the generation of the state whose
+    /// segments it asked the table after (`State::gen`). And since when a
+    /// file that rode has waited for a sync nothing else made.
+    one_seen: (u64, u64),
     one_wait: Option<std::time::Instant>,
     /// Which slot a publish writes: never the one holding the newest
     /// manifest known durable (`SlotChoice`), which moves only once a
@@ -59327,17 +59803,38 @@ impl Maint {
     /// kill, where a store of files finds it in its directory. A manifest
     /// lists what a sync has covered: one that rode is covered by the
     /// store's next sync, and where none has come for `ONE_RIDE_WAIT`, or
-    /// at once where `now` says so (a settle, the close), the data file is
+    /// at once where `now` says so (the close), the data file is
     /// synced here. Only with no seal and no merge in flight, whose
     /// landing's manifest lists everything covered by then and whose
     /// bytes a sync here would wait for; and never once a seal failed.
     /// Nothing of a store of files but the first test.
+    ///
+    /// A look that found nothing left to do is not made again until what
+    /// it read has moved, and what it read is two things: the table, whose
+    /// count moves with every ride, sync and new name, and the state, whose
+    /// segments are the ones it asked the table after. Kept by the count
+    /// alone, a look that ran after a seal's index rode and before the
+    /// seal's segment was the state's -- the seal handed and not yet
+    /// taken off the queue, so that nothing said one was in flight -- found
+    /// no file to ask after and was the last: nothing moved the count
+    /// again, the close's look returned at its first test, and a run of
+    /// ordered ingest's index, which no sync but this look's covers, was
+    /// listed by no manifest and composed again by the next open.
     fn one_look(&mut self, now: bool) {
         let Some(one) = self.one.clone() else {
             return;
         };
-        let news = one.news();
-        if news == self.one_seen && self.one_wait.is_none() {
+        // A test's hold, before anything is read.
+        if !now && self.shared.seal_hold.load(AtomicOrdering::Relaxed) & SEAL_HOLD_LOOK != 0 {
+            SealCounts::add(&self.shared.seal_counts.looks_held, 1);
+            seal_hold_wait(&self.shared, SEAL_HOLD_LOOK);
+        }
+        let op = self.op();
+        // Read before anything they are the news of: the count first, so
+        // that a ride after it is the next look's, and the state this
+        // operation holds, which is the one the segments below are of.
+        let seen = (one.news(), self.state().gen);
+        if seen == self.one_seen && self.one_wait.is_none() {
             return;
         }
         if !self.sealing.is_empty()
@@ -59347,7 +59844,6 @@ impl Maint {
         {
             return;
         }
-        let op = self.op();
         // By the names the table holds them under: their own, or under a
         // cipher their envelopes'.
         let with: Vec<String> = match vault::under(&self.dir) {
@@ -59376,7 +59872,7 @@ impl Maint {
         }
         drop(op);
         if self.one_wait.is_none() {
-            self.one_seen = news;
+            self.one_seen = seen;
         }
     }
 
@@ -59415,7 +59911,7 @@ impl Maint {
             dir_held,
             dir_unheard: None,
             one,
-            one_seen: 0,
+            one_seen: (0, 0),
             one_wait: None,
             covered_seq,
             manifest_seq,
@@ -60809,9 +61305,6 @@ impl Maint {
                 .count() as u64;
             match self.promotion_chain(&f, floor, &mut pieces) {
                 Some(bounds) => {
-                    let counts = &self.shared.seal_counts;
-                    SealCounts::add(&counts.promoted, pieces.len() as u64);
-                    SealCounts::add(&counts.promoted_open, open_cut);
                     // Piece i takes (bounds[i], bounds[i+1]); the partition
                     // keeps its low fence and closes at bounds[0].
                     let mut renames: Vec<(usize, Fence)> = Vec::with_capacity(pieces.len() + 1);
@@ -60824,7 +61317,15 @@ impl Maint {
                         };
                         renames.push((si, (bounds[j].clone(), hi)));
                     }
-                    self.apply_promotion(renames)?;
+                    match self.promotion_names(renames)? {
+                        Some(named) => {
+                            let counts = &self.shared.seal_counts;
+                            SealCounts::add(&counts.promoted, pieces.len() as u64);
+                            SealCounts::add(&counts.promoted_open, open_cut);
+                            self.apply_promotion(named)?;
+                        }
+                        None => rest.push(f),
+                    }
                 }
                 None => rest.push(f),
             }
@@ -60921,34 +61422,22 @@ impl Maint {
             };
             renames.push((si, (lo, hi)));
         }
-        self.apply_promotion(renames)?;
-        Ok(true)
+        match self.promotion_names(renames)? {
+            Some(named) => {
+                self.apply_promotion(named)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     /// Give each segment its new fence and level by hard link, publish,
     /// then unlink the old names.
-    fn apply_promotion(&mut self, renames: Vec<(usize, Fence)>) -> Result<()> {
-        let mut old_names = Vec::with_capacity(renames.len());
+    /// The renames are `promotion_names`' of the store as it stands.
+    fn apply_promotion(&mut self, named: Vec<(usize, String, String)>) -> Result<()> {
+        let mut old_names = Vec::with_capacity(named.len());
         let mut segs = self.segs().to_vec();
-        for (si, (lo, hi)) in renames {
-            let old = segs[si].name.clone();
-            // Keep the id and covered-sequence fields verbatim; only the
-            // prefix and the fences change.
-            let stem = old.trim_end_matches(".sup");
-            let fields: Vec<&str> = stem.split('-').collect();
-            if fields.len() < 3 {
-                return Err(err("promotion: segment name is malformed"));
-            }
-            let new = format!(
-                "par-{}-{}-{}-{}.sup",
-                fields[1],
-                fields[2],
-                hex(&lo),
-                hi.as_deref().map(hex).unwrap_or_default()
-            );
-            if new == old {
-                continue;
-            }
+        for (si, old, new) in named {
             vault::hard_link(self.dir.join(&old), self.dir.join(&new))?;
             // A segment is immutable once open, so the promoted one is
             // opened again under its new name: the partition's fences and
@@ -60981,6 +61470,50 @@ impl Maint {
             self.retire_seg(&old);
         }
         Ok(())
+    }
+
+    /// A promotion's renames as names: each segment whose fences change,
+    /// with its name and the one it takes -- the id and the covered
+    /// sequence kept, the prefix and the fences new. Nothing, and the
+    /// promotion refused, where a segment's new name and its old one are
+    /// one name in the directory: two names past what a directory takes
+    /// whose short forms' hashes collide (`vault::fitted`), which a link
+    /// cannot tell apart. The range is then left to the merge, whose
+    /// outputs take ids of their own.
+    fn promotion_names(
+        &self,
+        renames: Vec<(usize, Fence)>,
+    ) -> Result<Option<Vec<(usize, String, String)>>> {
+        let segs = self.segs();
+        let mut named: Vec<(usize, String, String)> = Vec::with_capacity(renames.len());
+        for (si, (lo, hi)) in renames {
+            let old = segs[si].name.clone();
+            // Keep the id and covered-sequence fields verbatim; only the
+            // prefix and the fences change.
+            let stem = old.trim_end_matches(".sup");
+            let fields: Vec<&str> = stem.split('-').collect();
+            if fields.len() < 3 {
+                return Err(err("promotion: segment name is malformed"));
+            }
+            let new = format!(
+                "par-{}-{}-{}-{}.sup",
+                fields[1],
+                fields[2],
+                fence_hex(&lo),
+                hi.as_deref().map(fence_hex).unwrap_or_default()
+            );
+            if new == old {
+                continue;
+            }
+            if vault::one_name(&self.dir, &old, &new) {
+                self.z_refused(&format!(
+                    "promotion: {old} and its new name are one name in the directory"
+                ));
+                return Ok(None);
+            }
+            named.push((si, old, new));
+        }
+        Ok(Some(named))
     }
 
     /// Name the live set durably. Everything before this call is a file on

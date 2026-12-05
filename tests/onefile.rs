@@ -1315,6 +1315,59 @@ fn a_seal_whose_data_file_sync_fails_is_named_by_no_manifest_in(
     assert_eq!(dump(&db), model, "{tag}: reopened after the power cut");
 }
 
+/// A look of the segment work's at the table that runs ahead of a seal --
+/// after the seal's index rode, and before the seal handed to it is off
+/// its queue and its segment the state's -- finds no file to ask the table
+/// after, and is made again once the segment is: the index of a run of
+/// ordered ingest, whose segment is a file of the directory's own and
+/// whose sync covers nothing of the data file, is covered by the close's
+/// look and listed by its manifest, and the store opens with no index to
+/// compose again. Kept by the table's count alone, the look that found
+/// nothing was the last, and a store closed with its index unlisted where
+/// the library's tests ran beside one another. The look is held where its
+/// turn has read the queue (`Db::hold_one_look`), so the seal handed then
+/// is one it runs ahead of.
+#[test]
+fn a_look_ahead_of_a_seal_is_made_again_once_the_seal_has_landed() {
+    let d = dir("look-ahead");
+    let opts = || Options {
+        one_file: true,
+        publish_in_background: true,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, opts()).unwrap();
+    let held = db.seal_waits().looks_held;
+    db.hold_one_look(true);
+    wait_for("the segment work's turn at its look", || {
+        db.seal_waits().looks_held > held
+    });
+    let mut model = BTreeMap::new();
+    for i in 0..1000u32 {
+        db.append(&key(i), b"v");
+        model.insert(key(i), b"v".to_vec());
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    wait_for("the run's index in the table under its name", || {
+        Db::one_names(&d).iter().any(|n| n.ends_with(".oidx"))
+    });
+    let c = db.one_counts().unwrap();
+    assert!(
+        db.seal_waits().looks_held == held + 1 && c.listed == 0 && c.syncs == 0,
+        "the premise: one look, held since before the seal was handed, \
+         and the index neither covered nor listed: {c:?}"
+    );
+    db.hold_one_look(false);
+    db.close().unwrap();
+    let db = Db::open(&d, opts()).unwrap();
+    assert_eq!(
+        db.ord_rebuilt(),
+        0,
+        "the run's index was listed by no manifest and composed again"
+    );
+    assert_eq!(dump(&db), model);
+}
+
 /// A sync of the data file through the table's description that fails --
 /// the sync the segment work makes, a while after a file rode with no
 /// other sync to cover it, for the files that ride: ordered indexes and
