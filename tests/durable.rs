@@ -2711,6 +2711,44 @@ fn a_sync_and_a_flush_whose_write_of_a_runs_batch_fails_drop_it_and_go_on() {
     }
 }
 
+/// A step of the recovery that fails is kept (`Db::lost`): the run's file
+/// cannot be found to cut, its name moved from under the store, so the
+/// batch cannot be taken back out of the run. The commit answers the
+/// device's own error, kept, the batch is read by no handle, every call
+/// after it answers until a reopen, and the run's commits before it are
+/// read on.
+#[test]
+fn a_runs_batch_that_cannot_be_cut_back_is_kept() {
+    let d = dir("dur-runwrite-uncut");
+    let opts = Options::default();
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.append(b"k1", b"v1");
+    db.commit().unwrap();
+    let name = run_tmp_name(&db, &d);
+    let h = db.reader().unwrap();
+    let aside = d.join("aside");
+    std::fs::rename(d.join(&name), &aside).unwrap();
+    db.fail_next_run_write();
+    db.append(b"k2", b"v2");
+    let e = db.commit().expect_err("the failed write's commit");
+    assert!(
+        e.to_string().contains("injected") && e.to_string().contains(KEPT),
+        "the device's own error, kept: {e}"
+    );
+    assert!(read_vec(&h, b"k2").is_empty(), "read by no handle");
+    reads(&h, "k1", "v1", "reads go on");
+    kept(db.commit(), "a commit after");
+    kept(db.sync(), "a sync after");
+    drop(h);
+    db.crash();
+    std::fs::rename(&aside, d.join(&name)).unwrap();
+    let db = Db::open(&d, opts).unwrap();
+    reads(&db, "k1", "v1", "reopened");
+    assert!(read_vec(&db, b"k2").is_empty(), "reopened, the batch");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The run's first write, its file's head with the first batch, fails:
 /// the batch is dropped and the run with it, which held no commit, and
 /// the store goes on, the same key committed by the next commit.
