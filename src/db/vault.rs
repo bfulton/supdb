@@ -1241,8 +1241,9 @@ const NAME_FITS: usize = 200;
 /// the kind, the id and the covered sequence, which the open reads off a
 /// listing -- and a hash of the whole in place of the rest. The whole name
 /// is the manifest's, which is where a fence lives for every kind of
-/// store; a store under a cipher or in one file gives the directory no
-/// name of the engine's at all.
+/// store; a store under a cipher gives the directory no name of the
+/// engine's at all, and one kept in one file only those of the files its
+/// table does not hold, a run of ordered ingest's segment among them.
 pub(crate) fn fitted(name: &str) -> std::borrow::Cow<'_, str> {
     if name.len() <= NAME_FITS {
         return std::borrow::Cow::Borrowed(name);
@@ -1313,10 +1314,39 @@ fn fit_slow(path: &Path) -> std::borrow::Cow<'_, Path> {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return std::borrow::Cow::Borrowed(path);
     };
-    if name.len() <= NAME_FITS || !matches!(behind(path), Behind::Plain) {
+    if name.len() <= NAME_FITS || !in_directory(path) {
         return std::borrow::Cow::Borrowed(path);
     }
     std::borrow::Cow::Owned(path.with_file_name(fitted_slow(name)))
+}
+
+/// Whether the file at `path` is one a directory holds under the name the
+/// engine gives it: a file of a store of files, and of a store kept in
+/// one file a file its table does not hold, which is the directory's own
+/// (`onefile::takes`). A store under a cipher gives the directory no name
+/// of the engine's.
+fn in_directory(path: &Path) -> bool {
+    match behind(path) {
+        Behind::Plain => true,
+        Behind::One(o, name) => !o.holds(&name),
+        Behind::Vault(..) => false,
+    }
+}
+
+/// `to`, the new name a rename or a link gives the file at `from`, as the
+/// directory holds it: a file keeps its home, so the new name of one a
+/// store's table holds is the table's, whole, and the new name of a file
+/// of the directory's is the directory's (`fit`).
+fn fit_to<'a>(from: &Path, to: &'a Path) -> std::borrow::Cow<'a, Path> {
+    if to.as_os_str().len() <= NAME_FITS {
+        return std::borrow::Cow::Borrowed(to);
+    }
+    if let (Behind::One(o, name), Behind::One(w, _)) = (behind(from), behind(to)) {
+        if Arc::ptr_eq(&o, &w) && o.holds(&name) {
+            return std::borrow::Cow::Borrowed(to);
+        }
+    }
+    fit_slow(to)
 }
 
 /// How the store in a directory is kept, for the one caller that writes
@@ -4484,7 +4514,7 @@ pub(crate) fn read(path: impl AsRef<Path>) -> Result<Vec<u8>> {
 /// copy as it lies, so a path under one is refused.
 pub(crate) fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<u64> {
     let (from, to) = (from.as_ref(), to.as_ref());
-    let (fitted_from, fitted_to) = (fit(from), fit(to));
+    let (fitted_from, fitted_to) = (fit(from), fit_to(from, to));
     let (from, to): (&Path, &Path) = (&fitted_from, &fitted_to);
     match (behind(from), behind(to)) {
         (Behind::Plain, Behind::Plain) => std::fs::copy(from, to),
@@ -4617,7 +4647,7 @@ fn unguard(path: &Path) -> Result<()> {
 /// `std::fs::rename`.
 pub(crate) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
     let (from, to) = (from.as_ref(), to.as_ref());
-    let (fitted_from, fitted_to) = (fit(from), fit(to));
+    let (fitted_from, fitted_to) = (fit(from), fit_to(from, to));
     let (from, to): (&Path, &Path) = (&fitted_from, &fitted_to);
     if GUARDED.load(Ordering::Relaxed) != 0 {
         unguard(from)?;
@@ -4684,7 +4714,7 @@ pub(crate) fn open_mapped(path: impl AsRef<Path>) -> Result<(File, Mapped)> {
 /// `std::fs::hard_link`.
 pub(crate) fn hard_link(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
     let (from, to) = (from.as_ref(), to.as_ref());
-    let (fitted_from, fitted_to) = (fit(from), fit(to));
+    let (fitted_from, fitted_to) = (fit(from), fit_to(from, to));
     let (from, to): (&Path, &Path) = (&fitted_from, &fitted_to);
     match (behind(from), behind(to)) {
         (Behind::Plain, Behind::Plain) => std::fs::hard_link(from, to),

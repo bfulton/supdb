@@ -2227,3 +2227,57 @@ fn an_ordered_load_of_keys_tied_past_a_word_is_promoted_by_link() {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A store kept in one file holds a run of ordered ingest's segment in
+/// its directory, not in its data file's table, and under the name the
+/// engine gives it: one past what a directory takes stands there under
+/// its short form, as a store of files' does, and the slot's name finds
+/// it at the open. Whole, the name went to the directory as it was and
+/// the run's landing failed with "File name too long", which the fuzz's
+/// range in one file found. Keys that agree for three hundred bytes,
+/// appended in order so that they go to runs, then read through a
+/// reopen.
+#[test]
+fn a_run_of_tied_keys_in_a_store_kept_in_one_file_lands_under_a_short_name() {
+    let d = scratch("one-file-run");
+    let opts = || Options {
+        seal_bytes: 64 << 10,
+        partition_bytes: Some(64 << 10),
+        l0_trigger: 2,
+        one_file: true,
+        ..common::options()
+    };
+    let prefix = b"tenant-00000042/".repeat(19)[..300].to_vec();
+    let mut db = Db::create(&d, opts()).unwrap();
+    assert!(
+        db.one_counts().is_some(),
+        "premise: a store kept in one file"
+    );
+    let mut model = Model::new();
+    for round in 0..6u32 {
+        for i in 0..400u32 {
+            let k = [
+                prefix.as_slice(),
+                format!("{:08}", round * 400 + i).as_bytes(),
+            ]
+            .concat();
+            db.append(&k, b"v");
+            model.insert(k, b"v".to_vec());
+            if i % 50 == 49 {
+                db.commit().unwrap();
+            }
+        }
+        db.flush().unwrap();
+        db.settle().unwrap();
+    }
+    assert!(
+        !short_names(&d).is_empty(),
+        "premise: a partition the directory holds, under a short name"
+    );
+    hold_store("runs landed", &db, &model);
+    db.close().unwrap();
+    let db = Db::open(&d, opts()).unwrap();
+    hold_store("opened", &db, &model);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
