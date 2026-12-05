@@ -12109,9 +12109,10 @@ impl SegmentWriter {
     /// the first key; a marker on a writer without it is an error.
     pub fn set_marks(&mut self, on: bool) {
         self.marks = on;
-        // A marked file is a run's log, and a write it fails is held for
-        // the next sync (`AlignedWriter::defers`).
-        self.out.defers = on;
+        // A marked file is a run's log, and a write it fails is the
+        // failure of the commit that made it, under every policy
+        // (`Db::unwrite_run_batch`): nothing is held for a later sync.
+        self.out.defers = false;
         // A marking writer hashes every record for its markers and folds
         // the row's pieces out of the same pass, so the helper only syncs;
         // where the row is left to the close, the helper hashes as before.

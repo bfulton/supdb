@@ -1630,9 +1630,8 @@ fn drop_batch(
             let mut ok = [false; 2];
             for (i, d) in [&mut *z, &mut *r].into_iter().enumerate() {
                 // A batch staged for an open run of ordered ingest goes to
-                // the run's file, whose write is failed where the commit
-                // syncs it: between the syncs of another policy the writer
-                // holds a failed write and the commit answers `Ok`.
+                // the run's file, whose write is failed with the log's: the
+                // commit it is made in answers it under every policy.
                 let run = always && d.run_attends().is_some();
                 if run {
                     d.fail_next_run_write();
@@ -1646,7 +1645,7 @@ fn drop_batch(
                 if run_took {
                     if res.is_ok() {
                         return Err(
-                            "a run's write failed under a commit that syncs and answered Ok".into(),
+                            "a run's write failed under its commit, which answered Ok".into()
                         );
                     }
                     rolled[4] += 1;
@@ -1702,10 +1701,10 @@ fn drop_batch(
         3 => {
             // A run of ordered ingest made on purpose: what is staged
             // committed, a key above every key committed into a run, and
-            // the write of the next batch of the run failed. Under
-            // `Always` alone, where the commit syncs and so answers the
-            // write (`drop_batch`'s caller); the batch is dropped and the
-            // store goes on (`Db::unwrite_run_batch`).
+            // the write of the next batch of the run failed, under
+            // every policy: the commit the write is made in answers it,
+            // the batch is dropped and the store goes on
+            // (`Db::unwrite_run_batch`).
             commit_both(z, r, model, staged)?;
             // A run opens over a live table that holds nothing.
             z.seal().map_err(|e| format!("seal z before a run: {e}"))?;
@@ -3183,7 +3182,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                 &mut model,
                 &mut staged,
                 &mut st.rolled,
-                matches!(cfg.sync, SyncPolicy::Always),
+                true,
             )?;
             // Nothing of the dropped batch is read, through the writers
             // or through a handle at its latest.
@@ -3826,8 +3825,7 @@ fn run_range() {
         // Asked to drop batches, a range that never dropped one out of a
         // table, or never came one of the ways, tested nothing of it. No
         // log write is failed under a cipher.
-        // Nor a run's write: every range of the gate's length holds a
-        // seed that syncs every commit.
+        // Nor a run's write, in a range of the gate's length.
         let ways = if under_cipher() {
             rolled[0] > 0 && rolled[2] > 0
         } else {

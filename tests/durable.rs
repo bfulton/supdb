@@ -2386,6 +2386,22 @@ fn a_failed_sync_of_the_log_directory_at_a_rotation_is_made_by_a_guard() {
 
 /// The run's arms (`bench/src/engines.rs`): each keeps an older shape of
 /// the run alive, and each reaches the writes these tests fail.
+/// `run_arms` under each policy: one that syncs every commit, one that
+/// syncs none of a test's, and the held log.
+fn run_policy_arms() -> Vec<(String, Options)> {
+    let mut out = Vec::new();
+    for (tag, o) in run_arms() {
+        for (p, sync) in [
+            ("always", SyncPolicy::Always),
+            ("everyn", SyncPolicy::EveryN(1000)),
+            ("explicit", SyncPolicy::Explicit),
+        ] {
+            out.push((format!("{tag}-{p}"), Options { sync, ..o.clone() }));
+        }
+    }
+    out
+}
+
 fn run_arms() -> Vec<(&'static str, Options)> {
     let d = Options::default;
     vec![("default", d())]
@@ -2529,7 +2545,9 @@ fn a_run_write_that_failed(tag: &str, opts: Options, partial: bool) {
     let d = dir(&format!("dur-runwrite-{tag}"));
     let crash = dir(&format!("dur-runwrite-{tag}-crash"));
     let later = dir(&format!("dur-runwrite-{tag}-later"));
-    assert!(matches!(opts.sync, SyncPolicy::Always), "the premise");
+    // Under a policy that does not sync the commit, nothing before the
+    // failure is durable yet, and a power cut behind it may take it.
+    let always = matches!(opts.sync, SyncPolicy::Always);
     let mut db = Db::create(&d, opts.clone()).unwrap();
     db.append(b"k1", b"v1");
     db.commit().unwrap();
@@ -2571,6 +2589,8 @@ fn a_run_write_that_failed(tag: &str, opts: Options, partial: bool) {
         reads(r, "k1", "v1", &format!("{tag}: {who} reads on"));
     }
     copy_live(&db, &d, &crash);
+    rw_power_cut(&db, &d, &real_d, &cut, &name, ino, synced);
+    db.hold_seal_durable(false);
     db.commit()
         .unwrap_or_else(|e| panic!("{tag}: a commit of nothing after: {e}"));
     db.sync()
@@ -2583,8 +2603,6 @@ fn a_run_write_that_failed(tag: &str, opts: Options, partial: bool) {
         assert!(read_vec(r, b"k2").is_empty(), "{tag}: {who}, nor after it");
     }
     copy_live(&db, &d, &later);
-    rw_power_cut(&db, &d, &real_d, &cut, &name, ino, synced);
-    db.hold_seal_durable(false);
     db.flush()
         .unwrap_or_else(|e| panic!("{tag}: a flush after: {e}"));
     drop(h);
@@ -2593,17 +2611,19 @@ fn a_run_write_that_failed(tag: &str, opts: Options, partial: bool) {
     for (at, what, k3) in [
         (&crash, "a kill behind the failed commit", false),
         (&later, "a kill behind the next commit", true),
-        (&cut, "a power cut behind the next commit", true),
+        (&cut, "a power cut behind the failed commit", false),
         (&d, "the closed store", true),
     ] {
         let mut db =
             Db::open(at, opts.clone()).unwrap_or_else(|e| panic!("{tag}: {what} opens: {e}"));
-        reads(
-            &db,
-            "k1",
-            "v1",
-            &format!("{tag}, {what}: before the failure"),
-        );
+        if always || !std::ptr::eq(at, &cut) {
+            reads(
+                &db,
+                "k1",
+                "v1",
+                &format!("{tag}, {what}: before the failure"),
+            );
+        }
         assert!(
             read_vec(&db, b"k2").is_empty(),
             "{tag}, {what}: a batch whose commit failed"
@@ -2626,7 +2646,7 @@ fn a_run_write_that_failed(tag: &str, opts: Options, partial: bool) {
 
 #[test]
 fn a_run_write_that_failed_drops_its_batch_and_the_store_goes_on() {
-    for (tag, o) in run_arms() {
+    for (tag, o) in run_policy_arms() {
         a_run_write_that_failed(&format!("whole-{tag}"), o, false);
     }
 }
@@ -2636,58 +2656,57 @@ fn a_run_write_that_failed_drops_its_batch_and_the_store_goes_on() {
 /// open.
 #[test]
 fn a_run_write_that_failed_part_way_leaves_nothing_of_its_batch() {
-    for (tag, o) in run_arms() {
+    for (tag, o) in run_policy_arms() {
         a_run_write_that_failed(&format!("partial-{tag}"), o, true);
     }
 }
 
-/// Between two syncs of a policy that does not sync every commit, a write
-/// of the run's file the device refuses is held by the writer and its
-/// commit answers `Ok`, as an unsynced commit may. The commit that syncs
-/// meets the failure with that earlier commit's bytes still off the file,
-/// behind its own: they cannot be written apart from the batch, so this
-/// is the one write of a run's file that is kept (`Db::lost`,
-/// `Db::unwrite_run_batch`) -- the batch read by no handle, every call
-/// after it answered the failure, and the store reopened holding the
-/// commits the file took and nothing of the batch.
+/// A `sync` and a `flush` that find a batch staged for a run commit it as
+/// a commit does, and a write of the run's file the device refuses then
+/// is theirs to answer the same way: the batch dropped, the device's
+/// error once, and the store going on, under every policy.
 #[test]
-fn a_run_write_held_from_a_commit_before_is_kept_at_the_commit_that_syncs() {
-    let d = dir("dur-runwrite-held");
-    let opts = Options {
-        sync: SyncPolicy::EveryN(3),
-        ..Options::default()
-    };
-    let mut db = Db::create(&d, opts.clone()).unwrap();
-    db.append(b"k1", b"v1");
-    db.commit().unwrap();
-    assert!(open_run(&d), "the premise, a run");
-    let h = db.reader().unwrap();
-    db.fail_next_run_write();
-    db.append(b"k2", b"v2");
-    db.commit()
-        .expect("a commit that does not sync holds the write that failed");
-    assert_eq!(db.run_attends(), Some(true), "the premise, a write held");
-    db.append(b"k3", b"v3");
-    injected(db.commit(), "the commit that syncs");
-    assert!(
-        read_vec(&h, b"k3").is_empty(),
-        "a batch whose commit failed is read by no handle"
-    );
-    kept(db.commit(), "a commit after");
-    kept(db.sync(), "a sync after");
-    reads(&h, "k1", "v1", "reads go on");
-    drop(h);
-    db.crash();
-    let mut db = Db::open(&d, opts).unwrap();
-    reads(&db, "k1", "v1", "reopened: the commit the file took");
-    assert!(
-        read_vec(&db, b"k3").is_empty(),
-        "reopened: a batch whose commit failed"
-    );
-    db.append(b"k4", b"v4");
-    db.commit().expect("a reopened store commits again");
-    drop(db);
-    let _ = std::fs::remove_dir_all(&d);
+fn a_sync_and_a_flush_whose_write_of_a_runs_batch_fails_drop_it_and_go_on() {
+    for (tag, opts) in run_policy_arms() {
+        for flush in [false, true] {
+            let call = if flush { "flush" } else { "sync" };
+            let d = dir(&format!("dur-runwrite-staged-{tag}-{call}"));
+            let mut db = Db::create(&d, opts.clone()).unwrap();
+            db.append(b"k1", b"v1");
+            db.commit().unwrap();
+            assert!(open_run(&d), "{tag}, {call}: the premise, a run");
+            let h = db.reader().unwrap();
+            db.fail_next_run_write();
+            db.append(b"k2", b"v2");
+            let r = if flush { db.flush() } else { db.sync() };
+            injected(r, &format!("{tag}: the {call} over the staged batch"));
+            for (r, who) in [(&*db, "the writer"), (&h, "a handle")] {
+                assert!(
+                    read_vec(r, b"k2").is_empty(),
+                    "{tag}, {call}: the staged batch is read by {who}"
+                );
+                reads(r, "k1", "v1", &format!("{tag}, {call}: {who} reads on"));
+            }
+            let again = if flush { db.flush() } else { db.sync() };
+            again.unwrap_or_else(|e| panic!("{tag}: the {call} after it: {e}"));
+            db.append(b"k3", b"v3");
+            db.commit()
+                .unwrap_or_else(|e| panic!("{tag}, {call}: the next batch in order: {e}"));
+            db.sync()
+                .unwrap_or_else(|e| panic!("{tag}, {call}: a sync after: {e}"));
+            drop(h);
+            db.crash();
+            let db = Db::open(&d, opts.clone()).unwrap();
+            reads(&db, "k1", "v1", &format!("{tag}, {call}: reopened"));
+            reads(&db, "k3", "v3", &format!("{tag}, {call}: reopened"));
+            assert!(
+                read_vec(&db, b"k2").is_empty(),
+                "{tag}, {call}: reopened, the dropped batch"
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
 }
 
 /// The run's first write, its file's head with the first batch, fails:
@@ -2731,6 +2750,7 @@ fn a_runs_first_write_that_failed_drops_the_run() {
 /// store reopened holds the run's commit before it and nothing of the
 /// batch, whose pieces on the file end in no marker.
 fn a_failed_run_piece_write(tag: &str, opts: Options) {
+    let always = matches!(opts.sync, SyncPolicy::Always);
     let d = dir(&format!("dur-runpiece-{tag}"));
     let crash = dir(&format!("dur-runpiece-{tag}-crash"));
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -2777,23 +2797,31 @@ fn a_failed_run_piece_write(tag: &str, opts: Options) {
         (&d, "the closed store", true),
     ] {
         let db = Db::open(at, opts.clone()).unwrap_or_else(|e| panic!("{tag}: {what} opens: {e}"));
-        reads(
-            &db,
-            "a0000000",
-            "v",
-            &format!("{tag}, {what}: before the failure"),
-        );
+        // What a power cut keeps of commits no sync covered is the
+        // device's to say: under a policy that syncs none of these, only
+        // the dropped batch's absence is held there.
+        let held = always || !std::ptr::eq(at, &cut);
+        if held {
+            reads(
+                &db,
+                "a0000000",
+                "v",
+                &format!("{tag}, {what}: before the failure"),
+            );
+        }
         for k in [&b"a0000001"[..], b"a0029999"] {
             assert!(
                 read_vec(&db, k).is_empty(),
                 "{tag}, {what}: a batch whose commit failed"
             );
         }
-        assert_eq!(
-            !read_vec(&db, b"b0000001").is_empty(),
-            after,
-            "{tag}, {what}: the batch after the failure"
-        );
+        if held {
+            assert_eq!(
+                !read_vec(&db, b"b0000001").is_empty(),
+                after,
+                "{tag}, {what}: the batch after the failure"
+            );
+        }
         drop(db);
     }
     let _ = std::fs::remove_dir_all(&d);
@@ -2853,8 +2881,8 @@ fn a_short_run_write_is_written_whole_at_the_offset_it_reached() {
 
 #[test]
 fn a_failed_run_piece_write_drops_its_batch_and_the_store_goes_on() {
-    for (tag, o) in run_arms() {
-        a_failed_run_piece_write(tag, o);
+    for (tag, o) in run_policy_arms() {
+        a_failed_run_piece_write(&tag, o);
     }
 }
 
@@ -3037,6 +3065,49 @@ fn a_run_write_that_failed_under_a_cipher_drops_its_batch_unlogged() {
     let _ = std::fs::remove_dir_all(&crash);
 }
 
+/// The same under a cipher where the policy syncs no commit of the test's:
+/// the refused write fails the commit it was made in, which had logged
+/// nothing of the batch, and the store goes on.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_buffered_run_write_that_failed_under_a_cipher_drops_its_batch() {
+    let d = dir("dur-runwrite-cipher-buffered");
+    let opts = Options {
+        sync: SyncPolicy::EveryN(u32::MAX),
+        ..under_cipher()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.append(b"k1", b"v1");
+    db.commit().unwrap();
+    assert_eq!(db.direct_runs(), (1, 1), "the premise, a logged run");
+    let h = db.reader().unwrap();
+    db.fail_next_run_write();
+    db.append(b"k2", b"v2");
+    injected(
+        db.commit(),
+        "the failed write's commit, which does not sync",
+    );
+    assert!(read_vec(&h, b"k2").is_empty(), "read by no handle");
+    assert_eq!(db.direct_runs(), (1, 1), "the batch was never logged");
+    db.append(b"k3", b"v3");
+    db.commit()
+        .unwrap_or_else(|e| panic!("the next batch in order: {e}"));
+    db.sync().unwrap_or_else(|e| panic!("a sync after: {e}"));
+    reads(&h, "k1", "v1", "reads go on");
+    reads(&h, "k3", "v3", "the batch after");
+    drop(h);
+    drop(db);
+    let db = Db::open(&d, opts).unwrap();
+    reads(&db, "k1", "v1", "reopened");
+    reads(&db, "k3", "v3", "reopened");
+    assert!(
+        read_vec(&db, b"k2").is_empty(),
+        "reopened, the dropped batch"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Under a cipher a failed fdatasync of the run's memory file is kept as
 /// in the clear: nothing is retried.
 #[cfg(target_os = "linux")]
@@ -3134,47 +3205,60 @@ fn a_marked_segments_failed_sync_is_every_later_syncs_answer() {
 }
 
 fn a_marked_segments_failed_sync_body() {
-    let d = dir("dur-writer-sync-kept");
-    let opts = SegmentOptions {
-        write_piece: 4096,
-        ..Default::default()
-    };
-    let mut w = SegmentWriter::create(&d.join("run.sup"), &opts).unwrap();
-    w.set_inline_max(256);
-    w.set_marks(true);
-    for k in 0..100u32 {
-        w.begin(&hkey(k)).unwrap();
-        w.value(&hval(k));
-        w.end_with(false).unwrap();
+    // Once to the finish, and once to a batch after the failure: the
+    // writer is one a store has kept (`Db::lost`) by then and writes
+    // nothing more through, so neither goes on past its answer.
+    for batch_after in [false, true] {
+        let d = dir("dur-writer-sync-kept");
+        let opts = SegmentOptions {
+            write_piece: 4096,
+            ..Default::default()
+        };
+        let mut w = SegmentWriter::create(&d.join("run.sup"), &opts).unwrap();
+        w.set_inline_max(256);
+        w.set_marks(true);
+        for k in 0..100u32 {
+            w.begin(&hkey(k)).unwrap();
+            w.value(&hval(k));
+            w.end_with(false).unwrap();
+        }
+        w.mark().unwrap();
+        w.fail_next_sync();
+        let first = w.sync().expect_err("the failed fdatasync");
+        assert!(first.to_string().contains("injected"), "{first}");
+        // A sync with nothing new to write: nothing is owed, and a retried
+        // fdatasync would answer Ok over the pages the failed one left.
+        let again = w
+            .sync()
+            .expect_err("a sync with nothing new after the failed fdatasync");
+        assert!(again.to_string().contains("injected"), "{again}");
+        if batch_after {
+            // The first of a batch's pieces to reach the file is refused,
+            // since no write after the failed fdatasync is trusted, and
+            // nothing is held for a later sync.
+            let mut refused = None;
+            for k in 100..200u32 {
+                let r = w.begin(&hkey(k)).and_then(|()| {
+                    w.value(&hval(k));
+                    w.end_with(false)
+                });
+                if let Err(e) = r {
+                    refused = Some(e);
+                    break;
+                }
+            }
+            let refused = refused
+                .or_else(|| w.mark().err())
+                .expect("a write after the failed fdatasync is refused");
+            assert!(
+                refused.to_string().contains("fdatasync"),
+                "the write answers the sync that failed: {refused}"
+            );
+        } else {
+            assert!(w.finish(1).is_err(), "the finish, whose fsync is the retry");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
-    w.mark().unwrap();
-    w.fail_next_sync();
-    let first = w.sync().expect_err("the failed fdatasync");
-    assert!(first.to_string().contains("injected"), "{first}");
-    // A sync with nothing new to write: nothing is owed, and a retried
-    // fdatasync would answer Ok over the pages the failed one left.
-    let again = w
-        .sync()
-        .expect_err("a sync with nothing new after the failed fdatasync");
-    assert!(again.to_string().contains("injected"), "{again}");
-    // A batch after it: its pieces are refused by the file, the writer
-    // holds them, and the sync's failure stays the answer -- not the
-    // writes' that came after it.
-    for k in 100..200u32 {
-        w.begin(&hkey(k)).unwrap();
-        w.value(&hval(k));
-        w.end_with(false).unwrap();
-    }
-    w.mark().unwrap();
-    for i in 0..3 {
-        let e = w.sync().expect_err("a sync after the failed fdatasync");
-        assert!(
-            e.to_string().contains("injected"),
-            "sync {i} after the failed fdatasync answers it: {e}"
-        );
-    }
-    assert!(w.finish(1).is_err(), "the finish, whose fsync is the retry");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A writer that is not a run's -- a seal's, a merge's, a caller's with
@@ -3275,84 +3359,6 @@ fn a_due_commit_is_not_acknowledged_over_a_failed_helper_sync() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A piece the device refuses at a commit the buffered policy does not
-/// sync: the commit answers `Ok`, having promised nothing, and the failure
-/// is held for the call that syncs. A `sync` answers it, and the run owes
-/// the batch until a sync covers it: the `sync` after writes it and
-/// answers `Ok`, and a power cut after that reads every key back. With
-/// `twice`, the device refuses the write the first `sync` would have made
-/// as well, and the run, holding every byte since the first failure for
-/// the next sync, tries no write in between.
-fn a_buffered_run_piece_write_that_failed(tag: &str, opts: Options, twice: bool) {
-    let d = dir(&format!("dur-runpiece-buf-{tag}"));
-    let crash = dir(&format!("dur-runpiece-buf-{tag}-crash"));
-    let opts = Options {
-        sync: SyncPolicy::EveryN(u32::MAX),
-        ..opts
-    };
-    let mut db = Db::create(&d, opts.clone()).unwrap();
-    db.append(b"a0000000", b"v");
-    db.commit().unwrap();
-    db.sync().unwrap();
-    if twice {
-        db.fail_next_run_writes_twice();
-    } else {
-        db.fail_next_run_write();
-    }
-    let val = vec![b'x'; 100];
-    for i in 1..30_000u32 {
-        db.append(format!("a{i:07}").as_bytes(), &val);
-    }
-    db.commit()
-        .unwrap_or_else(|e| panic!("{tag}: a commit the policy does not sync: {e}"));
-    for i in 0..30_000u32 {
-        db.append(format!("b{i:07}").as_bytes(), &val);
-    }
-    db.commit()
-        .unwrap_or_else(|e| panic!("{tag}: the commit after, not synced either: {e}"));
-    injected(
-        db.sync(),
-        &format!("{tag}: the sync answers the held failure"),
-    );
-    if twice {
-        injected(db.sync(), &format!("{tag}: the sync that met it again"));
-    }
-    db.sync()
-        .unwrap_or_else(|e| panic!("{tag}: the sync that writes the batch: {e}"));
-    assert_eq!(db.levels(), (0, 0), "{tag}: the run is open");
-    assert_eq!(
-        db.run_attends(),
-        Some(false),
-        "{tag}: the run's writer still attends after the sync paid it"
-    );
-    let ino = run_ino(&db, &d);
-    let synced = db.run_synced_bytes().expect("a run open");
-    power_cut(&db, &d, &crash, ino, synced);
-    db.crash();
-    let db = Db::open(&crash, opts).unwrap_or_else(|e| panic!("{tag}: the cut opens: {e}"));
-    let x = String::from_utf8(val).unwrap();
-    for k in ["a0000001", "a0029999", "b0000000", "b0029999"] {
-        reads(&db, k, &x, &format!("{tag}: synced after the failure"));
-    }
-    drop(db);
-    let _ = std::fs::remove_dir_all(&d);
-    let _ = std::fs::remove_dir_all(&crash);
-}
-
-#[test]
-fn a_buffered_run_piece_write_that_failed_is_answered_and_written_by_a_sync() {
-    for (tag, o) in run_arms() {
-        a_buffered_run_piece_write_that_failed(tag, o, false);
-    }
-}
-
-#[test]
-fn a_run_write_the_device_refuses_again_is_tried_once_a_sync() {
-    for (tag, o) in run_arms() {
-        a_buffered_run_piece_write_that_failed(&format!("twice-{tag}"), o, true);
-    }
-}
-
 /// H1 under the shipped policy: under `Always` every commit of a run is
 /// its own sync, and the helper thread behind the writer fails its
 /// fdatasync of the pieces a large batch lands. The commits that met the
@@ -3422,444 +3428,6 @@ fn a_commit_under_always_is_not_acknowledged_over_a_failed_helper_sync() {
     kept(db.sync(), "a sync after");
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
-}
-
-/// Where the write that failed falls (`a_run_closed_over_a_failed_write`).
-#[derive(Clone, Copy, Debug)]
-enum Fails {
-    /// The run's first write, its file's head with the first batch.
-    Head,
-    /// A whole piece of a batch, written by the commit before its sync:
-    /// the writer holds every byte from there for the next sync.
-    Piece,
-}
-
-/// The run's file after a batch whose write failed at a commit the
-/// buffered policy does not sync, which answered `Ok` with the failure
-/// held for the call that syncs: a key below the run's greatest closes the
-/// run, and the close writes the batch into its segment with the rest.
-/// Once the segment has landed (`settle`), a power cut -- the log cut to
-/// what its fdatasyncs covered -- and a kill each read every key back, the
-/// batch whose write failed among them. Under a policy that syncs the
-/// commit, the write's failure is the commit's, which commits nothing and
-/// is kept (`a_run_write_that_failed`), and no run closes over it.
-fn a_run_closed_over_a_failed_write(tag: &str, opts: Options, fails: Fails) {
-    let d = dir(&format!("dur-runclose-{tag}"));
-    let crash = dir(&format!("dur-runclose-{tag}-crash"));
-    assert!(
-        !matches!(opts.sync, SyncPolicy::Always),
-        "{tag}: the premise, a commit the policy does not sync"
-    );
-    let mut db = Db::create(&d, opts.clone()).unwrap();
-    let val = vec![b'x'; 100];
-    let x = String::from_utf8(val.clone()).unwrap();
-    let mut first = 0u32;
-    if !matches!(fails, Fails::Head) {
-        db.append(b"a0000000", b"v");
-        db.commit().unwrap();
-        db.sync().unwrap();
-        first = 1;
-    }
-    db.fail_next_run_write();
-    // About 3.4 MB of records, past the 1 MiB write piece in every arm, so
-    // the failed write is the commit's own and not the close's.
-    let last = first + 29_999;
-    for i in first..=last {
-        db.append(format!("a{i:07}").as_bytes(), &val);
-    }
-    db.commit()
-        .unwrap_or_else(|e| panic!("{tag}: a commit the policy does not sync: {e}"));
-    assert!(db.run_synced_bytes().is_some(), "{tag}: the premise, a run");
-    // Below the run's greatest key: the run closes.
-    db.put(b"0000", b"below");
-    db.commit()
-        .unwrap_or_else(|e| panic!("{tag}: the commit that closed the run: {e}"));
-    db.sync()
-        .unwrap_or_else(|e| panic!("{tag}: the sync after: {e}"));
-    db.settle()
-        .unwrap_or_else(|e| panic!("{tag}: the run's segment lands: {e}"));
-    assert!(db.run_synced_bytes().is_none(), "{tag}: the run closed");
-    let (log, log_synced, _) = db.wal_durable();
-    copy_live(&db, &d, &crash);
-    if let Some(name) = log.file_name() {
-        if let Ok(f) = std::fs::OpenOptions::new()
-            .write(true)
-            .open(crash.join(name))
-        {
-            f.set_len(log_synced).unwrap();
-        }
-    }
-    db.crash();
-    // Under a cipher the store is held open in this process past the
-    // forget, so the kill is the power cut's case alone: its memory files
-    // go with it either way.
-    let cipher = matches!(opts.encryption, Encryption::Cipher(_));
-    let ends: &[(&std::path::PathBuf, &str)] = if cipher {
-        &[(&crash, "the power cut")]
-    } else {
-        &[(&crash, "the power cut"), (&d, "the kill")]
-    };
-    for &(at, what) in ends {
-        let db = Db::open(at, opts.clone()).unwrap_or_else(|e| panic!("{tag}: {what} opens: {e}"));
-        let w = format!("{tag}, {what}");
-        if first == 1 {
-            reads(&db, "a0000000", "v", &w);
-        }
-        reads(&db, &format!("a{first:07}"), &x, &w);
-        reads(&db, &format!("a{last:07}"), &x, &w);
-        reads(&db, "0000", "below", &w);
-        drop(db);
-    }
-    let _ = std::fs::remove_dir_all(&d);
-    let _ = std::fs::remove_dir_all(&crash);
-}
-
-#[test]
-fn a_run_closed_over_a_failed_write_writes_the_batch_into_its_segment() {
-    let mut arms = run_arms();
-    if cfg!(target_os = "linux") {
-        arms.push(("cipher", under_cipher()));
-    }
-    for (tag, o) in arms {
-        for f in [Fails::Head, Fails::Piece] {
-            let opts = Options {
-                sync: SyncPolicy::EveryN(u32::MAX),
-                ..o.clone()
-            };
-            a_run_closed_over_a_failed_write(&format!("buf-{f:?}-{tag}"), opts, f);
-        }
-    }
-}
-
-/// A run's batch written again by a call with nothing new pays the
-/// policy's count: the commits after it count from it, as from any sync.
-/// The batch is one a commit the policy did not sync answered `Ok` for,
-/// its write's failure held and answered by the `sync` after it.
-#[test]
-fn a_run_written_again_restarts_the_policys_count() {
-    let d = dir("dur-run-again-count");
-    let opts = Options {
-        sync: SyncPolicy::EveryN(2),
-        ..base()
-    };
-    let mut db = Db::create(&d, opts).unwrap();
-    db.append(b"a0000000", b"v");
-    db.commit().unwrap();
-    db.sync().unwrap();
-    db.fail_next_run_write();
-    let val = vec![b'x'; 100];
-    for i in 1..30_000u32 {
-        db.append(format!("a{i:07}").as_bytes(), &val);
-    }
-    db.commit()
-        .expect("a commit the policy does not sync holds its write's failure");
-    injected(db.sync(), "the sync answers the held failure");
-    db.commit().expect("a commit of nothing writes the batch");
-    let synced = db.run_synced_bytes();
-    db.append(b"b0000000", b"v");
-    db.commit().unwrap();
-    assert_eq!(
-        db.run_synced_bytes(),
-        synced,
-        "the first commit after the batch was written again is not the policy's sync"
-    );
-    db.append(b"b0000001", b"v");
-    db.commit().unwrap();
-    assert_ne!(db.run_synced_bytes(), synced, "the second is");
-    drop(db);
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-/// Under the buffered policy the run's first write, its file's head with
-/// the first batch's records, fails at a commit the policy does not sync:
-/// the failure is held, and the stream's next range -- the same commit's
-/// marker -- tries the head again before it is held behind it, so the
-/// file holds the head and the records before any sync, where a writer
-/// that tried nothing would buffer the run until its sync; the sync after
-/// still answers the failure it held, and the sync after that writes the
-/// rest.
-#[test]
-fn a_buffered_runs_failed_first_write_is_tried_again_before_its_sync() {
-    for (tag, o) in run_arms() {
-        let d = dir(&format!("dur-runhead-buf-{tag}"));
-        let crash = dir(&format!("dur-runhead-buf-{tag}-crash"));
-        let opts = Options {
-            sync: SyncPolicy::EveryN(u32::MAX),
-            ..o
-        };
-        let mut db = Db::create(&d, opts.clone()).unwrap();
-        db.fail_next_run_write();
-        db.append(b"k1", b"v1");
-        db.commit()
-            .unwrap_or_else(|e| panic!("{tag}: a commit the policy does not sync: {e}"));
-        let len = || {
-            std::fs::metadata(d.join(run_tmp_name(&db, &d)))
-                .unwrap()
-                .len()
-        };
-        assert!(len() > 0, "{tag}: the marker's stream tried the head again");
-        db.append(b"k2", b"v2");
-        db.commit()
-            .unwrap_or_else(|e| panic!("{tag}: the commit after, not synced either: {e}"));
-        injected(
-            db.sync(),
-            &format!("{tag}: the sync answers the held failure"),
-        );
-        db.sync()
-            .unwrap_or_else(|e| panic!("{tag}: the sync that writes the rest: {e}"));
-        let ino = run_ino(&db, &d);
-        let synced = db.run_synced_bytes().expect("a run open");
-        power_cut(&db, &d, &crash, ino, synced);
-        db.crash();
-        let db = Db::open(&crash, opts).unwrap_or_else(|e| panic!("{tag}: the cut opens: {e}"));
-        reads(&db, "k1", "v1", &format!("{tag}: the first batch"));
-        reads(&db, "k2", "v2", &format!("{tag}: the commit after"));
-        drop(db);
-        let _ = std::fs::remove_dir_all(&d);
-        let _ = std::fs::remove_dir_all(&crash);
-    }
-}
-
-/// A held failure answered is gone: the head refused twice, by the write
-/// and by the marker's try, is held and answered by a `sync` that writes
-/// nothing; the next commit's try of the head fails part way, and the
-/// sync after answers that failure in its own words, not the first's;
-/// the sync after it writes everything, and a power cut reads both
-/// batches back.
-#[test]
-fn a_run_write_failure_after_one_answered_is_answered_in_its_own_words() {
-    for (tag, o) in run_arms() {
-        let d = dir(&format!("dur-runhead-again-{tag}"));
-        let crash = dir(&format!("dur-runhead-again-{tag}-crash"));
-        let opts = Options {
-            sync: SyncPolicy::EveryN(u32::MAX),
-            ..o
-        };
-        let mut db = Db::create(&d, opts.clone()).unwrap();
-        db.fail_next_run_writes_twice();
-        db.append(b"k1", b"v1");
-        db.commit()
-            .unwrap_or_else(|e| panic!("{tag}: a commit the policy does not sync: {e}"));
-        let len = || {
-            std::fs::metadata(d.join(run_tmp_name(&db, &d)))
-                .unwrap()
-                .len()
-        };
-        assert_eq!(len(), 0, "{tag}: the premise, the head refused twice");
-        let first = db.sync().expect_err("the sync answers the held failure");
-        assert!(
-            first.to_string().contains("injected") && !first.to_string().contains("partial"),
-            "{tag}: the first failure's words: {first}"
-        );
-        db.fail_next_run_write_partial();
-        db.append(b"k2", b"v2");
-        db.commit()
-            .unwrap_or_else(|e| panic!("{tag}: the commit whose try fails part way: {e}"));
-        let second = db.sync().expect_err("the sync answers the second failure");
-        assert!(
-            second.to_string().contains("after a partial write"),
-            "{tag}: the second failure in its own words: {second}"
-        );
-        db.sync()
-            .unwrap_or_else(|e| panic!("{tag}: the sync that writes the rest: {e}"));
-        let ino = run_ino(&db, &d);
-        let synced = db.run_synced_bytes().expect("a run open");
-        power_cut(&db, &d, &crash, ino, synced);
-        db.crash();
-        let db = Db::open(&crash, opts).unwrap_or_else(|e| panic!("{tag}: the cut opens: {e}"));
-        reads(&db, "k1", "v1", &format!("{tag}: the first batch"));
-        reads(&db, "k2", "v2", &format!("{tag}: the commit after"));
-        drop(db);
-        let _ = std::fs::remove_dir_all(&d);
-        let _ = std::fs::remove_dir_all(&crash);
-    }
-}
-
-/// A marked writer's sync that meets a write failure of its own -- the
-/// records it writes ahead of their marker cross a piece and the piece's
-/// write fails -- and then writes and syncs every byte it holds answers
-/// `Ok`, which is true; the failure is paid by it, so the sync after a
-/// new batch writes that batch and answers `Ok` too, and the file holds
-/// both batches under the one marker.
-#[test]
-fn a_marked_segments_write_that_failed_inside_a_sync_is_paid_by_that_sync() {
-    let d = dir("dur-writer-insync");
-    let opts = SegmentOptions {
-        write_piece: 4096,
-        ..Default::default()
-    };
-    let path = d.join("run.sup");
-    let mut w = SegmentWriter::create(&path, &opts).unwrap();
-    w.set_inline_max(256);
-    w.set_marks(true);
-    for k in 0..100u32 {
-        w.begin(&hkey(k)).unwrap();
-        w.value(&hval(k));
-        w.end_with(false).unwrap();
-    }
-    w.fail_next_write();
-    w.sync()
-        .expect("a sync that wrote and synced every byte after the failure");
-    for k in 100..200u32 {
-        w.begin(&hkey(k)).unwrap();
-        w.value(&hval(k));
-        w.end_with(false).unwrap();
-    }
-    w.mark().unwrap();
-    w.sync()
-        .expect("the sync after: the failure was paid, and this batch is written");
-    let got = SegmentWriter::recover_direct(&path).unwrap();
-    assert_eq!(got.len(), 200, "both batches, under the marker");
-    assert_eq!(got[199].0, hkey(199));
-    drop(w);
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-/// The same at the edge: the records a sync writes ahead of their marker
-/// end exactly at a piece's boundary, so the failed write was of every
-/// byte the writer held and the sync's own write of them is the last;
-/// what the failure owed is exactly what the sync covered, and it is paid.
-#[test]
-fn a_write_that_failed_inside_a_sync_and_owed_exactly_what_it_synced_is_paid() {
-    let d = dir("dur-writer-insync-edge");
-    let opts = SegmentOptions {
-        write_piece: 4096,
-        ..Default::default()
-    };
-    let path = d.join("run.sup");
-    let mut found = false;
-    for l in 1..=600usize {
-        let _ = std::fs::remove_file(&path);
-        let mut w = SegmentWriter::create(&path, &opts).unwrap();
-        w.set_inline_max(1024);
-        w.set_marks(true);
-        for k in 0..28u32 {
-            w.begin(&hkey(k)).unwrap();
-            w.value(&hval(k));
-            w.end_with(false).unwrap();
-        }
-        w.begin(&hkey(28)).unwrap();
-        w.value(&vec![b'y'; l]);
-        w.end_with(false).unwrap();
-        w.fail_next_write();
-        let first = w.sync();
-        let len = std::fs::metadata(&path).unwrap().len();
-        if first.is_err() || !len.is_multiple_of(4096) {
-            continue;
-        }
-        found = true;
-        w.begin(&hkey(29)).unwrap();
-        w.value(&hval(29));
-        w.end_with(false).unwrap();
-        w.mark().unwrap();
-        w.sync()
-            .expect("the sync after: the failure was paid to the byte");
-        assert_eq!(SegmentWriter::recover_direct(&path).unwrap().len(), 30);
-        break;
-    }
-    assert!(found, "the premise: records that end at a piece's boundary");
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-/// The same where the log rotated by size behind the logged batch: the
-/// frames are in the file the rotation left loose and the live file holds
-/// none, and the commit of nothing that answers `Ok` has synced the loose
-/// file as a sync by policy would.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_cipher_runs_batch_written_again_is_synced_in_a_log_file_a_rotation_left_loose() {
-    let d = dir("dur-runlog-cipher-loose");
-    // The log's frames pass `seal_bytes` at the batch while the table's
-    // bytes stay under it: the log rotates and the run stays open.
-    let opts = Options {
-        sync: SyncPolicy::EveryN(u32::MAX),
-        seal_rotates_wal: false,
-        seal_bytes: 3_300_000,
-        seal_max_pct: 0,
-        ..under_cipher()
-    };
-    let mut db = Db::create(&d, opts).unwrap();
-    db.append(b"a0000000", b"v");
-    db.commit().unwrap();
-    db.sync().unwrap();
-    assert_eq!(db.direct_runs(), (1, 1), "the premise, a logged run");
-    db.fail_next_run_write();
-    let val = vec![b'x'; 100];
-    for i in 1..30_000u32 {
-        db.append(format!("a{i:07}").as_bytes(), &val);
-    }
-    db.commit()
-        .expect("a commit the policy does not sync holds the piece's failure");
-    assert_eq!(
-        db.seal_waits().wal_rotations,
-        1,
-        "the premise: the log rotated"
-    );
-    assert_eq!(db.levels(), (0, 0), "the premise: the run is open");
-    assert!(db.wal_unsynced(), "the premise: the loose file is unsynced");
-    injected(db.commit(), "the run's held failure, answered by the sync");
-    db.commit()
-        .expect("a commit of nothing writes the run's batch and syncs its log");
-    assert!(
-        !db.wal_unsynced(),
-        "the commit of nothing answered Ok over a log file left loose"
-    );
-    drop(db);
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-/// Under a cipher a run's batch whose piece write failed at a commit the
-/// buffered policy does not sync was logged by that commit, unsynced, as
-/// the policy leaves a commit's frames. The commit of nothing that writes
-/// the run's batch again and answers `Ok` has synced the log as well, the
-/// batch's one durable form under a cipher, so a crash after it -- which
-/// takes every memory file the store had -- reads the batch back.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_cipher_runs_batch_written_again_by_a_commit_of_nothing_is_synced_in_its_log() {
-    let d = dir("dur-runlog-cipher-again");
-    let opts = Options {
-        sync: SyncPolicy::EveryN(u32::MAX),
-        ..under_cipher()
-    };
-    let mut db = Db::create(&d, opts.clone()).unwrap();
-    db.append(b"a0000000", b"v");
-    db.commit().unwrap();
-    db.sync().unwrap();
-    assert_eq!(db.direct_runs(), (1, 1), "the premise, a logged run");
-    db.fail_next_run_write();
-    let val = vec![b'x'; 100];
-    for i in 1..30_000u32 {
-        db.append(format!("a{i:07}").as_bytes(), &val);
-    }
-    db.commit()
-        .expect("a commit the policy does not sync holds the piece's failure");
-    injected(db.commit(), "the run's held failure, answered by the sync");
-    db.commit()
-        .expect("a commit of nothing writes the run's batch and syncs its log");
-    let crash = dir("dur-runlog-cipher-again-crash");
-    let (log, synced, _) = db.wal_durable();
-    copy_live(&db, &d, &crash);
-    db.crash();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(crash.join(log.file_name().unwrap()))
-        .unwrap()
-        .set_len(synced)
-        .unwrap();
-    let db = Db::open(&crash, opts).unwrap_or_else(|e| panic!("the crash opens: {e}"));
-    let x = String::from_utf8(val).unwrap();
-    reads(&db, "a0000001", &x, "the batch written again");
-    reads(&db, "a0029999", &x, "the batch written again");
-    reads(
-        &db,
-        "a0000000",
-        "v",
-        "the batch before it, in the log it synced",
-    );
-    drop(db);
-    let _ = std::fs::remove_dir_all(&d);
-    let _ = std::fs::remove_dir_all(&crash);
 }
 
 // ---------------------------------------------------------------------
@@ -5927,40 +5495,6 @@ fn a_sync_whose_run_fdatasync_fails_answers_it_and_keeps_it() {
         kept(db.flush(), &format!("{tag}: a flush after"));
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
-    }
-}
-
-/// A `sync` over a run whose last commit's write failed answers the
-/// write's failure, and the batch is owed: the next `sync` writes it at
-/// the offset the file is good to and syncs it, and a power cut after that
-/// `Ok` reads every commit back.
-#[test]
-fn a_sync_whose_write_of_the_runs_tail_fails_is_written_by_the_next_sync() {
-    for (arm, base) in run_arms() {
-        let tag = format!("{arm}-buffered");
-        let d = dir(&format!("dur-srwritefail-{tag}"));
-        let crash = dir(&format!("dur-srwritefail-{tag}-crash"));
-        let opts = sr_opts(SyncPolicy::EveryN(u32::MAX), base);
-        let mut db = Db::create(&d, opts.clone()).unwrap();
-        // The last commit's write fails: a commit writes its batch to the
-        // run's file whatever the policy, so the failure is held for the
-        // sync, which answers it and writes nothing before it.
-        sr_commits(&mut db, 0, 200, 100);
-        db.fail_next_run_write();
-        sr_commits(&mut db, 200, 300, 100);
-        injected(db.sync(), &format!("{tag}: the sync over the failed write"));
-        db.sync()
-            .unwrap_or_else(|e| panic!("{tag}: the sync after writes the batch again: {e}"));
-        let synced = db.run_synced_bytes().expect("the run is open");
-        power_cut(&db, &d, &crash, run_ino(&db, &d), synced);
-        drop(db);
-        let opened = Db::open(&crash, opts).unwrap();
-        if let Some(m) = sr_missing(&opened, 300, &format!("{tag}: a power cut after")) {
-            panic!("{m}");
-        }
-        drop(opened);
-        let _ = std::fs::remove_dir_all(&d);
-        let _ = std::fs::remove_dir_all(&crash);
     }
 }
 
@@ -13985,180 +13519,6 @@ fn a_runs_due_commit_whose_log_sync_could_not_open_a_loose_file_commits_nothing(
     let _ = std::fs::remove_dir_all(&crash);
 }
 
-/// How a call with nothing new for the run writes a batch its file owes
-/// again (`Db::run_again`): a commit of nothing, or a `sync`.
-#[derive(Clone, Copy, Debug)]
-enum DlAgain {
-    Commit,
-    Sync,
-}
-
-/// A run opened beside a hashed table's frames no sync covered, whose
-/// first commit -- not due under `EveryN(5)`, a batch longer than a write
-/// piece -- the device refused and the commit answered `Ok`, owing the
-/// batch to the run's file; then a call with nothing new for the run,
-/// which writes the batch again and syncs it whatever the policy. That
-/// sync is the run's first and stands in for the policy's, so it syncs the
-/// log first, as a due commit does: a power cut after it keeps every
-/// commit before the run's, and with `fail_log` the log's sync fails, the
-/// call answers it and nothing of the run is on the device.
-fn a_run_written_again_beside_a_log_that_owes(
-    tag: &str,
-    arm: Options,
-    how: DlAgain,
-    fail_log: bool,
-) {
-    let d = dir(&format!("dur-duelog-again-{tag}"));
-    let crash = dir(&format!("dur-duelog-again-{tag}-crash"));
-    let opts = Options {
-        segment: SegmentOptions {
-            write_piece: 4096,
-            ..arm.segment.clone()
-        },
-        ..sr_opts(SyncPolicy::EveryN(5), arm)
-    };
-    let mut db = Db::create(&d, opts.clone()).unwrap();
-    db.trace_wal_syncs(true);
-    let big = vec![b'x'; opts.inline_bytes + 1];
-    let mut logged = Vec::new();
-    for c in 0..3u32 {
-        for k in 0..50u32 {
-            db.append(&dl_key(c, k), &big);
-            logged.push(dl_key(c, k));
-        }
-        db.commit().unwrap();
-    }
-    db.hold_seal_durable(true);
-    let next = 50u32;
-    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        db.seal().unwrap();
-        assert!(db.wal_unsynced(), "{tag}: the premise, the log owes a sync");
-        db.fail_next_run_write();
-        sr_commits_answer(&mut db, 0, next)
-            .unwrap_or_else(|e| panic!("{tag}: the premise, a refused piece is owed: {e}"));
-        assert_eq!(
-            db.run_synced_bytes(),
-            Some(0),
-            "{tag}: the premise, the run's first commit was not due"
-        );
-        assert!(db.wal_unsynced(), "{tag}: the premise, the log still owes");
-        let again = |db: &mut Db| match how {
-            DlAgain::Commit => db.commit(),
-            DlAgain::Sync => db.sync(),
-        };
-        if fail_log {
-            // The log's sync, the first thing the call does, fails: the
-            // call and the one after it answer the failure, and neither
-            // syncs the run's file.
-            db.fail_next_wal_sync();
-            for call in 0..2 {
-                match again(&mut db) {
-                    Ok(()) => panic!("{tag}: call {call} answered Ok over a failed log sync"),
-                    Err(e) => assert!(
-                        e.to_string().contains("the log's fdatasync failed"),
-                        "{tag}: call {call} answered another error: {e}"
-                    ),
-                }
-                assert_eq!(
-                    db.run_synced_bytes(),
-                    Some(0),
-                    "{tag}: call {call}, whose log sync failed, synced the run's file"
-                );
-            }
-        } else {
-            // The write's failure is held for the next sync of the run's
-            // file, which answers it and writes nothing; the call after
-            // that writes the batch again.
-            match again(&mut db) {
-                Ok(()) => panic!("{tag}: the premise, the next call answers the held write"),
-                Err(e) => assert!(
-                    e.to_string().contains("the run's write failed"),
-                    "{tag}: the premise, the held write's answer: {e}"
-                ),
-            }
-            assert_eq!(
-                db.run_synced_bytes(),
-                Some(0),
-                "{tag}: the premise, nothing synced"
-            );
-            again(&mut db)
-                .unwrap_or_else(|e| panic!("{tag}: the call with nothing new answers: {e}"));
-            assert_ne!(
-                db.run_synced_bytes(),
-                Some(0),
-                "{tag}: the premise, the call wrote the owed batch again and synced it"
-            );
-        }
-        dl_power_cut(&db, &d, &crash, &[]);
-    }));
-    db.hold_seal_durable(false);
-    if let Err(p) = caught {
-        std::panic::resume_unwind(p);
-    }
-    drop(db);
-    let opened = Db::open(&crash, opts).unwrap_or_else(|e| panic!("{tag}: the cut opens: {e}"));
-    let log_missing = logged
-        .iter()
-        .filter(|k| read_vec(&opened, k).is_empty())
-        .count();
-    let run_here = (0..next)
-        .filter(|&k| read_vec(&opened, &sr_key(k)) == vec![sr_val(k)])
-        .count();
-    if fail_log {
-        assert!(
-            run_here == 0 || log_missing == 0,
-            "{tag}: the call whose log sync failed left {run_here} of the run's {next} keys on \
-             the device and lost {log_missing} of the log's {} keys before them",
-            logged.len()
-        );
-    } else {
-        assert_eq!(
-            log_missing,
-            0,
-            "{tag}: the batch written again kept {run_here} of the run's {next} keys and lost \
-             {log_missing} of the {} keys committed to the log before the run",
-            logged.len()
-        );
-        assert_eq!(
-            run_here, next as usize,
-            "{tag}: the run's batch written again reads back"
-        );
-    }
-    drop(opened);
-    let _ = std::fs::remove_dir_all(&d);
-    let _ = std::fs::remove_dir_all(&crash);
-}
-
-#[test]
-fn a_runs_owed_batch_written_again_by_a_commit_of_nothing_syncs_the_log_first() {
-    for (tag, arm) in run_arms() {
-        a_run_written_again_beside_a_log_that_owes(
-            &format!("commit-{tag}"),
-            arm,
-            DlAgain::Commit,
-            false,
-        );
-    }
-}
-
-#[test]
-fn a_runs_owed_batch_written_again_by_a_sync_syncs_the_log_first() {
-    a_run_written_again_beside_a_log_that_owes("sync", base(), DlAgain::Sync, false);
-}
-
-/// The log's sync comes before the run's there too: where it fails, the
-/// call answers the failure and syncs nothing of the run, whether it is a
-/// commit of nothing or a `sync`.
-#[test]
-fn a_runs_owed_batch_written_again_whose_log_sync_fails_leaves_the_run_unsynced() {
-    for (tag, how) in [
-        ("fail-commit", DlAgain::Commit),
-        ("fail-sync", DlAgain::Sync),
-    ] {
-        a_run_written_again_beside_a_log_that_owes(tag, base(), how, true);
-    }
-}
-
 /// A run that closes before any commit of it is due, beside a hashed
 /// table's frames no sync covered and that table's seal held between its
 /// phases (`hold_seal_durable`), so no manifest names its segment: the
@@ -14321,68 +13681,6 @@ fn a_runs_commits_its_close_synced_before_a_due_one_outlive_older_log_frames() {
     drop(opened);
     let _ = std::fs::remove_dir_all(&d);
     let _ = std::fs::remove_dir_all(&crash);
-}
-
-/// The sync of a batch the run's file owes, where a `sync` since the run
-/// opened paid what the log owed then: it asks the log again and syncs
-/// nothing of it, as a due commit does.
-#[test]
-fn a_runs_owed_batch_written_again_over_a_log_a_sync_paid_syncs_no_log() {
-    let d = dir("dur-duelog-again-paid");
-    let opts = Options {
-        segment: SegmentOptions {
-            write_piece: 4096,
-            ..SegmentOptions::default()
-        },
-        ..sr_opts(SyncPolicy::EveryN(5), base())
-    };
-    let mut db = Db::create(&d, opts.clone()).unwrap();
-    db.trace_wal_syncs(true);
-    let big = vec![b'x'; opts.inline_bytes + 1];
-    for k in 0..50u32 {
-        db.append(&dl_key(0, k), &big);
-    }
-    db.commit().unwrap();
-    db.hold_seal_durable(true);
-    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        db.seal().unwrap();
-        assert!(db.wal_unsynced(), "the premise, the log owes a sync");
-        sr_commits(&mut db, 0, 50, 50);
-        db.sync().unwrap();
-        assert!(!db.wal_unsynced(), "the premise, the sync paid the log");
-        db.fail_next_run_write();
-        sr_commits_answer(&mut db, 50, 100)
-            .unwrap_or_else(|e| panic!("the premise, a refused piece is owed: {e}"));
-        let synced = db.run_synced_bytes();
-        let before = db.wal_syncs_traced().len();
-        match db.commit() {
-            Ok(()) => panic!("the premise, the next call answers the held write"),
-            Err(e) => assert!(
-                e.to_string().contains("the run's write failed"),
-                "the premise, the held write's answer: {e}"
-            ),
-        }
-        db.commit()
-            .unwrap_or_else(|e| panic!("the call with nothing new answers: {e}"));
-        assert_ne!(
-            db.run_synced_bytes(),
-            synced,
-            "the premise, the call wrote the owed batch again and synced it"
-        );
-        let traced = db.wal_syncs_traced();
-        assert_eq!(
-            traced.len(),
-            before,
-            "the batch written again synced the log, which owed nothing: {:?}",
-            &traced[before..]
-        );
-    }));
-    db.hold_seal_durable(false);
-    if let Err(p) = caught {
-        std::panic::resume_unwind(p);
-    }
-    drop(db);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Under a cipher a run's commits are frames of the log, and a run opened
@@ -14750,140 +14048,6 @@ fn a_runs_first_batch_on_the_file_whole_is_cut_before_its_name_goes() {
 #[test]
 fn a_runs_batch_on_the_file_whole_is_cut_back_behind_a_sync() {
     dw_whole_batch_cut("later", SyncPolicy::EveryN(3), 2);
-}
-
-/// A run opened beside a file a rotation left loose -- the live file holds
-/// no frame -- whose first commit, not due, the device refused a piece of:
-/// the batch is owed, and the call with nothing new that writes it again
-/// syncs the log first. Where that sync cannot open the loose file, the
-/// call answers it, and the next call syncs the loose file before it
-/// syncs anything of the run: the note stays until the log is synced, and
-/// a power cut after the batch is written again keeps every commit before
-/// it.
-#[test]
-fn a_runs_owed_batch_written_again_whose_log_sync_could_not_open_a_loose_file_syncs_it_at_the_next()
-{
-    let d = dir("dur-duelog-again-unopened");
-    let crash = dir("dur-duelog-again-unopened-crash");
-    let shape = |sync| Options {
-        sync,
-        seal_rotates_wal: false,
-        seal_bytes: 64 << 10,
-        segment: SegmentOptions {
-            write_piece: 4096,
-            ..SegmentOptions::default()
-        },
-        ..sr_opts(SyncPolicy::Always, base())
-    };
-    let val = "x".repeat(100);
-    let put_until_rotated = |db: &mut Db| {
-        let mut i = 0u32;
-        while db.seal_waits().wal_rotations == 0 {
-            put_commit(db, &format!("a{i:07}"), &val).unwrap();
-            i += 1;
-            assert!(i < 10_000, "the log never rotated");
-        }
-        i
-    };
-    let probe = dir("dur-duelog-again-unopened-probe");
-    let n = put_until_rotated(&mut Db::create(&probe, shape(buffered().sync)).unwrap());
-    let _ = std::fs::remove_dir_all(&probe);
-    let opts = shape(SyncPolicy::EveryN(n + 3));
-    let mut db = Db::create(&d, opts.clone()).unwrap();
-    db.trace_wal_syncs(true);
-    assert_eq!(
-        put_until_rotated(&mut db),
-        n,
-        "the same writes rotate alike"
-    );
-    assert!(
-        db.seal_waits().rotated_unsynced > 0,
-        "the premise, a loose rotation"
-    );
-    let logged: Vec<Vec<u8>> = (0..n).map(|i| format!("a{i:07}").into_bytes()).collect();
-    let loose = dl_closed_logs(&d, &db);
-    assert_eq!(
-        loose.len(),
-        1,
-        "the premise, one closed log file: {loose:?}"
-    );
-    db.hold_seal_durable(true);
-    let next = 50u32;
-    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        db.seal().unwrap();
-        db.fail_next_run_write();
-        sr_commits_answer(&mut db, 0, next)
-            .unwrap_or_else(|e| panic!("the premise, a refused piece is owed: {e}"));
-        assert_eq!(
-            db.run_synced_bytes(),
-            Some(0),
-            "the premise, the run's first commit was not due"
-        );
-        dl_break(&loose);
-        let r = db.commit();
-        dl_mend(&loose);
-        match r {
-            Ok(()) => panic!("the call answered Ok where the loose file would not open"),
-            Err(e) => assert_ne!(
-                e.kind(),
-                std::io::ErrorKind::NotFound,
-                "the premise, an error of the open that is not an absence: {e}"
-            ),
-        }
-        assert_eq!(
-            db.run_synced_bytes(),
-            Some(0),
-            "the call whose log sync failed synced the run"
-        );
-        assert_eq!(
-            dl_synced_of(&db, &loose),
-            0,
-            "the premise, the loose file unsynced"
-        );
-        // The held write's answer, and then the batch written again.
-        match db.commit() {
-            Ok(()) => panic!("the premise, the next call answers the held write"),
-            Err(e) => assert!(
-                e.to_string().contains("the run's write failed"),
-                "the premise, the held write's answer: {e}"
-            ),
-        }
-        assert_eq!(
-            dl_synced_of(&db, &loose),
-            1,
-            "the next call synced the loose file before the run"
-        );
-        db.commit()
-            .unwrap_or_else(|e| panic!("the call with nothing new answers: {e}"));
-        assert_ne!(
-            db.run_synced_bytes(),
-            Some(0),
-            "the premise, the call wrote the owed batch again and synced it"
-        );
-        dl_power_cut(&db, &d, &crash, &[]);
-    }));
-    db.hold_seal_durable(false);
-    if let Err(p) = caught {
-        std::panic::resume_unwind(p);
-    }
-    drop(db);
-    let opened = Db::open(&crash, opts).unwrap_or_else(|e| panic!("the cut opens: {e}"));
-    let log_missing = logged
-        .iter()
-        .filter(|k| read_vec(&opened, k).is_empty())
-        .count();
-    assert_eq!(
-        log_missing,
-        0,
-        "the batch written again lost {log_missing} of the {} keys the loose file held",
-        logged.len()
-    );
-    if let Some(m) = sr_missing(&opened, next, "the run's batch written again") {
-        panic!("{m}");
-    }
-    drop(opened);
-    let _ = std::fs::remove_dir_all(&d);
-    let _ = std::fs::remove_dir_all(&crash);
 }
 
 /// Run A, under `EveryN`, closed into a seal by `Db::seal` before any
