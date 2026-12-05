@@ -896,9 +896,13 @@ impl One {
         self.news.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// A count that moves whenever a file of the table rides or is
-    /// synced: what the segment work reads to know whether a file a
-    /// manifest could list has come since it last looked (`owed`).
+    /// A count that moves whenever a file of the table rides, is synced
+    /// or is given a name (`rename`, `link`): what the segment work reads
+    /// to know whether a file a manifest could list has come since it last
+    /// looked (`owed`). A name counts because the look asks after files by
+    /// the names their segments give them, and an index rides under its
+    /// temp name: one that looked between the ride and the rename found no
+    /// file under the name it asked after.
     pub(crate) fn news(&self) -> u64 {
         self.news.load(Ordering::Acquire)
     }
@@ -1025,6 +1029,7 @@ impl One {
             std::mem::take(&mut s.dropping)
         };
         self.dropped(gone);
+        self.news.fetch_add(1, Ordering::AcqRel);
         Some(())
     }
 
@@ -1042,6 +1047,7 @@ impl One {
         }
         e.names.fetch_add(1, Ordering::AcqRel);
         s.names.insert(b.to_string(), e);
+        self.news.fetch_add(1, Ordering::AcqRel);
         Some(Ok(()))
     }
 
@@ -2446,6 +2452,38 @@ mod tests {
         f.sync().unwrap();
         assert_eq!(head("pcs-1.sup", 8), One::head_sum(&want));
         assert_eq!(one.counts().head_reads, 2);
+    }
+
+    /// A file given a name is news, as one that rides or is synced is: the
+    /// segment work asks the table after files by name, and an index rides
+    /// under its temp name. A name taken off is not, nor a link or a
+    /// rename the table refuses.
+    #[test]
+    fn a_file_given_a_name_is_news() {
+        let d = scratch("news");
+        let one = One::create(&d).unwrap();
+        let f = one.make("ord-1.oidx.tmp").unwrap();
+        f.write_all_at(&bytes(5000, 3), 0).unwrap();
+        let written = one.news();
+        f.ride();
+        let rode = one.news();
+        assert!(rode > written, "a ride is news");
+        // Asked after under its name, the file is not there yet.
+        let with = ["ord-1.oidx".to_string()];
+        assert_eq!(one.owed(&with), (false, false));
+        one.rename("ord-1.oidx.tmp", "ord-1.oidx").unwrap();
+        let named = one.news();
+        assert!(named > rode, "a rename left the count where it stood");
+        assert_eq!(one.owed(&with), (false, true), "and it waits for a sync");
+        one.link("ord-1.oidx", "ord-2.oidx").unwrap().unwrap();
+        let linked = one.news();
+        assert!(linked > named, "a link left the count where it stood");
+        // Neither refused, nor a name taken off.
+        assert!(one.rename("nothing", "ord-3.oidx").is_none());
+        assert!(one.link("nothing", "ord-3.oidx").is_none());
+        assert!(one.link("ord-1.oidx", "ord-2.oidx").unwrap().is_err());
+        one.remove("ord-2.oidx").unwrap();
+        assert_eq!(one.news(), linked);
     }
 
     #[test]

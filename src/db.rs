@@ -23218,6 +23218,7 @@ struct SealCounts {
     merges_quiet: AtomicU64,
     held_landings: AtomicU64,
     readable_held: AtomicU64,
+    looks_held: AtomicU64,
     /// The seal thread's phases, summed over seals: the sort of the frozen
     /// table, the snapshot's build and publish, and the record loop.
     seal_sort_ns: AtomicU64,
@@ -23308,6 +23309,7 @@ impl SealCounts {
             publishes: get(&self.publishes),
             held_landings: get(&self.held_landings),
             readable_held: get(&self.readable_held),
+            looks_held: get(&self.looks_held),
             merges: get(&self.merges),
             plans: get(&self.plans),
             merges_beside: get(&self.merges_beside),
@@ -23367,6 +23369,12 @@ pub struct SealWaits {
     /// test learns that the phase is due, which the seal's segments being
     /// renamed into place does not say.
     pub readable_held: u64,
+    /// Looks at the table of a store kept in one file that a test's hold
+    /// stopped before they read anything (`Db::hold_one_look`): where a
+    /// test learns that the segment work's turn stands past its read of
+    /// what was handed it, so that a seal handed from then on is one the
+    /// look runs ahead of.
+    pub looks_held: u64,
     /// Partition merges landed, and the plans landings made: a seal's
     /// durable landing plans the merges the landed set makes due, and so
     /// does a merge's own under `Options::merge_chains`.
@@ -51089,6 +51097,16 @@ impl Db {
         self.set_seal_hold(SEAL_HOLD_READABLE, on);
     }
 
+    /// A test's: while `on`, the segment work's turn waits before its look
+    /// at the table of a store kept in one file (`Maint::one_look`), with
+    /// what the turn was handed read and nothing of the look read: a seal
+    /// handed while it waits is one the look, let go, runs ahead of. The
+    /// close's own look is not held.
+    #[doc(hidden)]
+    pub fn hold_one_look(&self, on: bool) {
+        self.set_seal_hold(SEAL_HOLD_LOOK, on);
+    }
+
     /// A test's: while `on`, a publish of the forms swaps them into their
     /// slots and leaves the position they are current to and their
     /// completeness where they were, as a reader finds them between the
@@ -57258,6 +57276,10 @@ const SEAL_HOLD_LOOSE: u8 = 32;
 /// counted out and the rest of the turn to come
 /// (`Db::hold_failed_seal_collect`).
 const SEAL_HOLD_FAILED: u8 = 16;
+/// The segment work's turn held before its look at the table of a store
+/// kept in one file, with nothing of the look read yet
+/// (`Db::hold_one_look`).
+const SEAL_HOLD_LOOK: u8 = 64;
 
 /// A test's holds on the merge (`Shared::merge_hold`): the merge thread
 /// held before it returns its outputs; a planned merge made to wait for the
@@ -57918,10 +57940,12 @@ struct Maint {
     /// holds (`slot_durable`), which is what frees the room no manifest
     /// from it on lists.
     one: Option<std::sync::Arc<onefile::One>>,
-    /// What of the table's rides and syncs the last look had seen
-    /// (`one_look`), and since when a file that rode has waited for a
-    /// sync nothing else made.
-    one_seen: u64,
+    /// What the last look that found nothing left to do had read
+    /// (`one_look`): the table's count of what could give it a file to
+    /// list (`onefile::One::news`), and the generation of the state whose
+    /// segments it asked the table after (`State::gen`). And since when a
+    /// file that rode has waited for a sync nothing else made.
+    one_seen: (u64, u64),
     one_wait: Option<std::time::Instant>,
     /// Which slot a publish writes: never the one holding the newest
     /// manifest known durable (`SlotChoice`), which moves only once a
@@ -58800,17 +58824,38 @@ impl Maint {
     /// kill, where a store of files finds it in its directory. A manifest
     /// lists what a sync has covered: one that rode is covered by the
     /// store's next sync, and where none has come for `ONE_RIDE_WAIT`, or
-    /// at once where `now` says so (a settle, the close), the data file is
+    /// at once where `now` says so (the close), the data file is
     /// synced here. Only with no seal and no merge in flight, whose
     /// landing's manifest lists everything covered by then and whose
     /// bytes a sync here would wait for; and never once a seal failed.
     /// Nothing of a store of files but the first test.
+    ///
+    /// A look that found nothing left to do is not made again until what
+    /// it read has moved, and what it read is two things: the table, whose
+    /// count moves with every ride, sync and new name, and the state, whose
+    /// segments are the ones it asked the table after. Kept by the count
+    /// alone, a look that ran after a seal's index rode and before the
+    /// seal's segment was the state's -- the seal handed and not yet
+    /// taken off the queue, so that nothing said one was in flight -- found
+    /// no file to ask after and was the last: nothing moved the count
+    /// again, the close's look returned at its first test, and a run of
+    /// ordered ingest's index, which no sync but this look's covers, was
+    /// listed by no manifest and composed again by the next open.
     fn one_look(&mut self, now: bool) {
         let Some(one) = self.one.clone() else {
             return;
         };
-        let news = one.news();
-        if news == self.one_seen && self.one_wait.is_none() {
+        // A test's hold, before anything is read.
+        if !now && self.shared.seal_hold.load(AtomicOrdering::Relaxed) & SEAL_HOLD_LOOK != 0 {
+            SealCounts::add(&self.shared.seal_counts.looks_held, 1);
+            seal_hold_wait(&self.shared, SEAL_HOLD_LOOK);
+        }
+        let op = self.op();
+        // Read before anything they are the news of: the count first, so
+        // that a ride after it is the next look's, and the state this
+        // operation holds, which is the one the segments below are of.
+        let seen = (one.news(), self.state().gen);
+        if seen == self.one_seen && self.one_wait.is_none() {
             return;
         }
         if !self.sealing.is_empty()
@@ -58820,7 +58865,6 @@ impl Maint {
         {
             return;
         }
-        let op = self.op();
         // By the names the table holds them under: their own, or under a
         // cipher their envelopes'.
         let with: Vec<String> = match vault::under(&self.dir) {
@@ -58849,7 +58893,7 @@ impl Maint {
         }
         drop(op);
         if self.one_wait.is_none() {
-            self.one_seen = news;
+            self.one_seen = seen;
         }
     }
 
@@ -58888,7 +58932,7 @@ impl Maint {
             dir_held,
             dir_unheard: None,
             one,
-            one_seen: 0,
+            one_seen: (0, 0),
             one_wait: None,
             covered_seq,
             manifest_seq,
