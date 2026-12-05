@@ -54899,7 +54899,7 @@ impl Reader {
     }
 
     /// The upkeep thread's loop, on an understudy: see `Lend`.
-    fn keep_upkeep(&mut self, stop: &std::sync::atomic::AtomicBool) {
+    fn keep_upkeep(&mut self, stop: &std::sync::atomic::AtomicU8) {
         let shared = self.shared.clone();
         let lend = &shared.upkeep;
         let _ = lend.thread.set(std::thread::current());
@@ -54911,8 +54911,31 @@ impl Reader {
             // The tests' crash (`Db::crash`) waits for this thread, which
             // reads the store's files through their mappings: a file a
             // test cuts back after its crash is one no pass is reading.
-            if stop.load(AtomicOrdering::SeqCst) || shared.life.dead() {
-                break;
+            let asked = stop.load(AtomicOrdering::SeqCst);
+            if asked != 0 || shared.life.dead() {
+                if asked != UPKEEP_FAIL || shared.life.dead() {
+                    break;
+                }
+                // A test's failed pass: the upkeep taken as a pass takes
+                // it and put back with the failure, nothing of it done.
+                match lend.take_out() {
+                    Some((fs, _)) => {
+                        let _ = stop.compare_exchange(
+                            UPKEEP_FAIL,
+                            0,
+                            AtomicOrdering::SeqCst,
+                            AtomicOrdering::SeqCst,
+                        );
+                        lend.passes.fetch_add(1, AtomicOrdering::Relaxed);
+                        lend.put_back(
+                            Some(fs),
+                            Some(err("injected: a pass of the upkeep failed")),
+                            None,
+                        );
+                    }
+                    None => std::thread::park_timeout(UPKEEP_POLL_MIN),
+                }
+                continue;
             }
             let Some((fs, to)) = lend.take_out() else {
                 // Alert, the park is capped at a poll; past it, the
@@ -55131,8 +55154,17 @@ fn merge_runs<'a>(
 /// The upkeep thread in flight: its handle and the flag that stops it.
 struct Upkeeper {
     handle: Option<std::thread::JoinHandle<()>>,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Zero while the thread runs, `UPKEEP_STOP` to end it, and a test's
+    /// `UPKEEP_FAIL`: one word, so that the loop's one test of it is all
+    /// a pass pays for either.
+    stop: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
+
+/// `Upkeeper::stop`: the thread ends.
+const UPKEEP_STOP: u8 = 1;
+/// `Upkeeper::stop`: a test's, the next pass fails before its first step
+/// (`Db::fail_next_upkeep_pass`).
+const UPKEEP_FAIL: u8 = 2;
 
 impl Db {
     /// The upkeep thread started, if the option asks and none has been.
@@ -55141,7 +55173,7 @@ impl Db {
             return;
         }
         let mut r = self.understudy();
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
         let flag = stop.clone();
         let live = self.shared.life.job();
         let spawned = std::thread::Builder::new()
@@ -55584,10 +55616,26 @@ impl Db {
         }
     }
 
+    /// A test's: the upkeep thread's next pass fails before its first
+    /// step, as a pass whose read of a segment failed would, and the
+    /// writer's next commit takes its failure (`Upkeep::take_err`). False
+    /// where no thread keeps the upkeep.
+    #[doc(hidden)]
+    pub fn fail_next_upkeep_pass(&self) -> bool {
+        match &self.upkeeper {
+            Some(u) => {
+                u.stop.store(UPKEEP_FAIL, AtomicOrdering::SeqCst);
+                self.shared.upkeep.wake();
+                true
+            }
+            None => false,
+        }
+    }
+
     fn stop_upkeep(&mut self) {
         self.take_back_upkeep();
         if let Some(mut u) = self.upkeeper.take() {
-            u.stop.store(true, AtomicOrdering::SeqCst);
+            u.stop.store(UPKEEP_STOP, AtomicOrdering::SeqCst);
             self.shared.upkeep.wake();
             if let Some(h) = u.handle.take() {
                 let _ = h.join();

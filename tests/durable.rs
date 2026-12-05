@@ -18987,6 +18987,65 @@ fn a_rollback_forgets_the_refusal_of_a_write_it_drops() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A pass of the upkeep thread that fails leaves its failure for the
+/// writer (`Upkeep::take_err`): the commit that finds it has committed
+/// its batch and answers `Ok`, and the commit after it answers the
+/// failure once and commits nothing (`Db::commit`). The store goes on.
+#[test]
+fn a_failed_pass_of_the_upkeep_thread_is_answered_by_a_commit_once() {
+    let d = dir("dur-contract-upkeep-pass");
+    let opts = Options {
+        upkeep: supdb::Upkeep::Background(1),
+        ..logged()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let key = |i: u32| format!("up-{i:04}").into_bytes();
+    db.put(&key(0), b"v");
+    db.commit().unwrap();
+    assert!(
+        db.fail_next_upkeep_pass(),
+        "premise: a thread keeps the upkeep"
+    );
+    let mut answered = None;
+    for i in 1..2000u32 {
+        db.put(&key(i), b"v");
+        match db.commit() {
+            Ok(()) => std::thread::sleep(std::time::Duration::from_millis(1)),
+            Err(e) => {
+                answered = Some((i, e));
+                break;
+            }
+        }
+    }
+    let (at, e) = answered.expect("no commit answered the pass that failed");
+    assert!(
+        e.to_string()
+            .contains("injected: a pass of the upkeep failed"),
+        "the commit answers the pass's own failure: {e}"
+    );
+    assert!(
+        read_vec(&db, &key(at)).is_empty(),
+        "the commit that answered it committed nothing"
+    );
+    for i in 0..at {
+        assert_eq!(
+            read_vec(&db, &key(i)),
+            vec![b"v".to_vec()],
+            "every commit before it stands: {i}"
+        );
+    }
+    db.put(&key(at), b"again");
+    db.commit()
+        .expect("answered once: the commit after commits");
+    db.sync().expect("and a sync");
+    drop(db);
+    let db = Db::open(&d, opts).unwrap();
+    assert_eq!(read_vec(&db, &key(at)), vec![b"again".to_vec()]);
+    assert_eq!(read_vec(&db, &key(at - 1)), vec![b"v".to_vec()]);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A rollback counts the store's greatest key again, and the count takes
 /// the keys the live table holds committed: a key below one of them is
 /// no key for a run of ordered ingest, which is of keys above every key
