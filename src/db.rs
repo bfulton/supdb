@@ -11993,6 +11993,43 @@ impl SegmentWriter {
         })
     }
 
+    /// A walk of the run's file cut to its first `n` records, and the
+    /// file with it, behind a sync: what a commit of the run that failed
+    /// leaves of its batch on the file is taken off it, a batch that
+    /// reached the file whole with its marker among it, so that neither
+    /// this process nor an open after a crash reads a record of it. The
+    /// records are the first `n` the file holds (`walk_run`); fewer than
+    /// `n` there is a committed record the file lacks, and is refused
+    /// with nothing cut.
+    pub(crate) fn cut_run(path: &Path, n: usize) -> Result<RunWalk> {
+        let mut run = SegmentWriter::walk_run(path)?;
+        if run.len() < n {
+            return Err(err(
+                "segment writer: a run's file holds fewer records than its commits made",
+            ));
+        }
+        if run.len() > n {
+            let cut = RunWalk::BASE as u64 + run.offs[n] as u64;
+            run.payload = (0..n)
+                .map(|i| {
+                    let (k, v) = run.record(i);
+                    (k.len() + v.len()) as u64
+                })
+                .sum();
+            run.offs.truncate(n);
+            run.end = cut;
+        }
+        // Nothing past the cut is named by what stands before it: the
+        // bytes cut are a batch no commit acknowledged.
+        run.named = 0;
+        let file = vault::open_rw(path)?;
+        if file.len()? != run.end {
+            file.set_len(run.end)?;
+            file.sync_data()?;
+        }
+        Ok(run)
+    }
+
     /// A writer over the file a run of ordered ingest left, standing
     /// where the run's last commit left it: the file cut back to its last
     /// good marker (`walk_run`) and the writer as one that was streamed
@@ -18763,6 +18800,16 @@ impl MemTable {
             );
             end + DIRECT_MARK_LEN
         }
+    }
+
+    /// Writer, `stream` only: the stream's commit put back to `at` with
+    /// `payload` bytes of keys and values below it, where a commit that
+    /// failed had moved it over its own batch (`Db::unwrite_run_batch`).
+    #[cold]
+    fn set_stream_committed_back(&self, at: usize, payload: u64) {
+        self.stream_committed.store(at, AtomicOrdering::Release);
+        self.stream_payload_committed
+            .store(payload, AtomicOrdering::Relaxed);
     }
 
     /// Writer, `stream` only: the stream is committed to `at`, its marker
@@ -46995,10 +47042,93 @@ impl Db {
         if self.lost.is_some() {
             return e;
         }
-        if self.direct.is_some() {
-            return self.keep_lost(e);
+        if self.direct.is_none() {
+            return self.fail_staged(e);
         }
-        self.fail_staged(e)
+        match self.unwrite_run_batch() {
+            Ok(()) => e,
+            Err(k) => self.keep_lost(k),
+        }
+    }
+
+    /// The batch a run's commit failed on taken back out of the run, and
+    /// the run closed at its last commit: what `drop_staged` is to a batch
+    /// of the log once the run's writer has taken some of it.
+    ///
+    /// The writer cannot give a batch back -- it has hashed the batch's
+    /// bytes into its rows and may hold them behind a write that failed --
+    /// so it is made again as the open makes one over a run a crash left
+    /// (`PieceWriter::resume_run`): the file cut to the records the run's
+    /// commits made, behind a sync where anything was cut
+    /// (`SegmentWriter::cut_run`), and what the old writer held of the
+    /// batch dropped with it; a writer over what is left; the table cut at
+    /// its mark, which the commit that failed never wrote; and the run
+    /// closed over them as a rollback closes it (`drop_staged_run`), so
+    /// that the next write starts a run or goes to the log. A run with no
+    /// commit is removed, file and table. Nothing is written but the cut:
+    /// a sync of what the writer holds would put the batch on the file
+    /// whole, marker and all, for a kill before the cut to leave an open.
+    ///
+    /// A step of this that fails is kept by the caller (`Db::lost`): a
+    /// file that lacks a record a commit made, which is a write the
+    /// writer holds from a commit before this one, between two syncs of a
+    /// policy that does not sync every commit, and cannot be written
+    /// apart from the batch behind it; the cut and its sync; the writer
+    /// over the file; a frozen list with no room behind a seal queue that
+    /// stopped; and the close.
+    #[cold]
+    #[inline(never)]
+    fn unwrite_run_batch(&mut self) -> Result<()> {
+        // Under a cipher the batch's frames, staged for the log.
+        self.wal.unstage();
+        let mem = self.r.mem().clone();
+        let n = mem.committed_len();
+        let logged = mem.after & RUN_LOGGED != 0;
+        if n > 0 {
+            // Room for the run's table before anything of it is taken.
+            while let Err(e) = self.land_seal() {
+                self.rehold();
+                let room = self.state().frozen.len() < FROZEN_CAP;
+                if !room && self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
+                    return Err(e);
+                }
+                self.owe(e);
+                if room {
+                    break;
+                }
+            }
+        }
+        let mut d = self
+            .direct
+            .take()
+            .expect("a run's commit failed with it open");
+        // The records' sequence numbers, where the commit had taken them.
+        if !logged && d.committed > n {
+            self.wal.seq -= (d.committed - n) as u64;
+        }
+        if n == 0 {
+            let tmp = d.tmp.clone();
+            drop(d);
+            let _ = vault::remove_file(&tmp);
+        } else {
+            let run_start = d.w.0.run_start;
+            let run = SegmentWriter::cut_run(&d.tmp, n)?;
+            let mut opts = Db::segment_opts(&self.opts);
+            self.shared.job_buffers(&mut opts);
+            d.w = PieceWriter::resume_run(&d.tmp, &opts, &run, run_start)?;
+            let at = run.end as usize - RunWalk::BASE;
+            mem.set_stream_committed_back(at, run.payload);
+            mem.truncate_entries(self.wkey.writing(), n);
+            d.committed = n;
+            d.logged = d.logged.min(n);
+            d.stream_from = at;
+            d.payload_from = run.payload;
+            self.direct = Some(d);
+        }
+        SealCounts::add(&self.shared.seal_counts.batches_dropped, 1);
+        self.close_direct_with_room()?;
+        self.recount_max_key();
+        Ok(())
     }
 
     /// Drop what is staged: every write since the last commit, as if none
