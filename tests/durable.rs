@@ -17072,6 +17072,23 @@ fn forged_anchors_in_a_torn_value_do_not_refuse_the_store() {
 // each cut point, under each policy, across seals, rotations, recycled
 // files and a resume; each opens and holds every commit a returned sync
 // covered, and of the rest a prefix in commit order.
+//
+// The model knows the writer's syncs, which the store traces, and none of
+// the segment work's. So a seal lands where the model can see it: held
+// before its first write while a step commits and syncs
+// (`Db::hold_seal_landing`), and landed with the writer quiet before the
+// next step, a snapshot on each side. Left to land where the machine put
+// it, a landing made the model build two states no device holds. One that
+// fell after a step's snapshot and before the next step's write of the
+// log: the cut before that step's syncs paired the slot from before the
+// landing with a page of the log written after it, which under
+// `SyncPolicy::Explicit` leaves out the held batches the landed slot
+// covers, and the open refused a sequence gap. One that fell between a
+// step's commit and its snapshot: the cut after the step's syncs paired
+// the landed slot, which needs the log file the commit's rotation began,
+// with that file gone as one no sync had named, where the landing's fsync
+// of the directory had carried its name, and the open refused a slot
+// whose log is missing.
 // ---------------------------------------------------------------------
 
 /// Every file of a running store by name with its bytes, as `files_of`, but
@@ -17138,6 +17155,14 @@ struct LogCut<'a> {
     /// syncing the files before it): the rewrite is not on the device
     /// while those syncs are not.
     kind_before: Option<Vec<u8>>,
+    /// The file's name is on the device whatever of its bytes is: a seal
+    /// landed after the file was made, and a landing fsyncs the directory
+    /// before it writes its slot, which carries every name made before it
+    /// and is what a rotation leaves its new file's name to
+    /// (`Db::rotate_wal_as`). The slot may need this file
+    /// (`Manifest::needs_log`), so a cut that keeps none of its pages
+    /// leaves it empty and not gone.
+    named: bool,
 }
 
 impl LogCut<'_> {
@@ -17170,7 +17195,8 @@ impl LogCut<'_> {
     }
 
     /// The file a choice of versions leaves: `None` for no file, where no
-    /// sync covered any of it and the choice keeps nothing.
+    /// sync covered any of it, no landing carried its name and the choice
+    /// keeps nothing.
     fn state(&self, pick: &[usize], tear: Option<(usize, usize, usize)>) -> Option<Vec<u8>> {
         let pages = self.pages();
         let base = self
@@ -17248,7 +17274,8 @@ impl LogCut<'_> {
         while file.len() > self.durable && file.last() == Some(&0) {
             file.pop();
         }
-        if file.is_empty() && self.durable == 0 && self.snaps.first() == Some(&None) {
+        if file.is_empty() && self.durable == 0 && self.snaps.first() == Some(&None) && !self.named
+        {
             return None;
         }
         // What `chain` rewrites: the kind byte, and under a cipher the key
@@ -17297,14 +17324,26 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
         .collect();
     let mut db = Db::create(&d, opts.clone()).unwrap();
     db.trace_wal_syncs(true);
-    // Per step: every file of the store, the syncs traced so far (both
-    // lives), and the commits acknowledged by then.
+    // Two moments a step: the step's own, its commit and its syncs with
+    // whatever seal the commit began held before its first write, and the
+    // landing's, the hold lifted and the store settled with the writer
+    // quiet. Per moment: every file of the store, the syncs traced so far
+    // (both lives), and the commits acknowledged by then.
     let mut snaps: Vec<BTreeMap<String, Vec<u8>>> = Vec::new();
     let mut traces: Vec<Vec<(PathBuf, Option<u64>)>> = Vec::new();
     let mut acked: Vec<usize> = Vec::new();
     let mut life_before: Vec<(PathBuf, Option<u64>)> = Vec::new();
     let mut ack = 0usize;
     let mut pages_laid = 0u64;
+    let mut landings = 0u64;
+    let moment = |db: &Db, life_before: &[(PathBuf, Option<u64>)]| {
+        let paused = db.pause_segment_work();
+        let files = files_now(&d);
+        drop(paused);
+        let mut t = life_before.to_vec();
+        t.extend(db.wal_syncs_traced());
+        (files, t)
+    };
     for (i, &(b, n)) in batches.iter().enumerate() {
         let i32_ = i as u32;
         if i32_ == resume_at {
@@ -17323,6 +17362,8 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
             db = Db::open(&d, opts.clone()).unwrap();
             db.trace_wal_syncs(true);
         }
+        let published = db.seal_waits().publishes;
+        db.hold_seal_landing(true);
         put_batch(&mut db, b, n);
         // `EveryN` counts the commits since the store opened.
         let since_open = if i32_ >= resume_at {
@@ -17339,26 +17380,61 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
             }
             _ => {}
         }
-        let paused = db.pause_segment_work();
-        snaps.push(files_now(&d));
-        drop(paused);
-        let mut t = life_before.clone();
-        t.extend(db.wal_syncs_traced());
+        let (files, t) = moment(&db, &life_before);
+        assert_eq!(
+            db.seal_waits().publishes,
+            published,
+            "{tag}: premise: nothing lands beside step {i}'s commit and its syncs"
+        );
+        snaps.push(files);
+        traces.push(t);
+        acked.push(ack);
+        // The landing's moment. A landing plans the merges its segments
+        // make due, and a settle joins what is in flight when it looks:
+        // settled until a settle lands nothing.
+        db.hold_seal_landing(false);
+        loop {
+            let before = db.seal_waits();
+            db.settle().unwrap();
+            let now = db.seal_waits();
+            if (now.publishes, now.merges) == (before.publishes, before.merges) {
+                break;
+            }
+        }
+        landings += db.seal_waits().publishes - published;
+        let (files, t) = moment(&db, &life_before);
+        snaps.push(files);
         traces.push(t);
         acked.push(ack);
     }
     pages_laid += db.wal_held().pages;
     drop(db);
     assert!(pages_laid > 0, "{tag}: premise: the log laid page headers");
+    assert!(landings > 0, "{tag}: premise: seals landed");
     let mut draw = Draw(seed | 1);
     let (mut states, mut enumerated, mut drawn, mut tore) = (0u64, 0u64, 0u64, 0u64);
-    // Two cuts in each step `c`, its writes in the page cache (snapshot c).
-    // Before its first sync: the syncs that returned before the step
-    // (trace c - 1), and none of the files the step began, since a step
-    // begins a file only after its commit's sync (a rotation's, a seal's)
-    // and the file's header names what that sync covered. After its last
-    // sync: the step's syncs too (trace c), every file the snapshot holds.
+    let mut cuts_made = 0u64;
+    // A slot written between two moments: a landing's.
+    let slot_moved = |w: usize| {
+        OS_SLOTS
+            .iter()
+            .any(|s| snaps[w - 1].get(*s) != snaps[w].get(*s))
+    };
+    // Two cuts in each step, its writes in the page cache (moment c, an
+    // even one). Before its first sync: the syncs that returned before the
+    // step (trace c - 1), and none of the files the step began, since a
+    // step begins a file only after its commit's sync (a rotation's, a
+    // seal's) and the file's header names what that sync covered. After
+    // its last sync: the step's syncs too (trace c), every file the
+    // snapshot holds. And one cut after a landing, an odd moment whose
+    // files are not the step's, with what the landing wrote and retired:
+    // the cuts inside a landing are its own tests'.
     for (c, after) in (1..snaps.len()).flat_map(|c| [(c, false), (c, true)]) {
+        let landing = c % 2 == 1;
+        if landing && (!after || snaps[c] == snaps[c - 1]) {
+            continue;
+        }
+        cuts_made += 1;
         let now = &snaps[c];
         let synced_by = if after { &traces[c] } else { &traces[c - 1] };
         let names: Vec<String> = now
@@ -17423,6 +17499,12 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
                     })
                 })
                 .flatten();
+            // The landings the cut stands past: one that wrote its slot
+            // with the file made had fsynced the directory over its name.
+            let past = if after { c } else { c - 1 };
+            let named = (1..=past)
+                .step_by(2)
+                .any(|w| snaps[w - 1].contains_key(name) && slot_moved(w));
             cuts.push((
                 name.clone(),
                 LogCut {
@@ -17430,6 +17512,7 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
                     durable: durable as usize,
                     chained_after,
                     kind_before,
+                    named,
                 },
             ));
         }
@@ -17500,8 +17583,10 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
                 }
             }
             let what = format!(
-                "{tag}: cut {} step {c}'s syncs, state {k} ({}), seed {seed:#x}",
+                "{tag}: cut {} step {}'s {}, state {k} ({}), seed {seed:#x}",
                 if after { "after" } else { "before" },
+                c / 2,
+                if landing { "landing" } else { "syncs" },
                 if k >= n_states {
                     "torn"
                 } else if enumerate {
@@ -17518,9 +17603,11 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
                     copy_files(&crash, &kept);
                     for (j, (name, cut)) in cuts.iter().enumerate() {
                         eprintln!(
-                            "  {name}: durable {} chained_after {} snaps {:?} pick {:?} tear {:?}",
+                            "  {name}: durable {} chained_after {} named {} snaps {:?} pick {:?} \
+                             tear {:?}",
                             cut.durable,
                             cut.chained_after,
+                            cut.named,
                             cut.snaps
                                 .iter()
                                 .map(|b| b.map(|b| b.len()))
@@ -17535,7 +17622,7 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
             };
             let ack = if after { acked[c] } else { acked[c - 1] };
             every_key_of(&db, &batches[..ack], &what);
-            let shown = a_prefix_of(&db, &batches[..=c], &what);
+            let shown = a_prefix_of(&db, &batches[..=c / 2], &what);
             assert!(
                 shown >= ack,
                 "{what}: {shown} batches of {ack} acknowledged"
@@ -17552,9 +17639,9 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
         }
     }
     eprintln!(
-        "cutmatrix {tag}: {states} states over {} cuts, {enumerated} enumerated, {drawn} drawn \
-         (seed {seed:#x}), {tore} torn at a sector, {pages_laid} page headers laid",
-        2 * (snaps.len() - 1)
+        "cutmatrix {tag}: {states} states over {cuts_made} cuts past {landings} landings, \
+         {enumerated} enumerated, {drawn} drawn (seed {seed:#x}), {tore} torn at a sector, \
+         {pages_laid} page headers laid"
     );
     let _ = std::fs::remove_dir_all(&d);
     let _ = std::fs::remove_dir_all(&crash);
