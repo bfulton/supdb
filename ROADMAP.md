@@ -559,6 +559,22 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   in one file (`mod store_format`), not under a cipher. Done when one
   matrix cuts a run with a log beside it and loses the run's name, and a
   store under a cipher of the format before opens as this one's.
+- [ ] **A power cut with a landing beside a commit is modelled by no
+  test.** `cut_matrix` (`tests/durable.rs`) builds its cuts from the
+  writer's syncs, which the store traces (`Db::trace_wal_syncs`), and from
+  none of the segment work's: a landing's fsync of the directory and its
+  slot's fdatasync are in no trace. So the matrix holds each seal before
+  its first write while a step commits and syncs, lands it with the writer
+  quiet, and takes on the store's word that a landing fsyncs the directory
+  before it writes its slot, where it leaves a log file no sync has named
+  empty and not gone. A landing's own tests cut inside it with the writer
+  quiet (`os_watcher`). Nothing cuts between a landing's syncs and a
+  commit's writes of the log, which is where a held batch is dropped as
+  covered (`SyncPolicy::Explicit`) and where a slot first needs the log
+  file a rotation has just begun. Done when the trace carries the segment
+  work's syncs in order with the log's, the matrix builds its states from
+  that order with seals left to land where they do, and it leaves a log
+  file gone wherever no traced fsync of the directory followed its making.
 - [ ] **A state with a fence past sixteen bytes is searched by bytes.**
   `State::part_of` takes the fences' words only where every upper fence
   fits one (`fence_words_of`), so a store whose keys agree past sixteen
