@@ -77,18 +77,18 @@ installed anywhere:
 2. Under Actions, choose the `ci` workflow and run it by hand. Its `arms`
    input takes a comma-separated list, `supdb,lmdb` for instance, and runs
    those arms alone in a fraction of the time; empty, it runs every arm.
-3. When the `quick` job ends, download its `quick-row` artifact: one JSON
-   row under `quick/` holding the raw per-rep samples of every quantity and
-   the machine as the row records it, with the gate's verdict in the job's
-   log. [`bench/DESIGN.md`](bench/DESIGN.md) names every quantity and says
+3. When the `quick` job ends, download its `quick-row-<runner>` artifacts,
+   one a platform: each holds one JSON row under `quick/` with the raw
+   per-rep samples of every quantity and the machine as the row records
+   it, and the gate's verdict is in the leg's log. [`bench/DESIGN.md`](bench/DESIGN.md) names every quantity and says
    how it is measured.
 
-A run of every arm takes twenty to thirty minutes on `ubuntu-latest`. The
-row's class is the runner's CPU model, and the hosted runners rotate between
+A run of every arm takes twenty to forty minutes a platform. The row's
+class is the runner's CPU model, and the hosted runners rotate between
 several, so the gate reads a row against its class once three rows of it
-are committed and fails one only once ten are; the `bank-row` workflow
-proposes the hosted rows as a pull request after each merge that changes
-more than rows and figures, and merging one is a person's decision.
+are committed and fails one only once ten are. A change is measured once,
+by the run on its branch, and the rows of a merged change are committed
+with the next one.
 
 ## Usage
 

@@ -24,10 +24,11 @@ every arm over a ladder of store sizes and writes one row of raw samples
 under `bench/runs/<scale>/`; `bench/DESIGN.md` is the specification and
 `bench/CLAUDE.md` the rules. Two scales:
 
-- `quick` runs in every run of `ci`, on a hosted runner, about twenty
-  minutes. It gates the change against the last ten rows of that runner's
-  class in `bench/runs/`, and until a class has ten rows it prints what it
-  read against the rows there are and fails on a killed pass alone.
+- `quick` runs in every run of `ci`, on each of the three hosted
+  platforms, twenty to forty minutes. It gates the change against the last
+  ten rows of that runner's class in `bench/runs/`, and until a class has
+  ten rows it prints what it read against the rows there are and fails on
+  a killed pass alone.
 - `full` sizes its ladder past the machine's memory and takes hours. Run it
   on a quiet machine (`sh scripts/check.sh quick` for the shape; `bench run
   --scale full` for the run), and commit the row if it is worth keeping:
@@ -44,12 +45,18 @@ moved and why in the description; the row's `sha` names the commit that
 produced it, so a suite change that moves a number draws a new band from
 the first rows after it and nothing has to be pinned.
 
-`ci` runs where it is started on a branch, on every push to `main` and on a
-tag, and not on a pull request. Merge `main` into your branch, start `ci`
-on it (Actions, `ci`, "Run workflow", your branch) and open the pull
-request when the run is green: the request shows its head commit's checks
-and runs none of its own. A pull request from a fork is run by a
+A change is checked and measured once, by `ci`, which runs where it is
+started on a branch and on a tag, and on no pull request and no push to
+`main`. Merge `main` into your branch, start `ci` on it (Actions, `ci`,
+"Run workflow", your branch) and open the pull request when the run is
+green: the request shows its head commit's checks and runs none of its
+own, and its merge starts nothing. A pull request from a fork is run by a
 maintainer, on a branch of this repository.
+
+The rows the run measured are its artifacts, and they are committed with
+the next change, in its first commit: `python3 bench/scripts/hosted_rows.py`
+takes the rows of the requests merged since, and `sh
+bench/scripts/figures.sh` redraws the figures.
 
 ## What goes where
 

@@ -5,13 +5,14 @@ name: pr-caches
 # under the branch's ref, where no other branch can restore them, so once
 # the request closes nothing reads them again; they go on counting against
 # the repository's ten gigabytes until a week has passed with no read. One
-# set, the three `test` legs, `quick` and `detect`, is about six and a
-# half, so a closed pull request's set beside an open one's is over the
+# set was about six and a half when it was the three `test` legs and the
+# suite's binary on two platforms, and `quick` builds that binary on three
+# now, so a closed pull request's set beside an open one's is over the
 # limit, and GitHub then evicts by last read, oldest first, whoever's it
 # is: an open pull request's cache it has not read since saving goes before
 # a closed one's saved an hour later. This deletes a pull request's caches
 # when it closes, merged or not: its branch's, and those under its merge
-# ref, where a workflow that runs on the request itself saves.
+# ref, where a workflow that ran on the request itself saved.
 #
 # Not `save-if` on main alone, which bounds the storage by never saving
 # from a branch: a branch's later runs restore what its first saved, and
