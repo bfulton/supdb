@@ -534,6 +534,31 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   crash at any step, a sync and a directory barrier taken out of the engine
   each fail it, and the items on devices below confirm it where today they
   are the only plan.
+- [ ] **A run of ordered ingest held to its last commit.** An open refuses
+  a run with a commit a returned sync covered missing, where a marker past
+  the damage names it (`DIRECT_MARK`, `Db::run_refusals`). Three cases it
+  does not hold. Damage to the last commit synced, or damage that takes
+  every marker after a commit with it, reads as the file's end, as the
+  log's last page does: nothing outside the file says how far a sync
+  reached. A value that holds a whole marker, with a CRC true of the bytes
+  its length names, names an offset of its writer's choosing, and an open
+  after a crash that tears before it refuses; the walk cannot tell it from
+  a marker once a record's boundary is lost. And a damaged run the history
+  never reaches, which an open removed before, is refused with the others,
+  since every run is asked before anything is changed. Done when damage to
+  a run's last synced commit is refused, a marker's bytes in a value name
+  nothing whatever CRC they carry, a run the history does not reach is
+  removed as it was, each by a test its mutant fails, and no function of
+  the ordered load's commit counts over this entry's commit (`sh
+  scripts/check.sh cost`).
+- [ ] **A run's file cut beside its log, and its upgrade under a cipher.**
+  `cut_matrix` (`tests/durable.rs`) cuts the files named `wal-`; the run's
+  own matrix (`run_cut_matrix`, `tests/runlog.rs`) cuts the run's file with
+  no log beside it and its name never lost. A store of the format before
+  the markers that name is opened and rewritten as this one as files and
+  in one file (`mod store_format`), not under a cipher. Done when one
+  matrix cuts a run with a log beside it and loses the run's name, and a
+  store under a cipher of the format before opens as this one's.
 - [ ] **The range cache across a machine crash.** The browser's cache
   (`web/cache.mjs`) keeps its map true across a worker killed between any
   two of its writes, by their order (`web/cache.test.mjs`): the pages a
