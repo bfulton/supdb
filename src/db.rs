@@ -12027,7 +12027,9 @@ impl SegmentWriter {
         let file = vault::open_rw(path)?;
         if file.len()? != run.end {
             file.set_len(run.end)?;
-            file.sync_data()?;
+            // Recorded for a test's power cut (`Db::trace_wal_syncs`):
+            // what the device holds of the file from here is the cut.
+            file.sync_data_at(path)?;
         }
         Ok(run)
     }
@@ -47063,7 +47065,9 @@ impl Db {
     /// and nothing appends to it); and the run
     /// closed over them as a rollback closes it (`drop_staged_run`), so
     /// that the next write starts a run or goes to the log. A run with no
-    /// commit is removed, file and table. Nothing is written but the cut:
+    /// commit is removed, file and table, its file cut to no record
+    /// behind the same sync first, since its unlink is behind no barrier
+    /// and a power cut may leave the name. Nothing is written but the cut:
     /// a sync of what the writer holds would put the batch on the file
     /// whole, marker and all, for a kill before the cut to leave an open.
     ///
@@ -47109,6 +47113,15 @@ impl Db {
         };
         self.wal.seq -= seqs;
         if n == 0 {
+            // Cut to no record behind a sync before its name goes: the
+            // batch may be on the file whole, and an unlink no barrier
+            // covers leaves the name for a power cut to bring back, where
+            // the open would walk it.
+            if let Err(e) = SegmentWriter::cut_run(&d.tmp, 0) {
+                self.wal.seq += seqs;
+                self.direct = Some(d);
+                return Err(e);
+            }
             let tmp = d.tmp.clone();
             drop(d);
             let _ = vault::remove_file(&tmp);
