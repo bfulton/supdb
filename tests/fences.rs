@@ -2224,6 +2224,25 @@ fn an_ordered_load_of_keys_tied_past_a_word_is_promoted_by_link() {
         parts.len()
     );
     hold_store("promoted", &db, &model);
+    // And through a close and an open, which finds each promoted segment
+    // by the name the slot holds, wherever the store keeps it.
+    db.close().unwrap();
+    let db = Db::open(
+        &d,
+        Options {
+            promote: true,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    assert!(
+        db.partition_ranges()
+            .iter()
+            .skip(1)
+            .all(|p| p.lo.len() > 300),
+        "reopened"
+    );
+    hold_store("promoted, reopened", &db, &model);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
