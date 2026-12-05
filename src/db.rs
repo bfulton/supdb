@@ -455,18 +455,16 @@ fn get_uvarint(buf: &[u8], p: &mut usize) -> Option<u64> {
 /// before it could be lost. Its table marks a
 /// batch once the commit has written it, and synced it where the policy
 /// syncs, so a reader sees no batch of a run whose commit failed. A write
-/// of the run's file the device refuses fails the commit that syncs it,
-/// and that commit drops its batch as a refused write of the log drops
-/// one: the file is cut back to the run's last commit, behind a sync where
-/// anything was cut, the run is closed there, the batch is read by no
-/// handle and written by no later call, and the next commit commits
+/// of the run's file the device refuses fails the commit it is made in,
+/// under every policy, and that commit drops its batch as a refused write
+/// of the log drops one: the file, which holds every commit before it, is
+/// cut back to the run's last commit, behind a sync where anything was
+/// cut, the run is closed there, the batch is read by no handle and
+/// written by no later call, and the next commit commits
 /// (`Db::unwrite_run_batch`). Under a cipher the same holds of a write of
-/// the log that was to carry the run's batch. Between two syncs of
-/// `EveryN`, and under `Explicit`, a refused write is held by the run's
-/// writer and its commit answers `Ok`, as a commit no sync covers may; the
-/// commit that syncs then meets it with that earlier commit's bytes off
-/// the file behind its own, which cannot be written apart, and this one
-/// write is kept as a failed sync is, as is a step of the cut that fails.
+/// the log that was to carry the run's batch. Nothing of a refused write
+/// is held for a later commit or sync; a step of the cut that fails is
+/// kept as a failed sync is.
 /// A failed fdatasync of the run's file, the commit's own or the one a
 /// thread makes behind the writer, is kept as the log's is, and the run is
 /// never closed into a segment over it.
@@ -9466,21 +9464,8 @@ const RUN_FAULT_WB: u8 = 0x10;
 /// under those compares call a file of the directory's own with no look
 /// at its kind (`vault::File::plain`).
 const RUN_FILE_PLACED: u8 = 0x08;
-/// Bytes handed to the writer are owed to the file (`AlignedWriter::owe`):
-/// set where a write of them fails, cleared by the cold sync that pays
-/// them (`SegmentWriter::sync_attended`). Set, it says only that the
-/// writer may owe (`SegmentWriter::owes` is the exact answer), so a call
-/// with nothing new for the run asks it in the one compare of `fault`.
-const RUN_ATTN_OWED: u8 = 0x20;
-/// A write failure is held for the next sync to answer
-/// (`AlignedWriter::defer`).
-const RUN_ATTN_HELD: u8 = 0x40;
 /// An fdatasync of the file failed (`AlignedWriter::lose`); never reset.
 const RUN_ATTN_LOST: u8 = 0x80;
-
-/// The piece of a writer that failed a write it holds (`AlignedWriter::defer`):
-/// past any file's end, so no write happens before the next sync's.
-const STUCK_PIECE: u64 = 1 << 62;
 
 /// The segment file's output, written in pieces of
 /// `SegmentOptions::write_piece` at multiples of it.
@@ -9568,21 +9553,9 @@ struct AlignedWriter {
     /// (`SegmentWriter::attends`), so a writer with nothing to answer pays
     /// those compares and no other.
     fault: u8,
-    /// A direct run's writer (`SegmentWriter::set_marks`): its file is the
-    /// run's log, and a write of it the device refuses between two syncs
-    /// is held, not answered (`defer`): every byte stays with the writer,
-    /// nothing past `written` counts, and the next sync writes it at
-    /// `written` and answers the failure first. A seal's or a merge's
-    /// writer answers it where it happens and is given up.
-    defers: bool,
-    /// The write failure held for the next sync to answer
-    /// (`RUN_ATTN_HELD`); once a sync of the file has failed
-    /// (`RUN_ATTN_LOST`), that failure, answered by every sync after it.
+    /// Once a sync of the file has failed (`RUN_ATTN_LOST`), that
+    /// failure, answered by every sync after it.
     held_err: Option<std::io::Error>,
-    /// The bytes handed to the writer when a write of them failed: owed to the file while `synced` is below them
-    /// (`SegmentWriter::owes`). Moved only on a failure; a sync that
-    /// covers them is what pays them.
-    owed_to: u64,
     /// `SegmentOptions::fail_helper_syncs`, handed to the helper.
     fail_helper: Option<std::sync::Arc<AtomicU64>>,
     /// `SegmentOptions::helper_fault`, handed to the helper and asked by
@@ -9638,9 +9611,7 @@ impl AlignedWriter {
             fault: if placed { RUN_FILE_PLACED } else { 0 },
             fail_helper: None,
             helper_fault: None,
-            defers: false,
             held_err: None,
-            owed_to: 0,
         }
     }
 
@@ -9756,12 +9727,9 @@ impl AlignedWriter {
     /// every commit was paired against the held tail.
     fn stream_hash(&mut self, from: usize, to: usize) -> std::io::Result<u32> {
         if !self.buf.is_empty() {
-            if let Err(e) = self.write_buf_with(false) {
-                self.defer(e)?;
-            }
-            if !self.buf.is_empty() {
-                return Ok(self.stream_copy(from, to));
-            }
+            // The file's head, ahead of the stream's first byte.
+            self.write_buf_with(false)?;
+            debug_assert!(self.buf.is_empty(), "a buffer is never behind the stream");
         }
         if self.held_from == self.held_to {
             self.held_from = from;
@@ -10106,56 +10074,6 @@ impl AlignedWriter {
         Ok(())
     }
 
-    /// A write that failed: held for the next sync where the writer
-    /// `defers` -- the failure kept for that sync to answer, the bytes
-    /// owed, and the writer stuck: its piece made larger than any file, so
-    /// that no piece is written before the sync, which writes every held
-    /// byte as one write at `written`, and the bytes after it are buffered
-    /// behind them -- but for the buffer a failed head left, which the
-    /// next commit's stream tries again before it is taken in behind it
-    /// (`stream_hash`). A stuck writer stays stuck for the run's life, one
-    /// write a sync. Answered where the writer does not defer.
-    #[cold]
-    #[inline(never)]
-    fn defer(&mut self, e: std::io::Error) -> std::io::Result<()> {
-        if !self.defers {
-            return Err(e);
-        }
-        if self.held_err.is_none() {
-            self.held_err = Some(e);
-        }
-        self.fault |= RUN_ATTN_HELD;
-        self.piece = STUCK_PIECE;
-        // The boundary kept was the old piece's.
-        self.bound = 0;
-        self.owe();
-        Ok(())
-    }
-
-    /// Everything handed to the writer so far owed to the file.
-    fn owe(&mut self) {
-        let handed = self.pos() + self.buf.len() as u64;
-        self.owed_to = self.owed_to.max(handed);
-        self.fault |= RUN_ATTN_OWED;
-    }
-
-    /// The owed bit cleared once a sync has covered every byte owed: only
-    /// on a sync's cold path, so the sync's own count (`synced_all`) stays
-    /// a count.
-    fn paid(&mut self) {
-        if self.owed_to <= self.synced {
-            self.fault &= !RUN_ATTN_OWED;
-        }
-    }
-
-    /// A write or a flush at a sync that failed: owed, and answered.
-    #[cold]
-    #[inline(never)]
-    fn owing(&mut self, e: std::io::Error) -> std::io::Error {
-        self.owe();
-        e
-    }
-
     /// An fdatasync that failed, the writer's or its helper's: kept, and
     /// the answer of every sync and the finish from here on. Linux reports
     /// a writeback error once per open file description and marks the
@@ -10167,55 +10085,6 @@ impl AlignedWriter {
         self.fault |= RUN_ATTN_LOST;
         self.held_err = Some(std::io::Error::new(e.kind(), e.to_string()));
         e
-    }
-
-    /// What a sync answers before it writes anything: the write failure
-    /// held for it, taken, or a sync's failure, kept -- or nothing, where
-    /// the held failure was met inside a sync that then wrote and synced
-    /// every byte it held (`owed_to` at or below `synced`): that sync's
-    /// `Ok` was true, and answering the failure now would answer it to a
-    /// sync whose batch it has not written, with nothing owed after it.
-    #[cold]
-    #[inline(never)]
-    fn answer_held(&mut self) -> Option<std::io::Error> {
-        if self.fault & RUN_ATTN_LOST != 0 {
-            let e = self.held_err.as_ref().expect("a lost sync is kept");
-            return Some(std::io::Error::new(e.kind(), e.to_string()));
-        }
-        self.fault &= !RUN_ATTN_HELD;
-        let e = self.held_err.take().expect("a held failure");
-        (self.owed_to > self.synced).then_some(e)
-    }
-
-    /// The stream's bytes `from..to` taken into the buffer behind what a
-    /// failed write left there, the file's head first: the held stream
-    /// lands ahead of the buffer, so a stream that cannot be held behind
-    /// a buffer that is not empty goes into it, hashed into the row as the
-    /// buffer hashes, and is written with it at the next sync. Their CRC
-    /// for the marker. Only a stuck writer gets here.
-    #[cold]
-    #[inline(never)]
-    fn stream_copy(&mut self, from: usize, to: usize) -> u32 {
-        debug_assert_eq!(self.stream_held(), 0, "a buffer is never behind the stream");
-        if self.stream_base.is_none() {
-            self.stream_base = Some(self.written + self.buf.len() as u64 - from as u64);
-        }
-        let src = self.stream_src.clone().expect("a stream has its table");
-        let arena = src.stream_arena();
-        let mut whole = 0u32;
-        let mut p = from;
-        while p < to {
-            let part = (to - p).min(arena.block_len() - (p & (arena.block_len() - 1)));
-            let s = arena.slice(p, part);
-            whole = block::crc32_combine(whole, block::crc32(s), part as u64);
-            // Buffered: a stuck writer tries no write before the sync.
-            let _ = std::io::Write::write_all(self, s);
-            p += part;
-        }
-        // The held range is left as it was, empty (asserted above): every
-        // reader of it asks its length (`stream_held`), and the next
-        // `stream_hash` that holds anything starts it at its own `from`.
-        whole
     }
 
     /// The key section starts at `at`, the next byte written: the helper
@@ -10285,22 +10154,15 @@ impl AlignedWriter {
         self.write_buf_with(true)
     }
 
-    /// The buffer written as a whole piece, or, where the write fails and
-    /// the writer defers, held with every byte after it for the next sync:
-    /// the writer is stuck (`defer`), and the rest of the write that filled
-    /// the piece is taken whole behind it. Out of line, so that `write`'s
-    /// loop has one call that returns an answer at its boundary, as it had
-    /// before a failure could be held: with the arm that defers written
-    /// into the loop, the loop's latch had a path through two calls to
-    /// rejoin, and the loop reloaded the write's length from the stack at
-    /// every turn for it, an instruction a write (`write_all`, the seal
-    /// probe of `scripts/cost.sh`).
+    /// The buffer written as a whole piece. Out of line, so that `write`'s
+    /// loop has one call that returns an answer at its boundary: with a
+    /// second arm written into the loop, the loop's latch had a path
+    /// through two calls to rejoin, and the loop reloaded the write's
+    /// length from the stack at every turn for it, an instruction a write
+    /// (`write_all`, the seal probe of `scripts/cost.sh`).
     #[inline(never)]
     fn write_piece(&mut self) -> std::io::Result<()> {
-        match self.write_buf() {
-            Ok(()) => Ok(()),
-            Err(e) => self.defer(e),
-        }
+        self.write_buf()
     }
 
     /// `write_buf`, with the writeback hint or without: the head a stream
@@ -11704,12 +11566,9 @@ impl SegmentWriter {
         self.marked();
         // The whole pieces the batch completed, as the buffer path's
         // buffer went at each boundary; the rest waits for the next. A
-        // piece the device refuses is held for the sync (`defer`): the
-        // batch is the writer's whole by now, and an answer here would
-        // leave it to be handed again.
-        if let Err(e) = self.out.stream_flush(false) {
-            self.out.defer(e)?;
-        }
+        // piece the device refuses is the commit's failure, whose batch
+        // is taken back out of the run (`Db::unwrite_run_batch`).
+        self.out.stream_flush(false)?;
         Ok(())
     }
 
@@ -11737,17 +11596,14 @@ impl SegmentWriter {
     }
 
     /// A sync whose writer has something to answer (`AlignedWriter::fault`):
-    /// a write that failed since the last sync, held for this one, is its
-    /// answer, and the next sync writes it; a sync that failed is every
-    /// sync's answer (`RUN_ATTN_LOST`); a test's armed failure of the
-    /// fdatasync stands in for it.
+    /// a sync that failed is every sync's answer (`RUN_ATTN_LOST`); a
+    /// test's armed failure of the fdatasync stands in for it.
     #[cold]
     #[inline(never)]
     fn sync_attended(&mut self) -> Result<()> {
-        if self.out.fault & (RUN_ATTN_HELD | RUN_ATTN_LOST) != 0 {
-            if let Some(e) = self.out.answer_held() {
-                return Err(e);
-            }
+        if self.out.fault & RUN_ATTN_LOST != 0 {
+            let e = self.out.held_err.as_ref().expect("a lost sync is kept");
+            return Err(std::io::Error::new(e.kind(), e.to_string()));
         }
         let mut fail = self.out.fault & RUN_FAULT_SEAM == RUN_FAULT_SYNC;
         if fail {
@@ -11762,9 +11618,7 @@ impl SegmentWriter {
                 .as_ref()
                 .is_some_and(|f| f.reaches(self.out.get_ref()));
         }
-        self.sync_with(fail, false)?;
-        self.out.paid();
-        Ok(())
+        self.sync_with(fail, false)
     }
 
     /// The sync, its fdatasync failed by a test where `fail`; made on a
@@ -11791,25 +11645,17 @@ impl SegmentWriter {
     /// records the writer holds until a write piece is whole, which a
     /// sync writes before its barrier and a direct run's commit writes
     /// under a policy that does not sync it (`Db::commit_direct`). A write
-    /// the device refuses here is held for the sync that covers the batch,
-    /// as a piece's is between two syncs (`AlignedWriter::defer`), and once
-    /// one is held nothing is written before that sync: the writer holds
-    /// every byte since the failure for it, as it holds a whole piece.
+    /// the device refuses here is the commit's failure, under every
+    /// policy (`Db::unwrite_run_batch`).
     pub(crate) fn write_out(&mut self) -> Result<()> {
-        if self.out.fault & RUN_ATTN_HELD != 0 {
-            return Ok(());
-        }
-        if let Err(e) = self.write_out_with(false) {
-            self.out.defer(e)?;
-        }
-        Ok(())
+        self.write_out_with(false)
     }
 
     /// `write_out`; `hint` as a sync's write has always been, the device
     /// started on the buffer's bytes ahead of the barrier that follows. A
     /// commit that syncs nothing starts nothing: the hint is a device
     /// write a commit, for bytes the next whole piece's hint covers. What
-    /// it fails to write is owed (`AlignedWriter::owing`).
+    /// it fails to write is its caller's failure.
     fn write_out_with(&mut self, hint: bool) -> Result<()> {
         // Records held for a marker that has not come are written, not
         // committed: without their marker the recovery walk stops before
@@ -11825,18 +11671,12 @@ impl SegmentWriter {
         }
         // A streamed writer's tail, held for a whole piece: a sync covers
         // only what is on the file.
-        if let Err(e) = self.out.stream_flush(true) {
-            return Err(self.out.owing(e));
-        }
-        let r = if hint {
+        self.out.stream_flush(true)?;
+        if hint {
             std::io::Write::flush(&mut self.out)
         } else {
             self.out.flush_unhinted()
-        };
-        if let Err(e) = r {
-            return Err(self.out.owing(e));
         }
-        Ok(())
     }
 
     /// A test's: the next write of the file fails having written nothing,
@@ -11853,16 +11693,9 @@ impl SegmentWriter {
         self.out.fault = (self.out.fault & !RUN_FAULT_SEAM) | RUN_FAULT_SYNC;
     }
 
-    /// Whether bytes handed to the writer are owed to the file: a write of
-    /// them failed, and no sync has covered them since. A failed sync owes
-    /// nothing; it is kept (`sync_lost`).
-    pub(crate) fn owes(&self) -> bool {
-        self.out.owed_to > self.out.synced
-    }
-
     /// Whether the writer has anything a call with nothing new for the run
     /// may have to look at (`AlignedWriter::fault`): one byte, nonzero for
-    /// a seam, a held write, a lost sync or bytes owed; `owes` is the answer.
+    /// a seam or a lost sync.
     #[inline(always)]
     pub(crate) fn attends(&self) -> bool {
         self.out.fault != 0
@@ -12109,10 +11942,6 @@ impl SegmentWriter {
     /// the first key; a marker on a writer without it is an error.
     pub fn set_marks(&mut self, on: bool) {
         self.marks = on;
-        // A marked file is a run's log, and a write it fails is the
-        // failure of the commit that made it, under every policy
-        // (`Db::unwrite_run_batch`): nothing is held for a later sync.
-        self.out.defers = false;
         // A marking writer hashes every record for its markers and folds
         // the row's pieces out of the same pass, so the helper only syncs;
         // where the row is left to the close, the helper hashes as before.
@@ -46736,8 +46565,7 @@ impl Db {
     /// store kept for its next commit, below. The one exception is a
     /// failed sync -- the log's fdatasync, a closed file's, an ordered
     /// run's, the directory barrier a new name needs where no guard can
-    /// be made -- and a write an ordered run's writer held from a commit
-    /// before this one (`SyncPolicy`): the batch
+    /// be made: the batch
     /// is dropped from what this process reads, but its bytes may be on
     /// the device, so whether a reopened store holds it is not known
     /// until it is reopened, and the failure is kept: this commit and
@@ -47083,13 +46911,14 @@ impl Db {
     /// a sync of what the writer holds would put the batch on the file
     /// whole, marker and all, for a kill before the cut to leave an open.
     ///
+    /// The file holds every commit before this one under every policy,
+    /// since each commit writes its batch out and a write the device
+    /// refuses is that commit's failure, so the cut finds its records.
+    ///
     /// A step of this that fails is kept by the caller (`Db::lost`): a
-    /// file that lacks a record a commit made, which is a write the
-    /// writer holds from a commit before this one, between two syncs of a
-    /// policy that does not sync every commit, and cannot be written
-    /// apart from the batch behind it; the cut and its sync; the writer
-    /// over the file; a frozen list with no room behind a seal queue that
-    /// stopped; and the close.
+    /// file that lacks a record a commit made, which no path leaves; the
+    /// cut and its sync; the writer over the file; a frozen list with no
+    /// room behind a seal queue that stopped; and the close.
     #[cold]
     #[inline(never)]
     fn unwrite_run_batch(&mut self) -> Result<()> {
@@ -47425,13 +47254,9 @@ impl Db {
         // (`run_commit_failed`). What a log that holds its commits keeps
         // (`SyncPolicy::Explicit`) is committed batches, which a run may
         // open over: no frame of the run's, and nothing to close.
-        // Batches whose write a `sync` or a `flush` failed are owed by the
-        // run's file (`SegmentWriter::owes`), and this call writes them
-        // again; the writer's one byte of attention says whether to ask
-        // (`SegmentWriter::attends`).
-        if self.direct.as_ref().is_some_and(|d| d.w.0.attends()) {
-            return self.run_attended();
-        }
+        // Nothing of the run is owed either: a write of its file that
+        // failed was its commit's failure, whose batch was taken back
+        // out of the run (`unwrite_run_batch`).
         Ok(())
     }
 
@@ -47726,54 +47551,6 @@ impl Db {
         Ok(())
     }
 
-    /// A call with nothing new for the run whose writer has something to
-    /// attend to (`SegmentWriter::attends`): the batches owed written again
-    /// (`run_again`), and otherwise nothing, since a seam armed or a lost
-    /// sync (kept by the store, `Db::lost`) owes nothing.
-    #[cold]
-    #[inline(never)]
-    fn run_attended(&mut self) -> Result<()> {
-        if self.direct.as_ref().is_some_and(|d| d.w.0.owes()) {
-            return self.run_again();
-        }
-        Ok(())
-    }
-
-    /// Batches of the run owed by its file (`SegmentWriter::owes`) --
-    /// committed, and left unwritten or unsynced by a `sync` or a `flush`
-    /// whose write of the run's file failed -- written again and synced by
-    /// a call with nothing new for the run: a commit of nothing, a `sync`,
-    /// a `flush`, whatever the policy, since the count the policy syncs by
-    /// is spent. In the clear that sync stands in for the policy's, so
-    /// whatever was written before the run and left unsynced
-    /// (`owes_sync`) is synced first, as a due commit syncs it, and a log
-    /// sync that fails is the answer with nothing of the run synced: the
-    /// batches still owed, whether or not `sync_wal` kept the error, so
-    /// the next call syncs the log first again. Under a cipher the
-    /// batches were logged by their commits, as their policy left them,
-    /// and the log is their durable form: synced here where it holds
-    /// frames no sync covered.
-    #[cold]
-    #[inline(never)]
-    fn run_again(&mut self) -> Result<()> {
-        if self.mem().after & RUN_LOGGED == 0 && self.owes_sync() {
-            self.sync_wal()?;
-        }
-        self.sync_run()?;
-        self.unsynced = 0;
-        // The directory a rotation owes its new file is not asked apart:
-        // a loose rotation leaves its file in `loose_wals` beside it, a
-        // chained one pays it at once or keeps its failure
-        // (`rotate_wal`), and `sync_wal` pays it before it empties
-        // `loose_wals`.
-        if self.mem().after & RUN_LOGGED != 0
-            && (self.wal.frames_unsynced() || !self.loose_wals.is_empty())
-        {
-            self.sync_wal()?;
-        }
-        Ok(())
-    }
-
     /// The open run's file synced, and the directory's entry for its temp
     /// name behind a barrier once: what a sync by policy is to the run in
     /// progress. A sync of a file promises the file and not the entry that
@@ -47816,9 +47593,8 @@ impl Db {
     }
 
     /// A failed sync of the run's file: a write's failure is the answer,
-    /// and what it was to write is owed (`run_again`) where it was
-    /// committed already, or the commit's failure where it is the batch
-    /// being committed (`run_commit_failed`); an fdatasync's, the writer's
+    /// the failure of the commit whose batch it was to write
+    /// (`run_commit_failed`); an fdatasync's, the writer's
     /// or its helper's, is kept (`Db::lost`), since no later sync of the
     /// file is one the device's answer can be trusted for.
     #[cold]
@@ -49273,9 +49049,7 @@ impl Db {
     /// from until a manifest names the segment (`SyncPolicy`). After a
     /// failed sync of the log or
     /// of an ordered run's file every `sync` answers that error until the
-    /// store is reopened (`SyncPolicy`); a write of the run's file held
-    /// from a commit that did not sync is written again and synced here,
-    /// or its error answered.
+    /// store is reopened (`SyncPolicy`).
     ///
     /// A seal that fails, at any step, stops the seal queue until the store
     /// is reopened (`SyncPolicy`), and a `sync` answers the failure where
