@@ -64,8 +64,8 @@
 //!   compact form where it has one (`zfile`), under the same key, each
 //!   envelope bound to its kind and its token (`crypt::encrypt_for`), so
 //!   that none opens in another's place. The
-//!   names say nothing: a segment's own name carries its fences, sixteen
-//!   bytes of two keys, and lives in the manifest. No manifest names the
+//!   names say nothing: a segment's own name carries its fences, the
+//!   first bytes of two keys, and lives in the manifest. No manifest names the
 //!   two beside a segment: each is a function of its segment, checked
 //!   against it where it is opened and made again where it is missing.
 //! - `manifest`, `manifest.alt`: the slots, each sealed under the store's
@@ -1230,6 +1230,105 @@ pub(crate) fn kill_one(dir: &Path) {
     }
 }
 
+/// The longest name of the engine's that a directory is given as it is.
+/// A partition's name carries its fences in hex (`db::FENCE_CAP`), and a
+/// directory holds a name of 255 bytes at most; a guard's suffix and a
+/// temp name's ride on it.
+const NAME_FITS: usize = 200;
+
+/// The name a directory holds the engine's file `name` under: its own,
+/// or, for one longer than `NAME_FITS`, its fields before the fences --
+/// the kind, the id and the covered sequence, which the open reads off a
+/// listing -- and a hash of the whole in place of the rest. The whole name
+/// is the manifest's, which is where a fence lives for every kind of
+/// store; a store under a cipher gives the directory no name of the
+/// engine's at all, and one kept in one file only those of the files its
+/// table does not hold, a run of ordered ingest's segment among them.
+pub(crate) fn fitted(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.len() <= NAME_FITS {
+        return std::borrow::Cow::Borrowed(name);
+    }
+    long_names();
+    std::borrow::Cow::Owned(fitted_slow(name))
+}
+
+/// The bit of `VAULTS` that says a name past `NAME_FITS` has been made in
+/// this process, or read off a slot: set, never cleared. With it the
+/// door's one load (`behind`) is nonzero for every path, and the slow side
+/// gives a file of a directory's own whose name is past what the
+/// directory takes its short form (`Behind::Fitted`). A process that has
+/// met no such name asks nothing of a path but that load, as before a
+/// name could be so long.
+const LONG_NAMES: usize = 1 << (usize::BITS - 1);
+
+/// A name past `NAME_FITS` may reach the door from here on.
+#[cold]
+fn long_names() {
+    VAULTS.fetch_or(LONG_NAMES, Ordering::AcqRel);
+}
+
+/// A fence of `len` bytes is about to be written into a segment's name
+/// (`db::fence_hex`): where two of them could take a name past
+/// `NAME_FITS`, the door is told before the name reaches it
+/// (`long_names`). Told of every such fence, the door is told of every
+/// such name; `behind` holds a path it answers on its one load to that.
+#[inline]
+pub(crate) fn fence_named(len: usize) {
+    // A partition's name: its kind, id, sequence and suffix, 35 bytes,
+    // and two fences in hex.
+    if 35 + 4 * len > NAME_FITS {
+        long_names();
+    }
+}
+
+#[cold]
+fn fitted_slow(name: &str) -> String {
+    fitted_by(name, name_hash(name))
+}
+
+/// FNV-1a over a name's bytes: what a short form carries of the whole.
+fn name_hash(name: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in name.as_bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// The short form of `name` around the hash `h` of it.
+fn fitted_by(name: &str, h: u64) -> String {
+    let head = match name.match_indices('-').nth(2) {
+        Some((i, _)) if i <= 64 => &name[..i],
+        _ => &name[..name.floor_char_boundary(64)],
+    };
+    let ext = name
+        .rfind('.')
+        .filter(|&i| name.len() - i <= 8 && !name[i..].contains('-'))
+        .map_or("", |i| &name[i..]);
+    format!("{head}-={h:016x}{ext}")
+}
+
+/// Whether the engine's names `a` and `b`, which differ, are one name in
+/// the directory at `dir`: two past what a directory takes whose short
+/// forms are the same, in a store of files.
+pub(crate) fn one_name(dir: &Path, a: &str, b: &str) -> bool {
+    #[cfg(test)]
+    if a.len() > NAME_FITS && b.len() > NAME_FITS && lock(&ONE_NAME_IN).as_deref() == Some(dir) {
+        return true;
+    }
+    matches!(stored(dir), Stored::Files) && one_name_by(a, b, name_hash)
+}
+
+/// `one_name` for a store of files, by the hash `hash` of a name.
+fn one_name_by(a: &str, b: &str, hash: impl Fn(&str) -> u64) -> bool {
+    a.len() > NAME_FITS && b.len() > NAME_FITS && fitted_by(a, hash(a)) == fitted_by(b, hash(b))
+}
+
+/// A test's: the directory in which every two long names of one segment
+/// are taken for one name (`one_name`), as two whose hashes collide are.
+#[cfg(test)]
+pub(crate) static ONE_NAME_IN: Mutex<Option<PathBuf>> = Mutex::new(None);
+
 /// How the store in a directory is kept, for the one caller that writes
 /// what names its files (`db::manifest_image`): as files of the directory,
 /// under a cipher, or in one file. One load for a store of files.
@@ -1266,12 +1365,26 @@ enum Behind {
     Plain,
     Vault(Arc<Vault>, String),
     One(Arc<One>, String),
+    /// A file of a directory's own whose name is past what a directory
+    /// takes (`NAME_FITS`), as the path the directory holds it under
+    /// (`fitted`): a file of a store of files, or of a store kept in one
+    /// file a file its table does not hold. Each door function goes round
+    /// again with that path, which is a plain one.
+    Fitted(PathBuf),
 }
 
-/// `Behind` for `path`: one load where no such store is open.
+/// `Behind` for `path`: one load where no such store is open and no name
+/// past `NAME_FITS` has been met (`LONG_NAMES`). A path answered on that
+/// load is one a directory takes as it is: whoever makes a longer name
+/// says so first (`fence_named`, `fitted`), which the assertion holds.
 #[inline]
 fn behind(path: &Path) -> Behind {
     if VAULTS.load(Ordering::Acquire) == 0 {
+        debug_assert!(
+            path.file_name().is_none_or(|n| n.len() <= NAME_FITS),
+            "a name past what a directory takes reached the door unannounced: {}",
+            path.display()
+        );
         return Behind::Plain;
     }
     behind_slow(path)
@@ -1282,12 +1395,49 @@ fn behind_slow(path: &Path) -> Behind {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
         return Behind::Plain;
     };
+    let fitted = || match name.len() > NAME_FITS {
+        true => Behind::Fitted(path.with_file_name(fitted_slow(name))),
+        false => Behind::Plain,
+    };
+    if VAULTS.load(Ordering::Acquire) == LONG_NAMES {
+        return fitted();
+    }
     if let Some(o) = lock(&ONES).iter().find(|o| o.dir == dir) {
+        // A file its table holds is the table's, under its whole name;
+        // any other is the directory's own.
+        if name.len() > NAME_FITS && !o.holds(name) {
+            return fitted();
+        }
         return Behind::One(o.clone(), name.to_string());
     }
     match lock(&REGISTRY).iter().find(|v| v.decoy == dir) {
         Some(v) => Behind::Vault(v.clone(), name.to_string()),
-        None => Behind::Plain,
+        None => fitted(),
+    }
+}
+
+/// A door function gone round again with the path a directory holds a
+/// long-named file under (`Behind::Fitted`): out of the function's line
+/// and through a pointer, so that the function is no caller of itself and
+/// the compiler lays it out, and into its callers, as it did before it
+/// had this arm.
+#[cold]
+#[inline(never)]
+fn round<R>(short: &Path, again: fn(&Path) -> R) -> R {
+    again(short)
+}
+
+/// `path` as its directory holds it: the short form's path for a file of
+/// the directory's own whose name is past what a directory takes
+/// (`Behind::Fitted`), and itself otherwise. For the guards, which keep
+/// their record by the directory's names.
+fn own(path: &Path) -> std::borrow::Cow<'_, Path> {
+    if path.file_name().is_none_or(|n| n.len() <= NAME_FITS) {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    match behind_slow(path) {
+        Behind::Fitted(p) => std::borrow::Cow::Owned(p),
+        _ => std::borrow::Cow::Borrowed(path),
     }
 }
 
@@ -4156,6 +4306,7 @@ impl std::fmt::Debug for File {
 pub(crate) fn create(path: impl AsRef<Path>) -> Result<File> {
     let path = path.as_ref();
     let f = match behind(path) {
+        Behind::Fitted(p) => return create(p),
         Behind::Plain => OsFile::create(path),
         Behind::Vault(v, name) if passes(&name) => OsFile::create(v.real.join(name)),
         Behind::Vault(v, name) => v.make(&name),
@@ -4170,7 +4321,9 @@ pub(crate) fn create(path: impl AsRef<Path>) -> Result<File> {
 /// file it would otherwise learn of a page at a time (`Coming`). Nothing
 /// for a plain store, whose files are the page cache's.
 pub(crate) fn expect(path: impl AsRef<Path>, bytes: u64) {
-    match behind(path.as_ref()) {
+    let path = path.as_ref();
+    match behind(path) {
+        Behind::Fitted(_) => {}
         Behind::Plain => {}
         Behind::Vault(v, name) => {
             if !passes(&name) {
@@ -4194,6 +4347,7 @@ pub(crate) fn create_rw(path: impl AsRef<Path>) -> Result<File> {
             .open(p)
     };
     let f = match behind(path) {
+        Behind::Fitted(p) => return create_rw(p),
         Behind::Plain => plain(path),
         Behind::Vault(v, name) if passes(&name) => plain(&v.real.join(name)),
         Behind::Vault(v, name) => v.make(&name),
@@ -4207,6 +4361,7 @@ pub(crate) fn create_rw(path: impl AsRef<Path>) -> Result<File> {
 pub(crate) fn open(path: impl AsRef<Path>) -> Result<File> {
     let path = path.as_ref();
     let f = match behind(path) {
+        Behind::Fitted(p) => return open(p),
         Behind::Plain => OsFile::open(path),
         Behind::Vault(v, name) if passes(&name) => OsFile::open(v.real.join(name)),
         Behind::Vault(v, name) => v.reopen_written(&name),
@@ -4224,6 +4379,7 @@ pub(crate) fn open_write(path: impl AsRef<Path>) -> Result<File> {
     let path = path.as_ref();
     let plain = |p: &Path| OpenOptions::new().write(true).open(p);
     let f = match behind(path) {
+        Behind::Fitted(p) => return open_write(p),
         Behind::Plain => plain(path),
         Behind::Vault(v, name) if passes(&name) => plain(&v.real.join(name)),
         Behind::Vault(v, name) => v.rewrite(&name, false),
@@ -4241,6 +4397,7 @@ pub(crate) fn open_rw(path: impl AsRef<Path>) -> Result<File> {
     let path = path.as_ref();
     let plain = |p: &Path| OpenOptions::new().read(true).write(true).open(p);
     let f = match behind(path) {
+        Behind::Fitted(p) => return open_rw(p),
         Behind::Plain => plain(path),
         Behind::Vault(v, name) if passes(&name) => plain(&v.real.join(name)),
         Behind::Vault(v, name) => v.rewrite(&name, false),
@@ -4267,6 +4424,7 @@ pub(crate) fn open_append(path: impl AsRef<Path>) -> Result<File> {
             .open(p)
     };
     let f = match behind(path) {
+        Behind::Fitted(p) => return open_append(p),
         Behind::Plain => plain(path),
         Behind::Vault(v, name) if passes(&name) => plain(&v.real.join(name)),
         Behind::Vault(v, name) => match v.rewrite(&name, true) {
@@ -4310,6 +4468,7 @@ pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {
             .open(p)
     };
     let f = match behind(path) {
+        Behind::Fitted(p) => return round(&p, |p| open_slot(p)),
         Behind::Plain => plain(path),
         Behind::Vault(v, name) if passes(&name) => plain(&v.real.join(name)),
         Behind::Vault(v, name) => match v.rewrite(&name, false) {
@@ -4348,6 +4507,7 @@ pub(crate) fn read(path: impl AsRef<Path>) -> Result<Vec<u8>> {
     use crate::bytes::Bytes;
     let path = path.as_ref();
     match behind(path) {
+        Behind::Fitted(p) => read(p),
         Behind::Plain => std::fs::read(path),
         Behind::Vault(v, name) if passes(&name) => std::fs::read(v.real.join(name)),
         Behind::Vault(v, name) => {
@@ -4377,6 +4537,8 @@ pub(crate) fn read(path: impl AsRef<Path>) -> Result<Vec<u8>> {
 pub(crate) fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<u64> {
     let (from, to) = (from.as_ref(), to.as_ref());
     match (behind(from), behind(to)) {
+        (Behind::Fitted(f), _) => copy(f, to),
+        (_, Behind::Fitted(t)) => copy(from, t),
         (Behind::Plain, Behind::Plain) => std::fs::copy(from, to),
         // A file of a store's data file is copied out of it, into a file
         // of its own (`One::copy_out`); any other file of that store's
@@ -4413,7 +4575,12 @@ static GUARDS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 /// The guard of `path`: its name with `.guard` after it, in the same
 /// directory, so a store under a cipher passes it to the directory where
 /// it passes the file (`passes`).
+///
+/// The name is the one the directory holds the file under (`fit`), so a
+/// guard of a file whose own name is past what a directory takes stands
+/// beside its short form, and the open that strips the suffix finds that.
 pub(crate) fn guard_path(path: &Path) -> PathBuf {
+    let path = own(path);
     let mut g = path.as_os_str().to_os_string();
     g.push(GUARD_SUFFIX);
     PathBuf::from(g)
@@ -4445,6 +4612,8 @@ pub(crate) fn guard(path: &Path) -> Result<()> {
 
 /// A guard an open found beside its file, kept as `guard` keeps one.
 pub(crate) fn adopt_guard(path: &Path) {
+    let fitted = own(path);
+    let path: &Path = &fitted;
     let mut gs = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
     if !gs.iter().any(|p| p == path) {
         gs.push(path.to_path_buf());
@@ -4462,6 +4631,8 @@ pub(crate) fn forget_guards(dir: &Path) {
 
 /// Whether `path` stands guarded, for a test.
 pub(crate) fn guarded(path: &Path) -> bool {
+    let fitted = own(path);
+    let path: &Path = &fitted;
     GUARDS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -4476,6 +4647,8 @@ pub(crate) fn guarded(path: &Path) -> bool {
 #[cold]
 #[inline(never)]
 fn unguard(path: &Path) -> Result<()> {
+    let fitted = own(path);
+    let path: &Path = &fitted;
     let mut gs = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(i) = gs.iter().position(|p| p == path) else {
         return Ok(());
@@ -4502,6 +4675,15 @@ pub(crate) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()>
         unguard(from)?;
     }
     match (behind(from), behind(to)) {
+        // A file the table holds keeps its home under its new name, whole.
+        (Behind::One(o, a), Behind::Fitted(_)) if o.holds(&a) && from.parent() == to.parent() => {
+            let b = to.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            o.rename(&a, b)
+                .map(|_| ())
+                .ok_or_else(|| Error::other("a rename of a file the table lost"))
+        }
+        (Behind::Fitted(f), _) => rename(f, to),
+        (_, Behind::Fitted(t)) => rename(from, t),
         (Behind::Plain, Behind::Plain) => std::fs::rename(from, to),
         (Behind::Vault(v, a), Behind::Vault(w, b))
             if Arc::ptr_eq(&v, &w) && passes(&a) == passes(&b) =>
@@ -4543,6 +4725,7 @@ pub(crate) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()>
 pub(crate) fn open_mapped(path: impl AsRef<Path>) -> Result<(File, Mapped)> {
     let path = path.as_ref();
     match behind(path) {
+        Behind::Fitted(p) => open_mapped(p),
         Behind::Plain => Ok((File::os(OsFile::open(path)?), Mapped(None))),
         Behind::Vault(v, name) if passes(&name) => {
             Ok((File::os(OsFile::open(v.real.join(name))?), Mapped(None)))
@@ -4562,6 +4745,14 @@ pub(crate) fn open_mapped(path: impl AsRef<Path>) -> Result<(File, Mapped)> {
 pub(crate) fn hard_link(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
     let (from, to) = (from.as_ref(), to.as_ref());
     match (behind(from), behind(to)) {
+        // A file the table holds keeps its home under its new name, whole.
+        (Behind::One(o, a), Behind::Fitted(_)) if o.holds(&a) && from.parent() == to.parent() => {
+            let b = to.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            o.link(&a, b)
+                .unwrap_or_else(|| Err(Error::other("a link of a file the table lost")))
+        }
+        (Behind::Fitted(f), _) => hard_link(f, to),
+        (_, Behind::Fitted(t)) => hard_link(from, t),
         (Behind::Plain, Behind::Plain) => std::fs::hard_link(from, to),
         (Behind::Vault(v, a), Behind::Vault(w, b))
             if Arc::ptr_eq(&v, &w) && passes(&a) == passes(&b) =>
@@ -4607,6 +4798,7 @@ pub(crate) fn remove_file(path: impl AsRef<Path>) -> Result<()> {
         ));
     }
     match behind(path) {
+        Behind::Fitted(p) => remove_file(p),
         Behind::Plain => std::fs::remove_file(path),
         Behind::Vault(v, name) if passes(&name) => std::fs::remove_file(v.real.join(name)),
         Behind::Vault(v, name) => v.remove(&name),
@@ -4621,6 +4813,7 @@ pub(crate) fn remove_file(path: impl AsRef<Path>) -> Result<()> {
 pub(crate) fn exists(path: impl AsRef<Path>) -> bool {
     let path = path.as_ref();
     match behind(path) {
+        Behind::Fitted(p) => exists(p),
         Behind::Plain => path.exists(),
         Behind::Vault(v, name) if passes(&name) => v.real.join(name).exists(),
         Behind::Vault(v, name) => lock(&v.files).contains_key(&name),
@@ -4634,6 +4827,7 @@ pub(crate) fn on_device(path: impl AsRef<Path>) -> bool {
     let path = path.as_ref();
     note("on_device", path);
     match behind(path) {
+        Behind::Fitted(p) => on_device(p),
         Behind::Plain => path.exists(),
         Behind::Vault(v, name) if passes(&name) => v.real.join(name).exists(),
         Behind::Vault(v, name) => v.on_device(&name),
@@ -4653,7 +4847,7 @@ pub(crate) fn shown(dir: impl AsRef<Path>, name: &str) -> String {
 
 /// What the cache and the store's messages call the engine's file `name`,
 /// whose envelope is `disk` where it has one. The engine's names carry
-/// keys -- a partition's are its fences, sixteen bytes of two keys, which
+/// keys -- a partition's are its fences, the first bytes of two keys, which
 /// a store under a cipher keeps out of its directory -- and a message is
 /// written to whatever logs it. So the label is the name's first field and
 /// its extension, which say what kind of file it is (the cache's counts of
@@ -4685,6 +4879,7 @@ pub(crate) fn holds_envelopes(dir: impl AsRef<Path>) -> Result<bool> {
 pub(crate) fn is_file(path: impl AsRef<Path>) -> bool {
     let path = path.as_ref();
     match behind(path) {
+        Behind::Fitted(p) => is_file(p),
         Behind::Plain => path.is_file(),
         Behind::Vault(v, name) if passes(&name) => v.real.join(name).is_file(),
         Behind::Vault(v, name) => lock(&v.files).contains_key(&name),
@@ -4696,6 +4891,7 @@ pub(crate) fn is_file(path: impl AsRef<Path>) -> bool {
 pub(crate) fn len(path: impl AsRef<Path>) -> Result<u64> {
     let path = path.as_ref();
     match behind(path) {
+        Behind::Fitted(p) => len(p),
         Behind::Plain => Ok(std::fs::metadata(path)?.len()),
         Behind::Vault(v, name) if passes(&name) => Ok(std::fs::metadata(v.real.join(name))?.len()),
         Behind::Vault(v, name) => v.len(&name),
@@ -5118,6 +5314,7 @@ pub(crate) fn trace_io(dir: &Path, on: bool) -> Vec<(&'static str, PathBuf)> {
 pub(crate) fn real(path: impl AsRef<Path>) -> PathBuf {
     let path = path.as_ref();
     match behind(path) {
+        Behind::Fitted(p) => p,
         Behind::Vault(v, name) if passes(&name) => v.real.join(name),
         _ => path.to_path_buf(),
     }
@@ -5226,6 +5423,7 @@ pub(crate) fn ride(path: impl AsRef<Path>) {
 pub(crate) fn clear_file(path: impl AsRef<Path>) -> bool {
     let path = path.as_ref();
     match behind(path) {
+        Behind::Fitted(p) => clear_file(p),
         Behind::Plain => path.is_file(),
         Behind::One(o, name) => o.holds(&name) || path.is_file(),
         Behind::Vault(..) => false,
@@ -5239,6 +5437,7 @@ pub(crate) fn clear_file(path: impl AsRef<Path>) -> bool {
 pub(crate) fn map_clear(path: impl AsRef<Path>) -> Result<MmapBytes> {
     let path = path.as_ref();
     match behind(path) {
+        Behind::Fitted(p) => map_clear(p),
         Behind::Plain => MmapBytes::open(path),
         Behind::One(o, name) => match o.map(&name) {
             Some(m) => m,
@@ -5258,6 +5457,7 @@ pub(crate) fn map_clear(path: impl AsRef<Path>) -> Result<MmapBytes> {
 pub(crate) fn map(path: impl AsRef<Path>) -> Result<MmapBytes> {
     let path = path.as_ref();
     match behind(path) {
+        Behind::Fitted(p) => round(&p, |p| map(p)),
         Behind::Plain => MmapBytes::open(path),
         Behind::Vault(v, name) if passes(&name) => MmapBytes::open(&v.real.join(name)),
         Behind::Vault(v, name) => Ok(MmapBytes::paged(v.page_of(&name)?)),
@@ -5304,6 +5504,54 @@ pub(crate) fn hold(dir: impl AsRef<Path>) -> Option<pager::Hold> {
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod tests {
     use super::*;
+
+    /// A name past what a directory takes stands there under its kind,
+    /// id and sequence and a hash of the whole; a name within it stands
+    /// as it is. Two long names of one segment are one name there exactly
+    /// where their hashes collide, which is made here by a hash that
+    /// answers every name alike, and never where the names' segments
+    /// differ.
+    #[test]
+    fn a_long_name_stands_under_its_fields_and_a_hash_of_the_whole() {
+        let short = "par-00000007-0000000000000042-6b30-6b31.sup";
+        assert_eq!(fitted(short), short);
+        let long = |id: u32, hi: u8| {
+            format!(
+                "par-{id:08}-0000000000000042-{}-{}.sup",
+                "6b".repeat(120),
+                hex2(hi)
+            )
+        };
+        fn hex2(b: u8) -> String {
+            format!("{b:02x}")
+        }
+        let (a, b) = (long(7, 1), long(7, 2));
+        let fa = fitted(&a).into_owned();
+        assert!(
+            fa.len() < 64
+                && fa.starts_with("par-00000007-0000000000000042-=")
+                && fa.ends_with(".sup")
+        );
+        assert_ne!(fa, fitted(&b), "two names, two hashes");
+        assert_eq!(fa, fitted(&a), "a function of the name");
+        assert!(!one_name_by(&a, &b, name_hash), "no collision");
+        assert!(one_name_by(&a, &b, |_| 9), "a collision built");
+        assert!(!one_name_by(&a, &long(8, 1), |_| 9), "another segment's");
+        assert!(
+            !one_name_by(short, &b, |_| 9),
+            "a name the directory takes whole"
+        );
+        assert!(!one_name_by(&a, short, |_| 9));
+        // A guard stands beside the name the directory holds, so the open
+        // that strips its suffix finds the file's.
+        let dir = Path::new("/nowhere/a-store");
+        let guard = guard_path(&dir.join(&a));
+        assert_eq!(guard, dir.join(format!("{fa}{GUARD_SUFFIX}")));
+        assert_eq!(
+            guard_path(&dir.join(short)),
+            dir.join(format!("{short}{GUARD_SUFFIX}"))
+        );
+    }
     use crate::bytes::Bytes;
 
     /// A test's: the next `remove_file` of this path fails between its
