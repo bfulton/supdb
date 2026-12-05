@@ -2300,7 +2300,8 @@ fn a_run_of_tied_keys_in_a_store_kept_in_one_file_lands_under_a_short_name() {
 ///   …, which is missing from the directory; nothing was removed").
 #[test]
 fn a_build_from_before_reads_a_long_fence_whole_or_finds_its_name_missing() {
-    let load = |name: &str, prefix: &[u8]| -> (PathBuf, Vec<(Vec<u8>, Option<Vec<u8>>)>) {
+    type Fences = Vec<(Vec<u8>, Option<Vec<u8>>)>;
+    let load = |name: &str, prefix: &[u8]| -> (PathBuf, Fences) {
         let d = scratch(name);
         let mut db = Db::create(
             &d,
