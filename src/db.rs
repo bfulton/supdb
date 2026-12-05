@@ -45635,10 +45635,17 @@ impl Db {
                 SyncPolicy::EveryN(n) => self.unsynced >= n.max(1),
                 SyncPolicy::Explicit => false,
             };
+            // A commit that does not sync marks here, before the upkeep
+            // is handed over: nothing stands between its write and its
+            // mark, and a thread handed the batch ahead of the mark began
+            // its pass over a table that read the batch as staged.
+            if !due {
+                self.r.mem().commit(self.wkey.writing());
+            }
             // The upkeep handed over before the barrier, so the thread
             // works while the device syncs -- unless a seal's phase is to
             // be landed, whose publish would take it straight back. It is
-            // named the batch's own position, which the mark below takes
+            // named the batch's own position, which the mark takes
             // (`hand_over_upkeep`).
             let (readable, sealed) = self.seal_due();
             if background && !(readable || sealed) {
@@ -45648,12 +45655,12 @@ impl Db {
                 if let Err(e) = self.sync_wal() {
                     return Err(self.sync_failed(e));
                 }
+                // The mark, behind the sync where the commit syncs: what
+                // a handle reads as committed is what the policy has made
+                // durable. Before it, a failed sync left the batch read
+                // by every handle and on no device.
+                self.r.mem().commit(self.wkey.writing());
             }
-            // The mark, behind the sync where the commit syncs: what a
-            // handle reads as committed is what the policy has made
-            // durable. Before it, a failed sync left the batch read by
-            // every handle and on no device.
-            self.r.mem().commit(self.wkey.writing());
             self.rotate_wal_by_size();
         }
         // The batch is committed, and nothing from here fails the commit.
