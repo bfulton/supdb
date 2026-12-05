@@ -318,6 +318,10 @@ for g in $groups; do
       # web/crypt.mjs; tests/data/crypt-v2.bin is what holds the two to one
       # answer, and this is the half of that the test group does not run.
       node web/crypt.test.mjs
+      # The range cache held to its own contract over an OPFS whose worker
+      # is killed at every storage call: a read answers with the object's
+      # bytes or throws.
+      node web/cache.test.mjs
       # The browser reader held to the hostile-input cases the segment
       # readers are held to (tests/hostile.rs writes them, the module reads
       # them): a trap, a misread or an open of a case every reader refuses

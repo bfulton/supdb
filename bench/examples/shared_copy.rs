@@ -2,7 +2,11 @@
 //! that writes (`MemTable::lean_overwrite`, its copy `racy_copy_in`), the
 //! read of the keys it updated, which the live shared table answers with a
 //! copy under the record's lock (`MemTable::lean_read`, `racy_copy_out`),
-//! and the handle's read-modify-write, which does both.
+//! and the handle's read-modify-write, which does both; then the
+//! read-modify-writes that cannot overwrite where the value lies and lay
+//! their value down instead (`MemTable::rmw_shared`): of a value of another
+//! length than the key holds, which reads the one value, and of a key
+//! appended to, which reads two.
 //!
 //!   shared_copy KEYS fixed|mixed random|sorted wide|words REPS
 //!
@@ -29,11 +33,13 @@
 //! phase timed apart and left out.
 //!
 //! Each phase is a function of its own, out of line (`updates`, `reads`,
-//! `rmws`), run once for the first operation and once for the rest, so
-//! that callgrind's toggle on its exact name counts the phase's operations
-//! and nothing else: `scripts/cost.sh`'s `shared_update`, `shared_read` and
-//! their `_mixed` twins (`--toggle-collect=shared_copy::reads`, a phase's
-//! instructions over KEYS, up to 200,000, operations).
+//! `rmws`, `rmws_resized`, `rmws_appended`), run once for the first
+//! operation and once for the rest, so that callgrind's toggle on its exact
+//! name counts the phase's operations and nothing else: `scripts/cost.sh`'s
+//! `shared_update`, `shared_read` and their `_mixed` twins, and its
+//! `shared_rmw`, `shared_rmw_resized` and `shared_rmw_appended`
+//! (`--toggle-collect=shared_copy::reads`, a phase's instructions over
+//! KEYS, up to 200,000, operations).
 
 use std::time::Instant;
 use supdb::{Db, Options, SyncPolicy, Upkeep};
@@ -69,6 +75,17 @@ fn vlen(i: u64, mixed: bool) -> usize {
         1 + (mix(i ^ 0x5555) % 256) as usize
     } else {
         100
+    }
+}
+
+/// A length other than `len` that a value may have, for a
+/// read-modify-write that is not to find its value's length where it
+/// writes: one byte shorter, or two bytes for a value of one.
+fn other_len(len: usize) -> usize {
+    if len > 1 {
+        len - 1
+    } else {
+        2
     }
 }
 
@@ -151,7 +168,8 @@ fn reads(r: &supdb::Reader, keys: &[Vec<u8>], sink: &mut Sink, at: std::ops::Ran
 }
 
 /// The read-modify-writes of operations `at`, each old value handed to
-/// `sink`.
+/// `sink`: each of a value of the length its key holds, which the shared
+/// table overwrites where it lies.
 #[inline(never)]
 fn rmws(
     r: &supdb::Reader,
@@ -160,11 +178,64 @@ fn rmws(
     sink: &mut Sink,
     at: std::ops::Range<usize>,
 ) {
+    rmws_of(r, keys, vals, sink, at, "rmws")
+}
+
+/// `rmws` with each value of another length than its key holds when its
+/// turn comes (`resized`): none is overwritten where it lies, and each
+/// reads the key's one value and lays its own down.
+#[inline(never)]
+fn rmws_resized(
+    r: &supdb::Reader,
+    keys: &[Vec<u8>],
+    vals: &[Vec<u8>],
+    sink: &mut Sink,
+    at: std::ops::Range<usize>,
+) {
+    rmws_of(r, keys, vals, sink, at, "rmws_resized")
+}
+
+/// `rmws` over keys each appended to once since its last put: a key's
+/// first read-modify-write here reads two values, and one more of the key
+/// finds the one it left, of its own length.
+#[inline(never)]
+fn rmws_appended(
+    r: &supdb::Reader,
+    keys: &[Vec<u8>],
+    vals: &[Vec<u8>],
+    sink: &mut Sink,
+    at: std::ops::Range<usize>,
+) {
+    rmws_of(r, keys, vals, sink, at, "rmws_appended")
+}
+
+/// The three phases' one body, under the phase's name `phase`: three
+/// functions of one body are one function to the compiler, under one of
+/// their names, and a toggle on either of the others collects nothing.
+///
+/// The closure is never inlined, so every build calls it at each of the
+/// engine's calls and a function's count is its own. Left to the
+/// compiler, it is copied into `Reader::rmw` at some of those calls and
+/// called at the others, and which moves with the engine's source: a count
+/// by function then reads the closure's instructions under two names, a
+/// gain under one and a loss under the other for no instruction run.
+#[inline(always)]
+fn rmws_of(
+    r: &supdb::Reader,
+    keys: &[Vec<u8>],
+    vals: &[Vec<u8>],
+    sink: &mut Sink,
+    at: std::ops::Range<usize>,
+    phase: &str,
+) {
     for j in at {
-        assert!(
-            r.rmw(&keys[j], &vals[j], |v: &[u8]| sink.take(v)).unwrap(),
-            "an rmw refused"
+        let done = r.rmw(
+            &keys[j],
+            &vals[j],
+            #[inline(never)]
+            |v: &[u8]| sink.take(v),
         );
+        assert!(done.unwrap(), "{phase}: an rmw refused");
     }
 }
 
@@ -237,7 +308,55 @@ fn main() {
         let mut n = 0u64;
         timed("read", &mut |at| n += reads(&r, &keys, &mut sink, at));
         assert_eq!(n, ops as u64, "every read found its key");
+        // Each phase of read-modify-writes is held to the path it is for
+        // by the count of those the table overwrote where the value lay.
+        let lean = r.shared_lean_ops();
         timed("rmw", &mut |at| rmws(&r, &keys, &vals, &mut sink, at));
+        assert_eq!(r.shared_lean_ops() - lean, ops as u64, "each in place");
+        // The operations again with each value of another length than its
+        // key holds when its turn comes: a key's lengths alternate over
+        // its turns, the first of them off the length every phase so far
+        // has left it.
+        let mut off = vec![false; size as usize];
+        let resized: Vec<Vec<u8>> = picks
+            .iter()
+            .enumerate()
+            .map(|(n, &i)| {
+                let o = &mut off[i as usize];
+                *o = !*o;
+                let len = vlen(i, mixed);
+                vec![(n % 251) as u8 + 1; if *o { other_len(len) } else { len }]
+            })
+            .collect();
+        let lean = r.shared_lean_ops();
+        timed("rmw-resized", &mut |at| {
+            rmws_resized(&r, &keys, &resized, &mut sink, at)
+        });
+        assert_eq!(r.shared_lean_ops() - lean, 0, "none in place");
+        // And again over keys each appended to once, outside the phase:
+        // a value put back at the key's own length, then one behind it.
+        for (i, o) in off.iter().enumerate() {
+            let (i, k) = (i as u64, key(i as u64, mixed));
+            if *o {
+                put(&mut db, &r, &k, &fill[..vlen(i, mixed)]);
+            }
+            assert!(r.append(&k, &fill[..8]).unwrap(), "an append refused");
+        }
+        let lean = r.shared_lean_ops();
+        timed("rmw-appended", &mut |at| {
+            rmws_appended(&r, &keys, &vals, &mut sink, at)
+        });
+        let firsts = {
+            let mut p = picks.clone();
+            p.sort_unstable();
+            p.dedup();
+            p.len()
+        };
+        assert_eq!(
+            r.shared_lean_ops() - lean,
+            (ops - firsts) as u64,
+            "in place but a key's first, which read two values"
+        );
         std::hint::black_box(sink.sum);
         drop(r);
         drop(db);

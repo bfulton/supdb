@@ -51,16 +51,25 @@ from either source.
 ## Benchmarks
 
 The suite in [`bench/`](bench/) measures supdb against LMDB and RocksDB on
-ordered and shuffled loads, point reads, ordered scans and the YCSB core
-mixes, over a ladder of store sizes from ten thousand keys to past the
-machine's memory, and against floors that read the host with no engine in
-the way (a durable framed append, a mapped sequential read, a dependent load,
-a fresh page). Every comparison is
+ordered and shuffled loads, point reads, ordered scans and mixes in YCSB's
+core proportions, over a ladder of store sizes from ten thousand keys to
+three million, in memory, and at up to ten million under a memory bound set
+on each pass's process, and against floors that read the host with no
+engine in the way (a durable framed append, a mapped sequential read, a
+dependent load, a fresh page). Every comparison is
 guarantee-matched, durable against durable and buffered against buffered.
 A run writes one row of raw samples; `bench figures` draws every figure
 from the committed rows, and `bench gate` fails a change whose row is worse
 than the last ten of its machine class. [`bench/DESIGN.md`](bench/DESIGN.md)
 is the specification.
+
+What the suite's shape reaches in each engine is said there, and a row is
+read with it: every key holds one 100-byte value, half of it compressible,
+so no row reads a key of several values or a value block; the `ycsb-*`
+mixes draw their keys from a Zipfian over the key space itself, whose hot
+keys lie together, and `ycsbs-*` from YCSB's own distributions; and in the
+`quick` and `full` rows RocksDB's cells read its memtable and at most one
+file beside it, no banked row being known to have compacted its levels.
 
 What the curves show is in the figures, drawn from the committed rows into
 [`docs/figures/`](docs/figures/) and held to them by the checks; a summary
@@ -71,13 +80,18 @@ each scale, on the host class each figure names:
 
 ![Shuffled loads across the ladder, durable](docs/figures/full/latest/full-load-shuffled-ops_per_s-durable.svg)
 
-![Point reads under a memory bound, where both engines leave core](docs/figures/ooc/latest/ooc-read-reads_per_s-durable.svg)
+![Point reads under a memory bound](docs/figures/ooc/latest/ooc-read-reads_per_s-durable.svg)
 
 The bounded figure reads its rows by arm: `supdb` is the engine's defaults
 at the row's commit, `supdb-autozpages` the compact form's controller named
 on its own where it was not yet the default, and `supdb-nozpages` the raw
-form alone where it is. The rest of the set, every workload and option, is
-under `docs/figures/` by scale and machine class.
+form alone where it is. The default arm reads the compact form there, a
+compressed second copy of each partition that the bound nearly holds at
+these rows' values, where it holds neither the raw form nor LMDB's file;
+the rows' major faults per read say which arms leave core. The arm that
+reads as LMDB does there is `supdb-nozpages`, and what the copy costs is in
+the rows' bytes on disk per byte stored. The rest of the set, every
+workload and option, is under `docs/figures/` by scale and machine class.
 
 ### Reproducing a row
 
@@ -359,9 +373,10 @@ in the process: its unsealed writes and the block cache, which has a bound
 of its own (`Options::scan_cache_bytes`).
 
 What the store holds decrypted is the process's own memory. The kernel may
-write it to swap, and it and the store's keys are left out of a core file
-on Linux only as far as an advice goes: where either matters, the
-machine's swap is encrypted or off.
+write it to swap, and the cache is left out of a core file on Linux only as
+far as an advice goes; the store's keys are not asked out of one. Where
+either matters, the machine's swap is encrypted or off and its core files
+are kept as its keys are.
 
 A file's bytes are checked where they are decrypted. What a change to the
 directory made without the key does, each held by the test named
@@ -481,6 +496,12 @@ or from the same one, fails at once while the first holds the store's
 `LOCK`, and the lock goes with the process that holds it. A close gives it
 up at once, whether or not a child the process forked still holds a copy of
 its descriptors.
+
+A store's files are the store's alone while it is open. Its segments are
+read through mappings, so a file cut short from outside under a running
+store ends the process with `SIGBUS` at the read that reaches the missing
+pages, as it does any reader of a mapped file; the store itself never
+changes a file it has named.
 
 ## License
 

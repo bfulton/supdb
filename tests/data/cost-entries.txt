@@ -421,7 +421,7 @@ Db::writer	-	main #30: claims a handle that writes (Options::shared_writers, sha
 Reader::put	-	main #30: a write through a handle under the held log (Options::shared_writers, share_on_write), an operation on no probe of scripts/cost.sh: the gap, owed a probe beside the writer's own put
 Reader::append	-	main #30: a write through a handle under the held log (Options::shared_writers, share_on_write), an operation on no probe of scripts/cost.sh: the gap, owed a probe beside the writer's own put
 Reader::delete	-	main #30: a write through a handle under the held log (Options::shared_writers, share_on_write), an operation on no probe of scripts/cost.sh: the gap, owed a probe beside the writer's own put
-Reader::rmw	-	main #30: a write through a handle under the held log (Options::shared_writers, share_on_write), an operation on no probe of scripts/cost.sh: the gap, owed a probe beside the writer's own put
+Reader::rmw	shared_rmw,shared_rmw_resized,shared_rmw_appended
 Reader::put_if	-	a write on condition through a handle under the held log (Options::shared_writers, share_on_write), an operation on no probe of scripts/cost.sh: the gap, owed a probe beside the writer's own put, as Reader::put
 Reader::delete_if	-	the same write's delete, as Reader::delete
 Reader::cond_again	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation

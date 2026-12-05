@@ -1,0 +1,444 @@
+// `cache.mjs` held to what it says of itself, over an OPFS whose worker can
+// be killed.
+//
+// The origin's storage here is a byte array per file. A session is killed
+// at any one of its storage calls: the call does not happen, or, for a
+// write, a part of it does (any whole words of a small one, the quarters
+// of a large one). The next session opens over what the dead one left, and
+// the rule held at every such state is the cache's whole contract: a read
+// answers with the object's bytes or throws, and after `ensure` it answers.
+//
+//   node web/cache.test.mjs
+
+import assert from "node:assert/strict";
+import { CachedBytes } from "./cache.mjs";
+
+// ---- the storage ---------------------------------------------------------
+
+class Killed extends Error {}
+
+class Storage {
+  constructor() {
+    this.files = new Map();
+    this.calls = 0;
+    // The bytes each call so far asked to write: 0 for a call that is none.
+    this.lens = [];
+    this.killAt = Infinity;
+    // Of a write the kill lands in: the bytes of it that are made.
+    this.cut = 0;
+    this.dead = false;
+  }
+  // The ways call `k` (from 1) of a session like this one can be cut short.
+  cuts(k) {
+    const n = this.lens[k - 1];
+    const cuts = [0];
+    if (n <= 64) for (let c = 4; c < n; c += 4) cuts.push(c);
+    else for (const q of [1, 2, 3]) cuts.push(((n * q) >>> 2) & ~3);
+    return cuts;
+  }
+  file(name) {
+    if (!this.files.has(name)) this.files.set(name, { now: new Uint8Array(0) });
+    return this.files.get(name);
+  }
+  // One storage call that changes a file: the bytes of `n` it may make.
+  // Throws once dead, and at the kill unless a part of a write is to land.
+  step(n = 0) {
+    if (this.dead) throw new Killed("dead");
+    this.calls += 1;
+    this.lens.push(n);
+    if (this.calls < this.killAt) return n;
+    this.dead = true;
+    if (this.cut === 0) throw new Killed("killed");
+    return this.cut;
+  }
+  directory() {
+    return {
+      getFileHandle: async (name) => ({
+        createSyncAccessHandle: async () => new Handle(this, this.file(name)),
+      }),
+    };
+  }
+  // What the next session finds: every file as the dead worker left it.
+  after() {
+    const s = new Storage();
+    for (const [name, f] of this.files) s.files.set(name, { now: f.now.slice() });
+    return s;
+  }
+}
+
+class Handle {
+  constructor(st, f) {
+    this.st = st;
+    this.f = f;
+  }
+  getSize() {
+    if (this.st.dead) throw new Killed("dead");
+    return this.f.now.length;
+  }
+  read(out, { at }) {
+    if (this.st.dead) throw new Killed("dead");
+    const s = this.f.now.subarray(at, at + out.length);
+    out.set(s);
+    return s.length;
+  }
+  truncate(n) {
+    this.st.step();
+    const b = new Uint8Array(n);
+    b.set(this.f.now.subarray(0, Math.min(n, this.f.now.length)));
+    this.f.now = b;
+  }
+  write(buf, { at }) {
+    const n = this.st.step(buf.length);
+    if (at + n > this.f.now.length) {
+      const b = new Uint8Array(at + n);
+      b.set(this.f.now);
+      this.f.now = b;
+    }
+    this.f.now.set(buf.subarray(0, n), at);
+    if (n !== buf.length) throw new Killed("killed in a write");
+    return n;
+  }
+  flush() {
+    this.st.step();
+  }
+  close() {}
+}
+
+function mount(st) {
+  Object.defineProperty(globalThis, "navigator", {
+    value: { storage: { getDirectory: async () => st.directory() } },
+    configurable: true,
+  });
+}
+
+// ---- the object ----------------------------------------------------------
+
+// Version `v` of an object of `len` bytes: every byte a function of its
+// offset and the version, so no two pages and no two versions share one.
+class Obj {
+  constructor(v, len, ps) {
+    this.v = v;
+    this.len = len;
+    this.ps = ps;
+  }
+  bytes(off, n) {
+    const b = new Uint8Array(n);
+    const k = Math.imul(this.v + 1, 0x9e3779b1);
+    for (let i = 0; i < n; i++) b[i] = Math.imul((off + i + 1) ^ k, 0x85ebca6b) >>> 24;
+    return b;
+  }
+  page(p) {
+    return this.bytes(p * this.ps, Math.min(this.ps, this.len - p * this.ps));
+  }
+  // A fetcher of this object, which dies with its storage.
+  fetcher(st, log = []) {
+    return async (off, n) => {
+      if (st.dead) throw new Killed("dead");
+      log.push([off, n]);
+      return { bytes: this.bytes(off, n), total: this.len };
+    };
+  }
+  async open(st, log, budgetPages = 3, pageSize = this.ps) {
+    mount(st);
+    return CachedBytes.open({
+      name: "obj",
+      fetcher: this.fetcher(st, log),
+      budgetBytes: budgetPages * pageSize,
+      pageSize,
+    });
+  }
+}
+
+async function rejects(p, name) {
+  try {
+    await p;
+  } catch (e) {
+    assert.equal(e.name, name, `${e.name}: ${e.message}`);
+    return e;
+  }
+  assert.fail(`resolved; ${name} expected`);
+}
+function throwsNamed(f, name) {
+  try {
+    f();
+  } catch (e) {
+    assert.equal(e.name, name, `${e.name}: ${e.message}`);
+    return;
+  }
+  assert.fail(`returned; ${name} expected`);
+}
+
+// Two byte arrays the same, said in a line: `assert.deepEqual` diffs two
+// pages that differ element by element, in more memory than the test has.
+function same(got, want, what) {
+  if (got.length === want.length && Buffer.from(got.buffer, got.byteOffset, got.length).equals(want)) return;
+  let i = 0;
+  while (i < want.length && got[i] === want[i]) i += 1;
+  assert.fail(`${what}: ${got.length} bytes for ${want.length}, the first other byte at ${i}`);
+}
+
+// Every page the cache will serve without being asked for it: each read
+// answers with the object's bytes or misses. The count that answered.
+function unasked(c, o, what) {
+  let served = 0;
+  for (let p = 0; p * o.ps < o.len; p++) {
+    const want = o.page(p);
+    const out = new Uint8Array(want.length);
+    try {
+      c.readInto(p * o.ps, out);
+    } catch (e) {
+      assert.equal(e.name, "SupdbCacheMiss", `${what}: page ${p}: ${e}`);
+      continue;
+    }
+    served += 1;
+    same(out, want, `${what}: page ${p} served unasked with other bytes`);
+  }
+  return served;
+}
+
+// ---- a session killed anywhere -------------------------------------------
+
+// Three slots over nine pages and a tail: evictions, a plan of two runs, a
+// run of two pages, the tail page, pages fetched again after eviction.
+const SCRIPT = [[[1, 1]], [[3, 1], [5, 1]], [[6, 2]], [[8, 1]], [[9, 1]], [[1, 1], [3, 1]], [[6, 1]], [[0, 1]]];
+
+async function session(st, o, log, slots = 3) {
+  const c = await o.open(st, log, slots);
+  for (const plan of SCRIPT) {
+    await c.ensure(plan.map(([p, n]) => [p * o.ps, Math.min(n * o.ps, o.len - p * o.ps)]));
+  }
+  return c;
+}
+
+// The next session, over what the last one left: every page read before
+// any `ensure`, then each ensured and read (the object's bytes, always),
+// then every page read once more, since a slot taken for one page must
+// stop answering for the page it held.
+async function reread(st, o, what, slots = 3) {
+  const log = [];
+  const c = await o.open(st, log, slots);
+  assert.equal(c.length, o.len, what);
+  // A session that resumed asked the server nothing at its open.
+  const resumed = log.length === 0;
+  const served = unasked(c, o, what);
+  for (let p = 0; p * o.ps < o.len; p++) {
+    const want = o.page(p);
+    await c.ensure([[p * o.ps, want.length]]);
+    const out = new Uint8Array(want.length);
+    c.readInto(p * o.ps, out);
+    same(out, want, `${what}: page ${p} after ensure`);
+  }
+  unasked(c, o, `${what}, at the end`);
+  c.close();
+  return { resumed, served };
+}
+
+async function killedAnywhere(ps, len) {
+  const o = new Obj(0, len, ps);
+  const whole = new Storage();
+  (await session(whole, o, [])).close();
+  const calls = whole.calls;
+  assert.ok(calls > 20, `the script made ${calls} storage calls`);
+  let states = 0;
+  let resumed = 0;
+  let served = 0;
+  for (let k = 1; k <= calls; k++) {
+    for (const cut of whole.cuts(k)) {
+      const st = new Storage();
+      st.killAt = k;
+      st.cut = cut;
+      // `close` keeps a failed persist to itself, so the kill is read off
+      // the storage and not off the session's end.
+      try {
+        (await session(st, o, [])).close();
+      } catch (e) {
+        assert.ok(e instanceof Killed, `kill ${k}: ${e.stack}`);
+      }
+      assert.ok(st.dead, `kill ${k} never came`);
+      const r = await reread(st.after(), o, `ps ${ps}, killed at call ${k}, ${cut} bytes of it made`);
+      states += 1;
+      if (r.resumed) {
+        resumed += 1;
+        served += r.served;
+      }
+    }
+  }
+  // The sweep's premise: most sessions did resume, and served pages the
+  // dead one left. Without it the sweep tested a fresh cache each time.
+  assert.ok(resumed * 2 > states && served > resumed, `${served} pages served by ${resumed} resumed sessions of ${states}`);
+
+  // The same cache opened under another geometry (a page of half the size,
+  // or one more slot), that session killed anywhere, and then each geometry
+  // opened over what it left: the first one's map must not outlive the
+  // bytes it names.
+  let crossed = 0;
+  for (const [o2, slots2] of [[new Obj(0, len, ps >>> 1), 3], [o, 4]]) {
+    const dry = whole.after();
+    (await session(dry, o2, [], slots2)).close();
+    assert.ok(dry.calls > 20);
+    for (let k = 1; k <= dry.calls; k++) {
+      for (const cut of dry.cuts(k)) {
+        const st = whole.after();
+        st.killAt = k;
+        st.cut = cut;
+        try {
+          (await session(st, o2, [], slots2)).close();
+        } catch (e) {
+          assert.ok(e instanceof Killed, `kill ${k}: ${e.stack}`);
+        }
+        assert.ok(st.dead, `kill ${k} never came`);
+        const what = `ps ${ps}, then ${slots2} slots of ${o2.ps} killed at call ${k}, ${cut} bytes of it made`;
+        const first = await reread(st.after(), o, `${what}, then the first geometry`);
+        await reread(st.after(), o2, `${what}, then the second again`, slots2);
+        // Only a kill before the second session's first call leaves the
+        // first one's cache to resume.
+        assert.equal(first.resumed, k === 1, what);
+        crossed += 1;
+      }
+    }
+  }
+  return { ps, calls, states, resumed, served, crossed };
+}
+
+const sweeps = [];
+sweeps.push(await killedAnywhere(4096, 9 * 4096 + 1234));
+// A page size no word divides, and a tail of one byte.
+sweeps.push(await killedAnywhere(1001, 9 * 1001 + 1));
+
+// ---- a session that ended whole -------------------------------------------
+
+{
+  const ps = 1 << 16;
+  const len = 9 * ps + 77;
+  const o = new Obj(0, len, ps);
+  const st = new Storage();
+  const c = await session(st, o, []);
+  // Three slots: the last plans' pages are resident and nothing else is.
+  assert.equal(c.residentBytes, 3 * ps);
+  throwsNamed(() => c.readInto(9 * ps, new Uint8Array(77)), "SupdbCacheMiss");
+  // A read across a page boundary, and one past the object's end.
+  await c.ensure([[ps - 8, 16]]);
+  const span = new Uint8Array(16);
+  c.readInto(ps - 8, span);
+  same(span, o.bytes(ps - 8, 16), "a read across two pages");
+  throwsNamed(() => c.readInto(len - 1, new Uint8Array(2)), "SupdbCacheMiss");
+  await rejects(c.ensure([[0, 4 * ps]]), "SupdbCacheBudget");
+  const before = [...c.slotOf.keys()].sort((a, b) => a - b);
+  assert.deepEqual(before, [0, 1, 6]);
+  const absent = 4;
+  c.close();
+
+  // The next session asks the server nothing: not at the open, and not for
+  // a page the last one left.
+  {
+    const log = [];
+    const c2 = await o.open(st.after(), log);
+    assert.equal(c2.length, len);
+    assert.equal(c2.residentBytes, 3 * ps);
+    await c2.ensure(before.map((p) => [p * ps, 1]));
+    assert.equal(unasked(c2, o, "resumed"), 3);
+    assert.equal(log.length, 0, `a resumed session fetched ${JSON.stringify(log)}`);
+    c2.close();
+  }
+
+  // A plan of three pages into three full slots: every slot is taken once,
+  // and each page is in its own.
+  {
+    const log = [];
+    const c2 = await o.open(st.after(), log);
+    await c2.ensure([[2 * ps, 3 * ps]]);
+    assert.deepEqual(log, [[2 * ps, 3 * ps]]);
+    assert.equal(c2.stats.evicted, 3);
+    assert.deepEqual([...c2.slotOf.keys()].sort(), [2, 3, 4]);
+    assert.deepEqual([...c2.slotOf.values()].sort(), [0, 1, 2]);
+    assert.equal(unasked(c2, o, "three slots taken at once"), 3);
+    c2.close();
+  }
+
+  // `install` handed a plan it cannot place, which `ensure` never hands it:
+  // two pages, with one of the three residents pinned beside them, so the
+  // second page finds every slot pinned or taken. It refuses, and the two
+  // pages it had already forgotten are out of the map in the file too, so
+  // that their slots, free now, can be written over.
+  {
+    const st2 = st.after();
+    const c2 = await o.open(st2, []);
+    const kept = before[0];
+    const pinned = new Set([kept, 2, 3, 4]);
+    throwsNamed(() => c2.install(2, 3, o.bytes(2 * ps, 3 * ps), pinned), "SupdbCacheBudget");
+    assert.deepEqual([...c2.slotOf.keys()], [kept]);
+    const named = [...new Int32Array(st2.file("obj.meta").now.buffer).subarray(5)].filter((p) => p > 0);
+    assert.deepEqual(named, [kept + 1], "the map in the file names a page the cache forgot");
+    assert.equal(unasked(c2, o, "after a plan refused"), 1);
+    await c2.ensure([[2 * ps, 2 * ps]]);
+    assert.equal(c2.stats.evicted, 2);
+    assert.equal(unasked(c2, o, "after a plan refused, and one that fits"), 3);
+    c2.close();
+  }
+
+  // Another budget or another page size is another cache, the same count
+  // of slots or not; and so is a map of the format before this one.
+  for (const [pages, pageSize] of [[4, ps], [6, ps >>> 1], [3, ps >>> 1]]) {
+    const log = [];
+    const c3 = await o.open(st.after(), log, pages, pageSize);
+    assert.deepEqual(log, [[0, pageSize]], "a cache of another geometry starts from page 0");
+    assert.equal(c3.residentBytes, pageSize);
+    c3.close();
+  }
+  {
+    const st3 = st.after();
+    st3.file("obj.meta").now = new TextEncoder().encode(
+      JSON.stringify({ v: 1, pageSize: ps, slots: 3, length: len, slotPage: [0, 1, 6] }),
+    );
+    const log = [];
+    const c3 = await o.open(st3, log);
+    assert.deepEqual(log, [[0, ps]], "a map of the old format was resumed");
+    assert.equal(unasked(c3, o, "after a map of the old format"), 1);
+    c3.close();
+    // The map written over the old one is the one the next open reads.
+    const log4 = [];
+    const c4 = await o.open(st3.after(), log4);
+    assert.equal(log4.length, 0);
+    assert.equal(c4.residentBytes, ps);
+    assert.equal(unasked(c4, o, "the open after that"), 1);
+    c4.close();
+  }
+
+  // The object replaced under the cache's name by one of another length,
+  // longer or shorter. The open asks nothing and resumes; the first answer
+  // drops the cache, and nothing of the old object is served after it.
+  for (const len2 of [len + ps, len - ps]) {
+    const o2 = new Obj(1, len2, ps);
+    const st6 = st.after();
+    const log = [];
+    const c6 = await o2.open(st6, log);
+    assert.equal(log.length, 0);
+    assert.equal(c6.slotOf.size, 3);
+    const e = await rejects(c6.ensure([[absent * ps, 1]]), "SupdbCacheStale");
+    assert.match(e.message, new RegExp(`${len} bytes.*${len2}`));
+    assert.equal(log.length, 1);
+    for (const p of before) {
+      throwsNamed(() => c6.readInto(p * ps, new Uint8Array(1)), "SupdbCacheMiss");
+    }
+    assert.equal(c6.residentBytes, 0);
+    assert.equal(await rejects(c6.ensure([[before[0] * ps, 1]]), "SupdbCacheStale"), e);
+    assert.equal(log.length, 1, "a dropped cache fetched again");
+    c6.close();
+
+    // And the open after it is a fresh cache of the new object.
+    const log7 = [];
+    const c7 = await o2.open(st6.after(), log7);
+    assert.deepEqual(log7, [[0, ps]]);
+    assert.equal(c7.length, len2);
+    assert.equal(unasked(c7, o2, "after a drop"), 1);
+    c7.close();
+  }
+}
+
+for (const s of sweeps) {
+  console.log(
+    `cache: page ${s.ps}: ${s.calls} storage calls, ${s.states} kills, ${s.resumed} resumed: ` +
+      `${s.served} pages served from the session before; ${s.crossed} kills under another geometry`,
+  );
+}
+console.log("cache: ok");

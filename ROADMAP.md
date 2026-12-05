@@ -247,8 +247,10 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   open.
 - [ ] **Keys and working buffers out of swap and core files.** A store
   under a cipher wipes its keys and what it unwraps them through, and asks
-  that its keys and its cache be left out of a core file. Left: the pages
-  that hold keys locked so the kernel never writes them to swap; each key
+  that its cache be left out of a core file (`MADV_DONTDUMP`, in `pager`
+  and over a finished file's kept plaintext in `crypt`); no key's memory is
+  asked out of one. Left: the pages that hold keys left out of a core file
+  and locked so the kernel never writes them to swap; each key
   made where it stays, so no copy of it is left behind a move; the buffers
   that hold plaintext for a while (a merge's stream, the log as it is
   replayed, a writer's view of a file not yet sealed) wiped where they are
@@ -429,6 +431,147 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   read 0.06x to 0.31x of its own and the engine's 0.04x to 0.38x. Done when
   a hosted macOS row taken after the change is banked with RocksDB's
   durable-to-unsynced ratios in line with the other two engines'.
+- [ ] **Hashes under keys chosen against them.** No hash in the store is
+  keyed. A segment's index hashes a key by FNV-1a, takes a slot from the
+  hash's low bits and walks a run of taken slots with no bound
+  (`flatindex`): keys chosen to share those bits lay one run, which the
+  flush that builds the index and every read of one of them walks whole.
+  The live table hashes a sixteen-byte key by a fold of its two words
+  against two constants (`fold_hash16`), so every key whose first word is
+  the first constant has one hash, and any other key by a finish of the
+  same FNV word (`mem_hash_of`), so a slot is anyone's to compute. A seed
+  in a segment is a field of the file, decided before the layout is
+  settled ("A settled layout on record", above). A seed in the live table
+  alone is not free either: the fold is a multiplicative hash of a key's
+  second word among keys that share their first, so its spread over a run
+  of numbers, the suite's keys, follows the multiplier, and a drawn one
+  makes the suite's cells a property of the draw; and `cost` holds two
+  builds to one walk of the index, which a drawn seed does not give it.
+  Done when a segment carries a seed drawn where the file is written and
+  the live table one drawn for the process, a reader of the layout before
+  it refuses the file by its magic, a test builds the keys that collide
+  today and holds a load, a flush and a read of them to the counts random
+  keys take, the walk past a key's own slot over numbered keys is counted
+  over many draws and its worst is no longer than today's, and no cell of
+  the suite reads slower in two sittings.
+- [ ] **The bounded figure across what it turns on.** Under the bound the
+  default arm reads the compact form, a compressed second copy of each
+  partition which the bound nearly holds at the suite's values, half of
+  each a repeated phrase (`Plan::compress`), where the bound holds neither
+  the raw form nor LMDB's file; the raw form alone reads below LMDB there,
+  and the copy is paid for on disk (`bench/runs/ooc/`: the point reads,
+  their major faults per read and the load's bytes on disk per byte stored,
+  under `supdb`, `supdb-nozpages` and `lmdb-nordahead`). The rows are of
+  one ratio of store to bound and one compressibility, so the lead they
+  show is of a copy that fits beside a file that does not. Done when the
+  bounded roster is banked at stores of two, five and ten times the bound
+  and at values that do not compress, and `README.md`'s bounded figure is
+  drawn from that set.
+- [ ] **RocksDB read as a tree of levels.** Its tuned arms flush once two
+  128 MB write buffers have filled and compact at eight level-0 files, so
+  every `quick` cell reads its memtable and the `full` top rung one file
+  beside a memtable, and no banked row is known to have compacted
+  (`bench/DESIGN.md`, "What the suite's shape reaches in each engine"),
+  while supdb is read drained into the shape it reads best. Beside it,
+  LMDB's ordered load is made without `MDB_APPEND`, and under a bound
+  RocksDB's block cache is 256 MB whatever the bound, where supdb sizes
+  itself from the group. Done when a banked row's RocksDB store has
+  compacted before its reads, by buffers sized to the rung or by an arm
+  that compacts, an LMDB arm loads in order with `MDB_APPEND`, RocksDB's
+  cache under a bound is sized from the bound, and the figures are of those
+  cells.
+- [ ] **Rows the defaults were not chosen on.** A default lands where the
+  suite reads it better (`CLAUDE.md`), and every row's keys hold one
+  100-byte value each, inline, most rows' keys an exact run of numbers at
+  one width: the stride form, the 16-byte paths of `key_hash` and
+  `fold_hash16` and `Options::inline_bytes` are shaped to that, and no row
+  reads a key of several values, a value past `inline_bytes` or a value
+  block (`bench/DESIGN.md`, the same section), which is what the store is
+  named for. Done when the roster carries a workload of keys with several
+  values, a rung of 1 KB values, and the rows of ids ("Keys that are no run
+  of numbers", below) beside every figure of numbered keys, and one
+  workload is kept out of every default's pairing and read only at a
+  release.
+- [ ] **The first mixes called what they are.** `ycsb-A..F` draw their keys
+  from a Zipfian over the key space itself, whose hot keys lie together, D
+  uniformly, and scan a fixed length; `ycsbs-A..F` is the family with
+  YCSB's distributions (`bench/src/run.rs`, `YCSB` and `YCSBS`). The rows
+  keep their names. Done when the figures' titles and `bench/DESIGN.md`
+  call only the second family YCSB's, as `README.md` does.
+- [ ] **An interval that is one, and a gate that sees a tenth.** A cell's
+  interval is a bootstrap of the median of three, five or seven samples,
+  which is the samples' range (`bench/src/lib.rs` says so), and `bench
+  gate` fails a quantity only where it is worse than every row of its
+  window with no overlap. Done when a cell's interval is of enough
+  alternated samples to exclude a tenth, by the rule `CLAUDE.md` holds a
+  pairing to, and the gate is held to failing a row made a tenth slower by
+  hand and to passing its own history.
+- [ ] **Latency past one quantity.** A row carries a one-thread read's p99
+  and no other tail: none of a commit's, of a read beside a seal or a
+  merge, or of several writers'. Done when the rows carry the tails of a
+  commit and of a read while the segment work runs, drawn as figures, with
+  the comparators' beside them.
+- [ ] **The tests' seams behind a feature.** `Options` and `Db` carry the
+  tests' seams as public items hidden from the docs: failures to inject
+  (`fail_open_slot_sync`, `tear_open_slot_write`, `zpages_inject`, the
+  `fail_next_*` methods), holds, and counters; and the library reads its
+  environment, `SUPDB_FENCE_TARGET` changing what a writer puts on disk.
+  There is no cargo feature, so every build ships them and an option's
+  name is a promise. Done when the seams and the environment's switches
+  compile only under a `testing` feature the tests and the suite turn on,
+  a build without it has none of them and `cost` reads it no dearer, and
+  the options a finished or a refuted experiment left are gone or are the
+  suite's own.
+- [ ] **A file layer that loses what no sync covered, under the fuzz.**
+  `Db::crash` and a kill keep the page cache, the power-cut tests cut
+  copies to the lengths the engine's own trace says it synced
+  (`Db::trace_wal_syncs`), and the fuzz's crash is a drop: a sync, a
+  directory barrier or an order nobody thought to trace is seen by none of
+  them. Every file call in the library goes through seven modules (the
+  door), the seam a file layer of the tests' own needs: one that keeps, for
+  each file and each directory, only what a sync of it covered, and at a
+  crash drops or tears the rest. Done when the fuzz runs over it with a
+  crash at any step, a sync and a directory barrier taken out of the engine
+  each fail it, and the items on devices below confirm it where today they
+  are the only plan.
+- [ ] **A run of ordered ingest held to its last commit.** An open refuses
+  a run with a commit a returned sync covered missing, where a marker past
+  the damage names it (`DIRECT_MARK`, `Db::run_refusals`). Three cases it
+  does not hold. Damage to the last commit synced, or damage that takes
+  every marker after a commit with it, reads as the file's end, as the
+  log's last page does: nothing outside the file says how far a sync
+  reached. A value that holds a whole marker, with a CRC true of the bytes
+  its length names, names an offset of its writer's choosing, and an open
+  after a crash that tears before it refuses; the walk cannot tell it from
+  a marker once a record's boundary is lost. And a damaged run the history
+  never reaches, which an open removed before, is refused with the others,
+  since every run is asked before anything is changed. Done when damage to
+  a run's last synced commit is refused, a marker's bytes in a value name
+  nothing whatever CRC they carry, a run the history does not reach is
+  removed as it was, each by a test its mutant fails, and no function of
+  the ordered load's commit counts over this entry's commit (`sh
+  scripts/check.sh cost`).
+- [ ] **A run's file cut beside its log, and its upgrade under a cipher.**
+  `cut_matrix` (`tests/durable.rs`) cuts the files named `wal-`; the run's
+  own matrix (`run_cut_matrix`, `tests/runlog.rs`) cuts the run's file with
+  no log beside it and its name never lost. A store of the format before
+  the markers that name is opened and rewritten as this one as files and
+  in one file (`mod store_format`), not under a cipher. Done when one
+  matrix cuts a run with a log beside it and loses the run's name, and a
+  store under a cipher of the format before opens as this one's.
+- [ ] **The range cache across a machine crash.** The browser's cache
+  (`web/cache.mjs`) keeps its map true across a worker killed between any
+  two of its writes, by their order (`web/cache.test.mjs`): the pages a
+  plan writes are in the file before the map names them. It flushes the
+  map and not the pages, so after a machine crash a map on the device can
+  name a slot whose page never reached it, and the next session serves the
+  slot's old bytes as that page. The two cures each cost a path that is
+  fast today: a sum per slot checked at a page's first read in a session,
+  or a flush of the data file before the map's. Done when a session that
+  begins after such a crash serves no page the map names wrongly, by a test
+  over a storage that drops what no flush covered, with a plan's fill and a
+  reloaded session's first reads no slower than at this entry's commit
+  (`node web/cache.test.mjs` beside a timing of both).
 
 ## Low priority
 
@@ -1140,3 +1283,102 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   control read as dear as its cold rounds on a quiet machine is named by
   a count taken in the pass that shows it; and a cell the machine refuses
   is a recorded absence in its row, with the run going on.
+- [ ] **One form of a partition.** Where the compact form is on a partition
+  is kept twice: the raw form, and a compressed copy with an index, a filter
+  and crash states of its own, under a controller that reads the group's
+  faults and chooses which copy serves a read. Unpriced: compressed blocks
+  behind the block cache as the one form of a partition, against the two
+  forms, in core and on the bounded roster. Done when that pairing is
+  banked in two sittings and either the second copy and its controller go,
+  or `bench/DESIGN.md` names what the second copy buys and the disk it is
+  willing to lose for it.
+- [ ] **An ordered live table, priced.** The live table is a hash table, so
+  a scan sorts a view of it for each reader and the writer keeps merged
+  blocks current at each commit. Unpriced: a live table kept in key order
+  and read by a merging iterator, which needs neither. Done when it is an
+  arm the suite pairs over the loads, the point reads and the scans beside
+  writes, and the default is the one the pairing reads better.
+- [ ] **A seal threshold that grows with the store.** The live table seals
+  at a size that follows the store's data (`Db::seal_threshold`,
+  `DATA_PER_FILE`), which bounds write amplification with two levels, and
+  with it the table, the log behind it and an open's replay follow the
+  store's size too. Done when a store of a hundred times
+  `Options::seal_bytes` is banked with its live table's bytes, its log's
+  and its open after a kill beside its rates, and either the growth is
+  bounded or `bench/DESIGN.md` names it as the price of two levels.
+- [ ] **An open that reads what it needs.** `Options::verify_at_open` is on
+  by default, so an open reads every segment whole. Done when an open's
+  time and the bytes it reads are quantities of a row at every rung, with
+  the check on and off, and the default is chosen by them: verified at the
+  open, or at a block's first read with the open's cost flat in the store's
+  size.
+- [ ] **A snapshot's hold, counted, and a table of readers that says when
+  it is full.** A reader's pin holds every state retired after it, whatever
+  the reader goes on to read, and the readers' table is `READER_SLOTS`,
+  256. Done when the bytes a held snapshot keeps beside a rewrite of the
+  store are a quantity of a row, and the reader past the table's last slot
+  is served, or refused by words a test holds.
+- [ ] **The pins and the stripes under a model checker.** The epoch scheme,
+  the sequence locks and the retire lists are held by stress tests and by
+  reading; ThreadSanitizer runs over the shared table alone
+  (`scripts/tsan.sh`) and Miri in no gate ("Miri in a gate", above). Done
+  when the pin, the publish and a stripe's hold are models `loom` explores
+  in a group of the gate, each with the mutant that breaks it failing.
+- [ ] **A library's manners in a host process.** The upkeep thread wakes
+  every 10 ms for the life of a store (`MAINT_POLL`); the store trims the
+  host's heap from a thread of its own (`malloc_trim`); a segment is read
+  through a mapping, so a file cut short under a running store ends the
+  process with `SIGBUS`, which `README.md` says and nothing answers; and
+  `MmapBytes::open` is a safe public function over a mapping another
+  process can change. Done when an idle store's thread sleeps until it is
+  woken, the trim is the caller's to turn on or is held to the store's own
+  memory, `MmapBytes::open` is `unsafe` or the crate's own, and a file cut
+  short is an error at the read that reaches it, or stays the README's
+  contract with the reason it costs a read to answer.
+- [ ] **The clear store's price held by its types.** "A store in the clear
+  pays nothing for encryption" is held by counting instructions by function
+  (`cost`), a group outside the default set whose verdict moves with
+  inlining ("The count's verdict by function", above), and the read path
+  carries shapes made for the count. Done when the cipher's paths are
+  compiled out of a store in the clear by a type or a feature, so that the
+  property is the build's, and the count is of a whole operation, held to
+  a hundredth.
+- [ ] **The layout written down.** With "A settled layout on record",
+  above: nothing describes a store's files outside the code. Done when a
+  document gives each file's layout to the byte and a second reader written
+  from it alone reads the checked-in store.
+- [ ] **A design a newcomer can read.** `docs/engine.md` is the record of
+  the measurements each decision cites, and the words the code, the tests
+  and the errors share (form, stride, landing, settle, look, door) are
+  defined nowhere. This file cites notes under `release/findings/` and
+  `scratch/` that no tree of `main` holds. Done when a glossary defines
+  each word once, a design of a length to be read in a sitting says what
+  the store is and why, the measurements kept beside it, and every note
+  this file cites is at a path and a commit a clone of `main` reaches.
+- [ ] **Generated files beside the source.** The figures and the rows are
+  most of the tracked files, so a clone, a diff and a search are mostly of
+  them. Done when they live where `bench figures`, the checks and the
+  README's links still find them and a clone of the source does not carry
+  them; the place is the owner's to choose.
+- [ ] **An API a caller can program against.** An error is an `io::Error`
+  with words, which the tests match on; a `Txn`'s read of its own writes
+  searches them in order; a scan is given to a callback and there is no
+  iterator; and no job builds the crates at the manifests' `rust-version`.
+  Done when errors are a type whose kinds a caller matches, a `Txn` reads
+  its writes by key, a scan can be held as an iterator with the callback's
+  rate unmoved, and a job builds at `rust-version`.
+- [ ] **Tests that wait for a count, and runs nobody starts.** Tests sleep
+  where a count would say the event happened, the test files each carry a
+  copy of the scratch-directory helper, nothing measures which lines the
+  tests reach, and the fuzz runs for as long as a gate lets it. Done when a
+  sleep in a test is an item with its reason, as an allowance is,
+  `tests/common` has the one helper, a coverage run names the engine's
+  lines no test reaches, and a scheduled job runs the fuzz for hours under
+  each switch and banks what it finds.
+- [ ] **A read-modify-write's closure that reads the store.** `Reader::rmw`
+  runs its closure inside the hold of the key's stripe where the live table
+  holds the key whole, and a read or a write of that key from the closure
+  waits for that hold for good: the doc says the closure must not, and
+  nothing refuses it, since a check on the read path is an instruction
+  every read pays. Done when a build with debug assertions refuses it by
+  words a test holds and `cost` reads the release build no dearer.
