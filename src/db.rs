@@ -46912,22 +46912,20 @@ impl Db {
     /// of the log once the run's writer has taken some of it.
     ///
     /// The writer cannot give a batch back -- it has hashed the batch's
-    /// bytes into its rows and may hold them behind a write that failed --
-    /// so it is made again as the open makes one over a run a crash left
-    /// (`PieceWriter::resume_run`): the file cut to the records the run's
-    /// commits made, behind a sync where anything was cut
-    /// (`SegmentWriter::cut_run`), and what the old writer held of the
-    /// batch dropped with it; a writer over what is left; the table's
-    /// entries cut at its mark, which the commit that failed never wrote
-    /// (its stream is left as it lies: the table is frozen behind this,
-    /// and nothing appends to it); and the run
-    /// closed over them as a rollback closes it (`drop_staged_run`), so
-    /// that the next write starts a run or goes to the log. A run with no
-    /// commit is removed, file and table, its file cut to no byte behind
-    /// a sync first (`SegmentWriter::empty_run`), since its unlink is
-    /// behind no barrier and a power cut may leave the name. Nothing is written but the cut:
-    /// a sync of what the writer holds would put the batch on the file
-    /// whole, marker and all, for a kill before the cut to leave an open.
+    /// bytes into its rows -- so it is made again as the open makes one
+    /// over a run a crash left (`PieceWriter::resume_run`): the file cut
+    /// to the records the run's commits made, behind a sync where
+    /// anything was cut (`SegmentWriter::cut_run`), and what the old
+    /// writer held of the batch dropped with it; a writer over what is
+    /// left; the table's entries cut at its mark, which the commit that
+    /// failed never wrote (its stream is left as it lies: the table is
+    /// frozen behind this, and nothing appends to it); and the run closed
+    /// over them as a rollback closes it (`drop_staged_run`), so that the
+    /// next write starts a run or goes to the log. A run with no commit
+    /// is removed, file and table, its file cut to no byte behind a sync
+    /// first (`SegmentWriter::empty_run`), since its unlink is behind no
+    /// barrier and a power cut may leave the name. Nothing is written but
+    /// the cut.
     ///
     /// The file holds every commit before this one under every policy,
     /// since each commit writes its batch out and a write the device

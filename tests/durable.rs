@@ -2470,12 +2470,14 @@ fn power_cut(db: &Db, d: &Path, crash: &Path, ino: u64, synced: u64) {
     for e in std::fs::read_dir(d).unwrap() {
         let e = e.unwrap();
         if e.metadata().map(|m| m.ino()).ok() == Some(ino) {
-            std::fs::OpenOptions::new()
+            // A name the file was given after the copy was taken (a
+            // closed run's piece name) is no part of the cut.
+            if let Ok(f) = std::fs::OpenOptions::new()
                 .write(true)
                 .open(crash.join(e.file_name()))
-                .unwrap()
-                .set_len(synced)
-                .unwrap();
+            {
+                f.set_len(synced).unwrap();
+            }
         }
     }
     if let Some(name) = log.file_name() {
