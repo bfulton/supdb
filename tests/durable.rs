@@ -18412,6 +18412,49 @@ fn a_rollback_forgets_the_refusal_of_a_write_it_drops() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A rollback counts the store's greatest key again, and the count takes
+/// the keys the live table holds committed: a key below one of them is
+/// no key for a run of ordered ingest, which is of keys above every key
+/// the store holds.
+#[test]
+fn a_rollback_counts_the_live_tables_committed_keys_into_the_greatest() {
+    let d = dir("dur-contract-rollback-greatest");
+    let opts = base();
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    // Out of order, so the table is the log's and holds both committed.
+    db.append(b"k-9", b"nine");
+    db.append(b"k-1", b"one");
+    db.commit().unwrap();
+    assert!(db.run_attends().is_none(), "premise: no run of these");
+    db.append(b"k-5", b"dropped");
+    db.rollback().unwrap();
+    // The table sealed, so a run could open: nothing is written between
+    // the count and the keys below, and the count is what holds them out.
+    db.seal().unwrap();
+    // In order, and below `k-9`.
+    db.append(b"k-7", b"seven");
+    db.append(b"k-8", b"eight");
+    db.commit().unwrap();
+    assert!(
+        db.run_attends().is_none(),
+        "no run opens under a key the live table holds committed"
+    );
+    let want: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = [
+        (&b"k-1"[..], &b"one"[..]),
+        (b"k-7", b"seven"),
+        (b"k-8", b"eight"),
+        (b"k-9", b"nine"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_vec(), vec![v.to_vec()]))
+    .collect();
+    assert_eq!(whole(&db), want);
+    db.sync().unwrap();
+    drop(db);
+    reopens_as(&d, &opts, &want, "the closed store");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A rollback under ordered ingest: a run's staged batch is dropped with
 /// the run closed over what it had committed, and a run with nothing
 /// committed is dropped whole. The keys come back in order after it, into
