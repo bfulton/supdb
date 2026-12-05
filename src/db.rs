@@ -7921,6 +7921,15 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// A fence as a segment's name carries it, in hex. The door is told of a
+/// fence that could take a name past what a directory holds
+/// (`vault::fence_named`), which is what lets its every call ask one
+/// question of a path whose names are all short.
+fn fence_hex(b: &[u8]) -> String {
+    vault::fence_named(b.len());
+    hex(b)
+}
+
 fn unhex(s: &str) -> Option<Vec<u8>> {
     if !s.len().is_multiple_of(2) {
         return None;
@@ -22770,8 +22779,8 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
         let (lo, hi) = given[pi].clone();
         let name = format!(
             "par-{id:08}-{end_seq:016}-{}-{}.sup",
-            hex(&lo),
-            hi.as_deref().map(hex).unwrap_or_default()
+            fence_hex(&lo),
+            hi.as_deref().map(fence_hex).unwrap_or_default()
         );
         let tmp = dir.join(format!("compact-{id:08}.tmp"));
         if from >= to {
@@ -45336,7 +45345,7 @@ impl Db {
             })
             .next();
         let name = match &last_lo {
-            Some(lo) => format!("pcs-{id:08}-{sealed:016}-{}-.sup", hex(lo)),
+            Some(lo) => format!("pcs-{id:08}-{sealed:016}-{}-.sup", fence_hex(lo)),
             None => Db::seg_name(id, sealed),
         };
         let w = PieceWriter::resume_run(tmp, &Db::segment_opts(opts), run, run_start)?;
@@ -46818,7 +46827,7 @@ impl Db {
                 "pcs-{:08}-{:016}-{}-.sup",
                 d.id,
                 end_seq,
-                hex(&self.segs()[np - 1].lo)
+                fence_hex(&self.segs()[np - 1].lo)
             )
         };
         let dir = self.dir.clone();
@@ -48033,8 +48042,8 @@ impl Db {
                 } else {
                     format!(
                         "pcs-{id:08}-{end_seq:016}-{}-{}.sup",
-                        hex(lo),
-                        hi.as_deref().map(hex).unwrap_or_default()
+                        fence_hex(lo),
+                        hi.as_deref().map(fence_hex).unwrap_or_default()
                     )
                 };
                 // Before the segment's own rename, so the segment never
@@ -60449,8 +60458,8 @@ impl Maint {
                 "par-{}-{}-{}-{}.sup",
                 fields[1],
                 fields[2],
-                hex(&lo),
-                hi.as_deref().map(hex).unwrap_or_default()
+                fence_hex(&lo),
+                hi.as_deref().map(fence_hex).unwrap_or_default()
             );
             if new == old {
                 continue;
