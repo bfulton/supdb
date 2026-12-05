@@ -17251,12 +17251,18 @@ fn forged_anchors_in_a_torn_value_do_not_refuse_the_store() {
 // files and a resume; each opens and holds every commit a returned sync
 // covered, and of the rest a prefix in commit order.
 //
-// The model knows the writer's syncs, which the store traces, and none of
-// the segment work's. So a seal lands where the model can see it: held
-// before its first write while a step commits and syncs
-// (`Db::hold_seal_landing`), and landed with the writer quiet before the
-// next step, a snapshot on each side. Left to land where the machine put
-// it, a landing made the model build two states no device holds. One that
+// The model takes the log's bytes from snapshots of the store's files and
+// its syncs from the store's traces: the writer's of the log
+// (`Db::trace_wal_syncs`), and the fsyncs of the directory and of the
+// segments' files as they returned, whichever thread made them
+// (`Db::trace_dir_io`). A snapshot is a moment both sides are still at, so
+// a seal lands where the model can see it (`CutLanding`): held before its
+// first write while a step commits and syncs (`Db::hold_seal_landing`),
+// and then landed with the writer quiet before the next step, or parked
+// part way -- between its phases, or before its slot's write -- while the
+// next step commits and syncs beside it, a snapshot on each side of every
+// hold. Left to land where the machine put it, a landing made the model
+// build two states no device holds. One that
 // fell after a step's snapshot and before the next step's write of the
 // log: the cut before that step's syncs paired the slot from before the
 // landing with a page of the log written after it, which under
@@ -17333,11 +17339,11 @@ struct LogCut<'a> {
     /// syncing the files before it): the rewrite is not on the device
     /// while those syncs are not.
     kind_before: Option<Vec<u8>>,
-    /// The file's name is on the device whatever of its bytes is: a seal
-    /// landed after the file was made, and a landing fsyncs the directory
-    /// before it writes its slot, which carries every name made before it
-    /// and is what a rotation leaves its new file's name to
-    /// (`Db::rotate_wal_as`). The slot may need this file
+    /// The file's name is on the device whatever of its bytes is: an
+    /// fsync of the directory returned after a moment that held the file
+    /// and before the cut (`Db::trace_dir_io`), a landing's among them,
+    /// which is what a rotation leaves its new file's name to
+    /// (`Db::rotate_wal_as`). A slot may need this file
     /// (`Manifest::needs_log`), so a cut that keeps none of its pages
     /// leaves it empty and not gone.
     named: bool,
@@ -17479,7 +17485,140 @@ enum CutPolicy {
     Explicit(u32),
 }
 
-fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
+/// Where a run of the matrix lets the seal a step's commit began land.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CutLanding {
+    /// In the step's own window, with the writer quiet.
+    Quiet,
+    /// Parked between its phases (`Db::hold_seal_durable`) while the next
+    /// step commits and syncs: its segments renamed into place, published
+    /// and named by the directory's fsync, no byte of them fsynced and no
+    /// slot written.
+    Readable,
+    /// Parked before its slot's write (`Db::watch_slot_writes`) while the
+    /// next step commits and syncs: its segments fsynced by the seal's own
+    /// thread and the directory by the landing, the slot before it still
+    /// the one on the device.
+    Slot,
+}
+
+/// What lets a parked seal go, taken by whoever runs it first.
+type Lift = std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+/// A park's end, whatever becomes of the test's own thread: `lift` run
+/// once, by the test where it lets the seal go, by a thread of its own
+/// past `secs`, where a call the test made waits on what it parked, or by
+/// the drop, where the test failed beside it.
+struct Park {
+    lift: Lift,
+    overdue: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Park {
+    fn new(secs: u64, lift: impl FnOnce() + Send + 'static) -> Park {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let lift: Lift = std::sync::Arc::new(std::sync::Mutex::new(Some(Box::new(lift))));
+        let overdue = std::sync::Arc::new(AtomicBool::new(false));
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let (l, o, dn) = (lift.clone(), overdue.clone(), done.clone());
+        let thread = std::thread::spawn(move || {
+            let t = std::time::Instant::now();
+            while !dn.load(Ordering::Acquire) {
+                if t.elapsed() > std::time::Duration::from_secs(secs) {
+                    let f = l.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    if let Some(f) = f {
+                        o.store(true, Ordering::Release);
+                        f();
+                    }
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+        Park {
+            lift,
+            overdue,
+            done,
+            thread: Some(thread),
+        }
+    }
+
+    /// Whether the park stands as the test made it: nothing lifted it
+    /// behind the test's back.
+    fn stands(&self) -> bool {
+        !self.overdue.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn lift(&mut self) {
+        self.done.store(true, std::sync::atomic::Ordering::Release);
+        let f = self.lift.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(f) = f {
+            f();
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for Park {
+    fn drop(&mut self) {
+        self.lift();
+    }
+}
+
+/// The slot watch's gate: armed, the segment work's thread waits in its
+/// callback before the next slot it writes, says so, and goes on at the
+/// release.
+#[derive(Default)]
+struct SlotGate {
+    at: std::sync::Mutex<u8>,
+    moved: std::sync::Condvar,
+}
+
+const GATE_OPEN: u8 = 0;
+const GATE_ARMED: u8 = 1;
+const GATE_PARKED: u8 = 2;
+
+impl SlotGate {
+    fn set(&self, to: u8) {
+        *self.at.lock().unwrap_or_else(|e| e.into_inner()) = to;
+        self.moved.notify_all();
+    }
+
+    /// The callback's: on the segment work's thread, before a slot write.
+    fn at_slot_write(&self) {
+        let mut at = self.at.lock().unwrap_or_else(|e| e.into_inner());
+        if *at != GATE_ARMED {
+            return;
+        }
+        *at = GATE_PARKED;
+        self.moved.notify_all();
+        while *at == GATE_PARKED {
+            at = self.moved.wait(at).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Whether the segment work came to stand at the gate within `secs`.
+    fn parked_within(&self, secs: u64) -> bool {
+        let at = self.at.lock().unwrap_or_else(|e| e.into_inner());
+        let (at, _) = self
+            .moved
+            .wait_timeout_while(at, std::time::Duration::from_secs(secs), |at| {
+                *at != GATE_PARKED
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        *at == GATE_PARKED
+    }
+}
+
+/// How long a park of the matrix may stand before it is lifted behind the
+/// test, which then fails at its premise.
+const CUT_PARK_SECS: u64 = 60;
+
+fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, seed: u64) {
     let d = dir(&format!("dur-pages-{tag}"));
     let crash = dir(&format!("dur-pages-{tag}-cut"));
     let opts = Options {
@@ -17500,31 +17639,53 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
     let batches: Vec<(char, u32)> = (0..steps)
         .map(|i| (char::from_u32(0x100 + i).unwrap(), size(i)))
         .collect();
+    let _ = Db::trace_dir_io(&d, true);
+    let gate = std::sync::Arc::new(SlotGate::default());
+    let watch_slots = |db: &Db| {
+        if landing == CutLanding::Slot {
+            let g = gate.clone();
+            db.watch_slot_writes(Some(std::sync::Arc::new(
+                move |_: &supdb::db::SlotWrite| g.at_slot_write(),
+            )));
+        }
+    };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     db.trace_wal_syncs(true);
+    watch_slots(&db);
     // Two moments a step: the step's own, its commit and its syncs with
-    // whatever seal the commit began held before its first write, and the
-    // landing's, the hold lifted and the store settled with the writer
-    // quiet. Per moment: every file of the store, the syncs traced so far
-    // (both lives), and the commits acknowledged by then.
+    // whatever seal the commit began held before its first write, and its
+    // window's, the writer quiet: the seal landed and the store settled,
+    // or, in a run that parks its seals, the seal let go as far as its
+    // park, to be landed in the next step's window. Per moment: every file
+    // of the store, the log's syncs traced so far (both lives), how far
+    // the trace of the other fsyncs had come, the commits acknowledged by
+    // then, and whether everything the segment work wrote was landed.
     let mut snaps: Vec<BTreeMap<String, Vec<u8>>> = Vec::new();
     let mut traces: Vec<Vec<(PathBuf, Option<u64>)>> = Vec::new();
+    let mut ios: Vec<usize> = Vec::new();
+    let mut settled: Vec<bool> = Vec::new();
     let mut acked: Vec<usize> = Vec::new();
     let mut life_before: Vec<(PathBuf, Option<u64>)> = Vec::new();
     let mut ack = 0usize;
     let mut pages_laid = 0u64;
     let mut landings = 0u64;
-    let moment = |db: &Db, life_before: &[(PathBuf, Option<u64>)]| {
-        let paused = db.pause_segment_work();
+    let mut parks = 0u64;
+    // The segment work paused over the copy, but where the test's own gate
+    // holds its thread, which a pause would wait for.
+    let moment = |db: &Db, life_before: &[(PathBuf, Option<u64>)], pause: bool| {
+        let paused = pause.then(|| db.pause_segment_work()).flatten();
         let files = files_now(&d);
+        let io = Db::trace_dir_io(&d, true).len();
         drop(paused);
         let mut t = life_before.to_vec();
         t.extend(db.wal_syncs_traced());
-        (files, t)
+        (files, t, io)
     };
+    let mut park: Option<Park> = None;
     for (i, &(b, n)) in batches.iter().enumerate() {
         let i32_ = i as u32;
         if i32_ == resume_at {
+            assert!(park.is_none(), "{tag}: premise: nothing parked at the kill");
             pages_laid += db.wal_held().pages;
             life_before.extend(db.wal_syncs_traced());
             // A kill: the files as the page cache holds them, the store
@@ -17539,6 +17700,7 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
             let _ = std::fs::remove_dir_all(&killed_at);
             db = Db::open(&d, opts.clone()).unwrap();
             db.trace_wal_syncs(true);
+            watch_slots(&db);
         }
         let published = db.seal_waits().publishes;
         db.hold_seal_landing(true);
@@ -17558,18 +17720,93 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
             }
             _ => {}
         }
-        let (files, t) = moment(&db, &life_before);
+        let at_gate = landing == CutLanding::Slot && park.is_some();
+        let (files, t, io) = moment(&db, &life_before, !at_gate);
         assert_eq!(
             db.seal_waits().publishes,
             published,
             "{tag}: premise: nothing lands beside step {i}'s commit and its syncs"
         );
+        if let Some(p) = &park {
+            assert!(
+                p.stands() && db.in_flight().0,
+                "{tag}: premise: the seal parked before step {i} stood parked through its commit \
+                 and its syncs"
+            );
+        }
         snaps.push(files);
         traces.push(t);
+        ios.push(io);
+        settled.push(park.is_none());
         acked.push(ack);
-        // The landing's moment. A landing plans the merges its segments
-        // make due, and a settle joins what is in flight when it looks:
-        // settled until a settle lands nothing.
+        // The window. A seal this step's commit began is parked part way
+        // where the run parks its seals and the next step is one that can
+        // run beside it: let go as far as the park, and the moment taken
+        // there, the seal's own writes so far in it.
+        let next = i32_ + 1;
+        if landing != CutLanding::Quiet
+            && park.is_none()
+            && db.in_flight().0
+            && next < steps
+            && next != resume_at
+        {
+            match landing {
+                CutLanding::Readable => {
+                    let h = db.reader().unwrap();
+                    db.hold_seal_durable(true);
+                    park = Some(Park::new(CUT_PARK_SECS, move || {
+                        h.hold_seal_durable_from_handle(false)
+                    }));
+                    let before = db.levels();
+                    db.hold_seal_landing(false);
+                    wait_for("the seal's readable landing", || db.levels() != before);
+                }
+                CutLanding::Slot => {
+                    let g = gate.clone();
+                    gate.set(GATE_ARMED);
+                    park = Some(Park::new(CUT_PARK_SECS, move || g.set(GATE_OPEN)));
+                    db.hold_seal_landing(false);
+                    assert!(
+                        gate.parked_within(CUT_PARK_SECS / 2),
+                        "{tag}: premise: the seal step {i} began came to its slot's write"
+                    );
+                }
+                CutLanding::Quiet => unreachable!(),
+            }
+            // A pause waits out the readable landing the segment work is
+            // in, its fsync of the directory with it.
+            let (files, t, io) = moment(&db, &life_before, landing != CutLanding::Slot);
+            assert!(
+                park.as_ref().is_some_and(Park::stands) && db.in_flight().0,
+                "{tag}: premise: the seal step {i} began stands parked"
+            );
+            // A publish is counted where it begins, ahead of the watch of
+            // its slot's write.
+            let begun = db.seal_waits().publishes - published;
+            assert_eq!(
+                begun,
+                u64::from(landing == CutLanding::Slot),
+                "{tag}: premise: the seal step {i} began is parked short of its slot"
+            );
+            landings += begun;
+            parks += 1;
+            snaps.push(files);
+            traces.push(t);
+            ios.push(io);
+            settled.push(false);
+            acked.push(ack);
+            continue;
+        }
+        // The landing's moment, a parked seal's too. A landing plans the
+        // merges its segments make due, and a settle joins what is in
+        // flight when it looks: settled until a settle lands nothing.
+        if let Some(mut p) = park.take() {
+            p.lift();
+            assert!(
+                p.stands(),
+                "{tag}: premise: the park stood until step {i}'s window"
+            );
+        }
         db.hold_seal_landing(false);
         loop {
             let before = db.seal_waits();
@@ -17580,41 +17817,73 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
             }
         }
         landings += db.seal_waits().publishes - published;
-        let (files, t) = moment(&db, &life_before);
+        let (files, t, io) = moment(&db, &life_before, true);
         snaps.push(files);
         traces.push(t);
+        ios.push(io);
+        settled.push(true);
         acked.push(ack);
     }
     pages_laid += db.wal_held().pages;
     drop(db);
+    let io = Db::trace_dir_io(&d, false);
     assert!(pages_laid > 0, "{tag}: premise: the log laid page headers");
     assert!(landings > 0, "{tag}: premise: seals landed");
+    assert_eq!(
+        parks > 0,
+        landing != CutLanding::Quiet,
+        "{tag}: premise: seals parked beside a step where the run parks them"
+    );
     let mut draw = Draw(seed | 1);
     let (mut states, mut enumerated, mut drawn, mut tore) = (0u64, 0u64, 0u64, 0u64);
-    let mut cuts_made = 0u64;
-    // A slot written between two moments: a landing's.
-    let slot_moved = |w: usize| {
-        OS_SLOTS
-            .iter()
-            .any(|s| snaps[w - 1].get(*s) != snaps[w].get(*s))
-    };
+    let (mut cuts_made, mut unsynced_cut) = (0u64, 0u64);
+    // The fsyncs of the directory that returned, each by its place in the
+    // trace: the log's files are in the one directory the trace names.
+    let dir_synced: Vec<usize> = io
+        .iter()
+        .enumerate()
+        .filter(|(_, (what, _))| *what == "sync_dir")
+        .map(|(at, _)| at)
+        .collect();
+    // The store's own directory, by its path or by the name a store under
+    // a cipher or in one file gives it: a file of the directory
+    // (`vault::sync_dir`).
+    let dirs: std::collections::BTreeSet<&PathBuf> = io
+        .iter()
+        .filter(|(what, _)| *what == "sync_dir")
+        .map(|(_, p)| p)
+        .collect();
+    assert!(
+        !dirs.is_empty()
+            && dirs
+                .iter()
+                .all(|p| **p == d || (p.parent() == Some(d.as_path()) && p.is_file())),
+        "{tag}: premise: every directory fsynced is the store's own: {dirs:?}"
+    );
     // Two cuts in each step, its writes in the page cache (moment c, an
     // even one). Before its first sync: the syncs that returned before the
     // step (trace c - 1), and none of the files the step began, since a
     // step begins a file only after its commit's sync (a rotation's, a
     // seal's) and the file's header names what that sync covered. After
     // its last sync: the step's syncs too (trace c), every file the
-    // snapshot holds. And one cut after a landing, an odd moment whose
-    // files are not the step's, with what the landing wrote and retired:
-    // the cuts inside a landing are its own tests'.
+    // snapshot holds. And one cut after a window, an odd moment whose
+    // files are not the step's, with what the landing wrote and retired,
+    // or what a parked seal had written by its park: the cuts inside a
+    // landing's own steps are its own tests'.
     for (c, after) in (1..snaps.len()).flat_map(|c| [(c, false), (c, true)]) {
-        let landing = c % 2 == 1;
-        if landing && (!after || snaps[c] == snaps[c - 1]) {
+        let window = c % 2 == 1;
+        if window && (!after || snaps[c] == snaps[c - 1]) {
             continue;
         }
         cuts_made += 1;
         let now = &snaps[c];
         let synced_by = if after { &traces[c] } else { &traces[c - 1] };
+        // The moment the store's other files are taken at, how far the
+        // trace of their fsyncs had come by the cut, and the last moment
+        // at or before it with every seal landed.
+        let at = if after { c } else { c - 1 };
+        let io_by = ios[at];
+        let landed = (0..=at).rev().find(|&m| settled[m]);
         let names: Vec<String> = now
             .keys()
             .chain(snaps[c - 1].keys())
@@ -17677,12 +17946,11 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
                     })
                 })
                 .flatten();
-            // The landings the cut stands past: one that wrote its slot
-            // with the file made had fsynced the directory over its name.
-            let past = if after { c } else { c - 1 };
-            let named = (1..=past)
-                .step_by(2)
-                .any(|w| snaps[w - 1].contains_key(name) && slot_moved(w));
+            // An fsync of the directory that returned before the cut and
+            // after a moment that held the file carried its name.
+            let named = (0..at).any(|m| {
+                snaps[m].contains_key(name) && dir_synced.iter().any(|&s| ios[m] <= s && s < io_by)
+            });
             cuts.push((
                 name.clone(),
                 LogCut {
@@ -17750,11 +18018,45 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
             let _ = std::fs::remove_dir_all(&crash);
             std::fs::create_dir_all(&crash).unwrap();
             // The store's other files as they stood at the cut: before the
-            // step's syncs, as the step before left them.
-            let others = if after { now } else { &snaps[c - 1] };
-            for (name, bytes) in others.iter().filter(|(n, _)| !n.starts_with("wal-")) {
-                std::fs::write(crash.join(name), bytes).unwrap();
+            // step's syncs, as the step before left them. A file a seal
+            // not yet landed had made, with no fsync of it in the trace by
+            // the cut, is any part of itself: whole, empty, cut short at a
+            // page, or with a page that never reached the device. The
+            // seal's own fsync of its segments is in no trace, so a seal
+            // parked before its slot's write has its files cut as one
+            // parked between its phases has: the slot before the seal's
+            // names none of them, and opens whatever they hold.
+            let before_seal = landed.map(|m| &snaps[m]);
+            let mut cut_short: Vec<&String> = Vec::new();
+            for (name, bytes) in snaps[at].iter().filter(|(n, _)| !n.starts_with("wal-")) {
+                let unsynced = !settled[at]
+                    && !OS_SLOTS.contains(&name.as_str())
+                    && before_seal.and_then(|s| s.get(name)).is_none()
+                    && !io[landed.map_or(0, |m| ios[m])..io_by]
+                        .iter()
+                        .any(|(what, p)| {
+                            *what == "sync_file"
+                                && p.file_name().map(|f| f.to_string_lossy() == name.as_str())
+                                    == Some(true)
+                        });
+                let pages = bytes.len().div_ceil(CUT_PAGE);
+                let left = match (unsynced && pages > 0).then(|| draw.below(4)) {
+                    Some(1) => Vec::new(),
+                    Some(2) => bytes[..draw.below(pages) * CUT_PAGE].to_vec(),
+                    Some(3) => {
+                        let p = draw.below(pages) * CUT_PAGE;
+                        let mut b = bytes.clone();
+                        b[p..(p + CUT_PAGE).min(bytes.len())].fill(0);
+                        b
+                    }
+                    _ => bytes.clone(),
+                };
+                if left != *bytes {
+                    cut_short.push(name);
+                }
+                std::fs::write(crash.join(name), left).unwrap();
             }
+            unsynced_cut += u64::from(!cut_short.is_empty());
             for (j, (name, cut)) in cuts.iter().enumerate() {
                 if let Some(bytes) = cut.state(&picks[j], tears[j]) {
                     std::fs::write(crash.join(name), bytes).unwrap();
@@ -17764,7 +18066,11 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
                 "{tag}: cut {} step {}'s {}, state {k} ({}), seed {seed:#x}",
                 if after { "after" } else { "before" },
                 c / 2,
-                if landing { "landing" } else { "syncs" },
+                match (window, settled[c]) {
+                    (false, _) => "syncs",
+                    (true, true) => "landing",
+                    (true, false) => "park",
+                },
                 if k >= n_states {
                     "torn"
                 } else if enumerate {
@@ -17795,6 +18101,7 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
                         );
                     }
                     eprintln!("  traced to the cut: {synced_by:?}");
+                    eprintln!("  cut short, as a seal not yet landed left them: {cut_short:?}");
                     panic!("{what}: an honest power cut refused: {e}; the state kept in {kept:?}");
                 }
             };
@@ -17816,8 +18123,13 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
             }
         }
     }
+    assert!(
+        landing != CutLanding::Quiet || unsynced_cut == 0,
+        "{tag}: premise: with every seal landed at every moment, no file is cut short"
+    );
     eprintln!(
         "cutmatrix {tag}: {states} states over {cuts_made} cuts past {landings} landings, \
+         {parks} of them parked beside a step, {unsynced_cut} states with a file cut short, \
          {enumerated} enumerated, {drawn} drawn (seed {seed:#x}), {tore} torn at a sector, \
          {pages_laid} page headers laid"
     );
@@ -17827,29 +18139,105 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, seed: u64) {
 
 #[test]
 fn every_honest_power_cut_of_a_paged_log_opens_under_always() {
-    cut_matrix("always", base(), CutPolicy::Always, 0x5a6e_0001);
+    cut_matrix(
+        "always",
+        base(),
+        CutPolicy::Always,
+        CutLanding::Quiet,
+        0x5a6e_0001,
+    );
 }
 
 #[test]
 fn every_honest_power_cut_of_a_paged_log_opens_under_every_n() {
-    cut_matrix("every3", base(), CutPolicy::EveryN(3), 0x5a6e_0003);
+    cut_matrix(
+        "every3",
+        base(),
+        CutPolicy::EveryN(3),
+        CutLanding::Quiet,
+        0x5a6e_0003,
+    );
 }
 
 #[test]
 fn every_honest_power_cut_of_a_paged_log_opens_under_explicit() {
-    cut_matrix("explicit4", base(), CutPolicy::Explicit(4), 0x5a6e_0004);
+    cut_matrix(
+        "explicit4",
+        base(),
+        CutPolicy::Explicit(4),
+        CutLanding::Quiet,
+        0x5a6e_0004,
+    );
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn every_honest_power_cut_of_a_paged_log_opens_under_a_cipher() {
-    cut_matrix("cipher", under_cipher(), CutPolicy::Always, 0x5a6e_0005);
+    cut_matrix(
+        "cipher",
+        under_cipher(),
+        CutPolicy::Always,
+        CutLanding::Quiet,
+        0x5a6e_0005,
+    );
     cut_matrix(
         "cipher-explicit",
         under_cipher(),
         CutPolicy::Explicit(4),
+        CutLanding::Quiet,
         0x5a6e_0006,
     );
+}
+
+/// The matrix with each seal parked between its phases while the step
+/// after the one that began it commits and syncs: the log written and
+/// synced beside segments published and named with no byte of them
+/// fsynced, under the slot from before the seal.
+#[test]
+fn every_honest_power_cut_of_a_paged_log_opens_beside_a_seal_between_its_phases() {
+    for (tag, policy, seed) in [
+        ("always-readable", CutPolicy::Always, 0x5a6e_0011),
+        ("every3-readable", CutPolicy::EveryN(3), 0x5a6e_0013),
+        ("explicit4-readable", CutPolicy::Explicit(4), 0x5a6e_0014),
+    ] {
+        cut_matrix(tag, base(), policy, CutLanding::Readable, seed);
+    }
+}
+
+/// The matrix with each seal parked before its slot's write while the step
+/// after the one that began it commits and syncs: the log written and
+/// synced beside a seal whose segments and names are on the device and
+/// whose slot is not, which is then written over a log the seal never saw.
+#[test]
+fn every_honest_power_cut_of_a_paged_log_opens_beside_a_seal_before_its_slot() {
+    for (tag, policy, seed) in [
+        ("always-slot", CutPolicy::Always, 0x5a6e_0021),
+        ("every3-slot", CutPolicy::EveryN(3), 0x5a6e_0023),
+        ("explicit4-slot", CutPolicy::Explicit(4), 0x5a6e_0024),
+    ] {
+        cut_matrix(tag, base(), policy, CutLanding::Slot, seed);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn every_honest_power_cut_of_a_paged_log_opens_beside_a_parked_seal_under_a_cipher() {
+    for (tag, policy, landing, seed) in [
+        (
+            "cipher-readable",
+            CutPolicy::Always,
+            CutLanding::Readable,
+            0x5a6e_0015,
+        ),
+        (
+            "cipher-explicit-slot",
+            CutPolicy::Explicit(4),
+            CutLanding::Slot,
+            0x5a6e_0026,
+        ),
+    ] {
+        cut_matrix(tag, under_cipher(), policy, landing, seed);
+    }
 }
 
 /// Every byte of a synced paged log with a bit changed, in a store of each
