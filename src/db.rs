@@ -18804,16 +18804,6 @@ impl MemTable {
         }
     }
 
-    /// Writer, `stream` only: the stream's commit put back to `at` with
-    /// `payload` bytes of keys and values below it, where a commit that
-    /// failed had moved it over its own batch (`Db::unwrite_run_batch`).
-    #[cold]
-    fn set_stream_committed_back(&self, at: usize, payload: u64) {
-        self.stream_committed.store(at, AtomicOrdering::Release);
-        self.stream_payload_committed
-            .store(payload, AtomicOrdering::Relaxed);
-    }
-
     /// Writer, `stream` only: the stream is committed to `at`, its marker
     /// included.
     fn set_stream_committed(&self, at: usize) {
@@ -47067,8 +47057,10 @@ impl Db {
     /// (`PieceWriter::resume_run`): the file cut to the records the run's
     /// commits made, behind a sync where anything was cut
     /// (`SegmentWriter::cut_run`), and what the old writer held of the
-    /// batch dropped with it; a writer over what is left; the table cut at
-    /// its mark, which the commit that failed never wrote; and the run
+    /// batch dropped with it; a writer over what is left; the table's
+    /// entries cut at its mark, which the commit that failed never wrote
+    /// (its stream is left as it lies: the table is frozen behind this,
+    /// and nothing appends to it); and the run
     /// closed over them as a rollback closes it (`drop_staged_run`), so
     /// that the next write starts a run or goes to the log. A run with no
     /// commit is removed, file and table. Nothing is written but the cut:
@@ -47125,11 +47117,10 @@ impl Db {
             let mut opts = Db::segment_opts(&self.opts);
             self.shared.job_buffers(&mut opts);
             // Refused, the run is left as it stood, its table read on.
-            let made = SegmentWriter::cut_run(&d.tmp, n).and_then(|run| {
-                PieceWriter::resume_run(&d.tmp, &opts, &run, run_start).map(|w| (run, w))
-            });
-            let (run, w) = match made {
-                Ok(made) => made,
+            let made = SegmentWriter::cut_run(&d.tmp, n)
+                .and_then(|run| PieceWriter::resume_run(&d.tmp, &opts, &run, run_start));
+            let w = match made {
+                Ok(w) => w,
                 Err(e) => {
                     self.wal.seq += seqs;
                     self.direct = Some(d);
@@ -47137,8 +47128,6 @@ impl Db {
                 }
             };
             d.w = w;
-            let at = run.end as usize - RunWalk::BASE;
-            mem.set_stream_committed_back(at, run.payload);
             mem.truncate_entries(self.wkey.writing(), n);
             d.committed = n;
             self.direct = Some(d);
