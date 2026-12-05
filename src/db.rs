@@ -11995,6 +11995,17 @@ impl SegmentWriter {
         })
     }
 
+    /// The run's file cut to no byte behind a sync, for a run that held
+    /// no commit and is to be removed (`Db::unwrite_run_batch`).
+    pub(crate) fn empty_run(path: &Path) -> Result<()> {
+        let file = vault::open_rw(path)?;
+        if file.len()? != 0 {
+            file.set_len(0)?;
+            file.sync_data_at(path)?;
+        }
+        Ok(())
+    }
+
     /// A walk of the run's file cut to its first `n` records, and the
     /// file with it, behind a sync: what a commit of the run that failed
     /// leaves of its batch on the file is taken off it, a batch that
@@ -47065,9 +47076,9 @@ impl Db {
     /// and nothing appends to it); and the run
     /// closed over them as a rollback closes it (`drop_staged_run`), so
     /// that the next write starts a run or goes to the log. A run with no
-    /// commit is removed, file and table, its file cut to no record
-    /// behind the same sync first, since its unlink is behind no barrier
-    /// and a power cut may leave the name. Nothing is written but the cut:
+    /// commit is removed, file and table, its file cut to no byte behind
+    /// a sync first (`SegmentWriter::empty_run`), since its unlink is
+    /// behind no barrier and a power cut may leave the name. Nothing is written but the cut:
     /// a sync of what the writer holds would put the batch on the file
     /// whole, marker and all, for a kill before the cut to leave an open.
     ///
@@ -47113,11 +47124,13 @@ impl Db {
         };
         self.wal.seq -= seqs;
         if n == 0 {
-            // Cut to no record behind a sync before its name goes: the
-            // batch may be on the file whole, and an unlink no barrier
-            // covers leaves the name for a power cut to bring back, where
-            // the open would walk it.
-            if let Err(e) = SegmentWriter::cut_run(&d.tmp, 0) {
+            // Emptied behind a sync before its name goes: the batch may
+            // be on the file whole, and an unlink no barrier covers leaves
+            // the name for a power cut to bring back, where the open
+            // would walk it. To no byte, as a spare file stands: a head
+            // with the run's note and no record is a run to the open,
+            // beside the next one, which starts at the same sequence.
+            if let Err(e) = SegmentWriter::empty_run(&d.tmp) {
                 self.wal.seq += seqs;
                 self.direct = Some(d);
                 return Err(e);

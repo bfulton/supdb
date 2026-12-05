@@ -2479,6 +2479,31 @@ fn run_ino(db: &Db, d: &Path) -> u64 {
         .ino()
 }
 
+/// A power cut of `d` into `cut` once a run's batch was dropped: the
+/// store copied, the run's file of inode `ino` -- under its temp name,
+/// its seal held -- cut to what the last fdatasync of it that returned
+/// covered: the drop's own cut where it made one, read from the calls
+/// the store made (`Db::traced_log_syncs`, on since `real_d`'s trace was
+/// asked), and otherwise `synced`, the writer's last; and the live log to
+/// what its syncs covered (`power_cut`). The trace is asked off.
+fn rw_power_cut(
+    db: &Db,
+    d: &Path,
+    real_d: &Path,
+    cut: &Path,
+    name: &std::ffi::OsStr,
+    ino: u64,
+    synced: u64,
+) {
+    let cut_at = Db::traced_log_syncs(real_d)
+        .into_iter()
+        .filter(|(p, _)| p.file_name() == Some(name))
+        .map(|(_, len)| len)
+        .next_back();
+    let _ = Db::trace_dir_io(real_d, false);
+    power_cut(db, d, cut, ino, cut_at.unwrap_or(synced));
+}
+
 fn injected(r: std::io::Result<()>, what: &str) {
     match r {
         Ok(()) => panic!("{what}: answered Ok over the run's failed write"),
@@ -2513,6 +2538,12 @@ fn a_run_write_that_failed(tag: &str, opts: Options, partial: bool) {
     let dirty = db.reader().unwrap();
     dirty.set_isolation(supdb::Isolation::Dirty);
     let dropped = db.seal_waits().batches_dropped;
+    let cut = dir(&format!("dur-runwrite-{tag}-cut"));
+    let real_d = std::fs::canonicalize(&d).unwrap();
+    let (name, ino) = (run_tmp_name(&db, &d), run_ino(&db, &d));
+    let synced = db.run_synced_bytes().expect("a run open");
+    db.hold_seal_durable(true);
+    let _ = Db::trace_dir_io(&real_d, true);
     if partial {
         db.fail_next_run_write_partial();
     } else {
@@ -2549,6 +2580,8 @@ fn a_run_write_that_failed(tag: &str, opts: Options, partial: bool) {
         assert!(read_vec(r, b"k2").is_empty(), "{tag}: {who}, nor after it");
     }
     copy_live(&db, &d, &later);
+    rw_power_cut(&db, &d, &real_d, &cut, &name, ino, synced);
+    db.hold_seal_durable(false);
     db.flush()
         .unwrap_or_else(|e| panic!("{tag}: a flush after: {e}"));
     drop(h);
@@ -2557,6 +2590,7 @@ fn a_run_write_that_failed(tag: &str, opts: Options, partial: bool) {
     for (at, what, k3) in [
         (&crash, "a kill behind the failed commit", false),
         (&later, "a kill behind the next commit", true),
+        (&cut, "a power cut behind the next commit", true),
         (&d, "the closed store", true),
     ] {
         let mut db =
@@ -2582,7 +2616,7 @@ fn a_run_write_that_failed(tag: &str, opts: Options, partial: bool) {
         reads(&db, "k4", "v4", &format!("{tag}, {what}: reopened"));
         drop(db);
     }
-    for p in [&d, &crash, &later] {
+    for p in [&d, &crash, &later, &cut] {
         let _ = std::fs::remove_dir_all(p);
     }
 }
@@ -2702,6 +2736,11 @@ fn a_failed_run_piece_write(tag: &str, opts: Options) {
     let h = db.reader().unwrap();
     let ino = run_ino(&db, &d);
     let synced = db.run_synced_bytes().expect("a run open");
+    let cut = dir(&format!("dur-runpiece-{tag}-cut"));
+    let real_d = std::fs::canonicalize(&d).unwrap();
+    let name = run_tmp_name(&db, &d);
+    db.hold_seal_durable(true);
+    let _ = Db::trace_dir_io(&real_d, true);
     db.fail_next_run_write();
     let val = vec![b'x'; 100];
     // About 3.4 MB of records: the batch crosses the 1 MiB write piece, so
@@ -2718,15 +2757,17 @@ fn a_failed_run_piece_write(tag: &str, opts: Options) {
     db.append(b"b0000001", b"v");
     db.commit()
         .unwrap_or_else(|e| panic!("{tag}: the commit after the failed piece: {e}"));
+    rw_power_cut(&db, &d, &real_d, &cut, &name, ino, synced);
+    db.hold_seal_durable(false);
     db.flush()
         .unwrap_or_else(|e| panic!("{tag}: a flush after: {e}"));
     reads(&h, "a0000000", "v", &format!("{tag}: reads go on"));
     reads(&h, "b0000001", "v", &format!("{tag}: the batch after"));
     drop(h);
-    let _ = (ino, synced);
     drop(db);
     for (at, what, after) in [
         (&crash, "a kill behind the failed commit", false),
+        (&cut, "a power cut behind the next commit", true),
         (&d, "the closed store", true),
     ] {
         let db = Db::open(at, opts.clone()).unwrap_or_else(|e| panic!("{tag}: {what} opens: {e}"));
@@ -2751,6 +2792,7 @@ fn a_failed_run_piece_write(tag: &str, opts: Options) {
     }
     let _ = std::fs::remove_dir_all(&d);
     let _ = std::fs::remove_dir_all(&crash);
+    let _ = std::fs::remove_dir_all(&cut);
 }
 
 /// A write the device takes only part of answers the count it took, and
@@ -14399,10 +14441,24 @@ fn dl_synced_of(db: &Db, files: &[PathBuf]) -> usize {
 /// replayed and unsynced. Returns the store, its options, life one's syncs
 /// and the keys life one committed.
 fn dl_reopened_loose(d: &Path) -> (Db, Options, Traced, Vec<Vec<u8>>) {
+    dl_reopened_loose_with(d, SegmentOptions::default().write_piece, SyncPolicy::Always)
+}
+
+/// `dl_reopened_loose`, the segments' write piece `piece` bytes and the
+/// second life under `sync`.
+fn dl_reopened_loose_with(
+    d: &Path,
+    piece: usize,
+    sync: SyncPolicy,
+) -> (Db, Options, Traced, Vec<Vec<u8>>) {
     let shape = |sync| Options {
         sync,
         seal_rotates_wal: false,
         seal_bytes: 64 << 10,
+        segment: SegmentOptions {
+            write_piece: piece,
+            ..SegmentOptions::default()
+        },
         ..sr_opts(SyncPolicy::Always, base())
     };
     let val = "x".repeat(100);
@@ -14421,7 +14477,7 @@ fn dl_reopened_loose(d: &Path) -> (Db, Options, Traced, Vec<Vec<u8>>) {
     assert_eq!(db.levels(), (0, 0), "life one: the premise, nothing sealed");
     let one = db.wal_syncs_traced();
     killed(db, d);
-    let opts = shape(SyncPolicy::Always);
+    let opts = shape(sync);
     let mut db = Db::open(d, opts.clone()).unwrap();
     db.trace_wal_syncs(true);
     let logged = (0..i).map(|i| format!("a{i:07}").into_bytes()).collect();
@@ -14510,6 +14566,181 @@ fn a_runs_due_commit_under_always_whose_log_sync_could_not_open_a_loose_file_dro
     drop(opened);
     let _ = std::fs::remove_dir_all(&d);
     let _ = std::fs::remove_dir_all(&crash);
+}
+
+/// A batch of the run from key `from`: ten keys and `DW_PADS` more whose
+/// values hold `pad` bytes between them past one each, none longer than
+/// a run's record takes, so that the batch's length moves by a byte for a
+/// byte of `pad`.
+fn dw_batch(db: &mut Db, from: u32, pad: usize) -> std::io::Result<()> {
+    for k in from..from + 10 {
+        db.append(&sr_key(k), &sr_val(k));
+    }
+    let mut left = pad;
+    for k in from + 10..from + 10 + DW_PADS {
+        let n = left.min(96);
+        left -= n;
+        db.append(&sr_key(k), &vec![b'p'; 1 + n]);
+    }
+    assert_eq!(left, 0, "the pads hold a write piece between them");
+    db.commit()
+}
+
+/// The keys `dw_batch` pads its batch with.
+const DW_PADS: u32 = 45;
+
+/// The write piece of `dw_whole_batch_cut`'s stores.
+const DW_PIECE: u64 = 4096;
+
+/// A run's batch that reaches the file whole, its marker with it, and
+/// whose commit then fails at a step nothing keeps: the batch ends on a
+/// write piece's boundary, so the writer has written all of it before the
+/// due commit's sync of the log, which cannot open a file a rotation left
+/// loose. `before` batches of the run are committed first, under a policy
+/// that syncs none of them, so the run holds a commit (`n > 0`) or none.
+/// The batch is dropped (`Db::unwrite_run_batch`): the run's file cut to
+/// its last commit behind a sync, or, with none, emptied behind one
+/// before its name goes, since that unlink is behind no barrier. The next
+/// batch is acknowledged by a sync, and then a power cut, read from the
+/// calls the store made and not from its word: the log to what its syncs
+/// covered (`dl_power_cut`), and the dropped run's file under its name --
+/// put back where it was unlinked, as no barrier covered the unlink --
+/// holding what the last fdatasync of it that returned covered, or, with
+/// none since the batch was written, every byte of it: the bytes a twin
+/// store that made the same commits and no failure holds. The open reads
+/// every acknowledged batch and nothing of the dropped one.
+fn dw_whole_batch_cut(tag: &str, sync: SyncPolicy, before: u32) {
+    let d = dir(&format!("dur-dw-{tag}"));
+    let crash = dir(&format!("dur-dw-{tag}-crash"));
+    let to = before * 10;
+    let twin = |pad: usize, n: &str| {
+        let t = dir(&format!("dur-dw-{tag}-twin-{n}"));
+        let (mut db, _, _, _) = dl_reopened_loose_with(&t, DW_PIECE as usize, sync);
+        db.hold_seal_durable(true);
+        db.seal().unwrap();
+        if to > 0 {
+            sr_commits(&mut db, 0, to, 10);
+        }
+        dw_batch(&mut db, to, pad).unwrap();
+        let name = run_tmp_name(&db, &t);
+        let bytes = std::fs::read(t.join(&name)).unwrap();
+        db.hold_seal_durable(false);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&t);
+        (name, bytes)
+    };
+    let (_, b) = twin(0, "a");
+    let pad = ((DW_PIECE - b.len() as u64 % DW_PIECE) % DW_PIECE) as usize;
+    let (name, whole) = twin(pad, "b");
+    assert_eq!(
+        whole.len() as u64 % DW_PIECE,
+        0,
+        "{tag}: the premise, the batch and its marker end on a write piece's boundary"
+    );
+    let (mut db, opts, one, logged) = dl_reopened_loose_with(&d, DW_PIECE as usize, sync);
+    let loose = dl_closed_logs(&d, &db);
+    assert!(!loose.is_empty(), "{tag}: the premise, a closed log file");
+    let real_d = std::fs::canonicalize(&d).unwrap();
+    db.hold_seal_durable(true);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        db.seal().unwrap();
+        if to > 0 {
+            sr_commits(&mut db, 0, to, 10);
+            assert_eq!(
+                run_tmp_name(&db, &d),
+                name,
+                "{tag}: the premise, the twin's run"
+            );
+        }
+        let dropped = db.seal_waits().batches_dropped;
+        let _ = Db::trace_dir_io(&real_d, true);
+        dl_break(&loose);
+        let r = dw_batch(&mut db, to, pad);
+        dl_mend(&loose);
+        match r {
+            Ok(()) => {
+                panic!("{tag}: the due commit answered Ok where the loose file would not open")
+            }
+            Err(e) => assert_ne!(
+                e.kind(),
+                std::io::ErrorKind::NotFound,
+                "{tag}: the premise, an error of the open that is not an absence: {e}"
+            ),
+        }
+        assert_eq!(
+            db.seal_waits().batches_dropped,
+            dropped + 1,
+            "{tag}: the premise, the batch dropped and nothing kept"
+        );
+        assert_eq!(
+            d.join(&name).exists(),
+            to > 0,
+            "{tag}: the premise, a run with a commit stands and one without is gone"
+        );
+        sr_commits_answer(&mut db, 1000, 1010)
+            .unwrap_or_else(|e| panic!("{tag}: the next batch in order: {e}"));
+        db.sync()
+            .unwrap_or_else(|e| panic!("{tag}: a sync acknowledges it: {e}"));
+        let synced = Db::traced_log_syncs(&real_d)
+            .into_iter()
+            .filter(|(p, _)| p.file_name() == Some(name.as_os_str()))
+            .map(|(_, len)| len)
+            .next_back();
+        let _ = Db::trace_dir_io(&real_d, false);
+        dl_power_cut(&db, &d, &crash, &[&one]);
+        let held = match synced {
+            Some(len) => {
+                let now = std::fs::read(d.join(&name)).unwrap_or_default();
+                assert!(
+                    now.len() as u64 >= len || now.is_empty(),
+                    "{tag}: the file holds what its sync covered"
+                );
+                whole[..len as usize].to_vec()
+            }
+            None => whole.clone(),
+        };
+        std::fs::write(crash.join(&name), held).unwrap();
+    }));
+    db.hold_seal_durable(false);
+    if let Err(p) = caught {
+        std::panic::resume_unwind(p);
+    }
+    drop(db);
+    let opened =
+        Db::open(&crash, opts).unwrap_or_else(|e| panic!("{tag}: the power cut opens: {e}"));
+    let log_missing = logged
+        .iter()
+        .filter(|k| read_vec(&opened, k).is_empty())
+        .count();
+    assert_eq!(
+        log_missing, 0,
+        "{tag}: the keys the log held before the run"
+    );
+    assert!(
+        (0..to).all(|k| read_vec(&opened, &sr_key(k)) == vec![sr_val(k)]),
+        "{tag}: the run's commits before the failure"
+    );
+    assert!(
+        (to..to + 10 + DW_PADS).all(|k| read_vec(&opened, &sr_key(k)).is_empty()),
+        "{tag}: the batch whose commit answered the failure"
+    );
+    assert!(
+        (1000..1010).all(|k| read_vec(&opened, &sr_key(k)) == vec![sr_val(k)]),
+        "{tag}: the batch acknowledged after it"
+    );
+    drop(opened);
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&crash);
+}
+
+#[test]
+fn a_runs_first_batch_on_the_file_whole_is_cut_before_its_name_goes() {
+    dw_whole_batch_cut("first", SyncPolicy::Always, 0);
+}
+
+#[test]
+fn a_runs_batch_on_the_file_whole_is_cut_back_behind_a_sync() {
+    dw_whole_batch_cut("later", SyncPolicy::EveryN(3), 2);
 }
 
 /// A run opened beside a file a rotation left loose -- the live file holds
