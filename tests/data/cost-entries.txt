@@ -189,6 +189,7 @@ Db::owed_slots_held	-	a test seam or a counter: reads or sets the store's bookke
 Db::tear_next_slot_write	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::fail_next_slot_sync	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::watch_slot_writes	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::watch_log_sync	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::fail_next_loose_wal_sync	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::fail_next_wal_dir_sync	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::fail_wal_record	-	a test seam that refuses the write of one record of the next sealed log write, at no key, entry, block or step of an operation
