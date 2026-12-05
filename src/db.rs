@@ -47045,9 +47045,11 @@ impl Db {
         if self.direct.is_none() {
             return self.fail_staged(e);
         }
+        // Kept where the batch cannot be taken back, as the device's
+        // own failure: that is the one a caller acts on.
         match self.unwrite_run_batch() {
             Ok(()) => e,
-            Err(k) => self.keep_lost(k),
+            Err(_) => self.keep_lost(e),
         }
     }
 
@@ -47112,10 +47114,23 @@ impl Db {
             let _ = vault::remove_file(&tmp);
         } else {
             let run_start = d.w.0.run_start;
-            let run = SegmentWriter::cut_run(&d.tmp, n)?;
             let mut opts = Db::segment_opts(&self.opts);
             self.shared.job_buffers(&mut opts);
-            d.w = PieceWriter::resume_run(&d.tmp, &opts, &run, run_start)?;
+            // Refused, the run is left as it stood, its table read on.
+            let made = SegmentWriter::cut_run(&d.tmp, n).and_then(|run| {
+                PieceWriter::resume_run(&d.tmp, &opts, &run, run_start).map(|w| (run, w))
+            });
+            let (run, w) = match made {
+                Ok(made) => made,
+                Err(e) => {
+                    if !logged && d.committed > n {
+                        self.wal.seq += (d.committed - n) as u64;
+                    }
+                    self.direct = Some(d);
+                    return Err(e);
+                }
+            };
+            d.w = w;
             let at = run.end as usize - RunWalk::BASE;
             mem.set_stream_committed_back(at, run.payload);
             mem.truncate_entries(self.wkey.writing(), n);
@@ -52099,6 +52114,21 @@ impl Db {
     #[doc(hidden)]
     pub fn fail_next_run_sync(&mut self) {
         self.run_fault(RUN_FAULT_SYNC);
+    }
+
+    /// A test's: the failure `fail_next_run_write` armed, disarmed where
+    /// no write of a run's file has taken it. Whether it was still armed.
+    #[doc(hidden)]
+    pub fn fail_no_run_write(&mut self) -> bool {
+        let open = std::mem::take(&mut self.run_fault_open) != 0;
+        match self.direct.as_mut() {
+            Some(d) => {
+                let armed = d.w.0.out.fault & RUN_FAULT_SEAM != 0;
+                d.w.0.out.fault &= !RUN_FAULT_SEAM;
+                armed || open
+            }
+            None => open,
+        }
     }
 
     fn run_fault(&mut self, f: u8) {

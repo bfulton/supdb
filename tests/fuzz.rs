@@ -283,6 +283,8 @@ macro_rules! trace {
 }
 
 thread_local! {
+    /// The next key `drop_batch` makes a run of ordered ingest of.
+    static RUN_KEY: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The step a seed has reached. The checks that fail and the calls that
     /// return an error are far from the loop that knows it, and the failure
     /// line names it.
@@ -1602,7 +1604,8 @@ fn drop_batch(
     (z, r): (&mut Db, &mut Db),
     model: &mut Model,
     staged: &mut Vec<Op>,
-    rolled: &mut [u64; 4],
+    rolled: &mut [u64; 5],
+    always: bool,
 ) -> Result<(), String> {
     let dropped = |z: &Db, r: &Db| z.seal_waits().batches_dropped + r.seal_waits().batches_dropped;
     let was = dropped(z, r);
@@ -1611,7 +1614,7 @@ fn drop_batch(
         Op::Delete(k) => d.delete(k),
         Op::Put(k, v) => d.put(k, v),
     };
-    match rng.below(3) {
+    match rng.below(if always && !under_cipher() { 4 } else { 3 }) {
         0 => {
             z.rollback().map_err(|e| format!("rollback z: {e}"))?;
             r.rollback().map_err(|e| format!("rollback r: {e}"))?;
@@ -1626,11 +1629,28 @@ fn drop_batch(
             let after = rng.below(40);
             let mut ok = [false; 2];
             for (i, d) in [&mut *z, &mut *r].into_iter().enumerate() {
+                // A batch staged for an open run of ordered ingest goes to
+                // the run's file, whose write is failed where the commit
+                // syncs it: between the syncs of another policy the writer
+                // holds a failed write and the commit answers `Ok`.
+                let run = always && d.run_attends().is_some();
+                if run {
+                    d.fail_next_run_write();
+                }
                 d.fail_next_wal_write(after);
                 let res = d.commit();
                 // A commit that wrote nothing to the log left the seam
                 // armed for a write that is no part of this.
                 let armed = d.fail_no_wal_write();
+                let run_took = run && !d.fail_no_run_write();
+                if run_took {
+                    if res.is_ok() {
+                        return Err(
+                            "a run's write failed under a commit that syncs and answered Ok".into(),
+                        );
+                    }
+                    rolled[4] += 1;
+                }
                 match res {
                     Ok(()) => {
                         ok[i] = true;
@@ -1678,6 +1698,73 @@ fn drop_batch(
                 });
             }
             rolled[1] += u64::from(!(ok[0] && ok[1]));
+        }
+        3 => {
+            // A run of ordered ingest made on purpose: what is staged
+            // committed, a key above every key committed into a run, and
+            // the write of the next batch of the run failed. Under
+            // `Always` alone, where the commit syncs and so answers the
+            // write (`drop_batch`'s caller); the batch is dropped and the
+            // store goes on (`Db::unwrite_run_batch`).
+            commit_both(z, r, model, staged)?;
+            // A run opens over a live table that holds nothing.
+            z.seal().map_err(|e| format!("seal z before a run: {e}"))?;
+            r.seal().map_err(|e| format!("seal r before a run: {e}"))?;
+            let n = RUN_KEY.with(|c| {
+                let v = c.get();
+                c.set(v + 2);
+                v
+            });
+            let key = |i: u64| {
+                let mut k = vec![0xff; 4];
+                k.extend_from_slice(b"run");
+                k.extend_from_slice(&(n + i).to_be_bytes());
+                k
+            };
+            for d in [&mut *z, &mut *r] {
+                d.append(&key(0), b"kept");
+            }
+            staged.push(Op::Append(key(0), b"kept".to_vec()));
+            commit_both(z, r, model, staged)?;
+            let mut took = [false; 2];
+            for (i, d) in [&mut *z, &mut *r].into_iter().enumerate() {
+                d.append(&key(1), b"dropped");
+                let run = d.run_attends().is_some();
+                if run {
+                    d.fail_next_run_write();
+                }
+                let res = d.commit();
+                let t = run && !d.fail_no_run_write();
+                match res {
+                    Err(e) if t && e.to_string().contains("injected") => took[i] = true,
+                    Ok(()) if !t => {}
+                    other => {
+                        return Err(format!(
+                            "a run's commit, its write failed {t}, answered {other:?}"
+                        ))
+                    }
+                }
+            }
+            if took[0] != took[1] {
+                for (i, d) in [&mut *z, &mut *r].into_iter().enumerate() {
+                    if took[i] {
+                        d.append(&key(1), b"dropped");
+                        d.commit().map_err(|e| {
+                            format!("the batch staged again after a run's failed write: {e}")
+                        })?;
+                    }
+                }
+            }
+            if took[0] && took[1] {
+                note(Rec::Dropped {
+                    step: STEP.get(),
+                    how: "a run's failed write",
+                });
+            } else {
+                apply(model, &Op::Append(key(1), b"dropped".to_vec()));
+                note_commit("commit", z, r);
+            }
+            rolled[4] += u64::from(took[0] || took[1]);
         }
         _ => {
             let long = vec![b'k'; supdb::MAX_KEY_LEN + 1];
@@ -2548,7 +2635,7 @@ struct Stats {
     /// commit whose log write failed on either store, and by a refused
     /// write, and the batches the stores dropped out of a live table
     /// (`SealWaits::batches_dropped`).
-    rolled: [u64; 4],
+    rolled: [u64; 5],
 }
 
 /// What the stride form did in a seed (`ZCounts`' stride counts), summed
@@ -2896,7 +2983,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         point: [0; 18],
         stride: StrideStats::default(),
         paged: [0; 4],
-        rolled: [0; 4],
+        rolled: [0; 5],
     };
     let mut fails: Vec<String> = Vec::new();
     let mut absent = absent_around(&pool, &mut rng);
@@ -3096,6 +3183,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                 &mut model,
                 &mut staged,
                 &mut st.rolled,
+                matches!(cfg.sync, SyncPolicy::Always),
             )?;
             // Nothing of the dropped batch is read, through the writers
             // or through a handle at its latest.
@@ -3626,7 +3714,7 @@ fn run_range() {
     let mut sharing_cached = 0u64;
     let mut stride = StrideStats::default();
     let mut paged = [0u64; 4];
-    let mut rolled = [0u64; 4];
+    let mut rolled = [0u64; 5];
     let ran = seeds.len();
     let (mut evicted, mut fills, mut zreads) = (0u64, 0u64, 0u64);
     let mut one = 0u64;
@@ -3732,16 +3820,18 @@ fn run_range() {
     }
     if env_flag("ZFUZZ_ROLLBACK") {
         eprintln!(
-            "seeds {from}..{to}: batches dropped by a rollback {}, by a failed commit {}, by a refused write {}, out of a live table {}",
-            rolled[0], rolled[1], rolled[2], rolled[3]
+            "seeds {from}..{to}: batches dropped by a rollback {}, by a failed commit {}, by a refused write {}, out of a live table {}, by a run's failed write {}",
+            rolled[0], rolled[1], rolled[2], rolled[3], rolled[4]
         );
         // Asked to drop batches, a range that never dropped one out of a
         // table, or never came one of the ways, tested nothing of it. No
         // log write is failed under a cipher.
+        // Nor a run's write: every range of the gate's length holds a
+        // seed that syncs every commit.
         let ways = if under_cipher() {
             rolled[0] > 0 && rolled[2] > 0
         } else {
-            !rolled[..3].contains(&0)
+            !rolled[..3].contains(&0) && (ran < 24 || rolled[4] > 0)
         };
         if bad.is_empty() && ran > 0 && !(ways && rolled[3] > 0) {
             bad.push(format!(

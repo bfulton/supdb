@@ -2604,6 +2604,55 @@ fn a_run_write_that_failed_part_way_leaves_nothing_of_its_batch() {
     }
 }
 
+/// Between two syncs of a policy that does not sync every commit, a write
+/// of the run's file the device refuses is held by the writer and its
+/// commit answers `Ok`, as an unsynced commit may. The commit that syncs
+/// meets the failure with that earlier commit's bytes still off the file,
+/// behind its own: they cannot be written apart from the batch, so this
+/// is the one write of a run's file that is kept (`Db::lost`,
+/// `Db::unwrite_run_batch`) -- the batch read by no handle, every call
+/// after it answered the failure, and the store reopened holding the
+/// commits the file took and nothing of the batch.
+#[test]
+fn a_run_write_held_from_a_commit_before_is_kept_at_the_commit_that_syncs() {
+    let d = dir("dur-runwrite-held");
+    let opts = Options {
+        sync: SyncPolicy::EveryN(3),
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.append(b"k1", b"v1");
+    db.commit().unwrap();
+    assert!(open_run(&d), "the premise, a run");
+    let h = db.reader().unwrap();
+    db.fail_next_run_write();
+    db.append(b"k2", b"v2");
+    db.commit()
+        .expect("a commit that does not sync holds the write that failed");
+    assert_eq!(db.run_attends(), Some(true), "the premise, a write held");
+    db.append(b"k3", b"v3");
+    injected(db.commit(), "the commit that syncs");
+    assert!(
+        read_vec(&h, b"k3").is_empty(),
+        "a batch whose commit failed is read by no handle"
+    );
+    kept(db.commit(), "a commit after");
+    kept(db.sync(), "a sync after");
+    reads(&h, "k1", "v1", "reads go on");
+    drop(h);
+    db.crash();
+    let mut db = Db::open(&d, opts).unwrap();
+    reads(&db, "k1", "v1", "reopened: the commit the file took");
+    assert!(
+        read_vec(&db, b"k3").is_empty(),
+        "reopened: a batch whose commit failed"
+    );
+    db.append(b"k4", b"v4");
+    db.commit().expect("a reopened store commits again");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The run's first write, its file's head with the first batch, fails:
 /// the batch is dropped and the run with it, which held no commit, and
 /// the store goes on, the same key committed by the next commit.
