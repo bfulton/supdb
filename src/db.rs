@@ -9467,6 +9467,15 @@ const RUN_FILE_PLACED: u8 = 0x08;
 /// An fdatasync of the file failed (`AlignedWriter::lose`); never reset.
 const RUN_ATTN_LOST: u8 = 0x80;
 
+/// A write the device refused, on its way to the caller: a cold call,
+/// so that the path that answers it lies off the write's own
+/// (`SegmentWriter::write_out_with`).
+#[cold]
+#[inline(never)]
+fn refused(e: std::io::Error) -> std::io::Error {
+    e
+}
+
 /// The segment file's output, written in pieces of
 /// `SegmentOptions::write_piece` at multiples of it.
 ///
@@ -11671,12 +11680,21 @@ impl SegmentWriter {
         }
         // A streamed writer's tail, held for a whole piece: a sync covers
         // only what is on the file.
-        self.out.stream_flush(true)?;
-        if hint {
+        // The failures out of line, as they stood when a failed write
+        // was owed: answered through `?` the function took an instruction
+        // more a commit by `cost`.
+        if let Err(e) = self.out.stream_flush(true) {
+            return Err(refused(e));
+        }
+        let r = if hint {
             std::io::Write::flush(&mut self.out)
         } else {
             self.out.flush_unhinted()
+        };
+        if let Err(e) = r {
+            return Err(refused(e));
         }
+        Ok(())
     }
 
     /// A test's: the next write of the file fails having written nothing,
