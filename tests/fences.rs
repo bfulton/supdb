@@ -2281,3 +2281,95 @@ fn a_run_of_tied_keys_in_a_store_kept_in_one_file_lands_under_a_short_name() {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// What a build from before a fence could pass a word finds of a store
+/// this one wrote, which is why the store's format did not move: it reads
+/// such a store's fences whole or refuses the store, and never routes by
+/// a fence cut short. That build takes a partition's fences from its name
+/// by the hex of the two fields (`common::partition_fences` reads a name
+/// as it did) and holds every name its slot lists to the directory.
+///
+/// - Keys behind a prefix of twenty-two bytes: the names fit a directory,
+///   stand there as the slot has them, and read by that build's parse as
+///   the fences the store routes by, every byte.
+/// - Keys behind a prefix of three hundred: every partition past the
+///   first stands under a short form, which is not a name of two fences
+///   to that build's parse, and the slot's own name for it is in no
+///   directory entry -- a name no directory can hold -- so that build
+///   refuses the store where it holds the slot to the directory ("names
+///   …, which is missing from the directory; nothing was removed").
+#[test]
+fn a_build_from_before_reads_a_long_fence_whole_or_finds_its_name_missing() {
+    let load = |name: &str, prefix: &[u8]| -> (PathBuf, Vec<(Vec<u8>, Option<Vec<u8>>)>) {
+        let d = scratch(name);
+        let mut db = Db::create(
+            &d,
+            Options {
+                seal_bytes: 64 << 10,
+                partition_bytes: Some(1024),
+                l0_trigger: 2,
+                ..common::files(common::options())
+            },
+        )
+        .unwrap();
+        for j in 0..3000u32 {
+            let k = [prefix, format!("{:05}", j * 7 % 3000).as_bytes()].concat();
+            db.put(&k, b"v");
+            if j % 500 == 499 {
+                db.commit().unwrap();
+            }
+        }
+        db.commit().unwrap();
+        db.close().unwrap();
+        let db = Db::open(&d, common::files(common::options())).unwrap();
+        let fences = db
+            .partition_ranges()
+            .into_iter()
+            .map(|p| (p.lo, p.hi))
+            .collect();
+        drop(db);
+        (d, fences)
+    };
+    let (d, fences) = load("before-reads-whole", b"https://example.com/u/");
+    assert!(
+        fences.len() >= 3 && fences.iter().skip(1).all(|f| f.0.len() > 22),
+        "premise: fences past the keys' prefix"
+    );
+    assert!(
+        short_names(&d).is_empty(),
+        "premise: every name fits the directory"
+    );
+    assert_eq!(
+        partition_fences(&d),
+        fences,
+        "the names' fences, read as hex"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+
+    let (d, fences) = load(
+        "before-finds-missing",
+        &b"tenant-00000042/".repeat(19)[..300],
+    );
+    let short = short_names(&d);
+    assert!(
+        fences.len() >= 3 && short.len() >= fences.len() - 2,
+        "premise: partitions under short names: {} of {}",
+        short.len(),
+        fences.len()
+    );
+    for n in &short {
+        let fields: Vec<&str> = n.trim_end_matches(".sup").split('-').collect();
+        assert!(
+            fields.len() != 5,
+            "{n} reads as a name of two fences to a build from before"
+        );
+    }
+    // The slot's names for them are past what any directory entry is.
+    let longest = seg_names(&d).iter().map(String::len).max().unwrap_or(0);
+    assert!(longest < 255, "a directory entry of {longest} bytes");
+    assert!(
+        fences.iter().skip(1).all(|f| 35 + 2 * f.0.len() > 255),
+        "premise: the names the slot holds fit no directory"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
