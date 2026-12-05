@@ -47141,9 +47141,6 @@ impl Db {
             mem.set_stream_committed_back(at, run.payload);
             mem.truncate_entries(self.wkey.writing(), n);
             d.committed = n;
-            d.logged = d.logged.min(n);
-            d.stream_from = at;
-            d.payload_from = run.payload;
             self.direct = Some(d);
         }
         SealCounts::add(&self.shared.seal_counts.batches_dropped, 1);
