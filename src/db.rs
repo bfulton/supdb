@@ -47089,7 +47089,6 @@ impl Db {
         self.wal.unstage();
         let mem = self.r.mem().clone();
         let n = mem.committed_len();
-        let logged = mem.after & RUN_LOGGED != 0;
         if n > 0 {
             // Room for the run's table before anything of it is taken.
             while let Err(e) = self.land_seal() {
@@ -47108,10 +47107,15 @@ impl Db {
             .direct
             .take()
             .expect("a run's commit failed with it open");
-        // The records' sequence numbers, where the commit had taken them.
-        if !logged && d.committed > n {
-            self.wal.seq -= (d.committed - n) as u64;
-        }
+        // The records' sequence numbers, where the commit had taken them:
+        // in the clear, since under a cipher they are the frames' own,
+        // given back above.
+        let seqs = if mem.after & RUN_LOGGED == 0 {
+            d.committed.saturating_sub(n) as u64
+        } else {
+            0
+        };
+        self.wal.seq -= seqs;
         if n == 0 {
             let tmp = d.tmp.clone();
             drop(d);
@@ -47127,9 +47131,7 @@ impl Db {
             let (run, w) = match made {
                 Ok(made) => made,
                 Err(e) => {
-                    if !logged && d.committed > n {
-                        self.wal.seq += (d.committed - n) as u64;
-                    }
+                    self.wal.seq += seqs;
                     self.direct = Some(d);
                     return Err(e);
                 }
@@ -54918,24 +54920,22 @@ impl Reader {
                 }
                 // A test's failed pass: the upkeep taken as a pass takes
                 // it and put back with the failure, nothing of it done.
-                match lend.take_out() {
-                    Some((fs, _)) => {
-                        let _ = stop.compare_exchange(
-                            UPKEEP_FAIL,
-                            0,
-                            AtomicOrdering::SeqCst,
-                            AtomicOrdering::SeqCst,
-                        );
-                        lend.passes.fetch_add(1, AtomicOrdering::Relaxed);
-                        lend.put_back(
-                            Some(fs),
-                            Some(err("injected: a pass of the upkeep failed")),
-                            None,
-                        );
-                    }
-                    None => std::thread::park_timeout(UPKEEP_POLL_MIN),
+                // Nothing lent yet, the loop parks below as it does.
+                if let Some((fs, _)) = lend.take_out() {
+                    let _ = stop.compare_exchange(
+                        UPKEEP_FAIL,
+                        0,
+                        AtomicOrdering::SeqCst,
+                        AtomicOrdering::SeqCst,
+                    );
+                    lend.passes.fetch_add(1, AtomicOrdering::Relaxed);
+                    lend.put_back(
+                        Some(fs),
+                        Some(err("injected: a pass of the upkeep failed")),
+                        None,
+                    );
+                    continue;
                 }
-                continue;
             }
             let Some((fs, to)) = lend.take_out() else {
                 // Alert, the park is capped at a poll; past it, the
