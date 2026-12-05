@@ -54187,11 +54187,7 @@ impl Lend {
         done(self.state.load(AtomicOrdering::Acquire))
     }
 
-    /// Read before it is swapped, as `Shared::take_maint_err` is.
     fn take_err(&self) -> Option<std::io::Error> {
-        if self.err.load(AtomicOrdering::Acquire).is_null() {
-            return None;
-        }
         let p = self.err.swap(std::ptr::null_mut(), AtomicOrdering::AcqRel);
         // SAFETY: made by `Box::into_raw` in `put_back`, swapped out once.
         (!p.is_null()).then(|| *unsafe { Box::from_raw(p) })
