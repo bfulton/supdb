@@ -4766,13 +4766,35 @@ const FRAME_HEADER: usize = 8;
 
 /// A commit marker in a direct segment's record stream: a record head no
 /// key produces -- zero key length and zero extents, where every key
-/// writes one -- then this tag, the CRC and length of the records since
-/// the previous marker, and the count of records before it. Readers
-/// reach records by directory offset and never step on it; recovery
-/// walks the stream to the last one whose three quantities agree with
-/// the bytes before it, since a crash can land the page a marker is on
-/// and not a page of the batch it closes.
+/// writes one -- then a tag, a CRC, the length of the records since the
+/// previous marker, the count of records before it, and how far into the
+/// record section a sync that returned had covered the file when the
+/// marker was written: the end of the last marker behind such a sync,
+/// zero before the first. The CRC is of the batch's records and of the
+/// marker's own three words behind them, since the last is one no walk
+/// can make again from the bytes before it. Readers reach records by
+/// directory offset and never step on a marker.
+///
+/// What a run's file promises at an open, and it is the log's promise
+/// (`Wal::named_past`): recovery walks the stream to the last marker
+/// whose quantities agree with the bytes before it, since a crash can
+/// land the page a marker is on and not a page of the batch it closes;
+/// and where the walk stops short of the file's end, every marker that
+/// stands whole past that point is asked what it names. One that names
+/// bytes past where the walk stopped says a commit a sync had covered is
+/// not read, and the open refuses with the directory as it found it
+/// (`Db::run_refusals`); none does where the walk stopped in what no
+/// returned sync covered -- the batch in flight at a crash, and under a
+/// policy that does not sync every commit whatever was written since
+/// the last sync, a hole before later bytes that reached the device
+/// included -- and the file is cut there. Damage to the last commit
+/// synced, which nothing yet names, reads as the file's end.
+///
+/// `DIRECT_MARK` is the marker of a store before format version 4: the
+/// CRC of the batch alone, the count in eight bytes and nothing named. A
+/// run of such markers is walked as it was, to its last good one.
 const DIRECT_MARK: [u8; 4] = *b"SUPD";
+const DIRECT_MARK_NAMED: [u8; 4] = *b"SUPE";
 const DIRECT_MARK_LEN: usize = 24;
 
 /// Where a run of ordered ingest says which sequence number its first
@@ -10512,6 +10534,10 @@ pub(crate) trait KeySource {
 /// the trailer, the section's length and the Bloom where one was asked for.
 type Composed = (Vec<u8>, blocks::BigVec<u8>, usize, Option<BlockedBloom>);
 
+/// The walks an open made of the runs it will take, by run id
+/// (`Db::run_refusals`).
+type RunWalks = std::collections::BTreeMap<u64, RunWalk>;
+
 /// The composition a finish asks for where its writer's keys were
 /// deferred (`SegmentWriter::finish_unsynced_from`).
 type ComposeFn<'a> = dyn FnMut(&SegmentWriter) -> Result<Composed> + 'a;
@@ -10534,6 +10560,12 @@ pub(crate) struct RunWalk {
     offs: Vec<u32>,
     end: u64,
     payload: u64,
+    /// The furthest file offset a marker standing whole past `end` says a
+    /// returned sync had covered (`DIRECT_MARK_NAMED`): the record
+    /// section's start where those markers name nothing, and zero where
+    /// none stands there. Past `end`, a commit a sync covered is not
+    /// read (`RunWalk::whole`).
+    named: u64,
 }
 
 impl RunWalk {
@@ -10548,6 +10580,59 @@ impl RunWalk {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.offs.is_empty()
+    }
+
+    /// The refusal where a marker past the walk's end names bytes the
+    /// walk did not reach (`DIRECT_MARK`): asked before anything of the
+    /// file, or of the directory it is in, is changed.
+    pub(crate) fn whole(&self, path: &Path) -> Result<()> {
+        if self.named <= self.end {
+            return Ok(());
+        }
+        Err(RunWalk::named_past(path, self.named, self.end))
+    }
+
+    #[cold]
+    fn named_past(path: &Path, named: u64, end: u64) -> std::io::Error {
+        err(&format!(
+            "refused: the run of ordered ingest in {} reads whole to byte {end}, and a commit \
+             marker past it says every byte below {named} was on the device when it was \
+             written: a durable commit is missing; nothing was removed",
+            path.file_name()
+                .map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy()),
+        ))
+    }
+
+    /// The furthest offset a marker standing whole in `buf` at or past
+    /// `end` names as covered by a returned sync, zero for none: each
+    /// place the marker's head and tag stand, held to the CRC of the
+    /// batch its length says lies before it and of its own words.
+    fn named_from(buf: &[u8], end: usize) -> u64 {
+        let base = RunWalk::BASE;
+        let mut head = [0u8; 8];
+        head[4..8].copy_from_slice(&DIRECT_MARK_NAMED);
+        let head = u64::from_le_bytes(head);
+        let mut named = 0u64;
+        let mut q = end;
+        while q + DIRECT_MARK_LEN <= buf.len() {
+            let w = u64::from_le_bytes(buf[q..q + 8].try_into().expect("eight"));
+            if w != head {
+                q += 1;
+                continue;
+            }
+            let word =
+                |at: usize| u32::from_le_bytes(buf[q + at..q + at + 4].try_into().expect("four"));
+            let len = word(12) as usize;
+            if len <= q - base
+                && word(8) == block::crc32_resume(crc32(&buf[q - len..q]), &buf[q + 12..q + 24])
+            {
+                named = named.max(base as u64 + word(20) as u64);
+                q += DIRECT_MARK_LEN;
+            } else {
+                q += 1;
+            }
+        }
+        named
     }
 
     /// One record of a run's stream at the start of `rest`: its key, its
@@ -10661,6 +10746,10 @@ pub struct SegmentWriter {
     /// The CRC of the records since the last marker, and where they start.
     mark_crc: u32,
     mark_start: usize,
+    /// Where the last marker a returned sync covered ends, in the record
+    /// section, as of the last marker made: what a marker names
+    /// (`marker_bytes`).
+    mark_synced: u32,
     /// LZ4 the blocks, as `Store` does when `SegmentOptions::compress` is set. A
     /// block above the chunk size is compressed chunk by chunk with its own
     /// directory, so a point read decompresses one chunk rather than the
@@ -10946,6 +11035,7 @@ impl SegmentWriter {
             marks: false,
             mark_crc: 0,
             mark_start: 0,
+            mark_synced: 0,
             compress: false,
             checksums: opts.checksums,
             chunk_rows: Vec::new(),
@@ -11042,13 +11132,34 @@ impl SegmentWriter {
     }
 
     /// The marker closing the batch of records since the last one: its
-    /// CRC, its length and the key count so far.
-    fn marker_bytes(&self) -> [u8; DIRECT_MARK_LEN] {
+    /// length, the key count so far, where the last marker a returned
+    /// sync covered ends, and the CRC of the batch and those three. The
+    /// count is a word's: a record is longer than a byte and the section
+    /// is addressed in thirty-two bits (`flatindex::MAX_RECS`).
+    ///
+    /// What it names is decided here, from what a sync keeps already
+    /// (`AlignedWriter::synced`, the bytes on the file at the last sync
+    /// that returned): where those reach the last marker's end, that
+    /// marker is behind a returned sync and is the one named; where they
+    /// do not, what the marker before named stands. A sync writes every
+    /// byte handed before its barrier and the file holds no byte not
+    /// handed, so the bytes a sync covered reach a marker's end only if
+    /// the sync came after the marker. Kept out of the sync, which a
+    /// store pays at every durable commit of any kind.
+    #[inline(always)]
+    fn marker_bytes(&mut self) -> [u8; DIRECT_MARK_LEN] {
+        debug_assert!(self.key_count() <= u32::MAX as usize);
+        let batch = (self.recs_len - self.mark_start) as u64;
+        if self.out.synced >= self.pos - batch {
+            self.mark_synced = self.mark_start as u32;
+        }
         let mut m = [0u8; DIRECT_MARK_LEN];
-        m[4..8].copy_from_slice(&DIRECT_MARK);
-        m[8..12].copy_from_slice(&self.mark_crc.to_le_bytes());
+        m[4..8].copy_from_slice(&DIRECT_MARK_NAMED);
         m[12..16].copy_from_slice(&((self.recs_len - self.mark_start) as u32).to_le_bytes());
-        m[16..24].copy_from_slice(&(self.key_count() as u64).to_le_bytes());
+        m[16..20].copy_from_slice(&(self.key_count() as u32).to_le_bytes());
+        m[20..24].copy_from_slice(&self.mark_synced.to_le_bytes());
+        let crc = block::crc32_resume(self.mark_crc, &m[12..24]);
+        m[8..12].copy_from_slice(&crc.to_le_bytes());
         m
     }
 
@@ -11459,6 +11570,7 @@ impl SegmentWriter {
                 offs: Vec::new(),
                 end: base as u64,
                 payload: 0,
+                named: 0,
             });
         }
         // A raw mapping, which lends no slice of itself: the file is
@@ -11483,15 +11595,27 @@ impl SegmentWriter {
             let klen = u16::from_le_bytes([buf[p], buf[p + 1]]);
             let n = u16::from_le_bytes([buf[p + 2], buf[p + 3]]);
             if klen == 0 && n == 0 {
-                if p + DIRECT_MARK_LEN > buf.len() || buf[p + 4..p + 8] != DIRECT_MARK {
+                if p + DIRECT_MARK_LEN > buf.len() {
+                    break;
+                }
+                let named = buf[p + 4..p + 8] == DIRECT_MARK_NAMED;
+                if !named && buf[p + 4..p + 8] != DIRECT_MARK {
                     break;
                 }
                 let crc = u32::from_le_bytes(buf[p + 8..p + 12].try_into().expect("four"));
                 let len = u32::from_le_bytes(buf[p + 12..p + 16].try_into().expect("four"));
-                let count = u64::from_le_bytes(buf[p + 16..p + 24].try_into().expect("eight"));
+                // The count in a word and the marker's words under its
+                // CRC, or as a store before them wrote it.
+                let (count, words): (u64, &[u8]) = if named {
+                    let c = u32::from_le_bytes(buf[p + 16..p + 20].try_into().expect("four"));
+                    (c as u64, &buf[p + 12..p + 24])
+                } else {
+                    let c = u64::from_le_bytes(buf[p + 16..p + 24].try_into().expect("eight"));
+                    (c, &[])
+                };
                 if len as usize != p - batch
-                    || count as usize != offs.len()
-                    || crc != crc32(&buf[batch..p])
+                    || count != offs.len() as u64
+                    || crc != block::crc32_resume(crc32(&buf[batch..p]), words)
                 {
                     break;
                 }
@@ -11513,11 +11637,19 @@ impl SegmentWriter {
             p += len;
         }
         offs.truncate(committed);
+        // Where the walk stopped short of the file's end, what the
+        // markers past that point name (`DIRECT_MARK`).
+        let named = if end < buf.len() {
+            RunWalk::named_from(buf, end)
+        } else {
+            0
+        };
         Ok(RunWalk {
             map: Some(map),
             offs,
             end: end as u64,
             payload: committed_payload,
+            named,
         })
     }
 
@@ -11546,10 +11678,14 @@ impl SegmentWriter {
         if run.is_empty() {
             return Err(err("segment writer: a run with no record is not resumed"));
         }
+        // Nothing is cut that a marker past the walk's end names: the
+        // open asked this of every run before it changed anything
+        // (`Db::run_refusals`), and it is asked again where the cut is.
+        run.whole(path)?;
         let mut file = vault::open_rw(path)?;
-        // What stands past the last good marker is a batch nobody was
-        // told was durable, or the index an earlier finish wrote here
-        // before a crash took the open that made it.
+        // What stands past the last good marker is what no returned sync
+        // covered (`DIRECT_MARK`), or the index an earlier finish wrote
+        // here before a crash took the open that made it.
         if file.len()? != run.end {
             file.set_len(run.end)?;
         }
@@ -11564,6 +11700,7 @@ impl SegmentWriter {
         w.mode = Some(Layout::RecordsFirst);
         w.recs_len = (run.end as usize) - RunWalk::BASE;
         w.mark_start = w.recs_len;
+        w.mark_synced = w.recs_len as u32;
         w.marks = true;
         w.deferred = Some(run.len());
         w.last_key = run.key(run.len() - 1).to_vec();
@@ -20132,21 +20269,43 @@ const MANIFEST_CLEAN: u32 = 1;
 /// they stand -- and is a version-2 store from the open on, both slots
 /// rewritten before anything of the new kind is.
 ///
+/// Version 4 has a run's commit markers name what a returned sync had
+/// covered of the run's file (`DIRECT_MARK_NAMED`), each under a CRC that
+/// takes the marker's own words, so that an open refuses a run with a
+/// durable commit missing where it cut the file at the damage. A release
+/// from before it ends its walk of such a run at the first marker, as at
+/// one a crash tore, and cuts every commit of the run away, so the
+/// version says it first. A store of version 2, or 1, reads as it did --
+/// a run it left is of the markers before, walked to its last good one
+/// with nothing named -- and is a version-4 store from the open on. The
+/// number between is a store's kept in one file
+/// (`STORE_FORMAT_ONE_BEFORE`).
+///
 /// What a release promises: it opens a store of any version from
 /// `STORE_FORMAT_OLDEST` to its own, and refuses any other with an error
 /// that names the store's version and the ones it reads, so it never opens
 /// a store it would misread. A store whose manifests record no version was
 /// written before versions were, and is version 1; its files' magics hold
 /// it to that as they did before.
-pub const STORE_FORMAT: u32 = 2;
+pub const STORE_FORMAT: u32 = 4;
 
 /// The format version of a store kept in one file (`Options::one_file`):
-/// version 2's log and its segments' bytes, with the segments, their
-/// ordered indexes and their form files extents of the store's data file,
-/// which each manifest lists the places of behind its own bytes
+/// version 4's log, its runs and its segments' bytes, with the segments,
+/// their ordered indexes and their form files extents of the store's data
+/// file, which each manifest lists the places of behind its own bytes
 /// (`onefile::One::image`). A release from before it finds none of the
 /// files such a manifest names, so the version says it first.
-pub const STORE_FORMAT_ONE: u32 = 3;
+pub const STORE_FORMAT_ONE: u32 = 5;
+
+/// A store kept in one file as it was beside version 2, its runs of the
+/// markers before version 4's: read, and `STORE_FORMAT_ONE` from the open
+/// on, as a version-2 store of files is version 4.
+const STORE_FORMAT_ONE_BEFORE: u32 = 3;
+
+/// Whether `format` is of a store kept in one file.
+fn store_format_in_one(format: u32) -> bool {
+    format == STORE_FORMAT_ONE || format == STORE_FORMAT_ONE_BEFORE
+}
 
 /// The oldest store format version this release opens.
 pub const STORE_FORMAT_OLDEST: u32 = 1;
@@ -20155,7 +20314,7 @@ const _: () = assert!(STORE_FORMAT_OLDEST <= STORE_FORMAT);
 /// The refusal for a store of format `format` where this release reads
 /// another; `Ok` where it reads it.
 fn check_store_format(dir: &Path, format: u32) -> Result<()> {
-    if (STORE_FORMAT_OLDEST..=STORE_FORMAT).contains(&format) || format == STORE_FORMAT_ONE {
+    if (STORE_FORMAT_OLDEST..=STORE_FORMAT).contains(&format) || store_format_in_one(format) {
         return Ok(());
     }
     let reads = if STORE_FORMAT_OLDEST == STORE_FORMAT {
@@ -20729,7 +20888,7 @@ fn manifest_parse(buf: &[u8]) -> Result<Manifest> {
     // A store kept in one file: the table of its files' places, behind the
     // manifest and under the manifest's sequence, so a slot whose write was
     // torn between the two is a torn slot.
-    let extents = if format == STORE_FORMAT_ONE {
+    let extents = if store_format_in_one(format) {
         let rest = &buf[at + 8 + len..];
         let n = onefile::One::section_len(rest)
             .ok_or_else(|| err("manifest is truncated: its table of extents is cut"))?;
@@ -20850,7 +21009,9 @@ mod store_format {
     /// before. Version 1 had the WAL's kinds 4 and 5; version 2 adds the
     /// kind for a boundary a run of ordered ingest left unsynced, and the
     /// run's place in the sequence with it: the note in a run's file, in
-    /// its two kinds.
+    /// its two kinds. Version 4 moves the tag of a run's commit marker,
+    /// which names what a sync had covered; version 3 is a version-2 store
+    /// kept in one file, and 5 a version-4 one.
     ///
     /// The form file's two magics are a pair because a form file holds one
     /// of two bodies, and the stride form's magic joined version 2 without
@@ -20861,13 +21022,14 @@ mod store_format {
     /// refusal, never a misread, so nothing a release reads changed.
     #[test]
     fn store_format_names_the_files_magics() {
-        let version_2 = (
+        let version_4 = (
             0x5355_5044_4200_0007u64,
             *b"SUPDBMAN\x03",
             (*b"SUPDBWL", 4u8, 5u8, 6u8),
             0x3144_524f_4450_5553u64,
             (*b"SUPDZPG2", *b"SUPDZST1"),
             (0x5355_5044_5255_4e31u64, 0x5355_5044_5255_4e32u64),
+            *b"SUPE",
         );
         let now = (
             crate::format::MAGIC,
@@ -20876,10 +21038,12 @@ mod store_format {
             crate::ordindex::MAGIC,
             (zpages::ZMAGIC, zpages::STRIDE_MAGIC),
             (RUN_NOTE_MAGIC, RUN_NOTE_CHAINED),
+            DIRECT_MARK_NAMED,
         );
+        assert_eq!((STORE_FORMAT_ONE_BEFORE, STORE_FORMAT_ONE), (3, 5));
         assert_eq!(
             (STORE_FORMAT, now),
-            (2, version_2),
+            (4, version_4),
             "a file's magic moved without the store's format version: \
              move STORE_FORMAT, this table and STORE_FORMAT_OLDEST together"
         );
@@ -20952,6 +21116,331 @@ mod store_format {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// Forty commits of fifty keys in key order under a policy that syncs
+    /// each, left by a crash as a run under its temp name: the store's
+    /// directory and the run's file.
+    fn a_run_left(name: &str, opts: &Options) -> (PathBuf, PathBuf) {
+        let d = fresh(name);
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for b in 0..40u32 {
+            for j in 0..50u32 {
+                db.append(
+                    format!("key-{:08}", b * 50 + j).as_bytes(),
+                    b"value-of-sixteen",
+                );
+            }
+            db.commit().unwrap();
+        }
+        db.crash();
+        let run = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .find(|e| {
+                e.file_name().to_string_lossy().starts_with("direct-")
+                    && e.metadata().unwrap().len() > 0
+            })
+            .expect("premise: a run under its temp name")
+            .path();
+        (d, run)
+    }
+
+    /// How many of `a_run_left`'s commits the store holds, each whole and
+    /// the ones held a prefix.
+    fn commits_of(db: &Db) -> u32 {
+        let mut held = 0;
+        for b in 0..40u32 {
+            let n = (0..50u32)
+                .filter(|j| {
+                    let mut got = 0;
+                    db.read_all(format!("key-{:08}", b * 50 + j).as_bytes(), |v| {
+                        assert_eq!(v, b"value-of-sixteen");
+                        got += 1;
+                    })
+                    .unwrap();
+                    got == 1
+                })
+                .count();
+            assert!(n == 0 || n == 50, "commit {b} in part");
+            assert!(n == 0 || held == b, "commit {b} past one missing");
+            held += u32::from(n == 50);
+        }
+        held
+    }
+
+    /// The run's file with every marker as a store before version 4 wrote
+    /// it: the tag before, the CRC of the batch alone, the count in eight
+    /// bytes and nothing named. How many it rewrote.
+    fn markers_as_before(run: &Path) -> usize {
+        let mut f = std::fs::read(run).unwrap();
+        let mut head = [0u8; 8];
+        head[4..].copy_from_slice(&DIRECT_MARK_NAMED);
+        let at: Vec<usize> = (RunWalk::BASE..f.len() - DIRECT_MARK_LEN + 1)
+            .filter(|&q| f[q..q + 8] == head)
+            .collect();
+        for &q in &at {
+            let len = u32::from_le_bytes(f[q + 12..q + 16].try_into().unwrap()) as usize;
+            let count = u32::from_le_bytes(f[q + 16..q + 20].try_into().unwrap());
+            let crc = crc32(&f[q - len..q]);
+            f[q + 4..q + 8].copy_from_slice(&DIRECT_MARK);
+            f[q + 8..q + 12].copy_from_slice(&crc.to_le_bytes());
+            f[q + 16..q + 24].copy_from_slice(&(count as u64).to_le_bytes());
+        }
+        std::fs::write(run, &f).unwrap();
+        at.len()
+    }
+
+    /// Both slots of the store at `d` as a store of files of `format`
+    /// wrote them.
+    fn slots_as(d: &Path, format: u32) {
+        let m = manifest_read_all(d).unwrap().0.remove(0);
+        for seq in [m.seq + 1, m.seq + 2] {
+            let before = manifest_encode_as(seq, m.covered, &m.names, &[], Some(format));
+            std::fs::write(d.join(slot_after(&m, seq)), before).unwrap();
+        }
+    }
+
+    /// A run a store of the format before left is of the markers before
+    /// (`DIRECT_MARK`), and is read as that store read it: walked to its
+    /// last good marker, every commit taken where the file is whole, and
+    /// cut at damage with nothing to name what stood past it, which is
+    /// what those markers can say. The store is this version's from the
+    /// open on.
+    #[test]
+    fn a_run_of_the_markers_before_reads_as_it_did() {
+        let opts = Options::default();
+        let (d, run) = a_run_left("format-run-before", &opts);
+        assert_eq!(
+            SegmentWriter::walk_run(&run).unwrap().len(),
+            2000,
+            "premise: the run as this version wrote it"
+        );
+        assert_eq!(markers_as_before(&run), 40, "premise: a marker a commit");
+        slots_as(&d, 2);
+        let walk = SegmentWriter::walk_run(&run).unwrap();
+        assert_eq!((walk.len(), walk.named), (2000, 0));
+        drop(walk);
+        // Damaged, in a copy: the walk ends there and names nothing.
+        let cut = fresh("format-run-before-cut");
+        for (n, b) in the_directory(&d) {
+            std::fs::write(cut.join(n), b).unwrap();
+        }
+        let cut_run = cut.join(run.file_name().unwrap());
+        let mut bad = std::fs::read(&cut_run).unwrap();
+        let at = bad.len() / 2;
+        bad[at] ^= 0x40;
+        std::fs::write(&cut_run, &bad).unwrap();
+        let walk = SegmentWriter::walk_run(&cut_run).unwrap();
+        assert!(walk.len() < 2000 && walk.len() >= 500 && walk.named == 0);
+        let part = walk.len() as u32 / 50;
+        drop(walk);
+        let db = Db::open(&cut, opts.clone()).expect("a run of the markers before, cut");
+        assert_eq!(commits_of(&db), part);
+        db.crash();
+
+        let db = Db::open(&d, opts).expect("a run of the markers before");
+        assert_eq!(commits_of(&db), 40);
+        let slots = manifest_read_all(&d).unwrap().0;
+        assert!(
+            slots.len() == 2 && slots.iter().all(|m| m.format == STORE_FORMAT),
+            "a slot of the format before outlived the open"
+        );
+        db.crash();
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&cut);
+    }
+
+    /// A marker's words are under its CRC, what it names among them, and
+    /// a marker standing whole past a walk's end is found whatever lies
+    /// between: the walk's own answer for a run whole, for one damaged
+    /// behind a sync, and for one cut.
+    #[test]
+    fn a_walk_says_what_the_markers_past_its_end_name() {
+        let (d, run) = a_run_left("format-run-named", &Options::default());
+        let file = std::fs::read(&run).unwrap();
+        let walk = SegmentWriter::walk_run(&run).unwrap();
+        assert_eq!((walk.len(), walk.named), (2000, 0));
+        assert!(walk.whole(&run).is_ok());
+        let end = walk.end as usize;
+        drop(walk);
+        // One bit a quarter in: the walk ends before it, and the last
+        // marker names the end of the one before it.
+        let mut bad = file.clone();
+        bad[file.len() / 4] ^= 0x40;
+        std::fs::write(&run, &bad).unwrap();
+        let walk = SegmentWriter::walk_run(&run).unwrap();
+        let last = u32::from_le_bytes(file[end - 4..end].try_into().unwrap());
+        assert!(walk.len() < 2000 && (walk.end as usize) < file.len() / 4);
+        assert_eq!(walk.named, RunWalk::BASE as u64 + last as u64);
+        assert!(walk.named > walk.end && (walk.named as usize) < end);
+        let e = walk.whole(&run).unwrap_err().to_string();
+        assert!(
+            e.contains("a durable commit is missing; nothing was removed"),
+            "{e}"
+        );
+        // Not resumed, which is where the file is cut.
+        let resumed =
+            SegmentWriter::resume_run(&run, &Db::segment_opts(&Options::default()), &walk, None);
+        assert!(resumed.is_err(), "a run with a commit missing was resumed");
+        drop(walk);
+        assert_eq!(
+            std::fs::read(&run).unwrap(),
+            bad,
+            "the refusal cut the file"
+        );
+        // Cut inside the last commit: nothing stands past the walk's end.
+        std::fs::write(&run, &file[..end - 100]).unwrap();
+        let walk = SegmentWriter::walk_run(&run).unwrap();
+        assert_eq!((walk.len(), walk.named), (1950, 0));
+        drop(walk);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A value may hold a marker's bytes, and a crash may leave one past
+    /// where the walk ends: it names nothing, since what a marker names
+    /// is believed only under the CRC of the batch its length says lies
+    /// before it and of its own words.
+    #[test]
+    fn a_value_that_holds_a_markers_bytes_names_nothing() {
+        let d = fresh("format-run-forged");
+        let opts = Options {
+            sync: SyncPolicy::EveryN(u32::MAX),
+            ..Options::default()
+        };
+        // A marker's head and tag, a CRC, a length that lies inside the
+        // file, a count, and half the section named.
+        let mut forged = [0u8; DIRECT_MARK_LEN];
+        forged[4..8].copy_from_slice(&DIRECT_MARK_NAMED);
+        forged[8..12].copy_from_slice(&0x5eed_5eedu32.to_le_bytes());
+        forged[12..16].copy_from_slice(&8u32.to_le_bytes());
+        forged[16..20].copy_from_slice(&1u32.to_le_bytes());
+        forged[20..24].copy_from_slice(&(u32::MAX / 2).to_le_bytes());
+        let key = |i: u32| format!("key-{i:08}");
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for b in 0..8u32 {
+            for j in 0..200u32 {
+                let v: &[u8] = if b >= 4 { &forged } else { b"value-of-sixteen" };
+                db.append(key(b * 200 + j).as_bytes(), v);
+            }
+            db.commit().unwrap();
+        }
+        db.crash();
+        let run = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .find(|e| {
+                e.file_name().to_string_lossy().starts_with("direct-")
+                    && e.metadata().unwrap().len() > 0
+            })
+            .expect("premise: a run under its temp name")
+            .path();
+        let mut file = std::fs::read(&run).unwrap();
+        let walk = SegmentWriter::walk_run(&run).unwrap();
+        assert_eq!(
+            (walk.len(), walk.named),
+            (1600, 0),
+            "premise: the run whole"
+        );
+        let end = walk.end as usize;
+        drop(walk);
+        assert!(
+            file.windows(DIRECT_MARK_LEN)
+                .filter(|w| *w == forged)
+                .count()
+                == 800,
+            "premise: the values lie in the file as written"
+        );
+        // A sector that never reached the device, in the second commit;
+        // nothing was synced, so it is a tail.
+        let hole = RunWalk::BASE + (end - RunWalk::BASE) / 5;
+        file[hole..hole + 512].fill(0);
+        std::fs::write(&run, &file).unwrap();
+        let walk = SegmentWriter::walk_run(&run).unwrap();
+        // The markers past the hole stand and name nothing, which is the
+        // section's start; no value is taken for one.
+        assert_eq!((walk.len(), walk.named), (200, RunWalk::BASE as u64));
+        assert!(walk.whole(&run).is_ok());
+        drop(walk);
+        let db = Db::open(&d, opts).expect("a tail with a value that holds a marker's bytes");
+        let held = (0..1600u32)
+            .filter(|&i| {
+                let mut got = 0;
+                db.read_all(key(i).as_bytes(), |_| got += 1).unwrap();
+                got == 1
+            })
+            .count();
+        assert_eq!(held, 200);
+        db.crash();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A store kept in one file as it was before version 4
+    /// (`STORE_FORMAT_ONE_BEFORE`) is read, and is `STORE_FORMAT_ONE` from
+    /// its open on, in both slots, as a store of files of the version
+    /// before is this one's.
+    #[test]
+    fn a_store_in_one_file_of_the_format_before_is_this_formats_from_its_open() {
+        let d = fresh("format-one-upgrade");
+        let opts = Options {
+            one_file: true,
+            ..Options::default()
+        };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for i in 0..1000u32 {
+            db.append(format!("k{i:05}").as_bytes(), b"v");
+        }
+        db.commit().unwrap();
+        db.close().unwrap();
+        // Each slot's version word moved back, under the slot's CRC: the
+        // word stands sixteen bytes before the body's end, and the table
+        // of the store's extents behind the body is as it was.
+        let mut moved = 0;
+        for name in MANIFEST_SLOTS {
+            let Ok(mut b) = std::fs::read(d.join(name)) else {
+                continue;
+            };
+            let len = u32::from_le_bytes(b[17..21].try_into().unwrap()) as usize;
+            let body = 25..25 + len;
+            let word = body.end - 16..body.end - 12;
+            assert_eq!(b[word.clone()], STORE_FORMAT_ONE.to_le_bytes());
+            b[word].copy_from_slice(&STORE_FORMAT_ONE_BEFORE.to_le_bytes());
+            let crc = block::crc32_resume(crc32(&b[9..17]), &b[body]);
+            b[21..25].copy_from_slice(&crc.to_le_bytes());
+            std::fs::write(d.join(name), b).unwrap();
+            moved += 1;
+        }
+        let before = manifest_read_all(&d).unwrap().0;
+        assert!(
+            moved > 0 && before.iter().all(|m| m.format == STORE_FORMAT_ONE_BEFORE),
+            "the premise: every slot of the format before"
+        );
+        let names = before[0].names.clone();
+        assert!(!names.is_empty() && !before[0].extents.is_empty());
+        let db = Db::open(&d, opts.clone()).expect("a store in one file of the format before");
+        let slots = manifest_read_all(&d).unwrap().0;
+        assert!(
+            slots.len() == 2 && slots.iter().all(|m| m.format == STORE_FORMAT_ONE),
+            "a slot of the format before outlived the open: {:?}",
+            slots.iter().map(|m| m.format).collect::<Vec<_>>()
+        );
+        assert_eq!(slots[0].names, names);
+        let held = |db: &Db| {
+            (0..1000u32)
+                .filter(|i| {
+                    let mut got = 0;
+                    db.read_all(format!("k{i:05}").as_bytes(), |v| got += v.len())
+                        .unwrap();
+                    got == 1
+                })
+                .count()
+        };
+        assert_eq!(held(&db), 1000);
+        db.close().unwrap();
+        let db = Db::open(&d, opts).unwrap();
+        assert_eq!(held(&db), 1000);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// The refusal names the store's version and the ones the release
     /// reads, on either side of them.
     #[test]
@@ -20968,7 +21457,7 @@ mod store_format {
             newer.to_string(),
             format!(
                 "the store at /store is format version {}, a newer release's; \
-                 this release reads versions 1 to 2, and 3, a store kept in one file",
+                 this release reads versions 1 to 4, and 5, a store kept in one file",
                 STORE_FORMAT_ONE + 1
             )
         );
@@ -42935,7 +43424,7 @@ impl Db {
         // log it would take for a damaged one.
         let upgrade = slots
             .iter()
-            .any(|m| m.version < 3 || m.format < STORE_FORMAT);
+            .any(|m| m.version < 3 || !matches!(m.format, STORE_FORMAT | STORE_FORMAT_ONE));
         // Only the newest slot's pending names are in doubt: the slot
         // before it was written by a publish that waited for that seal's
         // durable landing.
@@ -43018,7 +43507,7 @@ impl Db {
         // Nothing is written by it: the room no row holds is free in
         // memory alone until the open has taken the store.
         let one = match &manifest {
-            Some(m) if m.format == STORE_FORMAT_ONE => {
+            Some(m) if store_format_in_one(m.format) => {
                 let refused = |what: String| {
                     err(&format!(
                         "refused: the manifest slot {} is of a store kept in one file, {what}; \
@@ -43149,6 +43638,10 @@ impl Db {
         if held.is_none() {
             Db::unnamed_refusals(dir, taken, sealed, &live, &on_disk, &listed)?;
         }
+        // And every run of ordered ingest the open will take, walked here
+        // once for all that follows: one whose markers name a commit the
+        // walk does not reach is refused with the others.
+        let mut run_walks = Db::run_refusals(dir, &listed, sealed, &live)?;
         // The last life kept a directory failure it could not guard
         // (`DIR_LOST_MARK`): its names, seen here in the kernel's cache, may
         // be ones the failed fsync dropped, which an fsync through this
@@ -43286,7 +43779,7 @@ impl Db {
         // The page headers held to where the history ends before anything
         // below takes a run into a piece, writes the range it holds or
         // removes a file: a refusal leaves the directory as found.
-        let dry_walked = Db::log_named_past_runs(dir, &listed, sealed, &live)?;
+        let dry_walked = Db::log_named_past_runs(dir, &listed, sealed, &live, &run_walks)?;
         let mut direct_tmps: Vec<(u64, PathBuf)> = Vec::new();
         let mut covs: Vec<(u64, u64)> = Vec::new();
         // Each run this open takes, by its start and its first key
@@ -43352,7 +43845,7 @@ impl Db {
                 // never unlinked it.
                 None => {
                     if !named {
-                        let run = SegmentWriter::walk_run(&tmp)?;
+                        let run = Db::run_walked(&mut run_walks, id, &tmp)?;
                         if !run.is_empty() {
                             Db::finish_run(
                                 dir,
@@ -43384,7 +43877,7 @@ impl Db {
                 // Named above what the manifest covers: an open took the
                 // run and a crash came before it said so by the range.
                 Some((start, _)) if named => {
-                    let run = SegmentWriter::walk_run(&tmp)?;
+                    let run = Db::run_walked(&mut run_walks, id, &tmp)?;
                     let end = start + run.len() as u64;
                     let first = if run.is_empty() {
                         Vec::new()
@@ -43434,6 +43927,7 @@ impl Db {
                         next,
                         upto,
                         &mut runs,
+                        &mut run_walks,
                         &mut covs,
                         &mut live,
                         &mut mseq,
@@ -44865,6 +45359,64 @@ impl Db {
         Ok(())
     }
 
+    /// The runs of ordered ingest an open will walk, each walked to its
+    /// last good commit marker and kept for the steps that take it
+    /// (`run_walked`), which walked each again where the log's page
+    /// headers were held to the runs first (`log_named_past_runs`); and
+    /// the refusal, before anything of the directory is changed, where a
+    /// marker past a walk's end names bytes the walk did not reach
+    /// (`DIRECT_MARK`). The files the open's own pass walks: a temp name
+    /// that holds something, and stands neither under an id the slot
+    /// names with no start said, nor below what the slot covers, nor
+    /// inside a range a piece is noted to hold.
+    fn run_refusals(
+        dir: &Path,
+        listed: &[String],
+        sealed: u64,
+        live: &[String],
+    ) -> Result<RunWalks> {
+        let mut walks = RunWalks::new();
+        for name in listed {
+            let Some(id) = name
+                .strip_prefix("direct-")
+                .and_then(|r| r.strip_suffix(".tmp"))
+                .and_then(|r| r.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            let tmp = dir.join(name);
+            if vault::len(&tmp).is_ok_and(|n| n == 0) {
+                continue;
+            }
+            match SegmentWriter::run_start_of(&tmp)? {
+                None if live.iter().any(|n| Db::name_id(n) == Some(id)) => continue,
+                Some((start, _))
+                    if start < sealed
+                        || listed
+                            .iter()
+                            .filter_map(|n| Db::cov_range(n))
+                            .any(|(a, b)| b > sealed && a <= start && start < b) =>
+                {
+                    continue
+                }
+                _ => {}
+            }
+            let run = SegmentWriter::walk_run(&tmp)?;
+            run.whole(&tmp)?;
+            walks.insert(id, run);
+        }
+        Ok(walks)
+    }
+
+    /// The walk of run `id` the open made before it changed anything
+    /// (`run_refusals`), handed to the step that takes the run.
+    fn run_walked(walks: &mut RunWalks, id: u64, tmp: &Path) -> Result<RunWalk> {
+        match walks.remove(&id) {
+            Some(run) => Ok(run),
+            None => SegmentWriter::walk_run(tmp),
+        }
+    }
+
     /// Where runs of ordered ingest stand, or ranges a run's piece holds,
     /// the open takes them into pieces, writes their ranges and removes
     /// their files as it walks the log (`fill_runs`), before the replay
@@ -44886,6 +45438,7 @@ impl Db {
         listed: &[String],
         sealed: u64,
         live: &[String],
+        walks: &RunWalks,
     ) -> Result<bool> {
         let acted = listed.iter().any(|n| {
             Db::cov_range(n).is_some()
@@ -44931,7 +45484,10 @@ impl Db {
             if start < sealed || covs.iter().any(|&(a, b)| a <= start && start < b) {
                 continue;
             }
-            let len = SegmentWriter::walk_run(&tmp)?.len() as u64;
+            let len = match walks.get(&id) {
+                Some(run) => run.len() as u64,
+                None => SegmentWriter::walk_run(&tmp)?.len() as u64,
+            };
             if live.iter().any(|n| Db::name_id(n) == Some(id)) {
                 covs.push((start, start + len));
             } else if len > 0 {
@@ -44993,6 +45549,7 @@ impl Db {
         mut next: u64,
         upto: u64,
         runs: &mut std::collections::BTreeMap<u64, (u64, PathBuf, bool)>,
+        walks: &mut RunWalks,
         covs: &mut Vec<(u64, u64)>,
         live: &mut Vec<String>,
         mseq: &mut u64,
@@ -45008,7 +45565,7 @@ impl Db {
             let Some((id, tmp, chained)) = runs.remove(&next) else {
                 break;
             };
-            let run = SegmentWriter::walk_run(&tmp)?;
+            let run = Db::run_walked(walks, id, &tmp)?;
             let end = next + run.len() as u64;
             if end > upto {
                 return Err(err(
@@ -66110,6 +66667,69 @@ mod streaming_writes {
             a[body..] == b[body..],
             "the body written with the helper is the body without"
         );
+    }
+
+    /// What a marker names is the end of the last marker a returned sync
+    /// covered (`DIRECT_MARK`), and not records a sync wrote ahead of
+    /// their own marker: those are no commit until the marker is behind a
+    /// sync too, and a marker after it that named them would have the
+    /// open refuse the file a crash leaves with that marker's page gone.
+    #[test]
+    fn a_marker_names_the_markers_a_sync_covered_and_no_record_past_them() {
+        let dir = fresh("mark-names-marks");
+        let path = dir.join("direct-00000001.tmp");
+        let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).unwrap();
+        w.set_inline_max(256);
+        w.set_marks(true);
+        let put = |w: &mut SegmentWriter, i: u32| {
+            let key = format!("key-{i:08}");
+            w.begin(key.as_bytes()).unwrap();
+            w.value(format!("value-{i}").as_bytes());
+            w.end_with(false).unwrap();
+        };
+        (0..100).for_each(|i| put(&mut w, i));
+        w.mark().unwrap();
+        w.sync().unwrap();
+        // Records behind a sync, their marker after it; then a batch and
+        // its marker with no sync.
+        (100..200).for_each(|i| put(&mut w, i));
+        w.sync().unwrap();
+        w.mark().unwrap();
+        (200..300).for_each(|i| put(&mut w, i));
+        w.mark().unwrap();
+        w.write_out().unwrap();
+        drop(w);
+        let file = std::fs::read(&path).unwrap();
+        let mut head = [0u8; 8];
+        head[4..].copy_from_slice(&DIRECT_MARK_NAMED);
+        let marks: Vec<usize> = (0..file.len() - 7)
+            .filter(|&q| file[q..q + 8] == head)
+            .collect();
+        assert_eq!(marks.len(), 3);
+        let names = |q: usize| u32::from_le_bytes(file[q + 20..q + 24].try_into().unwrap());
+        let first_end = (marks[0] + DIRECT_MARK_LEN - RunWalk::BASE) as u32;
+        assert_eq!(
+            [names(marks[0]), names(marks[1]), names(marks[2])],
+            [0, first_end, first_end],
+            "each marker names the end of the last marker a sync covered"
+        );
+        let walk = SegmentWriter::walk_run(&path).unwrap();
+        assert_eq!((walk.len(), walk.named), (300, 0));
+        drop(walk);
+        // The second marker's bytes never on the device, the third's
+        // there: the walk ends at the first, which is all the third names.
+        let mut torn = file.clone();
+        torn[marks[1]..marks[1] + DIRECT_MARK_LEN].fill(0);
+        std::fs::write(&path, &torn).unwrap();
+        let walk = SegmentWriter::walk_run(&path).unwrap();
+        assert_eq!(walk.len(), 100);
+        assert_eq!(
+            walk.named, walk.end,
+            "the third marker stands and names the first"
+        );
+        assert!(walk.whole(&path).is_ok());
+        drop(walk);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Records a sync wrote ahead of their marker are in that marker's
