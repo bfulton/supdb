@@ -1477,24 +1477,28 @@ fn a_failed_sync_of_the_tables_description_lists_nothing_it_was_for() {
 }
 
 /// `load`, stopping at the first commit that fails, with its error: the
-/// batches before it committed, and the one it answered staged or in the
-/// log as the failure's kind has it, for a `sync` to commit.
+/// batches before it committed and in the model, and the one whose commit
+/// failed in neither, since that commit committed nothing (`Db::commit`).
 fn try_load(
     db: &mut Db,
     model: &mut BTreeMap<Vec<u8>, Vec<u8>>,
     n: u32,
     tag: &str,
 ) -> std::io::Result<()> {
+    let mut staged = Vec::new();
     for j in 0..n {
         let i = (j.wrapping_mul(7919)) % n;
         let v = format!("{tag}-{i}").into_bytes();
         db.put(&key(i), &v);
-        model.insert(key(i), v);
+        staged.push((key(i), v));
         if j % 200 == 199 {
             db.commit()?;
+            model.extend(staged.drain(..));
         }
     }
-    db.commit()
+    db.commit()?;
+    model.extend(staged);
+    Ok(())
 }
 
 /// A device with no room for the data file to grow, met by a seal: the

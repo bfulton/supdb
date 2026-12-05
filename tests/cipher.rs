@@ -1099,12 +1099,17 @@ fn a_poisoned_store_answers_every_operation(tag: &str, sync: supdb::SyncPolicy) 
     };
     db.put(b"after", b"the poison");
     poisoned(db.commit(), "a commit");
-    // The batch it answered stays staged, so this is a commit of it again.
+    // The commit that failed dropped its batch (`Db::commit`): staged
+    // again, it is refused again.
+    db.put(b"after", b"the poison");
     poisoned(db.commit(), "a commit again");
     let mut t = db.begin();
     t.append(b"after-txn", b"v");
     poisoned(t.commit(), "a transaction");
+    // Each with a write to make durable, which it refuses and drops.
+    db.put(b"after", b"the poison");
     poisoned(db.sync(), "a sync");
+    db.put(b"after", b"the poison");
     poisoned(db.flush(), "a flush");
     poisoned(db.settle(), "a settle");
     poisoned(db.close(), "the close");
@@ -3782,9 +3787,10 @@ fn a_write_past_one_sealed_record_is_sealed_as_several() {
 /// where it began, and the page of the log's end the writer keeps for the
 /// write that next rides from its page's start (`Wal::ride`) is read again
 /// from the file (`Wal::load_tail`): the record that landed had crossed into
-/// the next page, so the page kept was that one's. The batch stays staged,
-/// the commit after it writes it riding from the page's start, and every
-/// commit acknowledged opens.
+/// the next page, so the page kept was that one's. The batch is dropped
+/// with its commit (`Db::commit`), the commit after it, of the batch staged
+/// again, writes riding from the page's start, and every commit
+/// acknowledged opens.
 #[test]
 fn a_sealed_write_refused_after_a_record_landed_keeps_the_page_on_the_file() {
     let dir = scratch("sealed-refused-part");
@@ -3824,6 +3830,11 @@ fn a_sealed_write_refused_after_a_record_landed_keeps_the_page_on_the_file() {
         before,
         "the file cut back to where the write began"
     );
+    assert!(
+        read(&db, b"b").is_empty(),
+        "the refused write's batch is dropped"
+    );
+    db.put(b"b", &big);
     db.put(b"c", b"beside it");
     db.commit().expect("the commit after the refused write");
     let (_, _, end) = db.wal_durable();
@@ -3838,7 +3849,7 @@ fn a_sealed_write_refused_after_a_record_landed_keeps_the_page_on_the_file() {
     assert_eq!(
         read(&db, b"b"),
         vec![big],
-        "the batch the refused write staged"
+        "the batch staged again after the refused write"
     );
     assert_eq!(read(&db, b"c"), vec![b"beside it".to_vec()]);
     drop(db);
