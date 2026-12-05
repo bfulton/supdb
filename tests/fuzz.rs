@@ -3543,9 +3543,15 @@ fn run_range() {
         tailed[0], tailed[1]
     );
     // A long range draws keys that agree past sixteen bytes in many of
-    // its seeds: one that cut between none of them, or gave no directory
-    // a name it could not hold whole, tested nothing of either.
-    if bad.is_empty() && ran >= 100 && std::env::var("ZFUZZ_SHAPES").is_err() && tailed.contains(&0)
+    // its seeds: one that cut between none of them tested nothing of a
+    // fence past a word, and one that gave no directory a name it could
+    // not hold whole nothing of the short names -- but under the stride
+    // form's steer, whose seeds draw keys of one width of the steer's own
+    // and none long enough for such a name.
+    if bad.is_empty()
+        && ran >= 100
+        && std::env::var("ZFUZZ_SHAPES").is_err()
+        && (tailed[0] == 0 || (tailed[1] == 0 && !stride_on()))
     {
         bad.push(format!(
             "no partition was fenced past a word, or none named past a directory's length, in {ran} seeds: {tailed:?}"
