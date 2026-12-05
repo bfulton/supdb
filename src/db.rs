@@ -51553,17 +51553,29 @@ impl Db {
     /// the writer has taken the segment work's error
     /// (`put_segment_work_err`) and a moment more, for a test whose writer
     /// meets that error while it waits on the seals the hold keeps.
+    /// Whether the writer took it: the thread has an end where it did
+    /// not, letting the seals go after half a minute and answering
+    /// `false`, since the writer it would release waits on those seals
+    /// for as long as they are held, and a store that never takes the
+    /// error parked the writer and the test for ever.
     #[doc(hidden)]
-    pub fn release_seal_landing_once_taken(&self) -> std::thread::JoinHandle<()> {
+    pub fn release_seal_landing_once_taken(&self) -> std::thread::JoinHandle<bool> {
         let shared = self.shared.clone();
         std::thread::spawn(move || {
+            let t = std::time::Instant::now();
+            let mut taken = true;
             while !shared.maint_err.load(AtomicOrdering::Acquire).is_null() {
+                if t.elapsed() > std::time::Duration::from_secs(30) {
+                    taken = false;
+                    break;
+                }
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
             shared
                 .seal_hold
                 .fetch_and(!SEAL_HOLD_LANDING, AtomicOrdering::AcqRel);
+            taken
         })
     }
 

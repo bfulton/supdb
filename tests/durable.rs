@@ -8227,7 +8227,10 @@ fn a_write_that_ends_a_run_beside_a_segment_work_error_waits_for_room_and_is_tak
     // Let go once the writer, waiting for room, has met the error.
     let release = db.release_seal_landing_once_taken();
     db.append(&ss_key(7), b"low");
-    release.join().unwrap();
+    assert!(
+        release.join().unwrap(),
+        "the writer, waiting for room, took the segment work's error"
+    );
     assert!(!db.seals_wedged(), "no seal failed");
     assert!(db.run_synced_bytes().is_none(), "the run closed");
     assert_eq!(
