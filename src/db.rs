@@ -8410,6 +8410,16 @@ impl ZFinish {
             .name("supdb-zbuild".into())
             .spawn(move || {
                 let _live = live;
+                // The slot given back after the job's return or through its
+                // unwind, before the thread's count (`ZFinishEnd`).
+                let _end = ZFinishEnd {
+                    shared: shared.clone(),
+                    name: label.clone(),
+                };
+                #[cfg(test)]
+                if shared.panic_finish.swap(false, AtomicOrdering::AcqRel) {
+                    panic!("a build at a merge's finish made to panic");
+                }
                 let r = if zbuild_hold_wait(&hold, ZHOLD_START, Some(&shared.life)) {
                     Ok(zfile::Outcome::Cancelled)
                 } else {
@@ -8453,9 +8463,6 @@ impl ZFinish {
                     Ok(zfile::Outcome::NotStride(why)) => ev.stride_declined(why),
                     Err(_) => zfile::ZEvents::add(&ev.finish_failed, 1),
                 }
-                z_finish_release(&shared, &label);
-                shared.z_finish_live.fetch_sub(1, AtomicOrdering::AcqRel);
-                shared.z_finish_wakers.wake();
             });
         if spawned.is_err() {
             zfile::ZEvents::add(&self.shared.z.finish_failed, 1);
@@ -8482,6 +8489,27 @@ fn out_of_core(opts: &Options, gate: u8) -> bool {
 
 /// `name` no longer being built at its merge's output finish: one entry
 /// taken out, since an output is built once.
+/// A build's end at a merge's finish, returned or unwound, said where it
+/// is dropped: its name taken off the builds in flight, its slot given
+/// back, then whoever waits for a slot or for every build woken
+/// (`Shared::z_finish_wakers`). A build that panicked skipped all three
+/// while they were the closure's last lines, and its detached thread left
+/// the count up for good: the waits at a settle and a close never ended.
+struct ZFinishEnd {
+    shared: std::sync::Arc<Shared>,
+    name: String,
+}
+
+impl Drop for ZFinishEnd {
+    fn drop(&mut self) {
+        z_finish_release(&self.shared, &self.name);
+        self.shared
+            .z_finish_live
+            .fetch_sub(1, AtomicOrdering::AcqRel);
+        self.shared.z_finish_wakers.wake();
+    }
+}
+
 fn z_finish_release(shared: &Shared, name: &str) {
     let mut names = shared
         .z_finish_names
@@ -8529,11 +8557,18 @@ struct ZReading {
 }
 
 /// Waits for every build at a merge's output finish to end.
-/// Woken at each build's end (`Shared::z_finish_wakers`).
+/// Inline, the look alone where nothing builds; the wait out of line,
+/// woken at each build's end (`Shared::z_finish_wakers`).
+#[inline]
 fn z_finish_wait(shared: &Shared) {
-    if shared.z_finish_live.load(AtomicOrdering::Acquire) == 0 {
-        return;
+    if shared.z_finish_live.load(AtomicOrdering::Acquire) != 0 {
+        z_finish_wait_slow(shared);
     }
+}
+
+#[cold]
+#[inline(never)]
+fn z_finish_wait_slow(shared: &Shared) {
     let w = shared.z_finish_wakers.enter();
     loop {
         w.arm();
@@ -23826,6 +23861,10 @@ pub struct WakeCounts {
     pub merge: (u64, u64),
     /// The waits for a build at a merge's finish to end.
     pub z_finish: (u64, u64),
+    /// The second form's settle, whose parks are counted here and whose
+    /// wakes come through any of the four above or its own: the end of
+    /// the form file builder's job.
+    pub z_job: (u64, u64),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -25993,6 +26032,13 @@ struct Shared {
     /// Who waits for a merge's end (`Maint::start_compact`'s join): the
     /// thread holding the segment work, woken at each merge's end.
     merge_wakers: Wakers<2>,
+    /// Who waits for the form file builder's job, a build or a warm, to
+    /// end: the second form's settle (`MaintAsk::ZSettle`), woken at each
+    /// job's end.
+    z_job_wakers: Wakers<2>,
+    /// A test's: the next build at a merge's finish panics as it starts.
+    #[cfg(test)]
+    panic_finish: std::sync::atomic::AtomicBool,
     /// The outputs those builds are of, by the name each had at its finish,
     /// from its slot taken to its thread's end: an output being built at
     /// its finish is a build in flight -- not built ahead again, and in
@@ -42464,6 +42510,33 @@ impl Reader {
         Db::set_hold(&self.shared.merge_hold, MERGE_HOLD_LANDING, false);
     }
 
+    /// The waits that wakes end, counted, from any handle of the store
+    /// and from the writer: see `WakeCounts`. A test's thread that holds a
+    /// handle reads a wait's parks here to know the wait is parked.
+    #[doc(hidden)]
+    pub fn wake_counts(&self) -> WakeCounts {
+        let sh = &self.shared;
+        WakeCounts {
+            seal: sh.seal_wakers.counts(),
+            room: sh.room_wakers.counts(),
+            merge: sh.merge_wakers.counts(),
+            z_finish: sh.z_finish_wakers.counts(),
+            z_job: sh.z_job_wakers.counts(),
+        }
+    }
+
+    /// A test's: while `on`, a form file build on the builder's thread waits
+    /// before its first write, so a test can land what it likes with a
+    /// build in flight; lifted before any settle of the form or the close,
+    /// which wait for the build. `hold_zpage_rename` holds a build before
+    /// its rename instead, past its last look at its cancel flag. Set and
+    /// lifted from any handle, so a test's thread can lift it while the
+    /// writer waits in a settle.
+    #[doc(hidden)]
+    pub fn hold_zpage_build(&self, on: bool) {
+        Db::set_zhold(&self.shared.zbuild_hold, ZHOLD_START, on);
+    }
+
     /// A test's: `Db::hold_readable_landing` from a handle.
     #[doc(hidden)]
     pub fn hold_readable_landing_from_handle(&self, on: bool) {
@@ -43576,6 +43649,9 @@ impl Db {
             seal_wakers: Wakers::new(),
             room_wakers: Wakers::new(),
             merge_wakers: Wakers::new(),
+            z_job_wakers: Wakers::new(),
+            #[cfg(test)]
+            panic_finish: std::sync::atomic::AtomicBool::new(false),
             z_finish_names: std::sync::Mutex::new(Vec::new()),
             z_finish_coded: std::sync::Mutex::new(Vec::new()),
             z_left_seals: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -45033,6 +45109,9 @@ impl Db {
             seal_wakers: Wakers::new(),
             room_wakers: Wakers::new(),
             merge_wakers: Wakers::new(),
+            z_job_wakers: Wakers::new(),
+            #[cfg(test)]
+            panic_finish: std::sync::atomic::AtomicBool::new(false),
             z_finish_names: std::sync::Mutex::new(Vec::new()),
             z_finish_coded: std::sync::Mutex::new(Vec::new()),
             z_left_seals: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -51438,18 +51517,6 @@ impl Db {
         )
     }
 
-    /// The waits that wakes end, counted; see `WakeCounts`.
-    #[doc(hidden)]
-    pub fn wake_counts(&self) -> WakeCounts {
-        let sh = &self.shared;
-        WakeCounts {
-            seal: sh.seal_wakers.counts(),
-            room: sh.room_wakers.counts(),
-            merge: sh.merge_wakers.counts(),
-            z_finish: sh.z_finish_wakers.counts(),
-        }
-    }
-
     /// The seal phase decomposed; see `SealWaits`.
     pub fn seal_waits(&self) -> SealWaits {
         self.shared.seal_counts.waits()
@@ -53230,16 +53297,6 @@ impl Db {
         if let Some(pool) = &self.shared.block_pool {
             pool.set_on(gate == zselect::GATE_RAW);
         }
-    }
-
-    /// A test's: while `on`, a form file build on the builder's thread waits
-    /// before its first write, so a test can land what it likes with a
-    /// build in flight; lifted before any settle of the form or the close,
-    /// which wait for the build. `hold_zpage_rename` holds a build before
-    /// its rename instead, past its last look at its cancel flag.
-    #[doc(hidden)]
-    pub fn hold_zpage_build(&self, on: bool) {
-        Db::set_zhold(&self.shared.zbuild_hold, ZHOLD_START, on);
     }
 
     #[doc(hidden)]
@@ -58913,21 +58970,30 @@ impl<const N: usize> Wakers<N> {
 
     /// Every waiter woken, by whoever has just changed the condition they
     /// wait on: the fence, then each slot read and the thread it names
-    /// taken and unparked. Where nobody waits, the fence and a load a slot.
+    /// taken and unparked. Where nobody waits, the fence and a load a slot,
+    /// inline at the change; the take out of line.
+    #[inline]
     fn wake(&self) {
         std::sync::atomic::fence(AtomicOrdering::SeqCst);
         for s in &self.slots {
-            if s.thread.load(AtomicOrdering::Relaxed).is_null() {
-                continue;
+            if !s.thread.load(AtomicOrdering::Relaxed).is_null() {
+                self.take(s);
             }
-            let p = s.thread.swap(std::ptr::null_mut(), AtomicOrdering::Acquire);
-            if !p.is_null() {
-                // SAFETY: put by `Waiting::arm` from `Arc::into_raw`, and
-                // the swap made its count this call's.
-                let t = unsafe { std::sync::Arc::from_raw(p) };
-                t.unpark();
-                self.woken.fetch_add(1, AtomicOrdering::Relaxed);
-            }
+        }
+    }
+
+    /// The thread `s` names taken and unparked, where a waiter's leave
+    /// has not taken it first.
+    #[cold]
+    #[inline(never)]
+    fn take(&self, s: &WakeSlot) {
+        let p = s.thread.swap(std::ptr::null_mut(), AtomicOrdering::Acquire);
+        if !p.is_null() {
+            // SAFETY: put by `Waiting::arm` from `Arc::into_raw`, and the
+            // swap made its count this call's.
+            let t = unsafe { std::sync::Arc::from_raw(p) };
+            t.unpark();
+            self.woken.fetch_add(1, AtomicOrdering::Relaxed);
         }
     }
 
@@ -58949,6 +59015,7 @@ struct Waiting<'a, const N: usize> {
 impl<const N: usize> Waiting<'_, N> {
     /// Before each read of the condition: this thread named in its slot,
     /// where a wake has not left it named, then the fence.
+    #[inline(always)]
     fn arm(&self) {
         if let Some(s) = self.slot {
             if s.thread.load(AtomicOrdering::Relaxed).is_null() {
@@ -58961,9 +59028,16 @@ impl<const N: usize> Waiting<'_, N> {
     }
 
     /// A turn's sleep, to a wake or the floor.
+    #[inline(always)]
     fn park(&self) {
+        self.park_for(MAINT_POLL);
+    }
+
+    /// A turn's sleep, to a wake or `floor`, counted as this wait's.
+    #[inline(always)]
+    fn park_for(&self, floor: std::time::Duration) {
         self.of.parks.fetch_add(1, AtomicOrdering::Relaxed);
-        std::thread::park_timeout(MAINT_POLL);
+        std::thread::park_timeout(floor);
     }
 }
 
@@ -59812,7 +59886,24 @@ impl Maint {
                 // a merge's outputs are partitions of their own and get
                 // theirs in turn, and a merge's inputs are left to it.
                 self.z_settling = true;
+                // Woken by what it waits for: a seal's end, a merge's, a
+                // build's at a merge's finish and the builder's job's, each
+                // through the wait it holds a slot of, armed before the
+                // turn's look; an unpark wakes the thread whichever slot
+                // named it. The ask is the segment work's own thread's
+                // alone: inline the writer builds each file itself
+                // (`Db::zpages_settle_with`). Where a seal's, a
+                // merge's or the builder's thread has said its end and
+                // not yet exited, the landing's floor (`poll_floor`).
+                let shared = self.shared.clone();
+                let waits = [shared.seal_wakers.enter(), shared.merge_wakers.enter()];
+                let (finish, job) = (shared.z_finish_wakers.enter(), shared.z_job_wakers.enter());
                 loop {
+                    for w in &waits {
+                        w.arm();
+                    }
+                    finish.arm();
+                    job.arm();
                     self.collect();
                     self.z_step();
                     let quiet = self.compacting.is_empty() && self.sealing.is_empty();
@@ -59822,8 +59913,10 @@ impl Maint {
                     if self.shared.maint_stop.load(AtomicOrdering::Acquire) {
                         break;
                     }
-                    self.r.unlent(|| std::thread::park_timeout(MAINT_POLL));
+                    let floor = self.settle_floor();
+                    self.r.unlent(|| job.park_for(floor));
                 }
+                drop((waits, finish, job));
                 // Swept here, where nothing is building and nothing starts
                 // before the answer, and not by the caller after it, which
                 // could meet a build this thread started next in flight
@@ -59932,6 +60025,22 @@ impl Maint {
             MAINT_LAND_POLL
         } else {
             MAINT_POLL
+        }
+    }
+
+    /// `poll_floor` for the second form's settle, which waits for the
+    /// builder's job too: the landing's floor where the job has counted its
+    /// end and not been collected (`ZCounts::job_ends`), since its handle
+    /// reads finished only after the thread's exit.
+    fn settle_floor(&self) -> std::time::Duration {
+        let z = &self.shared.z;
+        let ended = z.job_ends.load(AtomicOrdering::Acquire);
+        let collected = z.build_collected.load(AtomicOrdering::Acquire)
+            + z.warm_collected.load(AtomicOrdering::Acquire);
+        if ended > collected {
+            MAINT_LAND_POLL
+        } else {
+            self.poll_floor()
         }
     }
 
@@ -60524,7 +60633,9 @@ impl Maint {
     /// ended or the queue has stopped. Woken by the seal at either
     /// (`Shared::seal_wakers`), the floor under a missed wake its timeout.
     /// The wait under `unlent`, as a wait for another thread's work is,
-    /// which in a plain store is the wait.
+    /// which in a plain store is the wait. Inline in its callers, as the
+    /// poll it replaced was: its turns are the join's own count.
+    #[inline(always)]
     fn seal_phase_wait(&mut self) -> Result<bool> {
         let shared = self.shared.clone();
         let mut waiting = None;
@@ -61403,10 +61514,12 @@ impl Maint {
                     .tables_landed
                     .fetch_add(1, AtomicOrdering::Release);
             }
-            if retired_table {
+            if retired_table && self.wake.is_some() {
                 // Room in the frozen list, or the handed table replaced
                 // (a live table swapped is one retired): the writer's
-                // waits for either (`Shared::room_wakers`).
+                // waits for either (`Shared::room_wakers`), which only a
+                // writer beside the segment work's own thread makes; the
+                // writer that drives it inline is the thread here.
                 self.shared.room_wakers.wake();
             }
             if swapped_live {
@@ -67012,6 +67125,7 @@ impl Maint {
                 if let Some(t) = wake {
                     t.unpark();
                 }
+                io_ev.z_job_wakers.wake();
                 r
             });
         match spawned {
@@ -67381,6 +67495,7 @@ impl Maint {
                 if let Some(t) = wake {
                     t.unpark();
                 }
+                shared.z_job_wakers.wake();
                 r
             });
         if spawned.is_err() {
@@ -72363,16 +72478,25 @@ mod finish_coding {
             trace: false,
             epoch: std::time::Instant::now(),
         };
+        let before = db.shared.z_finish_wakers.counts();
         db.shared
             .zbuild_hold
             .fetch_or(ZHOLD_START, AtomicOrdering::AcqRel);
         finish.build(&name);
-        let hold = db.shared.zbuild_hold.clone();
+        // Lifted once the wait has parked, or at a deadline past which the
+        // test fails on its count.
+        let shared = db.shared.clone();
         let lift = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            hold.fetch_and(!ZHOLD_START, AtomicOrdering::AcqRel);
+            let t = std::time::Instant::now();
+            while shared.z_finish_wakers.counts().0 <= before.0
+                && t.elapsed() < std::time::Duration::from_secs(60)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            shared
+                .zbuild_hold
+                .fetch_and(!ZHOLD_START, AtomicOrdering::AcqRel);
         });
-        let before = db.shared.z_finish_wakers.counts();
         z_finish_wait(&db.shared);
         let after = db.shared.z_finish_wakers.counts();
         lift.join().unwrap();
@@ -72382,6 +72506,58 @@ mod finish_coding {
             "the build's end woke its wait: {} parks, {} wakes",
             after.0 - before.0,
             after.1 - before.1
+        );
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A build at a merge's finish that panics gives its slot back as it
+    /// unwinds (`ZFinishEnd`): the count of builds in flight is back to
+    /// nothing, its name off the list, the wait for every build ends, and
+    /// the store closes. Its last lines did that once, and a panic skipped
+    /// them: the detached thread left the count up, and a settle or a close
+    /// waited on it for good.
+    #[test]
+    fn a_finish_build_that_panics_gives_its_slot_back() {
+        let base =
+            std::env::temp_dir().join(format!("supdb-next-finish-panic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (store, segs) = (base.join("store"), base.join("segs"));
+        std::fs::create_dir_all(&segs).unwrap();
+        let db = Db::create(&store, Options::default()).unwrap();
+        let name = Db::seg_name(7, 7);
+        let finish = ZFinish {
+            dir: segs.clone(),
+            plan: zfile::BuildPlan::new(0, false),
+            shared: db.shared.clone(),
+            slots: 1,
+            trace: false,
+            epoch: std::time::Instant::now(),
+        };
+        db.shared.panic_finish.store(true, AtomicOrdering::Release);
+        finish.build(&name);
+        // The wait ends: its deadline is the watchdog's, as a wait on a
+        // count left up for good would not.
+        let shared = db.shared.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            z_finish_wait(&shared);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the wait for a build that panicked ends");
+        assert!(
+            !db.shared.panic_finish.load(AtomicOrdering::Acquire),
+            "the build took the panic"
+        );
+        assert_eq!(db.shared.z_finish_live.load(AtomicOrdering::Acquire), 0);
+        assert!(
+            db.shared
+                .z_finish_names
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "the panicked build's name is off the builds in flight"
         );
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&base);
@@ -73591,9 +73767,18 @@ mod wakes {
         let table = unsafe { &*db.shared.state.load(AtomicOrdering::Acquire) }
             .mem
             .clone();
+        // The job ends once the join has parked on it, counted from before
+        // the hand, or at a deadline past which the test fails on its count.
+        let before = db.wake_counts().seal;
+        let shared = db.shared.clone();
         let _ = db.hand_seal(
-            |_| {
-                std::thread::sleep(std::time::Duration::from_millis(50));
+            move |_| {
+                let t = std::time::Instant::now();
+                while shared.seal_wakers.counts().0 <= before.0
+                    && t.elapsed() < std::time::Duration::from_secs(60)
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
                 Err(err("a seal that fails before it names anything"))
             },
             table,
@@ -73601,7 +73786,6 @@ mod wakes {
             None,
             false,
         );
-        let before = db.wake_counts().seal;
         assert!(db.land_seal().is_err(), "the seal's failure answered");
         let after = db.wake_counts().seal;
         assert!(after.0 > before.0, "the join waited for the seal");

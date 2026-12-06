@@ -5251,6 +5251,44 @@ fn a_build_in_flight_when_a_merge_retires_its_target_is_cancelled_and_counted() 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The second form's settle waits for the builder's job, and the job's
+/// end wakes it (`Db::wake_counts`): with the build held before its first
+/// write, the settle parks on it, and the lift ends the build, whose end
+/// unparks the settle. The settle is the segment work's own thread's
+/// (`MaintAsk::ZSettle`); inline the writer builds each file itself.
+#[test]
+fn the_second_forms_settle_is_woken_by_the_builders_job() {
+    let (dir, db, model) = store_without_form_files("settle-wake", 4000, 0x0A9, |o| {
+        o.zpages_hold_build = true;
+    });
+    settle_woken(&dir, db, &model);
+}
+
+fn settle_woken(dir: &Path, mut db: Db, model: &Model) {
+    let before = db.wake_counts().z_job;
+    let h = db.reader().unwrap();
+    let lift = std::thread::spawn(move || {
+        let t = std::time::Instant::now();
+        while h.wake_counts().z_job.0 <= before.0 && t.elapsed() < JOB_WALL {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        h.hold_zpage_build(false);
+    });
+    db.zpages_settle().unwrap();
+    let after = db.wake_counts().z_job;
+    lift.join().unwrap();
+    let (parks, woken) = (after.0 - before.0, after.1 - before.1);
+    assert!(parks > 0, "the settle waited for the held build");
+    assert!(
+        woken >= 1,
+        "the build's end woke the settle: {parks} parks, {woken} wakes"
+    );
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    check(&db, model, &keys, "after the woken settle");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn a_finished_build_whose_target_died_leaves_no_file() {
     // The other side of the same race: the build is past its last look at
