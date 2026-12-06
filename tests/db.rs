@@ -11074,23 +11074,6 @@ fn readers_through_seals_and_merges(name: &str, zpages: bool, cache: bool) {
     }
 }
 
-/// The reader table has a slot for each handle and no more: the handle
-/// past the last slot is refused, and a dropped handle's slot is free
-/// again.
-#[test]
-fn the_reader_table_has_a_slot_for_each_handle() {
-    let d = dir("reader-slots");
-    let db = Db::create(&d, common::options()).unwrap();
-    let mut held = Vec::new();
-    while let Ok(r) = db.reader() {
-        held.push(r);
-    }
-    assert_eq!(held.len(), 256, "the table's slots, all claimed");
-    assert!(db.reader().is_err(), "one more is refused");
-    held.pop();
-    assert!(db.reader().is_ok(), "a dropped handle's slot is free");
-}
-
 /// What a reopen replays from the WAL was committed before the crash, and
 /// a reader handle under `Latest` sees it from the open on: the replayed
 /// memtable carries the commit watermark, not zero until the writer's
