@@ -812,6 +812,43 @@ pub unsafe extern "C" fn linkat(
     }))
 }
 
+/// An open that may create its file: a change of names where `O_CREAT`
+/// asks for one, so that a creation is ordered among the renames and the
+/// unlinks; a plain open otherwise. The mode is read as a fixed third
+/// argument, as the variadic one arrives on the 64-bit Linux ABIs. Std's
+/// opens are `open64` and `openat64`; libc's own `open` is left as it is,
+/// since a definition of it must be variadic, and the library calls it
+/// with no `O_CREAT` (`vault::open`'s descriptor reopen, read-only).
+fn on_open(dirfd: c_int, path: *const c_char, flags: c_int, mode: c_uint) -> c_int {
+    // SAFETY: the system call of libc's `openat`, with the caller's own
+    // arguments.
+    let real = || unsafe { libc::syscall(libc::SYS_openat, dirfd, path, flags, mode) };
+    if flags & libc::O_CREAT == 0 || ACTIVE.load(Ordering::Acquire) == 0 {
+        return real() as c_int;
+    }
+    let paths = enter(|| vec![resolve(dirfd, path)]).unwrap_or_default();
+    on_names("create", &paths, real) as c_int
+}
+
+/// # Safety
+/// libc's `open64`.
+#[no_mangle]
+pub unsafe extern "C" fn open64(path: *const c_char, flags: c_int, mode: c_uint) -> c_int {
+    on_open(libc::AT_FDCWD, path, flags, mode)
+}
+
+/// # Safety
+/// libc's `openat64`.
+#[no_mangle]
+pub unsafe extern "C" fn openat64(
+    dirfd: c_int,
+    path: *const c_char,
+    flags: c_int,
+    mode: c_uint,
+) -> c_int {
+    on_open(dirfd, path, flags, mode)
+}
+
 /// # Safety
 /// libc's `mkdir`.
 #[no_mangle]
