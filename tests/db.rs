@@ -23364,3 +23364,76 @@ fn a_writers_wait_for_room_is_woken_by_a_stop_alone() {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Room in the frozen list is made by a landing and by nothing else, so
+/// the landing's wake is the wait's whole account (`Shared::room_wakers`):
+/// what the writer's waits for room read -- the state's frozen list and
+/// live table, each table's capacity (`MemTable::kept_bytes`), the bound
+/// set at the open -- moves under them by a publish of the segment work's
+/// alone, which wakes them; the writer's own writes only add to it, and a
+/// frozen table is one nothing writes. Held here: a frozen table's seal
+/// held, its bytes and the live table's read before and after readers on
+/// other threads read and scan the store for a while, its upkeep with
+/// them, and unmoved until the landing takes them down.
+#[test]
+fn nothing_but_a_landing_makes_room_in_the_frozen_list() {
+    let d = dir("room-only-landing");
+    let mut db = Db::create(
+        &d,
+        Options {
+            publish_in_background: true,
+            frozen_bytes: 1,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    db.hold_seal_landing(true);
+    for k in 0..4000u32 {
+        db.put(format!("key-{k:05}").as_bytes(), b"value");
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    for k in 4000..4500u32 {
+        db.put(format!("key-{k:05}").as_bytes(), b"value");
+    }
+    db.commit().unwrap();
+    assert_eq!(db.frozen_tables(), 1, "a frozen table, its seal held");
+    let (held, bound) = db.frozen_bytes_held();
+    assert!(
+        held > bound,
+        "the list has no room by bytes: {held} > {bound}"
+    );
+    let readers: Vec<_> = (0..3)
+        .map(|_| {
+            let h = db.reader().unwrap();
+            std::thread::spawn(move || {
+                let t = std::time::Instant::now();
+                while t.elapsed() < std::time::Duration::from_millis(300) {
+                    for k in (0..4500u32).step_by(37) {
+                        let _ = read_vec(&h, format!("key-{k:05}").as_bytes());
+                    }
+                    let mut n = 0usize;
+                    h.scan(b"", 1000, kv(&mut |_, _| n += 1)).unwrap();
+                }
+            })
+        })
+        .collect();
+    for r in readers {
+        r.join().unwrap();
+    }
+    assert_eq!(
+        db.frozen_bytes_held(),
+        (held, bound),
+        "the frozen and live tables' bytes moved with no landing"
+    );
+    db.hold_seal_landing(false);
+    db.settle().unwrap();
+    assert_eq!(
+        db.frozen_tables(),
+        0,
+        "the landing retired the frozen table"
+    );
+    assert!(db.frozen_bytes_held().0 < held, "the landing made the room");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
