@@ -1394,12 +1394,17 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   the check on and off, and the default is chosen by them: verified at the
   open, or at a block's first read with the open's cost flat in the store's
   size.
-- [ ] **A snapshot's hold, counted, and a table of readers that says when
-  it is full.** A reader's pin holds every state retired after it, whatever
-  the reader goes on to read, and the readers' table is `READER_SLOTS`,
-  256. Done when the bytes a held snapshot keeps beside a rewrite of the
-  store are a quantity of a row, and the reader past the table's last slot
-  is served, or refused by words a test holds.
+- [ ] **A snapshot's hold against the comparators.** The `snapshot-hold`
+  cell reads what a snapshot held across a rewrite of the store keeps, and
+  the comparators keep less: at a hundred thousand keys supdb kept 6.8
+  bytes on disk and 5.0 anonymous bytes a byte stored, LMDB 1.5 and none,
+  RocksDB 1.0 and 0.2 (`bench run --scale quick --top 100000 --bottom
+  100000 --reps 1 --passes load,lag --arms supdb,lmdb,rocksdb-tuned --out
+  DIR`, at the commit that removed "A snapshot's hold, counted"). A
+  reader's pin holds every state retired after it, whatever the reader
+  goes on to read. Done when the cell is no worse than the comparators' at
+  every rung, or `bench/DESIGN.md` states what is kept as the price of
+  something.
 - [ ] **The pins and the stripes under a model checker.** The epoch scheme,
   the sequence locks and the retire lists are held by stress tests and by
   reading; ThreadSanitizer runs over the shared table alone

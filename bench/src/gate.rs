@@ -51,6 +51,8 @@ pub fn higher_is_better(quantity: &str) -> Option<bool> {
         "entries_per_s_lag10pct" | "entries_per_s_lag100pct" => true,
         "updates_per_s_lag1pct" | "updates_per_s_lag10pct" | "updates_per_s_lag100pct" => true,
         "p50_us" | "p99_us" | "device_bytes_per_byte" | "bytes_on_disk_per_byte" => false,
+        // What a snapshot held across a rewrite kept (`run::snapshot_hold`).
+        "held_disk_bytes_per_byte" | "held_memory_bytes_per_byte" => false,
         // The recovery workloads': the open of a crashed store, and the
         // first read through it.
         // And a buffered arm's batches that went with its process.
@@ -133,7 +135,10 @@ pub fn is_comparator(arm: &str) -> bool {
 /// and the kernel's as much as the engine's: readahead, reclaim and the
 /// host's cache of reads move every one of them.
 pub fn machine_dependent(quantity: &str) -> bool {
-    !matches!(quantity, "device_bytes_per_byte" | "bytes_on_disk_per_byte")
+    !matches!(
+        quantity,
+        "device_bytes_per_byte" | "bytes_on_disk_per_byte" | "held_disk_bytes_per_byte"
+    )
 }
 
 #[derive(Clone, Debug, PartialEq)]
