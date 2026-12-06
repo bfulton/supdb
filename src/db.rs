@@ -49321,13 +49321,12 @@ impl Db {
         let t = std::time::Instant::now();
         let mut waited = false;
         let mut by_bytes = false;
-        // Woken as `land_seal`'s wait is.
+        // Woken as `land_seal`'s wait is, and entered before its first
+        // look for the same reason.
         let shared = self.shared.clone();
-        let mut waiting = None;
+        let waiting = shared.room_wakers.enter();
         loop {
-            if let Some(w) = &waiting {
-                Waiting::arm(w);
-            }
+            waiting.arm();
             // A handed table not yet replaced has its seal in flight, whose
             // landing installs a fresh table, or the seal stopped the queue
             // before it was counted out (`Maint::stop_seals`).
@@ -49362,11 +49361,9 @@ impl Db {
                 continue;
             }
             waited = true;
-            match &waiting {
-                Some(w) => self.r.unlent(|| Waiting::park(w)),
-                None => waiting = Some(shared.room_wakers.enter()),
-            }
+            self.r.unlent(|| waiting.park());
         }
+        drop(waiting);
         self.mem_handed = None;
         if waited {
             let c = &self.shared.seal_counts;
@@ -51232,13 +51229,15 @@ impl Db {
         let mut waited = false;
         let mut by_bytes = false;
         // Woken at each publish of the segment work's and at a stop of
-        // its queue (`Shared::room_wakers`).
+        // its queue (`Shared::room_wakers`). Entered before the first
+        // look and not after it, as the other waits are: the look at the
+        // frozen tables' bytes walks their census, some 85,000
+        // instructions where a table is frozen, and a look made again
+        // once armed was a third of the merge probe's waits.
         let shared = self.shared.clone();
-        let mut waiting = None;
+        let waiting = shared.room_wakers.enter();
         loop {
-            if let Some(w) = &waiting {
-                Waiting::arm(w);
-            }
+            waiting.arm();
             // A frozen table is a seal in flight, whose landing retires it,
             // or a stopped queue's: a seal that fails stops the queue
             // before it is counted out (`Maint::stop_seals`). So a full list
@@ -51257,11 +51256,9 @@ impl Db {
                 return Err(self.shared.wedged_err());
             }
             waited = true;
-            match &waiting {
-                Some(w) => self.r.unlent(|| Waiting::park(w)),
-                None => waiting = Some(shared.room_wakers.enter()),
-            }
+            self.r.unlent(|| waiting.park());
         }
+        drop(waiting);
         if let Some(e) = self.shared.take_maint_err() {
             return Err(e);
         }
