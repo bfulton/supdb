@@ -10964,6 +10964,21 @@ impl RunWalk {
         named
     }
 
+    /// Whether the key section's header a close wrote stands, and the walk
+    /// ended where it says the record section does.
+    fn reads_whole_section(&self) -> bool {
+        let Some(map) = self.map.as_ref() else {
+            return false;
+        };
+        // SAFETY: as `names_a_sync`.
+        let buf: &[u8] = unsafe { std::slice::from_raw_parts(map.as_ptr(), map.len()) };
+        let at = crate::format::SUPER as usize;
+        let Some(head) = buf.get(at..).and_then(flatindex::Header::parse) else {
+            return false;
+        };
+        RunWalk::BASE as u64 + head.recs_len as u64 == self.end
+    }
+
     /// Whether any marker standing whole in the file, inside the walk or
     /// past it, names bytes a returned sync had covered
     /// (`DIRECT_MARK_NAMED`): what says a run's file was synced once, and
@@ -20805,7 +20820,8 @@ const CREATE_TEMP: &str = "manifest.tmp";
 /// run's file made ahead, the data file of a store in one file, and a
 /// cipher's marker under its own temp name or its own.
 fn unfinished_create(names: &[String]) -> bool {
-    let marker_tmp = format!("{}.tmp", vault::MARKER);
+    let marker = vault::MARKER;
+    let marker_tmp = format!("{marker}.tmp");
     let ours = |n: &str| {
         n == StoreLock::NAME
             || n == CREATE_TEMP
@@ -20813,12 +20829,12 @@ fn unfinished_create(names: &[String]) -> bool {
             || n == "spare-00000000"
             || n == "direct-00000000.tmp"
             || n == onefile::NAME
-            || n == vault::MARKER
+            || n == marker
             || n == marker_tmp
     };
     let begun = names
         .iter()
-        .any(|n| n == CREATE_TEMP || n == vault::MARKER || *n == marker_tmp);
+        .any(|n| n == CREATE_TEMP || n == marker || *n == marker_tmp);
     begun && names.iter().all(|n| ours(n))
 }
 
@@ -43723,8 +43739,8 @@ impl Db {
         // the store is made: every state a crash leaves before the first
         // slot lands holds it, and is read as no store (`Db::open`) and
         // taken again (above).
+        let decoy = held.as_ref().map(vault::Held::dir);
         {
-            let decoy = held.as_ref().map(vault::Held::dir);
             let at = decoy.as_deref().unwrap_or(dir);
             vault::create(at.join(CREATE_TEMP))?;
             vault::sync_dir(at)?;
@@ -43742,7 +43758,6 @@ impl Db {
                 None
             }
         };
-        let decoy = held.as_ref().map(vault::Held::dir);
         let dir = decoy.as_deref().unwrap_or(dir);
         let mut wal = Wal::create(&Db::wal_path(dir, 0), 0, WAL_CHAINED, 0)?;
         if let Some((cap, frames)) = wal_hold(&opts) {
@@ -44261,22 +44276,14 @@ impl Db {
         // store: said so, with nothing changed, and not read as a store's
         // damage (`Db::create`, which takes such a directory again).
         if let Ok(names) = vault::names(dir) {
-            // Under a cipher a directory with nothing of a store in it --
-            // nothing, or only a lock -- holds no marker to read, and is
-            // no store either, not one kept in the clear.
-            let bare = matches!(opts.encryption, Encryption::Cipher(_))
-                && names.iter().all(|n| n == StoreLock::NAME);
-            if bare || unfinished_create(&names) {
+            if unfinished_create(&names) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::NotFound,
                     format!(
-                        "no store at {}: {}; Db::create makes the store there",
+                        "no store at {}: a creation that never finished left {}; Db::create \
+                         makes the store there",
                         dir.display(),
-                        if names.is_empty() {
-                            "the directory is empty".to_string()
-                        } else {
-                            format!("a creation that never finished left {}", names.join(", "))
-                        }
+                        names.join(", ")
                     ),
                 ));
             }
@@ -46439,6 +46446,12 @@ impl Db {
     /// walk reads. None where no such name stands.
     fn run_start_by_name(listed: &[String], id: u64, walk: Option<&RunWalk>) -> Option<u64> {
         let walk = walk?;
+        // The walk read the record section whole: the section's header the
+        // close wrote says where it ends, and the walk ended there. A walk
+        // a tear cut short counts too few records to place the run by.
+        if !walk.reads_whole_section() {
+            return None;
+        }
         let end = listed
             .iter()
             .filter(|n| (n.starts_with("pcs-") || n.starts_with("seg-")) && n.ends_with(".sup"))

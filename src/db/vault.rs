@@ -1702,6 +1702,21 @@ impl Vault {
         let bytes = match std::fs::read(real.join(MARKER)) {
             Ok(b) => b,
             Err(e) if e.kind() == ErrorKind::NotFound => {
+                // A directory with nothing of a store in it -- nothing, or a
+                // lock alone -- is no store, not one kept in the clear.
+                let bare = std::fs::read_dir(real)?
+                    .flatten()
+                    .all(|e| e.file_name() == "LOCK");
+                if bare {
+                    return Err(Error::new(
+                        ErrorKind::NotFound,
+                        format!(
+                            "no store at {}: the directory holds nothing of one; a store is \
+                             made there by a creation",
+                            real.display()
+                        ),
+                    ));
+                }
                 return Err(Error::new(
                     ErrorKind::PermissionDenied,
                     "a cipher was given to a store that is not kept under one: it would go on in \

@@ -303,6 +303,11 @@ fn holds_a_prefix(
     ))
 }
 
+thread_local! {
+    /// The names of runs' files the cuts of this thread laid without.
+    static LOST_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Every step of a history cut, each state dropped and torn, and every
 /// reopen a prefix of what was committed that holds every commit that
 /// returned before the cut.
@@ -349,7 +354,10 @@ fn every_step_but(
             let (acked, done) = history(&d, &opts, &s, n);
             let cut = s.cut_step();
             let trail = s.trail();
-            s.restore(mode);
+            let lost = s.restore(mode);
+            LOST_RUNS.with(|c| {
+                c.set(c.get() + lost.iter().filter(|n| n.starts_with("direct-")).count() as u64)
+            });
             let laid: Vec<String> = names(&d)
                 .into_iter()
                 .map(|n| {
@@ -975,4 +983,20 @@ fn the_opens_directory_sync_holds_what_it_adopted() {
         !fails.is_empty(),
         "the open's directory sync taken out lost nothing"
     );
+}
+
+/// A run of ordered ingest cut beside the log (ROADMAP, "A run's file cut
+/// beside its log"): the histories' keys climb to the greatest and wrap,
+/// so each holds runs and logged writes in turn, and the matrix's cuts
+/// lose a run's name where no barrier covered it, its bytes where no sync
+/// did, and the log's beside them; every reopen is a prefix holding what
+/// was promised. Held to a count that some cut laid a state without a
+/// run's file whose name the cut found.
+#[test]
+fn a_run_cut_beside_its_log_and_its_name_lost_reopens_to_what_returned() {
+    LOST_RUNS.with(|c| c.set(0));
+    every_step("cut-run-log", every(2), 24, 2);
+    every_step("cut-run-log-held", held(), 24, 2);
+    let lost = LOST_RUNS.with(|c| c.get());
+    assert!(lost > 0, "no cut lost a run's name");
 }

@@ -992,8 +992,9 @@ impl Session {
     /// Write the cut's state under `mode` into the watched trees, which
     /// nothing else may touch meanwhile (the store that wrote them is
     /// gone), and take it as synced: the session goes on from there with
-    /// no cut. Without a cut taken, one is taken first.
-    pub fn restore(&self, mode: Mode) {
+    /// no cut. Without a cut taken, one is taken first. The names of the
+    /// watched directories the cut found and the state laid lacks.
+    pub fn restore(&self, mode: Mode) -> Vec<String> {
         self.cut_now();
         enter(|| {
             let mut st = state();
@@ -1003,10 +1004,21 @@ impl Session {
                 Mode::Drop => None,
                 Mode::Tear(seed) => Some(Rng(seed | 1)),
             };
+            let mut lost = Vec::new();
             for r in s.roots.clone() {
                 clear(&r);
                 let mut done: HashMap<Id, PathBuf> = HashMap::new();
                 lay(&cut, &r, &mut rng, &mut done);
+                // The names the cut found that the laid state lacks.
+                if let Some(present) = cut.dirs.get(&r).and_then(|v| v.last()) {
+                    let laid = list(&r);
+                    lost.extend(
+                        present
+                            .keys()
+                            .filter(|n| !laid.contains_key(*n))
+                            .map(|n| n.to_string_lossy().into_owned()),
+                    );
+                }
             }
             baseline(s);
             s.lossy.clear();
@@ -1017,8 +1029,9 @@ impl Session {
             s.cut_at = None;
             s.trail.clear();
             self.taken.store(false, Ordering::SeqCst);
+            lost
         })
-        .expect("not inside the layer");
+        .expect("not inside the layer")
     }
 }
 
