@@ -14618,7 +14618,8 @@ impl Seg {
     #[inline(always)]
     fn slot_addr(&self, w: u64) -> Option<usize> {
         let [base, mask] = self.slot_ask;
-        (base != 0).then(|| base + ((w as usize) & mask) * crate::flatindex::SLOT_BYTES)
+        (base != 0)
+            .then(|| base + crate::flatindex::first_slot(w, mask) * crate::flatindex::SLOT_BYTES)
     }
 
     /// Could this segment hold anything at or after `from`?
@@ -19280,11 +19281,19 @@ impl MemTable {
 
     /// `prefetch` for a key whose hash (`mem_hash`) the caller has.
     fn prefetch_hashed(&self, hash: u64) -> u64 {
-        if let Some(idx) = self.index() {
-            let i = (hash as usize) & idx.mask;
+        if let Some((idx, i)) = self.hint_slot(hash) {
             prefetch_lines(idx.slots[i..].as_ptr() as *const u8, 64);
         }
         hash
+    }
+
+    /// The slot a probe for `hash` starts at (`slot_of`), with the index it
+    /// is of: what a hint ahead of the probe asks for. It took the hash's
+    /// low bits, where every probe takes its high half, and so asked for a
+    /// line no probe read.
+    #[inline(always)]
+    fn hint_slot(&self, hash: u64) -> Option<(&Index, usize)> {
+        self.index().map(|idx| (idx, slot_of(hash, idx.mask)))
     }
 
     /// `probe` for the writer's put: the entry holding `key`, or the vacant
@@ -68775,13 +68784,37 @@ mod landing_facts {
         // the blob finds, for keys it holds and keys it does not: a hint
         // aimed anywhere else would pass every check of what reads answer.
         for k in ["key-00000001", "key-00004999", "nope", "key-99999999"] {
-            let fnv = crate::flatindex::key_hash(k.as_bytes());
+            let w = walked.key_hash.hash(k.as_bytes());
             assert!(
                 walked.slot_ask[0] != 0,
                 "a segment's index has a slot table"
             );
-            assert_eq!(walked.slot_addr(fnv), walked.raw().slot_addr(fnv), "{k}");
-            assert_eq!(handed.slot_addr(fnv), handed.raw().slot_addr(fnv), "{k}");
+            assert_eq!(walked.slot_addr(w), walked.raw().slot_addr(w), "{k}");
+            assert_eq!(handed.slot_addr(w), handed.raw().slot_addr(w), "{k}");
+        }
+        // And it is the slot the lookup's probe starts at: from it the
+        // probe passes the key's tag before a vacant slot, for every key
+        // the segment holds, where a slot taken from other bits of the
+        // word starts a walk that meets a vacant slot first at most keys.
+        for i in 0..5000u32 {
+            let key = format!("key-{i:08}");
+            let w = walked.key_hash.hash(key.as_bytes());
+            let tag = ((w >> 56) | 1) & 0xff;
+            let [base, mask] = walked.slot_ask;
+            let mut s = walked.slot_addr(w).expect("a slot table") - base;
+            loop {
+                // SAFETY: inside the slot table the open took, which the
+                // mapping the segment holds keeps.
+                let packed = unsafe { std::ptr::read_unaligned((base + s) as *const u64) };
+                assert_ne!(
+                    packed, 0,
+                    "{key}: the probe from the hint met a vacant slot first"
+                );
+                if packed >> 56 == tag {
+                    break;
+                }
+                s = (s + crate::flatindex::SLOT_BYTES) & (mask * crate::flatindex::SLOT_BYTES);
+            }
         }
         assert_eq!((walked.tombs, walked.bare), (handed.tombs, handed.bare));
         assert!(walked.bare, "the walk found the records with no value");
@@ -71935,6 +71968,45 @@ mod put_index {
                 slots >= 8 * INDEX_FIRST_SLOTS,
                 "put {by_put}: grew three times"
             );
+        }
+    }
+
+    /// A hint ahead of a probe asks for the probe's own slot: from the slot
+    /// `hint_slot` names, the walk a probe takes reaches each key's entry
+    /// before a vacant slot, where a slot taken from other bits of the hash
+    /// starts a walk that meets a vacant slot first at most keys.
+    #[test]
+    fn the_hint_is_for_the_probes_slot() {
+        let rd = Readers::new(false);
+        let m = table();
+        let keys: Vec<Vec<u8>> = (0..5_000u64)
+            .map(|i| format!("{i:016}").into_bytes())
+            .collect();
+        for k in &keys {
+            m.put(
+                unsafe { super::Writing::for_test() },
+                mem_hash(k),
+                k,
+                b"v",
+                &rd,
+                false,
+            );
+        }
+        for (id, k) in keys.iter().enumerate() {
+            let (idx, mut i) = m
+                .hint_slot(mem_hash(k))
+                .expect("a hashed table has an index");
+            loop {
+                let s = idx.slots[i].load(AtomicOrdering::Relaxed);
+                assert_ne!(
+                    s, 0,
+                    "key {id}: the probe from the hint met a vacant slot first"
+                );
+                if s & 0xffff_ffff == id as u64 + 1 {
+                    break;
+                }
+                i = (i + 1) & idx.mask;
+            }
         }
     }
 

@@ -225,7 +225,7 @@ fn fill_hash(
         // which is what marks a slot empty.
         let tag = ((h >> 56) | 1) & 0xff;
         let packed = (tag << 56) | off as u64;
-        let mut s = (h as usize) & mask;
+        let mut s = first_slot(h, mask);
         loop {
             let a = s * SLOT;
             if t[a..a + 8] == [0u8; 8] {
@@ -265,11 +265,20 @@ fn fill_hash(
 /// a key.
 const FILL_AHEAD: usize = 16;
 
+/// The slot a key of hash `h` lands in, or a probe for it starts at, in a
+/// table of `mask + 1` slots: the hash's low bits. The one definition, so
+/// that a hint asked ahead of a probe (`prefetch_slot`, `FlatIndex::slot_pos`,
+/// the engine's `Seg::slot_addr`) is for the probe's own slot.
+#[inline(always)]
+pub(crate) fn first_slot(h: u64, mask: usize) -> usize {
+    (h as usize) & mask
+}
+
 /// A hint to fetch the line of hash `h`'s home slot in `t`; nothing is
 /// read, and on any architecture but x86-64 nothing is done.
 #[inline(always)]
 fn prefetch_slot(t: &[u8], mask: usize, h: u64) {
-    let a = ((h as usize) & mask) * SLOT;
+    let a = (first_slot(h, mask)) * SLOT;
     debug_assert!(a + SLOT <= t.len());
     #[cfg(target_arch = "x86_64")]
     {
@@ -2092,7 +2101,7 @@ pub fn encode_inline(
                         let h = seed.hash(k);
                         let tag = ((h >> 56) | 1) & 0xff;
                         let packed = (tag << 56) | rec_offs[i] as u64;
-                        let mut s = (h as usize) & mask;
+                        let mut s = first_slot(h, mask);
                         loop {
                             debug_assert!(s < slots.1);
                             // SAFETY: `s` is masked to the table size.
@@ -2641,7 +2650,7 @@ impl FlatIndex {
     /// an index whose hash region is not inside the section.
     #[inline]
     pub fn slot_pos(&self, sec_len: usize, h: u64) -> Option<usize> {
-        let at = self.hash.0 + ((h as usize) & self.mask) * SLOT;
+        let at = self.hash.0 + (first_slot(h, self.mask)) * SLOT;
         (self.hash.1 <= sec_len && at + SLOT <= self.hash.1).then_some(at)
     }
 
@@ -2691,7 +2700,7 @@ impl FlatIndex {
         let hash = sec.part(self.hash.0, self.hash.1)?;
         let recs = sec.part(self.recs.0, self.recs.1)?;
         let tag = ((h >> 56) | 1) & 0xff;
-        let mut s = (h as usize) & self.mask;
+        let mut s = first_slot(h, self.mask);
         for _ in 0..self.hash_cap {
             let packed = hash.u64_at(s * SLOT)?;
             if packed == 0 {
@@ -2742,7 +2751,7 @@ impl FlatIndex {
         let hash = sec.get(self.hash.0..self.hash.1)?;
         let recs = sec.get(self.recs.0..self.recs.1)?;
         let tag = ((h >> 56) | 1) & 0xff;
-        let mut s = (h as usize) & self.mask;
+        let mut s = first_slot(h, self.mask);
         for _ in 0..self.hash_cap {
             let packed = rd_u64(hash, s * SLOT)?;
             if packed == 0 {
@@ -2798,7 +2807,7 @@ impl FlatIndex {
     ) -> Option<(Exts<'a>, &'a [u8])> {
         let hash = sec.part(self.hash.0, self.hash.1)?;
         let tag = ((h >> 56) | 1) & 0xff;
-        let mut s = (h as usize) & self.mask;
+        let mut s = first_slot(h, self.mask);
         // Bounded by the table size: a full table would otherwise spin here,
         // and the table is only ever half full, but the bound comes out of a
         // file so it is enforced rather than trusted.
@@ -3017,7 +3026,7 @@ impl FlatIndex {
         let hash = sec.get(self.hash.0..self.hash.1)?;
         let h = self.key_hash.hash(key);
         let tag = ((h >> 56) | 1) & 0xff;
-        let mut s = (h as usize) & self.mask;
+        let mut s = first_slot(h, self.mask);
         for _ in 0..self.hash_cap {
             let at = s * SLOT;
             let packed = rd_u64(hash, at)?;
@@ -3084,7 +3093,7 @@ impl FlatIndex {
         let hash = sec.get(self.hash.0..self.hash.1)?;
         let h = self.key_hash.hash(key);
         let tag = ((h >> 56) | 1) & 0xff;
-        let mut s = (h as usize) & self.mask;
+        let mut s = first_slot(h, self.mask);
         for _ in 0..self.hash_cap {
             let at = s * SLOT;
             let packed = rd_u64(hash, at)?;
