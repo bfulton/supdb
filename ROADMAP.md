@@ -1400,7 +1400,7 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   bytes on disk and 5.0 anonymous bytes a byte stored, LMDB 1.5 and none,
   RocksDB 1.0 and 0.2 (`bench run --scale quick --top 100000 --bottom
   100000 --reps 1 --passes load,lag --arms supdb,lmdb,rocksdb-tuned --out
-  DIR`, at the commit that removed "A snapshot's hold, counted"). A
+  DIR`, at `351386c`). A
   reader's pin holds every state retired after it, whatever the reader
   goes on to read. Done when the cell is no worse than the comparators' at
   every rung, or `bench/DESIGN.md` states what is kept as the price of
