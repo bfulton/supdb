@@ -1655,9 +1655,14 @@ fn drop_batch(
                         ok[i] = true;
                         // A write made behind the commit took the failure
                         // (a held log's spill): the batch is committed,
-                        // and the next commit answers it, here one with
-                        // nothing staged.
+                        // and the next commit answers it once and commits
+                        // nothing of its own, here the same batch staged
+                        // again, which the model does not take a second
+                        // time.
                         if !armed {
+                            for op in staged.iter() {
+                                stage(d, op);
+                            }
                             match d.commit() {
                                 Err(e) if e.to_string().contains("injected") => {}
                                 other => {
