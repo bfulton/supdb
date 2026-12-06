@@ -91,26 +91,39 @@
 //!
 //! # Keys and nonces
 //!
-//! The caller's cipher is used for one thing, wrapping the store's key in
-//! the marker: once when the store is made and once at each open. That is
-//! what lets it be slow, or somewhere else. Everything after is under
+//! The caller's cipher (`crypt::KeyWrap`) is used for one thing, wrapping
+//! the store's key in the marker: where the store is made, where it is
+//! handed to another of the caller's keys, and once where a store of
+//! v0.1.0's is first opened; and unwrapping it at each open. That is what
+//! lets it be slow, or somewhere else, and fail. Everything after is under
 //! ciphers the caller's constructor makes from 32-byte keys the store
-//! draws: the store's key wraps a key a file, and each file's bytes are
-//! under its own. A nonce is never drawn at random from the whole of its
-//! twelve bytes against a key that sees many of them: under a file's key it
-//! is the envelope's chunk index or the log's record count behind eight
-//! random bytes, and under the store's key a count behind eight random
-//! bytes drawn at each open.
+//! draws: the store's key, and a key a file.
 //!
-//! The store's key does not change for the store's life (`rewrap` changes
-//! the caller's key, not this one), so the eight bytes it draws at each
-//! open meet the birthday bound over every open the store will have: a
-//! chance of two to the minus thirty-two that two opens share them at some
-//! ninety thousand opens, and so on up. A child of a `fork` draws its own
-//! before it seals anything. A copy of the process it cannot see -- a
-//! virtual machine's snapshot resumed twice, a process restored from a
-//! checkpoint -- goes on from the same count as the original, and the two
-//! seal under the same nonces: a store is not to be run from such a copy.
+//! No key the store seals many things under sees a nonce it has to count
+//! across opens. A wrap of a file's key, and a manifest's slot, draws a
+//! salt of sixteen bytes and is sealed under a key derived from the
+//! store's and the salt (HKDF-SHA-256), made for that seal alone, with a
+//! nonce drawn for it too: nothing under the store's key is counted, and
+//! two seals share a key only where two salts collide. Under a file's key
+//! a nonce is the envelope's chunk index behind eight bytes drawn from the
+//! envelope's id, drawn where the envelope is written, so a file sealed
+//! twice -- a form file written again -- is under nonces of its own; and
+//! the log's record count behind eight random bytes drawn at each begin
+//! and resume of the file (`Nonces`), the one count kept, since a draw
+//! from the operating system at every commit would show in it.
+//!
+//! A child of a `fork` draws its own prefix before it seals anything. A
+//! copy of the process it cannot see -- a virtual machine's snapshot
+//! resumed twice, a process restored from a checkpoint -- draws again
+//! where the platform says so: the hypervisor's clock page
+//! (`/dev/vmclock0`, Linux 6.13 on) moves its disruption marker before a
+//! restored copy runs, and the next record of the log draws a prefix from
+//! the kernel's generator, which the kernel reseeds at the same event
+//! (vmgenid). Where the platform has no clock page, two copies resumed
+//! from one snapshot go on from one count under the key of the log file
+//! that was live, and seal under each other's nonces there and under no
+//! other key; where it does not reseed its generator either, the salts,
+//! ids and keys the two copies draw next can repeat as well.
 //!
 //! # What an attacker who can write the directory can and cannot do
 //!
@@ -495,25 +508,114 @@ fn refused(msg: &str) -> Error {
     Error::new(ErrorKind::InvalidData, msg)
 }
 
-/// Nonces under one key: eight random bytes and a count behind them, the
-/// eight drawn again when the count is spent, and in a child of a `fork`.
+/// Nonces under a log file's key, the one key the store seals under at a
+/// rate a draw from the operating system for each would show in a commit:
+/// eight random bytes and a count behind them, the eight drawn again when
+/// the count is spent, in a child of a `fork`, and where the platform says
+/// the machine was copied or moved (`generation`).
 ///
-/// The prefix is drawn where the key is first used by this open (the
-/// store's key at each open, a log file's key at each begin and resume),
-/// so two draws under one key collide by the birthday bound over the
-/// draws: one in two to the thirty-two at some ninety thousand opens of
-/// one store, whose key does not change for its life. A process copied
-/// whole copies the prefix and the count with it. A `fork` is seen, by a
-/// count each child raises (`forks`), and the child draws a prefix of its
-/// own before its first nonce. A copy the process cannot see -- a virtual
-/// machine's snapshot resumed twice, a process restored from a checkpoint
-/// -- is not: both copies go on from the same count, and a nonce each
-/// seals under is the other's. A store is not to be run from such a copy.
+/// The prefix is drawn where the file's key is first used by this open, at
+/// each begin and resume, and a file's key serves the opens of one file:
+/// two draws under one key collide by the birthday bound over a file's
+/// opens. A process copied whole copies the prefix and the count with it.
+/// A `fork` is seen, by a count each child raises (`forks`), and the child
+/// draws a prefix of its own before its first nonce. A copy the process
+/// cannot see -- a virtual machine's snapshot resumed twice -- is seen
+/// where the platform maps a counter the hypervisor moves before the copy
+/// runs (`/dev/vmclock0`'s disruption marker), at the next nonce, which
+/// draws a prefix of its own from the kernel's generator, reseeded at the
+/// same event. Where the platform has none, both copies go on from the
+/// same count, and a nonce each seals under the live log file's key is the
+/// other's: under that key alone, since every other key the store seals
+/// under is drawn where it is used, or derived from a salt drawn there.
 struct Nonces {
     prefix: [u8; 8],
     next: u32,
     /// The forks this process's line had seen when the prefix was drawn.
     forks: u64,
+    /// The platform's generation when the prefix was drawn.
+    generation: u64,
+}
+
+/// The platform's word that the machine was copied or moved: the
+/// disruption marker of the hypervisor's clock page (`vmclock`, Linux 6.13
+/// on), which the hypervisor moves before a restored snapshot or a
+/// migrated machine runs again, read by one load from a mapping made once
+/// a process. Zero where the platform has no such page. Under a cipher
+/// only: nothing else asks.
+fn generation() -> u64 {
+    static PAGE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let at = *PAGE.get_or_init(|| vmclock_page(Path::new("/dev/vmclock0")));
+    at.map_or(0, vmclock_marker).wrapping_add(generation_seam())
+}
+
+/// The disruption marker of the clock page mapped at `p` (`vmclock_page`).
+fn vmclock_marker(p: usize) -> u64 {
+    // SAFETY: a page mapped read-only for the process's life and never
+    // unmapped here; the marker is an aligned word of it, which the
+    // hypervisor writes whole.
+    u64::from_le(unsafe {
+        (*((p + VMCLOCK_DISRUPTION) as *const AtomicU64)).load(Ordering::Acquire)
+    })
+}
+
+/// What a test moves in the platform's place: the copies of a process a
+/// test makes see the generation move as a resumed snapshot's do.
+#[cfg(test)]
+static GENERATION_SEAM: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+fn generation_seam() -> u64 {
+    GENERATION_SEAM.load(Ordering::Relaxed)
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn generation_seam() -> u64 {
+    0
+}
+
+/// `struct vmclock_abi` (include/uapi/linux/vmclock-abi.h): its magic, and
+/// where its disruption marker lies.
+const VMCLOCK_MAGIC: u32 = 0x4b4c_4356;
+const VMCLOCK_DISRUPTION: usize = 16;
+
+/// The hypervisor's clock page at `path` mapped read-only, where the
+/// platform has one that says it is one.
+fn vmclock_page(path: &Path) -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let f = OsFile::open(path).ok()?;
+        // SAFETY: a new read-only shared mapping of the device's page,
+        // kept for the process's life.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                f.as_raw_fd(),
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return None;
+        }
+        // SAFETY: the first word of the page just mapped.
+        let magic = unsafe { std::ptr::read_volatile(p as *const u32) };
+        if u32::from_le(magic) != VMCLOCK_MAGIC {
+            // SAFETY: the mapping just made, read by nobody else.
+            unsafe { libc::munmap(p, 4096) };
+            return None;
+        }
+        Some(p as usize)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// How many times a process of this line has been the child of a `fork`,
@@ -548,21 +650,25 @@ fn forks() -> Result<u64> {
 impl Nonces {
     fn new() -> Result<Nonces> {
         let forks = forks()?;
+        let generation = generation();
         let mut prefix = [0u8; 8];
         random(&mut prefix)?;
         Ok(Nonces {
             prefix,
             next: 0,
             forks,
+            generation,
         })
     }
 
     fn take(&mut self) -> Result<[u8; NONCE]> {
         let forks = FORKS.load(Ordering::Relaxed);
-        if forks != self.forks {
+        let generation = generation();
+        if forks != self.forks || generation != self.generation {
             random(&mut self.prefix)?;
             self.next = 0;
             self.forks = forks;
+            self.generation = generation;
         }
         let mut n = [0u8; NONCE];
         n[..8].copy_from_slice(&self.prefix);
@@ -7421,5 +7527,111 @@ pub(crate) mod tests {
             "the child drew no prefix of its own"
         );
         assert_eq!(theirs[8..], 0u32.to_le_bytes());
+    }
+
+    /// A process copied twice past its own sight -- a virtual machine's
+    /// snapshot resumed twice -- goes on in each copy from one count under
+    /// the live log file's key. A copy of the process made by the system
+    /// call itself, which runs no `fork` handler, as a snapshot runs none,
+    /// stands for each: the premise, two copies whose platform says
+    /// nothing seal a record under one nonce; and where the platform's
+    /// generation moves, as the hypervisor's clock page moves it before a
+    /// restored copy runs (the seam stands in for the page), each copy
+    /// seals under a prefix of its own, drawn from the kernel's generator.
+    #[cfg(not(supdb_emulated))]
+    #[test]
+    fn a_state_resumed_twice_seals_under_nonces_of_its_own() {
+        let real = dir("resume");
+        let held = Vault::create(&real, &cipher(1)).unwrap();
+        let (mut log, _) = held.vault().log_begin(3, 5, 4, [0; TAG]).unwrap();
+        let mut out = Vec::with_capacity(1 << 12);
+        log.seal_into(0, b"before the snapshot", &mut out).unwrap();
+        // One copy of the process: in it the generation moved or not, one
+        // record sealed, and its nonce sent back. Nothing in the copy
+        // allocates or takes a lock: the copy has this thread alone.
+        let mut copy = |moved: bool| -> [u8; NONCE] {
+            let mut fds = [0i32; 2];
+            // SAFETY: a pipe into an array of two descriptors.
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            // SAFETY: the system call's own copy of the process, with the
+            // child's signal and nothing else asked; the child below uses
+            // what it holds and leaves by `_exit`.
+            let pid = unsafe {
+                libc::syscall(libc::SYS_clone, libc::SIGCHLD as libc::c_long, 0, 0, 0, 0)
+            };
+            assert!(pid >= 0, "clone: {}", Error::last_os_error());
+            if pid == 0 {
+                if moved {
+                    GENERATION_SEAM.fetch_add(1, Ordering::Relaxed);
+                }
+                let ok = log.seal_into(64, b"after the resume", &mut out).is_ok();
+                // SAFETY: a write of the nonce's bytes to the pipe, and the
+                // copy's end.
+                unsafe {
+                    if ok {
+                        libc::write(fds[1], out[4..4 + NONCE].as_ptr().cast(), NONCE);
+                    }
+                    libc::_exit(0);
+                }
+            }
+            let mut nonce = [0u8; NONCE];
+            // SAFETY: the parent's ends of the pipe and the child it made.
+            unsafe {
+                libc::close(fds[1]);
+                assert_eq!(
+                    libc::read(fds[0], nonce.as_mut_ptr().cast(), NONCE),
+                    NONCE as isize,
+                    "the copy sealed nothing"
+                );
+                libc::close(fds[0]);
+                let mut st = 0;
+                libc::waitpid(pid as libc::pid_t, &mut st, 0);
+            }
+            nonce
+        };
+        let (a, b) = (copy(false), copy(false));
+        assert_eq!(
+            a, b,
+            "the premise: two copies the platform says nothing of seal under one nonce"
+        );
+        let (c, d) = (copy(true), copy(true));
+        assert_ne!(c, d, "two resumed copies sealed under one nonce");
+        assert_ne!(c[..8], a[..8], "a resumed copy kept the prefix");
+        drop(held);
+        let _ = std::fs::remove_dir_all(&real);
+    }
+
+    /// The hypervisor's clock page read as the kernel's driver lays it
+    /// out: a page that says it is one, by its magic, mapped, and its
+    /// disruption marker read where it moves; a page that does not, and
+    /// a path with none, are no generation. A file laid out as the page
+    /// stands in for the device, which this machine's kernel has no
+    /// driver for.
+    #[test]
+    fn the_clock_page_is_read_where_it_says_it_is_one() {
+        let d = dir("vmclock");
+        let page = d.join("vmclock0");
+        let mut bytes = vec![0u8; 4096];
+        bytes[..4].copy_from_slice(&VMCLOCK_MAGIC.to_le_bytes());
+        bytes[VMCLOCK_DISRUPTION..VMCLOCK_DISRUPTION + 8].copy_from_slice(&5u64.to_le_bytes());
+        std::fs::write(&page, &bytes).unwrap();
+        let p = vmclock_page(&page).expect("a page that says it is one");
+        assert_eq!(vmclock_marker(p), 5);
+        bytes[VMCLOCK_DISRUPTION..VMCLOCK_DISRUPTION + 8].copy_from_slice(&6u64.to_le_bytes());
+        {
+            use std::os::unix::fs::FileExt;
+            OsFile::options()
+                .write(true)
+                .open(&page)
+                .unwrap()
+                .write_all_at(&bytes[VMCLOCK_DISRUPTION..VMCLOCK_DISRUPTION + 8], 16)
+                .unwrap();
+        }
+        assert_eq!(vmclock_marker(p), 6, "the marker read where it moves");
+        bytes[0] ^= 1;
+        std::fs::write(d.join("other"), &bytes).unwrap();
+        assert!(vmclock_page(&d.join("other")).is_none(), "another magic");
+        assert!(vmclock_page(&d.join("none")).is_none(), "no page");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
