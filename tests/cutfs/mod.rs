@@ -94,6 +94,18 @@ pub enum Mode {
 /// name and path, and the count of such calls before it in the session.
 pub type Skip = Box<dyn FnMut(&str, &Path) -> bool + Send>;
 
+/// A call the layer is to fail as a device would, by its name and path:
+/// the errno it answers, and the call not made. A sync failed so leaves
+/// its file's synced bytes as they were for the rest of the session, as
+/// Linux marks the pages it could not write clean and drops them.
+///
+/// As Linux does: the pages dirty when the sync failed are lost for good,
+/// and a page written again after it reaches the device at a later sync;
+/// and the error is reported once more to each other description open on
+/// the file when it was recorded, at its next sync, and to no description
+/// opened after.
+pub type Fault = Box<dyn FnMut(&str, &Path) -> Option<i32> + Send>;
+
 struct Sess {
     roots: Vec<PathBuf>,
     dirs: HashMap<PathBuf, DirLog>,
@@ -105,6 +117,18 @@ struct Sess {
     trail: Vec<String>,
     skip: Option<Skip>,
     skipped: u64,
+    fault: Option<Fault>,
+    faults: u64,
+    /// Each file a failed sync lost pages of: its synced bytes and its
+    /// bytes when the sync failed, the pages that differ between them lost
+    /// unless written again since.
+    lossy: HashMap<Id, (u64, Vec<u8>, Vec<u8>)>,
+    /// The bytes each sync in flight read as it began, by file, with its
+    /// ticket: a sync that began before a failure covers what it read.
+    inflight: HashMap<Id, Vec<(u64, Vec<u8>)>>,
+    /// The descriptors open on a file when a sync of it failed through
+    /// another, each owed the error at its next sync.
+    owed: Vec<(c_int, Id, i32)>,
     syncs: u64,
     /// The sync that began last, by ticket, of each file and directory
     /// recorded.
@@ -247,11 +271,11 @@ fn find(p: &Path) -> Option<usize> {
 
 /// A step of session `sid`: counted, trailed, and the cut taken first
 /// where it falls here.
-fn step(sid: usize, what: &str, p: &Path) {
-    let cut = {
+fn step(sid: usize, what: &str, p: &Path) -> Option<i32> {
+    let (cut, fault) = {
         let mut st = state();
         let Some(s) = st.sessions.get_mut(sid).and_then(|s| s.as_mut()) else {
-            return;
+            return None;
         };
         s.steps += 1;
         if s.trail.len() >= TRAIL {
@@ -261,16 +285,61 @@ fn step(sid: usize, what: &str, p: &Path) {
         let tid = unsafe { libc::syscall(libc::SYS_gettid) };
         s.trail
             .push(format!("s{} t{tid} {what} {}", s.steps, p.display()));
-        if s.cut_at == Some(s.steps) && s.cut.is_none() {
+        let fault = match s.fault.as_mut() {
+            Some(f) => f(what, p),
+            None => None,
+        };
+        if let Some(e) = fault {
+            s.faults += 1;
+            s.trail
+                .push(format!("   (the layer fails this {what} with errno {e})"));
+        }
+        let cut = if s.cut_at == Some(s.steps) && s.cut.is_none() {
             s.cut_at = None;
             Some((s.steps, format!("{what} {}", p.display())))
         } else {
             None
-        }
+        };
+        (cut, fault)
     };
     if let Some((n, what)) = cut {
         take(sid, n, what);
     }
+    fault
+}
+
+/// What a sync covers of a file a failed sync lost pages of: each page
+/// written again since the failure (it differs from the bytes then) as it
+/// stands, and each page dirty at the failure and not written since as it
+/// was synced before.
+fn past_loss(synced: &[u8], at: &[u8], now: Vec<u8>) -> Vec<u8> {
+    const PAGE: usize = 4096;
+    let page = |b: &[u8], i: usize| -> Vec<u8> {
+        let mut p = vec![0u8; PAGE];
+        if i < b.len() {
+            let n = (b.len() - i).min(PAGE);
+            p[..n].copy_from_slice(&b[i..i + n]);
+        }
+        p
+    };
+    let mut out = now.clone();
+    let mut i = 0;
+    while i < now.len() {
+        let (c, l, d) = (page(&now, i), page(at, i), page(synced, i));
+        if c == l && l != d {
+            let n = (now.len() - i).min(PAGE);
+            out[i..i + n].copy_from_slice(&d[..n]);
+        }
+        i += PAGE;
+    }
+    out
+}
+
+/// `-1` with `errno` set to `e`, as a failed call answers.
+fn failed(e: i32) -> c_long {
+    // SAFETY: this thread's own errno.
+    unsafe { *libc::__errno_location() = e };
+    -1
 }
 
 fn take(sid: usize, n: u64, what: String) {
@@ -338,21 +407,19 @@ fn walk(d: &Path, now: &mut BTreeMap<PathBuf, Listing>, paths: &mut HashMap<Id, 
 
 /// A call on a descriptor that changes a file's bytes: a step where the
 /// file is in a watched tree, and its call made under the gate.
-fn on_fd<R>(fd: c_int, what: &str, real: impl FnOnce() -> R) -> R {
+fn on_fd(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_long {
     if ACTIVE.load(Ordering::Acquire) == 0 {
         return real();
     }
-    let mut real = Some(real);
     let watched = enter(|| {
         let p = fd_path(fd)?;
         let sid = find(&p)?;
-        step(sid, what, &p);
-        Some(())
+        Some(step(sid, what, &p))
     })
     .flatten();
-    let real = real.take().expect("once");
     match watched {
-        Some(()) => {
+        Some(Some(e)) => failed(e),
+        Some(None) => {
             let _g = GATE.read().unwrap_or_else(|e| e.into_inner());
             real()
         }
@@ -369,13 +436,62 @@ fn on_sync(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_long {
     let at = enter(|| {
         let p = fd_path(fd)?;
         let sid = find(&p)?;
-        step(sid, what, &p);
-        Some((sid, p))
+        let fault = step(sid, what, &p);
+        Some((sid, p, fault))
     })
     .flatten();
-    let Some((sid, p)) = at else {
+    let Some((sid, p, fault)) = at else {
         return real();
     };
+    if let Some(e) = fault {
+        // The pages dirty now are lost, and every other description open on
+        // the file is owed the error.
+        enter(|| {
+            let Some(id) = id_of_fd(fd) else { return };
+            let now = std::fs::read(format!("/proc/self/fd/{fd}")).unwrap_or_default();
+            let others: Vec<c_int> = std::fs::read_dir("/proc/self/fd")
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| e.file_name().to_str()?.parse::<c_int>().ok())
+                .filter(|&o| o != fd && id_of_fd(o) == Some(id))
+                .collect();
+            let mut st = state();
+            if let Some(s) = st.sessions.get_mut(sid).and_then(|s| s.as_mut()) {
+                // The newest bytes a sync covers or, still in flight, read.
+                let synced = s
+                    .inflight
+                    .get(&id)
+                    .and_then(|v| v.iter().max_by_key(|(t, _)| *t))
+                    .map(|(_, b)| b.clone())
+                    .or_else(|| s.images.get(&id).cloned())
+                    .unwrap_or_default();
+                s.tick += 1;
+                let t = s.tick;
+                s.lossy.entry(id).or_insert((t, synced, now));
+                for o in others {
+                    s.owed.push((o, id, e));
+                }
+            }
+        });
+        return failed(e);
+    }
+    // An error owed this description since another's sync failed.
+    let owed = enter(|| {
+        let id = id_of_fd(fd)?;
+        let mut st = state();
+        let s = st.sessions.get_mut(sid).and_then(|s| s.as_mut())?;
+        let i = s.owed.iter().position(|&(o, x, _)| o == fd && x == id)?;
+        let (_, _, e) = s.owed.remove(i);
+        s.trail.push(format!(
+            "   (this {what} is owed errno {e} by a failed sync of the file)"
+        ));
+        Some(e)
+    })
+    .flatten();
+    if let Some(e) = owed {
+        return failed(e);
+    }
     let _g = GATE.read().unwrap_or_else(|e| e.into_inner());
     // What the sync covers is what stood as it began, read under the
     // session's lock with a ticket, so that of two syncs of one file the
@@ -397,12 +513,30 @@ fn on_sync(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_long {
         } else {
             let id = id_of_fd(fd);
             let bytes = std::fs::read(format!("/proc/self/fd/{fd}")).ok();
+            if let (Some(id), Some(b), Some(s)) = (
+                id,
+                bytes.as_ref(),
+                st.sessions.get_mut(sid).and_then(|s| s.as_mut()),
+            ) {
+                s.inflight.entry(id).or_default().push((ticket, b.clone()));
+            }
             (false, id.zip(bytes), None)
         };
         drop(st);
         (ticket, seen)
     });
     let r = real();
+    if let Some((ticket, (_, Some((id, _)), _))) = &seen {
+        let (ticket, id) = (*ticket, *id);
+        enter(|| {
+            let mut st = state();
+            if let Some(s) = st.sessions.get_mut(sid).and_then(|s| s.as_mut()) {
+                if let Some(v) = s.inflight.get_mut(&id) {
+                    v.retain(|(t, _)| *t != ticket);
+                }
+            }
+        });
+    }
     if r != 0 {
         return r;
     }
@@ -462,6 +596,13 @@ fn on_sync(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_long {
             } else if let Some((id, bytes)) = file {
                 if s.ticks.get(&Key::File(id)).is_none_or(|&t| t < ticket) {
                     s.ticks.insert(Key::File(id), ticket);
+                    // A sync that began after a failure covers what the
+                    // failure did not lose; one that began before it, what
+                    // it read.
+                    let bytes = match s.lossy.get(&id) {
+                        Some((t, synced, at)) if ticket > *t => past_loss(synced, at, bytes),
+                        _ => bytes,
+                    };
                     s.images.insert(id, bytes);
                 }
             }
@@ -714,6 +855,11 @@ pub fn watch(roots: &[&Path]) -> Session {
             trail: Vec::new(),
             skip: None,
             skipped: 0,
+            fault: None,
+            faults: 0,
+            lossy: HashMap::new(),
+            inflight: HashMap::new(),
+            owed: Vec::new(),
             syncs: 0,
             tick: 0,
             ticks: HashMap::new(),
@@ -830,6 +976,16 @@ impl Session {
         self.with(|s| s.skip = Some(f));
     }
 
+    /// A rule naming calls to fail as a device would.
+    pub fn fault(&self, f: Fault) {
+        self.with(|s| s.fault = Some(f));
+    }
+
+    /// The calls the rule failed.
+    pub fn faults(&self) -> u64 {
+        self.with(|s| s.faults)
+    }
+
     /// The syncs the rule took as not made.
     pub fn skipped(&self) -> u64 {
         self.with(|s| s.skipped)
@@ -855,6 +1011,10 @@ impl Session {
                 lay(&cut, &r, &mut rng, &mut done);
             }
             baseline(s);
+            s.lossy.clear();
+            s.inflight.clear();
+            s.owed.clear();
+            s.fault = None;
             s.steps = 0;
             s.cut_at = None;
             s.trail.clear();

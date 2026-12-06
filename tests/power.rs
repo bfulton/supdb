@@ -561,3 +561,418 @@ fn a_creation_cut_before_its_slot_is_no_store_and_is_made_again() {
     assert!(names(&d).iter().any(|n| n == "notes.txt"));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+// -- the items on devices --------------------------------------------------
+
+/// What a failure is kept as (`SyncPolicy`): a failed sync of the log or of
+/// a run is answered by every commit, sync and flush after it; a seal's by
+/// every flush, while the commits go on into the log as their policy makes
+/// them durable.
+#[derive(Clone, Copy, PartialEq)]
+enum Kept {
+    Everything,
+    Flushes,
+}
+
+/// A history under `opts` whose calls `fault` fails as a device would:
+/// the commits a returned call promised, the commits that may stand (each
+/// that returned, and the first that failed), and each answer after the
+/// first failure that the failure's `Kept` says is an error and was not.
+fn faulted_history(
+    d: &Path,
+    opts: &Options,
+    s: &cutfs::Session,
+    n: usize,
+    kept: Kept,
+    fault: cutfs::Fault,
+) -> (usize, usize, Vec<String>) {
+    let mut db = Db::create(d, opts.clone()).unwrap();
+    s.fault(fault);
+    let always = matches!(opts.sync, SyncPolicy::Always);
+    let (mut acked, mut done) = (0, 0);
+    let mut wrong: Vec<String> = Vec::new();
+    let mut failed = false;
+    let mut stopped = false;
+    for c in 0..n {
+        for j in 0..3 {
+            let i = c * 3 + j;
+            db.append(&key(i), &val(i));
+        }
+        match db.commit() {
+            Ok(()) if failed && kept == Kept::Everything => {
+                wrong.push(format!("commit {c} answered Ok after the failure"));
+            }
+            Ok(()) if !stopped => {
+                done = c + 1;
+                if always {
+                    acked = done;
+                }
+            }
+            Ok(()) => {}
+            Err(_) => {
+                if !stopped {
+                    done = c + 1;
+                }
+                failed = true;
+                stopped = true;
+            }
+        }
+        let call = match c % 7 {
+            3 => Some(("seal", db.seal(), false)),
+            5 => Some(("flush", db.flush(), true)),
+            6 => Some(("sync", db.sync(), true)),
+            _ => None,
+        };
+        if let Some((what, r, promises)) = call {
+            match r {
+                Ok(()) if failed && (kept == Kept::Everything || what == "flush") => {
+                    wrong.push(format!(
+                        "{what} after commit {c} answered Ok after the failure"
+                    ));
+                }
+                Ok(()) => {
+                    if promises && !stopped {
+                        acked = done;
+                    }
+                }
+                Err(_) => failed = true,
+            }
+        }
+    }
+    if failed {
+        if db.flush().is_ok() {
+            wrong.push("the last flush answered Ok after the failure".into());
+        }
+        if kept == Kept::Everything && db.sync().is_ok() {
+            wrong.push("the last sync answered Ok after the failure".into());
+        }
+    }
+    s.cut_now();
+    drop(db);
+    (acked, done, wrong)
+}
+
+/// Each call the rule names failed in turn, the k-th for each k up to the
+/// count a history makes, and for each: every later call its `Kept` names
+/// answers the failure, and the store reopens, dropped and torn, to a
+/// prefix of what was committed that holds everything a call promised.
+fn every_failed(name: &str, opts: Options, n: usize, kept: Kept, hits: fn(&str, &Path) -> bool) {
+    let d = dir(name);
+    let s = cutfs::watch(&[&d]);
+    // The count of the calls the rule names.
+    let seen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let count = seen.clone();
+    s.fault(Box::new(move |w, p| {
+        if hits(w, p) {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        None
+    }));
+    history(&d, &opts, &s, n);
+    let total = seen.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(total > 0, "{name}: the history made none of the calls");
+    s.restore(Mode::Drop);
+    let mut fails = Vec::new();
+    let mut answered = 0;
+    for k in 1..=total {
+        for mode in [Mode::Drop, Mode::Tear(k * 977)] {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let _ = std::fs::remove_file(e.path());
+            }
+            sync_dir(&d);
+            s.restore(Mode::Drop);
+            let mut left = k;
+            let (acked, done, wrong) = faulted_history(
+                &d,
+                &opts,
+                &s,
+                n,
+                kept,
+                Box::new(move |w, p| {
+                    // Inside the layer's hook, which must not unwind.
+                    if left > 0 && hits(w, p) {
+                        left -= 1;
+                        if left == 0 {
+                            return Some(libc::EIO);
+                        }
+                    }
+                    None
+                }),
+            );
+            answered += u64::from(s.faults() > 0);
+            let trail = s.trail();
+            if !wrong.is_empty() {
+                fails.push(format!("{name}, failure {k}: {wrong:?}"));
+            }
+            s.restore(mode);
+            if let Err(e) = holds_a_prefix(&d, &opts, acked, done) {
+                fails.push(format!(
+                    "{name}, failure {k}, {mode:?}: {e}; {acked} commits promised\n  {}",
+                    trail.join("\n  ")
+                ));
+            }
+            if fails.len() >= 3 {
+                break;
+            }
+        }
+    }
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+    assert!(fails.is_empty(), "{}", fails.join("\n\n"));
+    assert!(answered > 0, "{name}: no failure was made");
+}
+
+fn named(p: &Path, prefix: &str) -> bool {
+    p.file_name()
+        .is_some_and(|n| n.to_string_lossy().starts_with(prefix))
+}
+
+/// The log's device errors (ROADMAP, "A log's device errors held on a
+/// device that makes them"): its fdatasync failed at each of its calls.
+#[test]
+fn a_failed_sync_of_the_log_is_kept_and_the_store_reopens_to_what_returned() {
+    let wal = |w: &str, p: &Path| w == "fdatasync" && named(p, "wal-");
+    every_failed("fail-wal-always", base(), 24, Kept::Everything, wal);
+    every_failed("fail-wal-every", every(3), 24, Kept::Everything, wal);
+    every_failed("fail-wal-held", held(), 24, Kept::Everything, wal);
+}
+
+/// The same of a run of ordered ingest's file, by its writer and by its
+/// helper thread.
+#[test]
+fn a_failed_sync_of_a_run_is_kept_and_the_store_reopens_to_what_returned() {
+    let run = |w: &str, p: &Path| w == "fdatasync" && named(p, "direct-");
+    every_failed("fail-run-always", base(), 24, Kept::Everything, run);
+    every_failed("fail-run-every", every(3), 24, Kept::Everything, run);
+}
+
+/// A seal's failed fsync (ROADMAP, "A seal's failed sync held on a
+/// device"): of its segment or of the directory after its landing.
+#[test]
+fn a_failed_sync_of_a_seal_is_kept_and_the_store_reopens_to_what_returned() {
+    every_failed("fail-seal", base(), 24, Kept::Flushes, |w, p| {
+        w == "fsync"
+            && (named(p, "seal-") || named(p, "pcs-") || named(p, "seg-") || named(p, "par-"))
+    });
+}
+
+/// The syncs an open makes, by the layer's count at the libc call: the
+/// trail's lines of the open's steps that sync a file, and those that sync
+/// the directory.
+fn open_syncs(d: &Path, opts: &Options, s: &cutfs::Session) -> (Vec<String>, Vec<String>) {
+    let from = s.trail().len();
+    let db = Db::open(d, opts.clone()).unwrap();
+    let trail: Vec<String> = s.trail().split_off(from);
+    drop(db);
+    // The log's files and the runs': the slots are synced as the open
+    // found them, by design (`SlotChoice`).
+    let file = trail
+        .iter()
+        .filter(|l| l.contains(" fdatasync ") || l.contains(" fsync "))
+        .filter(|l| l.contains("/wal-") || l.contains("/spare-") || l.contains("/direct-"))
+        .cloned()
+        .collect();
+    let dirs = trail
+        .iter()
+        .filter(|l| l.contains(" fsync ") && l.ends_with(&*d.to_string_lossy()))
+        .cloned()
+        .collect();
+    (file, dirs)
+}
+
+/// A reopen with nothing to replay makes no fdatasync of the log's files
+/// or a run's (ROADMAP, "A reopen with nothing replayed held to no
+/// fdatasync at the syscall"), counted at the libc call the engine's every
+/// sync goes through, with no seam the open's path must remember to call:
+/// after a close, and after a crash that a flush had left nothing to
+/// replay.
+#[test]
+fn a_reopen_with_nothing_replayed_makes_no_fdatasync() {
+    for (name, opts) in [
+        ("reopen-always", base()),
+        ("reopen-every", every(8)),
+        ("reopen-held", held()),
+    ] {
+        let d = dir(name);
+        let s = cutfs::watch(&[&d]);
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for c in 0..5 {
+            for j in 0..3 {
+                db.append(&key(c * 3 + j), &val(c * 3 + j));
+            }
+            db.commit().unwrap();
+        }
+        db.close().unwrap();
+        let (files, _) = open_syncs(&d, &opts, &s);
+        assert!(
+            files.is_empty(),
+            "{name}: an open after a close synced {files:?}"
+        );
+        let mut db = Db::open(&d, opts.clone()).unwrap();
+        db.append(b"after", b"close");
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        db.crash();
+        let (files, _) = open_syncs(&d, &opts, &s);
+        assert!(
+            files.is_empty(),
+            "{name}: an open after a flushed crash synced {files:?}"
+        );
+        // The control: an open with a commit to replay does sync.
+        let mut db = Db::open(&d, opts.clone()).unwrap();
+        db.append(b"replayed", b"v");
+        db.commit().unwrap();
+        db.sync().unwrap();
+        db.crash();
+        let (files, _) = open_syncs(&d, &opts, &s);
+        assert!(
+            !files.is_empty(),
+            "{name}: an open that replayed a commit synced nothing"
+        );
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A history past a kill: `n` commits that no sync covers, the store
+/// killed as a process is (its page cache kept, its threads ended), the
+/// reopen, and `n` more commits with a sync every few. What the reopen
+/// replayed is promised once it returns: an open makes durable what stands
+/// before it first. `open_dir` is the flag a control's rule reads, set
+/// while the reopen runs.
+fn killed_history(
+    d: &Path,
+    opts: &Options,
+    s: &cutfs::Session,
+    n: usize,
+    open_dir: &std::sync::atomic::AtomicBool,
+) -> (usize, usize) {
+    let mut db = Db::create(d, opts.clone()).unwrap();
+    let (mut acked, mut done) = (0, 0);
+    for c in 0..n {
+        for j in 0..3 {
+            db.append(&key(c * 3 + j), &val(c * 3 + j));
+        }
+        db.commit().unwrap();
+        done += 1;
+        if c % 4 == 3 {
+            db.seal().unwrap();
+        }
+    }
+    db.crash();
+    open_dir.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut db = Db::open(d, opts.clone()).unwrap();
+    open_dir.store(false, std::sync::atomic::Ordering::SeqCst);
+    if !s.taken() {
+        acked = done;
+    }
+    for c in n..2 * n {
+        for j in 0..3 {
+            db.append(&key(c * 3 + j), &val(c * 3 + j));
+        }
+        db.commit().unwrap();
+        done += 1;
+        if c % 4 == 3 {
+            db.sync().unwrap();
+            if !s.taken() {
+                acked = done;
+            }
+        }
+    }
+    s.cut_now();
+    drop(db);
+    (acked, done)
+}
+
+/// Every step of a history past a kill cut, dropped and torn: every open
+/// reads what was acknowledged, the reopen's replay among it. Under the
+/// skip, the directory's syncs during the reopen are taken as not made: the
+/// failures, for the control.
+fn every_step_past_a_kill(name: &str, opts: Options, n: usize, skip_open_dir: bool) -> Vec<String> {
+    let d = dir(name);
+    let s = cutfs::watch(&[&d]);
+    let open_dir = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if skip_open_dir {
+        let flag = open_dir.clone();
+        s.skip(Box::new(move |w, p| {
+            w == "fsync"
+                && flag.load(std::sync::atomic::Ordering::SeqCst)
+                && std::fs::metadata(p).is_ok_and(|m| m.is_dir())
+        }));
+    }
+    killed_history(&d, &opts, &s, n, &open_dir);
+    let total = s.steps();
+    s.restore(Mode::Drop);
+    let mut fails = Vec::new();
+    for at in 1..=total + 1 {
+        for mode in [Mode::Drop, Mode::Tear(at * 31)] {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let _ = std::fs::remove_file(e.path());
+            }
+            sync_dir(&d);
+            s.restore(Mode::Drop);
+            if skip_open_dir {
+                let flag = open_dir.clone();
+                s.skip(Box::new(move |w, p| {
+                    w == "fsync"
+                        && flag.load(std::sync::atomic::Ordering::SeqCst)
+                        && std::fs::metadata(p).is_ok_and(|m| m.is_dir())
+                }));
+            }
+            s.cut_at(at);
+            let (acked, done) = killed_history(&d, &opts, &s, n, &open_dir);
+            let cut = s.cut_step();
+            s.restore(mode);
+            if let Err(e) = holds_a_prefix(&d, &opts, acked, done) {
+                fails.push(format!(
+                    "{name}: cut before step {at} ({cut:?}), {mode:?}: {e}; {acked} promised"
+                ));
+            }
+            if fails.len() >= 3 {
+                break;
+            }
+        }
+        if fails.len() >= 3 {
+            break;
+        }
+    }
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+    fails
+}
+
+/// Power cuts past a kill (ROADMAP, "A log's power cuts held on a device
+/// that loses pages"): through the reopen, its replay, a sync, a seal and
+/// the log's rotation, under each policy.
+#[test]
+fn every_step_past_a_kill_reopens_to_what_was_acknowledged() {
+    for (name, opts) in [
+        ("kill-every", every(u32::MAX)),
+        ("kill-held", held()),
+        ("kill-one", one(every(u32::MAX))),
+    ] {
+        let fails = every_step_past_a_kill(name, opts, 12, false);
+        assert!(fails.is_empty(), "{}", fails.join("\n"));
+    }
+}
+
+/// An open that adopts a seal's pending segments (`Options::manifest_pending`)
+/// syncs each and the directory before a slot names them durable (ROADMAP,
+/// "The open's directory fsync held on a device"): every step past it
+/// reopens whole, and with the open's directory syncs taken as not made,
+/// the cut finds the names it adopted lost.
+#[test]
+fn the_opens_directory_sync_holds_what_it_adopted() {
+    let pending = Options {
+        manifest_pending: true,
+        ..every(u32::MAX)
+    };
+    let fails = every_step_past_a_kill("kill-pending", pending.clone(), 12, false);
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+    let fails = every_step_past_a_kill("kill-pending-nodir", pending, 12, true);
+    assert!(
+        !fails.is_empty(),
+        "the open's directory sync taken out lost nothing"
+    );
+}
