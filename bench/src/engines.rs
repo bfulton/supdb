@@ -443,6 +443,23 @@ pub trait Engine {
     fn zpages_state(&self) -> Option<ZState> {
         None
     }
+    /// What the open that made this engine replayed, its seal threshold
+    /// beside it (`Replayed`), or `None` for an engine that does not say:
+    /// the recovery workloads' price of a log and a live table that follow
+    /// the store's size (`run::recover_store`).
+    fn replayed(&self) -> Option<Replayed> {
+        None
+    }
+}
+
+/// What a supdb open replayed (`supdb::Db::open_replayed`): the log's bytes
+/// it walked, the live table's bytes it rebuilt, and the seal threshold the
+/// reopened store holds its live table to (`supdb::Reader::seal_threshold`).
+#[derive(Clone, Copy, Debug)]
+pub struct Replayed {
+    pub log_bytes: u64,
+    pub table_bytes: u64,
+    pub seal_threshold: u64,
 }
 
 /// What a reader thread reads through: the two reads of `Engine`, over a
@@ -6188,6 +6205,15 @@ impl Engine for Supdb {
     }
     fn trail(&self) -> Option<u64> {
         self.db.as_ref().map(|db| db.upkeep_behind_writes())
+    }
+    fn replayed(&self) -> Option<Replayed> {
+        let db = self.db.as_ref()?;
+        let [log_bytes, table_bytes] = db.open_replayed();
+        Some(Replayed {
+            log_bytes,
+            table_bytes,
+            seal_threshold: db.seal_threshold() as u64,
+        })
     }
     fn counters(&self) -> Vec<(&'static str, f64)> {
         let Some(db) = self.db.as_ref() else {

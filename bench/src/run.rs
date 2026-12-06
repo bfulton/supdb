@@ -1590,6 +1590,9 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
             s.push(workload, sz, arm, g, (ms, "ms"), c.ms);
             s.push(workload, sz, arm, g, (by, "B"), c.read_bytes as f64);
         }
+        for (q, v) in r.replayed_quantities() {
+            s.push(workload, sz, arm, g, (q, "B"), v as f64);
+        }
     }
     // The counts around each phase, a bounded row's only.
     for (workload, suffix, c) in &one.phase_counts {
@@ -2231,6 +2234,12 @@ pub struct Recovered {
     /// are; none for a comparator, which has no such check.
     #[serde(default)]
     cold_noverify: Option<ColdOpen>,
+    /// A supdb arm's alone, what its open replayed (`engines::Replayed`):
+    /// the log's bytes, the live table's, and the seal threshold the
+    /// reopened store holds its table to. Absent from a ledger written
+    /// before it.
+    #[serde(default)]
+    replayed: Option<[u64; 3]>,
 }
 
 /// One cold open (`cold_open`): its wall, and the bytes the process read
@@ -2241,7 +2250,17 @@ pub struct ColdOpen {
     read_bytes: u64,
 }
 
+/// The quantities of what a recovery's open replayed (`Recovered::replayed`).
+const REPLAYED: [&str; 3] = ["replayed_log_bytes", "replayed_table_bytes", "seal_threshold_bytes"];
+
 impl Recovered {
+    /// What the open replayed, by quantity, where the engine says.
+    fn replayed_quantities(&self) -> impl Iterator<Item = (&'static str, u64)> {
+        self.replayed
+            .into_iter()
+            .flat_map(|r| REPLAYED.into_iter().zip(r))
+    }
+
     /// The cold opens this recovery took, each with whether the open's
     /// check was the arm's own (`false`) or turned off (`true`).
     fn colds(&self) -> impl Iterator<Item = (bool, &ColdOpen)> {
@@ -2337,6 +2356,9 @@ impl OnePass {
                 let (ms, by) = cold_quantities(q);
                 v.push((format!("{workload} {ms}"), c.ms));
                 v.push((format!("{workload} {by}"), c.read_bytes as f64));
+            }
+            for (q, x) in r.replayed_quantities() {
+                v.push((format!("{workload} {q}"), x as f64));
             }
         }
         for (n, x) in &self.counters {
@@ -4015,6 +4037,9 @@ fn recover_store(
     let t = Instant::now();
     let mut e = engines::reopen(arm, dir, map_gb)?;
     let open_s = t.elapsed().as_secs_f64();
+    let replayed = e
+        .replayed()
+        .map(|r| [r.log_bytes, r.table_bytes, r.seal_threshold]);
     let t = Instant::now();
     let got = e.get(&kb)?;
     let first_s = t.elapsed().as_secs_f64();
@@ -4049,6 +4074,7 @@ fn recover_store(
         unrecovered_batches: (!durable).then_some(lost),
         cold,
         cold_noverify,
+        replayed,
     })
 }
 

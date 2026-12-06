@@ -28326,6 +28326,11 @@ pub struct Db {
     /// a loose run if it fails (`flush`).
     drain_run: Option<LooseRun>,
     mem_bytes: usize,
+    /// What the open that made this handle replayed (`Db::open_replayed`):
+    /// the log's bytes it walked, the WAL's valid bytes and the runs'
+    /// files, and the live table's bytes the replay rebuilt. Zero for a
+    /// store `Db::create` made.
+    open_replayed: [u64; 2],
     /// The puts that overwrote a value where it lay
     /// (`Options::put_in_place`, `Db::puts_in_place`).
     puts_in_place: u64,
@@ -43954,6 +43959,7 @@ impl Db {
             loose_runs: Vec::new(),
             drain_run: None,
             mem_bytes: 0,
+            open_replayed: [0; 2],
             puts_in_place: 0,
             in_place_at: (u64::MAX, u64::MAX),
             direct: None,
@@ -44583,11 +44589,16 @@ impl Db {
         // found them, and the next run's id is reserved past theirs, so
         // the file the segment work makes for it is not one of them.
         let mut empty_tmps: Vec<(u64, PathBuf)> = Vec::new();
+        // The log's bytes this open walks, the runs' files and the WAL's
+        // valid frames (`Db::open_replayed`).
+        let mut replay_log_bytes = 0u64;
         for (id, tmp) in direct_tmps {
-            if vault::len(&tmp).is_ok_and(|n| n == 0) {
+            let tmp_len = vault::len(&tmp);
+            if tmp_len.as_ref().is_ok_and(|n| *n == 0) {
                 empty_tmps.push((id, tmp));
                 continue;
             }
+            replay_log_bytes += tmp_len.unwrap_or(0);
             let named = live.iter().any(|n| Db::name_id(n) == Some(id));
             match SegmentWriter::run_start_of(&tmp)? {
                 // A run from before runs took numbers: taken as those
@@ -44855,6 +44866,7 @@ impl Db {
             applied.push(next != from && !ended);
             from = next;
             valid_len = valid;
+            replay_log_bytes += valid;
             if ended {
                 live_wal = i;
                 wal_later.extend_from_slice(&wal_ids[i + 1..]);
@@ -45413,6 +45425,7 @@ impl Db {
             loose_runs: Vec::new(),
             drain_run: None,
             mem_bytes,
+            open_replayed: [replay_log_bytes, mem_bytes as u64],
             puts_in_place: 0,
             in_place_at: (u64::MAX, u64::MAX),
             direct: None,
@@ -52634,6 +52647,24 @@ impl Db {
             self.shared.in_seal.load(AtomicOrdering::Acquire) > 0,
             self.shared.in_merge.load(AtomicOrdering::Acquire) > 0,
         )
+    }
+
+    /// What the open that made this handle replayed: the log's bytes it
+    /// walked -- the WAL's valid frames and the files of the runs of
+    /// ordered ingest it took -- and the bytes of the live table the
+    /// replay rebuilt, as the seal threshold counts them. Both zero for a
+    /// store `Db::create` made: the quantities a store's log and live
+    /// table cost a restart (`Reader::seal_threshold`).
+    #[doc(hidden)]
+    pub fn open_replayed(&self) -> [u64; 2] {
+        self.open_replayed
+    }
+
+    /// The live table's bytes as the seal threshold counts them: what the
+    /// next commit holds against `Reader::seal_threshold`.
+    #[doc(hidden)]
+    pub fn live_table_bytes(&self) -> usize {
+        self.mem_bytes
     }
 
     /// A test's: whether anything of the log is unsynced -- frames of the
