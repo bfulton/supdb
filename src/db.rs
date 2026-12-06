@@ -44800,18 +44800,27 @@ impl Db {
                 continue;
             }
             let named = live.iter().any(|n| Db::name_id(n) == Some(id));
-            match SegmentWriter::run_start_of(&tmp)? {
+            // A run whose note does not read, in a store whose runs take
+            // numbers, is placed by the piece name its close linked to it
+            // where one stands -- the close rewrites the note's page -- and
+            // otherwise held nothing a returned sync covered
+            // (`run_refusals`): it stands past where the history ends, and
+            // goes with the runs that stand past it, once every run is
+            // asked.
+            let mut note = SegmentWriter::run_start_of(&tmp)?;
+            if note.is_none() && numbered && !named {
+                note = Db::run_start_by_name(&listed, id, run_walks.get(&id)).map(|s| (s, false));
+                if note.is_none() {
+                    noteless.push(tmp);
+                    continue;
+                }
+            }
+            match note {
                 // A temp file whose id the manifest names is a close that
                 // published and never unlinked it.
                 None if named => {
                     let _ = vault::remove_file(&tmp);
                 }
-                // In a store whose runs take numbers, a run with no note
-                // to read held nothing a returned sync covered
-                // (`run_refusals`): it stands past where the history ends,
-                // and goes with the runs that stand past it, once every
-                // run is asked.
-                None if numbered => noteless.push(tmp),
                 // A run from before runs took numbers: taken as those
                 // were, wherever it stands.
                 None => {
@@ -46408,7 +46417,11 @@ impl Db {
             // first bytes, and any sync of the file that returned covered
             // it. One whose markers name a sync had its note on the
             // device, and has lost it since.
-            if numbered && SegmentWriter::run_start_of(&tmp)?.is_none() && run.names_a_sync() {
+            if numbered
+                && SegmentWriter::run_start_of(&tmp)?.is_none()
+                && Db::run_start_by_name(listed, id, Some(&run)).is_none()
+                && run.names_a_sync()
+            {
                 return Err(err(&format!(
                     "refused: the run of ordered ingest in {} has no note to read, and a \
                      marker in it names a sync that covered its first bytes",
@@ -46418,6 +46431,20 @@ impl Db {
             walks.insert(id, run);
         }
         Ok(walks)
+    }
+
+    /// Where a run with no note to read starts, said by a piece name its
+    /// close linked to its file (`pcs-` or `seg-`, under its id), whose end
+    /// sequence is past its last record: that sequence less the records the
+    /// walk reads. None where no such name stands.
+    fn run_start_by_name(listed: &[String], id: u64, walk: Option<&RunWalk>) -> Option<u64> {
+        let walk = walk?;
+        let end = listed
+            .iter()
+            .filter(|n| (n.starts_with("pcs-") || n.starts_with("seg-")) && n.ends_with(".sup"))
+            .filter(|n| Db::name_id(n) == Some(id))
+            .find_map(|n| Db::name_end_seq(n))?;
+        end.checked_sub(walk.len() as u64)
     }
 
     /// The walk of run `id` the open made before it changed anything
