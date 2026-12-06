@@ -5760,6 +5760,16 @@ fn load(
     let mut buf = Batch::with_capacity(plan.batch, payload.value_size());
     let mut kb = [0u8; KEY_SIZE];
     let km = plan.keymap(size);
+    // The drains that left a merge in flight unjoined, read on either side
+    // of the load and outside its clock (`SealWaits::drains_owed`).
+    let phases = std::env::var_os("SUPDB_LOAD_PHASES").is_some();
+    let owed = |e: &dyn Engine| {
+        e.counters()
+            .iter()
+            .find(|c| c.0 == "drains_owed")
+            .map_or(0.0, |c| c.1)
+    };
+    let owed0 = if phases { owed(&*e) } else { 0.0 };
     let io0 = IoCounters::read_now();
     let t = Instant::now();
     let (mut tc, mut tfirst, mut tmax, mut nc) = (0f64, 0f64, 0f64, 0usize);
@@ -5801,11 +5811,11 @@ fn load(
     // against a comparator's one fdatasync of 2 -- and where its loss at
     // the large ones did: commits at the same fault count in every rep
     // and two to four times the CPU in some.
-    if std::env::var_os("SUPDB_LOAD_PHASES").is_some() {
+    if phases {
         eprintln!(
-            "loadphases {} size {} commits {} ms {:.2} first {:.2} max {:.2} sync {:.2} total {:.2} | commits cpu {:.1} flt {} | sync cpu {:.1} flt {}",
+            "loadphases {} size {} commits {} ms {:.2} first {:.2} max {:.2} sync {:.2} total {:.2} | commits cpu {:.1} flt {} | sync cpu {:.1} flt {} | drains_owed {}",
             e.name(), size, nc, tc * 1e3, tfirst * 1e3, tmax * 1e3, tsync * 1e3, secs * 1e3,
-            cpu_c as f64 / 1e3, flt_c, cpu_s as f64 / 1e3, flt_s
+            cpu_c as f64 / 1e3, flt_c, cpu_s as f64 / 1e3, flt_s, owed(&*e) - owed0
         );
     }
     let dirtied = IoCounters::read_now().since(&io0).write_bytes;

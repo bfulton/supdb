@@ -23763,6 +23763,11 @@ struct SealCounts {
     /// Drains that paid the sync they owed beside their seal
     /// (`Options::drain_syncs_beside`).
     drains_beside: AtomicU64,
+    /// Drains that found a merge in flight and left their scheduling owed
+    /// to its landing (`Maint::flush_owed`), and the landings that paid
+    /// it.
+    drains_owed: AtomicU64,
+    flush_owed_paid: AtomicU64,
     /// Drains whose direct run closed on the writer up to its readable
     /// signal (`Options::close_readable_inline`).
     closes_inline: AtomicU64,
@@ -23837,6 +23842,8 @@ impl SealCounts {
             batches_dropped: get(&self.batches_dropped),
             drains_early: get(&self.drains_early),
             drains_beside: get(&self.drains_beside),
+            drains_owed: get(&self.drains_owed),
+            flush_owed_paid: get(&self.flush_owed_paid),
             closes_inline: get(&self.closes_inline),
             blooms_left: get(&self.blooms_left),
             landing_tables: get(&self.landing_tables),
@@ -23949,6 +23956,11 @@ pub struct SealWaits {
     /// Drains that paid the sync they owed beside their seal
     /// (`Options::drain_syncs_beside`).
     pub drains_beside: u64,
+    /// Drains that did not partition and found a merge in flight, which
+    /// they did not join, leaving what they schedule to its landing.
+    pub drains_owed: u64,
+    /// Landings that scheduled what such a drain left.
+    pub flush_owed_paid: u64,
     /// Drains whose direct run closed on the writer up to its readable
     /// signal (`Options::close_readable_inline`).
     pub closes_inline: u64,
@@ -59405,6 +59417,12 @@ struct Maint {
     /// seals start waits for the next seal, since a store that has stopped
     /// sealing would otherwise never see it.
     flush_merge: bool,
+    /// The partitioning a flush that does not partition schedules
+    /// (`Options::flush_schedules`), owed where the drain found a merge in
+    /// flight: the drain answers without joining it, since what it
+    /// promises is its seal's landing and not the merge, and the merge's
+    /// landing schedules what the drain left (`Maint::join_merge`).
+    flush_owed: bool,
     /// The seal queue stopped (`Shared::wedge`): a seal this work landed
     /// or joined failed, or, seen at this work's next look at the queue
     /// (`seal_phases_due`), the writer's presync of a closing run's
@@ -60558,6 +60576,7 @@ impl Maint {
             collecting: false,
             stop_posted: false,
             flush_merge: false,
+            flush_owed: false,
             chain_life: 0,
             idle_life: 0,
             wake: None,
@@ -61389,6 +61408,28 @@ impl Maint {
     /// collected, then the store left partitioned, or the partitioning
     /// scheduled where the flush does not partition; see `Db::flush`.
     fn drain(&mut self) -> Result<()> {
+        if !(self.opts.compact && self.opts.partition_on_flush) {
+            // A flush that does not partition promises its seal's landing,
+            // which the ask joined before this, and leaves the merges to
+            // the background: one in flight is not the flush's to wait
+            // for. Joined here, the closing sync of a shuffled load waited
+            // out a merge of the whole store begun at the load's last
+            // trigger, 1.1 to 1.4 s at three million keys, in about half
+            // the loads. What the drain would schedule is owed to that
+            // merge's landing instead (`flush_owed`).
+            self.join_finished()?;
+            if !self.compacting.is_empty() {
+                if self.opts.compact && self.opts.flush_schedules {
+                    self.flush_owed = true;
+                    SealCounts::add(&self.shared.seal_counts.drains_owed, 1);
+                    // Inline, the commit that finds the merge finished
+                    // lands it (`Db::flush_merge_finished`).
+                    self.flush_merge = true;
+                }
+                return Ok(());
+            }
+            return self.flush_schedule();
+        }
         self.join_compact()?;
         // Leave the store routed. A flush is a caller saying it has
         // stopped writing, and what it leaves behind otherwise is a set of
@@ -61397,38 +61438,6 @@ impl Maint {
         // Partitioning them costs one merge now and makes every later read
         // touch exactly one segment, which is the arrangement the read
         // lead was measured in.
-        if !(self.opts.compact && self.opts.partition_on_flush) {
-            // Not partitioning here leaves the partitioning to the
-            // background, and the background waits for `l0_trigger`
-            // pieces first; so what promotion alone makes partitions is
-            // done now, for the price of a link, and a merge is started
-            // for the rest.
-            if self.opts.compact && self.opts.flush_schedules {
-                if self.opts.promote && self.segs().iter().all(|s| s.level == 0) {
-                    self.promote_unpartitioned()?;
-                }
-                // And where no piece is left but a partition is due by
-                // itself (`bare_due`).
-                if self.segs().iter().any(|s| s.level == 0) || self.bare_due() {
-                    match self.merge_due(1) {
-                        None => self.start_compact(None)?,
-                        Some(due) if !due.is_empty() => {
-                            let due = if self.opts.promote {
-                                self.promote_ranges(due)?
-                            } else {
-                                due
-                            };
-                            if !due.is_empty() {
-                                self.start_compact(Some(due))?;
-                            }
-                        }
-                        Some(_) => {}
-                    }
-                    self.flush_merge = !self.compacting.is_empty();
-                }
-            }
-            return Ok(());
-        }
         // Each round merges only the ranges that hold pieces, under the
         // live fences -- one piece is enough to be due here, where the
         // background trigger waits for several -- so a flush after an
@@ -61459,6 +61468,39 @@ impl Maint {
             rounds += 1;
             if rounds > 64 {
                 return Err(err("flush: level 0 did not drain in 64 merge rounds"));
+            }
+        }
+        Ok(())
+    }
+
+    /// What a flush that does not partition schedules, once no merge is in
+    /// flight: not partitioning leaves the partitioning to the background,
+    /// and the background waits for `l0_trigger` pieces first; so what
+    /// promotion alone makes partitions is done now, for the price of a
+    /// link, and a merge is started for the rest.
+    fn flush_schedule(&mut self) -> Result<()> {
+        if self.opts.compact && self.opts.flush_schedules {
+            if self.opts.promote && self.segs().iter().all(|s| s.level == 0) {
+                self.promote_unpartitioned()?;
+            }
+            // And where no piece is left but a partition is due by
+            // itself (`bare_due`).
+            if self.segs().iter().any(|s| s.level == 0) || self.bare_due() {
+                match self.merge_due(1) {
+                    None => self.start_compact(None)?,
+                    Some(due) if !due.is_empty() => {
+                        let due = if self.opts.promote {
+                            self.promote_ranges(due)?
+                        } else {
+                            due
+                        };
+                        if !due.is_empty() {
+                            self.start_compact(Some(due))?;
+                        }
+                    }
+                    Some(_) => {}
+                }
+                self.flush_merge = !self.compacting.is_empty();
             }
         }
         Ok(())
@@ -68131,6 +68173,13 @@ impl Maint {
             .seal_counts
             .merge_ns
             .fetch_add(t.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
+        // What a drain left owed while this merge ran, scheduled at the
+        // last landing of those in flight (`flush_owed`).
+        if self.flush_owed && self.compacting.is_empty() {
+            self.flush_owed = false;
+            SealCounts::add(&self.shared.seal_counts.flush_owed_paid, 1);
+            self.flush_schedule()?;
+        }
         Ok(())
     }
 }

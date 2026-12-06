@@ -6292,6 +6292,11 @@ impl Engine for Supdb {
             // Of them, the drains that paid the sync they owed beside their
             // seal (`Options::drain_syncs_beside`).
             ("drains_beside", db.seal_waits().drains_beside as f64),
+            // Drains that did not partition and found a merge in flight,
+            // which they did not join, and the landings that scheduled what
+            // such a drain left (`SealWaits::drains_owed`).
+            ("drains_owed", db.seal_waits().drains_owed as f64),
+            ("flush_owed_paid", db.seal_waits().flush_owed_paid as f64),
             ("wal_rotations", db.seal_waits().wal_rotations as f64),
             ("freeze_ms", db.seal_waits().freeze_ns as f64 / 1e6),
             ("join_wait_ms", db.seal_waits().join_wait_ns as f64 / 1e6),

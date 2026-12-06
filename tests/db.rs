@@ -11663,6 +11663,108 @@ fn a_flush_that_does_not_partition_merges_the_rest_in_the_background() {
     }
 }
 
+/// A flush that does not partition answers without joining a merge it
+/// finds in flight: what it promises is its seal's landing, and the
+/// merge, begun by the flush before it here and at the load's last
+/// trigger in the suite's shuffled load, is the background's. What the
+/// drain would have scheduled is owed to that merge's landing, which
+/// schedules it, on the segment work's thread and inline at the commit
+/// that lands the merge. The merge is held before its landing, so the
+/// flush returns only if it does not join it; a flush that did is ended
+/// by the watchdog.
+#[test]
+fn a_flush_that_does_not_partition_leaves_a_merge_in_flight_to_land() {
+    let key = |k: u32| format!("key-{k:06}").into_bytes();
+    let val = |k: u32| format!("v{k:06}-{}", "x".repeat(92)).into_bytes();
+    let keys = 4000u32;
+    let mut order: Vec<u32> = (0..keys).collect();
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    for i in (1..order.len()).rev() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        order.swap(i, (x % (i as u64 + 1)) as usize);
+    }
+    let (first, second) = order.split_at(order.len() / 2);
+    for away in [true, false] {
+        let d = dir(&format!("flush-owes-{away}"));
+        let mut db = Db::create(
+            &d,
+            Options {
+                partition_on_flush: false,
+                seal_bytes: 64 << 10,
+                l0_trigger: 100,
+                publish_in_background: away,
+                ..common::options()
+            },
+        )
+        .unwrap();
+        let load = |db: &mut Db, ks: &[u32]| {
+            for (i, &k) in ks.iter().enumerate() {
+                db.append(&key(k), &val(k));
+                if i % 100 == 99 {
+                    db.commit().unwrap();
+                }
+            }
+            db.commit().unwrap();
+        };
+        load(&mut db, first);
+        db.hold_merge_landing(true);
+        db.flush().unwrap();
+        assert_eq!(db.merges_in_flight(), 1, "away {away}: the first flush's merge, held");
+        load(&mut db, second);
+        let before = db.seal_waits();
+        assert_eq!((before.drains_owed, before.flush_owed_paid), (0, 0));
+        // A flush that joins the held merge never returns: the watchdog
+        // ends it.
+        let watch = Watchdog::arm("a flush that does not partition joined the merge in flight");
+        db.flush().unwrap();
+        drop(watch);
+        let after = db.seal_waits();
+        assert_eq!(after.drains_owed, 1, "away {away}: the drain found the merge in flight");
+        assert_eq!(after.flush_owed_paid, 0, "away {away}: paid before the merge landed");
+        assert_eq!(db.merges_in_flight(), 1, "away {away}: the merge still in flight");
+        assert!(db.levels().1 >= 1, "away {away}: the second flush's pieces stand");
+        for k in [0, 1234, keys - 1] {
+            assert_eq!(read_vec(&db, &key(k)), vec![val(k)], "away {away}");
+        }
+        db.hold_merge_landing(false);
+        // The merge lands, its landing schedules what the drain left, and
+        // that merge lands in turn: inline at the commits that find each
+        // finished.
+        let t = std::time::Instant::now();
+        loop {
+            db.commit().unwrap();
+            let paid = db.seal_waits().flush_owed_paid;
+            if (paid == 1 && db.levels().1 == 0 && db.merges_in_flight() == 0)
+                || t.elapsed() > std::time::Duration::from_secs(30)
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(db.seal_waits().flush_owed_paid, 1, "away {away}: the landing paid what was owed");
+        let (parts, pieces) = db.levels();
+        assert!(
+            parts >= 1 && pieces == 0,
+            "away {away}: the drain's pieces partitioned by the owed merge: {parts} partitions, {pieces} pieces"
+        );
+        let mut n = 0usize;
+        db.scan(
+            &key(0),
+            keys as usize + 10,
+            kv(&mut |k, v| {
+                let kn: u32 = std::str::from_utf8(&k[4..]).unwrap().parse().unwrap();
+                assert_eq!(v, val(kn).as_slice());
+                n += 1;
+            }),
+        )
+        .unwrap();
+        assert_eq!(n, keys as usize, "away {away}: every key, once");
+        db.close().unwrap();
+    }
+}
+
 /// The range-read structure written at ingest: with `commit_forms` the
 /// writer keeps a canonical form of every overlaid block current at each
 /// commit, and a reader handle under `Latest` walks those forms instead
