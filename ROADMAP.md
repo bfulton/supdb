@@ -124,6 +124,18 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   thousand keys reads 0.85x of FASTER and the full rewrite at a hundred
   thousand 0.96x in the quick row at `33bc663`. Done when both read level
   or ahead in both orders.
+- [ ] **The held log's shuffled load reads two shapes.** At three million
+  keys under `supdb-heldnoframes` the shuffled load ends in 1.1 to 1.3 s or
+  in 2.4 to 3.0 s, at `80ca119` and at `31a8362` alike, ten loads of
+  thirty-six the short one in each: the commits take 0.53 to 0.65 s in both
+  shapes, and the closing `sync` waits a quarter to two fifths of a second
+  or one and a half to two, with under fifty milliseconds of the writer's
+  own CPU (`bench/scripts/pair.sh SUPDB_LOAD_PHASES=1 supdb-heldnoframes
+  supdb-heldnoframes 3000000 --passes load --reps 8`, its `loadphases`
+  lines). The ordered load beside it ends in 0.58 to 0.85 s in every one.
+  Done when what the closing `sync` waits for is counted beside the shapes,
+  and the load ends in the short shape or the wait is shown to be work the
+  sync owes.
 - [ ] **The buffered arm against LMDB without sync.** The quick row at
   `33bc663` reads its scan pass at 0.93x to 0.96x, its scrambled E at
   0.89x and the pass after a full rewrite at 0.88x at three hundred
@@ -1452,3 +1464,18 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   nothing refuses it, since a check on the read path is an instruction
   every read pays. Done when a build with debug assertions refuses it by
   words a test holds and `cost` reads the release build no dearer.
+- [ ] **A batch that overwrote in place cannot be dropped.** Under
+  `Options::put_in_place` (the prototype `supdb-heldinplace`) a put writes
+  over the value the table holds, so a failed commit or a `rollback` of a
+  batch in which a put did so has no value to put back: the failure is
+  kept (`Db::lost`, `in_place_at`) and the store commits nothing more
+  until it is reopened, where any other batch is dropped and the store
+  goes on. A handle is refused while anything is staged (`Db::reader`). An
+  undo image is a copy on the arm's put, the write the arm exists to price
+  without one. Done when a dropped batch's overwritten values are put back
+  at no cost to the put, the live table made again from the log its
+  commits went to as an open's replay makes it, and the drop is tested
+  under the arm at each of its crash windows; or, where only a copy can do
+  it, the put is paired with and without the copy (`supdb-heldinplace`
+  beside `supdb-heldnfinline`), and where the copy loses the cell the arm
+  refuses `rollback` where the store opens.
