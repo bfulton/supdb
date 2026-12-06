@@ -116,17 +116,26 @@ cargo build --release --bin bench || exit 2
 
 # The tools at the quick ladder's rungs. db_bench: the tuned arm's options
 # (compression off, a 256 MB block cache with the index and filter blocks
-# in it, ten Bloom bits a key, 128 MB write buffers four deep merged two
-# at a time, level 0 compacting at eight files, four background jobs), the
-# load in synced batches of a thousand, N point reads, and seeks with 99
-# nexts each for the suite's scans of a hundred entries. lmdb_bench: the
-# suite's map size and shapes, in its own doc.
+# in it, ten Bloom bits a key, write buffers a thirty-second of the
+# rung's records between 64 KiB and 128 MB, four deep and merged two at a
+# time, files of two buffers, a first level of thirty-two, level 0
+# compacting at eight files, four background jobs: `rocks_write_buffer`),
+# the load in synced batches of a thousand, N point reads, and seeks with
+# 99 nexts each for the suite's scans of a hundred entries. The suite's
+# load waits for the compactions its flushes queued and fillseq does not,
+# so the tool's load is the faster by that wait. lmdb_bench: the suite's
+# map size and shapes, `MDB_APPEND` at its ordered load as the suite's,
+# in its own doc.
 for n in 10000 30000 100000 300000; do
   rm -rf "$out/tools/dbb"
+  wb=$((n * 116 / 32))
+  [ "$wb" -lt 65536 ] && wb=65536
+  [ "$wb" -gt 134217728 ] && wb=134217728
   if ! "$db_bench" --benchmarks=fillseq,readrandom,seekrandom --num="$n" --reads="$n" \
       --key_size=16 --value_size=100 --batch_size=1000 --sync=1 --seek_nexts=99 \
       --compression_type=none --cache_size=268435456 --bloom_bits=10 \
-      --cache_index_and_filter_blocks=1 --write_buffer_size=134217728 \
+      --cache_index_and_filter_blocks=1 --write_buffer_size="$wb" \
+      --target_file_size_base=$((2 * wb)) --max_bytes_for_level_base=$((32 * wb)) \
       --max_write_buffer_number=4 --min_write_buffer_number_to_merge=2 \
       --level0_file_num_compaction_trigger=8 --max_background_jobs=4 --threads=1 \
       --verify_checksum=0 --statistics=0 --histogram=0 --db="$out/tools/dbb" \

@@ -511,11 +511,10 @@ Both are read at one point, the moment the load's guarantee is met, so the
 pair describes one moment rather than two. That is what an arm has on disk
 when it says the load is durable and not what it settles to, so whatever an
 engine leaves unmerged at that point -- a log tail, a memtable's worth not
-yet sealed -- counts as a user would find it. What the choice of point
-costs is measured rather than assumed: `rocksdb-tuned` holds its memtable
-there on purpose, because flushing it would charge that arm a compaction
-the others do not pay, and at 300 000 keys its WAL weighs 1.03 against the
-1.00 of the SST it becomes.
+yet sealed -- counts as a user would find it. `rocksdb-tuned` holds its
+last memtable there unflushed, as the engine holds its live table, and has
+waited out the compactions its earlier flushes queued, as the engine has
+joined the merges its seals handed on.
 
 A lag point's burst is timed beside its scans. An engine can convert a
 burst's writes into the form its scans read while it takes them, and
@@ -749,10 +748,18 @@ row from an ARM or macOS host has no `faster` cells.
 A comparator runs one stated configuration in both groups, the two
 differing in the sync alone: RocksDB as its tuning guide sets it for this
 load (`rocksdb-tuned`, `rocksdb-tuned-nosync`: a 256 MB block cache, a
-10-bit Bloom filter with index and filter blocks cached, bulk-load write
-buffers, four background jobs), and LMDB as it opens, which in memory is
-how its documentation configures it (past memory the bounded roster's
-LMDB has its readahead off, below). The buffered group ran
+third of the bound under one as RocksDB's tuning guide sizes a block cache
+against a memory budget, a 10-bit Bloom filter with index and filter
+blocks cached, write buffers sized to the store and four background jobs,
+below), and LMDB as it opens, which in memory is how its documentation
+configures it (past memory the bounded roster's LMDB has its readahead
+off, below), loading in order with `MDB_APPEND`, the verb LMDB has for
+keys that come in order, as a user who knows they do would set it: each
+key goes at the tree's end with no search and a full page is followed by
+a new one rather than split in half. Every LMDB arm's ordered load takes
+it from the rows after `a54478a`, and the row's audit says it fired
+(`appended_per_record`, one); the rows before load LMDB by plain puts, a
+definition step for its ordered loads. The buffered group ran
 RocksDB as it ships (`rocksdb-nosync`: its 32 MB default block cache and
 no Bloom filter) beside the tuned durable arm until the rows banked at
 `b1bd544` on 31 October 2026, so every buffered cell against RocksDB in the
@@ -785,14 +792,20 @@ What the suite's shape reaches in each engine. Every key holds one
 every supdb value lies inline in its index record (`Options::inline_bytes`
 is 256): no pass writes or reads a value block, and the block format's
 numbers are the tests' and the probes', never a row's. The tuned RocksDB
-arms flush a memtable only once two of their 128 MB write buffers have
-filled, and their `sync` fsyncs the WAL and flushes nothing. So every
-RocksDB cell of the `quick` scale reads a memtable: its top rung loads
-35 MB into a store and its lag sweep rewrites that store about once more.
-At the `full` scale's top rung the ordered load leaves one SST beside
-about 140 MB of memtable (`bench/examples/store_size.rs` lists a store's
-files). The arms' compaction trigger is eight level-0 files, and no
-banked row is known to have compacted them.
+arms size their write buffers to the store, a thirty-second of its
+records between 64 KiB and the 128 MB RocksDB's tuning guide gives a bulk
+load, four deep and merged two at a time, with files of two buffers, a
+first level of thirty-two and level 0 compacting at eight files
+(`engines::rocks_write_buffer`), and their `sync` fsyncs the WAL and waits
+for the compactions the flushes queued. So a loaded store is a tree of
+levels at every rung its load fills level 0 past its trigger, thirty
+thousand keys and up, and its reads go through the memtable, level 0 and
+the levels below; the row's audit counts the levels holding a file and the
+files below level 0 (`sst_levels`, `sst_files_below_l0`), a compaction's
+alone since a flush writes level 0. In the rows up to `a54478a` the
+buffers were the guide's fixed 128 MB: every `quick` cell read a memtable,
+the `full` top rung one SST beside about 140 MB of memtable, and no row
+compacted; those rows are a definition step for every RocksDB cell.
 
 What each engine verifies. The checksum axis is matched downward: LMDB has
 no checksum to turn on, so every arm that can leave one off at a read does
@@ -882,8 +895,10 @@ what the writer pays at its commits against what a scan past unsealed
 writes costs -- and `scan-mixed`, the threaded scans on the store the mixes
 leave, is the workload it was added for. A cache is matched like a guarantee: `supdb`'s block cache has no
 bound, as LMDB's page cache has none but the machine's, and `supdb-cache256`
-bounds it at the 256 MB `rocksdb-tuned` runs its block cache on, so each
-comparator is read against the arm on the same memory. An option that is never better than the default on any machine class
+bounds it at the 256 MB `rocksdb-tuned` runs its block cache on in core,
+so each comparator is read against the arm on the same memory. Under a
+bound RocksDB's cache is a third of it (`engines::rocks_block_cache`), as
+supdb sizes its own from the group it runs in. An option that is never better than the default on any machine class
 is a question the series answers.
 
 All arms in one process, interleaved one round at a time, so a machine that

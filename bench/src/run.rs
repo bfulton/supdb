@@ -1488,6 +1488,20 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
             b as f64,
         );
     }
+    if let Some(a) = one.appended_per_record {
+        s.push(AUDIT_WORKLOAD, sz, arm, g, ("appended_per_record", "1"), a);
+    }
+    if let Some((l, b)) = one.sst_levels {
+        s.push(AUDIT_WORKLOAD, sz, arm, g, ("sst_levels", "levels"), l as f64);
+        s.push(
+            AUDIT_WORKLOAD,
+            sz,
+            arm,
+            g,
+            ("sst_files_below_l0", "files"),
+            b as f64,
+        );
+    }
     s.push("load", sz, arm, g, ("ops_per_s", "ops/s"), one.load_ops_s);
     s.push(
         "load",
@@ -2196,6 +2210,17 @@ pub struct OnePass {
     /// it is passed around at.
     #[serde(default)]
     recovered: Option<Box<[Recovered; 2]>>,
+    /// The ordered load's records the engine took by its append verb, per
+    /// record loaded (LMDB's `MDB_APPEND`), none for an engine without
+    /// one: recorded in the row's audit, the count that the verb fired.
+    #[serde(default)]
+    appended_per_record: Option<f64>,
+    /// The levels of the loaded store's tree that hold a file and its files
+    /// below level 0, for RocksDB (`Engine::sst_levels`): recorded in the
+    /// row's audit, the second the count that says the store compacted
+    /// before its reads.
+    #[serde(default)]
+    sst_levels: Option<(u64, u64)>,
 }
 
 /// What one recovery read (`recover_store`): the open of a store its
@@ -2250,6 +2275,13 @@ impl OnePass {
         }
         if let Some(b) = self.bound_room_above {
             v.push((format!("{AUDIT_WORKLOAD} room_above_bytes"), b as f64));
+        }
+        if let Some(a) = self.appended_per_record {
+            v.push((format!("{AUDIT_WORKLOAD} appended_per_record"), a));
+        }
+        if let Some((l, b)) = self.sst_levels {
+            v.push((format!("{AUDIT_WORKLOAD} sst_levels"), l as f64));
+            v.push((format!("{AUDIT_WORKLOAD} sst_files_below_l0"), b as f64));
         }
         for (pct, x) in &self.scan_lag {
             v.push((format!("scan-lag entries_per_s_lag{pct}pct"), *x));
@@ -2853,7 +2885,9 @@ fn ordered_load(
     env::sync_filesystem(&counting.store_dir)?;
     let d0 = dev();
     let c0 = counting.begin();
+    e.ordered_load(true)?;
     let (secs, process) = load(e, size, plan, payload, |i| i)?;
+    e.ordered_load(false)?;
     let d1 = dev();
     env::sync_filesystem(&counting.store_dir)?;
     let d2 = dev();
@@ -3189,6 +3223,7 @@ fn one_pass(
     let prime_a = prime_fresh_pool(prime_bytes_for(size, plan.bound_bytes()))?;
     engines::set_store_keys(size);
     engines::set_store_bound(plan.bound_bytes());
+    engines::set_store_value(plan.value_size as u64);
     let mut e = engines::open(arm, dir, map_gb)?;
     // An engine with no ordered scan (FASTER's hash store) runs every
     // workload made of point operations and none of the scans: the scan
@@ -3214,12 +3249,15 @@ fn one_pass(
     // a file somewhere else would have to be taught twice.
     //
     // It is what the arm has on disk when it says the load is durable, not
-    // what it settles to: `rocksdb-tuned` holds its memtable rather than
-    // flushing it, on purpose, because a flush would charge that arm a
-    // compaction the others do not pay here. Measured at 300k keys that is
-    // 1.03 against the 1.00 its flushed SST weighs, so the point costs it
-    // about 3% and is not where a size comparison turns.
+    // what it settles to: `rocksdb-tuned` holds its last memtable rather
+    // than flushing it, as the engine holds its live table, with the
+    // compactions its earlier flushes queued waited out.
     let on_disk = e.size_bytes();
+    // The counts that say the comparators' shapes are the ones claimed:
+    // LMDB's ordered load appended, and RocksDB's store is a tree that
+    // compacted (`Engine::appended`, `Engine::sst_levels`).
+    let appended = e.appended().map(|a| a as f64 / size as f64);
+    let sst_levels = e.sst_levels();
 
     // The point reads: `size` of them, or the divided count out of core
     // (`Plan::divided`), each a key drawn uniformly over the loaded set.
@@ -3549,6 +3587,7 @@ fn one_pass(
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         engines::set_store_keys(size);
         engines::set_store_bound(plan.bound_bytes());
+        engines::set_store_value(plan.value_size as u64);
         let mut e = engines::open(arm, dir, map_gb)?;
         shuf_s = shuffled_load(e.as_mut(), arm, size, plan, payload, &mut counting)?;
         // What the shuffled load freed, returned before the sweep: its
@@ -3602,6 +3641,7 @@ fn one_pass(
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         engines::set_store_keys(size);
         engines::set_store_bound(plan.bound_bytes());
+        engines::set_store_value(plan.value_size as u64);
         let mut e = engines::open(arm, dir, map_gb)?;
         load(e.as_mut(), size, plan, payload, |i| i)?;
         release_freed_memory();
@@ -3656,6 +3696,8 @@ fn one_pass(
         bound_start_bytes: None,
         start_process_bytes: None,
         bound_room_above: None,
+        appended_per_record: appended.filter(|_| passes.load),
+        sst_levels: sst_levels.filter(|_| passes.load),
         prime_us_per_page: prime_a.max(prime_b),
         rewarms,
         load_ops_s: if passes.load {

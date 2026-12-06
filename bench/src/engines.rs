@@ -395,6 +395,30 @@ pub trait Engine {
         Vec::new()
     }
 
+    /// The ordered load begins (`true`) or has ended (`false`): its keys
+    /// come in increasing order, each above every key the store holds.
+    /// LMDB is told so as a user who knows it would tell it, by
+    /// `MDB_APPEND`, which writes each key at the end of the tree with no
+    /// search and leaves its pages full; nothing for an engine with no
+    /// such verb.
+    fn ordered_load(&mut self, _on: bool) -> Res<()> {
+        Ok(())
+    }
+
+    /// The count that says the ordered load took the engine's append verb:
+    /// the records it appended, for an engine that has one (LMDB).
+    fn appended(&self) -> Option<u64> {
+        None
+    }
+
+    /// The levels of a log-structured tree that hold a file, and the files
+    /// below level 0, for an engine that has them (RocksDB): a store with
+    /// any of the second has compacted, since only a compaction writes
+    /// below level 0.
+    fn sst_levels(&self) -> Option<(u64, u64)> {
+        None
+    }
+
     /// PROBE: writes lent to the engine's upkeep thread and not yet filed,
     /// by its last report, read without taking anything back from it.
     fn trail(&self) -> Option<u64> {
@@ -7016,19 +7040,49 @@ pub struct Rocks {
     read: rocksdb::ReadOptions,
 }
 
+/// RocksDB's write side for a store of `bytes` of records: write buffers a
+/// thirty-second of the store, between 64 KiB and the 128 MB RocksDB's
+/// tuning guide gives a bulk load, so that a load flushes about thirty-two
+/// of them whatever the rung and level 0 reaches its trigger of eight
+/// files more than once, and a first level that holds half the store, so
+/// the rest goes a level further down. A store of any rung is a tree of
+/// three levels, as a store larger than its memtable is in a deployment,
+/// where the guide's fixed 128 MB had every quick cell read its memtable
+/// and no banked row compact (`bench/DESIGN.md`, what the suite's shape
+/// reaches in each engine). `None` where the pass said no size: the
+/// guide's 128 MB.
+fn rocks_write_buffer(bytes: u64) -> Option<u64> {
+    (bytes > 0).then(|| (bytes / 32).clamp(64 << 10, 128 << 20))
+}
+
+/// RocksDB's block cache under a bound of `bound` bytes: a third of it,
+/// what RocksDB's "Setup Options and Basic Tuning" recommends a block
+/// cache be of the memory budget, where supdb sizes its own from the group
+/// it runs in. In core, and with no bound said, the 256 MB the tuned arms
+/// have always had.
+fn rocks_block_cache(bound: u64) -> u64 {
+    if bound == 0 {
+        256 << 20
+    } else {
+        bound / 3
+    }
+}
+
 impl Rocks {
     pub fn create(path: &Path, sync: bool) -> Res<Rocks> {
         Rocks::with(path, sync, false, false, false, false)
     }
 
     /// The deployed shape rather than the shipped one, stated in full so the
-    /// claim can name it: a 256 MB LRU block cache (the canonical data is
-    /// 110 MB, so every block a read wants is in memory after the first
-    /// touch, as it is for the mapped engines), a 10-bit Bloom filter per
-    /// SST with index and filter blocks cached, four background threads,
-    /// and the write side set as RocksDB's tuning guide sets it for a bulk
-    /// load (see `with`). Not a tuning contest: one stated configuration a
-    /// reader can recognise as a deployment.
+    /// claim can name it: a 256 MB LRU block cache in core, so every block
+    /// a read wants is in memory after the first touch, as it is for the
+    /// mapped engines, and a third of the bound under one
+    /// (`rocks_block_cache`), a 10-bit Bloom filter per SST with index and
+    /// filter blocks cached, four background threads, and the write side
+    /// set as RocksDB's tuning guide sets it for a bulk load with buffers
+    /// sized to the store, so the store is a tree of levels whose
+    /// compactions its `sync` waits out (see `with`). Not a tuning contest:
+    /// one stated configuration a reader can recognise as a deployment.
     pub fn create_tuned(path: &Path) -> Res<Rocks> {
         Rocks::with(path, true, true, false, false, false)
     }
@@ -7088,7 +7142,8 @@ impl Rocks {
         });
         if tuned {
             let mut bbo = rocksdb::BlockBasedOptions::default();
-            let cache = rocksdb::Cache::new_lru_cache(256 << 20);
+            let bound = STORE_BOUND.load(std::sync::atomic::Ordering::Relaxed);
+            let cache = rocksdb::Cache::new_lru_cache(rocks_block_cache(bound) as usize);
             bbo.set_block_cache(&cache);
             bbo.set_bloom_filter(10.0, false);
             bbo.set_cache_index_and_filter_blocks(true);
@@ -7097,14 +7152,21 @@ impl Rocks {
             o.set_max_background_jobs(4);
             // The write side, tuned for the load the suite runs, so the
             // load comparison is against RocksDB tuned for the load too:
-            // 128 MB write buffers, four of them, merged two
-            // at a time, and level 0 allowed eight files before a
-            // compaction -- the shape RocksDB's own tuning guide gives a
-            // bulk load, against its 64 MB / two / four defaults.
-            o.set_write_buffer_size(128 << 20);
+            // write buffers sized to the store (`rocks_write_buffer`), four
+            // of them, merged two at a time, and level 0 allowed eight
+            // files before a compaction -- the shape RocksDB's own tuning
+            // guide gives a bulk load, against its two / four defaults.
+            // The first level holds what level 0 hands it at its trigger
+            // twice over, and a file is the size of a flush.
+            let value = STORE_VALUE.load(std::sync::atomic::Ordering::Relaxed);
+            let keys = STORE_KEYS.load(std::sync::atomic::Ordering::Relaxed);
+            let wb = rocks_write_buffer(keys * (crate::run::KEY_SIZE as u64 + value)).unwrap_or(128 << 20);
+            o.set_write_buffer_size(wb as usize);
             o.set_max_write_buffer_number(4);
             o.set_min_write_buffer_number_to_merge(2);
             o.set_level_zero_file_num_compaction_trigger(8);
+            o.set_target_file_size_base(2 * wb);
+            o.set_max_bytes_for_level_base(2 * 2 * 8 * wb);
         }
         let db = rocksdb::DB::open(&o, path).map_err(|e| e.to_string())?;
         let read = rocks_read();
@@ -7278,17 +7340,50 @@ impl Engine for Rocks {
         // Everything written reaches the device: the WAL is fsynced, which
         // is what the nosync arm has been deferring. The memtable stays a
         // memtable; RocksDB reads it, so nothing more is needed for
-        // "readable", and flushing it would charge this arm a compaction
-        // the others do not pay at this point.
+        // "readable", and flushing it would charge this arm a flush the
+        // others do not pay at this point. What the flushes before it
+        // queued is waited for, as the engine's own sync joins the merges
+        // its seals handed on: a tuned store is read with its compactions
+        // done, a tree of levels (`rocks_write_buffer`), not one with them
+        // running beside its reads (`sst_levels` says it compacted).
         if self.drain {
             self.db.flush().map_err(|e| e.to_string())?;
             self.db.compact_range::<&[u8], &[u8]>(None, None);
             return Ok(());
         }
-        self.db.flush_wal(true).map_err(|e| e.to_string())
+        self.db.flush_wal(true).map_err(|e| e.to_string())?;
+        if self.tuned {
+            self.db
+                .wait_for_compact(&rocksdb::WaitForCompactOptions::default())
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
     fn size_bytes(&self) -> u64 {
         dir_size(&self.path)
+    }
+    fn sst_levels(&self) -> Option<(u64, u64)> {
+        // A file below level 0 is a compaction's: a flush writes level 0.
+        // RocksDB's dynamic level sizes (its default) fill the bottom
+        // level first, so a compacted store is level 0 and the last, or
+        // more.
+        let mut levels = 0;
+        let mut below = 0;
+        for n in 0..7 {
+            let files = self
+                .db
+                .property_int_value(format!("rocksdb.num-files-at-level{n}").as_str())
+                .ok()
+                .flatten()
+                .unwrap_or(0);
+            if files > 0 {
+                levels += 1;
+            }
+            if n > 0 {
+                below += files;
+            }
+        }
+        Some((levels, below))
     }
 }
 
@@ -7331,6 +7426,19 @@ pub struct Lmdb {
     /// for that regime, beside the default a user gets. Durable as the
     /// default is: the flag touches the read path alone.
     nordahead: bool,
+    /// Inside the ordered load (`Engine::ordered_load`): each key above
+    /// `last` goes in with `MDB_APPEND`, which a user loading keys in order
+    /// sets, so LMDB writes it at the tree's end with no search and splits
+    /// a full page by starting the next rather than in half. A key at or
+    /// below `last` is put as any other: the verb is never asked of a key
+    /// it would refuse.
+    ordered: bool,
+    /// The greatest key the store holds while `ordered`, read from the
+    /// tree when the load begins and kept by every write after.
+    last: Option<Vec<u8>>,
+    /// Records the ordered loads appended: the count that says the verb
+    /// fired, read where the load ends (`Engine::appended`).
+    appended: u64,
 }
 
 #[cfg(feature = "lmdb")]
@@ -7379,6 +7487,9 @@ impl Lmdb {
             txn: None,
             nosync: !sync,
             nordahead,
+            ordered: false,
+            last: None,
+            appended: 0,
         })
     }
 
@@ -7525,10 +7636,46 @@ impl Engine for Lmdb {
         // to go before a write, exactly as Supdb's adapter drops its Reader.
         self.txn = None;
         let mut w = self.env.write_txn().map_err(|e| e.to_string())?;
-        for &(k, v) in items {
-            self.db.put(&mut w, k, v).map_err(|e| e.to_string())?;
+        if !self.ordered {
+            for &(k, v) in items {
+                self.db.put(&mut w, k, v).map_err(|e| e.to_string())?;
+            }
+            return w.commit().map_err(|e| e.to_string());
         }
-        w.commit().map_err(|e| e.to_string())
+        let mut appended = 0;
+        for &(k, v) in items {
+            let above = self.last.as_deref().is_none_or(|l| k > l);
+            if above {
+                self.db
+                    .put_with_flags(&mut w, heed::PutFlags::APPEND, k, v)
+                    .map_err(|e| e.to_string())?;
+                appended += 1;
+                let last = self.last.get_or_insert_with(Vec::new);
+                last.clear();
+                last.extend_from_slice(k);
+            } else {
+                self.db.put(&mut w, k, v).map_err(|e| e.to_string())?;
+            }
+        }
+        w.commit().map_err(|e| e.to_string())?;
+        self.appended += appended;
+        Ok(())
+    }
+    fn ordered_load(&mut self, on: bool) -> Res<()> {
+        self.ordered = on;
+        self.last = None;
+        if on {
+            let r = self.env.read_txn().map_err(|e| e.to_string())?;
+            self.last = self
+                .db
+                .last(&r)
+                .map_err(|e| e.to_string())?
+                .map(|(k, _)| k.to_vec());
+        }
+        Ok(())
+    }
+    fn appended(&self) -> Option<u64> {
+        Some(self.appended)
     }
     fn get(&mut self, key: &[u8]) -> Res<usize> {
         let db = self.db;
@@ -7598,6 +7745,16 @@ static STORE_BOUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// Said by the pass before each store it opens (`run.rs`), `None` in core.
 pub fn set_store_bound(bytes: Option<u64>) {
     STORE_BOUND.store(bytes.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The bytes of each value the store is about to hold, set by the pass
+/// beside the keys, for an engine that sizes its write side to the store
+/// (`rocks_write_buffer`). Zero with the keys unsaid.
+static STORE_VALUE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Said by the pass before each store it opens (`run.rs`).
+pub fn set_store_value(bytes: u64) {
+    STORE_VALUE.store(bytes, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// FASTER's sizes for a store of `keys` keys: its hash index's buckets, the
@@ -10390,6 +10547,87 @@ mod tests {
         assert!(!plain.env_flags().contains(heed::EnvFlags::NO_READ_AHEAD));
         drop(plain);
         drop(off);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// LMDB's ordered load takes `MDB_APPEND` for every key above the
+    /// tree's greatest, and a key that is not is put as any other rather
+    /// than refused: the count is the records appended, the reads are the
+    /// records written, and the verb is off again once the load says so.
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn lmdb_appends_an_ordered_load_and_puts_what_is_not_above_it() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-append-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut e = Lmdb::create(&root.join("lmdb"), 1).unwrap();
+        let key = |i: u64| format!("{i:016}").into_bytes();
+        let val = [7u8; 100];
+        // A store that holds a key first: the load reads its greatest.
+        e.write_batch(&[(&key(5000), &val)]).unwrap();
+        assert_eq!(e.appended(), Some(0), "no append outside an ordered load");
+        e.ordered_load(true).unwrap();
+        // 5000 is the tree's greatest: 0..5000 are below it and are put,
+        // 5001.. are above it and appended, and 5000 again is put.
+        let keys: Vec<Vec<u8>> = (0..10_000u64).map(key).collect();
+        for chunk in keys.chunks(1000) {
+            let items: Vec<(&[u8], &[u8])> = chunk.iter().map(|k| (k.as_slice(), &val[..])).collect();
+            e.write_batch(&items).unwrap();
+        }
+        assert_eq!(e.appended(), Some(4999));
+        // A key below the greatest inside the load is put, not refused.
+        e.write_batch(&[(&key(3), &val), (&key(20_000), &val)]).unwrap();
+        assert_eq!(e.appended(), Some(5000));
+        e.ordered_load(false).unwrap();
+        e.write_batch(&[(&key(30_000), &val)]).unwrap();
+        assert_eq!(e.appended(), Some(5000), "the verb ends with the load");
+        for i in (0..10_000u64).chain([20_000, 30_000]) {
+            assert_eq!(e.get(&key(i)).unwrap(), 100, "key {i}");
+        }
+        assert_eq!(e.range(&key(0), 20_000).unwrap(), 10_002 * 100);
+        drop(e);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// RocksDB's write buffers follow the store and its block cache the
+    /// bound: a thirty-second of the records between 64 KiB and the
+    /// guide's 128 MB, and a third of the bound, 256 MB with none.
+    #[test]
+    fn rocksdb_is_sized_from_the_store_and_the_bound() {
+        assert_eq!(rocks_write_buffer(0), None);
+        assert_eq!(rocks_write_buffer(1 << 20), Some(64 << 10));
+        assert_eq!(rocks_write_buffer(64 << 20), Some(2 << 20));
+        assert_eq!(rocks_write_buffer(32 << 30), Some(128 << 20));
+        assert_eq!(rocks_block_cache(0), 256 << 20);
+        assert_eq!(rocks_block_cache(3 << 30), 1 << 30);
+    }
+
+    /// The tuned RocksDB's loaded store has compacted when its sync
+    /// returns: files below level 0, with its write buffers sized to the
+    /// store, where the guide's fixed 128 MB held the whole of it in the
+    /// memtable. Every key reads back through the tree.
+    #[test]
+    fn the_tuned_rocksdb_store_compacts_before_its_reads() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-levels-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let n = 30_000u64;
+        set_store_keys(n);
+        set_store_value(100);
+        let mut e = Rocks::create_tuned(&root.join("rocks")).unwrap();
+        let key = |i: u64| format!("{i:016}").into_bytes();
+        let val = [9u8; 100];
+        let keys: Vec<Vec<u8>> = (0..n).map(key).collect();
+        for chunk in keys.chunks(1000) {
+            let items: Vec<(&[u8], &[u8])> = chunk.iter().map(|k| (k.as_slice(), &val[..])).collect();
+            e.write_batch(&items).unwrap();
+        }
+        e.sync().unwrap();
+        let (levels, below) = e.sst_levels().unwrap();
+        assert!(below > 0, "no file below level 0: the store never compacted");
+        assert!(levels >= 1);
+        for i in (0..n).step_by(97) {
+            assert_eq!(e.get(&key(i)).unwrap(), 100, "key {i}");
+        }
+        drop(e);
         let _ = std::fs::remove_dir_all(&root);
     }
 

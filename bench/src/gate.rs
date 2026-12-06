@@ -57,7 +57,9 @@ pub fn higher_is_better(quantity: &str) -> Option<bool> {
         "open_ms" | "first_read_us" | "unrecovered_batches" => false,
         // The audit's (`is_audit`): named, and judged by nobody.
         "group_bytes" | "process_bytes" => false,
-        "room_above_bytes" => true,
+        "room_above_bytes" | "appended_per_record" | "sst_levels" | "sst_files_below_l0" => {
+            true
+        }
         _ => return None,
     })
 }
