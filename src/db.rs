@@ -42573,6 +42573,15 @@ impl Reader {
         self.shared.put_maint_err(err(why));
     }
 
+    /// A test's: while `on`, a warm of an attached form file
+    /// (`Options::zpages_warm`) waits before it reads anything, as
+    /// `hold_zpage_build` holds a build; set and lifted from any handle,
+    /// lifted before a settle of the form or the close, which wait for it.
+    #[doc(hidden)]
+    pub fn hold_zpage_warm(&self, on: bool) {
+        Db::set_zhold(&self.shared.zbuild_hold, ZHOLD_WARM, on);
+    }
+
     /// A test's: `Db::hold_readable_landing` from a handle.
     #[doc(hidden)]
     pub fn hold_readable_landing_from_handle(&self, on: bool) {
@@ -58641,6 +58650,10 @@ fn merge_sync_hold(counts: Option<&Shared>) {
 const ZHOLD_START: u8 = 1;
 const ZHOLD_RENAME: u8 = 2;
 const ZHOLD_WAITING: u8 = 2;
+/// A test's hold on a warm of an attached form file before it reads
+/// anything (`Reader::hold_zpage_warm`), its waiting bit beside it as the
+/// build's are.
+const ZHOLD_WARM: u8 = 16;
 
 /// The holds a store opens with (`Options::zpages_hold_build`,
 /// `Options::zpages_hold_rename`).
@@ -67529,6 +67542,7 @@ impl Maint {
         // before its wake, as a build is (`ZCounts::job_ends`).
         zfile::ZEvents::add(&self.shared.z.warm_starts, 1);
         let shared = self.shared.clone();
+        let hold = self.shared.zbuild_hold.clone();
         let live = self.shared.life.job();
         let spawned = std::thread::Builder::new()
             .name("supdb-zwarm".into())
@@ -67536,7 +67550,13 @@ impl Maint {
                 let _live = live;
                 idle_io_priority();
                 idle_cpu_priority();
-                let r = zfile::warm_file(&path, Some(&flag));
+                // A test's hold before the warm reads anything; in a store
+                // that was crashed the warm ends there, its work undone.
+                let r = if zbuild_hold_wait(&hold, ZHOLD_WARM, Some(&shared.life)) {
+                    Err(err("a warm held in a store that was crashed"))
+                } else {
+                    zfile::warm_file(&path, Some(&flag))
+                };
                 z_job_end(&shared, wake);
                 r
             });

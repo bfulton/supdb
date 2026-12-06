@@ -5267,6 +5267,66 @@ fn the_second_forms_settle_is_woken_by_the_builders_job() {
     settle_woken(&dir, db, &model);
 }
 
+/// The settle waits for a warm of an attached form file as for a build,
+/// and the warm's end wakes it (`Db::wake_counts`): a store whose files
+/// were built, reopened, so that each attached file is cold to the process
+/// and warmed in the settle, with the warm held before it reads; the lift
+/// once the settle has parked on it ends the warm, whose end is counted and
+/// unparks the settle. No test read a warm's end before this, so a warm
+/// whose end woke nothing was left to the segment work's own unpark.
+#[test]
+fn the_second_forms_settle_is_woken_by_a_warms_end() {
+    let (dir, mut db, model) = store_without_form_files("settle-warm", 4000, 0x0AA, |o| {
+        o.zpages_hold_build = true;
+    });
+    db.hold_zpage_build(false);
+    db.zpages_settle().unwrap();
+    let c = db.zpage_counts();
+    assert!(c.form_files > 0 && c.form_files == c.partitions, "{c:?}");
+    db.close().unwrap();
+    let mut db = Db::open(
+        &dir,
+        forced(|o| {
+            o.partition_bytes = Some(32 << 10);
+            o.seal_bytes = 16 << 10;
+            o.l0_trigger = 2;
+            o.zpages_eager = true;
+            o.zpages_warm = true;
+        }),
+    )
+    .unwrap();
+    let h = db.reader().unwrap();
+    h.hold_zpage_warm(true);
+    let before = db.wake_counts().z_job;
+    let ends = db.zpage_counts().job_ends;
+    let lift = std::thread::spawn(move || {
+        let t = std::time::Instant::now();
+        while h.wake_counts().z_job.0 <= before.0 && t.elapsed() < JOB_WALL {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        h.hold_zpage_warm(false);
+    });
+    db.zpages_settle().unwrap();
+    let after = db.wake_counts().z_job;
+    lift.join().unwrap();
+    let c = db.zpage_counts();
+    let (parks, woken) = (after.0 - before.0, after.1 - before.1);
+    assert!(
+        c.warm_starts > 0 && c.builds == 0,
+        "warms and no build: {c:?}"
+    );
+    assert!(c.job_ends > ends, "the warms' ends counted: {c:?}");
+    assert!(parks > 0, "the settle waited for the held warm");
+    assert!(
+        woken >= 1,
+        "the warm's end woke the settle: {parks} parks, {woken} wakes"
+    );
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    check(&db, &model, &keys, "after the warms");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn settle_woken(dir: &Path, mut db: Db, model: &Model) {
     let before = db.wake_counts().z_job;
     let h = db.reader().unwrap();
