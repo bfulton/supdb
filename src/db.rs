@@ -58955,6 +58955,9 @@ impl<const N: usize> Wakers<N> {
 
     /// A wait on the condition begun: a slot taken for this thread, or
     /// none where every slot is held, and the wait polls on its floor.
+    /// Out of line, as the rest of a wait's bookkeeping is: the waits are
+    /// inline in their callers, and their turns are the callers' count.
+    #[inline(never)]
     fn enter(&self) -> Waiting<'_, N> {
         let slot = self.slots.iter().find(|s| {
             !s.held.load(AtomicOrdering::Relaxed)
@@ -59021,12 +59024,19 @@ impl<const N: usize> Waiting<'_, N> {
     fn arm(&self) {
         if let Some(s) = self.slot {
             if s.thread.load(AtomicOrdering::Relaxed).is_null() {
-                if let Ok(p) = WAKE_ME.try_with(|me| std::sync::Arc::into_raw(me.clone())) {
-                    s.thread.store(p.cast_mut(), AtomicOrdering::Release);
-                }
+                Waiting::<N>::name(s);
             }
         }
         std::sync::atomic::fence(AtomicOrdering::SeqCst);
+    }
+
+    /// This thread named in `s`.
+    #[cold]
+    #[inline(never)]
+    fn name(s: &WakeSlot) {
+        if let Ok(p) = WAKE_ME.try_with(|me| std::sync::Arc::into_raw(me.clone())) {
+            s.thread.store(p.cast_mut(), AtomicOrdering::Release);
+        }
     }
 
     /// A turn's sleep, to a wake or the floor.
@@ -59046,6 +59056,7 @@ impl<const N: usize> Waiting<'_, N> {
 }
 
 impl<const N: usize> Drop for Waiting<'_, N> {
+    #[inline(never)]
     fn drop(&mut self) {
         if let Some(s) = self.slot {
             let p = s.thread.swap(std::ptr::null_mut(), AtomicOrdering::Acquire);
