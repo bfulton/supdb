@@ -5251,6 +5251,114 @@ fn a_build_in_flight_when_a_merge_retires_its_target_is_cancelled_and_counted() 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The second form's settle waits for the builder's job, and the job's
+/// end wakes it (`Db::wake_counts`): with the build held before its first
+/// write, the settle parks on it, and the lift ends the build, whose end
+/// unparks the settle. The settle is the segment work's own thread's
+/// (`MaintAsk::ZSettle`); inline the writer builds each file itself.
+#[test]
+fn the_second_forms_settle_is_woken_by_the_builders_job() {
+    // No warms, whose ends wake the settle too: the build's end is the
+    // wake under test.
+    let (dir, db, model) = store_without_form_files("settle-wake", 4000, 0x0A9, |o| {
+        o.zpages_hold_build = true;
+        o.zpages_warm = false;
+    });
+    settle_woken(&dir, db, &model);
+}
+
+/// The settle waits for a warm of an attached form file as for a build,
+/// and the warm's end wakes it (`Db::wake_counts`): a store whose files
+/// were built, reopened, so that each attached file is cold to the process
+/// and warmed in the settle, with the warm held before it reads; the lift
+/// once the settle has parked on it ends the warm, whose end is counted and
+/// unparks the settle. No test read a warm's end before this, so a warm
+/// whose end woke nothing was left to the segment work's own unpark.
+#[test]
+fn the_second_forms_settle_is_woken_by_a_warms_end() {
+    let (dir, mut db, model) = store_without_form_files("settle-warm", 4000, 0x0AA, |o| {
+        o.zpages_hold_build = true;
+    });
+    db.hold_zpage_build(false);
+    db.zpages_settle().unwrap();
+    let c = db.zpage_counts();
+    assert!(c.form_files > 0 && c.form_files == c.partitions, "{c:?}");
+    db.close().unwrap();
+    let mut db = Db::open(
+        &dir,
+        forced(|o| {
+            o.partition_bytes = Some(32 << 10);
+            o.seal_bytes = 16 << 10;
+            o.l0_trigger = 2;
+            o.zpages_eager = true;
+            o.zpages_warm = true;
+        }),
+    )
+    .unwrap();
+    let h = db.reader().unwrap();
+    h.hold_zpage_warm(true);
+    db.set_wait_floor(std::time::Duration::from_secs(30));
+    let before = db.wake_counts().z_job;
+    let ends = db.zpage_counts().job_ends;
+    let lift = std::thread::spawn(move || {
+        let t = std::time::Instant::now();
+        while h.wake_counts().z_job.0 <= before.0
+            && t.elapsed() < std::time::Duration::from_secs(20)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        h.hold_zpage_warm(false);
+    });
+    db.zpages_settle().unwrap();
+    let after = db.wake_counts().z_job;
+    lift.join().unwrap();
+    let c = db.zpage_counts();
+    let (parks, woken) = (after.0 - before.0, after.1 - before.1);
+    assert!(
+        c.warm_starts > 0 && c.builds == 0,
+        "warms and no build: {c:?}"
+    );
+    assert!(c.job_ends > ends, "the warms' ends counted: {c:?}");
+    assert!(parks > 0, "the settle waited for the held warm");
+    assert!(
+        woken >= 1,
+        "the warm's end woke the settle: {parks} parks, {woken} wakes"
+    );
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    check(&db, &model, &keys, "after the warms");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn settle_woken(dir: &Path, mut db: Db, model: &Model) {
+    // The settle's one way out of a park its wake (`Reader::set_wait_floor`).
+    db.set_wait_floor(std::time::Duration::from_secs(30));
+    let before = db.wake_counts().z_job;
+    let h = db.reader().unwrap();
+    let lift = std::thread::spawn(move || {
+        let t = std::time::Instant::now();
+        while h.wake_counts().z_job.0 <= before.0
+            && t.elapsed() < std::time::Duration::from_secs(20)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        h.hold_zpage_build(false);
+    });
+    db.zpages_settle().unwrap();
+    let after = db.wake_counts().z_job;
+    lift.join().unwrap();
+    let (parks, woken) = (after.0 - before.0, after.1 - before.1);
+    assert!(parks > 0, "the settle waited for the held build");
+    assert!(
+        woken >= 1,
+        "the build's end woke the settle: {parks} parks, {woken} wakes"
+    );
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    check(&db, model, &keys, "after the woken settle");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn a_finished_build_whose_target_died_leaves_no_file() {
     // The other side of the same race: the build is past its last look at

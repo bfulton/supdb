@@ -92,6 +92,7 @@ fn a_merge_planned_with_fences_a_landing_old_takes_the_partitions_standing_after
     // landing; the third's landing finds the range due again, its pieces
     // the merge's inputs, and plans a merge it must wait for.
     db.hold_merge_landing(true);
+    let mut joins_from = None;
     for round in 0..3u32 {
         for i in 0..400u32 {
             let k = format!("key-00000-{round}{i:04}").into_bytes();
@@ -103,10 +104,20 @@ fn a_merge_planned_with_fences_a_landing_old_takes_the_partitions_standing_after
         if round == 1 {
             db.plan_joins_merge(true);
         }
+        if round == 2 {
+            // The join's one way out its wake (`Reader::set_wait_floor`).
+            db.set_wait_floor(std::time::Duration::from_secs(30));
+            joins_from = Some(db.wake_counts().merge);
+        }
         db.seal().unwrap();
     }
+    // Lifted once the join has parked: its flag is set before its first
+    // look, so a merge let go on the flag alone could end before the
+    // join's second look, which then never parked. The parks are counted
+    // from before the seal whose landing plans the join.
+    let from = joins_from.expect("the third seal's baseline");
     let t = std::time::Instant::now();
-    while !db.merge_plan_joining() {
+    while !db.merge_plan_joining() || db.wake_counts().merge.0 <= from.0 {
         assert!(
             t.elapsed().as_secs() < 30,
             "the planner never waited to join the merge in flight"
@@ -115,6 +126,15 @@ fn a_merge_planned_with_fences_a_landing_old_takes_the_partitions_standing_after
     }
     db.hold_merge_landing(false);
     db.settle().unwrap();
+    // The join waited for the held merge's end, and the end woke it, as
+    // it wakes whoever waits for it rather than leave the wait to its
+    // clock (`Db::wake_counts`).
+    let (parks, woken) = db.wake_counts().merge;
+    let (parks, woken) = (parks - from.0, woken - from.1);
+    assert!(
+        parks > 0 && woken >= 1,
+        "the merge's end woke the join: {parks} parks, {woken} wakes"
+    );
     db.plan_joins_merge(false);
     db.settle().unwrap();
     let after = partition_fences(&d);
