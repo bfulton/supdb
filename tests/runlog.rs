@@ -1986,32 +1986,114 @@ fn a_run_begun_over_something_unsynced_does_not_say_otherwise() {
 /// A run's file from before runs took sequence numbers names no start, and
 /// is taken as those were, wherever it stands: a store a release from
 /// before was killed over opens with what that release would have found.
+/// The note out of a run's superblock page, as a tear that kept none of
+/// the page it is on leaves it.
+fn note_lost(d: &Path, id: u64) {
+    use std::os::unix::fs::FileExt;
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(run_file(d, id))
+        .unwrap();
+    f.write_all_at(&[0u8; 512], 2048).unwrap();
+}
+
+/// A run with no note to read, in a store whose runs take numbers, held
+/// nothing a returned sync covered: the note is the file's first bytes,
+/// and any sync of the file covered it. Its records stand past where the
+/// history ends and are not served, and the file goes; the store goes on
+/// from there. (A store from before runs took numbers reads such a run as
+/// it stands: `db::store_format`'s
+/// `a_run_with_no_note_in_a_version_one_store_is_taken_as_it_stands`.)
 #[test]
-fn a_run_that_names_no_start_is_taken_as_it_stands() {
-    let d = dir("legacy");
-    let mut db = Db::create(&d, buffered()).unwrap();
+fn a_run_with_no_note_holds_nothing_a_sync_promised() {
+    let d = dir("noteless");
+    let mut db = Db::create(&d, torn(buffered())).unwrap();
     db.hold_seal_landing(true);
     for b in 0..3 {
         ordered_batch(&mut db, b);
     }
     db.crash();
-    // The note out of the superblock page, as a file from before has it.
-    use std::os::unix::fs::FileExt;
-    let f = std::fs::OpenOptions::new()
-        .write(true)
-        .open(run_file(&d, 0))
-        .unwrap();
-    f.write_all_at(&[0u8; 24], 2048).unwrap();
-    drop(f);
-    let db = Db::open(&d, buffered()).unwrap();
+    note_lost(&d, 0);
+    let mut db = Db::open(&d, inline(buffered())).unwrap();
     for b in 0..3 {
-        assert!(holds(&db, b), "batch {b} of a run from before");
+        assert!(!holds(&db, b), "batch {b} of a run with no note is served");
     }
     assert!(
-        names(&d, "cov-").is_empty(),
-        "a run with no numbers was noted"
+        begun_runs(&d).is_empty(),
+        "the run is still there: {:?}",
+        begun_runs(&d)
     );
+    for b in 0..3 {
+        ordered_batch(&mut db, b);
+    }
+    db.close().unwrap();
+    let db = Db::open(&d, buffered()).unwrap();
+    for b in 0..3 {
+        assert!(holds(&db, b), "batch {b}, written again, is not there");
+    }
     drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The state the tests' file layer found (`tests/power.rs`): the first of
+/// two runs cut short, and the second's note torn away with its last
+/// commit standing whole. Neither note was synced, so the second run's
+/// commit is past a gap in the history, and nothing of it is served
+/// beside the first run's prefix.
+#[test]
+fn a_run_with_no_note_past_a_run_cut_short_is_not_served() {
+    let d = dir("noteless-past");
+    let mut db = Db::create(&d, torn(buffered())).unwrap();
+    let (n, second) = two_runs(&mut db, &d, 3);
+    db.crash();
+    let first = run_file(&d, 0);
+    let len = std::fs::metadata(&first).unwrap().len();
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&first)
+        .unwrap();
+    f.set_len(len - (256 << 10)).unwrap();
+    drop(f);
+    note_lost(&d, 1);
+    let db = Db::open(&d, inline(buffered())).unwrap();
+    let kept = (0..n).take_while(|&b| holds(&db, b)).count() as u64;
+    assert!(kept > 0 && kept < second, "{kept} kept of {second}");
+    for b in kept..n {
+        assert!(
+            !holds(&db, b),
+            "batch {b} is there and batch {kept}, committed before it, is not"
+        );
+    }
+    assert!(begun_runs(&d).is_empty(), "{:?}", begun_runs(&d));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A run with no note whose markers name a sync had its note on the
+/// device, which has lost it since: the open refuses, and leaves the
+/// directory as it found it.
+#[test]
+fn a_run_whose_note_a_sync_covered_and_is_gone_is_refused() {
+    let d = dir("noteless-synced");
+    let mut db = Db::create(&d, torn(buffered())).unwrap();
+    db.hold_seal_landing(true);
+    ordered_batch(&mut db, 0);
+    db.sync().unwrap();
+    for b in 1..3 {
+        ordered_batch(&mut db, b);
+    }
+    db.crash();
+    note_lost(&d, 0);
+    let before = names(&d, "");
+    let len = std::fs::metadata(run_file(&d, 0)).unwrap().len();
+    let e = Db::open(&d, inline(buffered())).err().expect("refused");
+    assert!(e.to_string().contains("has no note to read"), "{e}");
+    assert_eq!(
+        names(&d, ""),
+        before,
+        "the refused open changed the directory"
+    );
+    assert_eq!(std::fs::metadata(run_file(&d, 0)).unwrap().len(), len);
     let _ = std::fs::remove_dir_all(&d);
 }
 

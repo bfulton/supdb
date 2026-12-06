@@ -10964,6 +10964,20 @@ impl RunWalk {
         named
     }
 
+    /// Whether any marker standing whole in the file, inside the walk or
+    /// past it, names bytes a returned sync had covered
+    /// (`DIRECT_MARK_NAMED`): what says a run's file was synced once, and
+    /// with it the note in its first bytes.
+    fn names_a_sync(&self) -> bool {
+        let Some(map) = self.map.as_ref() else {
+            return false;
+        };
+        // SAFETY: the walk's own read-only mapping of the file, which
+        // nothing writes while the open that walked it decides.
+        let buf: &[u8] = unsafe { std::slice::from_raw_parts(map.as_ptr(), map.len()) };
+        RunWalk::named_from(buf, RunWalk::BASE) > RunWalk::BASE as u64
+    }
+
     /// One record of a run's stream at the start of `rest`: its key, its
     /// one inline value, and the record's length. None for anything else,
     /// which is where a walk ends.
@@ -21419,6 +21433,52 @@ mod store_format {
     /// sequence of `m`'s parity, the other for the next.
     fn slot_after(m: &Manifest, seq: u64) -> &'static str {
         MANIFEST_SLOTS[(m.slot + (seq.wrapping_sub(m.seq) % 2) as usize) % 2]
+    }
+
+    /// A run with no note in a store from before runs took numbers
+    /// (version 1, whose slots carry no version) is taken as it stands, as
+    /// that release took it; in a store of any later version the same file
+    /// holds nothing a sync promised (`tests/runlog.rs`,
+    /// `a_run_with_no_note_holds_nothing_a_sync_promised`).
+    #[test]
+    fn a_run_with_no_note_in_a_version_one_store_is_taken_as_it_stands() {
+        let d = fresh("format-noteless-v1");
+        let opts = Options {
+            sync: SyncPolicy::EveryN(u32::MAX),
+            seal_bytes: 1 << 20,
+            zpages: ZPages::Off,
+            ..Options::default()
+        };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        db.hold_seal_landing(true);
+        for i in 0..300u64 {
+            db.append(format!("{i:016}").as_bytes(), b"v");
+            if i % 100 == 99 {
+                db.commit().unwrap();
+            }
+        }
+        db.crash();
+        let run = d.join("direct-00000000.tmp");
+        {
+            use std::os::unix::fs::FileExt;
+            let f = std::fs::OpenOptions::new().write(true).open(&run).unwrap();
+            f.write_all_at(&[0u8; RUN_NOTE_BYTES], RUN_NOTE_OFF as u64)
+                .unwrap();
+        }
+        // The newest slot again with no version: a version-1 store.
+        let m = manifest_read_all(&d).unwrap().0.remove(0);
+        let old = manifest_encode_as(m.seq + 1, m.covered, &m.names, &[], None);
+        std::fs::write(d.join(slot_after(&m, m.seq + 1)), old).unwrap();
+        assert_eq!(manifest_read_all(&d).unwrap().0[0].format, 1);
+        let db = Db::open(&d, opts).unwrap();
+        for i in [0u64, 150, 299] {
+            let mut got = 0;
+            db.read_all(format!("{i:016}").as_bytes(), |_| got += 1)
+                .unwrap();
+            assert_eq!(got, 1, "key {i} of the run");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     fn a_store(name: &str) -> (PathBuf, Manifest) {
@@ -44397,6 +44457,10 @@ impl Db {
         // says what that one did, since it names those partitions before
         // they are walked below; a store with no slot has no partition.
         let clean = manifest.as_ref().is_none_or(|m| m.clean);
+        // Whether the store's runs take numbers (`RUN_NOTE_OFF`): every
+        // version from 2 on; a store with no slot is from before slots,
+        // and before them.
+        let numbered = manifest.as_ref().is_some_and(|m| m.format >= 2);
         let (sealed, mut live) = match manifest {
             Some(m) => (m.covered, m.names),
             None => {
@@ -44431,7 +44495,7 @@ impl Db {
         // And every run of ordered ingest the open will take, walked here
         // once for all that follows: one whose markers name a commit the
         // walk does not reach is refused with the others.
-        let mut run_walks = Db::run_refusals(dir, &listed, sealed, &live)?;
+        let mut run_walks = Db::run_refusals(dir, &listed, sealed, &live, numbered)?;
         // The last life kept a directory failure it could not guard
         // (`DIR_LOST_MARK`): its names, seen here in the kernel's cache, may
         // be ones the failed fsync dropped, which an fsync through this
@@ -44632,6 +44696,7 @@ impl Db {
         // found them, and the next run's id is reserved past theirs, so
         // the file the segment work makes for it is not one of them.
         let mut empty_tmps: Vec<(u64, PathBuf)> = Vec::new();
+        let mut noteless: Vec<PathBuf> = Vec::new();
         for (id, tmp) in direct_tmps {
             if vault::len(&tmp).is_ok_and(|n| n == 0) {
                 empty_tmps.push((id, tmp));
@@ -44639,10 +44704,19 @@ impl Db {
             }
             let named = live.iter().any(|n| Db::name_id(n) == Some(id));
             match SegmentWriter::run_start_of(&tmp)? {
+                // A temp file whose id the manifest names is a close that
+                // published and never unlinked it.
+                None if named => {
+                    let _ = vault::remove_file(&tmp);
+                }
+                // In a store whose runs take numbers, a run with no note
+                // to read held nothing a returned sync covered
+                // (`run_refusals`): it stands past where the history ends,
+                // and goes with the runs that stand past it, once every
+                // run is asked.
+                None if numbered => noteless.push(tmp),
                 // A run from before runs took numbers: taken as those
-                // were, wherever it stands. A temp file whose id the
-                // manifest already names is a close that published and
-                // never unlinked it.
+                // were, wherever it stands.
                 None => {
                     if !named {
                         let run = Db::run_walked(&mut run_walks, id, &tmp)?;
@@ -44783,13 +44857,22 @@ impl Db {
                     ));
                 }
             }
-            let cut = !runs.is_empty();
+            let cut = !runs.is_empty() || !noteless.is_empty();
             for (_, (_, tmp, _)) in std::mem::take(&mut runs) {
+                vault::remove_file(&tmp)?;
+            }
+            for tmp in std::mem::take(&mut noteless) {
                 vault::remove_file(&tmp)?;
             }
             if cut {
                 vault::sync_dir(dir)?;
             }
+        }
+        if !noteless.is_empty() {
+            for tmp in std::mem::take(&mut noteless) {
+                vault::remove_file(&tmp)?;
+            }
+            vault::sync_dir(dir)?;
         }
         (slot, synced) = (slots.slot, slots.synced);
         let mut wal_ids: Vec<u64> = Vec::new();
@@ -46193,6 +46276,7 @@ impl Db {
         listed: &[String],
         sealed: u64,
         live: &[String],
+        numbered: bool,
     ) -> Result<RunWalks> {
         let mut walks = RunWalks::new();
         for name in listed {
@@ -46222,6 +46306,18 @@ impl Db {
             }
             let run = SegmentWriter::walk_run(&tmp)?;
             run.whole(&tmp)?;
+            // In a store whose runs take numbers, a run with no note to
+            // read had none written to the device: the note is the file's
+            // first bytes, and any sync of the file that returned covered
+            // it. One whose markers name a sync had its note on the
+            // device, and has lost it since.
+            if numbered && SegmentWriter::run_start_of(&tmp)?.is_none() && run.names_a_sync() {
+                return Err(err(&format!(
+                    "refused: the run of ordered ingest in {} has no note to read, and a \
+                     marker in it names a sync that covered its first bytes",
+                    tmp.display()
+                )));
+            }
             walks.insert(id, run);
         }
         Ok(walks)
