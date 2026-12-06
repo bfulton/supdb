@@ -72508,11 +72508,7 @@ mod finish_coding {
     /// a settle's or a close's for every build to end (`z_finish_wait`)
     /// -- are woken by the build's end (`Shared::z_finish_wakers`): here
     /// the wait for a build held at its start, woken once the hold lifts
-    /// and the build ends. A wait whose floor ran out in the moment between
-    /// the build's count going down and its wake reading the slot ends
-    /// unwoken, as it may: under qemu, where a build outlasts the floor,
-    /// one run did. So up to three builds, each a wait of its own, and one
-    /// of them woken; a wake taken away wakes none.
+    /// and the build ends.
     #[test]
     fn the_end_of_a_finish_build_wakes_its_waiters() {
         let base =
@@ -72544,42 +72540,34 @@ mod finish_coding {
             trace: false,
             epoch: std::time::Instant::now(),
         };
-        let mut runs = Vec::new();
-        for attempt in 0..3u64 {
-            let name = Db::seg_name(8 + attempt, 8 + attempt);
-            std::fs::copy(segs.join(Db::seg_name(7, 7)), segs.join(&name)).unwrap();
-            let before = db.shared.z_finish_wakers.counts();
-            db.shared
-                .zbuild_hold
-                .fetch_or(ZHOLD_START, AtomicOrdering::AcqRel);
-            finish.build(&name);
-            // Lifted once the wait has parked, or at a deadline past which
-            // the test fails on its count.
-            let shared = db.shared.clone();
-            let lift = std::thread::spawn(move || {
-                let t = std::time::Instant::now();
-                while shared.z_finish_wakers.counts().0 <= before.0
-                    && t.elapsed() < std::time::Duration::from_secs(60)
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                shared
-                    .zbuild_hold
-                    .fetch_and(!ZHOLD_START, AtomicOrdering::AcqRel);
-            });
-            z_finish_wait(&db.shared);
-            let after = db.shared.z_finish_wakers.counts();
-            lift.join().unwrap();
-            assert!(after.0 > before.0, "the wait parked for the held build");
-            runs.push((after.0 - before.0, after.1 - before.1));
-            if after.1 > before.1 {
-                break;
+        let before = db.shared.z_finish_wakers.counts();
+        db.shared
+            .zbuild_hold
+            .fetch_or(ZHOLD_START, AtomicOrdering::AcqRel);
+        finish.build(&name);
+        // Lifted once the wait has parked, or at a deadline past which the
+        // test fails on its count.
+        let shared = db.shared.clone();
+        let lift = std::thread::spawn(move || {
+            let t = std::time::Instant::now();
+            while shared.z_finish_wakers.counts().0 <= before.0
+                && t.elapsed() < std::time::Duration::from_secs(60)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
-        }
+            shared
+                .zbuild_hold
+                .fetch_and(!ZHOLD_START, AtomicOrdering::AcqRel);
+        });
+        z_finish_wait(&db.shared);
+        let after = db.shared.z_finish_wakers.counts();
+        lift.join().unwrap();
+        assert!(after.0 > before.0, "the wait parked for the held build");
         assert!(
-            runs.iter().any(|&(_, woken)| woken > 0),
-            "a build's end woke its wait in none of {} (parks, wakes): {runs:?}",
-            runs.len()
+            after.1 > before.1,
+            "the build's end woke its wait: {} parks, {} wakes",
+            after.0 - before.0,
+            after.1 - before.1
         );
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&base);
@@ -73875,64 +73863,51 @@ mod wakes {
     /// the end and joins it; its handle reads finished only after the
     /// thread's exit, which the wake precedes, so the wait reads the end
     /// the thread set (`SealReadable::ended`).
-    /// A wait whose floor runs out as the thread ends ends unwoken, as it
-    /// may, so up to three seals, each on a store of its own, and one of
-    /// them woken; a wake taken away wakes none.
     #[test]
     fn a_seal_thread_that_ends_unnamed_wakes_its_join() {
-        let mut runs = Vec::new();
-        for attempt in 0..3 {
-            let dir = std::env::temp_dir().join(format!(
-                "supdb-next-seal-end-{}-{attempt}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            let mut db = Db::create(
-                &dir,
-                Options {
-                    publish_in_background: false,
-                    ..Options::default()
-                },
-            )
-            .unwrap();
-            // SAFETY: nothing else of the store runs to replace the state.
-            let table = unsafe { &*db.shared.state.load(AtomicOrdering::Acquire) }
-                .mem
-                .clone();
-            // The job ends once the join has parked on it, counted from
-            // before the hand, or at a deadline past which the test fails
-            // on its count.
-            let before = db.wake_counts().seal;
-            let shared = db.shared.clone();
-            let _ = db.hand_seal(
-                move |_| {
-                    let t = std::time::Instant::now();
-                    while shared.seal_wakers.counts().0 <= before.0
-                        && t.elapsed() < std::time::Duration::from_secs(60)
-                    {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                    }
-                    Err(err("a seal that fails before it names anything"))
-                },
-                table,
-                Vec::new(),
-                None,
-                false,
-            );
-            assert!(db.land_seal().is_err(), "the seal's failure answered");
-            let after = db.wake_counts().seal;
-            assert!(after.0 > before.0, "the join waited for the seal");
-            drop(db);
-            let _ = std::fs::remove_dir_all(&dir);
-            runs.push((after.0 - before.0, after.1 - before.1));
-            if after.1 > before.1 {
-                break;
-            }
-        }
-        assert!(
-            runs.iter().any(|&(_, woken)| woken > 0),
-            "the seal's end woke its join in none of {} (parks, wakes): {runs:?}",
-            runs.len()
+        let dir = std::env::temp_dir().join(format!("supdb-next-seal-end-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Db::create(
+            &dir,
+            Options {
+                publish_in_background: false,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        // SAFETY: nothing else of the store runs to replace the state.
+        let table = unsafe { &*db.shared.state.load(AtomicOrdering::Acquire) }
+            .mem
+            .clone();
+        // The job ends once the join has parked on it, counted from before
+        // the hand, or at a deadline past which the test fails on its count.
+        let before = db.wake_counts().seal;
+        let shared = db.shared.clone();
+        let _ = db.hand_seal(
+            move |_| {
+                let t = std::time::Instant::now();
+                while shared.seal_wakers.counts().0 <= before.0
+                    && t.elapsed() < std::time::Duration::from_secs(60)
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(err("a seal that fails before it names anything"))
+            },
+            table,
+            Vec::new(),
+            None,
+            false,
         );
+        assert!(db.land_seal().is_err(), "the seal's failure answered");
+        let after = db.wake_counts().seal;
+        assert!(after.0 > before.0, "the join waited for the seal");
+        assert!(
+            after.1 > before.1,
+            "the seal's end woke its join: {} parks, {} wakes",
+            after.0 - before.0,
+            after.1 - before.1
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
