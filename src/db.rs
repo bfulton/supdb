@@ -20468,7 +20468,10 @@ impl KeySource for StreamKeys<'_> {
     #[inline(always)]
     fn at(&self, i: usize) -> (&[u8], u32) {
         let (key, rec) = self.0.stream_key_rec(i);
-        (key, u32::try_from(rec).expect("a record section the flat index addresses"))
+        (
+            key,
+            u32::try_from(rec).expect("a record section the flat index addresses"),
+        )
     }
 }
 
@@ -21586,7 +21589,11 @@ mod store_format {
             DIRECT_MARK_NAMED,
         );
         assert_eq!(
-            (STORE_FORMAT_ONE_BEFORE, STORE_FORMAT_ONE_FNV, STORE_FORMAT_ONE),
+            (
+                STORE_FORMAT_ONE_BEFORE,
+                STORE_FORMAT_ONE_FNV,
+                STORE_FORMAT_ONE
+            ),
             (3, 5, 7)
         );
         assert_eq!(
@@ -34196,7 +34203,9 @@ impl Reader {
     #[inline(always)]
     fn placed_may_hold(&self, seg: &Seg, key: &[u8], kw: &Cell<KeyWord>) -> bool {
         debug_assert!(!seg.below_lo(key) && seg.hi.as_ref().is_none_or(|h| key < h.as_slice()));
-        seg.bloom.as_ref().is_none_or(|b| b.maybe_contains_word(seg.word(key, kw)))
+        seg.bloom
+            .as_ref()
+            .is_none_or(|b| b.maybe_contains_word(seg.word(key, kw)))
     }
 
     /// The live table's read of `key` where it is a shared table of
@@ -34598,7 +34607,11 @@ impl Reader {
     /// the read's places for it, since as a closure it was a call and fifty
     /// instructions of every read.
     #[inline(always)]
-    fn place<'s>(st: &'s State, key: &[u8], kw: &Cell<KeyWord>) -> (usize, &'s [std::sync::Arc<Seg>]) {
+    fn place<'s>(
+        st: &'s State,
+        key: &[u8],
+        kw: &Cell<KeyWord>,
+    ) -> (usize, &'s [std::sync::Arc<Seg>]) {
         let at = st.part_of(key);
         Reader::place_at(st, key, at, kw, true)
     }
@@ -71940,7 +71953,11 @@ mod put_index {
 
     /// A family of `draws` hashes over `keys`: each draw's mean walk and
     /// longest walk (`walk`), `hash` given the draw's number.
-    fn family(keys: &[Vec<u8>], draws: u64, hash: impl Fn(u64, &[u8], usize) -> u64) -> (Vec<f64>, Vec<f64>) {
+    fn family(
+        keys: &[Vec<u8>],
+        draws: u64,
+        hash: impl Fn(u64, &[u8], usize) -> u64,
+    ) -> (Vec<f64>, Vec<f64>) {
         (0..draws)
             .map(|d| {
                 let (m, x) = walk(keys.len(), |i| hash(d, &keys[i], i));
@@ -71954,10 +71971,17 @@ mod put_index {
     /// and the two-sample Kolmogorov-Smirnov statistic of its per-draw means,
     /// and of its per-draw longest walks, against the reference's, under
     /// the critical value at 0.001.
-    fn walks_as_random(f: &(Vec<f64>, Vec<f64>), r: &(Vec<f64>, Vec<f64>)) -> std::result::Result<(), String> {
+    fn walks_as_random(
+        f: &(Vec<f64>, Vec<f64>),
+        r: &(Vec<f64>, Vec<f64>),
+    ) -> std::result::Result<(), String> {
         let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
         let crit = (-(0.001f64 / 2.0).ln() / 2.0).sqrt() * (2.0 / f.0.len() as f64).sqrt();
-        let (dm, kmean, kmax) = (mean(&f.0) / mean(&r.0) - 1.0, ks(&f.0, &r.0), ks(&f.1, &r.1));
+        let (dm, kmean, kmax) = (
+            mean(&f.0) / mean(&r.0) - 1.0,
+            ks(&f.0, &r.0),
+            ks(&f.1, &r.1),
+        );
         if dm.abs() > 0.01 || kmean >= crit || kmax >= crit {
             return Err(format!(
                 "mean {:+.2}% of the reference's, KS {kmean:.3} on the means and {kmax:.3} on the \
@@ -72010,7 +72034,12 @@ mod put_index {
                 fold(a ^ 0x9E37_79B9_7F4A_7C15, b ^ 0xD6E8_FEB8_6659_FD93)
             });
             let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
-            let range = |v: &[f64]| (v.iter().cloned().fold(f64::MAX, f64::min), v.iter().cloned().fold(0.0, f64::max));
+            let range = |v: &[f64]| {
+                (
+                    v.iter().cloned().fold(f64::MAX, f64::min),
+                    v.iter().cloned().fold(0.0, f64::max),
+                )
+            };
             let mut cap = INDEX_FIRST_SLOTS;
             while index_full(n, cap) {
                 cap *= 2;
@@ -72039,8 +72068,14 @@ mod put_index {
             if let Err(e) = walks_as_random(&ours, &reference) {
                 panic!("{n} keys, the seeded hash: {e}");
             }
-            assert!(walks_as_random(&single, &reference).is_err(), "{n}: the seeded fold passed");
-            assert!(walks_as_random(&before, &reference).is_err(), "{n}: the hash before seeds passed");
+            assert!(
+                walks_as_random(&single, &reference).is_err(),
+                "{n}: the seeded fold passed"
+            );
+            assert!(
+                walks_as_random(&before, &reference).is_err(),
+                "{n}: the hash before seeds passed"
+            );
         }
     }
 

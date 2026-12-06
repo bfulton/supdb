@@ -105,7 +105,13 @@ fn minus(a: SlotSteps, b: SlotSteps) -> SlotSteps {
 /// each take, by phase: the load's, the flush's and the read's.
 fn steps_of(name: &str, keys: &[Vec<u8>]) -> [SlotSteps; 3] {
     let d = scratch(name);
-    let mut db = Db::create(&d, Options { ..common::options() }).unwrap();
+    let mut db = Db::create(
+        &d,
+        Options {
+            ..common::options()
+        },
+    )
+    .unwrap();
     let t0 = slot_steps();
     for (i, k) in keys.iter().enumerate() {
         db.put(k, b"v");
@@ -125,10 +131,13 @@ fn steps_of(name: &str, keys: &[Vec<u8>]) -> [SlotSteps; 3] {
     let t2 = slot_steps();
     for k in keys {
         let mut got = 0;
-        db.read_all(k, vf(&mut |v| {
-            assert_eq!(v, b"v");
-            got += 1;
-        }))
+        db.read_all(
+            k,
+            vf(&mut |v| {
+                assert_eq!(v, b"v");
+                got += 1;
+            }),
+        )
         .unwrap();
         assert_eq!(got, 1, "every key found in the segment");
     }
@@ -143,8 +152,15 @@ fn steps_of(name: &str, keys: &[Vec<u8>]) -> [SlotSteps; 3] {
 /// chosen keys is a step per key already in it, n^2/2 over a load.
 fn held(what: &str, chosen: [SlotSteps; 3], random: [SlotSteps; 3], n: usize) {
     let slack = (n / 100) as u64;
-    for (phase, (c, r)) in ["load", "flush", "read"].iter().zip(chosen.iter().zip(&random)) {
-        for (walk, c, r) in [("fill", c.fill, r.fill), ("lookup", c.lookup, r.lookup), ("live", c.live, r.live)] {
+    for (phase, (c, r)) in ["load", "flush", "read"]
+        .iter()
+        .zip(chosen.iter().zip(&random))
+    {
+        for (walk, c, r) in [
+            ("fill", c.fill, r.fill),
+            ("lookup", c.lookup, r.lookup),
+            ("live", c.live, r.live),
+        ] {
             eprintln!("{what} {phase} {walk}: chosen {c} random {r}");
             assert!(
                 c <= r + r / 2 + slack,
@@ -165,7 +181,10 @@ fn keys_chosen_against_the_hashes_walk_as_random_keys_do() {
 
     // The premise: each set collides under the hash as it was.
     let fold = fold_chosen(N as u64);
-    assert!(fold.iter().all(|k| fold_before(k) == 1), "the fold hashed every chosen key to 1");
+    assert!(
+        fold.iter().all(|k| fold_before(k) == 1),
+        "the fold hashed every chosen key to 1"
+    );
     let fnv = fnv_chosen(N);
     assert!(
         fnv.iter().all(|k| key_hash(k) & 0xffff == 0),
@@ -175,7 +194,10 @@ fn keys_chosen_against_the_hashes_walk_as_random_keys_do() {
     // And the counts move: random keys take steps in every walk, so a
     // walk that never counted would read as no walk at all.
     let r16 = steps_of("random16", &random(N, 16, 1));
-    assert!(r16[0].live > 0 && r16[1].fill > 0 && r16[2].lookup > 0, "{r16:?}");
+    assert!(
+        r16[0].live > 0 && r16[1].fill > 0 && r16[2].lookup > 0,
+        "{r16:?}"
+    );
     held("live table", steps_of("fold", &fold), r16, N);
 
     let r12 = steps_of("random12", &random(N, 12, 2));

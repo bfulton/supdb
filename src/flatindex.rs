@@ -100,7 +100,8 @@ pub(crate) enum Steps {
     Live,
 }
 
-static STEPS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static STEPS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// One step past a key's own slot, counted where debug assertions are on
 /// and compiled away where they are not, so that a walk pays nothing for
@@ -2191,7 +2192,12 @@ impl Seed {
     /// The seed of two words, as a header holds them (`Seed::words`).
     pub const fn from_words(w: [u64; 2]) -> Seed {
         Seed {
-            s: [w[0], w[1], splitmix(w[0] ^ w[1].rotate_left(32)), splitmix(w[1] ^ 0x6A09_E667_F3BC_C909)],
+            s: [
+                w[0],
+                w[1],
+                splitmix(w[0] ^ w[1].rotate_left(32)),
+                splitmix(w[1] ^ 0x6A09_E667_F3BC_C909),
+            ],
         }
     }
 
@@ -2224,7 +2230,11 @@ impl Seed {
         let s = &self.s;
         let len = key.len();
         let rd = |i: usize| u64::from_le_bytes(key[i..i + 8].try_into().expect("eight bytes"));
-        let rd4 = |i: usize| u64::from(u32::from_le_bytes(key[i..i + 4].try_into().expect("four bytes")));
+        let rd4 = |i: usize| {
+            u64::from(u32::from_le_bytes(
+                key[i..i + 4].try_into().expect("four bytes"),
+            ))
+        };
         let (a, b) = if len == 16 {
             (rd(0), rd(8))
         } else if len > 16 {
@@ -2240,7 +2250,8 @@ impl Seed {
         } else if len >= 4 {
             (rd4(0), rd4(len - 4))
         } else if len > 0 {
-            let w = u64::from(key[0]) | u64::from(key[len / 2]) << 8 | u64::from(key[len - 1]) << 16;
+            let w =
+                u64::from(key[0]) | u64::from(key[len / 2]) << 8 | u64::from(key[len - 1]) << 16;
             (w, 0)
         } else {
             (0, 0)
@@ -2358,7 +2369,10 @@ pub fn is_flat(sec: &[u8]) -> bool {
 /// section's seed, from its header.
 fn key_hash_of(sec: &[u8]) -> Option<KeyHash> {
     Some(if rd_u32(sec, 4)? == VERSION {
-        KeyHash::Seeded(Seed::from_words([rd_u64(sec, W_SEED)?, rd_u64(sec, W_SEED + 8)?]))
+        KeyHash::Seeded(Seed::from_words([
+            rd_u64(sec, W_SEED)?,
+            rd_u64(sec, W_SEED + 8)?,
+        ]))
     } else {
         KeyHash::Fnv
     })
@@ -2592,11 +2606,7 @@ impl FlatIndex {
     }
 
     /// Extents for `key`, borrowed from the mapping. No allocation, no decode.
-    pub fn lookup<'a, S: Sect<'a>>(
-        &self,
-        sec: S,
-        key: &[u8],
-    ) -> Option<Exts<'a>> {
+    pub fn lookup<'a, S: Sect<'a>>(&self, sec: S, key: &[u8]) -> Option<Exts<'a>> {
         self.lookup_full(sec, key).map(|(e, _)| e)
     }
 
@@ -2775,11 +2785,7 @@ impl FlatIndex {
     }
 
     /// `lookup`, with the record's tail of inline runs.
-    pub fn lookup_full<'a, S: Sect<'a>>(
-        &self,
-        sec: S,
-        key: &[u8],
-    ) -> Option<(Exts<'a>, &'a [u8])> {
+    pub fn lookup_full<'a, S: Sect<'a>>(&self, sec: S, key: &[u8]) -> Option<(Exts<'a>, &'a [u8])> {
         self.lookup_full_hashed(sec, key, self.key_hash.hash(key))
     }
 
@@ -3007,11 +3013,7 @@ impl FlatIndex {
     /// Returns None if the key is already present -- the caller wants
     /// `slot_of` for that -- or if the table is too full to take another,
     /// which is the load factor `plan` sizes for.
-    pub fn slot_for_insert(
-        &self,
-        sec: &[u8],
-        key: &[u8],
-    ) -> Option<usize> {
+    pub fn slot_for_insert(&self, sec: &[u8], key: &[u8]) -> Option<usize> {
         let hash = sec.get(self.hash.0..self.hash.1)?;
         let h = self.key_hash.hash(key);
         let tag = ((h >> 56) | 1) & 0xff;

@@ -343,7 +343,9 @@ fn index_of_magic(sb: &Super, kh: flatindex::KeyHash) -> Result<()> {
     if (sb.magic == MAGIC) == matches!(kh, flatindex::KeyHash::Seeded(_)) {
         Ok(())
     } else {
-        Err(corrupt("the key index's hash is not the one the superblock's magic names"))
+        Err(corrupt(
+            "the key index's hash is not the one the superblock's magic names",
+        ))
     }
 }
 
@@ -1492,32 +1494,20 @@ impl<B: Bytes> Blob<B> {
     /// decode -- this is the borrow `flatindex` exists to make possible, and
     /// it survives the byte-source abstraction on any source that can lend.
     pub fn lookup(&self, key: &[u8]) -> Option<Exts<'_>> {
-        indexed!(
-            self,
-            |sec, idx| idx.lookup(sec, key),
-            None
-        )
+        indexed!(self, |sec, idx| idx.lookup(sec, key), None)
     }
 
     /// `lookup`, with the record's tail: the bytes of any inline runs, which
     /// `read_exts` needs to serve an extent that names `Ext::INLINE`.
     pub fn lookup_full(&self, key: &[u8]) -> Option<(Exts<'_>, &[u8])> {
-        indexed!(
-            self,
-            |sec, idx| idx.lookup_full(sec, key),
-            None
-        )
+        indexed!(self, |sec, idx| idx.lookup_full(sec, key), None)
     }
 
     /// `lookup_full` with the extents and tail lent to `f` on the index's
     /// frame rather than returned by value; see `FlatIndex::with_lookup`.
     #[inline]
     pub fn with_lookup<R>(&self, key: &[u8], f: impl FnOnce(&[Ext], &[u8]) -> R) -> Option<R> {
-        indexed!(
-            self,
-            |sec, idx| idx.with_lookup(sec, key, f),
-            None
-        )
+        indexed!(self, |sec, idx| idx.with_lookup(sec, key, f), None)
     }
 
     /// `exts_at`, with the record's tail of inline runs.
