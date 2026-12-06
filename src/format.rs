@@ -30,8 +30,22 @@
 /// of that word became `FIXED` and a run of one width lost its per-value
 /// length prefixes; 0007 when a record holding one inline run became compact,
 /// a four-byte header in place of its extent, flagged by the top bit of the
-/// extent count -- which an older reader would take for 32,768 extents.
-pub(crate) const MAGIC: u64 = 0x5355_5044_4200_0007;
+/// extent count -- which an older reader would take for 32,768 extents;
+/// 0008 when the key index's hash was keyed by a seed its header carries
+/// (`flatindex::Seed`), which an older reader would take for FNV-1a's slots
+/// and find no key in.
+///
+/// A file of 0007 is still read, its index by FNV-1a (`MAGIC_FNV`).
+pub(crate) const MAGIC: u64 = 0x5355_5044_4200_0008;
+
+/// The magic before the key index's hash was keyed: a file of it is read,
+/// and its key index is of the version that hashes by FNV-1a.
+pub(crate) const MAGIC_FNV: u64 = 0x5355_5044_4200_0007;
+
+/// The records' layout, which a derived file that copies records verbatim
+/// names (`db::zpages`): that of 0007, which 0008 did not change, so a
+/// form file of a segment of either attaches to the other's records.
+pub(crate) const REC_MAGIC: u64 = MAGIC_FNV;
 
 /// The superblock page: two slots in the first sector-pair of the file, which
 /// a writer alternates between.

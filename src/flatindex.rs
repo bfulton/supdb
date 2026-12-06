@@ -49,12 +49,21 @@ fn enc_phase(what: &str, t: std::time::Instant) {
 
 /// "SFIX", little-endian.
 const MAGIC: u32 = 0x5849_4653;
-const VERSION: u32 = 3;
+/// Version 4 keys the hash (`Seed`), its two words at `W_SEED`; version 3
+/// hashed by FNV-1a (`key_hash`) and is still read. The records are laid
+/// out alike in both (`REC_VERSION`).
+const VERSION: u32 = 4;
+/// The version before the hash was keyed, read by `key_hash`.
+const VERSION_FNV: u32 = 3;
 /// The record format's version, for a derived file that copies records
 /// verbatim (`db::zpages`): its trailer names the version it copied from,
 /// and an engine whose records are laid out otherwise does not attach it.
-/// The one definition; the constant above is its value.
-pub(crate) const REC_VERSION: u32 = VERSION;
+/// The one definition. The records did not change when the hash was keyed,
+/// so it is the version before that, and a form file of either reads.
+pub(crate) const REC_VERSION: u32 = VERSION_FNV;
+/// The header's two words of the seed a version-4 section's hash is keyed
+/// by (`Seed::words`).
+const W_SEED: usize = 176;
 /// Header size, padded so the hash region starts 8-byte aligned.
 ///
 /// Version 1 was 128 and used every slot but the last. Version 2 adds the
@@ -77,6 +86,53 @@ const ASK_RECORD_MAX: usize = 256;
 #[cfg(debug_assertions)]
 thread_local! {
     static RECORDS_ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Which walk a step past a key's own hash slot was taken in
+/// (`slot_steps`).
+#[derive(Clone, Copy)]
+pub(crate) enum Steps {
+    /// A segment's key index being built.
+    Fill,
+    /// A read of a segment's key index.
+    Lookup,
+    /// The live table's index: a put, a read, or a rebuild.
+    Live,
+}
+
+static STEPS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// One step past a key's own slot, counted where debug assertions are on
+/// and compiled away where they are not, so that a walk pays nothing for
+/// the count.
+#[inline(always)]
+pub(crate) fn count_step(kind: Steps) {
+    if cfg!(debug_assertions) {
+        STEPS[kind as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The steps past a key's own hash slot the process's walks have taken,
+/// by walk: the building of segments' key indexes, the reads of them, and
+/// the live table's puts, reads and rebuilds. Counted in a build with
+/// debug assertions -- the tests' -- and zero in every other: what holds a
+/// load, a flush and a read of keys chosen against the hash to the walk
+/// random keys take.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlotSteps {
+    pub fill: u64,
+    pub lookup: u64,
+    pub live: u64,
+}
+
+/// The process's `SlotSteps` so far.
+pub fn slot_steps() -> SlotSteps {
+    let at = |k: Steps| STEPS[k as usize].load(std::sync::atomic::Ordering::Relaxed);
+    SlotSteps {
+        fill: at(Steps::Fill),
+        lookup: at(Steps::Lookup),
+        live: at(Steps::Live),
+    }
 }
 
 /// The records this thread's point reads asked for ahead of their headers
@@ -176,6 +232,7 @@ fn fill_hash(
                 break;
             }
             s = (s + 1) & mask;
+            crate::flatindex::count_step(crate::flatindex::Steps::Fill);
         }
     }
     if !lookahead {
@@ -526,6 +583,8 @@ pub struct Header {
     /// content it covers; zero for a section without one.
     pub crc_off: usize,
     pub piece_shift: u32,
+    /// How the section's keys hash.
+    pub key_hash: KeyHash,
 }
 
 impl Header {
@@ -573,6 +632,7 @@ impl Header {
             fence_stride: rd_usize(sec, 136)?,
             crc_off: checksum_words(sec).ok()?.map_or(0, |w| w.0),
             piece_shift: checksum_words(sec).ok()?.map_or(0, |w| w.1),
+            key_hash: key_hash_of(sec)?,
         })
     }
 }
@@ -1436,8 +1496,9 @@ pub fn stream_trailer<'a>(
     key_at: &dyn Fn(usize) -> &'a [u8],
     each: &mut dyn FnMut(usize) -> (u32, u64),
     generation: u64,
+    seed: Seed,
 ) -> Option<(Vec<u8>, Vec<u8>, usize)> {
-    stream_trailer_in(Vec::new(), n, recs_len, key_at, each, generation)
+    stream_trailer_in(Vec::new(), n, recs_len, key_at, each, generation, seed)
 }
 
 /// The buffer a trailer is composed in: what `stream_trailer_in` asks of
@@ -1500,6 +1561,7 @@ pub fn stream_trailer_in<'a, B: TrailerBuf>(
     key_at: impl Fn(usize) -> &'a [u8],
     mut each: impl FnMut(usize) -> (u32, u64),
     generation: u64,
+    seed: Seed,
 ) -> Option<(Vec<u8>, B, usize)> {
     debug_assert!(t.is_empty(), "a trailer composed into an empty buffer");
     if recs_len > MAX_RECS {
@@ -1602,6 +1664,9 @@ pub fn stream_trailer_in<'a, B: TrailerBuf>(
     .enumerate()
     {
         h[8 + i * 8..16 + i * 8].copy_from_slice(&v.to_le_bytes());
+    }
+    for (i, w) in seed.words().iter().enumerate() {
+        h[W_SEED + i * 8..W_SEED + i * 8 + 8].copy_from_slice(&w.to_le_bytes());
     }
     Some((h, t, total))
 }
@@ -1749,9 +1814,9 @@ pub fn section_layout(
 
 /// Serialize the index. `all` must be sorted by key.
 ///
-/// `hash_of` is the store's key hash, passed in rather than duplicated so the
-/// writer and the reader can never disagree about it -- a hash mismatch
-/// between the two would present as keys that exist and cannot be found.
+/// `seed` keys the hash (`Seed::hash`), and goes into the header, from
+/// which a reader takes the same hash -- a hash mismatch between the two
+/// would present as keys that exist and cannot be found.
 /// `insert_slack` reserves directory room, and a second buffer to publish into,
 /// so a later checkpoint can add keys without rewriting the section. Zero
 /// reproduces the single-buffer layout byte for byte.
@@ -1759,7 +1824,7 @@ pub fn encode(
     all: &[(&[u8], &crate::index::Extents)],
     generation: u64,
     prev: Option<(u64, u64, u64, u64, u64)>,
-    hash_of: fn(&[u8]) -> u64,
+    seed: Seed,
     insert_slack: usize,
     parallel: bool,
 ) -> Option<(Vec<u8>, usize)> {
@@ -1768,7 +1833,7 @@ pub fn encode(
         &[],
         generation,
         prev,
-        hash_of,
+        seed,
         insert_slack,
         true,
         parallel,
@@ -1784,7 +1849,7 @@ pub fn encode_inline(
     tails: &[&[u8]],
     generation: u64,
     prev: Option<(u64, u64, u64, u64, u64)>,
-    hash_of: fn(&[u8]) -> u64,
+    seed: Seed,
     insert_slack: usize,
     record_slack: bool,
     parallel: bool,
@@ -1845,6 +1910,9 @@ pub fn encode_inline(
     {
         let at = 8 + i * 8;
         out[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    for (i, w) in seed.words().iter().enumerate() {
+        out[W_SEED + i * 8..W_SEED + i * 8 + 8].copy_from_slice(&w.to_le_bytes());
     }
 
     // Records, then the rank directory, then the hash over them.
@@ -1991,7 +2059,7 @@ pub fn encode_inline(
             &mut out[hash_off..hash_off + p.hash_cap * SLOT],
             mask,
             n,
-            |i| (hash_of(all[i].0), p.rec_offs[i]),
+            |i| (seed.hash(all[i].0), p.rec_offs[i]),
             false,
         );
     } else {
@@ -2020,7 +2088,7 @@ pub fn encode_inline(
                 let rec_offs = &p.rec_offs;
                 sc.spawn(move || {
                     for (i, (k, _)) in all.iter().enumerate().take(upto).skip(from) {
-                        let h = hash_of(k);
+                        let h = seed.hash(k);
                         let tag = ((h >> 56) | 1) & 0xff;
                         let packed = (tag << 56) | rec_offs[i] as u64;
                         let mut s = (h as usize) & mask;
@@ -2035,6 +2103,7 @@ pub fn encode_inline(
                                 break;
                             }
                             s = (s + 1) & mask;
+                            crate::flatindex::count_step(crate::flatindex::Steps::Fill);
                         }
                     }
                 });
@@ -2054,6 +2123,8 @@ pub fn encode_inline(
 /// passed back in at each call instead.
 pub struct FlatIndex {
     hash: (usize, usize),
+    /// How the section's keys hash: by its version, and under its seed.
+    key_hash: KeyHash,
     dir: (usize, usize),
     /// Entries reserved per directory buffer, and where the pair starts.
     /// Zero `dir_cap` means one buffer and no room to insert.
@@ -2091,7 +2162,122 @@ pub struct FlatIndex {
     pub piece_shift: u32,
 }
 
-/// The hash the flat index is built with.
+/// The secret a keyed hash is taken under (`Seed::hash`): two words drawn
+/// where it is made, and two more spread from them. A segment carries the
+/// two it was written under in its key section's header (`W_SEED`), and a
+/// store's tables the ones its open drew, so a key whose slot an outsider
+/// could compute is one nobody outside can.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Seed {
+    s: [u64; 4],
+}
+
+/// The folded 128-bit product: the halves of `a * b` exclusive-or'd.
+#[inline(always)]
+fn fold_mul(a: u64, b: u64) -> u64 {
+    let m = u128::from(a) * u128::from(b);
+    (m as u64) ^ ((m >> 64) as u64)
+}
+
+/// splitmix64's step, spreading a seed's two words to four.
+const fn splitmix(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+impl Seed {
+    /// The seed of two words, as a header holds them (`Seed::words`).
+    pub const fn from_words(w: [u64; 2]) -> Seed {
+        Seed {
+            s: [w[0], w[1], splitmix(w[0] ^ w[1].rotate_left(32)), splitmix(w[1] ^ 0x6A09_E667_F3BC_C909)],
+        }
+    }
+
+    /// The two words a header holds.
+    pub fn words(&self) -> [u64; 2] {
+        [self.s[0], self.s[1]]
+    }
+
+    /// A seed nobody can predict: two words of the standard library's
+    /// keyed hasher, whose keys it draws from the operating system.
+    pub fn draw() -> Seed {
+        use std::hash::{BuildHasher, Hasher};
+        let word = |i: u64| {
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u64(i);
+            h.finish()
+        };
+        Seed::from_words([word(0), word(1)])
+    }
+
+    /// `key`'s hash under this seed: the key's words, each moved by a
+    /// secret, multiplied and folded, and the fold multiplied again by the
+    /// length under the other two. A sixteen-byte key is two loads and two
+    /// multiplies; a longer one folds its sixteen-byte pieces into the
+    /// second word as it goes; a shorter one is read in two overlapping
+    /// words that between them hold every byte, the length telling apart
+    /// what they would otherwise share.
+    #[inline(always)]
+    pub fn hash(&self, key: &[u8]) -> u64 {
+        let s = &self.s;
+        let len = key.len();
+        let rd = |i: usize| u64::from_le_bytes(key[i..i + 8].try_into().expect("eight bytes"));
+        let rd4 = |i: usize| u64::from(u32::from_le_bytes(key[i..i + 4].try_into().expect("four bytes")));
+        let (a, b) = if len == 16 {
+            (rd(0), rd(8))
+        } else if len > 16 {
+            let mut acc = 0u64;
+            let mut i = 0;
+            while len - i > 16 {
+                acc = fold_mul(rd(i) ^ s[0], rd(i + 8) ^ s[1] ^ acc);
+                i += 16;
+            }
+            (rd(len - 16), rd(len - 8) ^ acc)
+        } else if len >= 8 {
+            (rd(0), rd(len - 8))
+        } else if len >= 4 {
+            (rd4(0), rd4(len - 4))
+        } else if len > 0 {
+            let w = u64::from(key[0]) | u64::from(key[len / 2]) << 8 | u64::from(key[len - 1]) << 16;
+            (w, 0)
+        } else {
+            (0, 0)
+        };
+        fold_mul(fold_mul(a ^ s[0], b ^ s[1]) ^ s[2], len as u64 ^ s[3])
+    }
+}
+
+/// The hash a section's keys are found by: a version-3 section's FNV-1a,
+/// or a version-4 section's keyed hash under the seed it carries.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KeyHash {
+    Fnv,
+    Seeded(Seed),
+}
+
+impl KeyHash {
+    /// `key`'s hash in a section of this kind.
+    #[inline(always)]
+    pub fn hash(&self, key: &[u8]) -> u64 {
+        match self {
+            KeyHash::Fnv => key_hash(key),
+            KeyHash::Seeded(s) => s.hash(key),
+        }
+    }
+
+    /// The seed, where the hash is keyed.
+    pub fn seed(&self) -> Option<Seed> {
+        match self {
+            KeyHash::Fnv => None,
+            KeyHash::Seeded(s) => Some(*s),
+        }
+    }
+}
+
+/// The hash the flat index of a segment from before seeds is built with
+/// (`Seed`), still read.
 ///
 /// It lives here rather than in `store.rs` because `store.rs` is the write
 /// path and does not compile for wasm, while `blob.rs` -- the reader that
@@ -2165,10 +2351,26 @@ pub(crate) fn key_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// True if `sec` looks like this format rather than the varint one.
 pub fn is_flat(sec: &[u8]) -> bool {
-    rd_ne_u32(sec, 0) == Some(MAGIC) && rd_u32(sec, 4) == Some(VERSION)
+    rd_ne_u32(sec, 0) == Some(MAGIC) && matches!(rd_u32(sec, 4), Some(VERSION | VERSION_FNV))
+}
+
+/// How a section hashes its keys: its version's hash, and a version-4
+/// section's seed, from its header.
+fn key_hash_of(sec: &[u8]) -> Option<KeyHash> {
+    Some(if rd_u32(sec, 4)? == VERSION {
+        KeyHash::Seeded(Seed::from_words([rd_u64(sec, W_SEED)?, rd_u64(sec, W_SEED + 8)?]))
+    } else {
+        KeyHash::Fnv
+    })
 }
 
 impl FlatIndex {
+    /// How this section's keys hash (`KeyHash`).
+    #[inline(always)]
+    pub fn key_hash(&self) -> KeyHash {
+        self.key_hash
+    }
+
     /// Validate the header and take borrows of the three regions.
     ///
     /// Only the header is checked here -- that is the entire point, an open
@@ -2332,6 +2534,7 @@ impl FlatIndex {
         };
         Some(FlatIndex {
             hash: (hash_off, hash_end),
+            key_hash: key_hash_of(sec)?,
             dir: (dir_off, dir_end),
             dir_cap,
             dir_base: rd_usize(sec, 80)?,
@@ -2393,9 +2596,8 @@ impl FlatIndex {
         &self,
         sec: S,
         key: &[u8],
-        hash_of: fn(&[u8]) -> u64,
     ) -> Option<Exts<'a>> {
-        self.lookup_full(sec, key, hash_of).map(|(e, _)| e)
+        self.lookup_full(sec, key).map(|(e, _)| e)
     }
 
     /// `lookup_full` with the extents and tail handed to `f` rather than
@@ -2410,10 +2612,9 @@ impl FlatIndex {
         &self,
         sec: S,
         key: &[u8],
-        hash_of: fn(&[u8]) -> u64,
         f: impl FnOnce(&[Ext], &'a [u8]) -> R,
     ) -> Option<R> {
-        self.with_lookup_hashed(sec, key, hash_of(key), f)
+        self.with_lookup_hashed(sec, key, self.key_hash.hash(key), f)
     }
 
     /// The address of the hash region's first slot in `sec`, the section
@@ -2498,6 +2699,7 @@ impl FlatIndex {
                 }
             }
             s = (s + 1) & self.mask;
+            crate::flatindex::count_step(crate::flatindex::Steps::Lookup);
         }
         None
     }
@@ -2545,6 +2747,7 @@ impl FlatIndex {
                 }
             }
             s = (s + 1) & self.mask;
+            crate::flatindex::count_step(crate::flatindex::Steps::Lookup);
         }
         Some(None)
     }
@@ -2576,9 +2779,8 @@ impl FlatIndex {
         &self,
         sec: S,
         key: &[u8],
-        hash_of: fn(&[u8]) -> u64,
     ) -> Option<(Exts<'a>, &'a [u8])> {
-        self.lookup_full_hashed(sec, key, hash_of(key))
+        self.lookup_full_hashed(sec, key, self.key_hash.hash(key))
     }
 
     /// `lookup_full` for a key whose hash the caller has already taken.
@@ -2608,6 +2810,7 @@ impl FlatIndex {
                 }
             }
             s = (s + 1) & self.mask;
+            crate::flatindex::count_step(crate::flatindex::Steps::Lookup);
         }
         None
     }
@@ -2808,10 +3011,9 @@ impl FlatIndex {
         &self,
         sec: &[u8],
         key: &[u8],
-        hash_of: fn(&[u8]) -> u64,
     ) -> Option<usize> {
         let hash = sec.get(self.hash.0..self.hash.1)?;
-        let h = hash_of(key);
+        let h = self.key_hash.hash(key);
         let tag = ((h >> 56) | 1) & 0xff;
         let mut s = (h as usize) & self.mask;
         for _ in 0..self.hash_cap {
@@ -2829,6 +3031,7 @@ impl FlatIndex {
                 }
             }
             s = (s + 1) & self.mask;
+            crate::flatindex::count_step(crate::flatindex::Steps::Lookup);
         }
         None
     }
@@ -2875,9 +3078,9 @@ impl FlatIndex {
     ///
     /// The one thing an incremental update needs: the address of the word to
     /// store into. Returns the slot's byte offset within the section.
-    pub fn slot_of(&self, sec: &[u8], key: &[u8], hash_of: fn(&[u8]) -> u64) -> Option<usize> {
+    pub fn slot_of(&self, sec: &[u8], key: &[u8]) -> Option<usize> {
         let hash = sec.get(self.hash.0..self.hash.1)?;
-        let h = hash_of(key);
+        let h = self.key_hash.hash(key);
         let tag = ((h >> 56) | 1) & 0xff;
         let mut s = (h as usize) & self.mask;
         for _ in 0..self.hash_cap {
@@ -2895,6 +3098,7 @@ impl FlatIndex {
                 }
             }
             s = (s + 1) & self.mask;
+            crate::flatindex::count_step(crate::flatindex::Steps::Lookup);
         }
         None
     }
@@ -2987,8 +3191,8 @@ impl FlatIndex {
     pub const BUMP_AT: usize = 112;
 
     /// What a slot must contain to point at `rel` for `key`.
-    pub fn slot_value(key: &[u8], rel: u32, hash_of: fn(&[u8]) -> u64) -> u64 {
-        let h = hash_of(key);
+    pub fn slot_value(&self, key: &[u8], rel: u32) -> u64 {
+        let h = self.key_hash.hash(key);
         let tag = ((h >> 56) | 1) & 0xff;
         (tag << 56) | rel as u64
     }
@@ -3225,6 +3429,7 @@ mod fill_tests {
                     &|i| &keys[i][..],
                     &mut |i| ((i * 20) as u32, key_hash(&keys[i])),
                     1,
+                    Seed::from_words([1, 2]),
                 )
                 .expect("a section within the limits");
                 let fence = fence_blob_len(n, |i| keys[i].len());
@@ -3485,14 +3690,8 @@ mod tests {
         v
     }
 
-    fn h(key: &[u8]) -> u64 {
-        let mut x: u64 = 0xcbf2_9ce4_8422_2325;
-        for &b in key {
-            x ^= b as u64;
-            x = x.wrapping_mul(0x1000_0000_01b3);
-        }
-        x
-    }
+    /// The seed the tests' sections are keyed by.
+    const H: Seed = Seed::from_words([1, 2]);
 
     fn ext(n: u32) -> Ext {
         Ext {
@@ -3524,12 +3723,12 @@ mod tests {
     #[test]
     fn every_key_is_found_with_its_extents() {
         let all = corpus(5000);
-        let sec = padded(encode(&refs(&all), 7, None, h, 0, false).expect("encode"));
+        let sec = padded(encode(&refs(&all), 7, None, H, 0, false).expect("encode"));
         let ix = FlatIndex::parse(&sec).expect("parse");
         assert_eq!(ix.len(), all.len());
         assert_eq!(ix.generation, 7);
         for (k, e) in &all {
-            let got = ix.lookup(&sec[..], k, h).expect("present");
+            let got = ix.lookup(&sec[..], k).expect("present");
             assert_eq!(got, e.as_slice(), "extents differ for {k:?}");
         }
     }
@@ -3537,11 +3736,11 @@ mod tests {
     #[test]
     fn absent_keys_are_absent() {
         let all = corpus(2000);
-        let sec = padded(encode(&refs(&all), 1, None, h, 0, false).unwrap());
+        let sec = padded(encode(&refs(&all), 1, None, H, 0, false).unwrap());
         let ix = FlatIndex::parse(&sec).unwrap();
         for i in 0..2000 {
             let k = format!("absent{i:012}").into_bytes();
-            assert!(ix.lookup(&sec[..], &k, h).is_none());
+            assert!(ix.lookup(&sec[..], &k).is_none());
         }
     }
 
@@ -3554,7 +3753,7 @@ mod tests {
     #[test]
     fn a_directory_span_is_the_words_the_ranks_read_by() {
         let all = corpus(1000);
-        let sec = padded(encode(&refs(&all), 1, None, h, 0, false).unwrap());
+        let sec = padded(encode(&refs(&all), 1, None, H, 0, false).unwrap());
         let ix = FlatIndex::parse(&sec).unwrap();
         let (recs, dir) = ix.regions(&sec[..]).unwrap();
         let nkeys = ix.len();
@@ -3586,7 +3785,7 @@ mod tests {
     #[test]
     fn rank_order_matches_key_order() {
         let all = corpus(1000);
-        let sec = padded(encode(&refs(&all), 1, None, h, 0, false).unwrap());
+        let sec = padded(encode(&refs(&all), 1, None, H, 0, false).unwrap());
         let ix = FlatIndex::parse(&sec).unwrap();
         for (i, (k, e)) in all.iter().enumerate() {
             let (gk, ge) = ix.at(&sec[..], i).expect("rank present");
@@ -3608,7 +3807,7 @@ mod tests {
     fn the_fence_never_changes_where_a_seek_lands() {
         for n in [0usize, 1, 17, 64, 65, 5000] {
             let all = corpus(n);
-            let sec = padded(encode(&refs(&all), 1, None, h, 0, false).unwrap());
+            let sec = padded(encode(&refs(&all), 1, None, H, 0, false).unwrap());
             let ix = FlatIndex::parse(&sec).expect("parse");
             let mut probes: Vec<Vec<u8>> = Vec::new();
             for (k, _) in &all {
@@ -3645,7 +3844,7 @@ mod tests {
     #[test]
     fn a_damaged_fence_never_changes_an_answer() {
         let all = corpus(2000);
-        let clean = padded(encode(&refs(&all), 1, None, h, 0, false).unwrap());
+        let clean = padded(encode(&refs(&all), 1, None, H, 0, false).unwrap());
         // Header fields: the fence offsets start at 120, the records at 88.
         let fence_from = rd_u64(&clean, 120).unwrap() as usize;
         let fence_to = rd_u64(&clean, 88).unwrap() as usize;
@@ -3680,7 +3879,7 @@ mod tests {
     #[test]
     fn seek_finds_the_first_key_at_or_after() {
         let all = corpus(500);
-        let sec = padded(encode(&refs(&all), 1, None, h, 0, false).unwrap());
+        let sec = padded(encode(&refs(&all), 1, None, H, 0, false).unwrap());
         let ix = FlatIndex::parse(&sec).unwrap();
         for (i, (k, _)) in all.iter().enumerate() {
             assert_eq!(ix.seek_with(&sec[..], k, true), i);
@@ -3694,14 +3893,14 @@ mod tests {
     #[test]
     fn damage_never_panics() {
         let all = corpus(300);
-        let sec = padded(encode(&refs(&all), 1, None, h, 0, false).unwrap());
+        let sec = padded(encode(&refs(&all), 1, None, H, 0, false).unwrap());
         for i in 0..sec.len() {
             for bit in [0x01u8, 0x80] {
                 let mut d = sec.clone();
                 d[i] ^= bit;
                 if let Some(ix) = FlatIndex::parse(&d) {
                     for (k, _) in all.iter().take(40) {
-                        let _ = ix.lookup(&sec[..], k, h);
+                        let _ = ix.lookup(&sec[..], k);
                     }
                     for r in 0..ix.len().min(40) {
                         let _ = ix.at(&sec[..], r);
@@ -3715,11 +3914,11 @@ mod tests {
     #[test]
     fn truncation_never_panics() {
         let all = corpus(200);
-        let sec = padded(encode(&refs(&all), 1, None, h, 0, false).unwrap());
+        let sec = padded(encode(&refs(&all), 1, None, H, 0, false).unwrap());
         for cut in 0..sec.len() {
             if let Some(ix) = FlatIndex::parse(&sec[..cut]) {
                 for (k, _) in all.iter().take(20) {
-                    let _ = ix.lookup(&sec[..], k, h);
+                    let _ = ix.lookup(&sec[..], k);
                 }
                 for r in 0..ix.len().min(20) {
                     let _ = ix.at(&sec[..], r);
@@ -3730,10 +3929,10 @@ mod tests {
 
     #[test]
     fn an_empty_index_round_trips() {
-        let sec = padded(encode(&refs(&[]), 3, None, h, 0, false).unwrap());
+        let sec = padded(encode(&refs(&[]), 3, None, H, 0, false).unwrap());
         let ix = FlatIndex::parse(&sec).unwrap();
         assert_eq!(ix.len(), 0);
-        assert!(ix.lookup(&sec[..], b"anything", h).is_none());
+        assert!(ix.lookup(&sec[..], b"anything").is_none());
         assert_eq!(ix.seek_with(&sec[..], b"anything", true), 0);
     }
 
@@ -3741,7 +3940,7 @@ mod tests {
     fn the_previous_index_is_carried() {
         let all = corpus(10);
         let sec =
-            padded(encode(&refs(&all), 9, Some((8, 1234, 4096, 100, 200)), h, 0, false).unwrap());
+            padded(encode(&refs(&all), 9, Some((8, 1234, 4096, 100, 200)), H, 0, false).unwrap());
         let ix = FlatIndex::parse(&sec).unwrap();
         assert_eq!(ix.prev, Some((8, 1234, 4096, 100, 200)));
     }
