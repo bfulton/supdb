@@ -262,7 +262,12 @@ mod tests {
     #[test]
     fn keys_of_several_values_read_back_whole_on_every_engine() {
         let root = std::env::temp_dir().join(format!("supdb-bench-multi-{}", std::process::id()));
-        for arm in ["supdb", "lmdb", "rocksdb-tuned"] {
+        let arms: &[&str] = if cfg!(feature = "lmdb") {
+            &["supdb", "lmdb", "rocksdb-tuned"]
+        } else {
+            &["supdb", "rocksdb-tuned"]
+        };
+        for &arm in arms {
             for shape in [multi(100), HELDOUT] {
                 let dir = root.join(arm);
                 let _ = std::fs::remove_dir_all(&dir);
@@ -289,6 +294,7 @@ mod tests {
 
     /// An engine of one value a key whose scan hands back nothing is held
     /// to what its keys were given, and refused with the bytes named.
+    #[cfg(feature = "lmdb")]
     #[test]
     fn a_read_of_several_values_that_comes_back_short_is_refused() {
         let root =
