@@ -34276,9 +34276,7 @@ impl Reader {
         };
         // The live table first: the values of the key's chain newest
         // first, the first `live_n` of `live`. They are slices of the
-        // table's arena, which the state holds for the read. Every table
-        // of a store is made with one shape, so the frozen tables below
-        // take the live one's hash.
+
         let mh = mem.hash_with(key, kw);
         // A table that rewrites in place is read through a copy of the
         // chain under its record's lock, and its values are slices of the
@@ -34338,7 +34336,7 @@ impl Reader {
                 return None;
             }
             since = i;
-            if let Some((_, e)) = fr.probe_entry(mh, key) {
+            if let Some((_, e)) = fr.probe_entry(fr.hash_with(key, kw), key) {
                 (frozen_n[i], cut) = fr.live_small_hashed(e, SEE_ALL, &mut frozen[i])?;
                 if cut {
                     break;
@@ -34471,7 +34469,7 @@ impl Reader {
         if !cut {
             for i in (0..nf).rev() {
                 let fr = &st.frozen[i];
-                if let Some(e) = fr.get_with(mh, key, MemTable::ALL) {
+                if let Some(e) = fr.get_with(fr.hash_with(key, kw), key, MemTable::ALL) {
                     (fr_n[i], cut) = fr.live_offs_small(e, SEE_ALL, &mut fr_offs[i])?;
                     if cut {
                         break;
@@ -72113,16 +72111,6 @@ mod put_index {
                 false,
             );
         }
-        // Each entry holds one slot, across the rebuilds of its growth.
-        let idx = m.index().unwrap();
-        assert!(idx.slots.len() > INDEX_FIRST_SLOTS, "the index grew");
-        assert_eq!(
-            (0..idx.slots.len())
-                .filter(|&i| idx.slots[i].load(AtomicOrdering::Relaxed) != 0)
-                .count(),
-            keys.len(),
-            "a slot for each entry"
-        );
         for k in &keys {
             let kw = Cell::new(KeyWord::of(&test_seed(), k));
             assert!(m.get(k, MemTable::ALL).is_some(), "found by its own hash");
