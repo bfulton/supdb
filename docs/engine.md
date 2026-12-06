@@ -10011,6 +10011,26 @@ length of the newest log file: in one of them at least the oracle must
 see an acknowledged, synced commit lost, which is how it is known to be
 able to see one.
 
+Both read what a test chose to tear. The file layer of the tests
+(`tests/cutfs`) reads what the engine synced instead, whatever path made
+the call: the binary that names it defines the libc calls that write,
+sync or change a directory, and the static link binds every call in the
+binary to them, the library's included, so a store pays nothing for it and
+a sync no one thought to route anywhere is seen as well. Each `fsync` or
+`fdatasync` records what it covered -- a file's bytes, by inode and birth
+time, or a directory's names -- and a cut before any step lays in the
+store's directory only what those covered: dropped, or torn by 512-byte
+sector, each directory at one of the states its renames, links and unlinks
+passed through since its last sync. It fails a call as a device does too:
+a failed sync loses the pages dirty at it for good, and the error is owed
+to each other description open on the file. `tests/power.rs` cuts a
+store's history at every step from its creation's first, under each sync
+policy, in the clear, under a cipher and in one file, and holds each
+reopen to a prefix of what was committed that holds every commit a
+returned call promised; with the log's fdatasync or the directory's fsync
+taken out, the same histories fail. The fuzz's crash is such a cut, at a
+drawn step (`tests/fuzz.rs`, `ZFUZZ_POWER`).
+
 The crash-injection test these replaced, a child that aborted at a chosen operation and a parent that tore the live log's unsynced tail, found one thing before it held. A seal then rotated to a fresh WAL (seals keep the WAL now and the log rotates by size; `Options::seal_rotates_wal` is the arm that rotates at every seal) whose
 eight-byte header is written and not synced until the first commit into
 it, and replay refused a WAL shorter than its magic -- so a power loss in

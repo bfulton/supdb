@@ -211,6 +211,18 @@
 //!   way, and a range in which none went out of the stride form fails.
 //!   `concurrent_range` asks beside its reader threads, each of which may
 //!   be in the form file a swap replaces.
+//! - `ZFUZZ_POWER`: on Linux a seed's crash is a power cut through the
+//!   tests' file layer (`tests/cutfs`), unless this is `0`: a cut armed at
+//!   a drawn step of the layer's count past each reopen, taken there or at
+//!   the crash, whichever comes first, and the stores' directories laid as
+//!   what their syncs covered, dropped or torn by the cuts' own draw, in
+//!   half of the crashes and in every one after a cut already taken, under
+//!   every policy. Each store reopens to a state of the model from the one
+//!   a returned commit, sync, flush or close promised before the cut on,
+//!   and the one that reopened shorter is brought to the other's by a
+//!   batch. The summary counts the cuts, those laid torn and those that
+//!   lost a commit, and a range of the gate's length with none of one of
+//!   them fails. No draw of the seed's own moves.
 //! - `ZFUZZ_NOPUT`, `ZFUZZ_NOBURST`: set, no puts, or no ordered bursts.
 //! - `ZFUZZ_SEEDKEY=1`: the store's first write is a key of its own, and
 //!   one goes ahead of every write of the empty key, so that no write of
