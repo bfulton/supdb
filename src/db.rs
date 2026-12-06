@@ -49440,7 +49440,8 @@ impl Db {
                 continue;
             }
             waited = true;
-            self.r.unlent(|| waiting.park());
+            waiting.count_park();
+            self.r.unlent(|| std::thread::park_timeout(MAINT_POLL));
         }
         drop(waiting);
         self.mem_handed = None;
@@ -51335,7 +51336,8 @@ impl Db {
                 return Err(self.shared.wedged_err());
             }
             waited = true;
-            self.r.unlent(|| waiting.park());
+            waiting.count_park();
+            self.r.unlent(|| std::thread::park_timeout(MAINT_POLL));
         }
         drop(waiting);
         if let Some(e) = self.shared.take_maint_err() {
@@ -59030,14 +59032,16 @@ impl<const N: usize> Waiting<'_, N> {
     /// A turn's sleep, to a wake or the floor.
     #[inline(always)]
     fn park(&self) {
-        self.park_for(MAINT_POLL);
+        self.count_park();
+        std::thread::park_timeout(MAINT_POLL);
     }
 
-    /// A turn's sleep, to a wake or `floor`, counted as this wait's.
+    /// A turn's sleep counted as this wait's, for a wait that sleeps on
+    /// its own: under `Reader::unlent`, its park in the closure the poll
+    /// it replaced had there, so that the two compile alike.
     #[inline(always)]
-    fn park_for(&self, floor: std::time::Duration) {
+    fn count_park(&self) {
         self.of.parks.fetch_add(1, AtomicOrdering::Relaxed);
-        std::thread::park_timeout(floor);
     }
 }
 
@@ -59914,7 +59918,8 @@ impl Maint {
                         break;
                     }
                     let floor = self.settle_floor();
-                    self.r.unlent(|| job.park_for(floor));
+                    job.count_park();
+                    self.r.unlent(|| std::thread::park_timeout(floor));
                 }
                 drop((waits, finish, job));
                 // Swept here, where nothing is building and nothing starts
@@ -60652,7 +60657,10 @@ impl Maint {
                 return Ok(true);
             }
             match &waiting {
-                Some(w) => self.r.unlent(|| Waiting::park(w)),
+                Some(w) => {
+                    w.count_park();
+                    self.r.unlent(|| std::thread::park_timeout(MAINT_POLL));
+                }
                 None => waiting = Some(shared.seal_wakers.enter()),
             }
         }
