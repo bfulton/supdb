@@ -174,13 +174,17 @@ supdb::db::zlz4::
 # it follows the box: 34 listings of b3a043dc counted against itself read
 # join_seal at 6,163 to 7,337 on a quiet box and up to 24,020 beside other
 # work, its clock at 3,440 to 3,696 and up to 6,912.
-# Woken by the seal since (`Wakers`), the wait is
-# `Maint::seal_phase_wait` and its park out of line, each turned a few
-# times a run: three counts of d645d81 against itself moved them by 204,
-# 136 and 68 instructions over the run, and 207, 140 and 70, and join_seal
-# by none past the toggle's slack.
-~land: supdb::db::Maint::seal_phase_wait 0.007
-~land: std::thread::functions::park_timeout 0.007
+# At 80ca119 the seal's wait polled on the clock, with `park_timeout`
+# inlined into `join_seal` (5,528 instructions over the run in one count
+# of de566825 against it). Woken by the seal since (`Wakers`), the wait
+# parks once an event and once its floor, and calls `park_timeout` out of
+# line: 31 calls and 2,149 instructions at de566825, with `join_seal` at
+# 4,133; the two together +754 against a base whose `join_seal` alone read
+# 5,752 to 7,337 on a quiet box and up to 24,020 beside other work. A base
+# from before the wake reads the call at 0, so the bound holds its whole
+# count: 2,149 and three times the most it moved in three counts of
+# d645d81 against itself (207), 2,770, 0.028 an op, rounded up.
+~land: std::thread::functions::park_timeout 0.03
 ~land: std::sys::pal::unix::time::Timespec::now 0.11
 ~commit_durable,commit_buffered: supdb::db::AlignedWriter::landed 0.002
 # A library function a `~` line names, under a toggle, is held to its bound
