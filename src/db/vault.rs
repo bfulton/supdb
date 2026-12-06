@@ -1392,6 +1392,16 @@ fn behind(path: &Path) -> Behind {
 
 #[cold]
 fn behind_slow(path: &Path) -> Behind {
+    // With no store under a cipher or in one file open, a path whose
+    // whole is within what a name may be has a name within it, and is a
+    // plain one: a length's compare, where taking the path apart into its
+    // directory and its name cost every call through the door a walk of
+    // the path's components back from its end, in every store of a
+    // process that had once met a long name.
+    let only_long = VAULTS.load(Ordering::Acquire) == LONG_NAMES;
+    if only_long && path.as_os_str().len() <= NAME_FITS {
+        return Behind::Plain;
+    }
     let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
         return Behind::Plain;
     };
@@ -1399,7 +1409,7 @@ fn behind_slow(path: &Path) -> Behind {
         true => Behind::Fitted(path.with_file_name(fitted_slow(name))),
         false => Behind::Plain,
     };
-    if VAULTS.load(Ordering::Acquire) == LONG_NAMES {
+    if only_long {
         return fitted();
     }
     if let Some(o) = lock(&ONES).iter().find(|o| o.dir == dir) {
