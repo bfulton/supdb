@@ -2251,7 +2251,11 @@ pub struct ColdOpen {
 }
 
 /// The quantities of what a recovery's open replayed (`Recovered::replayed`).
-const REPLAYED: [&str; 3] = ["replayed_log_bytes", "replayed_table_bytes", "seal_threshold_bytes"];
+const REPLAYED: [&str; 3] = [
+    "replayed_log_bytes",
+    "replayed_table_bytes",
+    "seal_threshold_bytes",
+];
 
 impl Recovered {
     /// What the open replayed, by quantity, where the engine says.
