@@ -16794,7 +16794,7 @@ impl pager::Grace for PagerGrace {
 /// its fence whatever the option says.
 pub(crate) struct Readers {
     epoch: AtomicU64,
-    slots: Box<[Slot]>,
+    slots: Grown<Slot>,
     /// Whether the sweep fences for the pins, see above: asked for and
     /// `membarrier` registered for this process at the table's making.
     asym: bool,
@@ -17092,6 +17092,154 @@ const _: () = assert!(std::mem::align_of::<Slot>() >= 128 && std::mem::size_of::
 
 const READER_SLOTS: usize = 256;
 
+/// The slots a table of readers holds in its first array: the engine's and
+/// the callers' first 256.
+const TABLE_FIXED: usize = ENGINE_SLOTS + READER_SLOTS;
+
+/// The chunks past the first array a table may claim, chunk `k` of
+/// `READER_SLOTS << k` slots: room for a quarter of a billion handles past
+/// the first, more than the memory their slots would take.
+const GROWN_CHUNKS: usize = 20;
+
+/// A table indexed by reader slot -- the slots themselves (`Readers`) or
+/// each slot's count of shared writes (`Shared::write_counts`): the first
+/// `TABLE_FIXED` in one array, whose index is a compare with a constant as
+/// the boxed slice's was a compare with its length, and past them chunks
+/// made as handles come to need them (`Readers::claim`, `Grown::reach`),
+/// each published once and kept to the table's drop, so that a reader past
+/// the callers' 256th is served and no slot's address ever moves under a
+/// thread that holds it. A chunk is never given back while the store is
+/// open: it is as large as the most handles the caller held at once, and a
+/// slot in it is claimed again as the first array's are.
+struct Grown<T> {
+    fixed: Box<[T; TABLE_FIXED]>,
+    more: [AtomicPtr<T>; GROWN_CHUNKS],
+    /// Held by whoever makes a chunk, so that two do not make one each.
+    grow: std::sync::Mutex<()>,
+    make: fn() -> T,
+}
+
+/// Chunk `k`'s length.
+const fn grown_len(k: usize) -> usize {
+    READER_SLOTS << k
+}
+
+/// The chunk an index past the first array lies in, and its place there:
+/// chunk `k` starts `READER_SLOTS * (2^k - 1)` past the array.
+fn grown_at(i: usize) -> (usize, usize) {
+    let j = i - TABLE_FIXED;
+    let q = j / READER_SLOTS + 1;
+    let k = (usize::BITS - 1 - q.leading_zeros()) as usize;
+    (k, j - READER_SLOTS * ((1 << k) - 1))
+}
+
+impl<T> Grown<T> {
+    fn new(make: fn() -> T) -> Grown<T> {
+        let fixed: Box<[T]> = (0..TABLE_FIXED).map(|_| make()).collect();
+        Grown {
+            fixed: fixed.try_into().unwrap_or_else(|_| unreachable!()),
+            more: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
+            grow: std::sync::Mutex::new(()),
+            make,
+        }
+    }
+
+    /// Chunk `k`, or none where nobody has made it.
+    fn chunk(&self, k: usize) -> Option<&[T]> {
+        let p = self.more[k].load(AtomicOrdering::SeqCst);
+        // SAFETY: a chunk published is `grown_len(k)` made elements, freed
+        // only by the table's drop.
+        (!p.is_null()).then(|| unsafe { std::slice::from_raw_parts(p, grown_len(k)) })
+    }
+
+    /// Chunk `k`, made where nobody has: published sequentially consistent
+    /// before any of its slots is claimed, so that a sweep that reads the
+    /// pointer after its bump sees every slot pinned past the bump.
+    fn chunk_made(&self, k: usize) -> &[T] {
+        if let Some(c) = self.chunk(k) {
+            return c;
+        }
+        let _g = self.grow.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = self.chunk(k) {
+            return c;
+        }
+        let made: Box<[T]> = (0..grown_len(k)).map(|_| (self.make)()).collect();
+        let p = Box::into_raw(made) as *mut T;
+        self.more[k].store(p, AtomicOrdering::SeqCst);
+        // SAFETY: just made, and kept to the drop.
+        unsafe { std::slice::from_raw_parts(p, grown_len(k)) }
+    }
+
+    /// The chunk that holds index `i` made, where `i` is past the array:
+    /// what a table indexed beside the slots does for a slot the reader
+    /// table has just handed out.
+    fn reach(&self, i: usize) {
+        if i >= TABLE_FIXED {
+            self.chunk_made(grown_at(i).0);
+        }
+    }
+
+    /// Element `i`, or none past every chunk made.
+    fn get(&self, i: usize) -> Option<&T> {
+        if i < TABLE_FIXED {
+            return Some(&self.fixed[i]);
+        }
+        let (k, at) = grown_at(i);
+        if k >= GROWN_CHUNKS {
+            return None;
+        }
+        self.chunk(k).map(|c| &c[at])
+    }
+
+    /// An index past the array, whose chunk was made before the index was
+    /// handed out. Out of line, so that the array's index stays the
+    /// compare and the address.
+    #[cold]
+    #[inline(never)]
+    fn past(&self, i: usize) -> &T {
+        self.get(i)
+            .expect("a slot past the reader table's first array, of a chunk made")
+    }
+
+    /// Every element, in index order: the array, then each chunk made.
+    fn iter(&self) -> impl Iterator<Item = &T> {
+        self.fixed
+            .iter()
+            .chain((0..GROWN_CHUNKS).map_while(|k| self.chunk(k)).flatten())
+    }
+}
+
+impl<T> std::ops::Index<usize> for Grown<T> {
+    type Output = T;
+
+    #[inline(always)]
+    fn index(&self, i: usize) -> &T {
+        if i < TABLE_FIXED {
+            &self.fixed[i]
+        } else {
+            self.past(i)
+        }
+    }
+}
+
+impl<T> Drop for Grown<T> {
+    fn drop(&mut self) {
+        for (k, p) in self.more.iter().enumerate() {
+            let p = p.load(AtomicOrdering::Relaxed);
+            if !p.is_null() {
+                // SAFETY: made by `chunk_made` as a boxed slice of this
+                // length, and nothing borrows the table at its drop.
+                drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, grown_len(k))) });
+            }
+        }
+    }
+}
+
+// SAFETY: the chunks are owned as the array is, and shared only by `&`;
+// the elements' own `Sync` is what a shared table relies on.
+unsafe impl<T: Send> Send for Grown<T> {}
+unsafe impl<T: Sync> Sync for Grown<T> {}
+
 /// Slots the engine keeps for itself ahead of the callers' 256: the
 /// writer's, which its operations pin, the upkeep thread's, which its
 /// passes pin, the segment work's (`Maint`), the seal threads', which
@@ -17112,9 +17260,7 @@ impl Readers {
     fn new(asym: bool) -> Readers {
         Readers {
             epoch: AtomicU64::new(1),
-            slots: (0..ENGINE_SLOTS + READER_SLOTS)
-                .map(|_| Slot::new())
-                .collect(),
+            slots: Grown::new(Slot::new),
             asym: asym && register_membarrier(),
             barriers: AtomicU64::new(0),
             block_slot: AtomicUsize::new(usize::MAX),
@@ -17276,10 +17422,10 @@ impl Readers {
         self.walk_pins_at().0
     }
 
-    /// `walk_pins` with the slot it was found in; the table's length as
-    /// the slot where no slot is pinned.
+    /// `walk_pins` with the slot it was found in; `usize::MAX` as the
+    /// slot where no slot is pinned.
     fn walk_pins_at(&self) -> (u64, usize) {
-        let mut low = (u64::MAX, self.slots.len());
+        let mut low = (u64::MAX, usize::MAX);
         for (i, s) in self.slots.iter().enumerate() {
             let v = s.epoch.load(AtomicOrdering::SeqCst);
             if v != 0 && v < low.0 {
@@ -17289,10 +17435,32 @@ impl Readers {
         low
     }
 
-    /// A slot for a reader handle's life, or none when every slot is
-    /// taken.
+    /// A slot for a reader handle's life: one of the first array's
+    /// callers' slots, or past them one of a chunk's, the chunk made where
+    /// every slot of those before it is taken (`Grown`). None only past
+    /// every chunk the table may make.
     fn claim(&self) -> Option<usize> {
         self.claim_in(ENGINE_SLOTS..ENGINE_SLOTS + READER_SLOTS)
+            .or_else(|| self.claim_past())
+    }
+
+    /// `claim` past the first array. The slot is claimed after its chunk
+    /// is published, so a sweep that misses the chunk misses no pin.
+    #[cold]
+    fn claim_past(&self) -> Option<usize> {
+        let mut base = TABLE_FIXED;
+        for k in 0..GROWN_CHUNKS {
+            let c = self.slots.chunk_made(k);
+            if let Some(at) = c.iter().position(|s| {
+                s.epoch
+                    .compare_exchange(0, u64::MAX, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
+                    .is_ok()
+            }) {
+                return Some(base + at);
+            }
+            base += c.len();
+        }
+        None
     }
 
     /// One of the engine's own slots, for the writer or the upkeep thread.
@@ -25871,6 +26039,12 @@ struct ZGate(std::sync::atomic::AtomicU8);
 #[repr(align(128))]
 struct WriteCount(AtomicU64, std::sync::atomic::AtomicBool);
 
+impl WriteCount {
+    fn new() -> WriteCount {
+        WriteCount(AtomicU64::new(0), std::sync::atomic::AtomicBool::new(false))
+    }
+}
+
 impl ZGate {
     fn new(zpages: ZPages) -> ZGate {
         ZGate(std::sync::atomic::AtomicU8::new(match zpages {
@@ -26220,7 +26394,7 @@ struct Shared {
     writer_slots: std::sync::Mutex<Vec<usize>>,
     /// Each reader slot's count of the shared writes its handles asked,
     /// by the slot's index (`WriteCount`).
-    write_counts: Box<[WriteCount]>,
+    write_counts: Grown<WriteCount>,
     /// The writes of the handles that have left `writer_slots`, added
     /// under its lock as each leaves, so that what `handle_writes` sums
     /// never goes down.
@@ -43761,9 +43935,7 @@ impl Db {
             live_handles: AtomicUsize::new(0),
             shared_cap: AtomicUsize::new(opts.shared_cap(opts.seal_bytes)),
             writer_slots: std::sync::Mutex::new(Vec::new()),
-            write_counts: (0..ENGINE_SLOTS + READER_SLOTS)
-                .map(|_| WriteCount(AtomicU64::new(0), std::sync::atomic::AtomicBool::new(false)))
-                .collect(),
+            write_counts: Grown::new(WriteCount::new),
             writes_departed: AtomicU64::new(0),
             writer_pin: AtomicUsize::new(usize::MAX),
             share_idle: Default::default(),
@@ -45223,9 +45395,7 @@ impl Db {
             live_handles: AtomicUsize::new(0),
             shared_cap: AtomicUsize::new(opts.shared_cap(opts.seal_bytes)),
             writer_slots: std::sync::Mutex::new(Vec::new()),
-            write_counts: (0..ENGINE_SLOTS + READER_SLOTS)
-                .map(|_| WriteCount(AtomicU64::new(0), std::sync::atomic::AtomicBool::new(false)))
-                .collect(),
+            write_counts: Grown::new(WriteCount::new),
             writes_departed: AtomicU64::new(0),
             writer_pin: AtomicUsize::new(usize::MAX),
             share_idle: Default::default(),
@@ -50706,7 +50876,8 @@ impl Reader {
     /// isolation to begin with, with caches of its own and a slot in the
     /// reader table for its life. It is `Send` and not `Sync`: one
     /// thread reads through it at a time, and a thread that wants its
-    /// own asks for its own. Fails when every slot is taken.
+    /// own asks for its own. The table grows past its first 256 slots as
+    /// handles come (`Grown`), and the first 256 pin as cheaply as ever.
     pub fn reader(&self) -> Result<Reader> {
         let _e = self.enter();
         self.new_reader(true)
@@ -50837,6 +51008,9 @@ impl Reader {
             .readers
             .claim()
             .ok_or_else(|| err("reader table: every slot is taken"))?;
+        // The slot's count of shared writes, in a chunk of its own past the
+        // first array where the slot is.
+        self.shared.write_counts.reach(slot);
         if counted {
             self.shared
                 .live_handles
@@ -66568,8 +66742,11 @@ impl Maint {
             self.z_scan_len = d(sums.skeys, last.skeys) as f64 / d(sums.scans, last.scans) as f64;
         }
         let mut threads = 0u32;
-        self.z_census_slots.resize(rd.slots.len(), 0);
         for (i, s) in rd.slots.iter().enumerate() {
+            if i == self.z_census_slots.len() {
+                // A slot of a chunk the table made since the last tick.
+                self.z_census_slots.push(0);
+            }
             let n = s.zcwindows.load(AtomicOrdering::Relaxed);
             if n != self.z_census_slots[i] {
                 threads += 1;
