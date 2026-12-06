@@ -24,7 +24,9 @@ use crate::hist::Hist;
 use crate::ledger::{Head, Ledger, RepState};
 use crate::multi::{self, Multi, HELDOUT_WORKLOAD, MULTI_WORKLOAD};
 use crate::row::{ColdRefused, Guarantee, Kill, MachineInfo, Measurement, Resumption, Row};
-use crate::workload::{db_key_into, KeyDist, KeyGen, KeyMap, KeyShape, Payload, Permutation, Rng};
+use crate::workload::{
+    db_key_into, KeyBuf, KeyDist, KeyGen, KeyMap, KeyShape, Payload, Permutation, Rng,
+};
 use crate::{ladder_from, Scale};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -2032,7 +2034,7 @@ pub fn run(
         // 994 GB used, and a rung that dies on ENOSPC costs every hour it
         // had already spent. A rung the ledger holds whole runs nothing
         // and is not refused.
-        let need = size * (KEY_SIZE + plan.value_size) as u64 * 3;
+        let need = size * (plan.keys.len() + plan.value_size) as u64 * 3;
         if todo.iter().any(|(sz, _, _)| *sz == size) {
             if let Some(free) = free_bytes(root) {
                 if free < need {
@@ -3163,7 +3165,7 @@ fn read_phase(
     h: &mut Hist,
     counting: &mut Counting<'_>,
 ) -> Result<f64, String> {
-    let mut kb = [0u8; KEY_SIZE];
+    let mut kb = KeyBuf::default();
     let mut g = KeyGen::new(KeyDist::Uniform, size, READ_SEED);
     let c0 = counting.begin();
     phase_mark(arm, "read", "start");
@@ -3720,7 +3722,7 @@ fn one_pass(
     let can_reopen = e.features().reopen_for_write;
     let (load_s, wrote, load_commit_p99_us) =
         ordered_load(e.as_mut(), arm, size, plan, payload, &mut counting)?;
-    let stored = size as f64 * (KEY_SIZE + plan.value_size) as f64;
+    let stored = size as f64 * (plan.keys.len() + plan.value_size) as f64;
     // Read here so that this and the device bytes describe one moment: what
     // the engine wrote to get there, and what it occupies having got there.
     // Neither follows from the other -- ordered ingest cut supdb's device
@@ -3748,7 +3750,7 @@ fn one_pass(
     // The point reads: `size` of them, or the divided count out of core
     // (`Plan::divided`), each a key drawn uniformly over the loaded set.
     let reads = plan.divided(size);
-    let mut kb = [0u8; KEY_SIZE];
+    let mut kb = KeyBuf::default();
     let mut h = Hist::new();
     let mut read_s = f64::NAN;
     if passes.read {
@@ -4395,7 +4397,7 @@ pub fn crash_load_child(spec_path: &Path) -> Result<(), String> {
     let km = KeyMap::new(spec.keys, spec.size);
     let mut vrng = Rng::new(0xE1);
     let mut buf = Batch::with_capacity(spec.batch, payload.value_size());
-    let mut kb = [0u8; KEY_SIZE];
+    let mut kb = KeyBuf::default();
     for i in 0..spec.size {
         km.key_into(load_key(perm.as_ref(), i), &mut kb);
         buf.push(&kb, payload.get(&mut vrng));
@@ -4495,7 +4497,7 @@ fn unrecovered(
     durable: bool,
     got: usize,
 ) -> Result<u64, String> {
-    let mut kb = [0u8; KEY_SIZE];
+    let mut kb = KeyBuf::default();
     let km = plan.keymap(size);
     let batch = plan.batch as u64;
     let batches = size.div_ceil(batch);
@@ -4588,7 +4590,7 @@ fn recover_store(
     let _ = std::fs::remove_dir_all(dir);
     crash_load(arm, dir, size, map_gb, plan, shuffled)?;
     let perm = shuffled.then(|| Permutation::new(size, 0x5EED));
-    let mut kb = [0u8; KEY_SIZE];
+    let mut kb = KeyBuf::default();
     plan.keymap(size)
         .key_into(load_key(perm.as_ref(), size.saturating_sub(1)), &mut kb);
     prime_fresh_pool(prime_bytes_for(size, plan.bound_bytes()))?;
@@ -4639,7 +4641,7 @@ fn lag_sweep(
     rewarm_bursts: bool,
 ) -> Result<u32, String> {
     let mut rewarms = 0u32;
-    let mut kb = [0u8; KEY_SIZE];
+    let mut kb = KeyBuf::default();
     let km = plan.keymap(size);
     let mut vrng = Rng::new(0x1A5);
     let mut updated = 0u64;
@@ -5573,7 +5575,7 @@ fn threaded(
                     let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(open))
                         .unwrap_or_else(|_| Err("the reader's opener panicked".to_string()));
                     let mut g = KeyGen::new(KeyDist::Uniform, keys, seed);
-                    let mut kb = [0u8; KEY_SIZE];
+                    let mut kb = KeyBuf::default();
                     barrier.wait();
                     // This thread's own counters at its release, read
                     // before its clock starts so the two `/proc` reads
@@ -5793,7 +5795,7 @@ fn threaded_mix(
                     let mut g = KeyGen::new(dist, keys, seed);
                     let mut pick = Rng::new(seed ^ 0x5EED);
                     let mut vrng = Rng::new(seed ^ 0xE2);
-                    let mut kb = [0u8; KEY_SIZE];
+                    let mut kb = KeyBuf::default();
                     let mut wbuf = Batch::with_capacity(YCSB_BATCH, payload.value_size());
                     barrier.wait();
                     let start = Instant::now();
@@ -6177,7 +6179,7 @@ fn ycsb(
     let mut committed = *inserted;
     let mut pick = Rng::new(0x5EED ^ letter as u64);
     let mut vrng = Rng::new(0xE2);
-    let mut kb = [0u8; KEY_SIZE];
+    let mut kb = KeyBuf::default();
     let mut wbuf = Batch::with_capacity(YCSB_BATCH, payload.value_size());
     let mut wbuf_is_insert = false;
     let mut kinds = MixKinds::new(&*e);
@@ -6284,7 +6286,7 @@ pub fn replay_row<E: Engine>(
                 )
             })
             .collect();
-        let mut kb = [0u8; KEY_SIZE];
+        let mut kb = KeyBuf::default();
         let mut left = ops;
         while left > 0 {
             for (g, mine) in &mut gens {
@@ -6303,7 +6305,7 @@ pub fn replay_row<E: Engine>(
         Ok(())
     }
     let payload = Payload::new(plan.value_size, plan.compress, 0xE1);
-    let mut kb = [0u8; KEY_SIZE];
+    let mut kb = KeyBuf::default();
     let km = plan.keymap(size);
 
     let reads = plan.divided(size);
@@ -6391,7 +6393,7 @@ fn load(
 ) -> Result<(f64, u64, f64), String> {
     let mut vrng = Rng::new(0xE1);
     let mut buf = Batch::with_capacity(plan.batch, payload.value_size());
-    let mut kb = [0u8; KEY_SIZE];
+    let mut kb = KeyBuf::default();
     let km = plan.keymap(size);
     let io0 = IoCounters::read_now();
     let t = Instant::now();
@@ -6746,7 +6748,7 @@ fn rewarm(
     plan: &Plan,
 ) -> Result<u32, String> {
     let reads = plan.divided(size);
-    let mut kb = [0u8; KEY_SIZE];
+    let mut kb = KeyBuf::default();
     let mut g = KeyGen::new(KeyDist::Uniform, size, REWARM_SEED);
     let mut bytes = 0u64;
     phase_mark(arm, "rewarm", "start");
@@ -7117,7 +7119,7 @@ pub fn cold_reads(
     let cold_keys: Vec<Vec<u64>> = (0..COLD_ROUNDS)
         .map(|_| next.by_ref().take(round as usize).collect())
         .collect();
-    let mut kb = [0u8; KEY_SIZE];
+    let mut kb = KeyBuf::default();
     let mut timed = |e: &mut dyn Engine, keys: &[u64]| -> Result<f64, String> {
         let t = Instant::now();
         let mut bytes = 0u64;

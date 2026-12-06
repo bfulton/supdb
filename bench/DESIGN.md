@@ -58,15 +58,22 @@ one shape of them (`bench run --keys`, `bench ab --keys`,
   Zipfian's hot keys are still the lowest and contiguous; a key inserted
   after the load is a uniform draw of the whole space and falls anywhere
   among the loaded keys, never above them, so an insert is never an append.
+- `long`: a namespace of forty-eight bytes every key shares
+  (`workload::LONG_PREFIX`), then the numbered key's sixteen digits, what an
+  application's composite keys -- tenant, region, table, row -- look like
+  to a store. Neighbours agree for sixty bytes and more, so the bounds an
+  engine keeps between its pieces of the key space are longer than any
+  sixteen-byte key's, and the stored bytes a key are sixty-four. FASTER's
+  arm takes sixteen-byte keys alone and refuses the shape.
 
-The workloads, the sizes and the quantities are the same over either. What
+The workloads, the sizes and the quantities are the same over any shape. What
 differs is what an engine can make of a key, which is part of what is
 measured: a partition whose keys are a run of numbers can have its values
-read by arithmetic on the key, and one of random ids cannot. So the two
-shapes are two series: a row of ids carries its shape (`Row::keys`; a row
+read by arithmetic on the key, and one of random ids cannot. So each shape
+is a series of its own: a row of ids carries its shape (`Row::keys`; a row
 of numbered keys says nothing of them, so the rows before the field read as
-they did), its class ends in `/kids`, the gate holds it to rows of ids of
-its machine and bound alone, and the figures draw it under its own class,
+they did), its class ends in `/kids` (`/klong` for the long keys), the gate
+holds it to rows of its shape on its machine and bound alone, and the figures draw it under its own class,
 the `latest` copy staying the numbered keys' newest.
 `KEYS=ids sh scripts/check.sh quick` takes the quick row of ids.
 

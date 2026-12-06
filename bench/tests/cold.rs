@@ -22,7 +22,7 @@ use supdb_bench::engines::{self, Batch};
 use supdb_bench::run::{
     churn_before_cold, churn_buffer_bytes, churn_caches, churn_contrast, cold_cache_bytes,
     cold_premise_holds, cold_reads, flush_own_caches, sign_test_holds, ColdCell, ColdReads,
-    ColdStep, Plan, COLD_ROUND, COLD_ROUNDS, KEY_SIZE,
+    ColdStep, Plan, COLD_ROUND, COLD_ROUNDS,
 };
 use supdb_bench::workload::{Payload, Rng};
 use supdb_bench::Scale;
@@ -60,7 +60,7 @@ fn cold_reads_whose_churn_did_not_take_are_refused() {
     let mut e = engines::open("lmdb-nosync", &root, 1).unwrap();
     let km = plan.keymap(size);
     let mut vrng = Rng::new(0xE1);
-    let mut kb = [0u8; KEY_SIZE];
+    let mut kb = supdb_bench::workload::KeyBuf::default();
     let mut batch = Batch::with_capacity(1000, plan.value_size);
     for i in 0..size {
         km.key_into(i, &mut kb);

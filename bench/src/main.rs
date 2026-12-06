@@ -15,12 +15,12 @@ static ALLOC: supdb_bench::alloc_census::Counting = supdb_bench::alloc_census::C
 const USAGE: &str = "\
 usage:
   bench run --scale quick|full [--out DIR] [--arms a,b,...] [--top KEYS] [--bottom KEYS] [--reps N]
-            [--keys numbered|ids] [--value-size BYTES] [--compress FRACTION]
+            [--keys numbered|ids|long] [--value-size BYTES] [--compress FRACTION]
             [--fresh-process|--one-process] [--passes a,b,...] [--release]
   bench run --scale ooc --bound BYTES [--ops-div N] [the options above]
   bench run --resume DIR [--reps N] [--resume-passes]
   bench ab --arms A,B [--size KEYS] [--reps N] [--len ENTRIES] [--pairs TEXT] [--bound BYTES] [--passes a,b,...]
-           [--ops-div N] [--compress FRACTION] [--keys numbered|ids] [--fresh-process|--one-process]
+           [--ops-div N] [--compress FRACTION] [--keys numbered|ids|long] [--fresh-process|--one-process]
   bench gate ROW.json [--runs DIR]
   bench figures [--runs DIR] [--out DIR] [--scale quick|full|ooc]
   bench machine
@@ -38,9 +38,11 @@ run    measures every arm over the size ladder and writes runs/<scale>/<utc>-<sh
        --bottom the ladder's bottom rung in keys (default: the whole ladder from 10000; ooc 3000000)
        --reps  repetitions per size and arm (default: quick 5, full 7, ooc 3)
        --keys  what the stores' keys are (default numbered: sixteen digits of the key's index,
-               a dense run of numbers; ids: sixteen hex digits of a random 64-bit id). A row
-               of ids is a series of its own: its class ends in /kids, and the gate and the
-               figures read it beside the numbered rows of the same machine, never with them
+               a dense run of numbers; ids: sixteen hex digits of a random 64-bit id; long:
+               a namespace of 48 bytes every key shares, then the sixteen digits). A row of
+               ids or long keys is a series of its own: its class ends in /kids or /klong,
+               and the gate and the figures read it beside the numbered rows of the same
+               machine, never with them
        --value-size the bytes of each value (default 100); a row of another length is a series
                of its own, its class ending in /v<BYTES>
        --compress the fraction of each value that compresses (default 0.5); a row of another is
@@ -89,7 +91,9 @@ ab     two arms in one process, alternating and paired rep by rep, for choosing
        --keys  what the stores' keys are: numbered, db_bench's sixteen decimal digits of the
                key's index and every row's (the default), or ids, sixteen hex digits of a
                random 64-bit id that ascends with the index, so no key is the next number
-               after another and a key inserted later falls among the loaded ones.
+               after another and a key inserted later falls among the loaded ones, or long,
+               a namespace of 48 bytes every key shares and then the sixteen digits, so
+               neighbouring keys agree past sixteen bytes.
        --fresh-process each pass in a process of its own, --one-process both arms in this one
                (default: fresh under a bound, one in core); a pass killed under the bound
                loses its rep's pair, the pairing goes on, and the command exits 137.
@@ -454,7 +458,7 @@ fn cmd_ab(a: Args) -> i32 {
         match supdb_bench::workload::KeyShape::parse(text) {
             Some(k) => plan.keys = k,
             None => {
-                eprintln!("--keys takes numbered or ids\n\n{USAGE}");
+                eprintln!("--keys takes numbered, ids or long\n\n{USAGE}");
                 return 2;
             }
         }
@@ -807,7 +811,7 @@ fn cmd_run(a: Args) -> i32 {
         Some(text) => match supdb_bench::workload::KeyShape::parse(text) {
             Some(k) => k,
             None => {
-                eprintln!("--keys takes numbered or ids\n\n{USAGE}");
+                eprintln!("--keys takes numbered, ids or long\n\n{USAGE}");
                 return 2;
             }
         },
