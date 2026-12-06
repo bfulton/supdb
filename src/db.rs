@@ -11122,6 +11122,9 @@ pub struct SegmentWriter {
     /// Records-first mode: the records streamed so far, their offsets, and
     /// each key's hash for the trailer's slots.
     recs_len: usize,
+    /// The most bytes `recs_len` may reach: `flatindex::MAX_RECS`, or what
+    /// a test lowered it to (`SegmentOptions::max_recs`).
+    recs_cap: usize,
     rec_offs: blocks::BigVec<u32>,
     hashes: blocks::BigVec<u64>,
     rec_buf: Vec<u8>,
@@ -11378,6 +11381,7 @@ impl SegmentWriter {
             tail_spans: Vec::new(),
             mode: None,
             recs_len: 0,
+            recs_cap: opts.max_recs.min(flatindex::MAX_RECS),
             rec_offs: blocks::BigVec::new(blocks::Site::WriterOffs, opts.maps()),
             hashes: blocks::BigVec::new(blocks::Site::WriterHashes, opts.maps()),
             rec_buf: Vec::new(),
@@ -11558,10 +11562,8 @@ impl SegmentWriter {
             }
         }
         self.recs_len += rec_len;
-        if self.recs_len > flatindex::MAX_RECS {
-            return Err(err(
-                "segment writer: key section exceeds the flat index's limits",
-            ));
+        if self.recs_len > self.recs_cap {
+            return Err(err(RECS_REFUSED));
         }
         Ok(())
     }
@@ -11631,10 +11633,8 @@ impl SegmentWriter {
         self.last_key.extend_from_slice(last);
         self.deferred = Some(had + n);
         self.recs_len += rec_bytes;
-        if self.recs_len > flatindex::MAX_RECS {
-            return Err(err(
-                "segment writer: key section exceeds the flat index's limits",
-            ));
+        if self.recs_len > self.recs_cap {
+            return Err(err(RECS_REFUSED));
         }
         Ok(())
     }
@@ -12386,10 +12386,8 @@ impl SegmentWriter {
                 self.rec_offs.push(self.recs_len as u32);
                 self.recs_len += wrote;
                 self.hashes.push(flatindex::key_hash(key));
-                if self.recs_len > flatindex::MAX_RECS {
-                    return Err(err(
-                        "segment writer: key section exceeds the flat index's limits",
-                    ));
+                if self.recs_len > self.recs_cap {
+                    return Err(err(RECS_REFUSED));
                 }
             }
             Layout::BlocksFirst => {
@@ -12531,10 +12529,8 @@ impl SegmentWriter {
                 self.rec_offs.push(self.recs_len as u32);
                 self.recs_len += wrote;
                 self.hashes.push(flatindex::key_hash(key));
-                if self.recs_len > flatindex::MAX_RECS {
-                    return Err(err(
-                        "segment writer: key section exceeds the flat index's limits",
-                    ));
+                if self.recs_len > self.recs_cap {
+                    return Err(err(RECS_REFUSED));
                 }
             }
             Layout::BlocksFirst => {
@@ -12620,10 +12616,8 @@ impl SegmentWriter {
         self.rec_offs.push(self.recs_len as u32);
         self.recs_len += wrote;
         self.hashes.push(flatindex::key_hash(key));
-        if self.recs_len > flatindex::MAX_RECS {
-            return Err(err(
-                "segment writer: key section exceeds the flat index's limits",
-            ));
+        if self.recs_len > self.recs_cap {
+            return Err(err(RECS_REFUSED));
         }
         self.spans.push((start, key.len()));
         Ok(())
@@ -13408,6 +13402,13 @@ pub struct SegmentOptions {
     /// Off.
     #[doc(hidden)]
     pub buffers_mapped: bool,
+    /// A test's: the most bytes a key section's records may take, past
+    /// which the writer refuses the file as it refuses one past the flat
+    /// index's limit (`flatindex::MAX_RECS`, the default, and the most
+    /// this can be), so that a test reaches the refusal with a few
+    /// kilobytes where the limit is four gigabytes.
+    #[doc(hidden)]
+    pub max_recs: usize,
 }
 
 impl SegmentOptions {
@@ -13537,6 +13538,7 @@ impl Default for SegmentOptions {
             fail_helper_syncs: None,
             helper_fault: None,
             buffers_mapped: false,
+            max_recs: flatindex::MAX_RECS,
         }
     }
 }
@@ -22102,6 +22104,43 @@ mod store_format {
             )
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// The words a writer refuses a key section past its limit in
+/// (`SegmentWriter`'s `recs_cap`).
+const RECS_REFUSED: &str = "segment writer: key section exceeds the flat index's limits";
+
+/// Whether `e` is a writer's refusal of a key section past its limit.
+fn is_recs_refusal(e: &std::io::Error) -> bool {
+    e.to_string().contains(RECS_REFUSED)
+}
+
+/// What a failed merge wrote under the ids it was given, `n` from `first`
+/// on, removed: its temp names (`compact-`), the partitions it finished
+/// and their ordered indexes, and their form files. The ids are the
+/// merge's alone (`alloc_segs`), and a merge that failed is landed by
+/// nobody, so nothing under them is live.
+fn remove_merge_leavings(dir: &Path, first: u64, n: u64) {
+    let Ok(names) = vault::names(dir) else {
+        return;
+    };
+    for name in names {
+        let id = match name.strip_prefix("compact-") {
+            Some(rest) => rest
+                .strip_suffix(".tmp")
+                .and_then(|x| x.parse::<u64>().ok()),
+            None if name.starts_with("par-")
+                || name.starts_with("ord-")
+                || name.starts_with("zpg-") =>
+            {
+                name.split('-').nth(1).and_then(|x| x.parse::<u64>().ok())
+            }
+            None => None,
+        };
+        if id.is_some_and(|id| id >= first && id - first < n) {
+            let _ = vault::remove_file(dir.join(&name));
+        }
     }
 }
 
@@ -44433,6 +44472,16 @@ impl Db {
                 let _ = vault::remove_file(dir.join(name));
             }
         }
+        // And the temp names of a seal or a merge a crash or a failure left:
+        // each is renamed into place when its file is whole, so one that
+        // stands under its temp name is nobody's.
+        for name in &listed {
+            let temp = (name.starts_with("compact-") || name.starts_with("seal-"))
+                && name.ends_with(".tmp");
+            if temp {
+                let _ = vault::remove_file(dir.join(name));
+            }
+        }
         // A data file beside a store of files is nobody's: a creation's
         // that never wrote its manifest, or what a store made over this
         // one left. One that holds anything beside no slot was refused
@@ -59520,6 +59569,12 @@ struct Maint {
     /// names its outputs instead, which is what makes the swap atomic
     /// across a crash.
     compacting: Vec<Merging>,
+    /// The inputs of each merge whose job refused its output (a key
+    /// section past the flat index's limit, `SegmentOptions::max_recs`),
+    /// each sorted: a merge over the same inputs would meet the same
+    /// refusal, so none is planned again until its inputs change. Pruned
+    /// of a set an input of which is no longer live.
+    merges_refused: Vec<Vec<String>>,
     /// The seals in flight, landed in the order they were handed: a seal's
     /// WAL is retired only after its own manifest, and the manifest's
     /// covered sequence is a maximum, so a later seal landed first would
@@ -60553,6 +60608,7 @@ impl Maint {
             retiring_tmps: Vec::new(),
             spares: Vec::new(),
             compacting: Vec::new(),
+            merges_refused: Vec::new(),
             sealing: std::collections::VecDeque::new(),
             seals_stopped: false,
             collecting: false,
@@ -61437,6 +61493,7 @@ impl Maint {
         // partitioned from every key.
         let mut rounds = 0usize;
         while self.segs().iter().any(|s| s.level == 0) || self.bare_due() {
+            let before: Vec<String> = self.segs().iter().map(|s| s.name.clone()).collect();
             match self.merge_due(1) {
                 Some(fences) if !fences.is_empty() => {
                     let fences = if self.opts.promote {
@@ -61456,6 +61513,21 @@ impl Maint {
                 }
             }
             self.join_compact()?;
+            // A round that moved nothing beside a merge refused for its
+            // output's size (`merges_refused`) is the last: that merge was
+            // answered once, at its landing, and the pieces it would have
+            // merged stay as they are, durable and read, until its inputs
+            // change.
+            if !self.merges_refused.is_empty()
+                && self.compacting.is_empty()
+                && self
+                    .segs()
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .eq(before.iter().map(|n| n.as_str()))
+            {
+                break;
+            }
             rounds += 1;
             if rounds > 64 {
                 return Err(err("flush: level 0 did not drain in 64 merge rounds"));
@@ -67836,6 +67908,20 @@ impl Maint {
         if inputs.is_empty() {
             return Ok(());
         }
+        // A merge over inputs whose merge refused its output meets the
+        // same refusal: it is not planned again until they change. A set
+        // with an input no longer live is one that changed.
+        if !self.merges_refused.is_empty() {
+            let live: std::collections::HashSet<String> =
+                self.segs().iter().map(|s| s.name.clone()).collect();
+            self.merges_refused
+                .retain(|r| r.iter().all(|n| live.contains(n)));
+            let mut asked = inputs.clone();
+            asked.sort_unstable();
+            if self.merges_refused.contains(&asked) {
+                return Ok(());
+            }
+        }
         // Beside merges in flight, a merge over ranges they hold, or over
         // a piece one of them takes, waits: its partitions are their
         // inputs, which their landings retire, and a piece over both is
@@ -67917,7 +68003,8 @@ impl Maint {
         let end_seq = self.covered_seq;
         // A split can turn one fence into several, so ids are reserved
         // generously; gaps in the sequence cost nothing.
-        let first_id = self.alloc_segs((parts * 4).max(8) as u64);
+        let ids = (parts * 4).max(8) as u64;
+        let first_id = self.alloc_segs(ids);
         let dir = self.dir.clone();
         let opts = self.merge_opts();
         let cursors = self.opts.cursor_merge;
@@ -67951,6 +68038,7 @@ impl Maint {
                 });
                 std::thread::park_timeout(MAINT_LAND_POLL);
             }
+            let leavings = dir.clone();
             let out = compact_job(MergePlan {
                 dir,
                 inputs: job_inputs,
@@ -67970,6 +68058,11 @@ impl Maint {
                 ahead_shares,
                 zfinish,
             });
+            // A merge that failed lands nothing, and what it wrote under its
+            // ids is nobody's: its temp name and the outputs it finished.
+            if out.is_err() {
+                remove_merge_leavings(&leavings, first_id, ids);
+            }
             // A test's hold before the landing (`Db::hold_merge_landing`),
             // the merge's outputs written and their directory fsynced.
             if held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0 {
@@ -68048,13 +68141,26 @@ impl Maint {
             self.flush_merge = false;
         }
         let t = std::time::Instant::now();
+        let joined = self
+            .r
+            .unlent(|| handle.join())
+            .map_err(|_| err("compaction thread panicked"))?;
         let MergeOut {
             names: outputs,
             kept_keys,
-        } = self
-            .r
-            .unlent(|| handle.join())
-            .map_err(|_| err("compaction thread panicked"))??;
+        } = match joined {
+            Ok(out) => out,
+            Err(e) => {
+                // Answered once, here, and not planned again over the same
+                // inputs (`merges_refused`).
+                if is_recs_refusal(&e) {
+                    let mut refused = inputs;
+                    refused.sort_unstable();
+                    self.merges_refused.push(refused);
+                }
+                return Err(e);
+            }
+        };
         if self.merge_trace {
             let bytes: u64 = outputs
                 .iter()

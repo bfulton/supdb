@@ -19122,3 +19122,142 @@ fn a_due_commits_batch_is_read_by_no_handle_when_a_step_of_its_barrier_fails() {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+// -- a merge past the flat index's limit -------------------------------------
+
+/// A store whose key sections may take `cap` bytes of records
+/// (`SegmentOptions::max_recs`), with seals that stay under it and
+/// partitions that would not.
+fn capped(cap: usize, bg: bool) -> Options {
+    let mut o = Options {
+        seal_bytes: 8 << 10,
+        partition_bytes: Some(1 << 30),
+        l0_trigger: 2,
+        publish_in_background: bg,
+        sync: SyncPolicy::Always,
+        ..base()
+    };
+    o.segment.max_recs = cap;
+    o
+}
+
+/// The temp names and the files a merge left in `d`, beside the store's.
+fn temps(d: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(d)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("compact-") || n.starts_with("seal-"))
+        .collect();
+    v.sort();
+    v
+}
+
+/// Rounds of 200 keys, each committed, sealed and settled: the settles'
+/// answers.
+fn rounds(db: &mut Db, from: u32, n: u32) -> Vec<Result<(), String>> {
+    let mut out = Vec::new();
+    for round in from..from + n {
+        for i in 0..200u32 {
+            db.append(
+                format!("k{i:05}").as_bytes(),
+                format!("v{round}-{i:040}").as_bytes(),
+            );
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        out.push(db.settle().map_err(|e| e.to_string()));
+    }
+    out
+}
+
+/// A merge whose output passes the key section's limit is refused once:
+/// the settle that lands it answers the refusal, nothing of what it wrote
+/// stays, and no later settle or flush plans it again until its inputs
+/// change, when it is planned and refused again. The data stays whole and
+/// readable throughout, and an open sweeps the temp names a seal or a
+/// merge left.
+#[test]
+fn a_merge_past_the_limit_is_refused_once_until_its_inputs_change() {
+    for bg in [false, true] {
+        merge_refused(capped(24 << 10, bg), &format!("dur-merge-cap-{bg}"));
+    }
+}
+
+/// The same under a cipher, whose files are envelopes the door names.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_merge_past_the_limit_under_a_cipher_is_refused_once() {
+    let mut o = capped(24 << 10, false);
+    o.encryption =
+        supdb::Encryption::Cipher(supdb::StoreCipher::new(Gcm::new(&[0x5a; 32]), Gcm::new));
+    merge_refused(o, "dur-merge-cap-cipher");
+}
+
+fn merge_refused(opts: Options, name: &str) {
+    let d = dir(name);
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let first = rounds(&mut db, 0, 4);
+    let refused: Vec<usize> = (0..first.len()).filter(|&i| first[i].is_err()).collect();
+    assert_eq!(refused.len(), 1, "one refusal in the rounds: {first:?}");
+    assert!(
+        first[refused[0]]
+            .as_ref()
+            .unwrap_err()
+            .contains("key section exceeds"),
+        "{first:?}"
+    );
+    assert_eq!(
+        temps(&d),
+        Vec::<String>::new(),
+        "the refused merge's files stay"
+    );
+    let names = common::seg_names(&d);
+    // Not planned again over the same inputs.
+    for _ in 0..3 {
+        db.settle().unwrap();
+        db.flush().unwrap();
+    }
+    assert_eq!(
+        common::seg_names(&d),
+        names,
+        "a merge ran over the same inputs"
+    );
+    assert_eq!(temps(&d), Vec::<String>::new());
+    // Every value reads.
+    for i in [0u32, 99, 199] {
+        let mut got = Vec::new();
+        db.read_all(
+            format!("k{i:05}").as_bytes(),
+            vf(&mut |v| got.push(v.to_vec())),
+        )
+        .unwrap();
+        assert_eq!(got.len(), 4, "key {i}");
+    }
+    // A new piece changes the inputs: planned, and refused again.
+    let more = rounds(&mut db, 4, 1);
+    assert!(
+        more[0]
+            .as_ref()
+            .is_err_and(|e| e.contains("key section exceeds")),
+        "{more:?}"
+    );
+    assert_eq!(temps(&d), Vec::<String>::new());
+    db.close().unwrap();
+    // An open sweeps the temp names a crash left. Under a cipher the
+    // directory holds envelopes, and those no slot names go with the
+    // vault's own sweep.
+    let clear = matches!(opts.encryption, supdb::Encryption::None);
+    if clear {
+        std::fs::write(d.join("compact-00009999.tmp"), b"left").unwrap();
+        std::fs::write(d.join("seal-00009998.tmp"), b"left").unwrap();
+    }
+    let db = Db::open(&d, opts).unwrap();
+    assert_eq!(temps(&d), Vec::<String>::new(), "the open left a temp name");
+    let mut got = Vec::new();
+    db.read_all(b"k00007", vf(&mut |v| got.push(v.to_vec())))
+        .unwrap();
+    assert_eq!(got.len(), 5);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
