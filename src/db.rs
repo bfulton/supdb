@@ -8563,6 +8563,20 @@ struct ZReading {
 }
 
 /// Waits for every build at a merge's output finish to end.
+/// The form file builder's job, a build or a warm, said ended on its
+/// thread: counted first, so that a turn the wake brings finds it ended
+/// (`ZCounts::job_ends`), then the second form's settle woken
+/// (`Shared::z_job_wakers`), then the segment work's thread, after the
+/// wait, which an unpark of the thread first could end before the wake
+/// read its slot.
+fn z_job_end(shared: &Shared, wake: Option<std::thread::Thread>) {
+    zfile::ZEvents::add(&shared.z.job_ends, 1);
+    shared.z_job_wakers.wake();
+    if let Some(t) = wake {
+        t.unpark();
+    }
+}
+
 /// Inline, the look alone where nothing builds; the wait out of line,
 /// woken at each build's end (`Shared::z_finish_wakers`).
 #[inline]
@@ -67157,11 +67171,7 @@ impl Maint {
                 };
                 // Counted before the wake, so that a turn the wake brings
                 // finds the job ended (`ZCounts::job_ends`).
-                zfile::ZEvents::add(&io_ev.z.job_ends, 1);
-                io_ev.z_job_wakers.wake();
-                if let Some(t) = wake {
-                    t.unpark();
-                }
+                z_job_end(&io_ev, wake);
                 r
             });
         match spawned {
@@ -67527,11 +67537,7 @@ impl Maint {
                 idle_io_priority();
                 idle_cpu_priority();
                 let r = zfile::warm_file(&path, Some(&flag));
-                zfile::ZEvents::add(&shared.z.job_ends, 1);
-                shared.z_job_wakers.wake();
-                if let Some(t) = wake {
-                    t.unpark();
-                }
+                z_job_end(&shared, wake);
                 r
             });
         if spawned.is_err() {

@@ -5258,8 +5258,11 @@ fn a_build_in_flight_when_a_merge_retires_its_target_is_cancelled_and_counted() 
 /// (`MaintAsk::ZSettle`); inline the writer builds each file itself.
 #[test]
 fn the_second_forms_settle_is_woken_by_the_builders_job() {
+    // No warms, whose ends wake the settle too: the build's end is the
+    // wake under test.
     let (dir, db, model) = store_without_form_files("settle-wake", 4000, 0x0A9, |o| {
         o.zpages_hold_build = true;
+        o.zpages_warm = false;
     });
     settle_woken(&dir, db, &model);
 }
