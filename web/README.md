@@ -15,7 +15,8 @@ web/build.sh           # build the module and the floor, print their sizes
 | `s3.mjs` | a minimal SigV4 range fetcher, the S3 adapter for `cache.mjs` |
 | `crypt.mjs` | reads an encrypted object: a fetcher that decrypts, over any fetcher |
 | `crypt.test.mjs` | holds `crypt.mjs` to the envelope the Rust writer is held to; runs under Node |
-| `cache.test.mjs` | holds `cache.mjs` to its contract over a worker killed at every storage call; runs under Node |
+| `cache.test.mjs` | holds `cache.mjs` to its contract over a worker killed at every storage call, and a machine that fails there losing what no flush covered; runs under Node |
+| `cache.time.mjs` | times a plan's fill and a reloaded session's first reads, and counts their flushes, for the module it is given; runs under Node |
 | `worker.mjs` | the Web Worker the reader runs in, and why it has to |
 | `build.sh` | builds the module and the floor, and prints their sizes |
 | `floor/` | an empty cdylib with the same std surface -- the size control |
@@ -81,7 +82,8 @@ argued: `tests/ranges.rs` wraps the byte source in a recorder and requires the
 merged log of reads to equal the merged plan.
 
 `cache.mjs` is the byte source: sparse pages in OPFS (it survives reloads,
-and a worker killed between any two of its writes: `cache.test.mjs`),
+a worker killed between any two of its writes, and a machine that fails
+with what no flush covered lost: `cache.test.mjs`),
 a budget in bytes that is a real file size, CLOCK eviction, and a hard rule
 that the sync read path never fetches -- a read outside what `ensure()`
 fetched throws `SupdbCacheMiss`, because zero-filling a miss would be the
