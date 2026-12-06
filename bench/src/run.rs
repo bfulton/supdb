@@ -409,12 +409,12 @@ impl Plan {
     }
 }
 
-/// YCSB's core workloads: (letter, read %, update %, insert %, scan %,
-/// read-modify-write %, key distribution). Theta 0.99 for the Zipfian, as
-/// in the original. This family's Zipfian is over the key space itself, so
-/// its hot keys are the lowest keys, contiguous, and D's reads are uniform
-/// over the loaded keys; it is the family every row so far carries, and it
-/// does not change. `YCSBS` is the family with YCSB's own distributions.
+/// The mixes in YCSB's core proportions, not its key distributions:
+/// (letter, read %, update %, insert %, scan %, read-modify-write %, key
+/// distribution). Theta 0.99 for the Zipfian, as in YCSB. This family's
+/// Zipfian is over the key space itself, so its hot keys are the lowest
+/// keys, contiguous, and D's reads are uniform over the loaded keys; it is
+/// the family every row so far carries, and it does not change. `YCSBS` is the family with YCSB's own distributions.
 const YCSB: [(char, u32, u32, u32, u32, u32, KeyDist); 6] = [
     ('A', 50, 50, 0, 0, 0, KeyDist::Zipfian),
     ('B', 95, 5, 0, 0, 0, KeyDist::Zipfian),

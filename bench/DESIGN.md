@@ -18,7 +18,7 @@ The workloads below, plus four floors. Each yields one or more quantities.
 | `load-shuffled` | the same keys in shuffled order | ops/s |
 | `read` | uniform point reads over the loaded set, on one thread and again on each of the class's reader-thread counts: two, doubling, one fewer than its cores | reads/s, p99 µs; reads/s per thread count |
 | `scan` | `size/100` scans of 100 entries, from uniform random starts, on one thread; `size` scans a thread again on each of the class's reader-thread counts | entries/s; entries/s per thread count |
-| `ycsb` | core A–F on the loaded store, a Zipfian over the key space itself (the hot keys the lowest, contiguous) and D's reads uniform, a sixth of the keys in operations per mix | ops/s per mix |
+| `ycsb` | mixes A–F in YCSB's core proportions but not its key distributions, on the loaded store: a Zipfian over the key space itself (the hot keys the lowest, contiguous) and D's reads uniform, a sixth of the keys in operations per mix | ops/s per mix |
 | `scan-mixed` | the threaded `scan` passes again on the store the six mixes leave | entries/s per thread count |
 | `ycsbs` | core A–F again, on the store `scan-mixed` leaves, with YCSB's own key distributions: its scrambled Zipfian for A, B, C, E and F, and the latest distribution for D | ops/s per mix |
 | `threads` | `threads-A`, `threads-A-uniform`, `threads-RMW` and `threads-RMW-uniform`, on a store of their own, loaded in key order: point reads and updates from several threads at once, half reads and half updates (`A`) or every operation a read-modify-write (`RMW`), under YCSB's scrambled Zipfian or uniform keys. A read-modify-write is atomic where the engine has one: FASTER's `Rmw`, and supdb's, a handle's `Reader::rmw` or, with one writer, a read through the thread's handle and a put through the writer, each thread's puts made a hundred at a time in one hold of the writer and a put whose key another thread wrote since the read made over the writer's own read in that hold, the handle reading the writer's staged puts; elsewhere it is a get and a put, which another thread's update between them is lost to; on one thread and then on each of the class's reader-thread counts, a store's worth of operations a thread, each thread's updates committed a hundred at a time. In a row in core for the arms of the guarantee FASTER's is, whose comparator's own benchmark they are; `--passes mixes-threaded` runs them for every arm, a row of which is written under `runs/passes/` | ops/s per thread count |
@@ -566,10 +566,11 @@ The workloads are the in-core scales'. A pairing or a bounded row runs
 them only when asked (`--passes recover`), each being two loads more an
 arm a rep.
 
-The mixes run twice, as two families of six. The first, `ycsb-A..F`, is the
-one every row so far carries: its Zipfian is over the key space itself, so
-rank 0 is key 0 and the hot keys are the lowest keys and contiguous, and its
-D reads uniformly over the loaded keys. The second, `ycsbs-A..F`, runs the
+The mixes run twice, as two families of six, and only the second is YCSB's.
+The first, `ycsb-A..F`, takes YCSB's core proportions and not its key
+distributions, and is the one every row so far carries: its Zipfian is
+over the key space itself, so rank 0 is key 0 and the hot keys are the
+lowest keys and contiguous, and its D reads uniformly over the loaded keys. The second, `ycsbs-A..F`, runs the
 same six with YCSB's own distributions. A, B, C, E and F draw from YCSB's
 scrambled Zipfian: a Zipfian over YCSB's ten billion items, hashed with its
 FNV-1a and folded onto a key space fixed at the mix's start (the keys that
@@ -657,7 +658,7 @@ returns and reaches the device at a checkpoint, so a process that is killed
 loses what it wrote since, where a buffered arm's every commit is in the
 kernel. That is a guarantee of its own, `supdb-held` the engine's arm of
 it. It has no ordered scan and the arm does not reopen a store, so it runs
-no scan workload, no YCSB E and no recovery workload, and its row has no
+no scan workload, no mix E and no recovery workload, and its row has no
 cell there. A load's window ends where the arm's guarantee is met,
 which for FASTER is a checkpoint of its log, written in whole pages of
 32 MiB. Read-modify-write in the `threads` workloads is FASTER's own single

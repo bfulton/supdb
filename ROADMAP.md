@@ -504,12 +504,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   of numbers", below) beside every figure of numbered keys, and one
   workload is kept out of every default's pairing and read only at a
   release.
-- [ ] **The first mixes called what they are.** `ycsb-A..F` draw their keys
-  from a Zipfian over the key space itself, whose hot keys lie together, D
-  uniformly, and scan a fixed length; `ycsbs-A..F` is the family with
-  YCSB's distributions (`bench/src/run.rs`, `YCSB` and `YCSBS`). The rows
-  keep their names. Done when the figures' titles and `bench/DESIGN.md`
-  call only the second family YCSB's, as `README.md` does.
 - [ ] **An interval that is one, and a gate that sees a tenth.** A cell's
   interval is a bootstrap of the median of three, five or seven samples,
   which is the samples' range (`bench/src/lib.rs` says so), and `bench
