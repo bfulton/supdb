@@ -60662,10 +60662,10 @@ impl Maint {
     /// (`Shared::seal_wakers`), the floor under a missed wake its timeout.
     /// The join's wait under `unlent`, as a wait for another thread's
     /// work is, which in a plain store is the wait, and the drain's as it
-    /// waited before (`unlent` false). Inline in its callers, as the poll
+    /// waited before (`lend` false). Inline in its callers, as the poll
     /// it replaced was: its turns are each caller's own count.
     #[inline(always)]
-    fn seal_phase_wait(&mut self, unlent: bool) -> Result<bool> {
+    fn seal_phase_wait(&mut self, lend: bool) -> Result<bool> {
         let shared = self.shared.clone();
         let mut waiting = None;
         loop {
@@ -60683,7 +60683,7 @@ impl Maint {
             match &waiting {
                 Some(w) => {
                     w.count_park();
-                    if unlent {
+                    if lend {
                         self.r.unlent(|| std::thread::park_timeout(MAINT_POLL));
                     } else {
                         std::thread::park_timeout(MAINT_POLL);
