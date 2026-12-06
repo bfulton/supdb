@@ -190,18 +190,12 @@ fn val(i: usize) -> Vec<u8> {
     format!("v{i:06}-").repeat(1 + i % 5).into_bytes()
 }
 
-thread_local! {
-    /// The steps the last history's create took.
-    static CREATED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
 /// A history of `n` commits of three appends each under `opts`, with a
 /// seal, a flush or a sync every few: the count of commits that a call
 /// which returned before the cut promised, and the count that returned at
 /// all.
 fn history(d: &Path, opts: &Options, s: &cutfs::Session, n: usize) -> (usize, usize) {
     let mut db = Db::create(d, opts.clone()).unwrap();
-    CREATED.with(|c| c.set(s.steps()));
     let every = matches!(opts.sync, SyncPolicy::Always);
     let mut acked = 0;
     let mut done = 0;
@@ -255,7 +249,24 @@ fn holds_a_prefix(
     at_least: usize,
     at_most: usize,
 ) -> Result<usize, String> {
-    let db = Db::open(d, opts.clone()).map_err(|e| format!("open: {e}"))?;
+    let db = match Db::open(d, opts.clone()) {
+        Ok(db) => db,
+        // A cut inside the creation, which never returned: no store, said
+        // so, and the creation takes the directory again.
+        Err(e) if at_least == 0 && e.kind() == std::io::ErrorKind::NotFound => {
+            if !e.to_string().contains("no store at") {
+                return Err(format!("open: {e}"));
+            }
+            let db = Db::create(d, opts.clone()).map_err(|e| format!("create again: {e}"))?;
+            let held: usize = (0..37).map(|k| read_vec(&db, &key(k)).len()).sum();
+            gone(db, opts);
+            if held != 0 {
+                return Err(format!("a store made again holds {held} values"));
+            }
+            return Ok(0);
+        }
+        Err(e) => return Err(format!("open: {e}")),
+    };
     let got: Vec<Vec<Vec<u8>>> = (0..37).map(|k| read_vec(&db, &key(k))).collect();
     for k in at_least..=at_most {
         let mut want: Vec<Vec<Vec<u8>>> = vec![Vec::new(); 37];
@@ -313,11 +324,9 @@ fn every_step_but(
     // A first pass for the count of steps.
     history(&d, &opts, &s, n);
     let total = s.steps();
-    let from = if std::env::var("CUT_CREATE").is_ok() {
-        1
-    } else {
-        CREATED.with(|c| c.get()) + 1
-    };
+    // From the creation's first step: a cut inside it is no store, made
+    // again (`holds_a_prefix`).
+    let from = 1;
     assert!(total > 20, "the history took {total} steps");
     s.restore(Mode::Drop);
     let mut fails = Vec::new();
@@ -491,4 +500,64 @@ fn the_directory_without_its_sync_fails_the_cut() {
         !fails.is_empty(),
         "a directory never synced lost nothing a cut can see"
     );
+}
+
+/// What a creation a crash ended before its first slot landed leaves --
+/// the lock, the temp name, the first log file, the data file of a store
+/// in one file -- is no store: the open says so and changes nothing, and
+/// the creation takes the directory again, in the clear and under a
+/// cipher with its marker.
+#[test]
+fn a_creation_cut_before_its_slot_is_no_store_and_is_made_again() {
+    for (name, opts, left) in [
+        (
+            "cut-create-files",
+            base(),
+            vec!["LOCK", "manifest.tmp", "wal-00000000"],
+        ),
+        (
+            "cut-create-one",
+            one(base()),
+            vec!["LOCK", "manifest.tmp", "store.one"],
+        ),
+        (
+            "cut-create-cipher",
+            cipher(base()),
+            vec!["LOCK", "supdb.cipher", "manifest.tmp"],
+        ),
+    ] {
+        let d = dir(name);
+        for n in &left {
+            std::fs::write(d.join(n), b"").unwrap();
+        }
+        let before = names(&d);
+        let e = Db::open(&d, opts.clone()).err().expect("no store");
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{name}: {e}");
+        assert!(e.to_string().contains("no store at"), "{name}: {e}");
+        assert_eq!(names(&d), before, "{name}: the open changed the directory");
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        db.append(b"k", b"v");
+        db.commit().unwrap();
+        db.close().unwrap();
+        let db = Db::open(&d, opts.clone()).unwrap();
+        assert_eq!(read_vec(&db, b"k"), vec![b"v".to_vec()], "{name}");
+        drop(db);
+        assert!(
+            !names(&d).iter().any(|n| n == "manifest.tmp"),
+            "{name}: {:?}",
+            names(&d)
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    // Beside anything a creation does not write, the leavings are not
+    // swept: a store under a cipher is still made in an empty directory
+    // alone.
+    let d = dir("cut-create-foreign");
+    for n in ["LOCK", "manifest.tmp", "notes.txt"] {
+        std::fs::write(d.join(n), b"").unwrap();
+    }
+    let e = Db::create(&d, cipher(base())).err().expect("refused");
+    assert!(e.to_string().contains("empty directory"), "{e}");
+    assert!(names(&d).iter().any(|n| n == "notes.txt"));
+    let _ = std::fs::remove_dir_all(&d);
 }

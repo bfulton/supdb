@@ -1674,7 +1674,13 @@ impl Vault {
     /// store's key drawn, wrapped and written in the marker, and the marker
     /// durable, before anything else is written.
     pub(crate) fn create(real: &Path, cipher: &StoreCipher) -> Result<Held> {
-        if std::fs::read_dir(real)?.next().is_some() {
+        // The lock beside nothing else is the lock of a creation that a
+        // crash ended, whose leavings `Db::create` swept and whose lock it
+        // holds.
+        let others = std::fs::read_dir(real)?
+            .flatten()
+            .any(|e| e.file_name() != "LOCK");
+        if others {
             return Err(refused(
                 "a store under a cipher is made in an empty directory, and this one is not",
             ));

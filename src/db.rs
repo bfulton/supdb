@@ -20791,6 +20791,37 @@ const MANIFEST_PENDING: u8 = 1;
 /// the next publish rather than left as the only newer one (`Maint::slot`).
 const MANIFEST_SLOTS: [&str; 2] = ["manifest", "manifest.alt"];
 
+/// The name a creation writes its first slot under (`Db::create`): made
+/// empty and behind a barrier before anything else of the store, and
+/// renamed to the first slot once everything the slot says is made. Its
+/// name is a slot's prefix, so under a cipher it is a file of the
+/// directory's own as the slots are (`vault`).
+const CREATE_TEMP: &str = "manifest.tmp";
+
+/// Whether a directory's `names` are what a creation a crash ended before
+/// its first slot landed left, and nothing else: no slot, its temp name or
+/// a cipher's marker, and only names a creation writes before its slot --
+/// the lock, the temp name, the first log file and its spare, the first
+/// run's file made ahead, the data file of a store in one file, and a
+/// cipher's marker under its own temp name or its own.
+fn unfinished_create(names: &[String]) -> bool {
+    let marker_tmp = format!("{}.tmp", vault::MARKER);
+    let ours = |n: &str| {
+        n == StoreLock::NAME
+            || n == CREATE_TEMP
+            || n == "wal-00000000"
+            || n == "spare-00000000"
+            || n == "direct-00000000.tmp"
+            || n == onefile::NAME
+            || n == vault::MARKER
+            || n == marker_tmp
+    };
+    let begun = names
+        .iter()
+        .any(|n| n == CREATE_TEMP || n == vault::MARKER || *n == marker_tmp);
+    begun && names.iter().all(|n| ours(n))
+}
+
 /// What an open's own manifest writes go through, taken together for the
 /// steps of the open that write one beside the open itself -- the runs it
 /// recovers (`Db::finish_run`): the slot choice, the record of the slot
@@ -43642,6 +43673,21 @@ impl Db {
         // any vault exists.
         #[allow(clippy::disallowed_methods)]
         std::fs::create_dir_all(dir)?;
+        // What a creation a crash ended before its first slot landed left
+        // (`unfinished_create`) is swept, under the store's lock, which is
+        // held from here on: nothing of a store was made, and the
+        // directory is taken as an empty one.
+        let mut lock = None;
+        if let Ok(names) = vault::names(dir) {
+            if unfinished_create(&names) {
+                let held = StoreLock::take(dir)?;
+                for n in names.iter().filter(|n| *n != StoreLock::NAME) {
+                    vault::remove_file(dir.join(n))?;
+                }
+                vault::sync_dir(dir)?;
+                lock = Some(held);
+            }
+        }
         // The key or the cipher is taken out of the options here and is not
         // kept in them. Under the kernel's key the directory is encrypted
         // before anything is written into it, or nothing is: a store asked
@@ -43667,8 +43713,22 @@ impl Db {
         // The lock once the directory is what the store's encryption needs
         // it to be, since the kernel's policy is set on an empty directory
         // and a vault is made in one; and on the directory itself, before
-        // a cipher's stands in for it below.
-        let lock = StoreLock::take(dir)?;
+        // a cipher's stands in for it below. Taken already where an
+        // unfinished creation was swept.
+        let lock = match lock {
+            Some(l) => l,
+            None => StoreLock::take(dir)?,
+        };
+        // The creation's temp name, behind a barrier before anything else of
+        // the store is made: every state a crash leaves before the first
+        // slot lands holds it, and is read as no store (`Db::open`) and
+        // taken again (above).
+        {
+            let decoy = held.as_ref().map(vault::Held::dir);
+            let at = decoy.as_deref().unwrap_or(dir);
+            vault::create(at.join(CREATE_TEMP))?;
+            vault::sync_dir(at)?;
+        }
         // A store kept in one file (`Options::one_file`): its data file
         // made, and its table the door's from here, before the first
         // manifest is written, which says how the store is kept, and whose
@@ -43723,7 +43783,20 @@ impl Db {
         // syncs after (`Db::seal`), so a crash between leaves a `seg-`
         // file that may be torn, and the manifest is what says it is not
         // the store's. The scan stays for stores written before manifests.
-        manifest_write_slot(dir, 0, 0, 0, 0, true, &[], &[], false)?;
+        //
+        // Written under the creation's temp name, synced, and renamed into
+        // place, so that the store exists only once its first slot is
+        // whole; the directory's fsync after it, which the second slot's
+        // making issues, covers the rename and every name made before it.
+        {
+            let out = manifest_image(dir, 0, 0, 0, true, &[], &[])?;
+            let tmp = dir.join(CREATE_TEMP);
+            let f = vault::open_slot(&tmp)?;
+            f.plain().write_all_at(&out, 0)?;
+            f.sync_data()?;
+            drop(f);
+            vault::rename(&tmp, dir.join(MANIFEST_SLOTS[0]))?;
+        }
         manifest_make_slots(dir, false, false)?;
         let segs: Vec<std::sync::Arc<Seg>> = Vec::new();
         let block_pool = opts.block_pool();
@@ -44184,6 +44257,30 @@ impl Db {
     /// before the open removes anything.
     pub fn open(dir: &Path, mut opts: Options) -> Result<Db> {
         check_options(&opts)?;
+        // A creation a crash ended before its first slot landed made no
+        // store: said so, with nothing changed, and not read as a store's
+        // damage (`Db::create`, which takes such a directory again).
+        if let Ok(names) = vault::names(dir) {
+            // Under a cipher a directory with nothing of a store in it --
+            // nothing, or only a lock -- holds no marker to read, and is
+            // no store either, not one kept in the clear.
+            let bare = matches!(opts.encryption, Encryption::Cipher(_))
+                && names.iter().all(|n| n == StoreLock::NAME);
+            if bare || unfinished_create(&names) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!(
+                        "no store at {}: {}; Db::create makes the store there",
+                        dir.display(),
+                        if names.is_empty() {
+                            "the directory is empty".to_string()
+                        } else {
+                            format!("a creation that never finished left {}", names.join(", "))
+                        }
+                    ),
+                ));
+            }
+        }
         // Before anything is read, the store held to the way it is asked
         // to open. Under the kernel's key, the directory held to the key.
         // With none, an encrypted directory whose key the kernel does not
