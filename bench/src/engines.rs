@@ -7160,7 +7160,8 @@ impl Rocks {
             // twice over, and a file is the size of a flush.
             let value = STORE_VALUE.load(std::sync::atomic::Ordering::Relaxed);
             let keys = STORE_KEYS.load(std::sync::atomic::Ordering::Relaxed);
-            let wb = rocks_write_buffer(keys * (crate::run::KEY_SIZE as u64 + value)).unwrap_or(128 << 20);
+            let wb = rocks_write_buffer(keys * (crate::run::KEY_SIZE as u64 + value))
+                .unwrap_or(128 << 20);
             o.set_write_buffer_size(wb as usize);
             o.set_max_write_buffer_number(4);
             o.set_min_write_buffer_number_to_merge(2);
@@ -10570,12 +10571,14 @@ mod tests {
         // 5001.. are above it and appended, and 5000 again is put.
         let keys: Vec<Vec<u8>> = (0..10_000u64).map(key).collect();
         for chunk in keys.chunks(1000) {
-            let items: Vec<(&[u8], &[u8])> = chunk.iter().map(|k| (k.as_slice(), &val[..])).collect();
+            let items: Vec<(&[u8], &[u8])> =
+                chunk.iter().map(|k| (k.as_slice(), &val[..])).collect();
             e.write_batch(&items).unwrap();
         }
         assert_eq!(e.appended(), Some(4999));
         // A key below the greatest inside the load is put, not refused.
-        e.write_batch(&[(&key(3), &val), (&key(20_000), &val)]).unwrap();
+        e.write_batch(&[(&key(3), &val), (&key(20_000), &val)])
+            .unwrap();
         assert_eq!(e.appended(), Some(5000));
         e.ordered_load(false).unwrap();
         e.write_batch(&[(&key(30_000), &val)]).unwrap();
@@ -10617,12 +10620,16 @@ mod tests {
         let val = [9u8; 100];
         let keys: Vec<Vec<u8>> = (0..n).map(key).collect();
         for chunk in keys.chunks(1000) {
-            let items: Vec<(&[u8], &[u8])> = chunk.iter().map(|k| (k.as_slice(), &val[..])).collect();
+            let items: Vec<(&[u8], &[u8])> =
+                chunk.iter().map(|k| (k.as_slice(), &val[..])).collect();
             e.write_batch(&items).unwrap();
         }
         e.sync().unwrap();
         let (levels, below) = e.sst_levels().unwrap();
-        assert!(below > 0, "no file below level 0: the store never compacted");
+        assert!(
+            below > 0,
+            "no file below level 0: the store never compacted"
+        );
         assert!(levels >= 1);
         for i in (0..n).step_by(97) {
             assert_eq!(e.get(&key(i)).unwrap(), 100, "key {i}");

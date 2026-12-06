@@ -1492,7 +1492,14 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
         s.push(AUDIT_WORKLOAD, sz, arm, g, ("appended_per_record", "1"), a);
     }
     if let Some((l, b)) = one.sst_levels {
-        s.push(AUDIT_WORKLOAD, sz, arm, g, ("sst_levels", "levels"), l as f64);
+        s.push(
+            AUDIT_WORKLOAD,
+            sz,
+            arm,
+            g,
+            ("sst_levels", "levels"),
+            l as f64,
+        );
         s.push(
             AUDIT_WORKLOAD,
             sz,
