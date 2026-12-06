@@ -6292,6 +6292,10 @@ impl Engine for Supdb {
             // Of them, the drains that paid the sync they owed beside their
             // seal (`Options::drain_syncs_beside`).
             ("drains_beside", db.seal_waits().drains_beside as f64),
+            // Retired segments the segment work's thread dropped, and the
+            // time the drops took (`SealWaits::retired_freed`).
+            ("retired_freed", db.seal_waits().retired_freed as f64),
+            ("retired_free_ms", db.seal_waits().retired_free_ns as f64 / 1e6),
             // Drains that did not partition and found a merge in flight,
             // which they did not join, and the landings that scheduled what
             // such a drain left (`SealWaits::drains_owed`).

@@ -11663,21 +11663,13 @@ fn a_flush_that_does_not_partition_merges_the_rest_in_the_background() {
     }
 }
 
-/// A flush that does not partition answers without joining a merge it
-/// finds in flight: what it promises is its seal's landing, and the
-/// merge, begun by the flush before it here and at the load's last
-/// trigger in the suite's shuffled load, is the background's. What the
-/// drain would have scheduled is owed to that merge's landing, which
-/// schedules it, on the segment work's thread and inline at the commit
-/// that lands the merge. The merge is held before its landing, so the
-/// flush returns only if it does not join it; a flush that did is ended
-/// by the watchdog.
-#[test]
-fn a_flush_that_does_not_partition_leaves_a_merge_in_flight_to_land() {
+/// The keys of the owed drain's tests, in an order of their own, and
+/// the value each holds: a hundred bytes, the suite's, so the loads seal
+/// several times.
+fn owed_keys() -> (Vec<u32>, impl Fn(u32) -> Vec<u8>, impl Fn(u32) -> Vec<u8>) {
     let key = |k: u32| format!("key-{k:06}").into_bytes();
     let val = |k: u32| format!("v{k:06}-{}", "x".repeat(92)).into_bytes();
-    let keys = 4000u32;
-    let mut order: Vec<u32> = (0..keys).collect();
+    let mut order: Vec<u32> = (0..4000).collect();
     let mut x = 0x9E37_79B9_7F4A_7C15u64;
     for i in (1..order.len()).rev() {
         x ^= x << 13;
@@ -11685,49 +11677,90 @@ fn a_flush_that_does_not_partition_leaves_a_merge_in_flight_to_land() {
         x ^= x << 17;
         order.swap(i, (x % (i as u64 + 1)) as usize);
     }
-    let (first, second) = order.split_at(order.len() / 2);
-    for away in [true, false] {
-        let d = dir(&format!("flush-owes-{away}"));
-        let mut db = Db::create(
-            &d,
-            Options {
-                partition_on_flush: false,
-                seal_bytes: 64 << 10,
-                l0_trigger: 100,
-                publish_in_background: away,
-                ..common::options()
-            },
-        )
-        .unwrap();
-        let load = |db: &mut Db, ks: &[u32]| {
-            for (i, &k) in ks.iter().enumerate() {
-                db.append(&key(k), &val(k));
-                if i % 100 == 99 {
-                    db.commit().unwrap();
-                }
+    (order, key, val)
+}
+
+/// A store of the held arm's shape (`SyncPolicy::Explicit` with no
+/// frames, so that a flush is its one sync) that does not partition at a
+/// flush, brought to the state the owed drain is about: a first flush's
+/// merge in flight, held before its landing, and a second flush
+/// answered beside it with what it would schedule owed. The merge is held,
+/// so the second flush returns only if it does not join it; one that did
+/// is ended by the watchdog.
+fn owed_store(name: &str, away: bool) -> (PathBuf, Options, Db) {
+    let (order, key, val) = owed_keys();
+    let d = dir(name);
+    let o = Options {
+        sync: supdb::SyncPolicy::Explicit,
+        held_frames: false,
+        partition_on_flush: false,
+        seal_bytes: 64 << 10,
+        // No merge of the seals' own: the first flush's is the one.
+        l0_trigger: 100,
+        publish_in_background: away,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    let load = |db: &mut Db, ks: &[u32]| {
+        for (i, &k) in ks.iter().enumerate() {
+            db.append(&key(k), &val(k));
+            if i % 100 == 99 {
+                db.commit().unwrap();
             }
-            db.commit().unwrap();
-        };
-        load(&mut db, first);
-        db.hold_merge_landing(true);
-        db.flush().unwrap();
-        assert_eq!(db.merges_in_flight(), 1, "away {away}: the first flush's merge, held");
-        load(&mut db, second);
-        let before = db.seal_waits();
-        assert_eq!((before.drains_owed, before.flush_owed_paid), (0, 0));
-        // A flush that joins the held merge never returns: the watchdog
-        // ends it.
-        let watch = Watchdog::arm("a flush that does not partition joined the merge in flight");
-        db.flush().unwrap();
-        drop(watch);
-        let after = db.seal_waits();
-        assert_eq!(after.drains_owed, 1, "away {away}: the drain found the merge in flight");
-        assert_eq!(after.flush_owed_paid, 0, "away {away}: paid before the merge landed");
-        assert_eq!(db.merges_in_flight(), 1, "away {away}: the merge still in flight");
-        assert!(db.levels().1 >= 1, "away {away}: the second flush's pieces stand");
-        for k in [0, 1234, keys - 1] {
-            assert_eq!(read_vec(&db, &key(k)), vec![val(k)], "away {away}");
         }
+        db.commit().unwrap();
+    };
+    let (first, second) = order.split_at(order.len() / 2);
+    load(&mut db, first);
+    db.hold_merge_landing(true);
+    db.flush().unwrap();
+    assert_eq!(db.merges_in_flight(), 1, "{name}: the first flush's merge, held");
+    load(&mut db, second);
+    let before = db.seal_waits();
+    assert_eq!((before.drains_owed, before.flush_owed_paid), (0, 0), "{name}");
+    let watch = Watchdog::arm("a flush that does not partition joined the merge in flight");
+    db.flush().unwrap();
+    drop(watch);
+    let after = db.seal_waits();
+    assert_eq!(after.drains_owed, 1, "{name}: the drain found the merge in flight");
+    assert_eq!(after.flush_owed_paid, 0, "{name}: paid before the merge landed");
+    assert_eq!(db.merges_in_flight(), 1, "{name}: the merge still in flight");
+    assert!(db.levels().1 >= 1, "{name}: the second flush's pieces stand");
+    (d, o, db)
+}
+
+/// Every key, once, by a scan and by a point read of a few.
+fn owed_every_key(db: &Db, what: &str) {
+    let (order, key, val) = owed_keys();
+    for k in [0, 1234, 3999] {
+        assert_eq!(read_vec(db, &key(k)), vec![val(k)], "{what}");
+    }
+    let mut n = 0usize;
+    db.scan(
+        &key(0),
+        order.len() + 10,
+        kv(&mut |k, v| {
+            let kn: u32 = std::str::from_utf8(&k[4..]).unwrap().parse().unwrap();
+            assert_eq!(v, val(kn).as_slice());
+            n += 1;
+        }),
+    )
+    .unwrap();
+    assert_eq!(n, order.len(), "{what}: every key, once");
+}
+
+/// A flush that does not partition answers without joining a merge it
+/// finds in flight: what it promises is its seal's landing, and the
+/// merge, begun by the flush before it here and at the load's last
+/// trigger in the suite's shuffled load, is the background's. What the
+/// drain would have scheduled is owed to that merge's landing, which
+/// schedules it, on the segment work's thread and inline at the commit
+/// that lands the merge.
+#[test]
+fn a_flush_that_does_not_partition_leaves_a_merge_in_flight_to_land() {
+    for away in [true, false] {
+        let (_d, _o, mut db) = owed_store(&format!("flush-owes-{away}"), away);
+        owed_every_key(&db, &format!("away {away}, the merge held"));
         db.hold_merge_landing(false);
         // The merge lands, its landing schedules what the drain left, and
         // that merge lands in turn: inline at the commits that find each
@@ -11749,20 +11782,138 @@ fn a_flush_that_does_not_partition_leaves_a_merge_in_flight_to_land() {
             parts >= 1 && pieces == 0,
             "away {away}: the drain's pieces partitioned by the owed merge: {parts} partitions, {pieces} pieces"
         );
+        owed_every_key(&db, &format!("away {away}, landed"));
+        db.close().unwrap();
+    }
+}
+
+/// A settle after a drain that owed leaves nothing owed: it joins the
+/// merge, whose landing schedules what the drain left, and the merge that
+/// starts, so the store it answers over is partitioned with nothing in
+/// flight, as the suite's reads after a held arm's load begin on.
+#[test]
+fn a_settle_after_a_drain_that_owed_leaves_nothing_owed() {
+    for away in [true, false] {
+        let (_d, _o, mut db) = owed_store(&format!("flush-owes-settle-{away}"), away);
+        db.hold_merge_landing(false);
+        db.settle().unwrap();
+        assert_eq!(db.seal_waits().flush_owed_paid, 1, "away {away}: the settle paid what was owed");
+        assert_eq!(db.merges_in_flight(), 0, "away {away}: nothing in flight");
+        let (parts, pieces) = db.levels();
+        assert!(parts >= 1 && pieces == 0, "away {away}: {parts} partitions, {pieces} pieces");
+        owed_every_key(&db, &format!("away {away}, settled"));
+        db.close().unwrap();
+    }
+}
+
+/// The flush that owed is durable when it answers, the merge still held:
+/// a crash then, the merge never landed, opens a store with every key,
+/// which under the held log with no frames only the flush's seal holds.
+#[test]
+fn a_flush_that_owed_is_durable_while_the_merge_is_held() {
+    for away in [true, false] {
+        let (d, o, db) = owed_store(&format!("flush-owes-crash-{away}"), away);
+        db.crash();
+        let db = Db::open(&d, o).unwrap();
+        owed_every_key(&db, &format!("away {away}, reopened"));
+        db.close().unwrap();
+    }
+}
+
+/// A segment a merge retires is unmapped by the segment work's thread,
+/// which retired it, and not by the sweep of whichever thread frees the
+/// state that held it -- the writer's, at the end of a flush -- and only
+/// past every pin: a reader in a scan, pinned before the landing, reads
+/// the retired segments through it, and nothing is freed until it ends.
+#[test]
+fn a_retired_segment_is_unmapped_by_the_segment_work_past_every_pin() {
+    let (_d, _o, db) = owed_store("retired-unmapped", true);
+    let r = db.reader().unwrap();
+    let (pinned_tx, pinned_rx) = std::sync::mpsc::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let (order, key, val) = owed_keys();
+    let scan = std::thread::spawn(move || {
         let mut n = 0usize;
-        db.scan(
+        r.scan(
             &key(0),
-            keys as usize + 10,
+            order.len() + 10,
             kv(&mut |k, v| {
+                if n == 0 {
+                    pinned_tx.send(()).unwrap();
+                    go_rx.recv().unwrap();
+                }
                 let kn: u32 = std::str::from_utf8(&k[4..]).unwrap().parse().unwrap();
                 assert_eq!(v, val(kn).as_slice());
                 n += 1;
             }),
         )
         .unwrap();
-        assert_eq!(n, keys as usize, "away {away}: every key, once");
-        db.close().unwrap();
+        n
+    });
+    pinned_rx.recv().unwrap();
+    let freed0 = db.seal_waits().retired_freed;
+    db.hold_merge_landing(false);
+    // The merge lands, and the merge it schedules after it, with the scan
+    // pinned before both.
+    let t = std::time::Instant::now();
+    while (db.merges_in_flight() > 0 || db.seal_waits().flush_owed_paid == 0)
+        && t.elapsed() < std::time::Duration::from_secs(30)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    assert_eq!(db.merges_in_flight(), 0, "the merges landed beside the pinned scan");
+    // Turns of the segment work's loop pass, each a look at what it holds.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(
+        db.seal_waits().retired_freed,
+        freed0,
+        "a retired segment freed while a scan pinned before its retirement"
+    );
+    go_tx.send(()).unwrap();
+    assert_eq!(scan.join().unwrap(), 4000, "the pinned scan read every key");
+    let t = std::time::Instant::now();
+    while db.seal_waits().retired_freed == freed0 && t.elapsed() < std::time::Duration::from_secs(30) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let w = db.seal_waits();
+    assert!(
+        w.retired_freed > freed0,
+        "the segment work unmapped the retired segments once the pin was gone"
+    );
+    owed_every_key(&db, "after the retired segments were freed");
+    db.close().unwrap();
+}
+
+/// The segment work's thread, which unmaps the segments it retires, runs
+/// in the normal scheduling class: an idle-class thread that takes the
+/// mapping lock for writing holds every faulting thread behind it.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_segment_works_thread_is_in_the_normal_class() {
+    let d = dir("maint-class");
+    let db = Db::create(
+        &d,
+        Options {
+            publish_in_background: true,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let mut found = 0;
+    for t in std::fs::read_dir("/proc/self/task").unwrap() {
+        let t = t.unwrap();
+        let comm = std::fs::read_to_string(t.path().join("comm")).unwrap_or_default();
+        if comm.trim() != "supdb-maint" {
+            continue;
+        }
+        let tid: i32 = t.file_name().to_str().unwrap().parse().unwrap();
+        // SAFETY: a query of a thread's policy by its id.
+        let policy = unsafe { libc::sched_getscheduler(tid) };
+        assert_eq!(policy, libc::SCHED_OTHER, "supdb-maint {tid}: policy {policy}");
+        found += 1;
+    }
+    assert!(found >= 1, "the store's segment work runs on a thread of its own");
+    db.close().unwrap();
 }
 
 /// The range-read structure written at ingest: with `commit_forms` the
