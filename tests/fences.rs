@@ -1594,6 +1594,10 @@ fn keys_sharing_a_long_prefix_partition_as_keys_that_part_early_do() {
         )
         .unwrap();
         assert_eq!(count, n, "{name}: the scan's keys");
+        // The search the reads above took: the fences' words where every
+        // fence fits one, and past the bytes they share where none does.
+        let search = if name == "numbered" { "words" } else { "tails" };
+        assert_eq!(db.fence_search(), search, "{name}: the point read's search");
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -1805,6 +1809,10 @@ fn tied_keys_through_a_stores_life(arm: &str, opts: &dyn Fn() -> Options, expect
             assert_eq!(long, parts.len() - 1, "{what}: fences past a word");
         }
         assert!(long > 0, "{what}: no fence past a word");
+        // A fence past a word leaves the state no words: the search is
+        // past the bytes the fences share, or the bytes where the arm asks.
+        let search = if opts().fence_tails { "tails" } else { "bytes" };
+        assert_eq!(db.fence_search(), search, "{what}: the point read's search");
         assert!(
             parts.iter().all(|p| p.lo.len() <= 1024),
             "{what}: a fence past the cap"
@@ -1942,6 +1950,18 @@ fn tied_options() -> Options {
 #[test]
 fn keys_that_tie_past_a_word_read_right_on_either_side_of_a_fence() {
     tied_keys_through_a_stores_life("clear", &tied_options, !common::one_file_switch());
+}
+
+/// The same with the point read's search by the fences' bytes
+/// (`Options::fence_tails` off), the arm the suite prices the search past
+/// the shared bytes against.
+#[test]
+fn keys_that_tie_past_a_word_read_right_by_the_fences_bytes() {
+    let opts = || Options {
+        fence_tails: false,
+        ..tied_options()
+    };
+    tied_keys_through_a_stores_life("bytes", &opts, !common::one_file_switch());
 }
 
 /// The same under a cipher, where the store's names are the manifest's

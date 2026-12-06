@@ -880,6 +880,11 @@ pub struct Supdb {
     /// its hash (`Options::point_via_ord`). `supdb-nocacheordread`, the
     /// nocache policy alone: the form is for a store that does not fit.
     ordread: bool,
+    /// The point read's search by the fences' bytes in a store whose
+    /// fences are past a word (`Options::fence_tails` off):
+    /// `supdb-fencebytes`, the shape the search past the shared bytes is
+    /// priced against over the suite's long keys (`--keys long`).
+    fencebytes: bool,
     /// Every partition's second form forced on (`Options::zpages` at
     /// `ZPages::Always`), and a point read or a count of a partition read
     /// from it: `supdb-nocachezpages`, the nocache policy alone, the form
@@ -1438,6 +1443,9 @@ struct Policy {
     /// A point read of a partition through its ordered index
     /// (`Options::point_via_ord`): `supdb-nocacheordread`.
     ordread: bool,
+    /// The fences' bytes searched (`Options::fence_tails` off):
+    /// `supdb-fencebytes`.
+    fencebytes: bool,
     /// The second form forced on (`Options::zpages`):
     /// `supdb-nocachezpages`.
     zpages: bool,
@@ -1705,6 +1713,7 @@ impl Default for Policy {
             convert16: false,
             settlebuildsfiled: false,
             ordread: false,
+            fencebytes: false,
             zpages: false,
             zpages_nodrop: false,
             zpages_nowarm: false,
@@ -3831,6 +3840,22 @@ impl Supdb {
         )
     }
 
+    /// `supdb` with the point read's search by the fences' bytes where a
+    /// fence is past a word (`Options::fence_tails` off): the pair against
+    /// `supdb` over the long keys (`--keys long`) prices the search past
+    /// the bytes the fences share, and over the suite's sixteen-byte keys
+    /// the two run one search. Chosen by hand, as
+    /// `ab --arms supdb,supdb-fencebytes --keys long`.
+    pub fn create_fencebytes(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                fencebytes: true,
+                ..Policy::default()
+            },
+        )
+    }
+
     /// `supdb-nocache` with a point read of a partition made through its
     /// ordered index rather than its hash (`Options::point_via_ord`):
     /// the pair against `supdb-nocache` differs by that one option and
@@ -4379,6 +4404,7 @@ impl Supdb {
             convert16,
             settlebuildsfiled,
             ordread,
+            fencebytes,
             zpages,
             zpages_nodrop,
             zpages_nowarm,
@@ -4592,6 +4618,7 @@ impl Supdb {
             l0_trigger: l0.unwrap_or(supdb::Options::default().l0_trigger),
             asym_pins: asympin,
             point_via_ord: ordread,
+            fence_tails: !fencebytes,
             // The second form forced on for the arm that prices it, and
             // whatever the engine ships for every other.
             zpages: if zpages {
@@ -4871,6 +4898,7 @@ impl Supdb {
             convert16,
             settlebuildsfiled,
             ordread,
+            fencebytes,
             zpages,
             zpages_nodrop,
             zpages_nowarm,
@@ -6069,6 +6097,9 @@ impl Engine for Supdb {
         if self.ordread {
             return "supdb-nocacheordread";
         }
+        if self.fencebytes {
+            return "supdb-fencebytes";
+        }
         if self.zpages_off {
             return "supdb-nozpages";
         }
@@ -6224,7 +6255,16 @@ impl Engine for Supdb {
         // and not a slot this list leaves unnamed or names as another.
         let [not_shaped, holes, not_one_value, width, tomb, block_backed, small, self_check, deferred] =
             z.stride_declines;
+        let search = db.fence_search();
         vec![
+            // Which search the point read places a key by in the state
+            // standing at the pass's end (`Db::fence_search`): one of the
+            // four is 1. The pair of `supdb-fencebytes` against `supdb` is
+            // read after `fence_tails` and `fence_bytes` say each arm's.
+            ("fence_words", f64::from(u8::from(search == "words"))),
+            ("fence_tails", f64::from(u8::from(search == "tails"))),
+            ("fence_bytes", f64::from(u8::from(search == "bytes"))),
+            ("fence_one", f64::from(u8::from(search == "one"))),
             // What a log held in the process holds, has dropped unwritten
             // behind a durable seal and has written at a spill
             // (`SyncPolicy::Explicit`); zeros for every other arm.
@@ -8443,6 +8483,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-cipherzpages"
         | "supdb-cipherzstride"
         | "supdb-nocacheordread"
+        | "supdb-fencebytes"
         | "supdb-nocachezpages"
         | "supdb-nocachezpagesnodrop"
         | "supdb-nocachezpagesnowarm"
@@ -8752,6 +8793,7 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-ingestcipherauto" => supdb_arm(Supdb::create_ingest_cipherauto, dir)?,
         "supdb-ingestciphernoauto" => supdb_arm(Supdb::create_ingest_ciphernoauto, dir)?,
         "supdb-nocacheordread" => supdb_arm(Supdb::create_nocache_ordread, dir)?,
+        "supdb-fencebytes" => supdb_arm(Supdb::create_fencebytes, dir)?,
         "supdb-nocachezpages" => supdb_arm(Supdb::create_nocache_zpages, dir)?,
         "supdb-nocachezpagesnodrop" => supdb_arm(Supdb::create_nocache_zpages_nodrop, dir)?,
         "supdb-nocachezpagesnowarm" => supdb_arm(Supdb::create_nocache_zpages_nowarm, dir)?,
