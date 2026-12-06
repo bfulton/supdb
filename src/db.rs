@@ -60637,11 +60637,12 @@ impl Maint {
     /// for the caller to land them readable; false once its thread has
     /// ended or the queue has stopped. Woken by the seal at either
     /// (`Shared::seal_wakers`), the floor under a missed wake its timeout.
-    /// The wait under `unlent`, as a wait for another thread's work is,
-    /// which in a plain store is the wait. Inline in its callers, as the
-    /// poll it replaced was: its turns are the join's own count.
+    /// The join's wait under `unlent`, as a wait for another thread's
+    /// work is, which in a plain store is the wait, and the drain's as it
+    /// waited before (`unlent` false). Inline in its callers, as the poll
+    /// it replaced was: its turns are each caller's own count.
     #[inline(always)]
-    fn seal_phase_wait(&mut self) -> Result<bool> {
+    fn seal_phase_wait(&mut self, unlent: bool) -> Result<bool> {
         let shared = self.shared.clone();
         let mut waiting = None;
         loop {
@@ -60659,7 +60660,11 @@ impl Maint {
             match &waiting {
                 Some(w) => {
                     w.count_park();
-                    self.r.unlent(|| std::thread::park_timeout(MAINT_POLL));
+                    if unlent {
+                        self.r.unlent(|| std::thread::park_timeout(MAINT_POLL));
+                    } else {
+                        std::thread::park_timeout(MAINT_POLL);
+                    }
                 }
                 None => waiting = Some(shared.seal_wakers.enter()),
             }
@@ -60684,7 +60689,7 @@ impl Maint {
             // Bloom -- one after the other.
             // The wait is woken where the seal names its segments and at
             // its thread's end (`Shared::seal_wakers`).
-            if !front.landed && self.seal_phase_wait()? {
+            if !front.landed && self.seal_phase_wait(true)? {
                 self.land_front_readable()?;
             }
             self.land_front(draining)?;
@@ -60720,7 +60725,7 @@ impl Maint {
         if self.sealing.front().is_some_and(|f| f.awaits_writer) {
             return Ok(false);
         }
-        if self.sealing.front().is_some_and(|f| !f.landed) && self.seal_phase_wait()? {
+        if self.sealing.front().is_some_and(|f| !f.landed) && self.seal_phase_wait(false)? {
             self.land_front_readable_as(true)?;
         }
         if !self.sealing.front().is_some_and(|f| f.landed)
