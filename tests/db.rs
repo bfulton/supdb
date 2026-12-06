@@ -23236,3 +23236,122 @@ fn room_wake(name: &str, fail: bool) {
     }
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The writer's wait for room ends at the segment work's error, with the
+/// queue going on, and the error's post is what wakes it
+/// (`Shared::put_maint_err`): no landing and no stop comes meanwhile, the
+/// seal it waits behind held. A merge's or a plan's failure posts so.
+#[test]
+fn a_writers_wait_for_room_is_woken_by_the_segment_works_error() {
+    let d = dir("room-wake-error");
+    let mut db = Db::create(
+        &d,
+        Options {
+            publish_in_background: true,
+            frozen_bytes: 1,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    db.hold_seal_landing(true);
+    let fill = |db: &mut Db, from: u32| {
+        for k in from..from + 2000 {
+            db.put(format!("key-{k:05}").as_bytes(), b"value");
+        }
+        db.commit().unwrap();
+    };
+    fill(&mut db, 0);
+    db.seal().unwrap();
+    fill(&mut db, 2000);
+    let before = db.wake_counts().room;
+    let h = db.reader().unwrap();
+    let post = std::thread::spawn(move || {
+        let t = std::time::Instant::now();
+        while h.wake_counts().room.0 <= before.0 && t.elapsed() < std::time::Duration::from_secs(60)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        h.put_segment_work_err("a merge failed (posted by the test)");
+        h
+    });
+    let sealed = db.seal();
+    let h = post.join().unwrap();
+    let after = db.wake_counts().room;
+    h.lift_landing_holds_from_handle();
+    drop(h);
+    let (parks, woken) = (after.0 - before.0, after.1 - before.1);
+    assert!(
+        sealed
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("a merge failed")),
+        "the error answered the wait: {sealed:?}"
+    );
+    assert!(parks > 0, "the second seal waited for room");
+    assert!(
+        woken >= 1,
+        "the error's post woke the writer: {parks} parks, {woken} wakes"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The writer's wait for room ends at a stop that posts no error -- the
+/// segment work's thread panicking -- and the stop is what wakes it
+/// (`Shared::wedge`): the thread paused with the panic queued behind the
+/// pause, the writer waits for room, and the pause lifted once it has
+/// parked.
+#[test]
+fn a_writers_wait_for_room_is_woken_by_a_stop_alone() {
+    let d = dir("room-wake-stop");
+    let mut db = Db::create(
+        &d,
+        Options {
+            publish_in_background: true,
+            frozen_bytes: 1,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    db.hold_seal_landing(true);
+    let fill = |db: &mut Db, from: u32| {
+        for k in from..from + 2000 {
+            db.put(format!("key-{k:05}").as_bytes(), b"value");
+        }
+        db.commit().unwrap();
+    };
+    fill(&mut db, 0);
+    db.seal().unwrap();
+    fill(&mut db, 2000);
+    let paused = db.pause_segment_work().expect("the segment work paused");
+    assert!(db.panic_segment_work(), "the panic queued behind the pause");
+    let before = db.wake_counts().room;
+    let h = db.reader().unwrap();
+    let go = std::thread::spawn(move || {
+        let t = std::time::Instant::now();
+        while h.wake_counts().room.0 <= before.0 && t.elapsed() < std::time::Duration::from_secs(60)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        drop(paused);
+        h
+    });
+    let sealed = db.seal();
+    let h = go.join().unwrap();
+    let after = db.wake_counts().room;
+    h.lift_landing_holds_from_handle();
+    drop(h);
+    let (parks, woken) = (after.0 - before.0, after.1 - before.1);
+    assert!(
+        sealed
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("panicked")),
+        "the stop answered the wait: {sealed:?}"
+    );
+    assert!(parks > 0, "the second seal waited for room");
+    assert!(
+        woken >= 1,
+        "the stop woke the writer: {parks} parks, {woken} wakes"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}

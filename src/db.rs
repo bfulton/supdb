@@ -8224,10 +8224,10 @@ struct MergeEnd {
 impl Drop for MergeEnd {
     fn drop(&mut self) {
         self.ended.store(true, AtomicOrdering::Release);
+        self.shared.merge_wakers.wake();
         if let Some(t) = &self.wake {
             t.unpark();
         }
-        self.shared.merge_wakers.wake();
     }
 }
 
@@ -8405,17 +8405,27 @@ impl ZFinish {
         let plan = self.plan.clone();
         let hold = shared.zbuild_hold.clone();
         let (trace, epoch, label) = (self.trace, self.epoch, name.to_string());
+        // The slot given back once, wherever the closure is dropped: after
+        // the job's return, through its unwind, or unrun where the spawn
+        // fails, std dropping the closure it could not start
+        // (`ZFinishEnd`).
+        let ended = ZFinishEnd {
+            shared: shared.clone(),
+            name: label.clone(),
+        };
         let live = shared.life.job();
-        let spawned = std::thread::Builder::new()
-            .name("supdb-zbuild".into())
-            .spawn(move || {
+        let builder = std::thread::Builder::new().name("supdb-zbuild".into());
+        // A test's: a stack no address space holds, so that the kernel
+        // refuses the thread and the spawn fails as it would out of memory.
+        #[cfg(test)]
+        let builder = if shared.fail_finish_spawn.swap(false, AtomicOrdering::AcqRel) {
+            builder.stack_size(1 << 50)
+        } else {
+            builder
+        };
+        let spawned = builder.spawn(move || {
                 let _live = live;
-                // The slot given back after the job's return or through its
-                // unwind, before the thread's count (`ZFinishEnd`).
-                let _end = ZFinishEnd {
-                    shared: shared.clone(),
-                    name: label.clone(),
-                };
+                let _ended = ended;
                 #[cfg(test)]
                 if shared.panic_finish.swap(false, AtomicOrdering::AcqRel) {
                     panic!("a build at a merge's finish made to panic");
@@ -8465,12 +8475,8 @@ impl ZFinish {
                 }
             });
         if spawned.is_err() {
+            // The slot is given back by the closure's drop.
             zfile::ZEvents::add(&self.shared.z.finish_failed, 1);
-            z_finish_release(&self.shared, name);
-            self.shared
-                .z_finish_live
-                .fetch_sub(1, AtomicOrdering::AcqRel);
-            self.shared.z_finish_wakers.wake();
         }
     }
 }
@@ -26039,6 +26045,9 @@ struct Shared {
     /// A test's: the next build at a merge's finish panics as it starts.
     #[cfg(test)]
     panic_finish: std::sync::atomic::AtomicBool,
+    /// A test's: the next build at a merge's finish fails to spawn.
+    #[cfg(test)]
+    fail_finish_spawn: std::sync::atomic::AtomicBool,
     /// The outputs those builds are of, by the name each had at its finish,
     /// from its slot taken to its thread's end: an output being built at
     /// its finish is a build in flight -- not built ahead again, and in
@@ -27331,9 +27340,13 @@ impl Shared {
         }
         self.seal_wedged.store(true, AtomicOrdering::Release);
         drop(cause);
-        // The waits on a seal and on room in the frozen list read the
-        // stop as their answer.
-        self.seal_wakers.wake();
+        // The writer's wait for room reads the stop as its answer: a stop
+        // with no error posted, the segment work's thread's panic, ends
+        // it here alone. The wait for a seal's phase reads it too, but
+        // nothing stops the queue while another thread waits there: its
+        // waiter is the thread that holds the segment work, which raises
+        // a stop itself, and the writer's own stop (its run's failed
+        // presync) comes before it hands the drain that would wait.
         self.room_wakers.wake();
     }
 
@@ -42537,6 +42550,15 @@ impl Reader {
         Db::set_zhold(&self.shared.zbuild_hold, ZHOLD_START, on);
     }
 
+    /// A test's: `why` left for the writer as the segment work's own
+    /// error, as a merge's or a plan's failure leaves it
+    /// (`Shared::put_maint_err`), with the seal queue going on. From any
+    /// handle, so a test's thread can post it while the writer waits.
+    #[doc(hidden)]
+    pub fn put_segment_work_err(&self, why: &str) {
+        self.shared.put_maint_err(err(why));
+    }
+
     /// A test's: `Db::hold_readable_landing` from a handle.
     #[doc(hidden)]
     pub fn hold_readable_landing_from_handle(&self, on: bool) {
@@ -43652,6 +43674,8 @@ impl Db {
             z_job_wakers: Wakers::new(),
             #[cfg(test)]
             panic_finish: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_finish_spawn: std::sync::atomic::AtomicBool::new(false),
             z_finish_names: std::sync::Mutex::new(Vec::new()),
             z_finish_coded: std::sync::Mutex::new(Vec::new()),
             z_left_seals: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -45112,6 +45136,8 @@ impl Db {
             z_job_wakers: Wakers::new(),
             #[cfg(test)]
             panic_finish: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_finish_spawn: std::sync::atomic::AtomicBool::new(false),
             z_finish_names: std::sync::Mutex::new(Vec::new()),
             z_finish_coded: std::sync::Mutex::new(Vec::new()),
             z_left_seals: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -51575,14 +51601,6 @@ impl Db {
                 .seal_hold
                 .fetch_and(!SEAL_HOLD_LANDING, AtomicOrdering::AcqRel);
         })
-    }
-
-    /// A test's: `why` left for the writer as the segment work's own
-    /// error, as a merge's or a plan's failure leaves it
-    /// (`Shared::put_maint_err`), with the seal queue going on.
-    #[doc(hidden)]
-    pub fn put_segment_work_err(&self, why: &str) {
-        self.shared.put_maint_err(err(why));
     }
 
     /// A test's: `hold_seal_landing(false)` from a thread of its own once
@@ -58507,10 +58525,13 @@ impl SealReadable {
     /// the seal's phase (`Shared::seal_wakers`).
     fn signal(&self, shared: &Shared, names: Vec<String>) {
         let _ = self.names.set(names);
+        // The waits first: the segment work's thread unparked first can
+        // read the names and leave its wait before the wake reads its
+        // slot, and the wake is then counted for nobody.
+        shared.seal_wakers.wake();
         if let Some(t) = &self.wake {
             t.unpark();
         }
-        shared.seal_wakers.wake();
     }
 
     fn ended(&self) -> bool {
@@ -58529,10 +58550,10 @@ struct SealEnd {
 impl Drop for SealEnd {
     fn drop(&mut self) {
         self.readable.ended.store(true, AtomicOrdering::Release);
+        self.shared.seal_wakers.wake();
         if let Some(t) = &self.readable.wake {
             t.unpark();
         }
-        self.shared.seal_wakers.wake();
     }
 }
 
@@ -58994,8 +59015,10 @@ impl<const N: usize> Wakers<N> {
             // SAFETY: put by `Waiting::arm` from `Arc::into_raw`, and the
             // swap made its count this call's.
             let t = unsafe { std::sync::Arc::from_raw(p) };
-            t.unpark();
+            // Counted before the unpark, so that a waiter that reads the
+            // counts once it is awake reads the wake that woke it.
             self.woken.fetch_add(1, AtomicOrdering::Relaxed);
+            t.unpark();
         }
     }
 
@@ -67135,10 +67158,10 @@ impl Maint {
                 // Counted before the wake, so that a turn the wake brings
                 // finds the job ended (`ZCounts::job_ends`).
                 zfile::ZEvents::add(&io_ev.z.job_ends, 1);
+                io_ev.z_job_wakers.wake();
                 if let Some(t) = wake {
                     t.unpark();
                 }
-                io_ev.z_job_wakers.wake();
                 r
             });
         match spawned {
@@ -67505,10 +67528,10 @@ impl Maint {
                 idle_cpu_priority();
                 let r = zfile::warm_file(&path, Some(&flag));
                 zfile::ZEvents::add(&shared.z.job_ends, 1);
+                shared.z_job_wakers.wake();
                 if let Some(t) = wake {
                     t.unpark();
                 }
-                shared.z_job_wakers.wake();
                 r
             });
         if spawned.is_err() {
@@ -72524,6 +72547,51 @@ mod finish_coding {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// A build at a merge's finish whose thread the kernel refuses gives
+    /// its slot back through the same guard, dropped once with the closure
+    /// std could not start (`ZFinishEnd`): the count of builds in flight
+    /// is back to nothing, not past it, and its name is off the list. The
+    /// failed spawn is a stack no address space holds.
+    #[test]
+    fn a_finish_build_whose_spawn_fails_gives_its_slot_back() {
+        let base =
+            std::env::temp_dir().join(format!("supdb-next-finish-spawn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (store, segs) = (base.join("store"), base.join("segs"));
+        std::fs::create_dir_all(&segs).unwrap();
+        let db = Db::create(&store, Options::default()).unwrap();
+        let finish = ZFinish {
+            dir: segs.clone(),
+            plan: zfile::BuildPlan::new(0, false),
+            shared: db.shared.clone(),
+            slots: 1,
+            trace: false,
+            epoch: std::time::Instant::now(),
+        };
+        let failed = db.shared.z.finish_failed.load(AtomicOrdering::Acquire);
+        db.shared
+            .fail_finish_spawn
+            .store(true, AtomicOrdering::Release);
+        finish.build(&Db::seg_name(7, 7));
+        assert_eq!(
+            db.shared.z.finish_failed.load(AtomicOrdering::Acquire),
+            failed + 1,
+            "the spawn failed"
+        );
+        assert_eq!(db.shared.z_finish_live.load(AtomicOrdering::Acquire), 0);
+        assert!(
+            db.shared
+                .z_finish_names
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "the build that never started is off the builds in flight"
+        );
+        z_finish_wait(&db.shared);
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// A build at a merge's finish that panics gives its slot back as it
     /// unwinds (`ZFinishEnd`): the count of builds in flight is back to
     /// nothing, its name off the list, the wait for every build ends, and
@@ -72551,14 +72619,19 @@ mod finish_coding {
         finish.build(&name);
         // The wait ends: its deadline is the watchdog's, as a wait on a
         // count left up for good would not.
+        // A wait left on a count up for good is the failure, and the store,
+        // whose close waits on the same count, is let go unclosed so that
+        // the test ends on it rather than hang in the close.
         let shared = db.shared.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             z_finish_wait(&shared);
             let _ = tx.send(());
         });
-        rx.recv_timeout(std::time::Duration::from_secs(60))
-            .expect("the wait for a build that panicked ends");
+        if rx.recv_timeout(std::time::Duration::from_secs(60)).is_err() {
+            std::mem::forget(db);
+            panic!("the wait for a build that panicked never ended");
+        }
         assert!(
             !db.shared.panic_finish.load(AtomicOrdering::Acquire),
             "the build took the panic"
