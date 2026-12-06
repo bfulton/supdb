@@ -8477,10 +8477,35 @@ impl ZFinish {
                     Ok(zfile::Outcome::NotStride(why)) => ev.stride_declined(why),
                     Err(_) => zfile::ZEvents::add(&ev.finish_failed, 1),
                 }
+                // A test's: the thread kept past its slot's give-back, so
+                // that a close that only waits for the count returns with
+                // the thread still running.
+                #[cfg(test)]
+                {
+                    drop(_ended);
+                    while shared.linger_finish.load(AtomicOrdering::Acquire) {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
             });
-        if spawned.is_err() {
+        match spawned {
+            Ok(h) => {
+                let mut kept = self
+                    .shared
+                    .z_finish_threads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let (done, running): (Vec<_>, Vec<_>) =
+                    kept.drain(..).partition(|h| h.is_finished());
+                *kept = running;
+                kept.push(h);
+                drop(kept);
+                for d in done {
+                    let _ = d.join();
+                }
+            }
             // The slot is given back by the closure's drop.
-            zfile::ZEvents::add(&self.shared.z.finish_failed, 1);
+            Err(_) => zfile::ZEvents::add(&self.shared.z.finish_failed, 1),
         }
     }
 }
@@ -23940,6 +23965,77 @@ pub struct WakeCounts {
     pub z_job: (u64, u64),
 }
 
+/// The store's threads at rest, counted (`Db::idle_counts`): an idle
+/// store's segment work and upkeep thread sleep until something wakes
+/// them, and these say how often they turned, how often they slept with
+/// no deadline, and what woke them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IdleWakes {
+    /// Turns of the segment work's loop.
+    pub turns: u64,
+    /// Its sleeps with no deadline (`Maint::fall_asleep`), and those with only a
+    /// deadline that is the clock's own work.
+    pub sleeps: u64,
+    pub clock_sleeps: u64,
+    /// The reads that woke it from one, and the scans.
+    pub read_wakes: u64,
+    pub scan_wakes: u64,
+    /// The upkeep thread's parks, its sleeps with no deadline, and the
+    /// commits that woke it from one.
+    pub upkeep_parks: u64,
+    pub upkeep_sleeps: u64,
+    pub upkeep_wakes: u64,
+}
+
+/// `Shared::idle_asleep`: on a line of its own, since readers load it on
+/// paths that are already slow (`Reader::wake_idle_work`) and the segment
+/// work writes it twice a sleep.
+#[derive(Default)]
+#[repr(align(128))]
+struct IdleFlag(std::sync::atomic::AtomicBool);
+
+/// The counts behind `IdleWakes`.
+#[derive(Default)]
+#[repr(align(128))]
+struct IdleCounts {
+    turns: AtomicU64,
+    sleeps: AtomicU64,
+    clock_sleeps: AtomicU64,
+    read_wakes: AtomicU64,
+    scan_wakes: AtomicU64,
+}
+
+impl IdleCounts {
+    fn add(a: &AtomicU64) {
+        a.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    fn get(&self, lend: &Lend) -> IdleWakes {
+        let g = |a: &AtomicU64| a.load(AtomicOrdering::Relaxed);
+        IdleWakes {
+            turns: g(&self.turns),
+            sleeps: g(&self.sleeps),
+            clock_sleeps: g(&self.clock_sleeps),
+            read_wakes: g(&self.read_wakes),
+            scan_wakes: g(&self.scan_wakes),
+            upkeep_parks: g(&lend.parks),
+            upkeep_sleeps: g(&lend.sleeps),
+            upkeep_wakes: g(&lend.wakes),
+        }
+    }
+}
+
+impl Shared {
+    /// The segment work's thread unparked, by a test's seam that leaves it
+    /// a word its loop reads at its next turn: a thread asleep with no
+    /// deadline (`Maint::fall_asleep`) would read it at no next turn.
+    fn wake_work(&self) {
+        if let Some(t) = self.maint_thread.get() {
+            t.unpark();
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SealWaits {
     pub join_wait_ns: u64,
@@ -25901,8 +25997,22 @@ impl Drop for State {
 /// the controller's tick alone under `ZPages::Auto`. On a line of its own,
 /// since every dispatch to the form loads it and nothing a read does may
 /// write a line another thread writes.
+///
+/// The word holds the gate plus one, and zero (`ZGATE_IDLE`) for the raw
+/// gate while the segment work sleeps with no deadline (`Maint::fall_asleep`):
+/// every read whose handle has the census to look at already compares the
+/// word with the raw gate's, so the first such read after the thread went
+/// to sleep takes the slow path it takes for any other gate, and wakes the
+/// thread there (`Reader::wake_idle_work`), at no instruction a read pays
+/// while the thread is awake. That read writes the line once a sleep.
 #[repr(align(128))]
 struct ZGate(std::sync::atomic::AtomicU8);
+
+/// `ZGate`'s words: the raw gate with the segment work asleep, the raw
+/// gate, and the compact form's.
+const ZGATE_IDLE: u8 = 0;
+const ZGATE_RAW: u8 = zselect::GATE_RAW + 1;
+const ZGATE_Z: u8 = zselect::GATE_Z + 1;
 
 /// The writes the handles that held one reader slot have asked of a shared
 /// live table, refused ones and a claim (`Db::writer`) among them
@@ -25927,17 +26037,65 @@ struct WriteCount(AtomicU64, std::sync::atomic::AtomicBool);
 impl ZGate {
     fn new(zpages: ZPages) -> ZGate {
         ZGate(std::sync::atomic::AtomicU8::new(match zpages {
-            ZPages::Always => zselect::GATE_Z,
-            ZPages::Off | ZPages::Auto => zselect::GATE_RAW,
+            ZPages::Always => ZGATE_Z,
+            ZPages::Off | ZPages::Auto => ZGATE_RAW,
         }))
     }
 
+    /// The gate (`zselect::GATE_*`), the raw one while the segment work
+    /// sleeps.
     fn load(&self) -> u8 {
+        self.word().saturating_sub(1)
+    }
+
+    /// The word itself, for the tests an operation's start makes.
+    #[inline(always)]
+    fn word(&self) -> u8 {
         self.0.load(AtomicOrdering::Relaxed)
     }
 
+    /// Whether the gate serves the compact form.
+    #[inline(always)]
+    fn is_z(&self) -> bool {
+        self.word() == ZGATE_Z
+    }
+
+    /// Whether the gate serves the raw form with the census off, the
+    /// segment work awake or not.
+    #[inline(always)]
+    fn is_raw(&self) -> bool {
+        self.word() <= ZGATE_RAW
+    }
+
     fn store(&self, gate: u8) {
-        self.0.store(gate, AtomicOrdering::Release);
+        self.0.store(gate + 1, AtomicOrdering::Release);
+    }
+
+    /// The segment work's, as it goes to sleep with no deadline: the raw
+    /// gate marked so, and false under any other gate, under which the
+    /// thread does not sleep so.
+    fn sleep(&self) -> bool {
+        self.0
+            .compare_exchange(
+                ZGATE_RAW,
+                ZGATE_IDLE,
+                AtomicOrdering::SeqCst,
+                AtomicOrdering::Relaxed,
+            )
+            .is_ok()
+    }
+
+    /// The mark taken off, by the read that finds it or by the thread
+    /// once awake: true for the one that took it.
+    fn wake(&self) -> bool {
+        self.0
+            .compare_exchange(
+                ZGATE_IDLE,
+                ZGATE_RAW,
+                AtomicOrdering::SeqCst,
+                AtomicOrdering::Relaxed,
+            )
+            .is_ok()
     }
 }
 
@@ -25945,7 +26103,7 @@ impl ZGate {
 /// (`Options::zpages_drop_raw`): only where the gate serves the form, or
 /// with the drop at the install off; otherwise the gate's turn drops them.
 fn z_drop_now(opts: &Options, shared: &Shared) -> bool {
-    opts.zpages_drop_raw && (!opts.zpages_drop_at_install || shared.zgate.load() == zselect::GATE_Z)
+    opts.zpages_drop_raw && (!opts.zpages_drop_at_install || shared.zgate.is_z())
 }
 
 /// Whether `ZPages::Auto` cannot run under these options and behaves as
@@ -26014,6 +26172,11 @@ struct Shared {
     unshaped_wake: std::sync::atomic::AtomicBool,
     /// The segment work's thread, for a read to wake.
     maint_thread: std::sync::OnceLock<std::thread::Thread>,
+    /// Whether the segment work sleeps with no deadline (`Maint::fall_asleep`):
+    /// read by whoever changes what it would look at and finds no other
+    /// way to wake it (`Reader::wake_idle_work`), and the counts of it.
+    idle_asleep: IdleFlag,
+    idle: IdleCounts,
     /// The segment work's thread's CPU clock, in nanoseconds, as of its
     /// last turn of its loop: what its seals' landings, merges and piece
     /// rankings have cost, read by the suite beside the upkeep thread's.
@@ -26089,6 +26252,11 @@ struct Shared {
     /// Builds at a merge's output finish in flight
     /// (`Options::zpages_build_at_finish`), bumped before each starts.
     z_finish_live: std::sync::atomic::AtomicUsize,
+    /// The threads of the builds at a merge's finish, kept to be joined:
+    /// those that ended at each spawn, and the rest at the close
+    /// (`Maint::stop`), so that none runs on past it. Taken by a merge's
+    /// thread at a spawn and by the close, never by a foreground thread.
+    z_finish_threads: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
     /// Who waits for a slot for a build at a merge's finish, or for every
     /// such build to end (`z_finish_wait`): merges' threads and the
     /// segment work's, woken at each build's end.
@@ -26115,6 +26283,10 @@ struct Shared {
     /// A test's: the next build at a merge's finish fails to spawn.
     #[cfg(test)]
     fail_finish_spawn: std::sync::atomic::AtomicBool,
+    /// A test's: a build at a merge's finish stays on its thread past its
+    /// slot's give-back while this holds.
+    #[cfg(test)]
+    linger_finish: std::sync::atomic::AtomicBool,
     /// The outputs those builds are of, by the name each had at its finish,
     /// from its slot taken to its thread's end: an output being built at
     /// its finish is a build in flight -- not built ahead again, and in
@@ -26694,14 +26866,32 @@ fn raw_rewarm_ask(
         room -= missing;
         match late.filter(|_| asked == 0) {
             // A test's: the first file asked late (`ZInject::ask_first_late`).
+            // Counted and kept to be joined at the close, as a build at a
+            // merge's finish is (`Shared::z_finish_threads`): left, it
+            // mapped the store's file after the store had gone.
             Some(d) => {
                 let p = p.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(d);
-                    if let Ok(m) = vault::map(&p) {
-                        let _ = crate::bytes::Bytes::advise_willneed(&m, 0, map_len(&m));
-                    }
-                });
+                let live = shared.life.job();
+                let life = shared.life.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("supdb-zlate".into())
+                    .spawn(move || {
+                        let _live = live;
+                        std::thread::sleep(d);
+                        if life.dead() {
+                            return;
+                        }
+                        if let Ok(m) = vault::map(&p) {
+                            let _ = crate::bytes::Bytes::advise_willneed(&m, 0, map_len(&m));
+                        }
+                    });
+                if let Ok(h) = spawned {
+                    shared
+                        .z_finish_threads
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(h);
+                }
             }
             None => {
                 let _ = crate::bytes::Bytes::advise_willneed(&map, 0, len);
@@ -31224,7 +31414,7 @@ impl Reader {
         // walk with rests where it is long. Behind the same two bytes, so
         // a store under none is asked nothing more than it was.
         self.attn != 0
-            && (self.attn_open.get() != 0 || self.shared.zgate.load() != zselect::GATE_RAW)
+            && (self.attn_open.get() != 0 || self.shared.zgate.word() != ZGATE_RAW)
             && self.begin_slow(scan)
     }
 
@@ -31264,8 +31454,7 @@ impl Reader {
             // was twenty-three instructions a point read in memory, where
             // the controller is in FITS and the call returns at once.
             if self.attn & ATTN_CENSUS != 0
-                && (self.attn_open.get() & ATTN_OPEN != 0
-                    || self.shared.zgate.load() != zselect::GATE_RAW)
+                && (self.attn_open.get() & ATTN_OPEN != 0 || self.shared.zgate.word() != ZGATE_RAW)
             {
                 self.zcensus_begin_slow(scan);
             }
@@ -31279,6 +31468,9 @@ impl Reader {
 
     #[inline(never)]
     fn zcensus_begin_slow(&self, scan: bool) {
+        if self.shared.idle_asleep.0.load(AtomicOrdering::Relaxed) {
+            self.wake_idle_work(false);
+        }
         let gate = self.shared.zgate.load();
         // The writer's reads are counted while the controller decides, under
         // the census gate, and not while the form serves: the exits read
@@ -31339,6 +31531,54 @@ impl Reader {
             self.attn_open.set(self.attn_open.get() & !ATTN_COUNTING);
         }
         self.zwin.set(w);
+    }
+
+    /// The segment work woken from its sleep with no deadline
+    /// (`Maint::fall_asleep`) by a read under the census, which found the raw
+    /// gate's mark of it (`ZGate::sleep`) or reads the slow half under any
+    /// other gate, or by a scan the seals count (`count_scan_life`): the
+    /// one that takes the flag down unparks the thread, so that the
+    /// controller's steps and the idle looks follow the reads again; the
+    /// reads after it find the raw gate and pay nothing.
+    #[cold]
+    #[inline(never)]
+    fn wake_idle_work(&self, scan: bool) {
+        if self
+            .shared
+            .idle_asleep
+            .0
+            .swap(false, AtomicOrdering::SeqCst)
+        {
+            self.shared.zgate.wake();
+            IdleCounts::add(if scan {
+                &self.shared.idle.scan_wakes
+            } else {
+                &self.shared.idle.read_wakes
+            });
+            if let Some(t) = self.shared.maint_thread.get() {
+                t.unpark();
+            }
+        }
+    }
+
+    /// A scan counted in the store's scan life (`Shared::scans_life`, or
+    /// `scans_merged` where `merged`), which the segment work's idle plan
+    /// reads (`Maint::idle_plan`): where the work sleeps, the scan wakes
+    /// it. The count and the flag are each side's write and then read of
+    /// the other's, the store-buffering shape, so both are sequentially
+    /// consistent, as the sleep's are (`Maint::fall_asleep`): the count's add is
+    /// the locked add it was, and the load a plain one, on x86.
+    #[inline]
+    fn count_scan_life(&self, merged: bool) {
+        let c = if merged {
+            &self.shared.scans_merged
+        } else {
+            &self.shared.scans_life
+        };
+        c.fetch_add(1, AtomicOrdering::SeqCst);
+        if self.shared.idle_asleep.0.load(AtomicOrdering::SeqCst) {
+            self.wake_idle_work(true);
+        }
     }
 
     /// The census's hook at an operation's end: the operation's wall goes
@@ -33170,7 +33410,7 @@ impl Reader {
     /// before the controller wanted it) is served raw and counted nothing.
     #[inline]
     fn z_on(&self) -> bool {
-        self.shared.zgate.load() == zselect::GATE_Z
+        self.shared.zgate.is_z()
     }
 
     /// Whether a block's build asks for its pieces' pages ahead
@@ -33183,7 +33423,7 @@ impl Reader {
     /// nothing is asked, since an `madvise` a piece a block would cost a
     /// build more than it builds.
     fn pieces_willneed(&self) -> bool {
-        self.shared.zgate.load() != zselect::GATE_RAW
+        !self.shared.zgate.is_raw()
     }
 
     /// Whether a scan asks for the raw partition records it is about to
@@ -33192,7 +33432,7 @@ impl Reader {
     /// Walked as it met them, a scan of a hundred keys over a drained store
     /// out of core took three to four faults in turn.
     fn blocks_willneed(&self, seg: &Seg) -> bool {
-        self.shared.zgate.load() != zselect::GATE_RAW && self.zc(seg).is_none()
+        !self.shared.zgate.is_raw() && self.zc(seg).is_none()
     }
 
     /// The heads of ranks `lo..hi` of `seg` asked for ahead of a seek over
@@ -34017,7 +34257,7 @@ impl Reader {
             self.advise(true);
             self.note_read(false);
             if self.attn != 0
-                && (self.attn_open.get() != 0 || self.shared.zgate.load() != zselect::GATE_RAW)
+                && (self.attn_open.get() != 0 || self.shared.zgate.word() != ZGATE_RAW)
             {
                 // SAFETY: a read of a field of `self`, which is borrowed;
                 // volatile only so that it is a load of its own (above).
@@ -36788,7 +37028,7 @@ impl Reader {
         }
         // Out of the compact form's gate with the forms kept, the answer is
         // no and nothing is left to do: the store in core, every scan.
-        if self.shared.zgate.load() != zselect::GATE_Z && !self.forms_off_now.get() {
+        if !self.shared.zgate.is_z() && !self.forms_off_now.get() {
             return false;
         }
         self.forms_off_scan_writer(from)
@@ -36799,7 +37039,7 @@ impl Reader {
         let off = self.forms_off_now.get();
         // The flip a test asks for reaches the writer off beside a live
         // handle too, which a claim makes until the writer's next commit.
-        if self.shared.zgate.load() != zselect::GATE_Z
+        if !self.shared.zgate.is_z()
             || (self.shared.live_handles.load(AtomicOrdering::Relaxed) > 0
                 && !self.opts.scan_forms_off_flip)
         {
@@ -36962,7 +37202,7 @@ impl Reader {
         let now = (st.gen, self.mem().committed_log());
         if self.slot.is_none() || self.signalled.replace(now) != now {
             st.scans.fetch_add(1, AtomicOrdering::Relaxed);
-            self.shared.scans_life.fetch_add(1, AtomicOrdering::Relaxed);
+            self.count_scan_life(false);
             if self.counted {
                 st.reader_scans.fetch_add(1, AtomicOrdering::Relaxed);
             }
@@ -36976,9 +37216,7 @@ impl Reader {
                 return;
             }
         }
-        self.shared
-            .scans_merged
-            .fetch_add(1, AtomicOrdering::Relaxed);
+        self.count_scan_life(true);
     }
 
     /// `count_built`, with the kind of the form built kept for the counts
@@ -38315,7 +38553,7 @@ impl Reader {
                         && (sb.ents.len() >= CACHE_DENSE
                             || (table.reads[b] >= self.opts.forms_convert_reads
                                 && !self.burst_pass()
-                                && self.shared.zgate.load() == zselect::GATE_RAW))
+                                && self.shared.zgate.is_raw()))
                 );
                 if dense {
                     // The writer's wait yields; a posted commit does not.
@@ -40497,7 +40735,7 @@ impl Reader {
             let signal = self.slot.is_none() || self.signalled.replace(now) != now;
             if signal {
                 st.scans.fetch_add(1, AtomicOrdering::Relaxed);
-                self.shared.scans_life.fetch_add(1, AtomicOrdering::Relaxed);
+                self.count_scan_life(false);
                 if self.counted {
                     st.reader_scans.fetch_add(1, AtomicOrdering::Relaxed);
                 }
@@ -42601,6 +42839,13 @@ impl Reader {
         Db::set_hold(&self.shared.merge_hold, MERGE_HOLD_LANDING, false);
     }
 
+    /// The store's threads at rest, counted, from any handle of the store
+    /// and from the writer: see `IdleWakes`.
+    #[doc(hidden)]
+    pub fn idle_counts(&self) -> IdleWakes {
+        self.shared.idle.get(&self.shared.upkeep)
+    }
+
     /// The waits that wakes end, counted, from any handle of the store
     /// and from the writer: see `WakeCounts`. A test's thread that holds a
     /// handle reads a wait's parks here to know the wait is parked.
@@ -43738,6 +43983,8 @@ impl Db {
             frozen_sorts: AtomicU64::new(0),
             unshaped_wake: std::sync::atomic::AtomicBool::new(false),
             maint_thread: std::sync::OnceLock::new(),
+            idle_asleep: IdleFlag::default(),
+            idle: IdleCounts::default(),
             maint_cpu_ns: AtomicU64::new(0),
             convert_build_ns: AtomicU64::new(0),
             convert_total_ns: AtomicU64::new(0),
@@ -43765,6 +44012,7 @@ impl Db {
             zbuild_hold: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(zhold_of(&opts))),
             life: Life::new(),
             z_finish_live: std::sync::atomic::AtomicUsize::new(0),
+            z_finish_threads: std::sync::Mutex::new(Vec::new()),
             z_finish_wakers: Wakers::new(),
             seal_wakers: Wakers::new(),
             room_wakers: Wakers::new(),
@@ -43774,6 +44022,8 @@ impl Db {
             panic_finish: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_finish_spawn: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            linger_finish: std::sync::atomic::AtomicBool::new(false),
             z_finish_names: std::sync::Mutex::new(Vec::new()),
             z_finish_coded: std::sync::Mutex::new(Vec::new()),
             z_left_seals: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -45200,6 +45450,8 @@ impl Db {
             frozen_sorts: AtomicU64::new(0),
             unshaped_wake: std::sync::atomic::AtomicBool::new(false),
             maint_thread: std::sync::OnceLock::new(),
+            idle_asleep: IdleFlag::default(),
+            idle: IdleCounts::default(),
             maint_cpu_ns: AtomicU64::new(0),
             convert_build_ns: AtomicU64::new(0),
             convert_total_ns: AtomicU64::new(0),
@@ -45227,6 +45479,7 @@ impl Db {
             zbuild_hold: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(zhold_of(&opts))),
             life: Life::new(),
             z_finish_live: std::sync::atomic::AtomicUsize::new(0),
+            z_finish_threads: std::sync::Mutex::new(Vec::new()),
             z_finish_wakers: Wakers::new(),
             seal_wakers: Wakers::new(),
             room_wakers: Wakers::new(),
@@ -45236,6 +45489,8 @@ impl Db {
             panic_finish: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_finish_spawn: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            linger_finish: std::sync::atomic::AtomicBool::new(false),
             z_finish_names: std::sync::Mutex::new(Vec::new()),
             z_finish_coded: std::sync::Mutex::new(Vec::new()),
             z_left_seals: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -51109,7 +51364,7 @@ impl Reader {
     /// core the builder's own count decides (`start_ahead`).
     fn ahead_scanned(&self) -> bool {
         let div = self.opts.ahead_in_core_scans_div;
-        if div == 0 || self.shared.zgate.load() != zselect::GATE_RAW {
+        if div == 0 || !self.shared.zgate.is_raw() {
             return true;
         }
         let blocks: u64 = self
@@ -51146,7 +51401,7 @@ impl Reader {
         // pages the bound pushed out, for scans that read a few of them,
         // only for the partitions whose pages are in memory
         // (`ahead_partition_resident`).
-        if self.shared.zgate.load() != zselect::GATE_RAW {
+        if !self.shared.zgate.is_raw() {
             // Out of core the builder's forms repay their build through the
             // scans after it, so it waits for a state that is being scanned
             // (`Options::ahead_out_of_core_scans`); a pass of a few thousand
@@ -52817,6 +53072,7 @@ impl Db {
         self.shared
             .spare_run_first
             .store(true, AtomicOrdering::Release);
+        self.shared.wake_work();
     }
 
     /// A test's: what stands for the next run of ordered ingest's file
@@ -53391,6 +53647,7 @@ impl Db {
         self.shared
             .z_convert_ask
             .store(nth as u64 + 1, AtomicOrdering::Release);
+        self.shared.wake_work();
     }
 
     /// A test's: every partition a form file serves is taken, at the segment
@@ -53402,6 +53659,7 @@ impl Db {
         self.shared
             .z_redrop_owe
             .store(true, AtomicOrdering::Release);
+        self.shared.wake_work();
     }
 
     /// A test's: the gate word set by hand, so a store under `Always` can be
@@ -53410,6 +53668,7 @@ impl Db {
     #[doc(hidden)]
     pub fn zgate_set(&self, gate: u8) {
         self.shared.zgate.store(gate);
+        self.shared.wake_work();
         if let Some(pool) = &self.shared.block_pool {
             pool.set_on(gate == zselect::GATE_RAW);
         }
@@ -54402,6 +54661,11 @@ struct Lend {
     skipped: AtomicU64,
     /// Passes cut short at `UpkeepTo::cap` and re-posted.
     partial: AtomicU64,
+    /// The thread's parks, its sleeps with no deadline, and the commits
+    /// that woke it from one (`Db::idle_counts`).
+    parks: AtomicU64,
+    sleeps: AtomicU64,
+    wakes: AtomicU64,
     /// The thread's park timeout in microseconds while it is parked
     /// between polls, zero while it is awake: what a commit reads to
     /// wake a thread parked past its alert poll (`Options::upkeep_alert`).
@@ -54422,6 +54686,13 @@ const LEND_BUSY: u32 = 2;
 const LEND_WANT: u32 = 4;
 /// A commit is named that no pass has begun on.
 const LEND_POSTED: u32 = 8;
+/// The thread sleeps with no deadline (`Reader::keep_upkeep`), set by it
+/// alone and only over a word with nothing posted, out or wanted: the
+/// writer's lend or post that finds it unparks the thread, and the take
+/// back keeps it, so that the lend after still finds it. One word for both
+/// sides, so neither can miss the other's write: the thread's set fails
+/// over a post made first, and a post made after reads the bit.
+const LEND_ASLEEP: u32 = 16;
 
 // SAFETY: the cell is reached only by the holder the state word names,
 // and each hand-over is a release by the one side and an acquire by the
@@ -54813,21 +55084,42 @@ impl Lend {
     /// `fs` handed over, to be brought to `to`.
     fn lend(&self, fs: FormsState, to: UpkeepTo) {
         debug_assert_eq!(
-            self.state.load(AtomicOrdering::Relaxed),
+            self.state.load(AtomicOrdering::Relaxed) & !LEND_ASLEEP,
             0,
             "the upkeep is lent once"
         );
         // SAFETY: the state is clear, so the cell is the writer's.
         unsafe { *self.cell.get() = Some(fs) };
         self.to.store(to);
-        self.state
-            .store(LEND_LENT | LEND_POSTED, AtomicOrdering::Release);
+        let was = self
+            .state
+            .swap(LEND_LENT | LEND_POSTED, AtomicOrdering::AcqRel);
+        if was & LEND_ASLEEP != 0 {
+            self.wake_asleep(true);
+        }
     }
 
     /// A later commit to bring the lent upkeep to.
     fn post(&self, to: UpkeepTo) {
         self.to.store(to);
         self.state.fetch_or(LEND_POSTED, AtomicOrdering::Release);
+        // Read after the post, on the same word: a sleep the thread began
+        // before the post shows here, and one after it was refused.
+        if self.state.load(AtomicOrdering::Relaxed) & LEND_ASLEEP != 0 {
+            self.wake_asleep(false);
+        }
+    }
+
+    /// The thread unparked from its sleep with no deadline, by the commit
+    /// that took the bit down -- a lend's swap took it already (`taken`) --
+    /// so the commits after it pay nothing.
+    #[cold]
+    #[inline(never)]
+    fn wake_asleep(&self, taken: bool) {
+        if taken || self.state.fetch_and(!LEND_ASLEEP, AtomicOrdering::AcqRel) & LEND_ASLEEP != 0 {
+            self.wakes.fetch_add(1, AtomicOrdering::Relaxed);
+            self.wake();
+        }
     }
 
     fn wake(&self) {
@@ -54872,10 +55164,16 @@ impl Lend {
             debug_assert!(s & LEND_LENT != 0, "the writer's upkeep is lent");
             if s & LEND_BUSY == 0 {
                 // In the cell: taken by clearing the word, which also
-                // drops whatever commit no pass has begun on.
+                // drops whatever commit no pass has begun on, and keeps
+                // the thread's sleep for the lend after to find.
                 if self
                     .state
-                    .compare_exchange(s, 0, AtomicOrdering::Acquire, AtomicOrdering::Relaxed)
+                    .compare_exchange(
+                        s,
+                        s & LEND_ASLEEP,
+                        AtomicOrdering::Acquire,
+                        AtomicOrdering::Relaxed,
+                    )
                     .is_err()
                 {
                     continue;
@@ -55065,6 +55363,7 @@ impl Reader {
         // Alert from the start: the first commits of a store's life are
         // the ones nobody has measured a wake for.
         let mut alert_until = std::time::Instant::now() + UPKEEP_ALERT;
+        let mut last_pass = std::time::Instant::now();
         loop {
             // The tests' crash (`Db::crash`) waits for this thread, which
             // reads the store's files through their mappings: a file a
@@ -55104,15 +55403,57 @@ impl Reader {
                 } else {
                     UPKEEP_POLL_MAX
                 };
-                let wait = idle.min(cap);
-                lend.parked_us
-                    .store(wait.as_micros() as u32, AtomicOrdering::Release);
-                std::thread::park_timeout(wait);
+                lend.parks.fetch_add(1, AtomicOrdering::Relaxed);
+                // Past `IDLE_AFTER` with nothing lent to file, at the
+                // back-off's top and not alert: asleep until a lend or a
+                // post wakes it (`LEND_ASLEEP`), where it woke fifty times a
+                // second for the life of a store at rest. The bit is set
+                // only over a word that names nothing to do.
+                let mut asleep = false;
+                if cap == UPKEEP_POLL_MAX
+                    && idle == UPKEEP_POLL_MAX
+                    && last_pass.elapsed() >= IDLE_AFTER
+                {
+                    let s = lend.state.load(AtomicOrdering::Acquire);
+                    asleep = s & (LEND_POSTED | LEND_BUSY | LEND_WANT | LEND_ASLEEP) == 0
+                        && lend
+                            .state
+                            .compare_exchange(
+                                s,
+                                s | LEND_ASLEEP,
+                                AtomicOrdering::AcqRel,
+                                AtomicOrdering::Relaxed,
+                            )
+                            .is_ok();
+                }
+                // Asleep, the park has no deadline but one past any
+                // store's life; the stop and the crash unpark it after
+                // their word, which the loop's top reads.
+                let wait = if asleep {
+                    lend.sleeps.fetch_add(1, AtomicOrdering::Relaxed);
+                    IDLE_FOREVER
+                } else {
+                    idle.min(cap)
+                };
+                lend.parked_us.store(
+                    wait.as_micros().min(u128::from(u32::MAX)) as u32,
+                    AtomicOrdering::Release,
+                );
+                if !asleep || (stop.load(AtomicOrdering::SeqCst) == 0 && !shared.life.dead()) {
+                    std::thread::park_timeout(wait);
+                }
                 lend.parked_us.store(0, AtomicOrdering::Relaxed);
-                idle = (idle * 2).min(UPKEEP_POLL_MAX);
+                if asleep {
+                    lend.state.fetch_and(!LEND_ASLEEP, AtomicOrdering::AcqRel);
+                    idle = UPKEEP_POLL_MIN;
+                    last_pass = std::time::Instant::now();
+                } else {
+                    idle = (idle * 2).min(UPKEEP_POLL_MAX);
+                }
                 continue;
             };
-            alert_until = std::time::Instant::now() + UPKEEP_ALERT;
+            last_pass = std::time::Instant::now();
+            alert_until = last_pass + UPKEEP_ALERT;
             lend.begun.fetch_add(1, AtomicOrdering::Relaxed);
             Reader::upkeep_held(&shared, 1);
             let began = std::time::Instant::now();
@@ -55506,7 +55847,7 @@ impl Db {
         // out of core is the compact form installed, the census being one a
         // full rewrite in core can enter, which the raw gate alone read as
         // out of core.
-        let in_core = self.shared.zgate.load() != zselect::GATE_Z;
+        let in_core = !self.shared.zgate.is_z();
         if level == 1
             && syncs
             && self.opts.upkeep_pace_syncs_bp > 0
@@ -58989,12 +59330,28 @@ enum MaintAsk {
     Checkpoint(PathBuf),
 }
 
-/// How long the segment work's thread sleeps with nothing to do, and how
-/// long the writer sleeps between looks while it waits for a landing.
-/// Both are woken early -- the thread by a job, a seal's or a merge's end,
-/// the writer by whatever changes what it waits on (`Wakers`) -- and the
-/// timeouts are the floor under a missed wake.
+/// How long the segment work's thread sleeps between turns while anything
+/// is in flight or owed, or was in the last `IDLE_AFTER` (`Maint::rest`),
+/// and how long the writer sleeps between looks while it waits for a
+/// landing. Both are woken early -- the thread by a job, a seal's or a
+/// merge's end, the writer by whatever changes what it waits on
+/// (`Wakers`) -- and the timeouts are the floor under a missed wake. A
+/// store at rest sleeps with no timeout (`Maint::fall_asleep`).
 const MAINT_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// How long the segment work's loop finds nothing in flight and nothing
+/// owed before it sleeps until woken (`Maint::rest`): long enough that a
+/// store under reads wakes it about once a period, through the read that
+/// finds it asleep, and not once a read.
+const IDLE_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The segment work's sleep with no deadline (`Maint::fall_asleep`), as a
+/// timeout: one call for both of its sleeps.
+const IDLE_FOREVER: std::time::Duration = std::time::Duration::from_secs(1 << 40);
+
+/// How often the segment work looks at whether the store is short of
+/// memory (`Maint::short_look`).
+const SHORT_LOOK_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Who `Shared::slot_watching` tells of a slot's fdatasync
 /// (`Maint::slot_synced`): a test (`Db::watch_slot_writes`), and a store
@@ -59621,6 +59978,10 @@ struct Maint {
     /// When the store's shortness of memory was last looked at
     /// (`Maint::short_look`).
     short_last: Option<std::time::Instant>,
+    /// Since when every turn of the loop has found nothing in flight and
+    /// nothing owed (`Maint::idle_now`), for the sleep with no deadline
+    /// (`Maint::rest`).
+    quiet_since: std::time::Instant,
     /// When the last build was collected, for the trace's gap between one
     /// build and the next (`SUPDB_ZPAGES_TRACE`).
     z_last_collect: Option<std::time::Instant>,
@@ -59954,7 +60315,7 @@ impl Maint {
             self.short_look();
             self.sweep_spares();
             self.run_spare_look();
-            std::thread::park_timeout(self.poll_floor());
+            self.rest();
         }
         self.sweep_spares();
         // Closing: whatever was handed over and not landed is joined, as
@@ -60158,7 +60519,7 @@ impl Maint {
             // `Options::merge_chains_writes`, so a burst's merge debt is paid
             // beside its writes rather than beside the scans after it.
             let writes = self.opts.merge_chains_writes
-                && self.shared.zgate.load() != zselect::GATE_RAW
+                && !self.shared.zgate.is_raw()
                 && self.forms_uncovered();
             if (reads || writes) && self.opts.merge_chains && self.opts.compact {
                 let base = self.opts.l0_trigger.max(1);
@@ -60197,6 +60558,189 @@ impl Maint {
         } else {
             MAINT_POLL
         }
+    }
+
+    /// The loop's rest after a turn: the poll's floor while anything is in
+    /// flight or owed, and for `IDLE_AFTER` past the last turn that found
+    /// any; past that, asleep until woken (`sleep`). A store at rest woke
+    /// its thread a hundred times a second for the life of the store.
+    fn rest(&mut self) {
+        IdleCounts::add(&self.shared.idle.turns);
+        let mut asleep = false;
+        let wait = if !self.idle_now() {
+            self.quiet_since = std::time::Instant::now();
+            Some(self.poll_floor())
+        } else if self.quiet_since.elapsed() >= IDLE_AFTER {
+            asleep = true;
+            self.fall_asleep()
+        } else {
+            Some(self.poll_floor())
+        };
+        if let Some(d) = wait {
+            std::thread::park_timeout(d);
+        }
+        if asleep {
+            self.awake(wait.is_none());
+        }
+    }
+
+    /// Whether nothing is in flight and nothing is owed: no seal, merge,
+    /// build, warm, sample or rewarm, no landing or look the loop would
+    /// make again at its next turn whatever happened meanwhile, and the
+    /// controller (`ZPages::Auto`) at the raw gate, settled. Each word read
+    /// here is one whose change wakes the thread, or one the loop itself
+    /// writes. Anything this does not know of keeps the loop polling.
+    fn idle_now(&mut self) -> bool {
+        if !(self.sealing.is_empty()
+            && self.compacting.is_empty()
+            && self.zbuild.is_none()
+            && self.zahead.is_none()
+            && self.z_sampling.is_none()
+            && self.z_rewarm.is_none()
+            && self.spares.is_empty()
+            && self.retiring_tmps.is_empty()
+            && !self.seal_between_phases())
+        {
+            return false;
+        }
+        let sh = &self.shared;
+        if sh.spare_run_first.load(AtomicOrdering::Acquire)
+            || sh.unshaped_wake.load(AtomicOrdering::Acquire)
+            || sh.z_redrop_owe.load(AtomicOrdering::Acquire)
+            || sh.z_finish_live.load(AtomicOrdering::Acquire) != 0
+            || sh.retired_heads.len() > 0
+            || sh.seal_wedged.load(AtomicOrdering::Acquire)
+        {
+            return false;
+        }
+        // A scan the idle plan has not looked at.
+        if self.opts.merge_plan_idle
+            && self.opts.merge_chains
+            && self.opts.compact
+            && self.scan_life() != self.idle_life
+        {
+            return false;
+        }
+        // The store kept in one file: a look owed, or its ride's wait.
+        if let Some(one) = self.one.clone() {
+            if self.one_wait.is_some() {
+                return false;
+            }
+            let _op = self.op();
+            if (one.news(), self.state().gen) != self.one_seen {
+                return false;
+            }
+        }
+        // A test's clock (`ZInject`), which moves when the test moves it
+        // and wakes nobody: the controller's steps are that clock's work,
+        // so the loop polls for them as it always has.
+        if self
+            .opts
+            .zpages_inject
+            .as_ref()
+            .is_some_and(|i| i.clock().is_some())
+        {
+            return false;
+        }
+        if self.z_auto {
+            if self.shared.zgate.load() != zselect::GATE_RAW
+                || self.zsel.phase() != zselect::Phase::Fits
+                || self.z_past_fill
+                || self.z_ask_pending
+                || self.z_conv_waits
+            {
+                return false;
+            }
+        } else if self.opts.zpages == ZPages::Always {
+            if self.z_settling || self.shared.z_convert_ask.load(AtomicOrdering::Acquire) != 0 {
+                return false;
+            }
+            // Under `Options::zpages_eager` the loop builds every partition
+            // that has no form file: at rest once there is none to build.
+            if self.opts.zpages_eager {
+                let _op = self.op();
+                if self.z_next().is_some() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Asleep with no deadline, or with only the clock's own work's
+    /// (`clock_due`), at the loop's park (`rest`): the flag raised and, under the controller, the raw
+    /// gate marked (`ZGate::sleep`), so that the first read under the
+    /// census, or a scan the idle plan reads (`Reader::count_scan_life`),
+    /// wakes the thread; a job, a landing's thread, a read that asks for
+    /// the store's shaping, the close and a crash unpark it as they did.
+    /// The flag's store and the scan count's read after it are this side
+    /// of the store-buffering shape (`Reader::count_scan_life`): both
+    /// sequentially consistent, so that a scan counted before the flag
+    /// rose is read here, and one after finds it raised.
+    ///
+    /// The sleep's length, for the loop's one park (`rest`): the clock's
+    /// deadline, or none past any store's life; and none at all where a
+    /// scan came between the turn's look and the flag, and the loop turns
+    /// at once.
+    fn fall_asleep(&mut self) -> Option<std::time::Duration> {
+        let clock = self.clock_due();
+        self.shared
+            .idle_asleep
+            .0
+            .store(true, AtomicOrdering::SeqCst);
+        if self.z_auto {
+            self.shared.zgate.sleep();
+        }
+        let missed = self.opts.merge_plan_idle
+            && self.opts.merge_chains
+            && self.opts.compact
+            && self.scan_life() != self.idle_life;
+        if missed {
+            return None;
+        }
+        IdleCounts::add(if clock.is_some() {
+            &self.shared.idle.clock_sleeps
+        } else {
+            &self.shared.idle.sleeps
+        });
+        Some(clock.unwrap_or(IDLE_FOREVER))
+    }
+
+    /// After a sleep (`fall_asleep`), whatever woke it: the flag down and
+    /// the gate's mark off. A read or a scan that took the flag down
+    /// itself means reads are about, and the loop polls for `IDLE_AFTER`
+    /// again before it sleeps, as it does where the sleep was `missed`; a
+    /// wake of the clock's leaves it to sleep at the next quiet turn.
+    fn awake(&mut self, missed: bool) {
+        let mine = self
+            .shared
+            .idle_asleep
+            .0
+            .swap(false, AtomicOrdering::SeqCst);
+        self.shared.zgate.wake();
+        if !mine || missed {
+            self.quiet_since = std::time::Instant::now();
+        }
+    }
+
+    /// The clock's own work in a store at rest, and when it is next due:
+    /// the look at whether the store is short of memory
+    /// (`Options::forms_fit_when_short`), where no controller runs to be
+    /// woken by the reads the look's word is for and the store has
+    /// partitions to weigh. None where nothing is.
+    fn clock_due(&self) -> Option<std::time::Duration> {
+        if self.z_auto || !self.opts.forms_fit_when_short {
+            return None;
+        }
+        let parts = {
+            let _op = self.op();
+            self.segs().iter().any(|s| s.level > 0)
+        };
+        if !parts {
+            return None;
+        }
+        let last = self.short_last?;
+        Some(SHORT_LOOK_PERIOD.saturating_sub(last.elapsed()))
     }
 
     /// `poll_floor` for the second form's settle, which waits for the
@@ -60441,9 +60985,13 @@ impl Maint {
             b.cancel.store(true, AtomicOrdering::Release);
             b.job.join();
         }
-        z_finish_wait(&self.shared);
         if let Some(s) = self.z_sampling.take() {
             let _ = s.handle.join();
+        }
+        // The rewarm's asks, which map the store's files by name, joined
+        // as every other job is: left, it ran on past the close.
+        if let Some(h) = self.z_rewarm.take() {
+            let _ = h.join();
         }
         // A drain answered at its seal's readable landing left the rest of
         // that landing to the loop (`Options::drain_answers_readable`): a
@@ -60473,6 +61021,22 @@ impl Maint {
         }
         for m in self.compacting.drain(..) {
             let _ = m.handle.join();
+        }
+        // After the merges: a merge joined above may have started the
+        // build of its outputs' form files at its finish, and waited for
+        // before them, that build ran on past the close, writing and
+        // renaming in the directory. Joined, and not only counted out: the
+        // count is given back before the thread's last drops.
+        z_finish_wait(&self.shared);
+        let threads = std::mem::take(
+            &mut *self
+                .shared
+                .z_finish_threads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        for h in threads {
+            let _ = h.join();
         }
         if self.pending_on()
             && !self.pending.is_empty()
@@ -60649,6 +61213,7 @@ impl Maint {
             merge_trace: std::env::var_os("SUPDB_MERGE_TRACE").is_some(),
             merge_why: (0, false),
             short_last: None,
+            quiet_since: std::time::Instant::now(),
             z_last_collect: None,
             z_epoch: std::time::Instant::now(),
             z_last_step: None,
@@ -61884,7 +62449,7 @@ impl Maint {
         let base = self.opts.merge_parallel.max(1);
         if self.opts.merge_parallel_quiet > base
             && self.shared.write_quiet.load(AtomicOrdering::Acquire)
-            && self.shared.zgate.load() == zselect::GATE_Z
+            && self.shared.zgate.is_z()
         {
             self.opts.merge_parallel_quiet
         } else {
@@ -64122,8 +64687,7 @@ impl Maint {
         }
         self.z_rewarm_due = false;
         let line = HOT_RAW_RESIDENT;
-        let forms =
-            self.zsel.counts().installs > 0 && self.shared.zgate.load() != zselect::GATE_RAW;
+        let forms = self.zsel.counts().installs > 0 && !self.shared.zgate.is_raw();
         if !forms {
             return;
         }
@@ -64178,9 +64742,13 @@ impl Maint {
             self.shared.clone(),
             self.z_trace,
         );
+        // Counted, as every thread that reads the store's files is, so
+        // that a crash waits for it (`Life`).
+        let live = self.shared.life.job();
         self.z_rewarm = std::thread::Builder::new()
             .name("supdb-zrewarm".into())
             .spawn(move || {
+                let _live = live;
                 // The allocator's free pages back first, so the pages
                 // asked for below have the room they held
                 // (`Options::zpages_rewarm_trims`).
@@ -64203,6 +64771,9 @@ impl Maint {
                     }
                 }
                 for p in paths {
+                    if shared.life.dead() {
+                        break;
+                    }
                     if let Ok(map) = vault::map(&p) {
                         let _ = crate::bytes::Bytes::advise_willneed(&map, 0, map_len(&map));
                     }
@@ -64249,7 +64820,7 @@ impl Maint {
     /// partitions the raw form serves -- every one under the raw gate, else
     /// those no form file serves -- then the level-0 pieces.
     fn raw_rewarm_files(&self) -> Vec<PathBuf> {
-        let raw_gate = self.shared.zgate.load() == zselect::GATE_RAW;
+        let raw_gate = self.shared.zgate.is_raw();
         let _op = self.op();
         // A partition with its form file's build in flight is the build's:
         // the build reads its records once and drops them behind it
@@ -66719,7 +67290,7 @@ impl Maint {
         let now = std::time::Instant::now();
         if self
             .short_last
-            .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_secs(1))
+            .is_some_and(|t| now.duration_since(t) < SHORT_LOOK_PERIOD)
         {
             return;
         }
@@ -72734,6 +73305,56 @@ mod finish_coding {
         );
         z_finish_wait(&db.shared);
         db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A store's close joins the builds at a merge's finish, and does not
+    /// only wait for their count: a build's slot is given back before its
+    /// thread's last drops, and a close that waited for the count alone
+    /// returned with the thread still running, as it would with a build a
+    /// merge joined by the close started after the wait. The thread is
+    /// kept past its give-back (`Shared::linger_finish`) to widen that.
+    #[test]
+    fn a_close_joins_the_builds_at_a_merges_finish() {
+        let base =
+            std::env::temp_dir().join(format!("supdb-next-finish-join-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (store, segs) = (base.join("store"), base.join("segs"));
+        std::fs::create_dir_all(&segs).unwrap();
+        let db = Db::create(&store, Options::default()).unwrap();
+        let finish = ZFinish {
+            dir: segs.clone(),
+            plan: zfile::BuildPlan::new(0, false),
+            shared: db.shared.clone(),
+            slots: 1,
+            trace: false,
+            epoch: std::time::Instant::now(),
+        };
+        db.shared.linger_finish.store(true, AtomicOrdering::Release);
+        finish.build(&Db::seg_name(7, 7));
+        drop(finish);
+        let t = std::time::Instant::now();
+        while db.shared.z_finish_live.load(AtomicOrdering::Acquire) != 0 {
+            assert!(
+                t.elapsed() < std::time::Duration::from_secs(60),
+                "the build's end"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let shared = db.shared.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let closing = std::thread::spawn(move || {
+            db.close().unwrap();
+            let _ = tx.send(());
+        });
+        // The close is to wait for the thread: the stretch it is given to
+        // return early is wall, since what is tested is that it does not.
+        let early = rx
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_ok();
+        shared.linger_finish.store(false, AtomicOrdering::Release);
+        closing.join().unwrap();
+        assert!(!early, "the close returned with a build's thread running");
         let _ = std::fs::remove_dir_all(&base);
     }
 
