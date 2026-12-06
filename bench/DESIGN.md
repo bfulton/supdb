@@ -805,8 +805,9 @@ release. The tuned RocksDB
 arms size their write buffers to the store, a thirty-second of its
 records between 64 KiB and the 128 MB RocksDB's tuning guide gives a bulk
 load, four deep and merged two at a time, with files of two buffers, a
-first level of thirty-two and level 0 compacting at eight files
-(`engines::rocks_write_buffer`), and their `sync` fsyncs the WAL and waits
+first level of thirty-two and level 0 compacting at eight files, the four
+buffers within a third of the bound under one (`engines::rocks_write_buffer`),
+and their `sync` fsyncs the WAL and waits
 for the compactions the flushes queued. So a loaded store is a tree of
 levels at every rung its load fills level 0 past its trigger, thirty
 thousand keys and up, and its reads go through the memtable, level 0 and

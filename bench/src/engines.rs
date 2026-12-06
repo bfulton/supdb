@@ -7071,10 +7071,18 @@ pub struct Rocks {
 /// three levels, as a store larger than its memtable is in a deployment,
 /// where the guide's fixed 128 MB had every quick cell read its memtable
 /// and no banked row compact (`bench/DESIGN.md`, what the suite's shape
-/// reaches in each engine). `None` where the pass said no size: the
+/// reaches in each engine). Under a bound of `bound` bytes (zero: none),
+/// the four buffers together hold a third of it at most, beside the block
+/// cache's third (`rocks_block_cache`), as a deployment sizes its
+/// memtables to its budget. `None` where the pass said no size: the
 /// guide's 128 MB.
-fn rocks_write_buffer(bytes: u64) -> Option<u64> {
-    (bytes > 0).then(|| (bytes / 32).clamp(64 << 10, 128 << 20))
+fn rocks_write_buffer(bytes: u64, bound: u64) -> Option<u64> {
+    let most = if bound == 0 {
+        128 << 20
+    } else {
+        (bound / 12).clamp(64 << 10, 128 << 20)
+    };
+    (bytes > 0).then(|| (bytes / 32).clamp(64 << 10, most))
 }
 
 /// RocksDB's block cache under a bound of `bound` bytes: a third of it,
@@ -7182,7 +7190,7 @@ impl Rocks {
             // twice over, and a file is the size of a flush.
             let value = STORE_VALUE.load(std::sync::atomic::Ordering::Relaxed);
             let keys = STORE_KEYS.load(std::sync::atomic::Ordering::Relaxed);
-            let wb = rocks_write_buffer(keys * (crate::run::KEY_SIZE as u64 + value))
+            let wb = rocks_write_buffer(keys * (crate::run::KEY_SIZE as u64 + value), bound)
                 .unwrap_or(128 << 20);
             o.set_write_buffer_size(wb as usize);
             o.set_max_write_buffer_number(4);
@@ -10665,10 +10673,14 @@ mod tests {
     /// guide's 128 MB, and a third of the bound, 256 MB with none.
     #[test]
     fn rocksdb_is_sized_from_the_store_and_the_bound() {
-        assert_eq!(rocks_write_buffer(0), None);
-        assert_eq!(rocks_write_buffer(1 << 20), Some(64 << 10));
-        assert_eq!(rocks_write_buffer(64 << 20), Some(2 << 20));
-        assert_eq!(rocks_write_buffer(32 << 30), Some(128 << 20));
+        assert_eq!(rocks_write_buffer(0, 0), None);
+        assert_eq!(rocks_write_buffer(1 << 20, 0), Some(64 << 10));
+        assert_eq!(rocks_write_buffer(64 << 20, 0), Some(2 << 20));
+        assert_eq!(rocks_write_buffer(32 << 30, 0), Some(128 << 20));
+        // Under a bound, four buffers in a third of it.
+        assert_eq!(rocks_write_buffer(32 << 30, 3 << 30), Some(128 << 20));
+        assert_eq!(rocks_write_buffer(32 << 30, 384 << 20), Some(32 << 20));
+        assert_eq!(rocks_write_buffer(64 << 20, 384 << 20), Some(2 << 20));
         assert_eq!(rocks_block_cache(0), 256 << 20);
         assert_eq!(rocks_block_cache(3 << 30), 1 << 30);
     }
