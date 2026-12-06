@@ -182,6 +182,8 @@
 /// Not owned by any writer -- two of them exist and three readers parse what
 /// either produced.
 mod format;
+// The atomics of the lock-free protocols: std's, or loom's under `cfg(loom)`.
+mod sync;
 
 /// Blocks: the unit a segment's values are packed and checksummed in. On
 /// wasm its writer half (`BlockBuilder`, `compress`, the chunk writer and

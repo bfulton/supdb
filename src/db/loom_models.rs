@@ -1,0 +1,335 @@
+//! The pins, the publish and a stripe's hold under the model checker: the
+//! engine's own `Readers`, `RetireList`, `publish_over`, `retire_in`,
+//! `shared_lock`, `seq_read` and the stripe's releases, over `loom`'s
+//! atomics (`crate::sync`), explored by `loom` across every interleaving
+//! its bounds admit. Built only with `--cfg loom` (`sh scripts/check.sh
+//! loom`), where nothing else of the engine runs.
+//!
+//! What each model takes from its caller -- the reader's operation, the
+//! publishers' loop, a writer's store between its hold's two halves -- is
+//! the few lines the engine's callers make around these, and what a model
+//! asserts is the protocol's promise, not the code's shape:
+//! - a reader pinned before a publish never reads what the publish
+//!   retires after it is freed, and everything retired is freed once the
+//!   last pin that held it has left (`a_pin_holds_*`, `two_publishers_*`);
+//! - a stripe's holds exclude each other, and a reader never keeps a copy
+//!   a hold overlapped (`a_stripe_*`).
+//!
+//! A state a model frees is not given back to the allocator until the
+//! model's run ends, so that a protocol the model breaks is reported by
+//! loom's check of the payload's cell -- a read beside a free, ordered by
+//! nothing -- or by the read's own assertion, and never by a read of freed
+//! memory.
+
+use super::{
+    publish_over, retire_in, seq_read, seq_write_begin, shared_lock, shared_release, Readers,
+    RetireList,
+};
+use crate::sync::{AtomicPtr, AtomicU32, AtomicU64};
+use loom::cell::UnsafeCell;
+use loom::sync::Arc;
+use std::sync::atomic::Ordering::{Acquire, Relaxed};
+
+/// What readers follow: a payload whose cell is 1 while it stands and 0
+/// once a sweep has freed it.
+struct Payload {
+    cell: UnsafeCell<u32>,
+}
+
+fn payload() -> *mut Payload {
+    Box::into_raw(Box::new(Payload {
+        cell: UnsafeCell::new(1),
+    }))
+}
+
+/// A replaced payload in a retire list: dropping it, which a sweep does
+/// past every pin, is the free, a write of the cell.
+struct Gone(*mut Payload);
+
+// SAFETY: a pointer handed from the publisher to whichever thread sweeps.
+unsafe impl Send for Gone {}
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        // SAFETY: the model keeps every payload until its run ends.
+        unsafe { &*self.0 }.cell.with_mut(|v| unsafe {
+            assert_eq!(*v, 1, "a state freed twice");
+            *v = 0
+        });
+    }
+}
+
+/// A reader's read of a payload it reached through the pointer.
+fn read(p: *mut Payload) {
+    // SAFETY: the model keeps every payload until its run ends.
+    unsafe { &*p }
+        .cell
+        .with(|v| assert_eq!(unsafe { *v }, 1, "a pinned reader read a freed state"));
+}
+
+fn dead(p: *mut Payload) -> bool {
+    // SAFETY: the model keeps every payload until its run ends.
+    unsafe { &*p }.cell.with(|v| unsafe { *v == 0 })
+}
+
+/// A store as the models make it: the reader table with a slot for each of
+/// the model's threads, the state pointer and its retire list, and every
+/// payload made, given back when the run ends.
+struct World {
+    readers: Readers,
+    state: AtomicPtr<Payload>,
+    /// Dropped before the payloads its items free (`World`'s drop).
+    retired: std::mem::ManuallyDrop<RetireList<Gone>>,
+    made: std::sync::Mutex<Vec<usize>>,
+    log: std::sync::Mutex<Vec<String>>,
+}
+
+impl World {
+    fn new(slots: usize) -> Arc<World> {
+        let first = payload();
+        Arc::new(World {
+            readers: Readers::with_slots(false, slots),
+            state: AtomicPtr::new(first),
+            retired: std::mem::ManuallyDrop::new(RetireList::new()),
+            made: std::sync::Mutex::new(vec![first as usize]),
+            log: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    fn make(&self) -> *mut Payload {
+        let p = payload();
+        self.made.lock().unwrap().push(p as usize);
+        p
+    }
+
+    fn claim(&self) -> usize {
+        self.readers
+            .claim_in(0..self.readers.slots.len())
+            .expect("a slot for each of the model's threads")
+    }
+
+    /// A reader's operation, as `Reader::enter` and `leave` make it: pin,
+    /// take the state once, read it, unpin, and sweep where something is
+    /// retired.
+    fn read_once(&self, slot: usize) {
+        self.readers.pin(slot);
+        self.log.lock().unwrap().push(format!("slot {slot} pinned"));
+        read(self.state.load(Acquire));
+        self.leave(slot);
+    }
+
+    /// An operation's end (`Reader::leave_by`).
+    fn leave(&self, slot: usize) {
+        self.readers.unpin(slot);
+        if self.retired.len() > 0 {
+            self.retired.sweep(|low| {
+                let pre = self.readers.block_slot.load(Relaxed);
+                let o = self.readers.oldest_for(low);
+                let post = self.readers.block_slot.load(Relaxed);
+                self.log.lock().unwrap().push(format!(
+                    "slot {slot} sweep low {low} oldest {o} block {pre}->{post}"
+                ));
+                o
+            });
+            let len = self.retired.len();
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("slot {slot} swept, len {len}"));
+        }
+    }
+
+    /// A publisher's operation, as the writer's (`try_publish_writer_away`)
+    /// and the segment work's (`publish_segs_with`) make it: pinned, a new
+    /// state made over the current one and published over it, made again
+    /// over a state another publisher put there first, and the replaced
+    /// one retired (`Db::published`); then the operation's end.
+    fn publish(&self, slot: usize) {
+        self.readers.pin(slot);
+        let next = self.make();
+        loop {
+            let cur = self.state.load(Acquire);
+            read(cur);
+            if publish_over(&self.state, cur, next) {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("slot {slot} published"));
+                retire_in(&self.readers, &self.retired, Gone(cur));
+                let len = self.retired.len();
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("slot {slot} retired, len {len}"));
+                break;
+            }
+        }
+        self.leave(slot);
+    }
+
+    /// After every thread has ended: what is retired has all been freed,
+    /// the current state stands, and the replaced ones are freed.
+    fn settled(&self, replaced: usize) {
+        assert_eq!(
+            self.retired.len(),
+            0,
+            "a retired state left behind past every pin: {:#?}",
+            self.log.lock().unwrap()
+        );
+        let cur = self.state.load(Acquire);
+        assert!(!dead(cur), "the current state was freed");
+        let made = self.made.lock().unwrap();
+        let gone = made.iter().filter(|&&p| dead(p as *mut Payload)).count();
+        assert_eq!(gone, replaced, "states freed");
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        // SAFETY: dropped once, here, and not used after.
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.retired) };
+        for &p in self.made.get_mut().unwrap().iter() {
+            // SAFETY: made by `payload`, and every thread of the run ended.
+            drop(unsafe { Box::from_raw(p as *mut Payload) });
+        }
+    }
+}
+
+fn model(threads_preempted: usize, f: impl Fn() + Sync + Send + 'static) {
+    let mut b = loom::model::Builder::new();
+    b.preemption_bound = Some(threads_preempted);
+    b.max_branches = 100_000;
+    b.check(f);
+}
+
+/// The pin against a publish: a reader that takes the state while a
+/// publisher replaces and retires it reads what it took until it leaves,
+/// and the state is freed by whichever of the two leaves last.
+#[test]
+fn a_pin_holds_what_it_read_past_a_publish() {
+    model(3, || {
+        let w = World::new(2);
+        let (rs, ws) = (w.claim(), w.claim());
+        let r = w.clone();
+        let reader = loom::thread::spawn(move || r.read_once(rs));
+        w.publish(ws);
+        reader.join().unwrap();
+        w.settled(1);
+    });
+}
+
+/// Two readers' pins against one publish: the oldest pin holds the state
+/// whichever reader the sweep finds first (`Readers::oldest_for`'s
+/// remembered pin).
+#[test]
+fn a_pin_holds_what_it_read_beside_another_reader() {
+    model(2, || {
+        let w = World::new(3);
+        let (r1, r2, ws) = (w.claim(), w.claim(), w.claim());
+        let a = w.clone();
+        let ra = loom::thread::spawn(move || a.read_once(r1));
+        let b = w.clone();
+        let rb = loom::thread::spawn(move || b.read_once(r2));
+        w.publish(ws);
+        ra.join().unwrap();
+        rb.join().unwrap();
+        w.settled(1);
+    });
+}
+
+/// The two publishers, one pointer: the writer and the segment work each
+/// publish over whatever the other left, the loser made again over the
+/// winner's, each reading the state it publishes over under its own pin;
+/// each replaced state is retired once and freed once, and the one that
+/// stands is never freed.
+#[test]
+fn two_publishers_retire_each_replaced_state_once() {
+    model(3, || {
+        let w = World::new(2);
+        let (a, b) = (w.claim(), w.claim());
+        let m = w.clone();
+        let maint = loom::thread::spawn(move || m.publish(b));
+        w.publish(a);
+        maint.join().unwrap();
+        w.settled(2);
+    });
+}
+
+/// A stripe as a shared table keeps it: its lock word, two words of a
+/// value a hold rewrites in place, and a count only a hold may touch.
+struct Stripe {
+    lock: AtomicU32,
+    lo: AtomicU64,
+    hi: AtomicU64,
+    held: UnsafeCell<u32>,
+}
+
+impl Stripe {
+    /// A writer's in-place rewrite (`MemTable::lean_overwrite`): the hold,
+    /// the fence before the first store over what readers copy, the value
+    /// in two relaxed stores (`racy_copy_in`'s), the release past the
+    /// change.
+    fn rewrite(&self, to: u64) {
+        let v = shared_lock(&self.lock);
+        self.held.with_mut(|n| unsafe { *n += 1 });
+        seq_write_begin();
+        self.lo.store(to, Relaxed);
+        self.hi.store(to, Relaxed);
+        shared_release(&self.lock, v);
+    }
+
+    /// A reader's copy (`MemTable::lean_read`): the two words by relaxed
+    /// loads (`racy_copy_out`'s) inside the sequence lock's read.
+    fn copy(&self) -> (u64, u64) {
+        let r: Result<(u64, u64), ()> = seq_read(&self.lock, || {
+            Ok((self.lo.load(Relaxed), self.hi.load(Relaxed)))
+        });
+        r.unwrap()
+    }
+}
+
+fn stripe() -> Arc<Stripe> {
+    Arc::new(Stripe {
+        lock: AtomicU32::new(0),
+        lo: AtomicU64::new(0),
+        hi: AtomicU64::new(0),
+        held: UnsafeCell::new(0),
+    })
+}
+
+/// A stripe's hold against a reader: a reader beside a writer rewriting
+/// the value in place keeps only a copy no hold overlapped, the value
+/// before the write or after it, whole.
+#[test]
+fn a_stripe_reader_never_keeps_a_torn_copy() {
+    model(3, || {
+        let s = stripe();
+        let r = s.clone();
+        let reader = loom::thread::spawn(move || r.copy());
+        s.rewrite(1);
+        let (lo, hi) = reader.join().unwrap();
+        assert_eq!(lo, hi, "a kept copy that a hold overlapped");
+        assert_eq!(s.lock.load(Acquire), 2, "a hold released past its change");
+    });
+}
+
+/// A stripe's hold against another: two writers rewriting one value in
+/// place exclude each other, and each hold is released past its change.
+#[test]
+fn a_stripe_hold_excludes_another() {
+    model(3, || {
+        let s = stripe();
+        let a = s.clone();
+        let wa = loom::thread::spawn(move || a.rewrite(1));
+        s.rewrite(2);
+        wa.join().unwrap();
+        assert_eq!(s.held.with(|n| unsafe { *n }), 2);
+        assert_eq!(
+            s.lock.load(Acquire),
+            4,
+            "two holds, each released past a change"
+        );
+        let (lo, hi) = (s.lo.load(Acquire), s.hi.load(Acquire));
+        assert_eq!(lo, hi, "the value as one hold left it");
+    });
+}

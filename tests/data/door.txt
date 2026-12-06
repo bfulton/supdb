@@ -86,3 +86,5 @@ cfgout	src/flatindex.rs	FlatIndex::ask_record	1	not x86_64: no prefetch
 cfgout	src/flatindex.rs	prefetch_slot	1	not x86_64: no prefetch
 cfgout	src/flatindex.rs	records_asked	1	not debug_assertions: no count
 cfgout	src/lib.rs	mod wasmapi	1	wasm: the browser's C ABI, a file the door's build does not compile (its text is held whole)
+cfgout	src/sync.rs	<file>	1	loom: the model checker's atomics brought in, which only the loom group's build compiles (scripts/loom.sh)
+cfgout	src/sync.rs	mod model	1	loom: the model checker's atomics, a SeqCst write followed by a SeqCst fence (src/sync.rs), which only the loom group's build compiles

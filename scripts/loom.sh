@@ -1,0 +1,169 @@
+#!/bin/sh
+# The lock-free protocols under the model checker, run by the `loom` group
+# of scripts/check.sh: the lib built with `--cfg loom`, under which the
+# atomics of the pins, the retire lists, the state pointer's publish and a
+# shared table's stripes are loom's (src/sync.rs), and the models of
+# src/db/loom_models.rs explored, each required by name to pass.
+#
+#   sh scripts/loom.sh           # prints `loom: ok (...)`
+#
+# Then each model's red input: a copy of the tree with the mutant that
+# breaks the protocol it holds, in which that model has to fail with the
+# words its assertion or loom's check gives. A model that passes over its
+# mutant has shown nothing about the tree:
+#   the pin           its recheck of the epoch gone (`Readers::pin`): a
+#                     reader pinned at an epoch a publish has passed reads
+#                     a state the sweep frees;
+#   the publish       the compare-and-swap an unconditional swap
+#                     (`publish_over`): two publishers both replace the
+#                     state one of them read, which is retired twice;
+#   a stripe's hold   the reader's second reading of the lock gone
+#                     (`seq_read`), and the writer's test for a hold taken
+#                     gone (`shared_lock`): a torn copy kept, two holds at
+#                     once.
+# The copies stand under target/loom-red, so cargo reads the configuration
+# the tree's builds read, and are removed at the end.
+#
+# Under loom a `SeqCst` store or read-modify-write is followed by a `SeqCst`
+# fence (src/sync.rs says why, and what that can hide), and the reader
+# table's `asym_pins` arm is not modelled: loom has no barrier on every
+# thread, so the table is made with the pins fencing.
+#
+# Every warning is an error: the build's RUSTFLAGS carry `-D warnings`.
+set -u
+root="$(cd "$(dirname "$0")/.." && pwd -P)"
+fail() {
+  echo "loom: $*" >&2
+  exit 1
+}
+command -v cargo >/dev/null 2>&1 || fail "did not run: no cargo"
+export RUSTFLAGS="--cfg loom -D warnings"
+unset RUSTUP_TOOLCHAIN
+work="$root/target/loom-red"
+mkdir -p "$work" || fail "no target/loom-red"
+copy=""
+trap '[ -z "$copy" ] || rm -rf "$copy"' EXIT
+trap 'exit 130' INT TERM
+
+MODELS="
+db::loom_models::a_pin_holds_what_it_read_past_a_publish
+db::loom_models::a_pin_holds_what_it_read_beside_another_reader
+db::loom_models::two_publishers_retire_each_replaced_state_once
+db::loom_models::a_stripe_reader_never_keeps_a_torn_copy
+db::loom_models::a_stripe_hold_excludes_another
+"
+
+# run DIR TARGET LOG [FILTER...]: the models of DIR, the log to LOG; the
+# exit of the test run.
+run() {
+  d=$1; t=$2; log=$3; shift 3
+  (cd "$d" && CARGO_TARGET_DIR="$t" cargo test --profile checked --lib "$@" \
+    -- --test-threads=1 > "$log" 2>&1)
+}
+
+# 1. The tree: every model, by name.
+log="$work/tree.log"
+run "$root" "$root/target/loom" "$log" db::loom_models::
+tree=$?
+for m in $MODELS; do
+  grep -q "^test $m \.\.\. ok$" "$log" || {
+    tail -n 60 "$log" >&2
+    fail "$m did not pass on the tree ($log)"
+  }
+done
+[ "$tree" = 0 ] || fail "the models' run failed ($log)"
+n=$(printf '%s\n' $MODELS | grep -c .)
+ran=$(grep -c '^test db::loom_models::.* \.\.\. ok$' "$log")
+[ "$ran" = "$n" ] || fail "$ran models passed and the list names $n: a model not listed here ($log)"
+
+# 2. The red inputs: NAME FILE MODEL WORDS, then the text and its mutant on
+# stdin, read by red() below.
+red() {
+  name=$1; file=$2; model=$3; words=$4
+  copy="$(mktemp -d "$work/red.XXXXXX")" || fail "no temporary directory"
+  cp -R "$root/src" "$root/tests" "$root/examples" "$root/Cargo.toml" "$root/Cargo.lock" "$copy/" ||
+    fail "copy"
+  python3 -c '
+import sys
+p, name = sys.argv[1], sys.argv[2]
+a, b = sys.stdin.read().split("\n=>\n")
+s = open(p).read()
+if s.count(a) != 1:
+    sys.exit("loom: the red input %s finds its text %d times" % (name, s.count(a)))
+open(p, "w").write(s.replace(a, b.rstrip("\n")))
+' "$copy/$file" "$name" || fail "the red input $name did not apply"
+  rlog="$work/red-$name.log"
+  # A target directory of its own: one shared with the tree's took the
+  # tree's build of the crate for the copy's.
+  run "$copy" "$work/target-red" "$rlog" "$model" -- --exact
+  [ $? != 0 ] || fail "the red input $name: $model passed over its mutant ($rlog)"
+  grep -q "^test $model \.\.\. FAILED$" "$rlog" ||
+    fail "the red input $name: $model did not run ($rlog)"
+  grep -qF "$words" "$rlog" ||
+    fail "the red input $name: $model failed, but not with \"$words\" ($rlog)"
+  rm -rf "$copy"
+  copy=""
+  echo "loom: the red input $name fails $model"
+}
+
+red pin src/db.rs db::loom_models::a_pin_holds_what_it_read_past_a_publish \
+  "a pinned reader read a freed state" <<'EOF'
+                std::sync::atomic::compiler_fence(AtomicOrdering::SeqCst);
+                if self.epoch.load(AtomicOrdering::Acquire) == e {
+                    return;
+                }
+            }
+        }
+        loop {
+            let e = self.epoch.load(AtomicOrdering::SeqCst);
+            self.slots[slot].epoch.store(e, AtomicOrdering::SeqCst);
+            if self.epoch.load(AtomicOrdering::SeqCst) == e {
+                return;
+            }
+        }
+=>
+                std::sync::atomic::compiler_fence(AtomicOrdering::SeqCst);
+                if self.epoch.load(AtomicOrdering::Acquire) == e {
+                    return;
+                }
+            }
+        }
+        loop {
+            let e = self.epoch.load(AtomicOrdering::SeqCst);
+            self.slots[slot].epoch.store(e, AtomicOrdering::SeqCst);
+            return;
+        }
+EOF
+
+red publish src/db.rs db::loom_models::two_publishers_retire_each_replaced_state_once \
+  "a state freed twice" <<'EOF'
+    at.compare_exchange(cur, p, AtomicOrdering::SeqCst, AtomicOrdering::Acquire)
+        .is_ok()
+=>
+    let _ = cur;
+    at.swap(p, AtomicOrdering::SeqCst);
+    true
+EOF
+
+red stripe-read src/db.rs db::loom_models::a_stripe_reader_never_keeps_a_torn_copy \
+  "a kept copy that a hold overlapped" <<'EOF'
+        let t = read()?;
+        crate::sync::fence(AtomicOrdering::Acquire);
+        if lock.load(AtomicOrdering::Relaxed) == v {
+            return Ok(t);
+        }
+=>
+        let t = read()?;
+        let _ = v;
+        return Ok(t);
+EOF
+
+red stripe-hold src/db.rs db::loom_models::a_stripe_hold_excludes_another \
+  "Causality violation" <<'EOF'
+        if v & 1 == 0
+            && lock
+=>
+        if lock
+EOF
+
+echo "loom: ok ($n models)"

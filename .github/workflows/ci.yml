@@ -225,6 +225,24 @@ jobs:
       - name: The concurrency tests under the sanitizer
         run: sh scripts/check.sh tsan
 
+  loom:
+    # The reader table's pins, the state pointer's publish and a shared
+    # table's stripes under the model checker, over the engine's own code
+    # (src/sync.rs), each model's red input -- the mutant that breaks what
+    # it holds -- required to fail first.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The toolchain rust-toolchain.toml names, the one the local gate runs
+      # under; no workflow names a version or a channel of its own.
+      - name: The pinned toolchain
+        run: sh scripts/toolchain.sh
+      - name: The lock-free protocols under the model checker
+        run: sh scripts/check.sh loom
+
   enc:
     # The encrypted comparators: LMDB's 1.0 line behind its page hook and
     # RocksDB on its encrypted Env, each under a cipher from OpenSSL, which

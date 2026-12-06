@@ -148,6 +148,17 @@
 #            toolchain with rust-src, where alone the sanitizer is, and
 #            builds the standard library twice over (5 min 38 s from cold
 #            on the four-core host that first ran it)
+#   loom     the lock-free protocols under the model checker
+#            (scripts/loom.sh): the lib built with `--cfg loom`, under which
+#            the atomics of the reader table's pins, the retire lists, the
+#            state pointer's publish and a shared table's stripes are
+#            loom's (src/sync.rs), and the models of src/db/loom_models.rs
+#            -- the pin, the publish, a stripe's hold -- each required by
+#            name to pass; then each model's red input, a copy of the tree
+#            with the mutant that breaks what it holds, in which the model
+#            has to fail with its words. Not in the default set: it builds
+#            the lib five times over, once for the tree and once for each
+#            red input
 #   machine  the suite's machine capture on an Apple Silicon host: `bench
 #            machine` read its line size and read 128. Not in the default
 #            set: it is that host's alone, and refuses any other.
@@ -372,6 +383,10 @@ for g in $groups; do
       say "tsan"
       sh scripts/tsan.sh || exit 1
       ;;
+    loom)
+      say "loom"
+      sh scripts/loom.sh || exit 1
+      ;;
     cross-arm)
       say "cross-arm"
       for t in aarch64-linux-gnu-gcc qemu-aarch64-static; do
@@ -450,7 +465,7 @@ for g in $groups; do
       ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: $ALL (the default), quick cost fscrypt cross-arm tsan machine enc" >&2
+      echo "groups: $ALL (the default), quick cost fscrypt cross-arm tsan loom machine enc" >&2
       exit 2
       ;;
   esac

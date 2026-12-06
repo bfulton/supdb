@@ -73,6 +73,10 @@ pub mod zlz4;
 // cell a segment holds it in, and the builder. Private: it is the engine's
 // and nothing outside `db` names it.
 pub(crate) mod blocks;
+// The lock-free protocols under the model checker (`sh scripts/check.sh
+// loom`).
+#[cfg(all(test, loom))]
+mod loom_models;
 mod zfile;
 /// The stride form's token for `MmapBytes::lend_whole_map`, named here for
 /// the seam, which cannot reach into this private module; made in `zfile`
@@ -16793,7 +16797,7 @@ impl pager::Grace for PagerGrace {
 /// default and the barrier the arm. Without `membarrier` the pin keeps
 /// its fence whatever the option says.
 pub(crate) struct Readers {
-    epoch: AtomicU64,
+    epoch: crate::sync::AtomicU64,
     slots: Box<[Slot]>,
     /// Whether the sweep fences for the pins, see above: asked for and
     /// `membarrier` registered for this process at the table's making.
@@ -16804,8 +16808,8 @@ pub(crate) struct Readers {
     /// The slot the last walk found pinned below every tag the sweep had
     /// waiting, and the epoch it was pinned at; a slot index past the
     /// table when the last walk found none.
-    block_slot: AtomicUsize,
-    block_epoch: AtomicU64,
+    block_slot: crate::sync::AtomicUsize,
+    block_epoch: crate::sync::AtomicU64,
     /// Sweeps answered from the remembered pin without a walk, and the
     /// walks of the table the sweeps made.
     block_hits: AtomicU64,
@@ -16820,7 +16824,8 @@ pub(crate) struct Readers {
 // The door (tests/data/door.txt): not a file: membarrier.
 #[allow(clippy::disallowed_methods)]
 fn register_membarrier() -> bool {
-    #[cfg(target_os = "linux")]
+    // loom has no barrier on every thread to model: the pins fence there.
+    #[cfg(all(target_os = "linux", not(loom)))]
     {
         // SAFETY: a syscall with two integer arguments and no pointer.
         return unsafe { libc::syscall(libc::SYS_membarrier, 1i32 << 4, 0i32) } == 0;
@@ -16855,7 +16860,7 @@ fn membarrier_all_threads() {
 /// 7.7M and 29.1M. 128 bytes covers a machine whose lines are that wide.
 #[repr(align(128))]
 struct Slot {
-    epoch: AtomicU64,
+    epoch: crate::sync::AtomicU64,
     /// Under a cipher, the epoch this slot's reader last held nothing it
     /// was lent of the store's files (`pager`), where that is later than
     /// the epoch it is pinned at; zero where the pin says it all. The
@@ -16868,7 +16873,7 @@ struct Slot {
     /// nothing of any file though it is pinned: a snapshot between its
     /// reads, or an operation of the writer or the segment work while it
     /// waits for another thread (`Reader::unlent`).
-    page: AtomicU64,
+    page: crate::sync::AtomicU64,
     /// The handle's statistics, on this line rather than on the store's
     /// shared words: every scan through a handle bumped seven to
     /// thirteen shared counters and every form it took two more, and
@@ -17003,10 +17008,10 @@ struct Slot {
 }
 
 impl Slot {
-    const fn new() -> Slot {
+    fn new() -> Slot {
         Slot {
-            epoch: AtomicU64::new(0),
-            page: AtomicU64::new(0),
+            epoch: crate::sync::AtomicU64::new(0),
+            page: crate::sync::AtomicU64::new(0),
             scans: AtomicU64::new(0),
             blockpath: AtomicU64::new(0),
             unshaped: AtomicU64::new(0),
@@ -17088,6 +17093,8 @@ impl Slot {
 // third's at the cursor's first count, the fourth's at its steps. The
 // size is pinned so that a counter added moves it here and not in a
 // threaded cell.
+// Under `cfg(loom)` the pin's words are the model's, of another size.
+#[cfg(not(loom))]
 const _: () = assert!(std::mem::align_of::<Slot>() >= 128 && std::mem::size_of::<Slot>() == 512);
 
 const READER_SLOTS: usize = 256;
@@ -17110,15 +17117,19 @@ impl Readers {
     /// (`Options::asym_pins`); otherwise every pin fences and no sweep
     /// does.
     fn new(asym: bool) -> Readers {
+        Readers::with_slots(asym, ENGINE_SLOTS + READER_SLOTS)
+    }
+
+    /// `new` with `slots` slots: the engine's and the callers', or a
+    /// model's few (`loom_models`), whose sweeps walk every slot.
+    fn with_slots(asym: bool, slots: usize) -> Readers {
         Readers {
-            epoch: AtomicU64::new(1),
-            slots: (0..ENGINE_SLOTS + READER_SLOTS)
-                .map(|_| Slot::new())
-                .collect(),
+            epoch: crate::sync::AtomicU64::new(1),
+            slots: (0..slots).map(|_| Slot::new()).collect(),
             asym: asym && register_membarrier(),
             barriers: AtomicU64::new(0),
-            block_slot: AtomicUsize::new(usize::MAX),
-            block_epoch: AtomicU64::new(0),
+            block_slot: crate::sync::AtomicUsize::new(usize::MAX),
+            block_epoch: crate::sync::AtomicU64::new(0),
             block_hits: AtomicU64::new(0),
             block_walks: AtomicU64::new(0),
         }
@@ -19455,7 +19466,7 @@ impl MemTable {
             .then(|| self.vals.chunk(head as usize))
             .and_then(|ch| (ch.len != TOMB_LEN).then(|| ch.value()));
         if newest != expect {
-            c.lock.store(v, AtomicOrdering::Release);
+            shared_unlock(c.lock, v);
             return CondWrite::Refused;
         }
         if self.chain_write_locked(st, l, rd, &c, v, w) {
@@ -19482,7 +19493,7 @@ impl MemTable {
         };
         if let SharedWrite::Put(value) = w {
             if self.rewrite_in_place(head, value) {
-                c.lock.store(v + 2, AtomicOrdering::Release);
+                shared_release(c.lock, v);
                 l.rewrites += 1;
                 return true;
             }
@@ -19490,7 +19501,7 @@ impl MemTable {
         let drops = st.recycles && !matches!(w, SharedWrite::Append(_));
         let below = if drops { NO_CHUNK } else { head };
         let Some(chunk) = self.chunks_shared(st, l, rd, below, w) else {
-            c.lock.store(v, AtomicOrdering::Release);
+            shared_unlock(c.lock, v);
             return false;
         };
         c.head.store(chunk + 1, AtomicOrdering::Release);
@@ -19500,7 +19511,7 @@ impl MemTable {
             SharedWrite::Append(_) => c.count.load(AtomicOrdering::Relaxed) + 1,
         };
         c.count.store(count, AtomicOrdering::Relaxed);
-        c.lock.store(v + 2, AtomicOrdering::Release);
+        shared_release(c.lock, v);
         if let (true, Some(rd)) = (drops, rd) {
             if let Some((off, len)) = self.lone_write(head) {
                 l.retire(off, len, rd);
@@ -19571,7 +19582,7 @@ impl MemTable {
         // Under the key's lock no write of the key is in flight, so the
         // chain's bytes are read as they lie.
         let Some((mut n, true)) = self.live_small_locked(e, SEE_ALL, &mut live) else {
-            c.lock.store(v, AtomicOrdering::Release);
+            shared_unlock(c.lock, v);
             return SharedRmw::Spread;
         };
         if self.rewrites && !self.closed.load(AtomicOrdering::SeqCst) {
@@ -19580,7 +19591,7 @@ impl MemTable {
             // SAFETY: the first `n` are written.
             unsafe { give_held(c.lock, v, &live[..n], f) };
             if self.rewrite_in_place(head, value) {
-                c.lock.store(v + 2, AtomicOrdering::Release);
+                shared_release(c.lock, v);
                 l.rewrites += 1;
                 return SharedRmw::Whole(true);
             }
@@ -19592,7 +19603,7 @@ impl MemTable {
         let drops = st.recycles;
         let below = if drops { NO_CHUNK } else { head };
         let Some(chunk) = self.chunks_shared(st, l, rd, below, w) else {
-            c.lock.store(v, AtomicOrdering::Release);
+            shared_unlock(c.lock, v);
             return SharedRmw::Whole(false);
         };
         // The old values are read before the head moves off them; the
@@ -19602,7 +19613,7 @@ impl MemTable {
         unsafe { give_held(c.lock, v, &live[..n], f) };
         c.head.store(chunk + 1, AtomicOrdering::Release);
         c.count.store(1, AtomicOrdering::Relaxed);
-        c.lock.store(v + 2, AtomicOrdering::Release);
+        shared_release(c.lock, v);
         if let (true, Some(rd)) = (drops, rd) {
             if let Some((off, len)) = self.lone_write(head) {
                 l.retire(off, len, rd);
@@ -19645,7 +19656,7 @@ impl MemTable {
         if t.len != TOMB_LEN || t.prev != NO_CHUNK {
             return false;
         }
-        std::sync::atomic::fence(AtomicOrdering::Release);
+        seq_write_begin();
         if self.rewrite_hold.load(AtomicOrdering::Acquire) & 1 != 0 {
             self.hold_rewrite();
         }
@@ -19820,12 +19831,7 @@ impl MemTable {
             };
         }
         let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); LEAN_COPY];
-        loop {
-            let v = lock.load(AtomicOrdering::Acquire);
-            if v & 1 == 1 {
-                std::hint::spin_loop();
-                continue;
-            }
+        let len = seq_read(lock, || {
             let len = match self.lean_chain(head_at()) {
                 LeanChain::One(src, len, _) if len <= LEAN_COPY => {
                     // SAFETY: the value's bytes in their block (`lean_chain`
@@ -19839,17 +19845,20 @@ impl MemTable {
                 // A head is loaded once and the chunks it names never
                 // change, so a tombstone at the head ends the read however
                 // the lock reads.
-                LeanChain::Deleted => return LeanRead::Done(0),
-                _ => return LeanRead::General,
+                LeanChain::Deleted => return Err(LeanRead::Done(0)),
+                _ => return Err(LeanRead::General),
             };
             #[cfg(test)]
             shared_table::lean_copied();
-            std::sync::atomic::fence(AtomicOrdering::Acquire);
-            if lock.load(AtomicOrdering::Relaxed) == v {
+            Ok(len)
+        });
+        match len {
+            Ok(len) => {
                 // SAFETY: the first `len` bytes of the buffer, copied above.
                 f(unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, len) });
-                return LeanRead::Done(1);
+                LeanRead::Done(1)
             }
+            Err(r) => r,
         }
     }
 
@@ -19882,7 +19891,7 @@ impl MemTable {
         let v = shared_lock(lock);
         // Read after the lock is taken, as `rewrite_in_place` reads it.
         if self.closed.load(AtomicOrdering::SeqCst) {
-            lock.store(v, AtomicOrdering::Release);
+            shared_unlock(lock, v);
             return LeanWrite::Other;
         }
         let at = match head.load(AtomicOrdering::Acquire) {
@@ -19890,11 +19899,11 @@ impl MemTable {
             h => h - 1,
         };
         let LeanChain::One(old, len, true) = self.lean_chain(at) else {
-            lock.store(v, AtomicOrdering::Release);
+            shared_unlock(lock, v);
             return LeanWrite::Other;
         };
         if len != value.len() {
-            lock.store(v, AtomicOrdering::Release);
+            shared_unlock(lock, v);
             return LeanWrite::Other;
         }
         if let Some(f) = f {
@@ -19904,7 +19913,7 @@ impl MemTable {
             f(unsafe { std::slice::from_raw_parts(old, len) });
             std::mem::forget(back);
         }
-        std::sync::atomic::fence(AtomicOrdering::Release);
+        seq_write_begin();
         if self.rewrite_hold.load(AtomicOrdering::Acquire) & 1 != 0 {
             self.hold_rewrite();
         }
@@ -19913,7 +19922,7 @@ impl MemTable {
         // readers copy them by atomic loads (`racy_copy_out`) between two
         // readings of it.
         unsafe { racy_copy_in(value.as_ptr(), old as *mut u8, len) };
-        lock.store(v + 2, AtomicOrdering::Release);
+        shared_release(lock, v);
         l.rewrites += 1;
         LeanWrite::Done
     }
@@ -19932,12 +19941,7 @@ impl MemTable {
         let r = e.key_off as usize - REC_HDR;
         let lock = self.rec_word32(r + REC_LOCK);
         let head = self.rec_word64(r + REC_HEAD);
-        loop {
-            let v = lock.load(AtomicOrdering::Acquire);
-            if v & 1 == 1 {
-                std::hint::spin_loop();
-                continue;
-            }
+        let tomb = seq_read(lock, || {
             out.bytes.clear();
             out.ends.clear();
             let mut at = match head.load(AtomicOrdering::Acquire) {
@@ -19955,12 +19959,11 @@ impl MemTable {
                 out.ends.push(out.bytes.len());
                 at = c.prev;
             }
-            std::sync::atomic::fence(AtomicOrdering::Acquire);
-            if lock.load(AtomicOrdering::Relaxed) == v {
-                out.oldest_first();
-                return tomb;
-            }
-        }
+            Ok::<bool, std::convert::Infallible>(tomb)
+        });
+        let Ok(tomb) = tomb;
+        out.oldest_first();
+        tomb
     }
 
     /// Entry `e`'s live values, oldest first, to `f`, where a tombstone ends
@@ -20290,7 +20293,7 @@ struct Unwound<'a>(&'a AtomicU32, u32);
 impl Drop for Unwound<'_> {
     #[cold]
     fn drop(&mut self) {
-        self.0.store(self.1, AtomicOrdering::Release);
+        shared_unlock(self.0, self.1);
     }
 }
 
@@ -20332,9 +20335,10 @@ unsafe fn give_held(
 }
 
 /// A shared table's stripe taken from even to odd, waiting while another
-/// writer holds it; the even word it held, for the release.
+/// writer holds it; the even word it held, for the release: `v` stored back
+/// where nothing changed, `v + 2` past a change, each a release.
 #[inline]
-fn shared_lock(lock: &AtomicU32) -> u32 {
+fn shared_lock<W: crate::sync::LockWord>(lock: &W) -> u32 {
     loop {
         let v = lock.load(AtomicOrdering::Relaxed);
         if v & 1 == 0
@@ -20344,7 +20348,56 @@ fn shared_lock(lock: &AtomicU32) -> u32 {
         {
             return v;
         }
-        std::hint::spin_loop();
+        crate::sync::spin_loop();
+    }
+}
+
+/// A stripe taken at `v` given back with nothing changed.
+#[inline(always)]
+fn shared_unlock<W: crate::sync::LockWord>(lock: &W, v: u32) {
+    lock.store(v, AtomicOrdering::Release);
+}
+
+/// A stripe taken at `v` given back past a change: the next even word,
+/// which a reader that read `v` before the change reads again unequal.
+#[inline(always)]
+fn shared_release<W: crate::sync::LockWord>(lock: &W, v: u32) {
+    lock.store(v + 2, AtomicOrdering::Release);
+}
+
+/// The sequence lock's writer, holding the stripe, before its first store
+/// over bytes a reader may be copying (`racy_copy_in`): a release fence, so
+/// that no such store is seen by a reader that read the word even before
+/// the hold took it.
+#[inline(always)]
+fn seq_write_begin() {
+    crate::sync::fence(AtomicOrdering::Release);
+}
+
+/// The sequence lock's reader of a shared table's stripe or record: `read`
+/// run between two equal, even readings of `lock`, again while a writer
+/// holds it or changed it meanwhile, its answer kept from the run the lock
+/// says no writer overlapped. `read` reads what writers write by atomic
+/// accesses alone (`racy_copy_out`, a head's acquire), and an `Err` ends
+/// the read where it stands, for what `read` decided whatever the lock
+/// says. The writer's side: `shared_lock`, a release fence before the
+/// first store of what readers copy, the release of `v + 2`.
+#[inline(always)]
+fn seq_read<W: crate::sync::LockWord, T, E>(
+    lock: &W,
+    mut read: impl FnMut() -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
+    loop {
+        let v = lock.load(AtomicOrdering::Acquire);
+        if v & 1 == 1 {
+            crate::sync::spin_loop();
+            continue;
+        }
+        let t = read()?;
+        crate::sync::fence(AtomicOrdering::Acquire);
+        if lock.load(AtomicOrdering::Relaxed) == v {
+            return Ok(t);
+        }
     }
 }
 
@@ -25904,7 +25957,7 @@ fn z_auto_inert(opts: &Options) -> bool {
 }
 
 struct Shared {
-    state: AtomicPtr<State>,
+    state: crate::sync::AtomicPtr<State>,
     /// The cache a store under a cipher reads its files through
     /// (`pager::Pager`), and nothing for any other store: what a read asks
     /// at its end, since a file that did not read answers as a key that
@@ -27048,10 +27101,10 @@ const HEADS_A_LOOK: usize = 4;
 /// because a sweep says that it came before it takes the list and reads
 /// what the others said after it puts back what it kept (`asks`).
 struct RetireList<T> {
-    head: AtomicPtr<RetireNode<T>>,
+    head: crate::sync::AtomicPtr<RetireNode<T>>,
     /// Items in the list or in a sweep's hands: for a caller to tell
     /// there is nothing to sweep without taking the list.
-    len: AtomicUsize,
+    len: crate::sync::AtomicUsize,
     /// The sweeps so far, each counted before it takes the list. A sweep
     /// keeps an item on the word of the pins it read, and a reader that
     /// leaves after that read sweeps for itself: where its sweep found
@@ -27068,7 +27121,7 @@ struct RetireList<T> {
     /// read past the unpin. Each side writes and then reads what the other
     /// wrote, the store-buffering shape, so this word and the head's swap
     /// and splice are sequentially consistent.
-    asks: AtomicU64,
+    asks: crate::sync::AtomicU64,
 }
 
 struct RetireNode<T> {
@@ -27081,9 +27134,9 @@ struct RetireNode<T> {
 impl<T> RetireList<T> {
     fn new() -> RetireList<T> {
         RetireList {
-            head: AtomicPtr::new(std::ptr::null_mut()),
-            len: AtomicUsize::new(0),
-            asks: AtomicU64::new(0),
+            head: crate::sync::AtomicPtr::new(std::ptr::null_mut()),
+            len: crate::sync::AtomicUsize::new(0),
+            asks: crate::sync::AtomicU64::new(0),
         }
     }
 
@@ -27223,7 +27276,9 @@ impl<T> RetireList<T> {
 
 impl<T> Drop for RetireList<T> {
     fn drop(&mut self) {
-        let mut p = *self.head.get_mut();
+        // A load where `&mut self` would read it plainly: the model's
+        // atomics (`crate::sync`) have no `get_mut`.
+        let mut p = self.head.load(AtomicOrdering::Relaxed);
         while !p.is_null() {
             // SAFETY: the list's own, and no handle is left to reach it.
             let node = unsafe { Box::from_raw(p) };
@@ -43669,7 +43724,7 @@ impl Db {
             layout,
         };
         let shared = std::sync::Arc::new(Shared {
-            state: AtomicPtr::new(Box::into_raw(Box::new(state))),
+            state: crate::sync::AtomicPtr::new(Box::into_raw(Box::new(state))),
             pager: held.as_ref().map(|h| h.vault().pager().clone()),
             readers: Readers::new(opts.asym_pins),
             retired: RetireList::new(),
@@ -45131,7 +45186,7 @@ impl Db {
             layout,
         };
         let shared = std::sync::Arc::new(Shared {
-            state: AtomicPtr::new(Box::into_raw(Box::new(state))),
+            state: crate::sync::AtomicPtr::new(Box::into_raw(Box::new(state))),
             pager: held.as_ref().map(|h| h.vault().pager().clone()),
             readers,
             retired: RetireList::new(),
@@ -50070,11 +50125,7 @@ impl Db {
     /// load of the state after are (`Reader::note_over`): one of the two
     /// sees the other. The caller is pinned, and frees `p` on a false.
     fn swap_state(opts: &Options, shared: &Shared, cur_p: *mut State, p: *mut State) -> bool {
-        if shared
-            .state
-            .compare_exchange(cur_p, p, AtomicOrdering::SeqCst, AtomicOrdering::Acquire)
-            .is_err()
-        {
+        if !publish_over(&shared.state, cur_p, p) {
             return false;
         }
         if let Some(keep) = Db::replaced_from(opts, shared) {
@@ -59835,10 +59886,29 @@ impl std::ops::Deref for Maint {
 /// `old`, replaced in the state pointer by its caller, retired at an epoch
 /// the bump makes and freed once no reader is pinned before it.
 fn retire_state(shared: &Shared, old: *mut State) {
-    let tag = shared.readers.bump();
     // SAFETY: the caller swapped it out of the state pointer and owns it.
-    shared.retired.push(tag, unsafe { Box::from_raw(old) });
-    shared.retired.sweep(|low| shared.readers.oldest_for(low));
+    retire_in(&shared.readers, &shared.retired, unsafe {
+        Box::from_raw(old)
+    });
+}
+
+/// `item`, which its caller has just replaced in what readers follow,
+/// retired at an epoch the bump makes -- one no reader that pins from here
+/// on is below -- and the list swept past every pin.
+fn retire_in<T>(readers: &Readers, list: &RetireList<T>, item: T) {
+    let tag = readers.bump();
+    list.push(tag, item);
+    list.sweep(|low| readers.oldest_for(low));
+}
+
+/// `p` published over `cur` in what readers follow, or nothing where
+/// another publisher moved it first: one compare-and-swap, sequentially
+/// consistent, which the replaced pointer's retirement (`retire_in`) bumps
+/// the epoch after.
+#[inline]
+fn publish_over<T>(at: &crate::sync::AtomicPtr<T>, cur: *mut T, p: *mut T) -> bool {
+    at.compare_exchange(cur, p, AtomicOrdering::SeqCst, AtomicOrdering::Acquire)
+        .is_ok()
 }
 
 impl Maint {
