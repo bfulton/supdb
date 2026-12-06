@@ -968,7 +968,7 @@ fn cmd_run(a: Args) -> i32 {
             eprintln!("--release is a row of every pass, and takes no --passes\n\n{USAGE}");
             return 2;
         }
-        plan.passes.heldout = true;
+        plan.passes = run::Passes::release();
     }
     // A row of some passes is not a row of the series: the gate's window
     // and the figures read `<out>/<scale>/`, and a row there that lacks most

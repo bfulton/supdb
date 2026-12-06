@@ -991,6 +991,25 @@ mod tests {
                 "{n}: the latest is the numbered keys' with a newer row of ids beside it"
             );
         }
+        // And the row of ids takes the copy beside it, the same figures by
+        // the same names, of the ids' class; a row of values of another
+        // length takes neither.
+        assert_eq!(names(&with_ids.join(LATEST_IDS)), names(&ids_dir));
+        for n in names(&with_ids.join(LATEST_IDS)) {
+            assert!(
+                std::fs::read_to_string(with_ids.join(LATEST_IDS).join(&n))
+                    .unwrap()
+                    .contains(&ids.class()),
+                "{n} is the ids' copy"
+            );
+        }
+        let mut long = row("20260104T000000Z", "New Host");
+        long.value_size = 1024;
+        long.write(&runs).unwrap();
+        let with_long = root.join("figs-long");
+        render_all(&runs, &with_long, Scale::Quick).unwrap();
+        assert_eq!(names(&with_long.join(LATEST)), names(&latest));
+        assert_eq!(names(&with_long.join(LATEST_IDS)), names(&ids_dir));
         // Alone under a runs directory, the row of ids is what there is.
         let only = root.join("runs-ids");
         ids.write(&only).unwrap();

@@ -246,6 +246,15 @@ impl Passes {
         }
     }
 
+    /// A release's row (`bench run --release`): every pass of a row and the
+    /// held-out workload, which nothing else runs.
+    pub fn release() -> Passes {
+        Passes {
+            heldout: true,
+            ..Passes::all()
+        }
+    }
+
     /// Whether `arm`'s pass runs the threaded mixes: named for every arm,
     /// or a row's for an arm of FASTER's guarantee (`threads_held`).
     pub fn threaded_runs(&self, arm: &str) -> bool {
@@ -3092,7 +3101,7 @@ const BESIDE_VALUE_SEED: u64 = 0xBE53;
 /// over the store (`Plan::divided`), a store's worth in core, in batches
 /// of the plan's size with each commit timed, while one thread of its own
 /// reads keys drawn uniformly over the store and times each read, from
-/// the moment the reader is ready to the last commit. What runs beside
+/// its open to the last commit, one read at the least. What runs beside
 /// them is whatever the writes set off: supdb's seals and merges, RocksDB's
 /// flushes and compactions, LMDB's page reuse. The reader asks for the
 /// last commit before each read that follows one (`ThreadReader::fresh`),
@@ -3112,25 +3121,22 @@ fn beside_rewrite(
     let km = plan.keymap(size);
     let opener = e.thread_reader()?;
     let stop = Arc::new(AtomicBool::new(false));
-    let ready = Arc::new(AtomicBool::new(false));
     let commits = Arc::new(AtomicU64::new(0));
     let want = plan.value_size;
     let reader = {
-        let (stop, ready, commits, km) = (stop.clone(), ready.clone(), commits.clone(), km.clone());
+        let (stop, commits, km) = (stop.clone(), commits.clone(), km.clone());
         std::thread::Builder::new()
             .name("beside-reader".into())
             .spawn(move || -> Result<(Hist, u64, f64), String> {
-                // Ready is said whatever the open did, so the writer never
-                // waits on a reader that failed.
-                let r = opener();
-                ready.store(true, Ordering::Release);
-                let mut r = r?;
+                let mut r = opener()?;
                 let mut g = KeyGen::new(KeyDist::Uniform, size, BESIDE_READ_SEED);
                 let mut kb = [0u8; KEY_SIZE];
                 let mut h = Hist::new();
                 let (mut seen, mut n) = (0u64, 0u64);
                 let t = Instant::now();
-                while !stop.load(Ordering::Acquire) {
+                // A read before the first look at the stop, so a rewrite
+                // shorter than the reader's open still has one.
+                loop {
                     km.key_into(g.next(), &mut kb);
                     let t0 = Instant::now();
                     let c = commits.load(Ordering::Acquire);
@@ -3147,14 +3153,14 @@ fn beside_rewrite(
                         ));
                     }
                     n += 1;
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
                 }
                 Ok((h, n, t.elapsed().as_secs_f64()))
             })
             .map_err(|e| e.to_string())?
     };
-    while !ready.load(Ordering::Acquire) {
-        std::thread::yield_now();
-    }
     let updates = plan.divided(size);
     let mut g = KeyGen::new(KeyDist::Uniform, size, BESIDE_WRITE_SEED);
     let mut vrng = Rng::new(BESIDE_VALUE_SEED);
@@ -3184,11 +3190,6 @@ fn beside_rewrite(
         .map_err(|_| format!("{arm} at {size}: the reader beside the rewrite panicked"))?;
     wrote?;
     let (h, reads, read_secs) = read.map_err(|e| format!("{arm} at {size}: {e}"))?;
-    if reads == 0 {
-        return Err(format!(
-            "{arm} at {size}: the reader beside the rewrite read nothing in {secs:.3} s of writes"
-        ));
-    }
     let us = |h: &Hist, p: f64| h.percentile(p) as f64 / 1e3;
     Ok(Beside {
         reads,
@@ -8982,6 +8983,13 @@ mod tests {
         // The held-out workload is in no row of the series and no pairing,
         // and no list of passes names it: a release's row alone runs it.
         assert!(!Passes::all().heldout && !Passes::paired().heldout && !all.heldout);
+        assert_eq!(
+            Passes::release(),
+            Passes {
+                heldout: true,
+                ..Passes::all()
+            }
+        );
         let why = Passes::parse("read,heldout").unwrap_err();
         assert!(why.contains("read only at a release"), "{why}");
         assert!(Passes::all().multi && Passes::paired().multi);
