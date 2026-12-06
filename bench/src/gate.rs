@@ -55,6 +55,10 @@ pub fn higher_is_better(quantity: &str) -> Option<bool> {
         // first read through it.
         // And a buffered arm's batches that went with its process.
         "open_ms" | "first_read_us" | "unrecovered_batches" => false,
+        // The recovered store's cold opens (`run::cold_open`): their time
+        // and their device reads, with the check and without.
+        "cold_open_ms" | "cold_open_read_bytes" => false,
+        "cold_open_noverify_ms" | "cold_open_noverify_read_bytes" => false,
         // The audit's (`is_audit`): named, and judged by nobody.
         "group_bytes" | "process_bytes" => false,
         "room_above_bytes" => true,

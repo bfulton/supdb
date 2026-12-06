@@ -23,7 +23,7 @@ The workloads below, plus four floors. Each yields one or more quantities.
 | `ycsbs` | core A–F again, on the store `scan-mixed` leaves, with YCSB's own key distributions: its scrambled Zipfian for A, B, C, E and F, and the latest distribution for D | ops/s per mix |
 | `threads` | `threads-A`, `threads-A-uniform`, `threads-RMW` and `threads-RMW-uniform`, on a store of their own, loaded in key order: point reads and updates from several threads at once, half reads and half updates (`A`) or every operation a read-modify-write (`RMW`), under YCSB's scrambled Zipfian or uniform keys. A read-modify-write is atomic where the engine has one: FASTER's `Rmw`, and supdb's, a handle's `Reader::rmw` or, with one writer, a read through the thread's handle and a put through the writer, each thread's puts made a hundred at a time in one hold of the writer and a put whose key another thread wrote since the read made over the writer's own read in that hold, the handle reading the writer's staged puts; elsewhere it is a get and a put, which another thread's update between them is lost to; on one thread and then on each of the class's reader-thread counts, a store's worth of operations a thread, each thread's updates committed a hundred at a time. In a row in core for the arms of the guarantee FASTER's is, whose comparator's own benchmark they are; `--passes mixes-threaded` runs them for every arm, a row of which is written under `runs/passes/` | ops/s per thread count |
 | `scan-lag` | on the store the shuffled load leaves, the keys updated in slices to 0, 1, 10 and 100% of the store, each slice a burst of batches followed by the `scan` workload's scans with nothing merged between | entries/s of each point's scans; updates/s of each point's burst |
-| `recover` | a fresh store given the `load` workload's batches by a process of its own, each committed under the arm's guarantee with no sync behind the last, and one batch more staged and never committed; the process killed there, and the store it left opened in the run's process | open ms, first read µs; for a buffered arm, acknowledged batches not recovered |
+| `recover` | a fresh store given the `load` workload's batches by a process of its own, each committed under the arm's guarantee with no sync behind the last, and one batch more staged and never committed; the process killed there, and the store it left opened in the run's process; then, outside that clock, the recovered store closed, its files synced and dropped from the page cache, and opened again cold under the arm's own options and, for a supdb arm, with the open's check of its key sections off, the two in an order that alternates | open ms, first read µs; for a buffered arm, acknowledged batches not recovered; cold open ms and the bytes it read from the device, with the check and without |
 | `recover-shuffled` | the same after the `load-shuffled` workload's batches | the same |
 | `wal-floor` | framed 1,000-record batches appended to one file, one `fdatasync` each, no engine | ops/s |
 | `scan-floor` | one `mmap` sequential walk of a file the top rung's size (capped at 4 GiB), no engine | bytes/s |
@@ -542,6 +542,21 @@ writes behind them, and the shuffled load a log to replay with seals and
 merges cut off in flight.
 LMDB's file is consistent at every commit and its open recovers nothing;
 RocksDB replays its log into a memtable.
+
+The recovered store is then opened twice more, cold, outside the timed
+recovery: closed, every file under it synced and dropped from the page
+cache, the drop held to `mincore`'s count of what stayed and asked again
+where it fell short, and opened under the arm's own options with the
+process's device reads counted around the open (`cold_open`). A supdb arm
+opens it a second time so with the check of its key sections at the open
+off (`Options::verify_at_open`), which is the pair that says what the
+check costs an open; the two alternate which goes first from one
+recovery to the next. What these time and count is an open of the store
+as the recovery's close left it on the device, its log included: the
+bytes an open reads before it can answer anything, which a store sized
+for its device pays at every restart.
+Each cold open reads back the key the recovery's first read read, and an
+answer that differs fails the pass.
 
 Outside the clock the opened store is held to what was acknowledged, a
 batch at a time by its first and last key. Under either guarantee the

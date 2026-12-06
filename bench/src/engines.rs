@@ -4779,6 +4779,9 @@ impl Supdb {
             },
         );
         let db = if REOPEN.with(|r| r.get()) {
+            if let Some(v) = REOPEN_VERIFY.with(|r| r.get()) {
+                opts.verify_at_open = v;
+            }
             supdb::Db::open(path, opts)
         } else {
             supdb::Db::create(path, opts)
@@ -8695,6 +8698,9 @@ thread_local! {
     /// set and creates one where it is not. A flag and not an argument
     /// because every arm's constructor is a `fn(&Path)` that ends there.
     static REOPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set by `reopen_with` beside `REOPEN`: the open's check of the key
+    /// sections, where the reopen names one.
+    static REOPEN_VERIFY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Open the store an arm left at `dir`, under the arm's own options: what
@@ -8704,13 +8710,28 @@ thread_local! {
 /// with no store at `dir` is an error for supdb and a fresh store for the
 /// comparators, so a caller checks what it reads back.
 pub fn reopen(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
+    reopen_with(arm, dir, map_gb, None)
+}
+
+/// `reopen` with a supdb arm's check of its key sections at the open
+/// (`Options::verify_at_open`) set to `verify` where it is given, the
+/// arm's other options as they are: the cold opens' pair (`run::cold_open`).
+/// A comparator has no such check, and is handed none.
+pub fn reopen_with(
+    arm: &str,
+    dir: &Path,
+    map_gb: usize,
+    verify: Option<bool>,
+) -> Res<Box<dyn Engine>> {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
             REOPEN.with(|r| r.set(false));
+            REOPEN_VERIFY.with(|r| r.set(None));
         }
     }
     REOPEN.with(|r| r.set(true));
+    REOPEN_VERIFY.with(|r| r.set(verify));
     let _reset = Reset;
     open(arm, dir, map_gb)
 }
