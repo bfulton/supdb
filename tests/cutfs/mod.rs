@@ -274,9 +274,7 @@ fn find(p: &Path) -> Option<usize> {
 fn step(sid: usize, what: &str, p: &Path) -> Option<i32> {
     let (cut, fault) = {
         let mut st = state();
-        let Some(s) = st.sessions.get_mut(sid).and_then(|s| s.as_mut()) else {
-            return None;
-        };
+        let s = st.sessions.get_mut(sid).and_then(|s| s.as_mut())?;
         s.steps += 1;
         if s.trail.len() >= TRAIL {
             s.trail.drain(..TRAIL / 2);
