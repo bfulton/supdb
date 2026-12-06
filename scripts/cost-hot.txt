@@ -93,7 +93,11 @@ supdb::db::zlz4::
 # runs' commits at twice their usual time, and read
 # parse_kb there at 18,276 to 27,414 over the run (0.091 an op) where
 # twelve listings on a quieter box read 18,276 to 19,799, and join_seal in
-# load_buffered at 585 to 4,984 (0.044 an op).
+# load_buffered at 585 to 4,984 (0.044 an op). The seal's join polled
+# then, a look a tenth of a millisecond while the seal ran; woken by the
+# seal now (`Wakers`), its wait is `Maint::seal_phase_wait`, and three
+# counts of d645d81 against itself moved neither function in the loads or
+# the merge past the mode's slack, so neither has a line here.
 ~supdb::db::zfile::read_budget 2.5
 ~supdb::db::zselect::parse_mount 3
 ~supdb::db::zselect::parse_kb 0.28
@@ -101,7 +105,6 @@ supdb::db::zlz4::
 ~supdb::db::Maint::collect 0.035
 ~supdb::db::Maint::sweep_spares 0.03
 ~supdb::db::Maint::z_step 0.025
-~supdb::db::Maint::join_seal 0.14
 # In the loads, a partition's records' residency, which the controller's
 # tick asks of the segment's mapping once a run (`Seg::records_resident`):
 # 3,718 instructions or none, 0.037 an op, since where the tick's steps fall
@@ -151,7 +154,11 @@ supdb::db::zlz4::
 # one-path listings, 0.016 an op; the loads read it at 568 in every one.
 ~merge: supdb::db::blocks::free 0.05
 ~merge: merge_walk::main 1.1
-~merge: supdb::db::Db::land_seal 2.6
+# Woken by the landing since (`Wakers`), the wait looks once an event
+# and once its floor: two or three looks a run, each the census below
+# inlined, 84,619 between the most and the least in three counts of
+# d645d81 against itself (0.42 an op).
+~merge: supdb::db::Db::land_seal 1.3
 # And the census of the frozen tables' bytes that wait makes where the list
 # is full (`MemTable::census`, from `land_seal`, 84,648 instructions a
 # call): three calls in 34 listings of 38, and two, one or none in the four
@@ -167,7 +174,13 @@ supdb::db::zlz4::
 # it follows the box: 34 listings of b3a043dc counted against itself read
 # join_seal at 6,163 to 7,337 on a quiet box and up to 24,020 beside other
 # work, its clock at 3,440 to 3,696 and up to 6,912.
-~land: supdb::db::Maint::join_seal 0.54
+# Woken by the seal since (`Wakers`), the wait is
+# `Maint::seal_phase_wait` and its park out of line, each turned a few
+# times a run: three counts of d645d81 against itself moved them by 204,
+# 136 and 68 instructions over the run, and 207, 140 and 70, and join_seal
+# by none past the toggle's slack.
+~land: supdb::db::Maint::seal_phase_wait 0.007
+~land: std::thread::functions::park_timeout 0.007
 ~land: std::sys::pal::unix::time::Timespec::now 0.11
 ~commit_durable,commit_buffered: supdb::db::AlignedWriter::landed 0.002
 # A library function a `~` line names, under a toggle, is held to its bound

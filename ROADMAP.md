@@ -645,6 +645,18 @@ a tenth behind its comparator or behind a shape the engine already reaches.
 
 ## Low priority
 
+- [ ] **The waits on the clock that no wake ends yet.** The seal's, the
+  frozen list's, a merge's and a finish build's waits are woken by whoever
+  changes their condition (`Wakers`); two waits of the same shape still
+  turn on a clock alone. The second-form settle's loop
+  (`MaintAsk::ZSettle`) sleeps `MAINT_POLL` between its looks, woken by a
+  seal's or a merge's end only where the segment work has its own thread;
+  and a build at a merge's finish that panics leaves its count up, so the
+  waits on it never end. Done when the settle's loop is woken by the
+  builds, seals and merges it waits for on either home, a build's count is
+  taken back at its unwind as a seal's end is said (`SealEnd`), and a test
+  holds each.
+
 - [ ] **The ARM Linux runners' class names no CPU.** The suite reads the
   CPU model from `model name` in `/proc/cpuinfo`, which Linux on ARM does
   not print, so every ARM Linux row reads `unknown` and two machines share
