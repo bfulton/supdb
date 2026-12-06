@@ -356,14 +356,14 @@ fn a_sealed_manifest_of_a_newer_layout_is_refused_and_not_taken_for_torn() {
         .filter(|name| {
             std::fs::read(dir.join(name))
                 .unwrap()
-                .starts_with(b"SUPDBMAE\x01")
+                .starts_with(b"SUPDBMAE\x02")
         })
         .collect();
     assert_eq!(slots.len(), 2, "premise: two sealed slots, {slots:?}");
     let found = snapshot(&dir);
     for slot in &slots {
         let mut bytes = std::fs::read(dir.join(slot)).unwrap();
-        bytes[8] = 2;
+        bytes[8] = 3;
         std::fs::write(dir.join(slot), &bytes).unwrap();
         let newer = snapshot(&dir);
         let e = Db::open(&dir, under(1))
@@ -372,7 +372,7 @@ fn a_sealed_manifest_of_a_newer_layout_is_refused_and_not_taken_for_torn() {
         assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{slot}: {e}");
         assert!(
             e.to_string().contains(
-                "sealed manifest version 2 is a newer release's; this release reads up to 1"
+                "sealed manifest version 3 is a newer release's; this release reads up to 2"
             ),
             "{slot}: in words: {e}"
         );
@@ -1645,7 +1645,7 @@ fn a_recycled_log_under_a_cipher_holds_what_was_committed_and_no_more() {
     // The premise: what stands under the next log's name is a sealed log's
     // header of a kind, a key wrapped for another file.
     assert!(
-        kept.starts_with(b"SUPDBWE") && matches!(kept.get(7), Some(0x14..=0x16)),
+        kept.starts_with(b"SUPDBWF") && matches!(kept.get(7), Some(0x14..=0x16)),
         "{:?}",
         &kept[..8.min(kept.len())]
     );
@@ -3381,9 +3381,9 @@ fn a_changed_byte_in_a_logs_header_is_refused() {
     let id: u64 = log[4..].parse().unwrap();
     // The premise: a sealed log of the chained kind, written for this
     // file, holding records behind its header.
-    const HEAD: usize = 76;
+    const HEAD: usize = 108;
     assert!(
-        bytes.starts_with(b"SUPDBWE")
+        bytes.starts_with(b"SUPDBWF")
             && bytes[7] == 0x14
             && bytes[8..16] == id.to_le_bytes()
             && bytes.len() > HEAD,
@@ -3455,10 +3455,10 @@ fn a_marker_of_another_layout_is_refused_by_the_open() {
     let good = std::fs::read(&marker).unwrap();
     assert_eq!(
         u32::from_le_bytes(good[8..12].try_into().unwrap()),
-        2,
+        3,
         "the premise"
     );
-    let mut cases: Vec<(Vec<u8>, String)> = [1u32, 3]
+    let mut cases: Vec<(Vec<u8>, String)> = [1u32, 4]
         .into_iter()
         .map(|version| {
             let mut bad = good.clone();
@@ -3521,7 +3521,7 @@ fn a_loose_log_chained_in_place_opens_either_side_of_the_write() {
     let loose: Vec<(String, Vec<u8>)> = listed
         .into_iter()
         .filter(|(n, b)| {
-            n.starts_with("wal-") && b.starts_with(b"SUPDBWE") && b.get(7) == Some(&0x15)
+            n.starts_with("wal-") && b.starts_with(b"SUPDBWF") && b.get(7) == Some(&0x15)
         })
         .collect();
     assert!(!loose.is_empty(), "the premise, a loose sealed log");
@@ -3552,19 +3552,20 @@ fn a_loose_log_chained_in_place_opens_either_side_of_the_write() {
     );
     for (name, before, after) in kept {
         assert_eq!(after[8..16], before[8..16], "{name}: the id");
+        assert_eq!(after[16..32], before[16..32], "{name}: the link");
         assert_ne!(
-            after[16..76],
-            before[16..76],
+            after[32..108],
+            before[32..108],
             "{name}: the key wrapped again"
         );
         // The device before the header's write reaches it, and after.
         for (head, what) in [
-            (&before[..76], "the loose header"),
-            (&after[..76], "the chained"),
+            (&before[..108], "the loose header"),
+            (&after[..108], "the chained"),
         ] {
             restore(&dir, &synced);
             let mut file = after.clone();
-            file[..76].copy_from_slice(head);
+            file[..108].copy_from_slice(head);
             std::fs::write(dir.join(name), &file).unwrap();
             let db = Db::open(&dir, opts()).unwrap_or_else(|e| panic!("{name}, {what}: {e}"));
             assert_eq!(digest_of(&db), want, "{name}, {what}");
@@ -3572,7 +3573,7 @@ fn a_loose_log_chained_in_place_opens_either_side_of_the_write() {
         // The kind byte alone changed, as a byte written in place would.
         restore(&dir, &synced);
         let mut file = after.clone();
-        file[..76].copy_from_slice(&before[..76]);
+        file[..108].copy_from_slice(&before[..108]);
         file[7] = 4;
         std::fs::write(dir.join(name), &file).unwrap();
         let e = Db::open(&dir, opts())
@@ -3750,7 +3751,9 @@ fn a_write_past_one_sealed_record_is_sealed_as_several() {
     assert!(file.len() > 20_000, "premise: the batch in the log");
     // The records, by their lengths behind the sealed header, in the log's
     // stream: the batch past what one holds is in twenty or more.
-    let (mut at, mut records) = (8 + 8 + 12 + 32 + 16, 0);
+    // The sealed header: the name and kind, the id, the link, and the
+    // wrap (salt, nonce, key, tag).
+    let (mut at, mut records) = (8 + 8 + 16 + 16 + 12 + 32 + 16, 0);
     while at + 4 <= file.len() {
         let len = u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
         if len == 0 || at + 4 + 12 + len + 16 > file.len() {
@@ -3900,7 +3903,7 @@ fn a_changed_record_of_a_covered_write_sealed_as_several_is_read_past() {
         let file = std::fs::read(dir.join(&log)).unwrap();
         let (mut stream, _) = log_stream(&file);
         let mut starts = Vec::new();
-        let mut at = 8 + 8 + 12 + 32 + 16;
+        let mut at = 8 + 8 + 16 + 16 + 12 + 32 + 16;
         while at + 4 <= stream.len() {
             let len = u32::from_le_bytes(stream[at..at + 4].try_into().unwrap()) as usize;
             if len == 0 || at + 4 + 12 + len + 16 > stream.len() {

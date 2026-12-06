@@ -201,7 +201,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use crate::bytes::MmapBytes;
-use crate::crypt::{self, random, Aead, EncryptOptions, NONCE, TAG};
+use crate::crypt::{self, random, Aead, EncryptOptions, KeyWrap, NONCE, TAG};
 use std::collections::HashMap;
 use std::fs::{File as OsFile, OpenOptions};
 use std::io::{Error, ErrorKind, Read, Result, Write};
@@ -218,26 +218,87 @@ use crate::bytes::Paging;
 /// The length of a key the store draws for itself or for a file.
 pub const KEY: usize = 32;
 
-/// A key wrapped under another: a nonce, the key's ciphertext, its tag.
-pub(crate) const WRAPPED: usize = NONCE + KEY + TAG;
+/// The salt a wrap under the store's key draws for itself, from which the
+/// key it is sealed under is derived (`Vault::sealer`).
+const SALT: usize = 16;
+
+/// A key wrapped under the store's: `salt | nonce | ciphertext | tag`,
+/// sealed under a key derived from the store's and the salt, which the
+/// wrap draws for itself, as it draws its nonce. No count is kept under
+/// any key the store's wraps are sealed under, so nothing a copy of the
+/// process repeats is a nonce under one of them.
+pub(crate) const WRAPPED: usize = SALT + NONCE + KEY + TAG;
+/// A tag's length, as the log's header lays out a link (`Link`).
+pub(crate) const TAG_LEN: usize = TAG;
+
+/// A wrap as v0.1.0 wrote them, `nonce | ciphertext | tag` under the
+/// store's key itself: read where one stands, and written only where a log
+/// file of that release's form is given its header again.
+pub(crate) const WRAPPED_V2: usize = NONCE + KEY + TAG;
+
+/// A key wrapped under the store's, in either form, and which.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Wrapped {
+    b: [u8; WRAPPED],
+    len: u8,
+}
+
+impl Wrapped {
+    /// The wrap's bytes.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.b[..usize::from(self.len)]
+    }
+
+    /// `b` as a wrap, where it is one's length in either form.
+    pub(crate) fn read(b: &[u8]) -> Option<Wrapped> {
+        if b.len() != WRAPPED && b.len() != WRAPPED_V2 {
+            return None;
+        }
+        let mut w = Wrapped {
+            b: [0; WRAPPED],
+            len: b.len() as u8,
+        };
+        w.b[..b.len()].copy_from_slice(b);
+        Some(w)
+    }
+
+    /// Whether this is a wrap of v0.1.0's form.
+    pub(crate) fn is_v2(&self) -> bool {
+        usize::from(self.len) == WRAPPED_V2
+    }
+}
+
+impl std::fmt::Debug for Wrapped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Wrapped({} bytes)", self.len)
+    }
+}
 
 /// A file's token: what its envelope is named by in the directory.
 pub(crate) type Token = [u8; 16];
 
+/// A slot opened: its manifest, the files behind it, and the oldest log file
+/// it needs with that file's link, where the slot says (`seal_manifest`).
+pub(crate) type SlotOpened = (Vec<u8>, Vec<FileKey>, Option<(u64, Link)>);
+
 /// What a manifest holds of each segment it names: the token its envelope
 /// is under, and its key wrapped under the store's.
-pub(crate) type FileKey = (Token, [u8; WRAPPED]);
+pub(crate) type FileKey = (Token, Wrapped);
 
 type DynAead = dyn Aead + Send + Sync;
 /// A cipher made from a key the store drew, placed where its key schedule
 /// is left out of a core file and swap (`pager::secret`).
 type Maker = dyn Fn(&[u8; KEY]) -> Result<SecretAead> + Send + Sync;
+/// The caller's wrap of the store's key (`crypt::KeyWrap`).
+type DynWrap = dyn KeyWrap + Send + Sync;
 
 /// The cipher a live store is kept under.
 ///
-/// Two things, both the caller's. `master` is the cipher under the
-/// caller's own key, and the store uses it for one thing: wrapping the key
-/// it draws for itself, once at its creation and once at each open. `data`
+/// Two things, both the caller's. `master` wraps the key the store draws
+/// for itself under the caller's own (`crypt::KeyWrap`: a key service, or
+/// any `Aead` under the caller's key), and the store uses it for that one
+/// thing: a wrap where the store is made or its marker written again, an
+/// unwrap where it is opened. `data`
 /// makes a cipher of the same kind from a 32-byte key, and everything the
 /// store writes is under ciphers it makes: the store's key, and a key
 /// drawn for each file. So the caller's key encrypts 32 bytes a store and
@@ -253,7 +314,7 @@ type Maker = dyn Fn(&[u8; KEY]) -> Result<SecretAead> + Send + Sync;
 pub struct StoreCipher {
     /// The caller's cipher where it was placed, or why it could not be:
     /// answered where the store is made or opened (`StoreCipher::master`).
-    master: Arc<std::result::Result<SecretAead, String>>,
+    master: Arc<std::result::Result<Secret<DynWrap>, String>>,
     data: Arc<Maker>,
     key_id: u64,
     cache: Option<u64>,
@@ -268,11 +329,12 @@ pub struct StoreCipher {
 type RoomFn = dyn Fn(u64) -> Option<u64> + Send + Sync;
 
 impl StoreCipher {
-    /// A store's cipher from the cipher under the caller's key and the
-    /// constructor of one from a key the store draws.
+    /// A store's cipher from what wraps its key under the caller's -- a
+    /// key service, or a cipher under the caller's key -- and the
+    /// constructor of a cipher from a key the store draws.
     pub fn new<M, A, D>(master: M, data: D) -> StoreCipher
     where
-        M: Aead + Send + Sync + 'static,
+        M: KeyWrap + Send + Sync + 'static,
         A: Aead + Send + Sync + 'static,
         D: Fn(&[u8; KEY]) -> A + Send + Sync + 'static,
     {
@@ -280,7 +342,9 @@ impl StoreCipher {
         // core file and swap, as every cipher the store makes is. Where
         // that memory cannot be had the failure is kept, and answered
         // where the store is made or opened (`master`).
-        let master = pager::secret_aead(move || master).map_err(|e| e.to_string());
+        let master = Secret::place(move || master)
+            .map(|m| m.map_ptr(|p| p as *mut DynWrap))
+            .map_err(|e| e.to_string());
         StoreCipher {
             master: Arc::new(master),
             data: Arc::new(move |k| pager::secret_aead(|| data(k))),
@@ -387,7 +451,7 @@ impl StoreCipher {
 
 impl StoreCipher {
     /// The caller's cipher, or the failure to place it.
-    fn master(&self) -> Result<&DynAead> {
+    fn master(&self) -> Result<&DynWrap> {
         match &*self.master {
             Ok(m) => Ok(&**m),
             Err(e) => Err(Error::other(format!(
@@ -561,40 +625,62 @@ fn unseal_key(aead: &DynAead, aad: &[u8], sealed: &[u8]) -> Option<Key> {
 /// a regular file, so nothing can be made under it.
 pub(crate) const MARKER: &str = "supdb.cipher";
 const MARKER_MAGIC: &[u8; 8] = b"supdbCS\0";
-/// The layout of the store's sealed files, which the marker names: 2 binds
-/// each envelope to its kind and token (`Disk::context`, `crypt` version
-/// 2) and each log file's key to its kind (`log_aad`). A store of version 1
-/// is refused by this build, and a build of version 1 refuses this one, by
-/// the version: read by the other's rules, its logs would read as empty
-/// and its files as damage.
-const MARKER_VERSION: u32 = 2;
-/// `magic 8 | version u32 | zero u32 | key_id u64 | store id 16`, and then
-/// the store's key wrapped under the caller's cipher with those bytes as
-/// its associated data.
-const MARKER_HEAD: usize = 40;
-const MARKER_LEN: usize = MARKER_HEAD + WRAPPED;
+/// The layout of the store's sealed files, which the marker names. 3: each
+/// wrap under the store's key sealed under a key of its own, derived from
+/// a salt it draws (`Wrapped`), the manifest's slot so too, each log file
+/// bound to the one before it, and the caller's wrap of the store's key of
+/// any length (`crypt::KeyWrap`). A store of version 2, v0.1.0's, is read
+/// and its marker written anew as 3 at its first open (`finish_open`); a
+/// build of version 2 refuses 3 by the version. Version 1 is refused.
+const MARKER_VERSION: u32 = 3;
+/// v0.1.0's: `magic 8 | version u32 | zero u32 | key_id u64 | store id 16`,
+/// and then the store's key wrapped under the caller's cipher, sixty bytes,
+/// with those forty as its associated data.
+const MARKER_V2: u32 = 2;
+const MARKER_HEAD_V2: usize = 40;
+const MARKER_LEN_V2: usize = MARKER_HEAD_V2 + WRAPPED_V2;
+/// `magic 8 | version u32 | zero u32 | key_id u64 | store id 16 | bound
+/// u64`, which the caller's wrap is bound to, then `u32 len` and the wrap.
+/// `bound` is the first log file of this layout: a log file of v0.1.0's
+/// form at or past it is not the store's (`Vault::log_bound`).
+const MARKER_HEAD: usize = 48;
+/// The longest wrap of the store's key the marker holds: a key service's
+/// envelope is some hundreds of bytes.
+const MARKER_WRAP_MAX: usize = 4096;
 
-fn marker_head(key_id: u64, store_id: &[u8; 16]) -> [u8; MARKER_HEAD] {
+/// What a marker says.
+struct Marker {
+    version: u32,
+    key_id: u64,
+    store_id: [u8; 16],
+    bound: u64,
+    /// What the caller's wrap is bound to, and the wrap.
+    head: Vec<u8>,
+    wrap: Vec<u8>,
+}
+
+fn marker_head(key_id: u64, store_id: &[u8; 16], bound: u64) -> [u8; MARKER_HEAD] {
     let mut h = [0u8; MARKER_HEAD];
     h[..8].copy_from_slice(MARKER_MAGIC);
     h[8..12].copy_from_slice(&MARKER_VERSION.to_le_bytes());
     h[16..24].copy_from_slice(&key_id.to_le_bytes());
     h[24..40].copy_from_slice(store_id);
+    h[40..48].copy_from_slice(&bound.to_le_bytes());
     h
 }
 
-/// A marker's key id, after its form: the magic, the version, the zero
-/// word and the length.
-fn marker_key_id(bytes: &[u8]) -> Result<u64> {
-    if bytes.len() != MARKER_LEN || &bytes[..8] != MARKER_MAGIC {
+/// A marker read after its form: the magic, the version, the zero word and
+/// the length.
+fn marker_read(bytes: &[u8]) -> Result<Marker> {
+    if bytes.len() < MARKER_HEAD_V2 || &bytes[..8] != MARKER_MAGIC {
         return Err(refused("not the marker of a store under a cipher"));
     }
     let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-    if version != MARKER_VERSION {
+    if version != MARKER_VERSION && version != MARKER_V2 {
         return Err(refused(&format!(
             "the marker of a store under a cipher is of version {version}, and this build \
-             reads version {MARKER_VERSION} alone: the layout of a store under a cipher is \
-             experimental, and moves without a reader of the old"
+             reads versions {MARKER_V2} and {MARKER_VERSION}: the layout of a store under a \
+             cipher moves, and a build reads the layouts it names"
         )));
     }
     if bytes[12..16] != [0u8; 4] {
@@ -603,7 +689,41 @@ fn marker_key_id(bytes: &[u8]) -> Result<u64> {
              reserved word: changed, or of a layout to come",
         ));
     }
-    Ok(u64::from_le_bytes(bytes[16..24].try_into().unwrap()))
+    let key_id = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+    let store_id: [u8; 16] = bytes[24..40].try_into().unwrap();
+    if version == MARKER_V2 {
+        if bytes.len() != MARKER_LEN_V2 {
+            return Err(refused("not the marker of a store under a cipher"));
+        }
+        return Ok(Marker {
+            version,
+            key_id,
+            store_id,
+            bound: u64::MAX,
+            head: bytes[..MARKER_HEAD_V2].to_vec(),
+            wrap: bytes[MARKER_HEAD_V2..].to_vec(),
+        });
+    }
+    let len = bytes
+        .get(MARKER_HEAD..MARKER_HEAD + 4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+        .ok_or_else(|| refused("not the marker of a store under a cipher"))?;
+    if len == 0 || len > MARKER_WRAP_MAX || bytes.len() != MARKER_HEAD + 4 + len {
+        return Err(refused("not the marker of a store under a cipher"));
+    }
+    Ok(Marker {
+        version,
+        key_id,
+        store_id,
+        bound: u64::from_le_bytes(bytes[40..48].try_into().unwrap()),
+        head: bytes[..MARKER_HEAD].to_vec(),
+        wrap: bytes[MARKER_HEAD + 4..].to_vec(),
+    })
+}
+
+/// A marker's key id, after its form.
+fn marker_key_id(bytes: &[u8]) -> Result<u64> {
+    marker_read(bytes).map(|m| m.key_id)
 }
 
 /// The caller's name for the key of the store in `dir`, read without the
@@ -616,6 +736,89 @@ pub fn key_id(dir: &Path) -> Result<Option<u64>> {
     }
 }
 
+/// The id of the store in `dir`, read without the key: what a caller holds
+/// beside a mark of the store (`CipherMark`); `None` for a directory that
+/// holds no store under a cipher. Drawn at random where the store is made
+/// and never changed, a copy of the store's directory included.
+pub fn store_id(dir: &Path) -> Result<Option<[u8; 16]>> {
+    match std::fs::read(dir.join(MARKER)) {
+        Ok(bytes) => marker_read(&bytes).map(|m| Some(m.store_id)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The store's key, unwrapped from `m` by the caller's cipher `under`: a
+/// refusal where the cipher does not open it, and the cipher's own failure
+/// where it could not answer, in words that name the step.
+fn marker_unwrap(m: &Marker, under: &DynWrap) -> Result<Key> {
+    let mut key = Key::zeroed()?;
+    let opened = under
+        .unwrap(&m.wrap, &m.head, &mut key.0[..])
+        .map_err(|e| step_failed("could not unwrap the store's key", e))?;
+    pager::secret::scrub_stack();
+    if !opened {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            "the cipher given does not open the store: the key is wrong, or the marker was \
+             changed",
+        ));
+    }
+    Ok(key)
+}
+
+/// The caller's cipher's failure at `step`, kept in its kind.
+fn step_failed(step: &str, e: Error) -> Error {
+    Error::new(e.kind(), format!("the caller's cipher {step}: {e}"))
+}
+
+/// The marker of this release's layout for a store of `store_id` whose key
+/// is `key`, under `cipher`, with `bound` its first log file of this
+/// layout: its bytes, the caller's wrap taken.
+fn marker_bytes(
+    cipher: &StoreCipher,
+    store_id: &[u8; 16],
+    bound: u64,
+    key: &Key,
+    step: &str,
+) -> Result<Vec<u8>> {
+    let head = marker_head(cipher.key_id, store_id, bound);
+    let wrap = cipher
+        .master()?
+        .wrap(&key.0[..], &head)
+        .map_err(|e| step_failed(step, e))?;
+    pager::secret::scrub_stack();
+    if wrap.is_empty() || wrap.len() > MARKER_WRAP_MAX {
+        return Err(Error::other(format!(
+            "the caller's cipher {step}: it gave a wrap of {} bytes, and a marker holds one \
+             of 1 to {MARKER_WRAP_MAX}",
+            wrap.len()
+        )));
+    }
+    let mut bytes = head.to_vec();
+    bytes.extend_from_slice(&(wrap.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&wrap);
+    Ok(bytes)
+}
+
+/// The first log file a store of v0.1.0's layout opened now writes in
+/// this one's: past every log file the directory holds.
+fn first_bound(dir: &Path) -> Result<u64> {
+    let mut next = 0u64;
+    for e in std::fs::read_dir(dir)? {
+        let name = e?.file_name();
+        let Some(id) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("wal-"))
+            .and_then(|n| n.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        next = next.max(id + 1);
+    }
+    Ok(next)
+}
+
 /// The store in `dir` handed from one of the caller's keys to another.
 ///
 /// The store's own key is unwrapped under `from` and wrapped again under
@@ -623,7 +826,10 @@ pub fn key_id(dir: &Path) -> Result<Option<u64>> {
 /// and nothing else in the directory is touched: the files are under keys
 /// of their own, wrapped under the store's, which does not change. From
 /// then on the store opens under `to`, and the marker in the directory
-/// does not open under `from`.
+/// does not open under `from`. Nothing is written until both the unwrap
+/// and the wrap have answered: a cipher that fails at either is this
+/// call's error, in words that name the step, and the directory is as it
+/// was.
 ///
 /// It is not a revocation of `from`. The store's key stays what it was, and
 /// it wraps the key of every file, those written after the rewrap as well
@@ -637,33 +843,30 @@ pub fn key_id(dir: &Path) -> Result<Option<u64>> {
 /// A store open under `from`, here or elsewhere, goes on as it was -- it
 /// holds its own key already -- and opens under `to` the next time.
 pub fn rewrap(dir: &Path, from: &StoreCipher, to: &StoreCipher) -> Result<()> {
-    let bytes = std::fs::read(dir.join(MARKER))?;
-    marker_key_id(&bytes)?;
-    let key = unseal_key(from.master()?, &bytes[..MARKER_HEAD], &bytes[MARKER_HEAD..]).ok_or_else(
-        || {
-            Error::new(
-                ErrorKind::PermissionDenied,
-                "the cipher given does not open the store: the key is wrong, or the marker was \
-                 changed",
-            )
-        },
+    let m = marker_read(&std::fs::read(dir.join(MARKER))?)?;
+    let key = marker_unwrap(&m, from.master()?)?;
+    let bound = if m.version == MARKER_V2 {
+        first_bound(dir)?
+    } else {
+        m.bound
+    };
+    let bytes = marker_bytes(
+        to,
+        &m.store_id,
+        bound,
+        &key,
+        "could not wrap the store's key",
     )?;
-    let store_id: [u8; 16] = bytes[24..MARKER_HEAD].try_into().unwrap();
-    write_marker(dir, to, &store_id, &key)
+    write_marker(dir, &bytes)
 }
 
-/// The marker of a store under `cipher`, written whole and durable: under
-/// a temporary name, synced, renamed into place, and the directory synced.
-fn write_marker(dir: &Path, cipher: &StoreCipher, store_id: &[u8; 16], key: &Key) -> Result<()> {
-    let head = marker_head(cipher.key_id, store_id);
-    let mut nonce = [0u8; NONCE];
-    random(&mut nonce)?;
-    let mut bytes = head.to_vec();
-    bytes.extend_from_slice(&seal(cipher.master()?, nonce, &head, &key.0[..]));
+/// The marker `bytes` written whole and durable: under a temporary name,
+/// synced, renamed into place, and the directory synced.
+fn write_marker(dir: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = dir.join(format!("{MARKER}.tmp"));
     {
         let mut f = OsFile::create(&tmp)?;
-        f.write_all(&bytes)?;
+        f.write_all(bytes)?;
         f.sync_all()?;
     }
     std::fs::rename(&tmp, dir.join(MARKER))?;
@@ -719,7 +922,7 @@ impl Kind {
 #[derive(Clone)]
 struct Disk {
     token: Token,
-    wrapped: [u8; WRAPPED],
+    wrapped: Wrapped,
     /// The segment the token names, or which of the files beside it.
     kind: Kind,
 }
@@ -846,11 +1049,26 @@ pub(crate) struct Vault {
     real: PathBuf,
     /// The directory the engine is given: the marker's path.
     decoy: PathBuf,
-    /// The cipher under the store's own key.
-    store: SecretAead,
+    /// The store's own key, from which each wrap's key is derived
+    /// (`sealer`).
+    store_key: Key,
+    /// The cipher under the store's key itself, made where a wrap or a
+    /// slot of v0.1.0's form is first read.
+    store_v2: std::sync::OnceLock<SecretAead>,
+    /// The marker as of this release, where the store's is of v0.1.0's,
+    /// wrapped where the store was opened and written once the open has
+    /// decided (`finish_open`).
+    owed_marker: Mutex<Option<Vec<u8>>>,
+    /// The store's id, as its marker names it.
+    store_id: [u8; 16],
+    /// The first log file of this layout (`log_bound`).
+    bound: AtomicU64,
+    /// Each log file's link as the store began or resumed it, of the files
+    /// no slot has retired: what a slot says of the file it hands on to
+    /// (`seal_manifest`).
+    links: Mutex<HashMap<u64, Option<Link>>>,
     data: Arc<Maker>,
     files: Mutex<HashMap<String, Entry>>,
-    nonces: Mutex<Nonces>,
     /// One persist at a time: two would write one file twice.
     persisting: Mutex<()>,
     /// The memory files their writer has mapped for itself (`Mapped`).
@@ -1596,15 +1814,25 @@ impl Write for Ahead {
 }
 
 impl Vault {
-    fn new(real: &Path, store: SecretAead, cipher: &StoreCipher) -> Result<Vault> {
+    fn new(
+        real: &Path,
+        store_key: Key,
+        store_id: [u8; 16],
+        owed_marker: Option<Vec<u8>>,
+        cipher: &StoreCipher,
+    ) -> Result<Vault> {
         let coming = Arc::new(Coming::default());
         Ok(Vault {
             real: real.to_path_buf(),
             decoy: real.join(MARKER),
-            store,
+            store_key,
+            store_v2: std::sync::OnceLock::new(),
+            owed_marker: Mutex::new(owed_marker),
+            store_id,
+            bound: AtomicU64::new(u64::MAX),
+            links: Mutex::new(HashMap::new()),
             data: cipher.data.clone(),
             files: Mutex::new(HashMap::new()),
-            nonces: Mutex::new(Nonces::new()?),
             persisting: Mutex::new(()),
             mapped: Mutex::new(Vec::new()),
             follows: cipher.cache.is_none() && cipher.room.is_none(),
@@ -1744,12 +1972,18 @@ impl Vault {
         let key = Key::draw()?;
         let mut store_id = [0u8; 16];
         random(&mut store_id)?;
-        write_marker(real, cipher, &store_id, &key)?;
-        Vault::new(real, (cipher.data)(key.bytes())?, cipher)?.register()
+        // The caller's wrap first: a cipher that cannot answer makes no
+        // store, and the directory is left empty.
+        let bytes = marker_bytes(cipher, &store_id, 0, &key, "could not wrap the store's key")?;
+        write_marker(real, &bytes)?;
+        Vault::new(real, key, store_id, None, cipher)?.register()
     }
 
     /// The store in `real` opened under `cipher`: the marker read, and the
-    /// store's key unwrapped, which is where a wrong key is refused.
+    /// store's key unwrapped, which is where a wrong key is refused. A
+    /// marker of v0.1.0's layout is wrapped again as of this one's here,
+    /// where the caller's cipher can refuse it before anything is written,
+    /// and written once the open has decided (`finish_open`).
     pub(crate) fn open(real: &Path, cipher: &StoreCipher) -> Result<Held> {
         // A platform with no memory files opens no store, as it makes none.
         drop(memfile()?);
@@ -1764,24 +1998,50 @@ impl Vault {
             }
             Err(e) => return Err(e),
         };
-        marker_key_id(&bytes)?;
-        let key = unseal_key(
-            cipher.master()?,
-            &bytes[..MARKER_HEAD],
-            &bytes[MARKER_HEAD..],
-        )
-        .ok_or_else(|| {
-            Error::new(
-                ErrorKind::PermissionDenied,
-                "the cipher given does not open the store: the key is wrong, or the marker \
-                     was changed",
-            )
-        })?;
-        Vault::new(real, (cipher.data)(key.bytes())?, cipher)?.register()
+        let m = marker_read(&bytes)?;
+        let key = marker_unwrap(&m, cipher.master()?)?;
+        let owed = if m.version == MARKER_V2 {
+            Some(marker_bytes(
+                cipher,
+                &m.store_id,
+                first_bound(real)?,
+                &key,
+                "could not wrap the store's key to write its marker anew",
+            )?)
+        } else {
+            None
+        };
+        let v = Vault::new(real, key, m.store_id, owed, cipher)?;
+        if m.version != MARKER_V2 {
+            v.bound.store(m.bound, Ordering::Relaxed);
+        }
+        v.register()
     }
 
-    fn nonce(&self) -> Result<[u8; NONCE]> {
-        lock(&self.nonces).take()
+    /// The marker of this layout owed a store of v0.1.0's written, once the
+    /// open has decided the store is what it reads and before it writes
+    /// anything of this layout's (`Db::open`). From then on a build of
+    /// v0.1.0 refuses the store by the marker's version.
+    pub(crate) fn finish_open(&self) -> Result<()> {
+        let mut owed = lock(&self.owed_marker);
+        if let Some(bytes) = owed.as_ref() {
+            write_marker(&self.real, bytes)?;
+            let bound = u64::from_le_bytes(bytes[40..48].try_into().unwrap());
+            self.bound.store(bound, Ordering::Relaxed);
+            *owed = None;
+        }
+        Ok(())
+    }
+
+    /// The store's id, as its marker names it.
+    pub(crate) fn store_id(&self) -> [u8; 16] {
+        self.store_id
+    }
+
+    /// The first log file of this layout: one of v0.1.0's form at or past
+    /// it is not the store's. Every id where the marker is still v0.1.0's.
+    pub(crate) fn log_bound(&self) -> u64 {
+        self.bound.load(Ordering::Relaxed)
     }
 
     /// What the store has done with its cipher, and what it holds.
@@ -1793,16 +2053,82 @@ impl Vault {
         self.counts.read(files as u64, self.pager.counts())
     }
 
-    /// A key wrapped under the store's, bound to what it is the key of.
-    fn wrap(&self, of: &[u8], key: &Key) -> Result<[u8; WRAPPED]> {
-        Ok(seal(&*self.store, self.nonce()?, of, &key.0[..])
-            .as_slice()
-            .try_into()
-            .unwrap())
+    /// The cipher a wrap or a slot under the store's key drawing `salt` is
+    /// sealed under: a key derived from the store's and the salt by HKDF,
+    /// made where it stays, and the stack the derivation ran on zeroed.
+    fn sealer(&self, salt: &[u8; SALT]) -> Result<SecretAead> {
+        let mut k = Key::zeroed()?;
+        crypt::hkdf_sha256(
+            salt,
+            self.store_key.bytes(),
+            b"supdb store seal",
+            &mut k.0[..],
+        );
+        pager::secret::scrub_stack();
+        (self.data)(k.bytes())
     }
 
-    fn unwrap(&self, of: &[u8], wrapped: &[u8]) -> Option<Key> {
-        unseal_key(&*self.store, of, wrapped)
+    /// The cipher under the store's key itself, which v0.1.0 sealed its
+    /// wraps and slots under.
+    fn store_v2(&self) -> Result<&DynAead> {
+        if let Some(c) = self.store_v2.get() {
+            return Ok(&**c);
+        }
+        let c = (self.data)(self.store_key.bytes())?;
+        Ok(&**self.store_v2.get_or_init(|| c))
+    }
+
+    /// `plain` sealed under the store's key: `salt | nonce | ciphertext |
+    /// tag`, under a key of the seal's own, salt and nonce drawn for it.
+    fn seal_store(&self, aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
+        let mut salt = [0u8; SALT];
+        random(&mut salt)?;
+        let mut nonce = [0u8; NONCE];
+        random(&mut nonce)?;
+        let aead = self.sealer(&salt)?;
+        let mut out = Vec::with_capacity(SALT + NONCE + plain.len() + TAG);
+        out.extend_from_slice(&salt);
+        out.extend_from_slice(&seal(&*aead, nonce, aad, plain));
+        Ok(out)
+    }
+
+    /// What `seal_store` sealed, or nothing where its tag does not hold.
+    fn unseal_store(&self, aad: &[u8], sealed: &[u8]) -> Result<Option<crypt::Wiped>> {
+        let Some(salt) = sealed.get(..SALT) else {
+            return Ok(None);
+        };
+        let aead = self.sealer(salt.try_into().unwrap())?;
+        Ok(unseal(&*aead, aad, &sealed[SALT..]))
+    }
+
+    /// A key wrapped under the store's, bound to what it is the key of.
+    fn wrap(&self, of: &[u8], key: &Key) -> Result<Wrapped> {
+        let w = self.seal_store(of, &key.0[..])?;
+        Ok(Wrapped::read(&w).expect("a wrap is a wrap's length"))
+    }
+
+    /// A key wrapped as v0.1.0 wrapped one, under the store's key itself,
+    /// for a log file of that release's form given its header again; its
+    /// nonce drawn whole for it.
+    fn wrap_v2(&self, of: &[u8], key: &Key) -> Result<Wrapped> {
+        let mut nonce = [0u8; NONCE];
+        random(&mut nonce)?;
+        let w = seal(self.store_v2()?, nonce, of, &key.0[..]);
+        Ok(Wrapped::read(&w).expect("a wrap is a wrap's length"))
+    }
+
+    /// The key `wrapped` holds, of either form, where it is the store's
+    /// wrap of a key bound to `of`; nothing where it is not.
+    fn unwrap(&self, of: &[u8], wrapped: &[u8]) -> Result<Option<Key>> {
+        match wrapped.len() {
+            WRAPPED => {
+                let salt: &[u8; SALT] = wrapped[..SALT].try_into().unwrap();
+                let aead = self.sealer(salt)?;
+                Ok(unseal_key(&*aead, of, &wrapped[SALT..]))
+            }
+            WRAPPED_V2 => Ok(unseal_key(self.store_v2()?, of, wrapped)),
+            _ => Ok(None),
+        }
     }
 
     fn file_aad(token: &Token) -> [u8; 20] {
@@ -1843,7 +2169,7 @@ impl Vault {
     /// The envelope `disk` names, opened under its file's key.
     fn back_of(&self, disk: &Disk) -> Result<Back> {
         let key = self
-            .unwrap(&Vault::file_aad(&disk.token), &disk.wrapped)
+            .unwrap(&Vault::file_aad(&disk.token), disk.wrapped.bytes())?
             .ok_or_else(|| refused("a file's key does not unwrap under the store's"))?;
         Ok(self
             .env_back(disk, (self.data)(key.bytes())?)?
@@ -2431,7 +2757,7 @@ impl Vault {
                 );
                 if waits {
                     let key = self
-                        .unwrap(&Vault::file_aad(&disk.token), &disk.wrapped)
+                        .unwrap(&Vault::file_aad(&disk.token), disk.wrapped.bytes())?
                         .ok_or_else(|| refused("a file's key does not unwrap under the store's"))?;
                     if let Some((mem, odisk, keep)) = self.ord_envelope(ord, &disk, &key)? {
                         made = true;
@@ -2554,7 +2880,7 @@ impl Vault {
             }
         };
         let key = self
-            .unwrap(&Vault::file_aad(&sdisk.token), &sdisk.wrapped)
+            .unwrap(&Vault::file_aad(&sdisk.token), sdisk.wrapped.bytes())?
             .ok_or_else(|| refused("a file's key does not unwrap under the store's"))?;
         let zdisk = Disk {
             kind: Kind::Form,
@@ -2669,7 +2995,7 @@ impl Vault {
     /// A segment a manifest names, with the envelope it is in, and its
     /// ordered index where the directory holds one: known to the store
     /// from here, and decrypted when something first reads it.
-    fn adopt(&self, seg: &str, token: Token, wrapped: [u8; WRAPPED], ord: Option<&str>) {
+    fn adopt(&self, seg: &str, token: Token, wrapped: Wrapped, ord: Option<&str>) {
         let mut files = lock(&self.files);
         let disk = Disk {
             token,
@@ -2881,23 +3207,43 @@ impl Vault {
 
     /// A manifest's bytes sealed for its slot, with the envelope and the
     /// wrapped key of each segment it names behind them:
-    /// `SUPDBMAE\x01 | u64 seq | u32 len | nonce | ciphertext | tag`, the
-    /// plaintext being `u32 len | manifest | (token | wrapped key)*` and
-    /// the sequence, which is in the clear, bound by the tag.
+    /// `SUPDBMAE\x02 | u64 seq | u32 len | salt | nonce | ciphertext | tag`,
+    /// sealed under a key of the slot's own (`seal_store`), the plaintext
+    /// being `u32 len | manifest | u64 log | u8 known | link | (token | u8
+    /// len | wrapped key)*` and the sequence, which is in the clear, bound
+    /// by the tag. `log` is the oldest log file the slot needs
+    /// (`Manifest::needs_log`), and `link` that file's link, where the
+    /// store knows it (`known`): what an open holds the file to, so that a
+    /// file put in its place from another history of the store, whose
+    /// records open under its key, is not taken for the one the slot was
+    /// written before (`Wal::replay`).
     pub(crate) fn seal_manifest(
         &self,
         seq: u64,
         manifest: &[u8],
         files: &[FileKey],
+        needs_log: u64,
     ) -> Result<Vec<u8>> {
-        let mut body = Vec::with_capacity(4 + manifest.len() + files.len() * (16 + WRAPPED));
-        body.extend_from_slice(&(manifest.len() as u32).to_le_bytes());
-        body.extend_from_slice(manifest);
+        let link = {
+            let mut links = lock(&self.links);
+            links.retain(|&id, _| id >= needs_log);
+            links.get(&needs_log).copied().flatten()
+        };
+        let mut body = crypt::Wiped(Vec::with_capacity(
+            4 + manifest.len() + 25 + files.len() * (17 + WRAPPED),
+        ));
+        body.0
+            .extend_from_slice(&(manifest.len() as u32).to_le_bytes());
+        body.0.extend_from_slice(manifest);
+        body.0.extend_from_slice(&needs_log.to_le_bytes());
+        body.0.push(u8::from(link.is_some()));
+        body.0.extend_from_slice(&link.unwrap_or_default());
         for (token, wrapped) in files {
-            body.extend_from_slice(token);
-            body.extend_from_slice(wrapped);
+            body.0.extend_from_slice(token);
+            body.0.push(wrapped.bytes().len() as u8);
+            body.0.extend_from_slice(wrapped.bytes());
         }
-        let sealed = seal(&*self.store, self.nonce()?, &slot_aad(seq), &body);
+        let sealed = self.seal_store(&slot_aad(seq), &body.0)?;
         let mut out = Vec::with_capacity(SLOT_HEAD + sealed.len());
         out.extend_from_slice(SLOT_MAGIC);
         out.extend_from_slice(&seq.to_le_bytes());
@@ -2907,9 +3253,11 @@ impl Vault {
     }
 
     /// A slot's manifest and the files behind it, or the reason it is not
-    /// one: a slot torn, changed, or sealed under another store's key.
-    pub(crate) fn open_manifest(&self, slot: &[u8]) -> Result<(Vec<u8>, Vec<FileKey>)> {
-        if slot.len() < SLOT_HEAD || &slot[..SLOT_MAGIC.len()] != SLOT_MAGIC {
+    /// one: a slot torn, changed, or sealed under another store's key. A
+    /// slot of v0.1.0's (`SLOT_MAGIC_V1`) is read as it was written.
+    pub(crate) fn open_manifest(&self, slot: &[u8]) -> Result<SlotOpened> {
+        let v1 = slot.len() >= SLOT_HEAD && &slot[..SLOT_MAGIC.len()] == SLOT_MAGIC_V1;
+        if !v1 && (slot.len() < SLOT_HEAD || &slot[..SLOT_MAGIC.len()] != SLOT_MAGIC) {
             // A sealed slot of a later layout, its version byte past this
             // one's, is a newer release's and not a torn write: refused
             // as one, as a plain slot's is (`manifest_parse`), so the
@@ -2936,44 +3284,71 @@ impl Vault {
         let sealed = slot
             .get(SLOT_HEAD..SLOT_HEAD + len)
             .ok_or_else(|| refused("manifest is truncated"))?;
-        let body = unseal(&*self.store, &slot_aad(seq), sealed)
-            .ok_or_else(|| refused("manifest failed its check"))?;
+        let body = if v1 {
+            unseal(self.store_v2()?, &slot_aad(seq), sealed)
+        } else {
+            self.unseal_store(&slot_aad(seq), sealed)?
+        }
+        .ok_or_else(|| refused("manifest failed its check"))?;
         let body = &body.0;
         let short = || refused("manifest is truncated");
         let mlen = u32::from_le_bytes(body.get(..4).ok_or_else(short)?.try_into().unwrap());
         let manifest = body.get(4..4 + mlen as usize).ok_or_else(short)?;
-        let (rest, over) = body[4 + mlen as usize..].as_chunks::<{ 16 + WRAPPED }>();
-        if !over.is_empty() {
-            return Err(short());
+        let mut rest = &body[4 + mlen as usize..];
+        let mut log = None;
+        if !v1 {
+            let head = rest.get(..25).ok_or_else(short)?;
+            let id = u64::from_le_bytes(head[..8].try_into().unwrap());
+            log = match head[8] {
+                0 => None,
+                1 => Some((id, head[9..25].try_into().unwrap())),
+                _ => return Err(refused("manifest's log link is malformed")),
+            };
+            rest = &rest[25..];
         }
-        let files = rest
-            .iter()
-            .map(|c| (c[..16].try_into().unwrap(), c[16..].try_into().unwrap()))
-            .collect();
-        Ok((manifest.to_vec(), files))
+        let mut files = Vec::new();
+        while !rest.is_empty() {
+            let token: Token = rest.get(..16).ok_or_else(short)?.try_into().unwrap();
+            let (wlen, at) = if v1 {
+                (WRAPPED_V2, 16)
+            } else {
+                (usize::from(*rest.get(16).ok_or_else(short)?), 17)
+            };
+            let wrapped = rest
+                .get(at..at + wlen)
+                .and_then(Wrapped::read)
+                .ok_or_else(short)?;
+            files.push((token, wrapped));
+            rest = &rest[at + wlen..];
+        }
+        Ok((manifest.to_vec(), files, log))
     }
 
     // -- the log -------------------------------------------------------
 
-    /// The cipher of a log file begun now as of `kind`, and the header
-    /// bytes that hold its key: a key drawn for the file and wrapped under
-    /// the store's, bound to the file's id and its kind. The cipher keeps
-    /// the key wrapped as of `chained` too, for the header to be written
-    /// whole as of that kind (`LogCipher::chained`).
+    /// The cipher of a log file begun now as of `kind`, after the history
+    /// `link` ends, and the wrap its header holds: a key drawn for the file
+    /// and wrapped under the store's, bound to the file's id, its kind and
+    /// its link. The cipher keeps the key wrapped as of `chained` too, for
+    /// the header to be written whole as of that kind
+    /// (`LogCipher::chained`).
     pub(crate) fn log_begin(
         &self,
         id: u64,
         kind: u8,
         chained: u8,
-    ) -> Result<(LogCipher, [u8; WRAPPED])> {
+        link: Link,
+    ) -> Result<(LogCipher, Wrapped)> {
         let key = Key::draw()?;
-        let wrapped = self.wrap(&log_aad(id, kind), &key)?;
-        let as_chained = self.wrap(&log_aad(id, chained), &key)?;
+        let wrapped = self.wrap(&log_aad_bound(id, kind, &link), &key)?;
+        lock(&self.links).insert(id, Some(link));
+        let as_chained = self.wrap(&log_aad_bound(id, chained, &link), &key)?;
         Ok((
             LogCipher::new(
                 (self.data)(key.bytes())?,
                 id,
                 as_chained,
+                Some(link),
                 self.pager.clone(),
             )?,
             wrapped,
@@ -2981,24 +3356,35 @@ impl Vault {
     }
 
     /// The cipher of the log file `id` from the wrapped key in its header,
-    /// where it is this store's key for that file wrapped as of `kind`;
-    /// nothing where it is not. An error is the cipher's own (no nonce
-    /// prefix could be drawn), never the key's.
+    /// where it is this store's key for that file wrapped as of `kind` and
+    /// the header's `link` -- none for a header of v0.1.0's form -- and
+    /// nothing where it is not. An error is the cipher's own, never the
+    /// key's.
     pub(crate) fn log_resume(
         &self,
         id: u64,
         kind: u8,
         chained: u8,
+        link: Option<Link>,
         wrapped: &[u8],
     ) -> Result<Option<LogCipher>> {
-        let Some(key) = self.unwrap(&log_aad(id, kind), wrapped) else {
+        let of = |k| match &link {
+            Some(l) => log_aad_bound(id, k, l).to_vec(),
+            None => log_aad(id, k).to_vec(),
+        };
+        let Some(key) = self.unwrap(&of(kind), wrapped)? else {
             return Ok(None);
         };
-        let as_chained = self.wrap(&log_aad(id, chained), &key)?;
+        lock(&self.links).insert(id, link);
+        let as_chained = match link {
+            Some(_) => self.wrap(&of(chained), &key)?,
+            None => self.wrap_v2(&of(chained), &key)?,
+        };
         Ok(Some(LogCipher::new(
             (self.data)(key.bytes())?,
             id,
             as_chained,
+            link,
             self.pager.clone(),
         )?))
     }
@@ -3068,7 +3454,10 @@ pub struct CipherCounts {
     pub cache: PagerCounts,
 }
 
-const SLOT_MAGIC: &[u8; 9] = b"SUPDBMAE\x01";
+const SLOT_MAGIC: &[u8; 9] = b"SUPDBMAE\x02";
+/// v0.1.0's slot: sealed under the store's key itself, each file's wrap of
+/// sixty bytes and no length before it.
+const SLOT_MAGIC_V1: &[u8; 9] = b"SUPDBMAE\x01";
 const SLOT_HEAD: usize = 9 + 8 + 4;
 
 fn slot_aad(seq: u64) -> [u8; 16] {
@@ -3087,6 +3476,24 @@ fn log_aad(id: u64, kind: u8) -> [u8; 13] {
     a[12] = kind;
     a
 }
+
+/// What a log file of this layout's wrapped key is bound to: as
+/// `log_aad`, and the file's link to the one before it (`Link`).
+fn log_aad_bound(id: u64, kind: u8, link: &Link) -> [u8; 29] {
+    let mut a = [0u8; 29];
+    a[..4].copy_from_slice(b"logb");
+    a[4..12].copy_from_slice(&id.to_le_bytes());
+    a[12] = kind;
+    a[13..].copy_from_slice(link);
+    a
+}
+
+/// A log file's link to the history before it: the tag of the last record
+/// sealed into the file before it, or that file's own link where it held
+/// none; zeroes for the store's first. Written in a file's header and
+/// bound to its key's wrap, so a file put after a history it was not
+/// written after does not open there (`Wal::replay`).
+pub(crate) type Link = [u8; TAG];
 
 /// What precedes a record's ciphertext in a log: its length and its nonce.
 pub(crate) const RECORD_HEAD: usize = 4 + NONCE;
@@ -3188,6 +3595,12 @@ impl<'a> LogStream<'a> {
         v.try_into().unwrap()
     }
 
+    /// The tag of the record that ends at the stream's `end`, which it
+    /// holds.
+    pub(crate) fn tag_before(&self, end: usize) -> Link {
+        self.get::<TAG>(end - TAG)
+    }
+
     /// The stream whole: the file where it is the stream, and a copy of it
     /// from between its headers where it is paged.
     fn all(&self) -> std::borrow::Cow<'a, [u8]> {
@@ -3227,7 +3640,13 @@ pub(crate) struct LogCipher {
     nonces: Nonces,
     /// The file's key wrapped as of the chained kind, which the header is
     /// written with where a loose file is chained (`Wal::chain`).
-    chained: [u8; WRAPPED],
+    chained: Wrapped,
+    /// The file's link to the history before it, where its header is of
+    /// this layout (`Link`).
+    link: Option<Link>,
+    /// The tag of the last record sealed into the file, or where none has
+    /// been, the file's link: the next file's link (`LogCipher::next_link`).
+    last: Link,
     /// The store's cache, whose word on a read that failed its check the
     /// log is held to before it seals a record (`seal_into`).
     pager: Arc<Pager>,
@@ -3237,7 +3656,8 @@ impl LogCipher {
     fn new(
         aead: SecretAead,
         id: u64,
-        chained: [u8; WRAPPED],
+        chained: Wrapped,
+        link: Option<Link>,
         pager: Arc<Pager>,
     ) -> Result<LogCipher> {
         Ok(LogCipher {
@@ -3245,8 +3665,28 @@ impl LogCipher {
             id,
             nonces: Nonces::new()?,
             chained,
+            link,
+            last: link.unwrap_or_default(),
             pager,
         })
+    }
+
+    /// The file's link to the history before it, where its header is of
+    /// this layout.
+    pub(crate) fn link(&self) -> Option<Link> {
+        self.link
+    }
+
+    /// The link of the file begun after this one: the tag of the last
+    /// record sealed into this one, or its own link where it held none.
+    pub(crate) fn next_link(&self) -> Link {
+        self.last
+    }
+
+    /// The last record of the file, as an open's walk found it, the one
+    /// the file is appended after: its tag, the next file's link.
+    pub(crate) fn resume_after(&mut self, tag: Link) {
+        self.last = tag;
     }
 
     /// The id of the file the cipher is of.
@@ -3255,8 +3695,8 @@ impl LogCipher {
     }
 
     /// The file's key wrapped as of the chained kind.
-    pub(crate) fn chained(&self) -> &[u8; WRAPPED] {
-        &self.chained
+    pub(crate) fn chained(&self) -> &[u8] {
+        self.chained.bytes()
     }
 
     /// What a record's tag covers beside its bytes: the file, where in it
@@ -3297,6 +3737,7 @@ impl LogCipher {
             .aead
             .encrypt(&nonce, &self.aad(at, len), &mut out[RECORD_HEAD..]);
         out.extend_from_slice(&tag);
+        self.last = tag;
         Ok(())
     }
 
@@ -6410,7 +6851,7 @@ pub(crate) mod tests {
         assert!(Vault::open(&real, &cipher(2)).is_err(), "a wrong key");
         drop(Vault::open(&real, &cipher(1)).unwrap());
         let good = std::fs::read(real.join(MARKER)).unwrap();
-        assert_eq!(good.len(), MARKER_LEN);
+        assert_eq!(good.len(), MARKER_HEAD + 4 + WRAPPED_V2);
         for at in 0..good.len() {
             let mut bad = good.clone();
             bad[at] ^= 1;
@@ -6439,9 +6880,9 @@ pub(crate) mod tests {
             0,
             "the key's name is in the clear"
         );
-        // A store of the layout before this one is refused by its version,
-        // by name, and so is one of a layout to come.
-        for version in [1u32, 3] {
+        // A store of a layout before v0.1.0's is refused by its version, by
+        // name, and so is one of a layout to come.
+        for version in [1u32, 4] {
             let mut old = good.clone();
             old[8..12].copy_from_slice(&version.to_le_bytes());
             let e = marker_key_id(&old).unwrap_err().to_string();
@@ -6617,12 +7058,15 @@ pub(crate) mod tests {
         let real = dir("slot");
         let held = Vault::create(&real, &cipher(1)).unwrap();
         let v = held.vault();
-        let files = vec![([3u8; 16], [4u8; WRAPPED]), ([5u8; 16], [6u8; WRAPPED])];
+        let files = vec![
+            ([3u8; 16], Wrapped::read(&[4u8; WRAPPED]).unwrap()),
+            ([5u8; 16], Wrapped::read(&[6u8; WRAPPED_V2]).unwrap()),
+        ];
         let slot = v
-            .seal_manifest(9, b"the manifest's own bytes", &files)
+            .seal_manifest(9, b"the manifest's own bytes", &files, 3)
             .unwrap();
         assert!(!holds(&slot, b"manifest's own"));
-        let (m, f) = v.open_manifest(&slot).unwrap();
+        let (m, f, _) = v.open_manifest(&slot).unwrap();
         assert_eq!(
             (m.as_slice(), &f),
             (&b"the manifest's own bytes"[..], &files)
@@ -6638,14 +7082,20 @@ pub(crate) mod tests {
         }
         assert!(v.open_manifest(&slot[..slot.len() - 1]).is_err());
         assert!(v.open_manifest(&[]).is_err());
-        let empty = v.seal_manifest(0, b"", &[]).unwrap();
-        assert_eq!(v.open_manifest(&empty).unwrap(), (Vec::new(), Vec::new()));
+        let empty = v.seal_manifest(0, b"", &[], 0).unwrap();
+        assert_eq!(
+            v.open_manifest(&empty).unwrap(),
+            (Vec::new(), Vec::new(), None)
+        );
         // A slot sealed under the store's own key whose files are not whole
         // files: what no tag refuses, and the parser does.
         let mut body = 3u32.to_le_bytes().to_vec();
         body.extend_from_slice(b"abc");
-        body.extend_from_slice(&[9u8; 16 + WRAPPED + 5]);
-        let sealed = seal(&*v.store, v.nonce().unwrap(), &slot_aad(4), &body);
+        body.extend_from_slice(&[0u8; 25]);
+        body.extend_from_slice(&[9u8; 16]);
+        body.push(WRAPPED as u8);
+        body.extend_from_slice(&[9u8; WRAPPED - 5]);
+        let sealed = v.seal_store(&slot_aad(4), &body).unwrap();
         let mut ragged = SLOT_MAGIC.to_vec();
         ragged.extend_from_slice(&4u64.to_le_bytes());
         ragged.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
@@ -6663,7 +7113,7 @@ pub(crate) mod tests {
         assert_eq!(names(held.dir()).unwrap(), vec!["seg-1.sup"]);
         // Two seals of the same bytes are not the same bytes.
         assert_ne!(
-            v.seal_manifest(9, b"the manifest's own bytes", &files)
+            v.seal_manifest(9, b"the manifest's own bytes", &files, 3)
                 .unwrap(),
             slot
         );
@@ -6682,7 +7132,7 @@ pub(crate) mod tests {
         let real = dir("log");
         let held = Vault::create(&real, &cipher(1)).unwrap();
         let v = held.vault();
-        let (mut log, wrapped) = v.log_begin(4, 5, 4).unwrap();
+        let (mut log, wrapped) = v.log_begin(4, 5, 4, [7; TAG]).unwrap();
         let batches: [&[u8]; 3] = [b"first batch", b"the second, longer batch", b"3"];
         let mut file = vec![0u8; 68];
         let mut rec = Vec::new();
@@ -6693,9 +7143,12 @@ pub(crate) mod tests {
             ends.push(file.len() as u64);
         }
         assert!(!holds(&file, b"second"));
-        let log = v.log_resume(4, 5, 4, &wrapped).unwrap().unwrap();
+        let log = v
+            .log_resume(4, 5, 4, Some([7; TAG]), wrapped.bytes())
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            v.log_resume(4, 4, 4, log.chained())
+            v.log_resume(4, 4, 4, Some([7; TAG]), log.chained())
                 .unwrap()
                 .map(|l| l.id()),
             Some(4),
@@ -6736,12 +7189,17 @@ pub(crate) mod tests {
             .ends
             .is_empty());
         // Another file's cipher, and another file's wrapped key.
-        assert!(v.log_resume(5, 5, 4, &wrapped).unwrap().is_none());
+        assert!(v
+            .log_resume(5, 5, 4, Some([7; TAG]), wrapped.bytes())
+            .unwrap()
+            .is_none());
         assert!(
-            v.log_resume(4, 4, 4, &wrapped).unwrap().is_none(),
+            v.log_resume(4, 4, 4, Some([7; TAG]), wrapped.bytes())
+                .unwrap()
+                .is_none(),
             "another kind"
         );
-        let (other, _) = v.log_begin(4, 5, 4).unwrap();
+        let (other, _) = v.log_begin(4, 5, 4, [7; TAG]).unwrap();
         assert!(other
             .open_records(&LogStream::whole(&file), 68, &mut PlainBuf::with(&[], 0))
             .ends
@@ -6773,7 +7231,7 @@ pub(crate) mod tests {
         let real = dir("log-laid");
         let held = Vault::create(&real, &cipher(1)).unwrap();
         let v = held.vault();
-        let (mut log, wrapped) = v.log_begin(4, 5, 4).unwrap();
+        let (mut log, wrapped) = v.log_begin(4, 5, 4, [7; TAG]).unwrap();
         // Records of no byte, of a few, of a page's room exactly and of
         // several pages.
         let sizes = [11usize, 24, 0, 1, 300, PAGE - SKIP, 97, 5, 513, 40];
@@ -6789,7 +7247,10 @@ pub(crate) mod tests {
             want.extend_from_slice(&plain);
             ends.push((want.len(), stream.len() as u64));
         }
-        let log = v.log_resume(4, 5, 4, &wrapped).unwrap().unwrap();
+        let log = v
+            .log_resume(4, 5, 4, Some([7; TAG]), wrapped.bytes())
+            .unwrap()
+            .unwrap();
         // The stream laid: its head, then a header of filler ahead of every
         // page's bytes; and a file's stream copied back out.
         let lay = |stream: &[u8]| -> Vec<u8> {

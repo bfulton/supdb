@@ -598,7 +598,15 @@ pub fn log_stream(file: &[u8]) -> (Vec<u8>, Vec<usize>) {
     if !paged {
         return (file.to_vec(), (0..file.len()).collect());
     }
-    let head = if file.starts_with(b"SUPDBWE") { 76 } else { 8 };
+    // A sealed header of this layout, with its link, of v0.1.0's, or a
+    // plain one.
+    let head = if file.starts_with(b"SUPDBWF") {
+        108
+    } else if file.starts_with(b"SUPDBWE") {
+        76
+    } else {
+        8
+    };
     let mut out = file[..head.min(file.len())].to_vec();
     let mut at: Vec<usize> = (0..out.len()).collect();
     let mut f = head + PAGE_HEAD;

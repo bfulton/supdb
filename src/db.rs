@@ -5122,10 +5122,29 @@ const WAL_HEAD: &[u8; 7] = b"SUPDBWL";
 /// the plain name, then in the clear the id of the file the header was
 /// written for, and the file's key wrapped as of that id and that kind: a
 /// log of either sort is refused by name where the other is expected.
-const WAL_HEAD_SEALED: &[u8; 7] = b"SUPDBWE";
-/// Where a sealed header's id lies, and its wrapped key after it.
+const WAL_HEAD_SEALED: &[u8; 7] = b"SUPDBWF";
+/// v0.1.0's name of a log under a cipher, whose header holds no link and a
+/// wrap of that release's form: read where one stands, and written only
+/// where such a file is chained (`Wal::chain`).
+const WAL_HEAD_SEALED_V2: &[u8; 7] = b"SUPDBWE";
+/// Where a sealed header's id lies; after it, in this layout's header, the
+/// file's link to the history before it (`vault::Link`), and then the
+/// wrapped key.
 const WAL_SEALED_ID: usize = WAL_MAGIC.len();
-const WAL_SEALED_LEN: usize = WAL_SEALED_ID + 8 + vault::WRAPPED;
+const WAL_SEALED_LINK: usize = WAL_SEALED_ID + 8;
+const WAL_SEALED_LEN: usize = WAL_SEALED_LINK + vault::TAG_LEN + vault::WRAPPED;
+/// v0.1.0's sealed header: the id and then a wrap of that release's form.
+const WAL_SEALED_LEN_V2: usize = WAL_SEALED_ID + 8 + vault::WRAPPED_V2;
+
+/// The length of the sealed header of the file whose cipher is `enc`:
+/// of this layout where the file has a link, and v0.1.0's where not.
+fn wal_sealed_len(enc: &vault::LogCipher) -> usize {
+    if enc.link().is_some() {
+        WAL_SEALED_LEN
+    } else {
+        WAL_SEALED_LEN_V2
+    }
+}
 const WAL_CHAINED: u8 = 4;
 const WAL_LOOSE: u8 = 5;
 const WAL_LOOSE_RUN: u8 = 6;
@@ -5457,7 +5476,9 @@ fn wal_kind(header: &[u8]) -> Option<u8> {
 #[cold]
 fn wal_kind_unread(id: u64, header: &[u8]) -> std::io::Error {
     if header.len() >= WAL_MAGIC.len()
-        && (header.starts_with(WAL_HEAD) || header.starts_with(WAL_HEAD_SEALED))
+        && (header.starts_with(WAL_HEAD)
+            || header.starts_with(WAL_HEAD_SEALED)
+            || header.starts_with(WAL_HEAD_SEALED_V2))
     {
         return std::io::Error::new(
             std::io::ErrorKind::Unsupported,
@@ -5755,9 +5776,9 @@ impl Drop for Wal {
 }
 
 impl Wal {
-    fn create(path: &Path, id: u64, kind: u8, durable: u64) -> Result<Wal> {
+    fn create(path: &Path, id: u64, kind: u8, durable: u64, link: vault::Link) -> Result<Wal> {
         let mut file = vault::create(path)?;
-        let (enc, head) = Wal::begin(path, id, kind, durable)?;
+        let (enc, head) = Wal::begin(path, id, kind, durable, link)?;
         file.write_all(&head)?;
         Ok(Wal {
             record_max: RECORD_MAX,
@@ -5818,6 +5839,7 @@ impl Wal {
         id: u64,
         kind: u8,
         durable: u64,
+        link: vault::Link,
     ) -> Result<(Option<vault::LogCipher>, Vec<u8>)> {
         let page = wal_page_header(id, 0, durable);
         let Some(v) = path.parent().and_then(vault::under) else {
@@ -5825,12 +5847,13 @@ impl Wal {
             head.extend_from_slice(&page);
             return Ok((None, head));
         };
-        let (enc, wrapped) = v.log_begin(id, kind | WAL_PAGED, WAL_CHAINED | WAL_PAGED)?;
+        let (enc, wrapped) = v.log_begin(id, kind | WAL_PAGED, WAL_CHAINED | WAL_PAGED, link)?;
         let mut head = Vec::with_capacity(WAL_SEALED_LEN + WAL_PAGE_HEAD);
         head.extend_from_slice(WAL_HEAD_SEALED);
         head.push(kind | WAL_PAGED);
         head.extend_from_slice(&id.to_le_bytes());
-        head.extend_from_slice(&wrapped);
+        head.extend_from_slice(&link);
+        head.extend_from_slice(wrapped.bytes());
         head.extend_from_slice(&page);
         Ok((Some(enc), head))
     }
@@ -5851,17 +5874,44 @@ impl Wal {
     /// A header of another id is another file's only where it opens as
     /// that file's: the store wrote it, for a file it retired.
     fn sealed(v: &vault::Vault, id: u64, buf: &[u8]) -> Result<Sealed<vault::LogCipher>> {
-        if buf.len() < WAL_SEALED_LEN {
-            let n = buf.len().min(WAL_HEAD_SEALED.len());
-            if buf[..n] == WAL_HEAD_SEALED[..n] {
+        // Which layout the name says: this one's, with a link, or
+        // v0.1.0's.
+        let old = buf.len() >= WAL_HEAD.len() && buf[..WAL_HEAD.len()] == WAL_HEAD_SEALED_V2[..];
+        let (name, len) = if old {
+            (WAL_HEAD_SEALED_V2, WAL_SEALED_LEN_V2)
+        } else {
+            (WAL_HEAD_SEALED, WAL_SEALED_LEN)
+        };
+        if buf.len() < len {
+            let n = buf.len().min(name.len());
+            if buf[..n] == name[..n] {
                 return Ok(Sealed::Torn);
             }
             return Err(not_this_log());
         }
-        let kind = wal_kind_named(WAL_HEAD_SEALED, buf).ok_or_else(not_this_log)?;
+        let kind = wal_kind_named(name, buf).ok_or_else(not_this_log)?;
         let of = u64::from_le_bytes(buf[WAL_SEALED_ID..WAL_SEALED_ID + 8].try_into().unwrap());
-        let wrapped = &buf[WAL_SEALED_ID + 8..WAL_SEALED_LEN];
-        match v.log_resume(of, kind, WAL_CHAINED | (kind & WAL_PAGED), wrapped)? {
+        let (link, wrapped) = if old {
+            (None, &buf[WAL_SEALED_ID + 8..len])
+        } else {
+            let link: vault::Link = buf[WAL_SEALED_LINK..WAL_SEALED_LINK + vault::TAG_LEN]
+                .try_into()
+                .unwrap();
+            (Some(link), &buf[WAL_SEALED_LINK + vault::TAG_LEN..len])
+        };
+        // A file of v0.1.0's form the store began after it was first opened
+        // by this release cannot be: every file begun since is of this
+        // layout (`vault::Vault::log_bound`), and one of the old form there
+        // is a file of another history, which holds no link to be checked.
+        if old && of >= v.log_bound() {
+            return Err(err(&format!(
+                "refused: wal-{id:08} is a log file of v0.1.0's form, and this store has \
+                 written only this release's form from wal-{:08} on: a file of another \
+                 history of the store; nothing was removed",
+                v.log_bound()
+            )));
+        }
+        match v.log_resume(of, kind, WAL_CHAINED | (kind & WAL_PAGED), link, wrapped)? {
             Some(enc) if of == id => Ok(Sealed::Open(enc, kind)),
             Some(_) => Ok(Sealed::Another),
             None => Err(err(
@@ -5930,7 +5980,14 @@ impl Wal {
     /// caller's value can stand where a page header does, and hold one
     /// that checks out for this file, which a paged file's writer never
     /// lets a frame's byte do.
-    fn recycle(spare: &Path, path: &Path, id: u64, kind: u8, durable: u64) -> Result<Wal> {
+    fn recycle(
+        spare: &Path,
+        path: &Path,
+        id: u64,
+        kind: u8,
+        durable: u64,
+        link: vault::Link,
+    ) -> Result<Wal> {
         {
             // Read through an open of its own: `open_write` opens for
             // writing alone, where a read fails, and every spare read so
@@ -5952,7 +6009,7 @@ impl Wal {
                 vault::open_write(spare)?.set_len(0)?;
             }
         }
-        if let (Some(enc), head) = Wal::begin(path, id, kind, durable)? {
+        if let (Some(enc), head) = Wal::begin(path, id, kind, durable, link)? {
             let mut file = vault::open_write(spare)?;
             file.seek(SeekFrom::Start(0))?;
             file.write_all(&head)?;
@@ -6006,7 +6063,7 @@ impl Wal {
         }
         vault::rename(spare, path)?;
         let mut file = vault::open_write(path)?;
-        let (_, head) = Wal::begin(path, id, kind, durable)?;
+        let (_, head) = Wal::begin(path, id, kind, durable, link)?;
         let extent = file.len()?;
         file.seek(SeekFrom::Start(0))?;
         file.write_all(&head)?;
@@ -6108,6 +6165,7 @@ impl Wal {
         kind: u8,
         settled: bool,
         durable: u64,
+        after: Option<vault::Link>,
     ) -> Result<Wal> {
         // Positioned and not opened to append, so that a pad's seek back
         // to the tail and a pre-write past it land where they are put
@@ -6123,7 +6181,7 @@ impl Wal {
         let mut enc = None;
         let paged;
         if written == 0 {
-            let (e, h) = Wal::begin(path, id, kind, durable)?;
+            let (e, h) = Wal::begin(path, id, kind, durable, after.unwrap_or_default())?;
             file.write_all(&h)?;
             written = h.len() as u64;
             head = written;
@@ -6135,9 +6193,10 @@ impl Wal {
             // The file replay accepted: its key from its header, and the
             // records from here under nonces this open draws.
             let mut h = [0u8; WAL_SEALED_LEN];
+            let h = &mut h[..(written as usize).min(WAL_SEALED_LEN)];
             file.seek(SeekFrom::Start(0))?;
-            file.read_exact(&mut h)?;
-            let (e, kind) = match Wal::sealed(&v, id, &h)? {
+            file.read_exact(h)?;
+            let (mut e, kind) = match Wal::sealed(&v, id, h)? {
                 Sealed::Open(e, kind) => (e, kind),
                 Sealed::Torn => return Err(err("a sealed log's header is cut short")),
                 Sealed::Another => return Err(not_this_log()),
@@ -6146,7 +6205,13 @@ impl Wal {
             let kind = kind & !WAL_PAGED;
             loose = kind != WAL_CHAINED;
             after_run = kind == WAL_LOOSE_RUN;
-            head = WAL_SEALED_LEN as u64 + if paged { WAL_PAGE_HEAD as u64 } else { 0 };
+            head = wal_sealed_len(&e) as u64 + if paged { WAL_PAGE_HEAD as u64 } else { 0 };
+            // Appended after the last record the open's walk kept, whose
+            // tag the next file's link is; a file cut to its header follows
+            // what its own link says.
+            if let Some(t) = after {
+                e.resume_after(t);
+            }
             enc = Some(e);
         } else {
             // The kind replay accepted, kept so a sync by policy knows
@@ -6984,6 +7049,14 @@ impl Wal {
     /// written whole from the kind on, in one write inside its first
     /// sector: a power loss before the sync leaves the loose header or the
     /// chained one, each opening as itself (`Wal::sealed`).
+    /// The link of the log file begun after this one (`vault::Link`):
+    /// zeroes for a store in the clear, whose files hold none.
+    fn next_link(&self) -> vault::Link {
+        self.enc
+            .as_ref()
+            .map_or([0; vault::TAG_LEN], |e| e.next_link())
+    }
+
     fn chain(&mut self, trace: &mut Option<Vec<(PathBuf, Option<u64>)>>) -> Result<()> {
         if !self.loose {
             return Ok(());
@@ -6994,8 +7067,14 @@ impl Wal {
             None => 1,
             Some(enc) => {
                 head[1..9].copy_from_slice(&enc.id().to_le_bytes());
-                head[9..].copy_from_slice(enc.chained());
-                head.len()
+                let mut at = 9;
+                if let Some(link) = enc.link() {
+                    head[at..at + link.len()].copy_from_slice(&link);
+                    at += link.len();
+                }
+                let w = enc.chained();
+                head[at..at + w.len()].copy_from_slice(w);
+                at + w.len()
             }
         };
         let mut f = vault::open_write(&self.path)?;
@@ -7104,6 +7183,7 @@ impl Wal {
         floor: u64,
         first: bool,
         named: Option<&mut u64>,
+        link: &mut Option<vault::Link>,
         apply: impl FnMut(u8, u64, &[u8], &[u8]),
         fill: impl FnMut(u64, u64) -> Result<u64>,
     ) -> Result<(u64, u64, bool)> {
@@ -7131,7 +7211,7 @@ impl Wal {
         #[cfg(unix)]
         let _ = mapped.advise(memmap2::Advice::Sequential);
         let buf: &[u8] = &mapped;
-        let walked = Wal::replay_view(path, buf, id, from, floor, first, apply, fill)?;
+        let walked = Wal::replay_view(path, buf, id, from, floor, first, link, apply, fill)?;
         // What the file's page headers name, for the caller that holds
         // them to where the history ends: read through this view and
         // behind the walk, which has been over every page the log's
@@ -7153,10 +7233,17 @@ impl Wal {
         from: u64,
         floor: u64,
         first: bool,
+        link: &mut Option<vault::Link>,
         apply: impl FnMut(u8, u64, &[u8], &[u8]),
         fill: impl FnMut(u64, u64) -> Result<u64>,
     ) -> Result<(u64, u64, bool)> {
+        // What the file must follow, and from here what follows it. A file
+        // that holds no history -- its header lost or torn, or a last
+        // life's -- leaves it as it found it: the file the writer begins
+        // after it follows what came before it.
+        let follows = link.take();
         if wal_head_lost(buf) {
+            *link = follows;
             return Ok((from, 0, false));
         }
         let Some(v) = path.parent().and_then(vault::under) else {
@@ -7172,19 +7259,23 @@ impl Wal {
         // end of the last record the walk kept all of.
         let (enc, kind) = match Wal::sealed(&v, id, buf)? {
             Sealed::Open(enc, kind) => (enc, kind),
-            Sealed::Torn | Sealed::Another => return Ok((from, 0, false)),
+            Sealed::Torn | Sealed::Another => {
+                *link = follows;
+                return Ok((from, 0, false));
+            }
         };
+        let head = wal_sealed_len(&enc);
         // A paged file's records read where they lie, around its page
         // headers (`vault::LogStream`), into the frames they open to.
         let paged = kind & WAL_PAGED != 0;
         let buf = if paged {
-            vault::LogStream::laid(buf, WAL_SEALED_LEN, WAL_PAGE as usize, WAL_PAGE_HEAD)
+            vault::LogStream::laid(buf, head, WAL_PAGE as usize, WAL_PAGE_HEAD)
         } else {
             vault::LogStream::whole(buf)
         };
         let file_end = |s: u64| {
             if paged {
-                wal_file_end(s, WAL_SEALED_LEN as u64)
+                wal_file_end(s, head as u64)
             } else {
                 s
             }
@@ -7194,7 +7285,7 @@ impl Wal {
         // (`pager::PlainBuf`); room for all of it from the start, since no
         // record opens to more than it is sealed as.
         let mut frames = pager::PlainBuf::with(&wal_header(kind), WAL_MAGIC.len() + buf.len());
-        let mut opened = enc.open_records(&buf, WAL_SEALED_LEN, &mut frames);
+        let mut opened = enc.open_records(&buf, head, &mut frames);
         // A record that fails its tag where the first record of this
         // file's behind it that begins a batch begins it at `from` or
         // below: what failed held only sequences below that one's, which
@@ -7245,12 +7336,34 @@ impl Wal {
         }
         let (next, valid, ended) =
             Wal::replay_frames(&frames, false, id, from, floor, first, apply, fill)?;
-        let valid = opened
+        // The file's link held to the history it is walked after, where
+        // the walk goes on past it: a file of another history of the store
+        // -- put back from a copy taken before a cut, or written after one
+        // -- whose records open under its key as readily as the history's
+        // own, and whose sequences may line up with the files around it,
+        // does not splice its commits into this one. A file the log ended
+        // at applies nothing, and is not held to it: the loose tail before
+        // it a power loss took is the reason its link differs.
+        if let (Some(want), Some(has), false) = (follows, enc.link(), ended) {
+            if want != has {
+                return Err(err(&format!(
+                    "refused: wal-{id:08} was not written after the history the log holds \
+                     before it: a log file of another history of the store; nothing was removed"
+                )));
+            }
+        }
+        // What follows the file is the last record the walk kept, which
+        // the open cuts the file back to and the writer appends after: the
+        // tag the writer sealed last, in a file a later one was begun
+        // after.
+        let kept = opened
             .ends
             .iter()
             .rev()
             .find(|&&(plain_end, _)| plain_end as u64 <= valid)
-            .map_or(WAL_SEALED_LEN as u64, |&(_, end)| end);
+            .map(|&(_, end)| end);
+        *link = kept.map(|end| buf.tag_before(end as usize)).or(enc.link());
+        let valid = kept.unwrap_or(head as u64);
         Ok((next, file_end(valid), ended))
     }
 
@@ -7284,6 +7397,8 @@ impl Wal {
         }
         let head = if buf.starts_with(WAL_HEAD_SEALED) {
             WAL_SEALED_LEN
+        } else if buf.starts_with(WAL_HEAD_SEALED_V2) {
+            WAL_SEALED_LEN_V2
         } else {
             WAL_MAGIC.len()
         };
@@ -21044,7 +21159,7 @@ fn manifest_image(
             if let Some(places) = &places {
                 out.extend_from_slice(places);
             }
-            v.seal_manifest(seq, &out, &files)
+            v.seal_manifest(seq, &out, &files, needs_log)
         }
         // A store kept in one file: its own format version, and behind
         // the manifest the place of each segment it names and of the
@@ -21077,9 +21192,10 @@ fn manifest_open(dir: &Path, buf: &[u8]) -> Result<Manifest> {
     let Some(v) = vault::under(dir) else {
         return manifest_parse(buf);
     };
-    let (plain, files) = v.open_manifest(buf)?;
-    let m = manifest_parse(&plain)?;
+    let (plain, files, log_link) = v.open_manifest(buf)?;
+    let mut m = manifest_parse(&plain)?;
     v.adopt_all(&Db::with_ords(&m.names), files)?;
+    m.log_link = log_link;
     Ok(m)
 }
 
@@ -21185,6 +21301,10 @@ fn manifest_make_slots(dir: &Path, fail: bool, settle: bool) -> Result<()> {
 /// What a manifest names: its publish sequence, the WAL sequence it
 /// covers, and the live segments.
 struct Manifest {
+    /// Under a cipher, the oldest log file the slot needs and that file's
+    /// link to the history before it, where the slot says
+    /// (`vault::Vault::seal_manifest`): what the open holds the file to.
+    log_link: Option<(u64, vault::Link)>,
     /// The format the slot was read in: 1, 2 or 3.
     version: u8,
     /// The slot file it was read from, an index into `MANIFEST_SLOTS`.
@@ -21333,6 +21453,7 @@ fn manifest_parse(buf: &[u8]) -> Result<Manifest> {
         Vec::new()
     };
     Ok(Manifest {
+        log_link: None,
         version,
         slot: 0,
         seq,
@@ -43374,13 +43495,20 @@ impl Db {
         if self.opts.recycle_wal {
             let ahead = wal_ahead(&self.opts);
             if let Some(spare) = self.shared.take_spare() {
-                let mut wal = Wal::recycle(&spare, &path, id, kind, self.wal.durable)?;
+                let mut wal = Wal::recycle(
+                    &spare,
+                    &path,
+                    id,
+                    kind,
+                    self.wal.durable,
+                    self.wal.next_link(),
+                )?;
                 if let Some((ahead, cap)) = ahead {
                     wal.set_ahead(ahead, cap);
                 }
                 return Ok(wal);
             }
-            let mut wal = Wal::create(&path, id, kind, self.wal.durable)?;
+            let mut wal = Wal::create(&path, id, kind, self.wal.durable, self.wal.next_link())?;
             match ahead {
                 Some((ahead, cap)) => {
                     wal.set_ahead(ahead, cap);
@@ -43397,7 +43525,7 @@ impl Db {
             }
             return Ok(wal);
         }
-        Wal::create(&path, id, kind, self.wal.durable)
+        Wal::create(&path, id, kind, self.wal.durable, self.wal.next_link())
     }
 
     /// The end-of-covered-sequence rides the file name so the rename that
@@ -43591,7 +43719,13 @@ impl Db {
         };
         let decoy = held.as_ref().map(vault::Held::dir);
         let dir = decoy.as_deref().unwrap_or(dir);
-        let mut wal = Wal::create(&Db::wal_path(dir, 0), 0, WAL_CHAINED, 0)?;
+        let mut wal = Wal::create(
+            &Db::wal_path(dir, 0),
+            0,
+            WAL_CHAINED,
+            0,
+            [0; vault::TAG_LEN],
+        )?;
         if let Some((cap, frames)) = wal_hold(&opts) {
             wal.set_hold(cap, frames);
         }
@@ -43619,7 +43753,8 @@ impl Db {
             // pre-write on the commit path.
             wal.prefill(opts.seal_bytes as u64)?;
             let spare = Db::spare_path(dir, 0);
-            Wal::create(&spare, 0, WAL_CHAINED, 0)?.prefill(opts.seal_bytes as u64)?;
+            Wal::create(&spare, 0, WAL_CHAINED, 0, [0; vault::TAG_LEN])?
+                .prefill(opts.seal_bytes as u64)?;
             spare_wal = Box::into_raw(Box::new(spare));
             vault::sync_dir(dir)?;
         }
@@ -44358,6 +44493,9 @@ impl Db {
         // before a slot names them so (`Options::manifest_pending`).
         let pending: Vec<String> = manifest.as_ref().map_or(Vec::new(), |m| m.pending.clone());
         let taken = manifest.as_ref().map(|m| MANIFEST_SLOTS[m.slot]);
+        // Under a cipher, the log file the slot taken hands on to and that
+        // file's link, which the walk holds it to.
+        let slot_link = manifest.as_ref().and_then(|m| m.log_link);
         let needs_log = manifest.as_ref().map_or(0, |m| m.needs_log);
         // Whether the slot taken says no partition it names holds a record
         // with no value (`MANIFEST_CLEAN`): every slot this open writes
@@ -44701,6 +44839,7 @@ impl Db {
                         at,
                         i == 0,
                         None,
+                        &mut None,
                         |_, _, _, _| {},
                         &mut fill,
                     )?;
@@ -44818,7 +44957,21 @@ impl Db {
         // finding it afterwards took (`max_key_of`), an eighth of the
         // instructions of a replay of three hundred thousand records.
         let mut replay_max: Vec<u8> = Vec::new();
+        // Each file's link held to the history walked before it, and where
+        // the walk leaves the history after each file: the live file's,
+        // where the writer goes on after it.
+        let mut link: Option<vault::Link> = None;
+        let mut links: Vec<Option<vault::Link>> = Vec::with_capacity(wal_ids.len());
         for (i, &id) in wal_ids.iter().enumerate() {
+            // The file the slot hands on to follows what the slot says, and
+            // a file the slot covers follows nothing it can be held to: its
+            // records are all below what the slot covers, and the history
+            // they ended is the slot's.
+            match slot_link {
+                Some((l, p)) if id == l => link = Some(p),
+                Some((l, _)) if id < l => link = None,
+                _ => {}
+            }
             let (next, valid, ended) = Wal::replay(
                 &Db::wal_path(dir, id),
                 id,
@@ -44826,6 +44979,7 @@ impl Db {
                 if held.is_some() { sealed } else { from },
                 i == 0,
                 Some(&mut named),
+                &mut link,
                 |kind, seq, k, v| {
                     // A delete older than a run taken at this open, of a key
                     // at or above the run's first: written by a writer from
@@ -44856,6 +45010,7 @@ impl Db {
                 },
                 &mut run_held,
             )?;
+            links.push(link);
             // A file the log ended at answers no frame of its own applied
             // (`replay_frames`), and the sequence the fill reached.
             applied.push(next != from && !ended);
@@ -44879,6 +45034,13 @@ impl Db {
         }
         if named > from {
             return Err(Wal::named_past(named, from));
+        }
+        // The open has decided the store is what it reads: a marker of
+        // v0.1.0's layout is written anew as of this one's, before anything
+        // is removed and before the store writes a file of this layout's
+        // that the old marker would leave a build of that release to read.
+        if let Some(v) = vault::under(dir) {
+            v.finish_open()?;
         }
         // After the replay, whose refusals leave every file as found, and
         // before anything below cuts a file or removes one: every log file
@@ -45063,7 +45225,23 @@ impl Db {
             WAL_LOOSE
         };
         let settled = cut || !applied.get(live_wal).copied().unwrap_or(false);
-        let mut wal = Wal::open_append(&wal_path, wal_id, from, kind, settled, named.max(sealed))?;
+        // The live file goes on after the last record its walk kept, unless
+        // the log ended at it, where it is cut to its header; a file with
+        // no header yet takes the link the history before it ends at.
+        let after = if log_ended {
+            None
+        } else {
+            links.get(live_wal).copied().flatten()
+        };
+        let mut wal = Wal::open_append(
+            &wal_path,
+            wal_id,
+            from,
+            kind,
+            settled,
+            named.max(sealed),
+            after,
+        )?;
         if let Some((cap, frames)) = wal_hold(&opts) {
             wal.set_hold(cap, frames);
         }
@@ -46291,6 +46469,7 @@ impl Db {
                 at,
                 i == 0,
                 None,
+                &mut None,
                 |_, _, _, _| {},
                 &mut fill,
             )?;
@@ -73163,7 +73342,7 @@ mod wal_frames {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("wal-00000007");
-        let mut w = Wal::create(&path, 7, WAL_CHAINED, 0).unwrap();
+        let mut w = Wal::create(&path, 7, WAL_CHAINED, 0, [0; vault::TAG_LEN]).unwrap();
         w.set_hold(16 << 20, true);
         (path, w)
     }
@@ -73180,6 +73359,7 @@ mod wal_frames {
             from,
             true,
             None,
+            &mut None,
             |kind, _, k, v| {
                 got.push(match kind {
                     WAL_PUT => format!("{}={}", s(k), s(v)),
@@ -73441,7 +73621,7 @@ mod wal_frames {
             3,
             "the drop wrote what was held"
         );
-        let mut w = Wal::open_append(&path, 7, seq, WAL_CHAINED, false, 0).unwrap();
+        let mut w = Wal::open_append(&path, 7, seq, WAL_CHAINED, false, 0, None).unwrap();
         w.set_hold(16 << 20, true);
         w.append(b"d", b"4");
         w.mark_commit();
