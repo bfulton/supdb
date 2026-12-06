@@ -2779,7 +2779,7 @@ impl Ring {
             return s.at;
         }
         let cap = n.max(STREAM_BUF);
-        let at = Box::into_raw(vec![0u8; cap].into_boxed_slice()).cast::<u8>();
+        let at = plain_map(cap);
         self.bufs.push(Buf {
             at,
             cap,
@@ -2794,9 +2794,9 @@ impl Ring {
 impl Drop for Ring {
     fn drop(&mut self) {
         for s in &self.bufs {
-            // SAFETY: each a boxed slice of `cap` bytes made in `take`, and
-            // the stream that lent from it is going.
-            drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(s.at, s.cap)) });
+            // SAFETY: each a mapping of `cap` bytes made in `take`, and the
+            // stream that lent from it is going.
+            unsafe { plain_unmap(s.at, s.cap) };
         }
     }
 }
@@ -3283,6 +3283,178 @@ pub(crate) mod secret {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("Secret(..)")
         }
+    }
+}
+
+/// `len` bytes of memory of their own for plaintext a store holds for a
+/// while beside its cache (a stream's ring): a private anonymous mapping,
+/// left out of a core file, and given back by `plain_unmap`, whose pages
+/// the kernel frees and zeroes before anyone has them again, so that
+/// nothing of the plaintext is left behind in the process's heap. An
+/// allocation that fails is the allocator's failure, as a `Vec`'s is.
+fn plain_map(len: usize) -> *mut u8 {
+    // SAFETY: a new private anonymous mapping at an address the kernel
+    // chooses.
+    let p = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if p == libc::MAP_FAILED {
+        std::alloc::handle_alloc_error(
+            std::alloc::Layout::from_size_align(len, 1).expect("a length in range"),
+        );
+    }
+    #[cfg(target_os = "linux")]
+    // SAFETY: advice over the mapping just made.
+    unsafe {
+        libc::madvise(p, len, libc::MADV_DONTDUMP);
+    }
+    p.cast()
+}
+
+/// A mapping `plain_map` made given back.
+///
+/// # Safety
+///
+/// `at` and `len` are of a mapping `plain_map` made, which nothing reads
+/// again.
+unsafe fn plain_unmap(at: *mut u8, len: usize) {
+    // SAFETY: the caller's.
+    unsafe { libc::munmap(at.cast(), len) };
+}
+
+/// Plaintext a store holds for a while and gives up whole: the log as an
+/// open replays it. A buffer that grows as a `Vec` does, in a mapping of
+/// its own (`plain_map`), left out of a core file; it grows by moving its
+/// pages (`mremap`), which leaves no copy of what it held behind, where a
+/// `Vec`'s growth leaves the old allocation's bytes in the heap; and its
+/// pages are freed, and so zeroed, where it is dropped.
+pub(crate) struct PlainBuf {
+    at: *mut u8,
+    cap: usize,
+    len: usize,
+}
+
+// SAFETY: a `PlainBuf` owns its mapping as a `Vec` owns its allocation.
+unsafe impl Send for PlainBuf {}
+// SAFETY: as above; a shared `PlainBuf` lends only `&[u8]`.
+unsafe impl Sync for PlainBuf {}
+
+impl PlainBuf {
+    /// A buffer holding `bytes`, with room for `cap` bytes at least.
+    pub(crate) fn with(bytes: &[u8], cap: usize) -> PlainBuf {
+        let mut p = PlainBuf {
+            at: std::ptr::null_mut(),
+            cap: 0,
+            len: 0,
+        };
+        p.reserve(cap.max(bytes.len()));
+        p.extend_from_slice(bytes);
+        p
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
+    }
+
+    /// Room for `more` bytes past the length.
+    pub(crate) fn reserve(&mut self, more: usize) {
+        let need = self.len.checked_add(more).expect("a length in range");
+        if need <= self.cap {
+            return;
+        }
+        let page = page_size();
+        let cap = need.max(self.cap * 2).max(page).div_ceil(page) * page;
+        if self.at.is_null() {
+            self.at = plain_map(cap);
+        } else {
+            self.at = plain_remap(self.at, self.cap, cap, self.len);
+        }
+        self.cap = cap;
+    }
+
+    pub(crate) fn extend_from_slice(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.reserve(bytes.len());
+        // SAFETY: room for `bytes` past the length, reserved above, in a
+        // mapping `bytes` cannot be in while this is held mutably.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.at.add(self.len), bytes.len());
+        }
+        self.len += bytes.len();
+    }
+}
+
+impl std::ops::Deref for PlainBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        if self.at.is_null() {
+            return &[];
+        }
+        // SAFETY: the first `len` bytes of the mapping are written.
+        unsafe { std::slice::from_raw_parts(self.at, self.len) }
+    }
+}
+
+impl std::ops::DerefMut for PlainBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        if self.at.is_null() {
+            return &mut [];
+        }
+        // SAFETY: as `deref`, and the buffer is held mutably.
+        unsafe { std::slice::from_raw_parts_mut(self.at, self.len) }
+    }
+}
+
+impl Drop for PlainBuf {
+    fn drop(&mut self) {
+        if !self.at.is_null() {
+            // SAFETY: the mapping `plain_map` or `plain_remap` made, of
+            // `cap` bytes, which nothing reads again.
+            unsafe { plain_unmap(self.at, self.cap) };
+        }
+    }
+}
+
+/// The mapping of `cap` bytes at `at` grown to `to`, its first `len` bytes
+/// kept: its pages moved where the kernel can (`mremap`), and elsewhere
+/// copied into a new mapping and the old one given back.
+fn plain_remap(at: *mut u8, cap: usize, to: usize, len: usize) -> *mut u8 {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: a mapping of `cap` bytes this module made, moved whole.
+        let p = unsafe { libc::mremap(at.cast(), cap, to, libc::MREMAP_MAYMOVE) };
+        if p == libc::MAP_FAILED {
+            std::alloc::handle_alloc_error(
+                std::alloc::Layout::from_size_align(to, 1).expect("a length in range"),
+            );
+        }
+        // The advice is the mapping's, and moves with it.
+        let _ = len;
+        p.cast()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let p = plain_map(to);
+        // SAFETY: `len` bytes written at `at`, into a fresh mapping of
+        // `to` bytes; then the old mapping, read by nobody, given back.
+        unsafe {
+            std::ptr::copy_nonoverlapping(at, p, len);
+            plain_unmap(at, cap);
+        }
+        p
     }
 }
 
@@ -4895,5 +5067,55 @@ mod tests {
             &*again as *const [u8; 48] as u64, at,
             "the piece is taken again"
         );
+    }
+
+    /// The flags `smaps` gives the mapping that holds `at`.
+    fn flags_at(at: usize) -> Vec<String> {
+        let text = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut inside = false;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("VmFlags:") {
+                if inside {
+                    return rest.split_whitespace().map(String::from).collect();
+                }
+                continue;
+            }
+            if let Some((range, _)) = line.split_once(' ') {
+                if let Some((a, b)) = range.split_once('-') {
+                    if let (Ok(a), Ok(b)) =
+                        (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16))
+                    {
+                        inside = a <= at && at < b;
+                    }
+                }
+            }
+        }
+        panic!("no mapping holds {at:x}");
+    }
+
+    /// Plaintext held beside the cache is in mappings a core file leaves
+    /// out, through a buffer's growth and in a stream's ring, and a buffer
+    /// grown keeps what it held.
+    #[cfg(not(supdb_emulated))]
+    #[test]
+    fn plaintext_beside_the_cache_is_left_out_of_a_core_file() {
+        let mut p = PlainBuf::with(b"head", 0);
+        let mut want = b"head".to_vec();
+        for i in 0..2000u32 {
+            let piece = [i as u8; 1000];
+            p.extend_from_slice(&piece);
+            want.extend_from_slice(&piece);
+            if i % 500 == 0 {
+                assert!(flags_at(p.as_ptr() as usize).iter().any(|f| f == "dd"));
+            }
+        }
+        assert_eq!(&*p, &want[..]);
+        p.truncate(4);
+        assert_eq!(&*p, b"head");
+        assert!(flags_at(p.as_ptr() as usize).iter().any(|f| f == "dd"));
+        let m = plain_map(STREAM_BUF);
+        assert!(flags_at(m as usize).iter().any(|f| f == "dd"));
+        // SAFETY: the mapping just made, read by nobody.
+        unsafe { plain_unmap(m, STREAM_BUF) };
     }
 }

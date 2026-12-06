@@ -7189,7 +7189,11 @@ impl Wal {
                 s
             }
         };
-        let mut frames = wal_header(kind).to_vec();
+        // The log's plaintext, in memory of its own that a core file does
+        // not take and that is freed whole where the replay is done
+        // (`pager::PlainBuf`); room for all of it from the start, since no
+        // record opens to more than it is sealed as.
+        let mut frames = pager::PlainBuf::with(&wal_header(kind), WAL_MAGIC.len() + buf.len());
         let mut opened = enc.open_records(&buf, WAL_SEALED_LEN, &mut frames);
         // A record that fails its tag where the first record of this
         // file's behind it that begins a batch begins it at `from` or
@@ -20530,6 +20534,8 @@ impl RunMap {
         // memory file, and `held` keeps the store's cache from giving its
         // pages back for as long as this maps them.
         let map = unsafe { memmap2::MmapOptions::new().len(cap).map(file.as_os()?)? };
+        // Under a cipher the mapping reads the run's plaintext.
+        held.keep_out_of_core(&map);
         Ok(RunMap { map, _held: held })
     }
 

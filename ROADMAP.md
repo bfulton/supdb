@@ -257,21 +257,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   under two keys is refused under each, by a test that builds one; the layout
   is on record for both readers (`tests/data`); and `crypt_cost` prices the
   open.
-- [ ] **Keys and working buffers out of swap and core files.** A store
-  under a cipher wipes its keys and what it unwraps them through, and asks
-  that its cache be left out of a core file (`MADV_DONTDUMP`, in `pager`
-  and over a finished file's kept plaintext in `crypt`); no key's memory is
-  asked out of one. Left: the pages that hold keys left out of a core file
-  and locked so the kernel never writes them to swap; each key
-  made where it stays, so no copy of it is left behind a move; the buffers
-  that hold plaintext for a while (a merge's stream, the log as it is
-  replayed, a writer's view of a file not yet sealed) wiped where they are
-  given up and left out of a core file; and the cipher's contract saying
-  that a cipher wipes its own key. The cache itself can reach swap, which
-  is the machine's to encrypt or turn off; a setting that locks it is open.
-  None of it is on a read or a write. With the cipher the crate supplies,
-  below. Done when a core file and the swap of a store that ran hold no
-  key, by a test that looks.
 - [ ] **A cipher the crate supplies.** A store under a cipher, and an
   envelope, take the caller's cipher behind `supdb::crypt::Aead`, and the
   crate ships none: every caller writes the adapter, whose requirements the

@@ -141,10 +141,15 @@ fn keydump_child() {
         },
     )
     .unwrap();
+    // Drained, so that what comes next is an ordered run: keys above the
+    // store's greatest into an empty table, streamed to a file the writer
+    // maps (`Options::direct_ingest`), open at the dump.
+    db.flush().unwrap();
     for i in 40_000..41_000u32 {
-        db.put(format!("key{i:08}").as_bytes(), &[i as u8; 64]);
+        db.append(format!("key{i:08}").as_bytes(), &[i as u8; 64]);
     }
     db.commit().unwrap();
+    assert!(db.direct_runs().0 > 0, "no ordered run is open at the dump");
     let mut n = 0;
     for i in (0..41_000u32).step_by(97) {
         db.read_all(format!("key{i:08}").as_bytes(), vf(&mut |_| n += 1))
@@ -317,7 +322,19 @@ fn a_core_file_and_swap_hold_no_key() {
     let mem = std::fs::File::open(format!("/proc/{pid}/mem")).unwrap();
     let (mut seen, mut sentinel_seen) = (Vec::new(), false);
     let mut exposed = Vec::new();
+    // The store's memory files mapped: the cache's views, and a writer's
+    // view of a run it is writing. Each reads plaintext.
+    let (mut memfds, mut memfds_out) = (0, Vec::new());
     for r in regions(pid) {
+        if r.name.starts_with("/memfd:") {
+            memfds += 1;
+            if !r.flags.iter().any(|f| f == "dd") {
+                memfds_out.push(format!(
+                    "{:x}-{:x} {} {:?}",
+                    r.start, r.end, r.name, r.flags
+                ));
+            }
+        }
         if !r.readable || r.name == "[vvar]" || r.name == "[vsyscall]" {
             continue;
         }
@@ -347,6 +364,16 @@ fn a_core_file_and_swap_hold_no_key() {
         }
     }
     assert!(sentinel_seen, "the scan did not read the child's heap");
+    eprintln!("memory files mapped: {memfds}");
+    assert!(
+        memfds > 0,
+        "the child maps no memory file: nothing of its plaintext was looked at"
+    );
+    assert!(
+        memfds_out.is_empty(),
+        "plaintext mapped where a core file takes it:\n{}",
+        memfds_out.join("\n")
+    );
     assert!(
         exposed.is_empty(),
         "keys where a core file or swap takes them:\n{}",

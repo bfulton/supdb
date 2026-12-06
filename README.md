@@ -372,11 +372,18 @@ of yours waits only for one further past it. What the cache does not count is wh
 in the process: its unsealed writes and the block cache, which has a bound
 of its own (`Options::scan_cache_bytes`).
 
-What the store holds decrypted is the process's own memory. The kernel may
-write it to swap, and the cache is left out of a core file on Linux only as
-far as an advice goes; the store's keys are not asked out of one. Where
-either matters, the machine's swap is encrypted or off and its core files
-are kept as its keys are.
+The store's keys, and the ciphers made of them, yours included, are held
+in memory left out of a core file and locked out of swap, and zeroed where
+they are dropped (`tests/keydump.rs` reads a running store's memory and its
+core file for them). Your cipher keeps its key in its own value, or wipes
+it where it put it (`supdb::crypt::Aead`). Where the platform refuses the
+lock (`RLIMIT_MEMLOCK`), the store goes on and counts it
+(`CipherCounts::secret_unlocked`). What the store holds decrypted -- its
+cache, a run being written, a merge's stream, the log as an open replays
+it -- is left out of a core file on Linux and is not locked: the kernel may
+write it to swap, which is the machine's to encrypt or turn off. What you
+copy out, and the writes the store has not sealed, are your process's heap
+as any store's are.
 
 A file's bytes are checked where they are decrypted. What a change to the
 directory made without the key does, each held by the test named

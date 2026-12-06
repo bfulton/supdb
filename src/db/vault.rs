@@ -150,14 +150,27 @@
 //! is, the size of each commit in the log, and the caller's name for its
 //! key.
 //!
-//! The plaintext the cache holds is in memory, and memory can be written
-//! to swap. The cache's views of its files are asked to be kept out of a
-//! core file (`MADV_DONTDUMP`, on Linux, best effort). Not covered: a
-//! stream's buffers, a writer's mapping of the file it is writing, the
-//! log's plaintext as an open replays it, what a reader copies out, the
-//! memtables, a remembered chunk's buffer that grew and was moved, and the
-//! keys' schedules in the caller's ciphers. A host where that matters
-//! encrypts its swap and keeps its core files where it keeps its keys.
+//! # Keys and plaintext in memory
+//!
+//! Every key the store draws or unwraps, and every cipher it makes of one,
+//! the caller's included, lives in memory of its own (`pager::secret`):
+//! left out of a core file (`MADV_DONTDUMP`) and locked so that the kernel
+//! never writes it to swap (`mlock`; a lock the platform refuses is counted,
+//! `CipherCounts::secret_unlocked`, and the store goes on). A key is drawn
+//! and unwrapped where it stays, a cipher is built and moved there with the
+//! stack it was built on zeroed after, and each piece is zeroed where it is
+//! given back. What that covers of a cipher is the cipher's value: one that
+//! keeps its key behind a pointer of its own keeps it where it put it, and
+//! wipes it there (`crypt::Aead`).
+//!
+//! The plaintext the store holds for a while is left out of a core file
+//! too, and given back whole: the cache's views of its files, a writer's
+//! mapping of a run it is writing, a merge's stream, and the log as an open
+//! replays it (`pager::PlainBuf`), which grows by moving its pages and so
+//! leaves no copy behind. It is not locked: the cache is as large as the
+//! store's working set, and swap is the machine's to encrypt or turn off.
+//! Not covered: what a caller is handed or copies out, and what any store
+//! holds in its heap, the memtables and the block cache's forms among it.
 //!
 //! # A file beside a segment, written again
 //!
@@ -199,7 +212,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use super::onefile::{self, ExtFile, One};
 use super::pager::secret::Secret;
 pub use super::pager::PagerCounts;
-use super::pager::{self, Back, Paged, Pager, SecretAead};
+use super::pager::{self, Back, Paged, Pager, PlainBuf, SecretAead};
 use crate::bytes::Paging;
 
 /// The length of a key the store draws for itself or for a file.
@@ -882,6 +895,33 @@ struct MappedFile {
 /// the memory this mapping reads; dropped with the mapping, this is what
 /// says the mapping has gone.
 pub(crate) struct Mapped(Option<(Arc<Vault>, Arc<OsFile>)>);
+
+impl Mapped {
+    /// A mapping of the file this holds, under a cipher, asked to be left
+    /// out of a core file: it reads the file's plaintext. Nothing for a
+    /// plain store's, whose file is on the device as it is.
+    pub(crate) fn keep_out_of_core(&self, map: &memmap2::Mmap) {
+        if self.0.is_some() {
+            keep_out_of_core(map.as_ptr(), map.len());
+        }
+    }
+}
+
+/// `len` bytes mapped at `at`, which hold plaintext, asked to be left out
+/// of a core file (`MADV_DONTDUMP`): asked and not checked, as the cache's
+/// views are, since a kernel without the advice dumps what it would have.
+pub(crate) fn keep_out_of_core(at: *const u8, len: usize) {
+    #[cfg(target_os = "linux")]
+    if len > 0 {
+        // SAFETY: advice over a mapping the caller holds; it changes what
+        // a dump takes and nothing a read sees.
+        unsafe {
+            libc::madvise(at.cast_mut().cast(), len, libc::MADV_DONTDUMP);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (at, len);
+}
 
 impl Drop for Mapped {
     fn drop(&mut self) {
@@ -2154,7 +2194,9 @@ impl Vault {
         } else {
             // SAFETY: a mapping of a memory file the store owns, whose
             // writer has finished with it.
-            let src = MmapBytes::from_map(unsafe { memmap2::Mmap::map(mem)? });
+            let map = unsafe { memmap2::Mmap::map(mem)? };
+            keep_out_of_core(map.as_ptr(), map.len());
+            let src = MmapBytes::from_map(map);
             crypt::encrypt_for(&src, &mut out, &*aead, &opts, &ctx)?;
         }
         let out = out.file;
@@ -3123,7 +3165,7 @@ impl<'a> LogStream<'a> {
     }
 
     /// The stream from `a` to `b`, which it holds, appended to `out`.
-    fn extend(&self, a: usize, b: usize, out: &mut Vec<u8>) {
+    fn extend(&self, a: usize, b: usize, out: &mut impl Grow) {
         let skip = self.paged.map_or(0, |(_, _, skip)| skip);
         let (mut f, mut n) = (self.spot(a), b - a);
         while n > 0 {
@@ -3155,6 +3197,24 @@ impl<'a> LogStream<'a> {
         let mut v = Vec::with_capacity(self.len);
         self.extend(0, self.len, &mut v);
         std::borrow::Cow::Owned(v)
+    }
+}
+
+/// What a log's stream is copied into: a buffer of the stream's bytes, or
+/// of a record's plaintext on its way to being opened in place.
+pub(crate) trait Grow {
+    fn extend_from_slice(&mut self, bytes: &[u8]);
+}
+
+impl Grow for Vec<u8> {
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        Vec::extend_from_slice(self, bytes);
+    }
+}
+
+impl Grow for PlainBuf {
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        PlainBuf::extend_from_slice(self, bytes);
     }
 }
 
@@ -3251,7 +3311,7 @@ impl LogCipher {
         &self,
         file: &LogStream<'_>,
         from: usize,
-        plain: &mut Vec<u8>,
+        plain: &mut PlainBuf,
     ) -> Opened {
         let mut o = Opened {
             ends: Vec::new(),
@@ -3264,7 +3324,7 @@ impl LogCipher {
 
     /// `open_records`' walk gone on from `o.stop`, `o` extended to where
     /// it ends.
-    fn open_on_from(&self, file: &LogStream<'_>, o: &mut Opened, plain: &mut Vec<u8>) {
+    fn open_on_from(&self, file: &LogStream<'_>, o: &mut Opened, plain: &mut PlainBuf) {
         let mut p = o.stop;
         while let Some(end) = self.open_record(file, p, plain) {
             o.ends.push((plain.len(), end as u64));
@@ -3287,7 +3347,7 @@ impl LogCipher {
         file: &LogStream<'_>,
         o: &mut Opened,
         spend: &mut dyn FnMut(usize) -> Result<()>,
-        plain: &mut Vec<u8>,
+        plain: &mut PlainBuf,
         mut take: impl FnMut(&[u8]) -> Option<bool>,
     ) -> Result<bool> {
         let at = plain.len();
@@ -3315,7 +3375,7 @@ impl LogCipher {
     /// The record at `p` of a log file's bytes, decrypted and appended to
     /// `plain`, and where it ends in the file; none, and `plain` as it was,
     /// where it is not whole or fails its check.
-    fn open_record(&self, file: &LogStream<'_>, p: usize, plain: &mut Vec<u8>) -> Option<usize> {
+    fn open_record(&self, file: &LogStream<'_>, p: usize, plain: &mut PlainBuf) -> Option<usize> {
         let end = record_end(file, p)?;
         let body = p + RECORD_HEAD;
         let len = (end - TAG - body) as u32;
@@ -3343,7 +3403,7 @@ impl LogCipher {
         file: &LogStream<'_>,
         mut p: usize,
         spend: &mut dyn FnMut(usize) -> Result<()>,
-        plain: &mut Vec<u8>,
+        plain: &mut PlainBuf,
     ) -> Result<Option<usize>> {
         while let Some(e) = record_end(file, p) {
             spend(e - p)?;
@@ -3364,7 +3424,7 @@ impl LogCipher {
         file: &LogStream<'_>,
         o: &Opened,
         spend: &mut dyn FnMut(usize) -> Result<()>,
-        plain: &mut Vec<u8>,
+        plain: &mut PlainBuf,
     ) -> Result<Option<usize>> {
         let p = o.stop;
         if let Some(failed_end) = record_end(file, p) {
@@ -3390,7 +3450,7 @@ impl LogCipher {
         stream: &LogStream<'_>,
         o: &Opened,
         spend: &mut dyn FnMut(usize) -> Result<()>,
-        plain: &mut Vec<u8>,
+        plain: &mut PlainBuf,
     ) -> Result<Option<usize>> {
         let p = o.stop;
         if !o.room_past(stream) {
@@ -6641,29 +6701,25 @@ pub(crate) mod tests {
             Some(4),
             "the key wrapped as of the chained kind"
         );
-        let mut plain = b"HEAD".to_vec();
+        let mut plain = PlainBuf::with(b"HEAD", 0);
         let got = log
             .open_records(&LogStream::whole(&file), 68, &mut plain)
             .ends;
-        assert_eq!(plain, b"HEADfirst batchthe second, longer batch3");
+        assert_eq!(&*plain, b"HEADfirst batchthe second, longer batch3");
         assert_eq!(got, vec![(15, ends[0]), (39, ends[1]), (40, ends[2])]);
         // Any byte of the second record changed: the first alone.
         for at in ends[0] as usize..ends[1] as usize {
             let mut bad = file.clone();
             bad[at] ^= 1;
-            let mut plain = Vec::new();
+            let mut plain = PlainBuf::with(&[], 0);
             let got = log
                 .open_records(&LogStream::whole(&bad), 68, &mut plain)
                 .ends;
-            assert_eq!(
-                (plain.as_slice(), got.len()),
-                (&b"first batch"[..], 1),
-                "byte {at}"
-            );
+            assert_eq!((&*plain, got.len()), (&b"first batch"[..], 1), "byte {at}");
         }
         // Cut anywhere: the records whole before the cut.
         for cut in 68..file.len() {
-            let mut plain = Vec::new();
+            let mut plain = PlainBuf::with(&[], 0);
             let got = log
                 .open_records(&LogStream::whole(&file[..cut]), 68, &mut plain)
                 .ends;
@@ -6676,7 +6732,7 @@ pub(crate) mod tests {
         let mut moved = file[..68].to_vec();
         moved.extend_from_slice(&file[ends[0] as usize..ends[1] as usize]);
         assert!(log
-            .open_records(&LogStream::whole(&moved), 68, &mut Vec::new())
+            .open_records(&LogStream::whole(&moved), 68, &mut PlainBuf::with(&[], 0))
             .ends
             .is_empty());
         // Another file's cipher, and another file's wrapped key.
@@ -6687,14 +6743,14 @@ pub(crate) mod tests {
         );
         let (other, _) = v.log_begin(4, 5, 4).unwrap();
         assert!(other
-            .open_records(&LogStream::whole(&file), 68, &mut Vec::new())
+            .open_records(&LogStream::whole(&file), 68, &mut PlainBuf::with(&[], 0))
             .ends
             .is_empty());
         // Zeroes, as a file's unwritten tail reads, are not a record.
         let mut zeros = file.clone();
         zeros.extend_from_slice(&[0u8; 64]);
         assert_eq!(
-            log.open_records(&LogStream::whole(&zeros), 68, &mut Vec::new())
+            log.open_records(&LogStream::whole(&zeros), 68, &mut PlainBuf::with(&[], 0))
                 .ends
                 .len(),
             3
@@ -6765,9 +6821,9 @@ pub(crate) mod tests {
         // What each reader opens a file's records to, and what it finds
         // past where they stop, every record found taken.
         let opened = |src: &LogStream<'_>| {
-            let mut plain = Vec::new();
+            let mut plain = PlainBuf::with(&[], 0);
             let mut o = log.open_records(src, HEAD, &mut plain);
-            let first = (plain.clone(), o.ends.clone());
+            let first = (plain.to_vec(), o.ends.clone());
             let mut found = 0;
             while log
                 .open_past(src, &mut o, &mut |_| Ok(()), &mut plain, |_| Some(true))
@@ -6775,7 +6831,7 @@ pub(crate) mod tests {
             {
                 found += 1;
             }
-            (first, plain, o.ends, found)
+            (first, plain.to_vec(), o.ends, found)
         };
         let laid = LogStream::laid(&file, HEAD, PAGE, SKIP);
         assert_eq!(laid.len(), stream.len());

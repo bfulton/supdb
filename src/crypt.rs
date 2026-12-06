@@ -162,6 +162,13 @@ fn refused(msg: &str) -> Error {
 ///
 /// One instance is one key. Both calls work in place, and the tag travels
 /// beside the buffer rather than inside it.
+///
+/// A cipher holds its key, and its key schedule, in its own value, and a
+/// cipher that holds either anywhere else -- behind a pointer of its own,
+/// in a buffer it allocated -- wipes it there where it is dropped. A store
+/// under a cipher (`StoreCipher`) places each cipher it is given or makes
+/// in memory left out of core files and swap, and zeroes that memory where
+/// the cipher is dropped: that reaches the value and nothing it points to.
 pub trait Aead {
     /// Encrypt `buf` in place under `nonce`, bind `aad` to it, and return
     /// the tag over both.
