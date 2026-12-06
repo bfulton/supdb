@@ -18507,11 +18507,14 @@ impl MemTable {
     /// the table is at half load.
     fn index_insert(&self, w: Writing<'_>, hash: u64, id: usize, rd: &Readers) {
         let idx = self.index().expect("a hashed table has an index");
-        let idx = if index_full(self.len(), idx.slots.len()) {
-            self.rebuild_index(w, rd)
-        } else {
-            idx
-        };
+        if index_full(self.len(), idx.slots.len()) {
+            // The rebuild places every entry made, this one among them:
+            // placed again here, it held a second slot until the next
+            // growth.
+            debug_assert!(id < self.len(), "the entry is made before its slot");
+            self.rebuild_index(w, rd);
+            return;
+        }
         let mut i = slot_of(hash, idx.mask);
         while idx.slots[i].load(AtomicOrdering::Relaxed) != 0 {
             i = (i + 1) & idx.mask;
@@ -71892,6 +71895,49 @@ mod put_index {
         }
     }
 
+    /// The occupied slots of a table's index.
+    fn occupied(m: &MemTable) -> usize {
+        let idx = m.index().unwrap();
+        (0..idx.slots.len())
+            .filter(|&i| idx.slots[i].load(AtomicOrdering::Relaxed) != 0)
+            .count()
+    }
+
+    /// A growth places each entry once: after every key an append
+    /// (`index_insert`) or a put (`index_insert_at`) makes, through several
+    /// doublings of the index, the index holds one slot an entry.
+    #[test]
+    fn a_growth_places_each_entry_once() {
+        let rd = Readers::new(false);
+        for by_put in [false, true] {
+            let m = table();
+            let mut slots = m.index().unwrap().slots.len();
+            for i in 0..5_000u64 {
+                let k = format!("{i:016}").into_bytes();
+                let w = unsafe { super::Writing::for_test() };
+                if by_put {
+                    m.put(w, mem_hash(&k), &k, b"v", &rd, false);
+                } else {
+                    m.append(w, mem_hash(&k), &k, b"v", &rd);
+                }
+                let now = m.index().unwrap().slots.len();
+                if now != slots {
+                    eprintln!(
+                        "put {by_put}: grew {slots} -> {now} at entry {i}: {} occupied of {} entries",
+                        occupied(&m),
+                        m.len()
+                    );
+                    slots = now;
+                }
+                assert_eq!(occupied(&m), m.len(), "put {by_put}: after key {i}");
+            }
+            assert!(
+                slots >= 8 * INDEX_FIRST_SLOTS,
+                "put {by_put}: grew three times"
+            );
+        }
+    }
+
     /// splitmix64, the walk tests' source of draws.
     fn splitmix(x: u64) -> u64 {
         let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -71903,7 +71949,9 @@ mod put_index {
     /// The walk past each key's own slot in the live table's index as it
     /// grows by its own rule (`INDEX_FIRST_SLOTS`, `index_full`, `slot_of`)
     /// when `n` keys are put in order under `hash`, each entry's word the
-    /// table's (`Index::word`): the mean over the keys and the longest.
+    /// table's (`Index::word`): the mean over the keys and the longest. A
+    /// growth places each entry once, as the table's does
+    /// (`a_growth_places_each_entry_once`).
     fn walk(n: usize, hash: impl Fn(usize) -> u64) -> (f64, u64) {
         let mut slots = vec![0u64; INDEX_FIRST_SLOTS];
         let mut words: Vec<u64> = Vec::with_capacity(n);
