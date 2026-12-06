@@ -155,6 +155,7 @@ Reader::hold_zpage_warm	-	a test seam or a counter: reads or sets the store's bo
 Reader::put_segment_work_err	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::set_wait_floor	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::wake_counts	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Reader::idle_counts	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::tail_swaps	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::table_handed	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::frozen_tables	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation

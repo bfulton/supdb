@@ -23539,3 +23539,180 @@ fn nothing_but_a_landing_makes_room_in_the_frozen_list() {
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// What an idle store's threads did, read from a handle (`Db::idle_counts`).
+fn idle(h: &Reader) -> supdb::db::IdleWakes {
+    h.idle_counts()
+}
+
+/// A store at rest, written, flushed and read, with its threads asleep:
+/// the segment work's loop asleep and the upkeep thread too, waited for by
+/// their counts. Returns the handle the test reads through.
+fn store_at_rest(name: &str, opts: Options) -> (PathBuf, Db, Reader) {
+    let d = dir(name);
+    let mut db = Db::open(&d, opts).unwrap();
+    for i in 0..20_000u32 {
+        db.put(&i.to_be_bytes(), b"value");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let h = db.reader().unwrap();
+    let mut n = 0u64;
+    h.scan(&0u32.to_be_bytes(), 100, kv(&mut |_, _| n += 1))
+        .unwrap();
+    assert_eq!(n, 100);
+    wait_for("the store's threads asleep", || {
+        let c = idle(&h);
+        c.sleeps + c.clock_sleeps > 0 && c.upkeep_sleeps > 0
+    });
+    (d, db, h)
+}
+
+/// An idle store's threads sleep until something wakes them, where the
+/// segment work's loop woke a hundred times a second and the upkeep thread
+/// fifty for the life of the store: over a stretch with nothing done, the
+/// loop turns only for the clock's own work -- the look at whether the
+/// store is short of memory, where no controller runs to be woken by the
+/// reads it is for (`Maint::clock_due`) -- and the upkeep thread not at
+/// all. Then the first read under the controller wakes the loop
+/// (`a_commit_wakes_the_upkeep_thread_asleep` has the upkeep thread's).
+#[test]
+fn an_idle_store_sleeps_until_woken() {
+    let opts = common::options();
+    let auto = opts.zpages == supdb::ZPages::Auto;
+    let (d, mut db, h) = store_at_rest("idle-sleeps", opts);
+    let a = idle(&h);
+    // A stretch of wall with nothing done is the quantity, so the test
+    // sleeps through it: a count cannot stand for time that passed with no
+    // event.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let b = idle(&h);
+    let clock = b.clock_sleeps - a.clock_sleeps;
+    assert!(
+        b.turns - a.turns <= clock + 1,
+        "the loop turned with nothing to do: {a:?} then {b:?}"
+    );
+    if auto {
+        assert_eq!(clock, 0, "a sleep with a deadline under the controller");
+    }
+    assert_eq!(
+        b.upkeep_parks, a.upkeep_parks,
+        "the upkeep thread turned with nothing lent"
+    );
+    if auto {
+        let mut got = Vec::new();
+        h.read_all(&7u32.to_be_bytes(), vf(&mut |v| got.push(v.to_vec())))
+            .unwrap();
+        assert_eq!(got, vec![b"value".to_vec()]);
+        wait_for("the read's wake", || idle(&h).read_wakes > b.read_wakes);
+        wait_for("the loop's turn after it", || idle(&h).turns > b.turns);
+    }
+    // The segment work answers after its sleeps: a flush is its to land.
+    db.flush().unwrap();
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A scan wakes the segment work asleep where no read does: under the raw
+/// form alone (`ZPages::Off`) a read is asked nothing of the controller,
+/// and the idle plan, which plans a merge where a scan has come since its
+/// last look (`Options::merge_plan_idle`), is woken by the scan's count
+/// (`Reader::count_scan_life`).
+#[test]
+fn a_scan_wakes_an_idle_store() {
+    let opts = Options {
+        zpages: supdb::ZPages::Off,
+        ..common::options()
+    };
+    let (d, db, h) = store_at_rest("idle-scan", opts);
+    let a = idle(&h);
+    // A commit after the rest, so that the handle's scan is counted: a
+    // handle counts its scans once a commit.
+    drop(h);
+    let mut db = db;
+    db.put(b"\xff", b"tail");
+    db.commit().unwrap();
+    let h = db.reader().unwrap();
+    wait_for("the store asleep again", || {
+        let c = idle(&h);
+        c.sleeps + c.clock_sleeps > a.sleeps + a.clock_sleeps
+    });
+    let b = idle(&h);
+    let mut n = 0u64;
+    h.scan(&0u32.to_be_bytes(), 10, kv(&mut |_, _| n += 1))
+        .unwrap();
+    assert_eq!(n, 10);
+    wait_for("the scan's wake", || idle(&h).scan_wakes > b.scan_wakes);
+    assert_eq!(
+        idle(&h).read_wakes,
+        b.read_wakes,
+        "a read under Off woke it"
+    );
+    db.flush().unwrap();
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A commit wakes the upkeep thread asleep (`LEND_ASLEEP`): the lend that
+/// finds the thread's bit, and the post, which reads it after its own
+/// write. A store no scan has read, with the alert off and batches under
+/// the count a commit wakes the thread for, so that nothing else unparks
+/// it: a lend or a post that left it asleep leaves the commit unfiled for
+/// good. Then the writer's scan takes the upkeep back from the thread
+/// asleep (`Lend::take_back`), which keeps the bit, and the commit after
+/// lends it again and wakes it.
+#[test]
+fn a_commit_wakes_the_upkeep_thread_asleep() {
+    let opts = Options {
+        upkeep_alert: false,
+        ..common::options()
+    };
+    let d = dir("idle-upkeep");
+    let mut db = Db::open(&d, opts).unwrap();
+    for i in 0..20_000u32 {
+        db.put(&i.to_be_bytes(), b"value");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let h = db.reader().unwrap();
+    let asleep = |db: &Db, after: u64| {
+        wait_for("the upkeep thread asleep", || {
+            idle(&h).upkeep_sleeps > after && db.upkeep_counts()[0] > 0
+        })
+    };
+    let round = |db: &mut Db, what: &str| {
+        let c = idle(&h);
+        let passes = db.upkeep_counts()[0];
+        for i in 0..100u32 {
+            db.put(&i.to_be_bytes(), what.as_bytes());
+        }
+        db.commit().unwrap();
+        wait_for(what, || {
+            idle(&h).upkeep_wakes > c.upkeep_wakes && db.upkeep_counts()[0] > passes
+        });
+    };
+    let s = idle(&h).upkeep_sleeps;
+    for i in 0..100u32 {
+        db.put(&i.to_be_bytes(), b"first");
+    }
+    db.commit().unwrap();
+    asleep(&db, s);
+    round(&mut db, "a commit's wake");
+    asleep(&db, idle(&h).upkeep_sleeps);
+    let takes = db.upkeep_counts()[1];
+    let mut n = 0u64;
+    db.scan(&0u32.to_be_bytes(), 100, kv(&mut |_, _| n += 1))
+        .unwrap();
+    assert_eq!(n, 100);
+    assert!(
+        db.upkeep_counts()[1] > takes,
+        "premise: the scan took the upkeep back"
+    );
+    round(&mut db, "the wake of the lend after a take back");
+    db.flush().unwrap();
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
