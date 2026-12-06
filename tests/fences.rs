@@ -115,6 +115,14 @@ fn a_merge_planned_with_fences_a_landing_old_takes_the_partitions_standing_after
     }
     db.hold_merge_landing(false);
     db.settle().unwrap();
+    // The join waited for the held merge's end, and the end woke it, as
+    // it wakes whoever waits for it rather than leave the wait to its
+    // clock (`Db::wake_counts`).
+    let (parks, woken) = db.wake_counts().merge;
+    assert!(
+        parks > 0 && woken >= 1,
+        "the merge's end woke the join: {parks} parks, {woken} wakes"
+    );
     db.plan_joins_merge(false);
     db.settle().unwrap();
     let after = partition_fences(&d);

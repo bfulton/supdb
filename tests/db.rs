@@ -23101,3 +23101,153 @@ fn a_drain_the_beside_sync_cannot_answer_pays_nothing_beside() {
         }
     }
 }
+
+/// A wait on another thread's work is woken by the change it waits for,
+/// and its timeout is only the floor under a missed wake: a flush whose
+/// seal is held waits in the join of that seal, inline and on the segment
+/// work's thread, and the seal's naming of its segments unparks it
+/// (`Db::wake_counts`). Polled on its clock, the wait turned once a tenth
+/// of a millisecond for as long as the seal took, and was unparked by
+/// nothing.
+#[test]
+fn a_wait_for_a_held_seal_is_woken_by_the_seal() {
+    for away in [false, true] {
+        let d = dir(&format!("seal-wake-{away}"));
+        let mut db = Db::create(
+            &d,
+            Options {
+                publish_in_background: away,
+                ..common::options()
+            },
+        )
+        .unwrap();
+        for k in 0..2000u32 {
+            db.put(format!("key-{k:05}").as_bytes(), b"value");
+        }
+        db.commit().unwrap();
+        db.hold_seal_landing(true);
+        let h = db.reader().unwrap();
+        let lift = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            h.lift_landing_holds_from_handle();
+        });
+        let before = db.wake_counts().seal;
+        db.flush().unwrap();
+        let after = db.wake_counts().seal;
+        lift.join().unwrap();
+        let (parks, woken) = (after.0 - before.0, after.1 - before.1);
+        assert!(parks > 0, "away {away}: the flush waited for its seal");
+        assert!(
+            woken >= 1,
+            "away {away}: the seal woke its waiter: {parks} parks, {woken} wakes"
+        );
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// The writer's wait for room in the frozen list is woken by the landing
+/// that makes the room (`Db::wake_counts`): a second seal behind a held
+/// one, under a byte bound one frozen table passes, waits for the first
+/// to land, and the landing unparks it.
+#[test]
+fn a_writers_wait_for_room_is_woken_by_the_landing() {
+    let d = dir("room-wake");
+    let mut db = Db::create(
+        &d,
+        Options {
+            publish_in_background: true,
+            frozen_bytes: 1,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    db.hold_seal_landing(true);
+    for k in 0..2000u32 {
+        db.put(format!("key-{k:05}").as_bytes(), b"value");
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    assert_eq!(
+        db.frozen_tables(),
+        1,
+        "the first table frozen, its seal held"
+    );
+    for k in 2000..4000u32 {
+        db.put(format!("key-{k:05}").as_bytes(), b"value");
+    }
+    db.commit().unwrap();
+    let h = db.reader().unwrap();
+    let lift = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        h.lift_landing_holds_from_handle();
+    });
+    let before = db.wake_counts().room;
+    db.seal().unwrap();
+    let after = db.wake_counts().room;
+    lift.join().unwrap();
+    let (parks, woken) = (after.0 - before.0, after.1 - before.1);
+    assert!(parks > 0, "the second seal waited for room");
+    assert!(
+        woken >= 1,
+        "the landing woke the writer: {parks} parks, {woken} wakes"
+    );
+    db.settle().unwrap();
+    for k in (0..4000u32).step_by(97) {
+        assert_eq!(read_vec(&db, format!("key-{k:05}").as_bytes()).len(), 1);
+    }
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The writer's wait for room ends at a stop of the seal queue as at a
+/// landing, woken by the stop (`Db::wake_counts`): the seal it waits
+/// behind fails at its readable landing, and the wait answers the
+/// failure rather than sleep to its floor.
+#[test]
+fn a_writers_wait_for_room_is_woken_by_a_failed_landing() {
+    let d = dir("room-wake-failed");
+    let mut db = Db::create(
+        &d,
+        Options {
+            publish_in_background: true,
+            frozen_bytes: 1,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    db.hold_seal_landing(true);
+    for k in 0..2000u32 {
+        db.put(format!("key-{k:05}").as_bytes(), b"value");
+    }
+    db.commit().unwrap();
+    db.fail_next_landing();
+    db.seal().unwrap();
+    assert_eq!(
+        db.frozen_tables(),
+        1,
+        "the first table frozen, its seal held"
+    );
+    for k in 2000..4000u32 {
+        db.put(format!("key-{k:05}").as_bytes(), b"value");
+    }
+    db.commit().unwrap();
+    let h = db.reader().unwrap();
+    let lift = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        h.lift_landing_holds_from_handle();
+    });
+    let before = db.wake_counts().room;
+    let sealed = db.seal();
+    let after = db.wake_counts().room;
+    lift.join().unwrap();
+    let (parks, woken) = (after.0 - before.0, after.1 - before.1);
+    assert!(sealed.is_err(), "the failed landing answered: {sealed:?}");
+    assert!(parks > 0, "the second seal waited for room");
+    assert!(
+        woken >= 1,
+        "the stop woke the writer: {parks} parks, {woken} wakes"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
