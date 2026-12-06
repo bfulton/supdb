@@ -27341,6 +27341,15 @@ impl Shared {
         }
     }
 
+    /// Every wait's floor (`Reader::set_wait_floor`).
+    fn set_wait_floor(&self, floor: std::time::Duration) {
+        self.z_finish_wakers.set_floor(floor);
+        self.seal_wakers.set_floor(floor);
+        self.room_wakers.set_floor(floor);
+        self.merge_wakers.set_floor(floor);
+        self.z_job_wakers.set_floor(floor);
+    }
+
     /// The seal queue stopped for good (`seal_wedged`), with `e` kept as
     /// why: the first failure, and no later one.
     #[cold]
@@ -42582,6 +42591,17 @@ impl Reader {
         Db::set_zhold(&self.shared.zbuild_hold, ZHOLD_WARM, on);
     }
 
+    /// A test's: the floor every wait that a wake ends parks on
+    /// (`Wakers`), `MAINT_POLL` unless set. A test that asks whether a
+    /// wake fires sets it past its deadline before it causes the wait, so
+    /// that the wait's one way out is its wake: at the default floor, a
+    /// timeout that lands between the change and the wake's read of the
+    /// slot ends the wait unwoken, as it may, and the test reads no wake.
+    #[doc(hidden)]
+    pub fn set_wait_floor(&self, floor: std::time::Duration) {
+        self.shared.set_wait_floor(floor);
+    }
+
     /// A test's: `Db::hold_readable_landing` from a handle.
     #[doc(hidden)]
     pub fn hold_readable_landing_from_handle(&self, on: bool) {
@@ -49490,7 +49510,8 @@ impl Db {
             }
             waited = true;
             waiting.count_park();
-            self.r.unlent(|| std::thread::park_timeout(MAINT_POLL));
+            let floor = waiting.floor();
+            self.r.unlent(|| std::thread::park_timeout(floor));
         }
         drop(waiting);
         self.mem_handed = None;
@@ -51386,7 +51407,8 @@ impl Db {
             }
             waited = true;
             waiting.count_park();
-            self.r.unlent(|| std::thread::park_timeout(MAINT_POLL));
+            let floor = waiting.floor();
+            self.r.unlent(|| std::thread::park_timeout(floor));
         }
         drop(waiting);
         if let Some(e) = self.shared.take_maint_err() {
@@ -58976,6 +58998,12 @@ struct Wakers<const N: usize> {
     /// wait followed its events (`Db::wake_counts`).
     parks: AtomicU64,
     woken: AtomicU64,
+    /// The floor its waits park on, nanoseconds: `MAINT_POLL`, or past a
+    /// test's deadline where a test asks whether the wake fires
+    /// (`Reader::set_wait_floor`). With the floor there, a parked wait's
+    /// one way out is its wake, and a timeout that lands between the
+    /// change and the wake's read of the slot cannot end it unwoken.
+    floor_ns: AtomicU64,
 }
 
 struct WakeSlot {
@@ -58998,6 +59026,7 @@ impl<const N: usize> Wakers<N> {
             }),
             parks: AtomicU64::new(0),
             woken: AtomicU64::new(0),
+            floor_ns: AtomicU64::new(MAINT_POLL.as_nanos() as u64),
         }
     }
 
@@ -59049,6 +59078,17 @@ impl<const N: usize> Wakers<N> {
         }
     }
 
+    /// The floor its waits park on (`floor_ns`).
+    #[inline(always)]
+    fn floor(&self) -> std::time::Duration {
+        std::time::Duration::from_nanos(self.floor_ns.load(AtomicOrdering::Relaxed))
+    }
+
+    fn set_floor(&self, floor: std::time::Duration) {
+        self.floor_ns
+            .store(floor.as_nanos() as u64, AtomicOrdering::Relaxed);
+    }
+
     /// `(parks, woken)` so far.
     fn counts(&self) -> (u64, u64) {
         (
@@ -59083,7 +59123,13 @@ impl<const N: usize> Waiting<'_, N> {
     #[inline(always)]
     fn park(&self) {
         self.count_park();
-        std::thread::park_timeout(MAINT_POLL);
+        std::thread::park_timeout(self.of.floor());
+    }
+
+    /// The floor this wait parks on (`Wakers::floor`).
+    #[inline(always)]
+    fn floor(&self) -> std::time::Duration {
+        self.of.floor()
     }
 
     /// A turn's sleep counted as this wait's, for a wait that sleeps on
@@ -59967,7 +60013,7 @@ impl Maint {
                     if self.shared.maint_stop.load(AtomicOrdering::Acquire) {
                         break;
                     }
-                    let floor = self.settle_floor();
+                    let floor = self.settle_floor(job.floor());
                     job.count_park();
                     self.r.unlent(|| std::thread::park_timeout(floor));
                 }
@@ -60087,15 +60133,16 @@ impl Maint {
     /// builder's job too: the landing's floor where the job has counted its
     /// end and not been collected (`ZCounts::job_ends`), since its handle
     /// reads finished only after the thread's exit.
-    fn settle_floor(&self) -> std::time::Duration {
+    /// Else the waits' own floor, `wait`.
+    fn settle_floor(&self, wait: std::time::Duration) -> std::time::Duration {
         let z = &self.shared.z;
         let ended = z.job_ends.load(AtomicOrdering::Acquire);
         let collected = z.build_collected.load(AtomicOrdering::Acquire)
             + z.warm_collected.load(AtomicOrdering::Acquire);
-        if ended > collected {
+        if ended > collected || self.poll_floor() == MAINT_LAND_POLL {
             MAINT_LAND_POLL
         } else {
-            self.poll_floor()
+            wait
         }
     }
 
@@ -60710,10 +60757,11 @@ impl Maint {
             match &waiting {
                 Some(w) => {
                     w.count_park();
+                    let floor = w.floor();
                     if lend {
-                        self.r.unlent(|| std::thread::park_timeout(MAINT_POLL));
+                        self.r.unlent(|| std::thread::park_timeout(floor));
                     } else {
-                        std::thread::park_timeout(MAINT_POLL);
+                        std::thread::park_timeout(floor);
                     }
                 }
                 None => waiting = Some(shared.seal_wakers.enter()),
@@ -72540,6 +72588,8 @@ mod finish_coding {
             trace: false,
             epoch: std::time::Instant::now(),
         };
+        // The wait's one way out its wake (`Reader::set_wait_floor`).
+        db.shared.set_wait_floor(WAKE_TEST_FLOOR);
         let before = db.shared.z_finish_wakers.counts();
         db.shared
             .zbuild_hold
@@ -72550,8 +72600,7 @@ mod finish_coding {
         let shared = db.shared.clone();
         let lift = std::thread::spawn(move || {
             let t = std::time::Instant::now();
-            while shared.z_finish_wakers.counts().0 <= before.0
-                && t.elapsed() < std::time::Duration::from_secs(60)
+            while shared.z_finish_wakers.counts().0 <= before.0 && t.elapsed() < WAKE_TEST_DEADLINE
             {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
@@ -73742,6 +73791,15 @@ mod one_file_marks {
     }
 }
 
+/// The tests of a wake: how long a test waits for a wait to park before it
+/// causes the change anyway, and the floor its waits park on, past that,
+/// so that a wait's one way out is its wake and a wait whose wake is gone
+/// sits until the floor and the test fails on its count.
+#[cfg(test)]
+const WAKE_TEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+#[cfg(test)]
+const WAKE_TEST_FLOOR: std::time::Duration = std::time::Duration::from_secs(30);
+
 #[cfg(test)]
 mod wakes {
     use super::*;
@@ -73880,14 +73938,15 @@ mod wakes {
             .mem
             .clone();
         // The job ends once the join has parked on it, counted from before
-        // the hand, or at a deadline past which the test fails on its count.
+        // the hand, or at a deadline past which the test fails on its
+        // count; the join's one way out its wake (`Reader::set_wait_floor`).
+        db.set_wait_floor(WAKE_TEST_FLOOR);
         let before = db.wake_counts().seal;
         let shared = db.shared.clone();
         let _ = db.hand_seal(
             move |_| {
                 let t = std::time::Instant::now();
-                while shared.seal_wakers.counts().0 <= before.0
-                    && t.elapsed() < std::time::Duration::from_secs(60)
+                while shared.seal_wakers.counts().0 <= before.0 && t.elapsed() < WAKE_TEST_DEADLINE
                 {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }

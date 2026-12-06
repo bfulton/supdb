@@ -5297,11 +5297,14 @@ fn the_second_forms_settle_is_woken_by_a_warms_end() {
     .unwrap();
     let h = db.reader().unwrap();
     h.hold_zpage_warm(true);
+    db.set_wait_floor(std::time::Duration::from_secs(30));
     let before = db.wake_counts().z_job;
     let ends = db.zpage_counts().job_ends;
     let lift = std::thread::spawn(move || {
         let t = std::time::Instant::now();
-        while h.wake_counts().z_job.0 <= before.0 && t.elapsed() < JOB_WALL {
+        while h.wake_counts().z_job.0 <= before.0
+            && t.elapsed() < std::time::Duration::from_secs(20)
+        {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         h.hold_zpage_warm(false);
@@ -5328,11 +5331,15 @@ fn the_second_forms_settle_is_woken_by_a_warms_end() {
 }
 
 fn settle_woken(dir: &Path, mut db: Db, model: &Model) {
+    // The settle's one way out of a park its wake (`Reader::set_wait_floor`).
+    db.set_wait_floor(std::time::Duration::from_secs(30));
     let before = db.wake_counts().z_job;
     let h = db.reader().unwrap();
     let lift = std::thread::spawn(move || {
         let t = std::time::Instant::now();
-        while h.wake_counts().z_job.0 <= before.0 && t.elapsed() < JOB_WALL {
+        while h.wake_counts().z_job.0 <= before.0
+            && t.elapsed() < std::time::Duration::from_secs(20)
+        {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         h.hold_zpage_build(false);

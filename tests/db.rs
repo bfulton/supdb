@@ -23102,6 +23102,13 @@ fn a_drain_the_beside_sync_cannot_answer_pays_nothing_beside() {
     }
 }
 
+/// How long a wake's test waits for its wait to park before it causes the
+/// change anyway, and the floor its waits park on, past that
+/// (`Reader::set_wait_floor`): a wait's one way out is its wake, and a
+/// wait whose wake is gone sits until the floor and fails on its count.
+const WAKE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+const WAKE_FLOOR: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// A thread that lifts the landing holds once the wait `parks` reads has
 /// parked past `from`, a count read before the wait was caused, so the
 /// lift comes while the wait sleeps whatever the box's load; past a
@@ -23114,7 +23121,7 @@ fn lift_once_parked(
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let t = std::time::Instant::now();
-        while parks(&h.wake_counts()) <= from && t.elapsed() < std::time::Duration::from_secs(60) {
+        while parks(&h.wake_counts()) <= from && t.elapsed() < WAKE_DEADLINE {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         h.lift_landing_holds_from_handle();
@@ -23144,6 +23151,7 @@ fn a_wait_for_a_held_seal_is_woken_by_the_seal() {
             db.put(format!("key-{k:05}").as_bytes(), b"value");
         }
         db.commit().unwrap();
+        db.set_wait_floor(WAKE_FLOOR);
         let before = db.wake_counts().seal;
         db.hold_seal_landing(true);
         let lift = lift_once_parked(db.reader().unwrap(), before.0, |c| c.seal.0);
@@ -23208,6 +23216,7 @@ fn room_wake(name: &str, fail: bool) {
         db.put(format!("key-{k:05}").as_bytes(), b"value");
     }
     db.commit().unwrap();
+    db.set_wait_floor(WAKE_FLOOR);
     let before = db.wake_counts().room;
     let lift = lift_once_parked(db.reader().unwrap(), before.0, |c| c.room.0);
     let sealed = db.seal();
@@ -23263,12 +23272,12 @@ fn a_writers_wait_for_room_is_woken_by_the_segment_works_error() {
     fill(&mut db, 0);
     db.seal().unwrap();
     fill(&mut db, 2000);
+    db.set_wait_floor(WAKE_FLOOR);
     let before = db.wake_counts().room;
     let h = db.reader().unwrap();
     let post = std::thread::spawn(move || {
         let t = std::time::Instant::now();
-        while h.wake_counts().room.0 <= before.0 && t.elapsed() < std::time::Duration::from_secs(60)
-        {
+        while h.wake_counts().room.0 <= before.0 && t.elapsed() < WAKE_DEADLINE {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         h.put_segment_work_err("a merge failed (posted by the test)");
@@ -23324,12 +23333,12 @@ fn a_writers_wait_for_room_is_woken_by_a_stop_alone() {
     fill(&mut db, 2000);
     let paused = db.pause_segment_work().expect("the segment work paused");
     assert!(db.panic_segment_work(), "the panic queued behind the pause");
+    db.set_wait_floor(WAKE_FLOOR);
     let before = db.wake_counts().room;
     let h = db.reader().unwrap();
     let go = std::thread::spawn(move || {
         let t = std::time::Instant::now();
-        while h.wake_counts().room.0 <= before.0 && t.elapsed() < std::time::Duration::from_secs(60)
-        {
+        while h.wake_counts().room.0 <= before.0 && t.elapsed() < WAKE_DEADLINE {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         drop(paused);

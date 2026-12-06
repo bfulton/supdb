@@ -105,6 +105,8 @@ fn a_merge_planned_with_fences_a_landing_old_takes_the_partitions_standing_after
             db.plan_joins_merge(true);
         }
         if round == 2 {
+            // The join's one way out its wake (`Reader::set_wait_floor`).
+            db.set_wait_floor(std::time::Duration::from_secs(30));
             joins_from = Some(db.wake_counts().merge);
         }
         db.seal().unwrap();
