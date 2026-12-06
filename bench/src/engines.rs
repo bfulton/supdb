@@ -478,6 +478,17 @@ pub trait ThreadReader {
     fn get(&mut self, key: &[u8]) -> Res<usize>;
     /// Bytes visited scanning `n` entries from `from`.
     fn range(&mut self, from: &[u8], n: usize) -> Res<usize>;
+    /// Read what was committed since this handle began reading: nothing
+    /// for an engine whose every read takes the state standing at it
+    /// (supdb's `Reader`, RocksDB, FASTER), and for LMDB a new read
+    /// transaction in place of the one held, which pins the version it
+    /// began at and every page a writer frees after it. The reads beside
+    /// a writer ask it after each commit (`run::beside_rewrite`), so every
+    /// engine's reads see the last commit and no reader holds a writer's
+    /// pages back.
+    fn fresh(&mut self) -> Res<()> {
+        Ok(())
+    }
 }
 
 /// Becomes a `ThreadReader` on the thread that calls it; see
@@ -7564,17 +7575,39 @@ fn lmdb_range(db: LmdbDb, r: &heed::RoTxn<'_>, from: &[u8], n: usize) -> Res<usi
 /// A reader thread's LMDB: a read transaction begun on the thread, over
 /// the shared environment it holds a handle to.
 struct LmdbReader {
+    env: heed::Env,
     db: LmdbDb,
-    txn: heed::RoTxn<'static>,
+    txn: Option<heed::RoTxn<'static>>,
+}
+
+#[cfg(feature = "lmdb")]
+impl LmdbReader {
+    fn txn(&self) -> Res<&heed::RoTxn<'static>> {
+        self.txn
+            .as_ref()
+            .ok_or_else(|| "lmdb reader: no read transaction".to_string())
+    }
 }
 
 #[cfg(feature = "lmdb")]
 impl ThreadReader for LmdbReader {
     fn get(&mut self, key: &[u8]) -> Res<usize> {
-        lmdb_get(self.db, &self.txn, key)
+        lmdb_get(self.db, self.txn()?, key)
     }
     fn range(&mut self, from: &[u8], n: usize) -> Res<usize> {
-        lmdb_range(self.db, &self.txn, from, n)
+        lmdb_range(self.db, self.txn()?, from, n)
+    }
+    fn fresh(&mut self) -> Res<()> {
+        // The old transaction ends before the new one begins: a thread
+        // holds one read slot.
+        self.txn = None;
+        self.txn = Some(
+            self.env
+                .clone()
+                .static_read_txn()
+                .map_err(|e| e.to_string())?,
+        );
+        Ok(())
     }
 }
 
@@ -7697,8 +7730,12 @@ impl Engine for Lmdb {
         let env = self.env.clone();
         let db = self.db;
         Ok(Box::new(move || {
-            let txn = env.static_read_txn().map_err(|e| e.to_string())?;
-            Ok(Box::new(LmdbReader { db, txn }) as Box<dyn ThreadReader>)
+            let txn = env.clone().static_read_txn().map_err(|e| e.to_string())?;
+            Ok(Box::new(LmdbReader {
+                env,
+                db,
+                txn: Some(txn),
+            }) as Box<dyn ThreadReader>)
         }))
     }
     fn thread_writers(&mut self, n: usize) -> Res<Vec<WriterOpener<'_>>> {
@@ -10587,6 +10624,27 @@ mod tests {
             assert_eq!(e.get(&key(i)).unwrap(), 100, "key {i}");
         }
         assert_eq!(e.range(&key(0), 20_000).unwrap(), 10_002 * 100);
+        drop(e);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// LMDB's thread reader reads the version its transaction began at
+    /// until it is asked for the last commit, and then reads that.
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn lmdbs_thread_reader_sees_a_later_commit_once_freshened() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-fresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut e = Lmdb::create(&root.join("lmdb"), 1).unwrap();
+        let val = [3u8; 100];
+        e.write_batch(&[(b"a", &val)]).unwrap();
+        let mut r = (e.thread_reader().unwrap())().unwrap();
+        e.write_batch(&[(b"b", &val)]).unwrap();
+        assert_eq!(r.get(b"a").unwrap(), 100);
+        assert_eq!(r.get(b"b").unwrap(), 0, "the held version predates b");
+        r.fresh().unwrap();
+        assert_eq!(r.get(b"b").unwrap(), 100);
+        drop(r);
         drop(e);
         let _ = std::fs::remove_dir_all(&root);
     }

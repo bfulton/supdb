@@ -14,8 +14,8 @@ The workloads below, plus four floors. Each yields one or more quantities.
 
 | workload | shape | quantities |
 |---|---|---|
-| `load` | n keys in key order, 100-byte values, a commit per batch under the arm's guarantee | ops/s, device bytes written per byte stored, bytes on disk per byte stored |
-| `load-shuffled` | the same keys in shuffled order | ops/s |
+| `load` | n keys in key order, 100-byte values, a commit per batch under the arm's guarantee | ops/s, device bytes written per byte stored, bytes on disk per byte stored, p99 µs of a commit |
+| `load-shuffled` | the same keys in shuffled order | ops/s, p99 µs of a commit |
 | `read` | uniform point reads over the loaded set, on one thread and again on each of the class's reader-thread counts: two, doubling, one fewer than its cores | reads/s, p99 µs; reads/s per thread count |
 | `scan` | `size/100` scans of 100 entries, from uniform random starts, on one thread; `size` scans a thread again on each of the class's reader-thread counts | entries/s; entries/s per thread count |
 | `ycsb` | mixes A–F in YCSB's core proportions but not its key distributions, on the loaded store: a Zipfian over the key space itself (the hot keys the lowest, contiguous) and D's reads uniform, a sixth of the keys in operations per mix | ops/s per mix |
@@ -25,6 +25,7 @@ The workloads below, plus four floors. Each yields one or more quantities.
 | `scan-lag` | on the store the shuffled load leaves, the keys updated in slices to 0, 1, 10 and 100% of the store, each slice a burst of batches followed by the `scan` workload's scans with nothing merged between | entries/s of each point's scans; updates/s of each point's burst |
 | `recover` | a fresh store given the `load` workload's batches by a process of its own, each committed under the arm's guarantee with no sync behind the last, and one batch more staged and never committed; the process killed there, and the store it left opened in the run's process | open ms, first read µs; for a buffered arm, acknowledged batches not recovered |
 | `recover-shuffled` | the same after the `load-shuffled` workload's batches | the same |
+| `beside` | on the store the lag sweep leaves, last: the arm's own handle updates keys drawn uniformly over the store, a store's worth (the divided count out of core), in batches, while one thread of its own reads keys drawn uniformly, every read and every commit timed; the reader takes the last commit before the read that follows it (`ThreadReader::fresh`, a new read transaction for LMDB and nothing for the engines whose every read takes the state standing), so each engine's reads see what its own handle would and no reader holds a writer's pages | reads/s, p50, p99 and p99.9 µs of a read; p99 and p99.9 µs of a commit; updates/s |
 | `wal-floor` | framed 1,000-record batches appended to one file, one `fdatasync` each, no engine | ops/s |
 | `scan-floor` | one `mmap` sequential walk of a file the top rung's size (capped at 4 GiB), no engine | bytes/s |
 | `mem-floor` | one dependent load at a time around a permutation of a 64 MiB buffer's cache lines, no engine | chases/s |

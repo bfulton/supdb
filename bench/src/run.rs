@@ -174,10 +174,16 @@ pub struct Passes {
     /// before it, where it reads as off.
     #[serde(default)]
     pub read_cold: bool,
+    /// The tails beside the segment work (`beside_rewrite`): point reads
+    /// on one thread while the arm's own handle rewrites the store, each
+    /// read and each commit timed. Absent from a plan written before it,
+    /// where it reads as off.
+    #[serde(default)]
+    pub beside: bool,
 }
 
 impl Passes {
-    pub const NAMES: [&'static str; 12] = [
+    pub const NAMES: [&'static str; 13] = [
         "load",
         "read",
         "read-threaded",
@@ -190,6 +196,7 @@ impl Passes {
         "lag",
         "recover",
         "mixes-threaded",
+        "beside",
     ];
 
     pub fn all() -> Passes {
@@ -207,6 +214,7 @@ impl Passes {
             mixes_threaded: false,
             threads_held: true,
             read_cold: true,
+            beside: true,
         }
     }
 
@@ -246,6 +254,7 @@ impl Passes {
             mixes_threaded: false,
             threads_held: false,
             read_cold: false,
+            beside: false,
         };
         let mut any = false;
         for name in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -263,6 +272,7 @@ impl Passes {
                 "lag" => p.lag = true,
                 "recover" => p.recover = true,
                 "mixes-threaded" => p.mixes_threaded = true,
+                "beside" => p.beside = true,
                 other => {
                     return Err(format!(
                         "no pass named {other:?}; the passes are {}",
@@ -1491,6 +1501,28 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
     if let Some(a) = one.appended_per_record {
         s.push(AUDIT_WORKLOAD, sz, arm, g, ("appended_per_record", "1"), a);
     }
+    s.push(
+        "load",
+        sz,
+        arm,
+        g,
+        ("commit_p99_us", "µs"),
+        one.load_commit_p99_us,
+    );
+    s.push(
+        "load-shuffled",
+        sz,
+        arm,
+        g,
+        ("commit_p99_us", "µs"),
+        one.shuffled_commit_p99_us,
+    );
+    if let Some(b) = &one.beside {
+        for (q, x) in b.quantities() {
+            let unit = if q.ends_with("_us") { "µs" } else { "ops/s" };
+            s.push(BESIDE_WORKLOAD, sz, arm, g, (q, unit), x);
+        }
+    }
     if let Some((l, b)) = one.sst_levels {
         s.push(
             AUDIT_WORKLOAD,
@@ -2228,6 +2260,49 @@ pub struct OnePass {
     /// before its reads.
     #[serde(default)]
     sst_levels: Option<(u64, u64)>,
+    /// The tails of a commit through each load, microseconds: the p99 of
+    /// the ordered load's commits and of the shuffled load's, NaN where
+    /// the load did not run. Absent from a pass taken before them.
+    #[serde(with = "nan_null", default = "nan")]
+    load_commit_p99_us: f64,
+    #[serde(with = "nan_null", default = "nan")]
+    shuffled_commit_p99_us: f64,
+    /// The tails beside the segment work (`beside_rewrite`), none where the
+    /// pass left them out.
+    #[serde(default)]
+    beside: Option<Beside>,
+}
+
+/// What a read and a commit cost while the store rewrites itself
+/// (`beside_rewrite`): the reads' count, their rate and their p50, p99
+/// and p99.9, the commits' p99 and p99.9, in microseconds, and the
+/// updates' rate.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Beside {
+    reads: u64,
+    commits: u64,
+    reads_s: f64,
+    read_p50_us: f64,
+    read_p99_us: f64,
+    read_p999_us: f64,
+    commit_p99_us: f64,
+    commit_p999_us: f64,
+    updates_s: f64,
+}
+
+impl Beside {
+    /// The quantities as the row names them, under `BESIDE_WORKLOAD`.
+    fn quantities(&self) -> [(&'static str, f64); 7] {
+        [
+            ("reads_per_s", self.reads_s),
+            ("p50_us", self.read_p50_us),
+            ("p99_us", self.read_p99_us),
+            ("p999_us", self.read_p999_us),
+            ("commit_p99_us", self.commit_p99_us),
+            ("commit_p999_us", self.commit_p999_us),
+            ("updates_per_s", self.updates_s),
+        ]
+    }
 }
 
 /// What one recovery read (`recover_store`): the open of a store its
@@ -2289,6 +2364,17 @@ impl OnePass {
         if let Some((l, b)) = self.sst_levels {
             v.push((format!("{AUDIT_WORKLOAD} sst_levels"), l as f64));
             v.push((format!("{AUDIT_WORKLOAD} sst_files_below_l0"), b as f64));
+        }
+        for (q, x) in [
+            ("load commit_p99_us", self.load_commit_p99_us),
+            ("load-shuffled commit_p99_us", self.shuffled_commit_p99_us),
+        ] {
+            if !x.is_nan() {
+                v.push((q.into(), x));
+            }
+        }
+        for (q, x) in self.beside.iter().flat_map(Beside::quantities) {
+            v.push((format!("{BESIDE_WORKLOAD} {q}"), x));
         }
         for (pct, x) in &self.scan_lag {
             v.push((format!("scan-lag entries_per_s_lag{pct}pct"), *x));
@@ -2874,7 +2960,7 @@ fn ordered_load(
     plan: &Plan,
     payload: &Payload,
     counting: &mut Counting<'_>,
-) -> Result<(f64, Option<u64>), String> {
+) -> Result<(f64, Option<u64>, f64), String> {
     // The device's writes across the load (`bench/DESIGN.md`): the
     // filesystem synced before the first batch, so that the window holds
     // nothing an earlier pass left the kernel to write, and again after
@@ -2893,7 +2979,7 @@ fn ordered_load(
     let d0 = dev();
     let c0 = counting.begin();
     e.ordered_load(true)?;
-    let (secs, process) = load(e, size, plan, payload, |i| i)?;
+    let (secs, process, commit_p99_us) = load(e, size, plan, payload, |i| i)?;
     e.ordered_load(false)?;
     let d1 = dev();
     env::sync_filesystem(&counting.store_dir)?;
@@ -2916,10 +3002,11 @@ fn ordered_load(
         );
     }
     zpages_refusal(arm, size, ZStage::Loaded, e.zpages_state())?;
-    Ok((secs, device))
+    Ok((secs, device, commit_p99_us))
 }
 
-/// The pass's second store loaded in a shuffled order, its seconds returned.
+/// The pass's second store loaded in a shuffled order, its seconds and the
+/// p99 of its commits in microseconds returned.
 /// Then the question whether a forced arm's form covers it: the store is the
 /// one a shuffled load's merges wrote, and the form's `sync` gives up on a
 /// store whose merges outlast its rounds, so the lag sweep that follows
@@ -2931,13 +3018,135 @@ fn shuffled_load(
     plan: &Plan,
     payload: &Payload,
     counting: &mut Counting<'_>,
-) -> Result<f64, String> {
+) -> Result<(f64, f64), String> {
     let perm = Permutation::new(size, 0x5EED);
     let c0 = counting.begin();
-    let (secs, _) = load(e, size, plan, payload, |i| perm.at(i))?;
+    let (secs, _, commit_p99_us) = load(e, size, plan, payload, |i| perm.at(i))?;
     counting.end(c0, "load-shuffled", "", None, size);
     zpages_refusal(arm, size, ZStage::Shuffled, e.zpages_state())?;
-    Ok(secs)
+    Ok((secs, commit_p99_us))
+}
+
+/// The workload of the tails beside the segment work (`beside_rewrite`).
+pub const BESIDE_WORKLOAD: &str = "beside";
+const BESIDE_READ_SEED: u64 = 0xBE51;
+const BESIDE_WRITE_SEED: u64 = 0xBE52;
+const BESIDE_VALUE_SEED: u64 = 0xBE53;
+
+/// The tails of a read and of a commit while the store rewrites itself:
+/// the arm's own handle updates the divided count of keys drawn uniformly
+/// over the store (`Plan::divided`), a store's worth in core, in batches
+/// of the plan's size with each commit timed, while one thread of its own
+/// reads keys drawn uniformly over the store and times each read, from
+/// the moment the reader is ready to the last commit. What runs beside
+/// them is whatever the writes set off: supdb's seals and merges, RocksDB's
+/// flushes and compactions, LMDB's page reuse. The reader asks for the
+/// last commit before each read that follows one (`ThreadReader::fresh`),
+/// inside that read's time, so a read sees what a read through the arm's
+/// own handle would. Every key was loaded with a value of the plan's size
+/// and every update writes one, so a read that hands back anything else is
+/// an error, not a sample.
+fn beside_rewrite(
+    e: &mut dyn Engine,
+    arm: &str,
+    size: u64,
+    plan: &Plan,
+    payload: &Payload,
+) -> Result<Beside, String> {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+    let km = plan.keymap(size);
+    let opener = e.thread_reader()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(AtomicBool::new(false));
+    let commits = Arc::new(AtomicU64::new(0));
+    let want = plan.value_size;
+    let reader = {
+        let (stop, ready, commits, km) = (stop.clone(), ready.clone(), commits.clone(), km.clone());
+        std::thread::Builder::new()
+            .name("beside-reader".into())
+            .spawn(move || -> Result<(Hist, u64, f64), String> {
+                // Ready is said whatever the open did, so the writer never
+                // waits on a reader that failed.
+                let r = opener();
+                ready.store(true, Ordering::Release);
+                let mut r = r?;
+                let mut g = KeyGen::new(KeyDist::Uniform, size, BESIDE_READ_SEED);
+                let mut kb = [0u8; KEY_SIZE];
+                let mut h = Hist::new();
+                let (mut seen, mut n) = (0u64, 0u64);
+                let t = Instant::now();
+                while !stop.load(Ordering::Acquire) {
+                    km.key_into(g.next(), &mut kb);
+                    let t0 = Instant::now();
+                    let c = commits.load(Ordering::Acquire);
+                    if c != seen {
+                        r.fresh()?;
+                        seen = c;
+                    }
+                    let got = r.get(&kb)?;
+                    h.record(t0.elapsed().as_nanos() as u64);
+                    if got != want {
+                        return Err(format!(
+                            "a read beside the rewrite handed back {got} bytes of a key \
+                             loaded with {want}"
+                        ));
+                    }
+                    n += 1;
+                }
+                Ok((h, n, t.elapsed().as_secs_f64()))
+            })
+            .map_err(|e| e.to_string())?
+    };
+    while !ready.load(Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    let updates = plan.divided(size);
+    let mut g = KeyGen::new(KeyDist::Uniform, size, BESIDE_WRITE_SEED);
+    let mut vrng = Rng::new(BESIDE_VALUE_SEED);
+    let mut buf = Batch::with_capacity(plan.batch, payload.value_size());
+    let mut kb = [0u8; KEY_SIZE];
+    let mut ch = Hist::new();
+    phase_mark(arm, BESIDE_WORKLOAD, "start");
+    let t = Instant::now();
+    let wrote = (|| -> Result<(), String> {
+        for i in 0..updates {
+            km.key_into(g.next(), &mut kb);
+            buf.push(&kb, payload.get(&mut vrng));
+            if buf.len() == plan.batch || i + 1 == updates {
+                let t0 = Instant::now();
+                buf.flush_updates(e)?;
+                ch.record(t0.elapsed().as_nanos() as u64);
+                commits.fetch_add(1, Ordering::Release);
+            }
+        }
+        Ok(())
+    })();
+    let secs = t.elapsed().as_secs_f64();
+    stop.store(true, Ordering::Release);
+    phase_mark(arm, BESIDE_WORKLOAD, "end");
+    let read = reader
+        .join()
+        .map_err(|_| format!("{arm} at {size}: the reader beside the rewrite panicked"))?;
+    wrote?;
+    let (h, reads, read_secs) = read.map_err(|e| format!("{arm} at {size}: {e}"))?;
+    if reads == 0 {
+        return Err(format!(
+            "{arm} at {size}: the reader beside the rewrite read nothing in {secs:.3} s of writes"
+        ));
+    }
+    let us = |h: &Hist, p: f64| h.percentile(p) as f64 / 1e3;
+    Ok(Beside {
+        reads,
+        commits: ch.len(),
+        reads_s: reads as f64 / read_secs,
+        read_p50_us: us(&h, 50.0),
+        read_p99_us: us(&h, 99.0),
+        read_p999_us: us(&h, 99.9),
+        commit_p99_us: us(&ch, 99.0),
+        commit_p999_us: us(&ch, 99.9),
+        updates_s: updates as f64 / secs,
+    })
 }
 
 /// How a pass in a process of its own ended: with its result, or killed
@@ -3241,7 +3450,8 @@ fn one_pass(
     // which does not recover from its checkpoint here) runs no recovery
     // workload, which is a store reopened after its writer was killed.
     let can_reopen = e.features().reopen_for_write;
-    let (load_s, wrote) = ordered_load(e.as_mut(), arm, size, plan, payload, &mut counting)?;
+    let (load_s, wrote, load_commit_p99_us) =
+        ordered_load(e.as_mut(), arm, size, plan, payload, &mut counting)?;
     let stored = size as f64 * (KEY_SIZE + plan.value_size) as f64;
     // Read here so that this and the device bytes describe one moment: what
     // the engine wrote to get there, and what it occupies having got there.
@@ -3586,17 +3796,20 @@ fn one_pass(
     let mut burst_lag = Vec::with_capacity(LAG_PCT.len());
     let mut prime_b = f64::NAN;
     let mut shuf_s = f64::NAN;
+    let mut shuffled_commit_p99_us = f64::NAN;
     // An arm that writes once and in order takes neither: its shuffled
     // load is left the NaN a phase not run leaves, and a sweep asked of it
     // is refused by its first update.
-    if (passes.load && !engines::write_once(arm)) || passes.lag {
+    let mut beside = None;
+    if (passes.load && !engines::write_once(arm)) || passes.lag || passes.beside {
         prime_b = prime_fresh_pool(prime_bytes_for(size, plan.bound_bytes()))?;
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         engines::set_store_keys(size);
         engines::set_store_bound(plan.bound_bytes());
         engines::set_store_value(plan.value_size as u64);
         let mut e = engines::open(arm, dir, map_gb)?;
-        shuf_s = shuffled_load(e.as_mut(), arm, size, plan, payload, &mut counting)?;
+        (shuf_s, shuffled_commit_p99_us) =
+            shuffled_load(e.as_mut(), arm, size, plan, payload, &mut counting)?;
         // What the shuffled load freed, returned before the sweep: its
         // merges at ten million keys left 742 MB of freed memory in the
         // allocator's arenas, the engine holding 11 of it, and under a
@@ -3620,6 +3833,14 @@ fn one_pass(
                 &mut burst_lag,
                 rewarm_at.lag,
             )?;
+        }
+        // The tails beside the segment work, last on this store, so that
+        // no cell before it is of a store it rewrote.
+        if passes.beside && !engines::write_once(arm) {
+            let c0 = counting.begin();
+            let got = beside_rewrite(e.as_mut(), arm, size, plan, payload)?;
+            counting.end(c0, BESIDE_WORKLOAD, "", None, got.reads);
+            beside = Some(got);
         }
         for (name, v) in e.counters() {
             match counters.iter_mut().find(|(n, _)| *n == name) {
@@ -3705,6 +3926,17 @@ fn one_pass(
         bound_room_above: None,
         appended_per_record: appended.filter(|_| passes.load),
         sst_levels: sst_levels.filter(|_| passes.load),
+        load_commit_p99_us: if passes.load {
+            load_commit_p99_us
+        } else {
+            f64::NAN
+        },
+        shuffled_commit_p99_us: if passes.load {
+            shuffled_commit_p99_us
+        } else {
+            f64::NAN
+        },
+        beside,
         prime_us_per_page: prime_a.max(prime_b),
         rewarms,
         load_ops_s: if passes.load {
@@ -5797,14 +6029,17 @@ pub fn replay_row<E: Engine>(
 /// buffered arm's number includes getting its tail to the device once. Returns
 /// (seconds, the bytes the process dirtied, from `/proc/self/io`'s
 /// `write_bytes`), the second for the `loadbytes` line alone: a count of
-/// pages dirtied is not what the device wrote (`ordered_load`).
+/// pages dirtied is not what the device wrote (`ordered_load`), and the
+/// p99 of its commits in microseconds: each batch's flush, its commit,
+/// timed alone (the last, short batch with them, and the closing `sync`
+/// not, which is the load's and no commit's).
 fn load(
     e: &mut dyn Engine,
     size: u64,
     plan: &Plan,
     payload: &Payload,
     order: impl Fn(u64) -> u64,
-) -> Result<(f64, u64), String> {
+) -> Result<(f64, u64, f64), String> {
     let mut vrng = Rng::new(0xE1);
     let mut buf = Batch::with_capacity(plan.batch, payload.value_size());
     let mut kb = [0u8; KEY_SIZE];
@@ -5812,6 +6047,7 @@ fn load(
     let io0 = IoCounters::read_now();
     let t = Instant::now();
     let (mut tc, mut tfirst, mut tmax, mut nc) = (0f64, 0f64, 0f64, 0usize);
+    let mut commits = Hist::new();
     let flt0 = minflt_self();
     let cpu0 = thread_cpu_us();
     phase_mark(e.name(), "load", "start");
@@ -5821,7 +6057,9 @@ fn load(
         if buf.len() == plan.batch {
             let t0 = Instant::now();
             buf.flush(e)?;
-            let d = t0.elapsed().as_secs_f64();
+            let el = t0.elapsed();
+            commits.record(el.as_nanos() as u64);
+            let d = el.as_secs_f64();
             if nc == 0 {
                 tfirst = d;
             }
@@ -5831,8 +6069,13 @@ fn load(
         }
     }
     let t0 = Instant::now();
+    let last = !buf.is_empty();
     buf.flush(e)?;
-    tc += t0.elapsed().as_secs_f64();
+    let el = t0.elapsed();
+    if last {
+        commits.record(el.as_nanos() as u64);
+    }
+    tc += el.as_secs_f64();
     let flt_c = minflt_self().saturating_sub(flt0);
     let cpu_c = thread_cpu_us().saturating_sub(cpu0);
     phase_mark(e.name(), "load", "sync");
@@ -5858,7 +6101,7 @@ fn load(
         );
     }
     let dirtied = IoCounters::read_now().since(&io0).write_bytes;
-    Ok((secs, dirtied))
+    Ok((secs, dirtied, commits.percentile(99.0) as f64 / 1e3))
 }
 
 /// The durable-write floor: the load's records, framed as length-prefixed
@@ -7133,7 +7376,25 @@ mod tests {
             "p99_us",
             "entries_per_s",
             "bytes_per_s",
+            "commit_p99_us",
+            "appended_per_record",
+            "sst_levels",
+            "sst_files_below_l0",
         ] {
+            assert!(gate::higher_is_better(q).is_some(), "{q}");
+        }
+        let b = Beside {
+            reads: 1,
+            commits: 1,
+            reads_s: 1.0,
+            read_p50_us: 1.0,
+            read_p99_us: 1.0,
+            read_p999_us: 1.0,
+            commit_p99_us: 1.0,
+            commit_p999_us: 1.0,
+            updates_s: 1.0,
+        };
+        for (q, _) in b.quantities() {
             assert!(gate::higher_is_better(q).is_some(), "{q}");
         }
     }
@@ -7613,7 +7874,7 @@ mod tests {
             files: 12,
             ..ZState::default()
         };
-        assert!(phase(Some(covered)).unwrap() >= 0.0);
+        assert!(phase(Some(covered)).unwrap().0 >= 0.0);
         assert!(
             phase(None).is_ok(),
             "an engine with no form is asked nothing"
@@ -7922,6 +8183,131 @@ mod tests {
         assert_eq!(short(9_000, false, 0), Ok(1));
         let why = short(9_400, false, 0).unwrap_err();
         assert!(why.contains("holds batch 9 in part"), "{why}");
+    }
+
+    /// An engine for the reads beside a rewrite: each batch it is handed
+    /// waits a little, as a commit does, and its thread reader hands back
+    /// `got` bytes for any key, failing at its open where `open_fails`,
+    /// and counts the times it is asked for the last commit.
+    struct Rewriting {
+        batches: u64,
+        got: usize,
+        open_fails: bool,
+        freshened: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    struct RewritingReader {
+        got: usize,
+        freshened: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl engines::ThreadReader for RewritingReader {
+        fn get(&mut self, _: &[u8]) -> engines::Res<usize> {
+            Ok(self.got)
+        }
+        fn range(&mut self, _: &[u8], _: usize) -> engines::Res<usize> {
+            Ok(0)
+        }
+        fn fresh(&mut self) -> engines::Res<()> {
+            self.freshened
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    impl Engine for Rewriting {
+        fn name(&self) -> &'static str {
+            "rewriting"
+        }
+        fn features(&self) -> engines::Features {
+            engines::Features {
+                durable_commit: true,
+                transactions: false,
+                checksums: false,
+                reopen_for_write: false,
+                read_your_writes: true,
+                ordered_scan: true,
+            }
+        }
+        fn write_batch(&mut self, _: &[(&[u8], &[u8])]) -> engines::Res<()> {
+            self.batches += 1;
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            Ok(())
+        }
+        fn get(&mut self, _: &[u8]) -> engines::Res<usize> {
+            Ok(0)
+        }
+        fn range(&mut self, _: &[u8], _: usize) -> engines::Res<usize> {
+            Ok(0)
+        }
+        fn sync(&mut self) -> engines::Res<()> {
+            Ok(())
+        }
+        fn size_bytes(&self) -> u64 {
+            0
+        }
+        fn thread_reader(&self) -> engines::Res<engines::ReaderOpener> {
+            let (got, fails, freshened) = (self.got, self.open_fails, self.freshened.clone());
+            Ok(Box::new(move || {
+                if fails {
+                    return Err("the reader would not open".into());
+                }
+                Ok(Box::new(RewritingReader { got, freshened }) as Box<dyn engines::ThreadReader>)
+            }))
+        }
+    }
+
+    fn rewriting(got: usize, open_fails: bool) -> Rewriting {
+        Rewriting {
+            batches: 0,
+            got,
+            open_fails,
+            freshened: Default::default(),
+        }
+    }
+
+    /// The reads beside a rewrite run from the reader's readiness to the
+    /// last commit: every commit is timed, the reader read throughout,
+    /// and it took the last commit before the read after each one, never
+    /// more often than there were commits.
+    #[test]
+    fn reads_beside_a_rewrite_are_timed_and_see_each_commit() {
+        let plan = Plan::new(Scale::Quick, vec![], 5_000, 4);
+        let payload = Payload::new(100, 0.5, 0xE1);
+        let mut e = rewriting(100, false);
+        let b = beside_rewrite(&mut e, "rewriting", 5_000, &plan, &payload).unwrap();
+        assert_eq!(e.batches, 5, "a store's worth in batches of a thousand");
+        assert_eq!(b.commits, 5);
+        assert!(b.reads > 0 && b.reads_s > 0.0);
+        let fresh = e.freshened.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            (1..=5).contains(&fresh),
+            "freshened {fresh} times over 5 commits"
+        );
+        assert!(b.read_p50_us <= b.read_p99_us && b.read_p99_us <= b.read_p999_us);
+        assert!(
+            b.commit_p99_us >= 2_000.0,
+            "a commit waits 2 ms: {}",
+            b.commit_p99_us
+        );
+        assert!(b.commit_p99_us <= b.commit_p999_us);
+        assert!(b.updates_s > 0.0);
+    }
+
+    /// A read beside the rewrite that hands back anything but the plan's
+    /// value is an error naming what it read, and a reader that fails to
+    /// open is the pass's error, with the writer not left waiting on it.
+    #[test]
+    fn a_reader_beside_the_rewrite_that_lies_or_fails_fails_the_pass() {
+        let plan = Plan::new(Scale::Quick, vec![], 2_000, 4);
+        let payload = Payload::new(100, 0.5, 0xE1);
+        let why =
+            beside_rewrite(&mut rewriting(99, false), "liar", 2_000, &plan, &payload).unwrap_err();
+        assert!(why.contains("handed back 99 bytes"), "{why}");
+        assert!(why.contains("liar at 2000"), "{why}");
+        let why =
+            beside_rewrite(&mut rewriting(100, true), "shut", 2_000, &plan, &payload).unwrap_err();
+        assert!(why.contains("would not open"), "{why}");
     }
 
     /// An engine that records what a mix asks of it, in order: the keys
