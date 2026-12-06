@@ -10706,6 +10706,13 @@ mod tests {
             e.write_batch(&items).unwrap();
         }
         e.sync().unwrap();
+        // Nothing the flushes queued is pending or running once it returns.
+        for p in [
+            "rocksdb.compaction-pending",
+            "rocksdb.num-running-compactions",
+        ] {
+            assert_eq!(e.db.property_int_value(p).unwrap(), Some(0), "{p}");
+        }
         let (levels, below) = e.sst_levels().unwrap();
         assert!(
             below > 0,

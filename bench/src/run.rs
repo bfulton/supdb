@@ -8402,9 +8402,26 @@ mod tests {
         assert!(b.updates_s > 0.0);
     }
 
+    /// A load's commits are each timed, the short last batch with them:
+    /// every commit of the stub waits 2 ms, so the p99 is at least that,
+    /// and a load of one short batch has one commit to time.
+    #[test]
+    fn a_loads_commits_are_timed_whole() {
+        let plan = Plan::new(Scale::Quick, vec![], 2_500, 4);
+        let payload = Payload::new(100, 0.5, 0xE1);
+        let mut e = rewriting(100, false);
+        let (_, _, p99) = load(&mut e, 2_500, &plan, &payload, |i| i).unwrap();
+        assert_eq!(e.batches, 3);
+        assert!(p99 >= 2_000.0, "{p99}");
+        let mut e = rewriting(100, false);
+        let (_, _, p99) = load(&mut e, 10, &plan, &payload, |i| i).unwrap();
+        assert_eq!(e.batches, 1);
+        assert!(p99 >= 2_000.0, "a load of one short batch times it: {p99}");
+    }
+
     /// A read beside the rewrite that hands back anything but the plan's
     /// value is an error naming what it read, and a reader that fails to
-    /// open is the pass's error, with the writer not left waiting on it.
+    /// open is the pass's error.
     #[test]
     fn a_reader_beside_the_rewrite_that_lies_or_fails_fails_the_pass() {
         let plan = Plan::new(Scale::Quick, vec![], 2_000, 4);
