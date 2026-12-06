@@ -197,8 +197,9 @@ use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::onefile::{self, ExtFile, One};
+use super::pager::secret::Secret;
 pub use super::pager::PagerCounts;
-use super::pager::{self, Back, Paged, Pager};
+use super::pager::{self, Back, Paged, Pager, SecretAead};
 use crate::bytes::Paging;
 
 /// The length of a key the store draws for itself or for a file.
@@ -215,7 +216,9 @@ pub(crate) type Token = [u8; 16];
 pub(crate) type FileKey = (Token, [u8; WRAPPED]);
 
 type DynAead = dyn Aead + Send + Sync;
-type Maker = dyn Fn(&[u8; KEY]) -> Box<DynAead> + Send + Sync;
+/// A cipher made from a key the store drew, placed where its key schedule
+/// is left out of a core file and swap (`pager::secret`).
+type Maker = dyn Fn(&[u8; KEY]) -> Result<SecretAead> + Send + Sync;
 
 /// The cipher a live store is kept under.
 ///
@@ -235,7 +238,9 @@ type Maker = dyn Fn(&[u8; KEY]) -> Box<DynAead> + Send + Sync;
 /// ```
 #[derive(Clone)]
 pub struct StoreCipher {
-    master: Arc<DynAead>,
+    /// The caller's cipher where it was placed, or why it could not be:
+    /// answered where the store is made or opened (`StoreCipher::master`).
+    master: Arc<std::result::Result<SecretAead, String>>,
     data: Arc<Maker>,
     key_id: u64,
     cache: Option<u64>,
@@ -258,9 +263,14 @@ impl StoreCipher {
         A: Aead + Send + Sync + 'static,
         D: Fn(&[u8; KEY]) -> A + Send + Sync + 'static,
     {
+        // The caller's cipher moved where its key schedule stays out of a
+        // core file and swap, as every cipher the store makes is. Where
+        // that memory cannot be had the failure is kept, and answered
+        // where the store is made or opened (`master`).
+        let master = pager::secret_aead(move || master).map_err(|e| e.to_string());
         StoreCipher {
             master: Arc::new(master),
-            data: Arc::new(move |k| Box::new(data(k)) as Box<DynAead>),
+            data: Arc::new(move |k| pager::secret_aead(|| data(k))),
             key_id: 0,
             cache: None,
             beside: false,
@@ -362,6 +372,18 @@ impl StoreCipher {
     }
 }
 
+impl StoreCipher {
+    /// The caller's cipher, or the failure to place it.
+    fn master(&self) -> Result<&DynAead> {
+        match &*self.master {
+            Ok(m) => Ok(&**m),
+            Err(e) => Err(Error::other(format!(
+                "the caller's cipher could not be placed in memory kept out of a core file: {e}"
+            ))),
+        }
+    }
+}
+
 impl std::fmt::Debug for StoreCipher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "StoreCipher {{ key_id: {} }}", self.key_id)
@@ -373,28 +395,22 @@ impl std::fmt::Debug for StoreCipher {
 /// leaves no copy of the key behind: the one place it lies is the place
 /// the drop zeroes. What the caller's cipher makes of it (a key schedule)
 /// is the cipher's to wipe.
-struct Key(Box<[u8; KEY]>);
+struct Key(Secret<[u8; KEY]>);
 
 impl Key {
     /// A key of zeroes, to be filled where it lies.
-    fn zeroed() -> Key {
-        Key(Box::new([0u8; KEY]))
+    fn zeroed() -> Result<Key> {
+        Secret::place(|| [0u8; KEY]).map(Key)
     }
 
     fn draw() -> Result<Key> {
-        let mut k = Key::zeroed();
+        let mut k = Key::zeroed()?;
         random(&mut k.0[..])?;
         Ok(k)
     }
-}
 
-impl Drop for Key {
-    fn drop(&mut self) {
-        for b in self.0.iter_mut() {
-            // SAFETY: a write through a live reference; volatile so that it
-            // is not taken for a dead store.
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
+    fn bytes(&self) -> &[u8; KEY] {
+        &self.0
     }
 }
 
@@ -513,13 +529,17 @@ fn unseal(aead: &DynAead, aad: &[u8], sealed: &[u8]) -> Option<crypt::Wiped> {
 /// it held is not a key: copied straight into a `Key`, and the unsealed
 /// bytes zeroed.
 fn unseal_key(aead: &DynAead, aad: &[u8], sealed: &[u8]) -> Option<Key> {
-    let plain = unseal(aead, aad, sealed)?;
-    if plain.0.len() != KEY {
+    if sealed.len() != NONCE + KEY + TAG {
         return None;
     }
-    let mut key = Key::zeroed();
-    key.0.copy_from_slice(&plain.0);
-    Some(key)
+    let nonce: [u8; NONCE] = sealed[..NONCE].try_into().unwrap();
+    let tag: [u8; TAG] = sealed[NONCE + KEY..].try_into().unwrap();
+    // Opened where the key stays, so that its plaintext is never anywhere
+    // else; a key that does not open drops there, zeroed.
+    let mut key = Key::zeroed().ok()?;
+    key.0.copy_from_slice(&sealed[NONCE..NONCE + KEY]);
+    aead.decrypt(&nonce, aad, &mut key.0[..], &tag)
+        .then_some(key)
 }
 
 // ---------------------------------------------------------------- marker --
@@ -606,7 +626,7 @@ pub fn key_id(dir: &Path) -> Result<Option<u64>> {
 pub fn rewrap(dir: &Path, from: &StoreCipher, to: &StoreCipher) -> Result<()> {
     let bytes = std::fs::read(dir.join(MARKER))?;
     marker_key_id(&bytes)?;
-    let key = unseal_key(&*from.master, &bytes[..MARKER_HEAD], &bytes[MARKER_HEAD..]).ok_or_else(
+    let key = unseal_key(from.master()?, &bytes[..MARKER_HEAD], &bytes[MARKER_HEAD..]).ok_or_else(
         || {
             Error::new(
                 ErrorKind::PermissionDenied,
@@ -626,7 +646,7 @@ fn write_marker(dir: &Path, cipher: &StoreCipher, store_id: &[u8; 16], key: &Key
     let mut nonce = [0u8; NONCE];
     random(&mut nonce)?;
     let mut bytes = head.to_vec();
-    bytes.extend_from_slice(&seal(&*cipher.master, nonce, &head, &key.0[..]));
+    bytes.extend_from_slice(&seal(cipher.master()?, nonce, &head, &key.0[..]));
     let tmp = dir.join(format!("{MARKER}.tmp"));
     {
         let mut f = OsFile::create(&tmp)?;
@@ -814,7 +834,7 @@ pub(crate) struct Vault {
     /// The directory the engine is given: the marker's path.
     decoy: PathBuf,
     /// The cipher under the store's own key.
-    store: Box<DynAead>,
+    store: SecretAead,
     data: Arc<Maker>,
     files: Mutex<HashMap<String, Entry>>,
     nonces: Mutex<Nonces>,
@@ -1536,7 +1556,7 @@ impl Write for Ahead {
 }
 
 impl Vault {
-    fn new(real: &Path, store: Box<DynAead>, cipher: &StoreCipher) -> Result<Vault> {
+    fn new(real: &Path, store: SecretAead, cipher: &StoreCipher) -> Result<Vault> {
         let coming = Arc::new(Coming::default());
         Ok(Vault {
             real: real.to_path_buf(),
@@ -1608,7 +1628,7 @@ impl Vault {
     }
 
     /// The envelope `disk` names as the cache reads it, under `aead`.
-    fn env_back(&self, disk: &Disk, aead: Box<DynAead>) -> Result<Back> {
+    fn env_back(&self, disk: &Disk, aead: SecretAead) -> Result<Back> {
         let name = disk.name();
         match self.one() {
             Some(one) => {
@@ -1685,7 +1705,7 @@ impl Vault {
         let mut store_id = [0u8; 16];
         random(&mut store_id)?;
         write_marker(real, cipher, &store_id, &key)?;
-        Vault::new(real, (cipher.data)(&key.0), cipher)?.register()
+        Vault::new(real, (cipher.data)(key.bytes())?, cipher)?.register()
     }
 
     /// The store in `real` opened under `cipher`: the marker read, and the
@@ -1706,7 +1726,7 @@ impl Vault {
         };
         marker_key_id(&bytes)?;
         let key = unseal_key(
-            &*cipher.master,
+            cipher.master()?,
             &bytes[..MARKER_HEAD],
             &bytes[MARKER_HEAD..],
         )
@@ -1717,7 +1737,7 @@ impl Vault {
                      was changed",
             )
         })?;
-        Vault::new(real, (cipher.data)(&key.0), cipher)?.register()
+        Vault::new(real, (cipher.data)(key.bytes())?, cipher)?.register()
     }
 
     fn nonce(&self) -> Result<[u8; NONCE]> {
@@ -1785,7 +1805,9 @@ impl Vault {
         let key = self
             .unwrap(&Vault::file_aad(&disk.token), &disk.wrapped)
             .ok_or_else(|| refused("a file's key does not unwrap under the store's"))?;
-        Ok(self.env_back(disk, (self.data)(&key.0))?.named(disk.name()))
+        Ok(self
+            .env_back(disk, (self.data)(key.bytes())?)?
+            .named(disk.name()))
     }
 
     /// A view of the file beside the cache, read in order under `hold`
@@ -2095,7 +2117,7 @@ impl Vault {
         // Nothing is made durable in a store whose read met a changed
         // byte: the seal that would write this answers the failure.
         self.pager.check()?;
-        let aead = (self.data)(&key.0);
+        let aead = (self.data)(key.bytes())?;
         let len = mem.metadata()?.len();
         // Under a key of the file's own, which has no name of the caller's.
         let opts = EncryptOptions::default();
@@ -2906,7 +2928,12 @@ impl Vault {
         let wrapped = self.wrap(&log_aad(id, kind), &key)?;
         let as_chained = self.wrap(&log_aad(id, chained), &key)?;
         Ok((
-            LogCipher::new((self.data)(&key.0), id, as_chained, self.pager.clone())?,
+            LogCipher::new(
+                (self.data)(key.bytes())?,
+                id,
+                as_chained,
+                self.pager.clone(),
+            )?,
             wrapped,
         ))
     }
@@ -2927,7 +2954,7 @@ impl Vault {
         };
         let as_chained = self.wrap(&log_aad(id, chained), &key)?;
         Ok(Some(LogCipher::new(
-            (self.data)(&key.0),
+            (self.data)(key.bytes())?,
             id,
             as_chained,
             self.pager.clone(),
@@ -2951,6 +2978,8 @@ impl Counts {
             swept: get(&self.swept),
             late: get(&self.late),
             expected: get(&self.expected),
+            secret_maps: pager::secret::counts().0,
+            secret_unlocked: pager::secret::counts().1,
             cache,
         }
     }
@@ -2985,6 +3014,13 @@ pub struct CipherCounts {
     /// merge's outputs and a form file's build, each said where its file
     /// was opened, for the cache to give way ahead of.
     pub expected: u64,
+    /// The mappings the process made for its keys and the ciphers made of
+    /// them (`pager::secret`), each left out of a core file, and of those
+    /// the ones whose lock against swap the platform refused
+    /// (`RLIMIT_MEMLOCK`): a key in one of them can reach swap. Of the
+    /// process, not of this store.
+    pub secret_maps: u64,
+    pub secret_unlocked: u64,
     /// The cache the store reads through: what it may hold and holds, and
     /// what it has decrypted and given back.
     pub cache: PagerCounts,
@@ -3126,7 +3162,7 @@ impl<'a> LogStream<'a> {
 /// this open of it writes -- eight bytes drawn at the open and a count, so
 /// a file reopened after a crash never meets a nonce its torn tail used.
 pub(crate) struct LogCipher {
-    aead: Box<DynAead>,
+    aead: SecretAead,
     id: u64,
     nonces: Nonces,
     /// The file's key wrapped as of the chained kind, which the header is
@@ -3139,7 +3175,7 @@ pub(crate) struct LogCipher {
 
 impl LogCipher {
     fn new(
-        aead: Box<DynAead>,
+        aead: SecretAead,
         id: u64,
         chained: [u8; WRAPPED],
         pager: Arc<Pager>,
