@@ -4155,6 +4155,9 @@ fn a_seal_laid_a_batch_at_a_time_writes_the_record_at_a_times_bytes() {
             // are read.
             seal_snapshot_far: true,
             l0_trigger: usize::MAX,
+            // One seed for both stores, whose files are compared byte for
+            // byte.
+            hash_seed: Some([1, 2]),
             ..common::files(wal_arm())
         };
         let mut db = Db::create(&d, opts).unwrap();
@@ -19611,6 +19614,9 @@ fn the_lean_direct_run_writes_the_walks_bytes() {
                 sync,
                 close_readable_inline: inline,
                 inline_bytes: 128 << 10,
+                // One seed for every shape, whose files are compared byte
+                // for byte.
+                hash_seed: Some([1, 2]),
                 ..common::options()
             };
             let mut db = Db::create(&d, opts.clone()).unwrap();

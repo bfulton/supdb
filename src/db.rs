@@ -28,6 +28,7 @@
 //! manifest does not name, swept at open, beside a log that replays it,
 //! and replay skips what the manifest covers by sequence number.
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::io::{Read, Result, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -1512,7 +1513,17 @@ pub struct Options {
     pub direct_ingest: bool,
     /// How the store writes its segments (`SegmentOptions`): the block size,
     /// the checksums and the write piece a seal's and a merge's writers use.
+    /// Its `seed` is the store's to draw, a seal and a merge each their own,
+    /// and is not read here.
     pub segment: SegmentOptions,
+    /// The seed the store's hashes are keyed by, pinned: every table and
+    /// every segment the store writes takes the seed of these two words,
+    /// where without them each draws its own that nobody can predict
+    /// (`Options::draw_seed`). For a count that must walk the same index in
+    /// two builds (`scripts/cost.sh`) and a test that holds two stores to
+    /// one byte, and for nothing a store anyone can reach should run under.
+    #[doc(hidden)]
+    pub hash_seed: Option<[u64; 2]>,
     /// Whether the open verifies each segment's key section against its
     /// checksum row (`BlobOptions::verify_index`): the CRC-32C of every 16
     /// KiB piece of the section, four pieces hashed at a time
@@ -4545,10 +4556,21 @@ impl Options {
         }
     }
 
+    /// A seed for a table, or for the segments a merge or a run writes:
+    /// one nobody can predict, or the pinned one (`hash_seed`). Drawn where
+    /// a table is made and where a writer's keys are about to be fixed,
+    /// never on a read.
+    fn draw_seed(&self) -> flatindex::Seed {
+        match self.hash_seed {
+            None => flatindex::Seed::draw(),
+            Some(w) => flatindex::Seed::from_words(w),
+        }
+    }
+
     fn block_shape(&self, pool: &Option<std::sync::Arc<blocks::BlockPool>>) -> BlockShape {
         BlockShape {
             index_populated: self.index_populated,
-            seed: self.segment.seed.unwrap_or_else(flatindex::Seed::draw),
+            seed: self.draw_seed(),
             pool: pool.clone(),
         }
     }
@@ -4588,6 +4610,7 @@ impl Default for Options {
             seal_max_pct: 10,
             direct_ingest: true,
             segment: SegmentOptions::default(),
+            hash_seed: None,
             l0_trigger: 4,
             verify_at_open: true,
             compact: true,
@@ -7959,7 +7982,8 @@ pub(crate) struct BlockedBloom {
     magic: u64,
 }
 
-/// A Bloom built from FNV words as they come: `add` takes each word,
+/// A Bloom built from key index words as they come (`Seg::word`): `add`
+/// takes each word,
 /// hints the word's block to the core and sets the bits
 /// of the word taken `BLOOM_AHEAD` adds before, whose block has arrived
 /// meanwhile -- a block is a random line of a filter of three hundred and
@@ -7984,7 +8008,7 @@ impl BloomFill {
         }
     }
 
-    /// One key by its FNV word (`key_hash`).
+    /// One key by its key index word.
     #[inline]
     fn add(&mut self, h: u64) {
         self.bloom.prefetch_word(h);
@@ -8069,7 +8093,7 @@ impl BlockedBloom {
         crate::flatindex::key_hash(key)
     }
 
-    /// The hash's second half: the finalizer that spreads an FNV word.
+    /// The hash's second half: the finalizer that spreads a key's word.
     fn finalize(h: u64) -> u64 {
         let h = (h ^ (h >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
         h ^ (h >> 31)
@@ -8080,7 +8104,7 @@ impl BlockedBloom {
     }
 
     /// The filter a walk of a segment's keys would build, from the keys'
-    /// FNV words the segment writer kept for the index (`key_hash`): what
+    /// words the segment writer kept for the index (`Seed::hash`): what
     /// the landing takes instead of walking the records it just wrote,
     /// which was three quarters of the segment work's time over an
     /// ordered load. The fill asks ahead (`BloomFill`).
@@ -8099,7 +8123,7 @@ impl BlockedBloom {
         prefetch_lines(self.blocks[bi].as_ptr() as *const u8, 64);
     }
 
-    /// One key by its FNV word (`key_hash`), as `from_key_words` adds each.
+    /// One key by its key index word, as `from_key_words` adds each.
     fn add_word(&mut self, h: u64) {
         let (bi, probes) = self.slots_of(BlockedBloom::finalize(h));
         for (w, m) in probes {
@@ -8138,8 +8162,8 @@ impl BlockedBloom {
     /// `maybe_contains` for a key whose hash (`BlockedBloom::hash`) the
     /// caller has: a point read through a form file hashes its key once
     /// for the key table and for this.
-    /// `maybe_contains` for a key whose FNV word (`key_hash`) the caller
-    /// has: a point read hashes its key once for every source.
+    /// `maybe_contains` for a key whose word in the segment's key index
+    /// (`Seg::word`) the caller has.
     #[inline]
     fn maybe_contains_word(&self, fnv: u64) -> bool {
         self.maybe_contains_hash(BlockedBloom::finalize(fnv))
@@ -14523,31 +14547,37 @@ impl Seg {
         self.bloom.as_ref().is_none_or(|b| b.maybe_contains(key))
     }
 
-    /// This segment's key index word for `key`, whose word under the
-    /// store's seed a read took (`KeyWord`): that word where the segment was
-    /// written under the same seed, every segment the store's open wrote,
-    /// and the key hashed again by the segment's own hash otherwise
-    /// (`Seg::rehash`).
+    /// This segment's key index word for `key`, by the word the read holds
+    /// (`KeyWord`): that word where the segment's seed is the one it was
+    /// taken under -- a segment sealed from the table the read took it
+    /// from, or one beside the segment the read hashed for last -- and the
+    /// key hashed again under this segment's seed otherwise, which the
+    /// read then holds for the pieces after it (`Seg::rehash`).
     #[inline(always)]
-    fn word(&self, key: &[u8], kw: KeyWord) -> u64 {
-        if self.seed_words == Some(kw.seed) {
-            kw.h
+    fn word(&self, key: &[u8], kw: &Cell<KeyWord>) -> u64 {
+        let w = kw.get();
+        if self.seed_words == Some(w.seed) {
+            w.h
         } else {
-            self.rehash(key)
+            self.rehash(key, kw)
         }
     }
 
-    /// `key`'s word by this segment's own hash: a segment another open
-    /// wrote, under its seed, or one from before seeds, by FNV-1a.
-    #[cold]
+    /// `key`'s word by this segment's own hash, held by the read where the
+    /// hash is keyed; a segment from before seeds hashes by FNV-1a, which
+    /// no other source takes.
     #[inline(never)]
-    fn rehash(&self, key: &[u8]) -> u64 {
-        self.key_hash.hash(key)
+    fn rehash(&self, key: &[u8], kw: &Cell<KeyWord>) -> u64 {
+        let h = self.key_hash.hash(key);
+        if let Some(seed) = self.seed_words {
+            kw.set(KeyWord { h, seed });
+        }
+        h
     }
 
     /// `may_hold` for a key whose word (`KeyWord`) the caller has taken.
     #[inline(always)]
-    fn may_hold_kw(&self, key: &[u8], kw: KeyWord) -> bool {
+    fn may_hold_kw(&self, key: &[u8], kw: &Cell<KeyWord>) -> bool {
         if self.below_lo(key) {
             return false;
         }
@@ -14564,7 +14594,7 @@ impl Seg {
     /// will load first here: the filter's block, where the segment has a
     /// filter, else the index's first hash slot. Nothing is read.
     #[inline]
-    fn prefetch_probe(&self, key: &[u8], kw: KeyWord) {
+    fn prefetch_probe(&self, key: &[u8], kw: &Cell<KeyWord>) {
         match &self.bloom {
             Some(b) => b.prefetch_word(self.word(key, kw)),
             None => self.prefetch_slot(key, kw),
@@ -14576,7 +14606,7 @@ impl Seg {
     /// nothing is read, and nothing is asked of an index without a slot
     /// table.
     #[inline]
-    fn prefetch_slot(&self, key: &[u8], kw: KeyWord) {
+    fn prefetch_slot(&self, key: &[u8], kw: &Cell<KeyWord>) {
         if let Some(a) = self.slot_addr(self.word(key, kw)) {
             prefetch_lines(a as *const u8, crate::flatindex::SLOT_BYTES);
         }
@@ -14645,7 +14675,8 @@ struct BlockShape {
     /// The hash index populated for writing as it is mapped
     /// (`Options::index_populated`).
     index_populated: bool,
-    /// The seed the index hashes keys by (`flatindex::Seed`): the store's.
+    /// The seed the index hashes keys by (`flatindex::Seed`), drawn for
+    /// the table its shape makes (`Options::draw_seed`).
     seed: flatindex::Seed,
     /// The store's pool of blocks its tables gave back (`BLOCK_POOL_BYTES`);
     /// none where it keeps none.
@@ -15466,6 +15497,16 @@ impl<'a> Entry<'a> {
 const SLIM_FAT: u64 = 1 << 63;
 const SLIM_REC_SHIFT: u32 = 32;
 const SLIM_KLEN_SHIFT: u32 = 16;
+
+/// The slots a table's first index has (`MemTable::new_with`).
+const INDEX_FIRST_SLOTS: usize = 1024;
+
+/// Whether an index of `slots` slots holding `len` entries is full: past
+/// half, where the next put grows it to twice the slots.
+#[inline(always)]
+fn index_full(len: usize, slots: usize) -> bool {
+    len * 2 > slots
+}
 
 /// The index's slot for a hash, from the half the entry keeps.
 fn slot_of(hash: u64, mask: usize) -> usize {
@@ -17493,13 +17534,13 @@ impl MemTable {
         // A shared table's value arena and index on huge pages, where it
         // asks: the two a probe loads from.
         let huge = shared.is_some_and(|(_, _, h)| h);
-        let slots = shared.map_or(1024, |(cap, want, _)| {
+        let slots = shared.map_or(INDEX_FIRST_SLOTS, |(cap, want, _)| {
             let slots = if want > 0 {
                 want
             } else {
                 2 * cap / SHARED_ENTRY_BYTES
             };
-            slots.max(1024).next_power_of_two()
+            slots.max(INDEX_FIRST_SLOTS).next_power_of_two()
         });
         MemTable {
             seed,
@@ -18466,7 +18507,7 @@ impl MemTable {
     /// the table is at half load.
     fn index_insert(&self, w: Writing<'_>, hash: u64, id: usize, rd: &Readers) {
         let idx = self.index().expect("a hashed table has an index");
-        let idx = if self.len() * 2 > idx.slots.len() {
+        let idx = if index_full(self.len(), idx.slots.len()) {
             self.rebuild_index(w, rd)
         } else {
             idx
@@ -18486,7 +18527,7 @@ impl MemTable {
     /// into by `index_insert`.
     fn index_insert_at(&self, w: Writing<'_>, hash: u64, id: usize, vacant: usize, rd: &Readers) {
         let idx = self.index().expect("a hashed table has an index");
-        if self.len() * 2 > idx.slots.len() {
+        if index_full(self.len(), idx.slots.len()) {
             return self.index_insert(w, hash, id, rd);
         }
         debug_assert_eq!(
@@ -19251,14 +19292,22 @@ impl MemTable {
         mem_hash_of(self.seed.hash(key))
     }
 
-    /// `hash` for a key whose word `kw` the caller has taken. Every table
-    /// of a store is made under the store's seed, the one a read takes its
-    /// word by.
+    /// `hash` for a key whose word the read holds (`KeyWord`): that word
+    /// where it was taken under this table's seed, and the key hashed
+    /// again under it otherwise, which the read then holds. Each table
+    /// draws its own seed, so a read over a frozen table hashes again.
     #[inline(always)]
-    fn hash_with(&self, key: &[u8], kw: KeyWord) -> u64 {
-        debug_assert_eq!(kw.seed, self.seed.words(), "a word under the table's seed");
-        debug_assert_eq!(kw.h, self.seed.hash(key), "the key's word");
-        mem_hash_of(kw.h)
+    fn hash_with(&self, key: &[u8], kw: &Cell<KeyWord>) -> u64 {
+        let w = kw.get();
+        if w.seed == self.seed.words() {
+            return mem_hash_of(w.h);
+        }
+        let h = self.seed.hash(key);
+        kw.set(KeyWord {
+            h,
+            seed: self.seed.words(),
+        });
+        mem_hash_of(h)
     }
 
     fn probe_or_vacant(&self, hash: u64, key: &[u8]) -> std::result::Result<usize, usize> {
@@ -25988,10 +26037,6 @@ struct Shared {
     retired: RetireList<Box<State>>,
     /// Which form a read takes (`ZGate`).
     zgate: ZGate,
-    /// The seed the store's tables and the segments it writes hash keys
-    /// by (`SegmentOptions::seed`), drawn at the open: the one a read
-    /// hashes its key by.
-    seed: flatindex::Seed,
     /// The store's pool of blocks its tables gave back,
     /// turned off with the gate.
     block_pool: Option<std::sync::Arc<blocks::BlockPool>>,
@@ -33920,9 +33965,10 @@ impl Reader {
     /// reached has tombstones, and the value pass probed the live table,
     /// the frozen tables and each piece's filter a second time, 1,658
     /// instructions a read against 1,492 by callgrind.
-    /// A frozen table's hash of `key`, the table's own (`MemTable::hash`):
-    /// from the key's FNV word, and for a sixteen-byte key in a table that
-    /// folds, the fold.
+    /// A frozen table's hash of `key`, under the table's own seed
+    /// (`MemTable::hash_with`): the read's word where it was taken under
+    /// that seed, and the key hashed again otherwise, since each table
+    /// draws its own.
     ///
     /// The general reads took the live table's hash for the frozen ones,
     /// on the word that every table of a store has one shape. While a run
@@ -33938,7 +33984,7 @@ impl Reader {
     /// lengths (`tests/db.rs`,
     /// `a_frozen_tables_sixteen_byte_key_is_read_beside_an_open_run`).
     #[inline(always)]
-    fn frozen_hash(fr: &MemTable, key: &[u8], kw: KeyWord) -> u64 {
+    fn frozen_hash(fr: &MemTable, key: &[u8], kw: &Cell<KeyWord>) -> u64 {
         fr.hash_with(key, kw)
     }
 
@@ -33948,7 +33994,7 @@ impl Reader {
         st: &'s State,
         l0: &[std::sync::Arc<Seg>],
         key: &[u8],
-        kw: KeyWord,
+        kw: &Cell<KeyWord>,
         hash: u64,
         mem_empty: bool,
         holds: impl Fn(&Seg) -> bool,
@@ -34098,8 +34144,9 @@ impl Reader {
     }
 
     /// The partition's slot asked for ahead of the live table's probe
-    /// where the last read fell below the table: the key's FNV word and
-    /// partition, for the read below it, where the ask was made.
+    /// where the last read fell below the table: the key's word under the
+    /// live table's seed (`KeyWord`) and partition, for the read below
+    /// it, where the ask was made.
     #[inline(always)]
     fn fall_ask(&self, st: &State, key: &[u8]) -> Option<(KeyWord, usize)> {
         if !((self.lean_fell.get() || self.opts.shared_fall_always)
@@ -34108,13 +34155,13 @@ impl Reader {
         {
             return None;
         }
-        let kw = KeyWord::of(&self.shared.seed, key);
+        let kw = Cell::new(KeyWord::of(&st.mem.seed, key));
         let at = st.part_of(key);
         if let Some(seg) = st.segs[..st.parts].get(at) {
-            seg.prefetch_slot(key, kw);
+            seg.prefetch_slot(key, &kw);
         }
         self.fall_asks.set(self.fall_asks.get() + 1);
-        Some((kw, at))
+        Some((kw.get(), at))
     }
 
     /// The point read of `key` below the lean probe of a shared table:
@@ -34147,7 +34194,7 @@ impl Reader {
     /// partitions tile the key space and the one placed holds the key in
     /// its range.
     #[inline(always)]
-    fn placed_may_hold(&self, seg: &Seg, key: &[u8], kw: KeyWord) -> bool {
+    fn placed_may_hold(&self, seg: &Seg, key: &[u8], kw: &Cell<KeyWord>) -> bool {
         debug_assert!(!seg.below_lo(key) && seg.hi.as_ref().is_none_or(|h| key < h.as_slice()));
         seg.bloom.as_ref().is_none_or(|b| b.maybe_contains_word(seg.word(key, kw)))
     }
@@ -34201,8 +34248,8 @@ impl Reader {
         if self.opts.zpages != ZPages::Off && self.z_on() {
             return None;
         }
-        // The key's FNV word, which every source takes, and the key's
-        // partition and the pieces over it with the asks for the lines
+        // The key's word (`KeyWord`), which every source of its seed takes,
+        // and the key's partition and the pieces over it with the asks for the lines
         // their probes will load first, before the live table's probe: both
         // taken already where the read asked for its partition ahead of the
         // live table (`pre`). The live table
@@ -34210,10 +34257,10 @@ impl Reader {
         // others their asks' lead: timed by kind under the held log at
         // three hundred thousand keys, F's gets read 0.99x and 0.95x of
         // this order and the scrambled mixes' 1.04-1.16x slower.
-        let kw = match pre {
+        let kw = &Cell::new(match pre {
             Some((kw, _)) => kw,
-            None => KeyWord::of(&self.shared.seed, key),
-        };
+            None => KeyWord::of(&mem.seed, key),
+        });
         let (at, l0) = match pre {
             Some((_, at)) => Reader::place_at(st, key, at, kw, false),
             None => Reader::place(st, key, kw),
@@ -34393,7 +34440,7 @@ impl Reader {
         if l0.len() > LAYERS_PIECES {
             return None;
         }
-        let kw = KeyWord::of(&self.shared.seed, key);
+        let kw = &Cell::new(KeyWord::of(&mem.seed, key));
         let mh = mem.hash_with(key, kw);
         for seg in l0 {
             seg.prefetch_probe(key, kw);
@@ -34471,7 +34518,7 @@ impl Reader {
     /// live table: `None`, with nothing handed to
     /// `f`, for every other store, which `read_sources` reads. With
     /// `live_absent`, the shared table's lean probe has found no record of
-    /// the key in the live table, which is then left unread. `pre` is the key's FNV word and
+    /// the key in the live table, which is then left unread. `pre` is the key's word and
     /// partition where the read took them ahead of the live table's probe.
     #[inline(always)]
     fn read_lone<F: FnMut(&[u8])>(
@@ -34506,10 +34553,10 @@ impl Reader {
             return None;
         }
         // The key's word, which the live table and the partition both take.
-        let kw = match pre {
+        let kw = &Cell::new(match pre {
             Some((kw, _)) => kw,
-            None => KeyWord::of(&self.shared.seed, key),
-        };
+            None => KeyWord::of(&mem.seed, key),
+        });
         // The live table over the partition: the key's chain there read
         // once, newest first to its newest tombstone, which masks the
         // partition; then the partition where none does, and the chain's
@@ -34551,7 +34598,7 @@ impl Reader {
     /// the read's places for it, since as a closure it was a call and fifty
     /// instructions of every read.
     #[inline(always)]
-    fn place<'s>(st: &'s State, key: &[u8], kw: KeyWord) -> (usize, &'s [std::sync::Arc<Seg>]) {
+    fn place<'s>(st: &'s State, key: &[u8], kw: &Cell<KeyWord>) -> (usize, &'s [std::sync::Arc<Seg>]) {
         let at = st.part_of(key);
         Reader::place_at(st, key, at, kw, true)
     }
@@ -34563,7 +34610,7 @@ impl Reader {
         st: &'s State,
         key: &[u8],
         at: usize,
-        kw: KeyWord,
+        kw: &Cell<KeyWord>,
         ask_slot: bool,
     ) -> (usize, &'s [std::sync::Arc<Seg>]) {
         let (segs, np) = (&st.segs, st.parts);
@@ -34594,13 +34641,14 @@ impl Reader {
     fn read_sources<F: FnMut(&[u8])>(&self, st: &State, key: &[u8], mut f: F) -> Result<u64> {
         let (segs, mem) = (&st.segs, &*st.mem);
         let mem_empty = mem.is_empty();
-        // The key's FNV word once, every source's hash taken from it: each
-        // source hashing the key itself, a byte at a time and a multiply a
+        // The key's word once for every source of one seed (`KeyWord`),
+        // and once more for each other seed the read meets: each source
+        // hashing the key itself by FNV, a byte at a time and a multiply a
         // byte, three times over a read that met a piece, was a fifth of
         // the scrambled D mix's thread at a hundred and three hundred
         // thousand keys, where the unscrambled D, with no piece, put a
         // twenty-fifth on it.
-        let kw = KeyWord::of(&self.shared.seed, key);
+        let kw = &Cell::new(KeyWord::of(&mem.seed, key));
         let hash = if mem_empty {
             0
         } else {
@@ -42409,7 +42457,7 @@ impl Reader {
         let mem_empty = mem.is_empty();
         // One hash for every source and their first lines asked for
         // together, as the read takes them.
-        let kw = KeyWord::of(&self.shared.seed, key);
+        let kw = &Cell::new(KeyWord::of(&mem.seed, key));
         let hash = if mem_empty {
             0
         } else {
@@ -43593,6 +43641,9 @@ impl Db {
         let mut s = opts.segment.clone();
         // A store's jobs map their large arrays whatever its memory.
         s.buffers_mapped = true;
+        // A seed of the writer's own, drawn as its keys are about to be
+        // fixed; a seal stamps the table's in its place (`Db::seal_frozen`).
+        s.seed = Some(opts.draw_seed());
         s
     }
 
@@ -43603,10 +43654,6 @@ impl Db {
     #[inline(never)]
     pub fn create(dir: &Path, mut opts: Options) -> Result<Db> {
         check_options(&opts)?;
-        // The seed every hash of a key in this store is keyed by from here:
-        // its tables', and the key index of every segment it writes, so a
-        // read over all of them hashes a key once (`SegmentOptions::seed`).
-        opts.segment.seed.get_or_insert_with(flatindex::Seed::draw);
         let starts_random = opts.read_advice.starts_random();
         // The door (tests/data/door.txt): the store's real directory, which holds the marker before
         // any vault exists.
@@ -43795,7 +43842,6 @@ impl Db {
             z_convert_ask: AtomicU64::new(0),
             z_redrop_owe: std::sync::atomic::AtomicBool::new(false),
             zgate: ZGate::new(opts.zpages),
-            seed: opts.segment.seed.expect("the open drew the store's seed"),
             block_pool: block_pool.clone(),
             asks: AskCounts::default(),
             run_remaps: AtomicU64::new(0),
@@ -44155,10 +44201,6 @@ impl Db {
     /// before the open removes anything.
     pub fn open(dir: &Path, mut opts: Options) -> Result<Db> {
         check_options(&opts)?;
-        // The seed every hash of a key in this store is keyed by from here:
-        // its tables', and the key index of every segment it writes, so a
-        // read over all of them hashes a key once (`SegmentOptions::seed`).
-        opts.segment.seed.get_or_insert_with(flatindex::Seed::draw);
         // Before anything is read, the store held to the way it is asked
         // to open. Under the kernel's key, the directory held to the key.
         // With none, an encrypted directory whose key the kernel does not
@@ -45262,7 +45304,6 @@ impl Db {
             z_convert_ask: AtomicU64::new(0),
             z_redrop_owe: std::sync::atomic::AtomicBool::new(false),
             zgate: ZGate::new(opts.zpages),
-            seed: opts.segment.seed.expect("the open drew the store's seed"),
             block_pool: block_pool.clone(),
             asks: AskCounts::default(),
             run_remaps: AtomicU64::new(0),
@@ -48937,6 +48978,11 @@ impl Db {
         let dir = self.dir.clone();
         let mut opts = Db::segment_opts(&self.opts);
         self.shared.job_buffers(&mut opts);
+        // The pieces stamp the table's seed, drawn when it was made and
+        // written by nobody since it froze: its keys are all in, so the
+        // seed may be read off the files, and a read over the table's
+        // pieces takes the word it took for the table.
+        opts.seed = Some(table.seed);
         let background_io = self.opts.background_io;
         let sync_every = self.opts.seal_sync_every;
         let inline_max = self.opts.inline_bytes;
@@ -71835,6 +71881,169 @@ mod put_index {
         }
     }
 
+    /// splitmix64, the walk tests' source of draws.
+    fn splitmix(x: u64) -> u64 {
+        let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// The walk past each key's own slot in the live table's index as it
+    /// grows by its own rule (`INDEX_FIRST_SLOTS`, `index_full`, `slot_of`)
+    /// when `n` keys are put in order under `hash`, each entry's word the
+    /// table's (`Index::word`): the mean over the keys and the longest.
+    fn walk(n: usize, hash: impl Fn(usize) -> u64) -> (f64, u64) {
+        let mut slots = vec![0u64; INDEX_FIRST_SLOTS];
+        let mut words: Vec<u64> = Vec::with_capacity(n);
+        let place = |slots: &mut Vec<u64>, w: u64| {
+            let mask = slots.len() - 1;
+            let mut i = slot_of(w, mask);
+            while slots[i] != 0 {
+                i = (i + 1) & mask;
+            }
+            slots[i] = w;
+        };
+        for id in 0..n {
+            let w = Index::word(mem_hash_of(hash(id)), id);
+            words.push(w);
+            if index_full(words.len(), slots.len()) {
+                slots = vec![0u64; slots.len() * 2];
+                for &w in &words[..id] {
+                    place(&mut slots, w);
+                }
+            }
+            place(&mut slots, w);
+        }
+        let mask = slots.len() - 1;
+        let (mut sum, mut max) = (0u64, 0u64);
+        for &w in &words {
+            let (mut i, mut d) = (slot_of(w, mask), 0u64);
+            while slots[i] != w {
+                i = (i + 1) & mask;
+                d += 1;
+            }
+            sum += d;
+            max = max.max(d);
+        }
+        (sum as f64 / n as f64, max)
+    }
+
+    /// The two-sample Kolmogorov-Smirnov statistic of `a` and `b`.
+    fn ks(a: &[f64], b: &[f64]) -> f64 {
+        let cdf = |v: &[f64], x: f64| v.iter().filter(|&&y| y <= x).count() as f64 / v.len() as f64;
+        a.iter()
+            .chain(b)
+            .map(|&x| (cdf(a, x) - cdf(b, x)).abs())
+            .fold(0.0, f64::max)
+    }
+
+    /// A family of `draws` hashes over `keys`: each draw's mean walk and
+    /// longest walk (`walk`), `hash` given the draw's number.
+    fn family(keys: &[Vec<u8>], draws: u64, hash: impl Fn(u64, &[u8], usize) -> u64) -> (Vec<f64>, Vec<f64>) {
+        (0..draws)
+            .map(|d| {
+                let (m, x) = walk(keys.len(), |i| hash(d, &keys[i], i));
+                (m, x as f64)
+            })
+            .unzip()
+    }
+
+    /// What a family of hashes must hold to over numbered keys: the mean of
+    /// its draws' mean walks within a hundredth of the reference family's,
+    /// and the two-sample Kolmogorov-Smirnov statistic of its per-draw means,
+    /// and of its per-draw longest walks, against the reference's, under
+    /// the critical value at 0.001.
+    fn walks_as_random(f: &(Vec<f64>, Vec<f64>), r: &(Vec<f64>, Vec<f64>)) -> std::result::Result<(), String> {
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+        let crit = (-(0.001f64 / 2.0).ln() / 2.0).sqrt() * (2.0 / f.0.len() as f64).sqrt();
+        let (dm, kmean, kmax) = (mean(&f.0) / mean(&r.0) - 1.0, ks(&f.0, &r.0), ks(&f.1, &r.1));
+        if dm.abs() > 0.01 || kmean >= crit || kmax >= crit {
+            return Err(format!(
+                "mean {:+.2}% of the reference's, KS {kmean:.3} on the means and {kmax:.3} on the \
+                 longest walks against {crit:.3}",
+                100.0 * dm
+            ));
+        }
+        Ok(())
+    }
+
+    /// The walk past a key's own slot over the suite's numbered keys, under
+    /// many draws of the live table's seed, is a random function's: held to
+    /// a reference family, a splitmix word for each key under each draw, by
+    /// the mean and by the two-sample Kolmogorov-Smirnov statistic of the
+    /// draws' mean and longest walks, and the reference held to linear
+    /// probing's mean displacement under an ideal hash, (1/(1-a) - 1)/2 at
+    /// load a. The draws are the first of splitmix's from fixed starts.
+    /// And the test tells a family that only looks random from one that
+    /// is: the seeded fold alone, `(a^s0)*(b^s1)` folded, whose spread
+    /// follows the draw, and the unkeyed hash before seeds, a family of one
+    /// function, each fail it.
+    #[test]
+    fn the_walk_over_numbered_keys_is_a_random_functions() {
+        const DRAWS: u64 = 128;
+        let fold = |a: u64, b: u64| {
+            let m = u128::from(a) * u128::from(b);
+            (m as u64) ^ ((m >> 64) as u64)
+        };
+        let words = |k: &[u8]| {
+            (
+                u64::from_le_bytes(k[..8].try_into().unwrap()),
+                u64::from_le_bytes(k[8..].try_into().unwrap()),
+            )
+        };
+        for n in [10_000usize, 100_000] {
+            let keys: Vec<Vec<u8>> = (0..n).map(|i| format!("{i:016}").into_bytes()).collect();
+            let reference = family(&keys, DRAWS, |d, _, i| {
+                let s = splitmix(1_000_003 + d);
+                splitmix(splitmix(s ^ i as u64).wrapping_add(s))
+            });
+            let ours = family(&keys, DRAWS, |d, k, _| {
+                flatindex::Seed::from_words([splitmix(2 * d), splitmix(2 * d + 1)]).hash(k)
+            });
+            let single = family(&keys, DRAWS, |d, k, _| {
+                let (a, b) = words(k);
+                fold(a ^ splitmix(2 * d), b ^ splitmix(2 * d + 1))
+            });
+            let before = family(&keys, DRAWS, |_, k, _| {
+                let (a, b) = words(k);
+                fold(a ^ 0x9E37_79B9_7F4A_7C15, b ^ 0xD6E8_FEB8_6659_FD93)
+            });
+            let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+            let range = |v: &[f64]| (v.iter().cloned().fold(f64::MAX, f64::min), v.iter().cloned().fold(0.0, f64::max));
+            let mut cap = INDEX_FIRST_SLOTS;
+            while index_full(n, cap) {
+                cap *= 2;
+            }
+            let load = n as f64 / cap as f64;
+            let model = (1.0 / (1.0 - load) - 1.0) / 2.0;
+            eprintln!(
+                "{n} keys, load {load:.3}: model {model:.4}; reference {:.4}, means {:.4?}, \
+                 longest {:?}; ours {:.4}, longest {:?}; the seeded fold {:.4}, longest {:?}; \
+                 before seeds {:.4}, longest {:?}",
+                mean(&reference.0),
+                range(&reference.0),
+                range(&reference.1),
+                mean(&ours.0),
+                range(&ours.1),
+                mean(&single.0),
+                range(&single.1),
+                mean(&before.0),
+                range(&before.1),
+            );
+            assert!(
+                (mean(&reference.0) / model - 1.0).abs() < 0.01,
+                "{n}: the reference family's mean walk {:.4} against the model's {model:.4}",
+                mean(&reference.0)
+            );
+            if let Err(e) = walks_as_random(&ours, &reference) {
+                panic!("{n} keys, the seeded hash: {e}");
+            }
+            assert!(walks_as_random(&single, &reference).is_err(), "{n}: the seeded fold passed");
+            assert!(walks_as_random(&before, &reference).is_err(), "{n}: the hash before seeds passed");
+        }
+    }
+
     /// A table hashes every key by its seed, the same way at the writer's
     /// entry (`MemTable::hash`) as at a reader's that has the word already
     /// (`hash_with`), and finds every key it was handed both ways, sixteen
@@ -71857,8 +72066,8 @@ mod put_index {
             })
             .collect();
         for k in &keys {
-            let kw = KeyWord::of(&test_seed(), k);
-            assert_eq!(m.hash(k), m.hash_with(k, kw), "both ends");
+            let kw = Cell::new(KeyWord::of(&test_seed(), k));
+            assert_eq!(m.hash(k), m.hash_with(k, &kw), "both ends");
             assert_eq!(m.hash(k), mem_hash(k));
             m.put(
                 unsafe { super::Writing::for_test() },
@@ -71869,11 +72078,21 @@ mod put_index {
                 false,
             );
         }
+        // Each entry holds one slot, across the rebuilds of its growth.
+        let idx = m.index().unwrap();
+        assert!(idx.slots.len() > INDEX_FIRST_SLOTS, "the index grew");
+        assert_eq!(
+            (0..idx.slots.len())
+                .filter(|&i| idx.slots[i].load(AtomicOrdering::Relaxed) != 0)
+                .count(),
+            keys.len(),
+            "a slot for each entry"
+        );
         for k in &keys {
-            let kw = KeyWord::of(&test_seed(), k);
+            let kw = Cell::new(KeyWord::of(&test_seed(), k));
             assert!(m.get(k, MemTable::ALL).is_some(), "found by its own hash");
             assert!(
-                m.get_with(m.hash_with(k, kw), k, MemTable::ALL).is_some(),
+                m.get_with(m.hash_with(k, &kw), k, MemTable::ALL).is_some(),
                 "found by the reader's"
             );
         }
