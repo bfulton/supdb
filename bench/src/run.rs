@@ -22,6 +22,7 @@ use crate::env::{self, IoCounters};
 use crate::gate;
 use crate::hist::Hist;
 use crate::ledger::{Head, Ledger, RepState};
+use crate::multi::{self, Multi, HELDOUT_WORKLOAD, MULTI_WORKLOAD};
 use crate::row::{Guarantee, Kill, MachineInfo, Measurement, Resumption, Row};
 use crate::workload::{db_key_into, KeyDist, KeyGen, KeyMap, KeyShape, Payload, Permutation, Rng};
 use crate::{ladder_from, Scale};
@@ -38,6 +39,9 @@ use std::time::Instant;
 /// can turn a byte rate into an entry rate and a key count into bytes.
 pub const KEY_SIZE: usize = 16;
 pub const VALUE_SIZE: usize = 100;
+/// The fraction of each value that compresses, the suite's half
+/// (`Plan::compress`).
+pub const COMPRESS: f64 = 0.5;
 
 /// The arm name the floors are recorded under: no engine ran.
 pub const FLOOR_ARM: &str = "floor";
@@ -180,10 +184,19 @@ pub struct Passes {
     /// where it reads as off.
     #[serde(default)]
     pub beside: bool,
+    /// Keys of several values (`multi`), on a store of their own. Absent
+    /// from a plan written before it, where it reads as off.
+    #[serde(default)]
+    pub multi: bool,
+    /// The held-out workload (`multi::HELDOUT`), on a store of its own:
+    /// never in a pairing nor in a row but a release's (`--release`), and
+    /// not a name `--passes` takes.
+    #[serde(default)]
+    pub heldout: bool,
 }
 
 impl Passes {
-    pub const NAMES: [&'static str; 13] = [
+    pub const NAMES: [&'static str; 14] = [
         "load",
         "read",
         "read-threaded",
@@ -197,6 +210,7 @@ impl Passes {
         "recover",
         "mixes-threaded",
         "beside",
+        "multi",
     ];
 
     pub fn all() -> Passes {
@@ -215,6 +229,8 @@ impl Passes {
             threads_held: true,
             read_cold: true,
             beside: true,
+            multi: true,
+            heldout: false,
         }
     }
 
@@ -255,6 +271,8 @@ impl Passes {
             threads_held: false,
             read_cold: false,
             beside: false,
+            multi: false,
+            heldout: false,
         };
         let mut any = false;
         for name in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -273,6 +291,14 @@ impl Passes {
                 "recover" => p.recover = true,
                 "mixes-threaded" => p.mixes_threaded = true,
                 "beside" => p.beside = true,
+                "multi" => p.multi = true,
+                "heldout" => {
+                    return Err(
+                        "the held-out workload is read only at a release (bench run --release), \
+                         never in a pairing or a list of passes"
+                            .to_string(),
+                    )
+                }
                 other => {
                     return Err(format!(
                         "no pass named {other:?}; the passes are {}",
@@ -381,7 +407,7 @@ impl Plan {
                 Scale::Ooc => OOC_OPS_DIV,
                 Scale::Quick | Scale::Full => 1,
             },
-            compress: 0.5,
+            compress: COMPRESS,
             keys: KeyShape::Numbered,
             bound: None,
             // The recovery workloads are the in-core scales' until a
@@ -1523,6 +1549,16 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
             s.push(BESIDE_WORKLOAD, sz, arm, g, (q, unit), x);
         }
     }
+    for (w, m) in [
+        (MULTI_WORKLOAD, &one.multi),
+        (HELDOUT_WORKLOAD, &one.heldout),
+    ] {
+        if let Some(m) = m {
+            s.push(w, sz, arm, g, ("ops_per_s", "values/s"), m.appends_s);
+            s.push(w, sz, arm, g, ("reads_per_s", "keys/s"), m.reads_s);
+            s.push(w, sz, arm, g, ("p99_us", "µs"), m.read_p99_us);
+        }
+    }
     if let Some((l, b)) = one.sst_levels {
         s.push(
             AUDIT_WORKLOAD,
@@ -2134,6 +2170,8 @@ fn row_of(
         killed: killed.to_vec(),
         resumptions: resumptions.to_vec(),
         keys: plan.keys,
+        value_size: plan.value_size,
+        compress: plan.compress,
         build: build().to_string(),
     }
 }
@@ -2271,6 +2309,12 @@ pub struct OnePass {
     /// pass left them out.
     #[serde(default)]
     beside: Option<Beside>,
+    /// Keys of several values (`multi`) and the held-out workload, none
+    /// where the pass left them out.
+    #[serde(default)]
+    multi: Option<Multi>,
+    #[serde(default)]
+    heldout: Option<Multi>,
 }
 
 /// What a read and a commit cost while the store rewrites itself
@@ -2375,6 +2419,16 @@ impl OnePass {
         }
         for (q, x) in self.beside.iter().flat_map(Beside::quantities) {
             v.push((format!("{BESIDE_WORKLOAD} {q}"), x));
+        }
+        for (w, m) in [
+            (MULTI_WORKLOAD, &self.multi),
+            (HELDOUT_WORKLOAD, &self.heldout),
+        ] {
+            if let Some(m) = m {
+                v.push((format!("{w} ops_per_s"), m.appends_s));
+                v.push((format!("{w} reads_per_s"), m.reads_s));
+                v.push((format!("{w} p99_us"), m.read_p99_us));
+            }
         }
         for (pct, x) in &self.scan_lag {
             v.push((format!("scan-lag entries_per_s_lag{pct}pct"), *x));
@@ -3907,6 +3961,57 @@ fn one_pass(
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    // Keys of several values, and at a release the held-out workload, each
+    // on a store of its own: what the store is named for, and a shape no
+    // default was chosen on (`multi`). An arm that writes once and in
+    // order takes neither.
+    let mut multi_got = None;
+    let mut heldout_got = None;
+    for (on, shape, workload, slot) in [
+        (
+            passes.multi,
+            multi::multi(plan.value_size),
+            MULTI_WORKLOAD,
+            &mut multi_got,
+        ),
+        (
+            passes.heldout,
+            multi::HELDOUT,
+            HELDOUT_WORKLOAD,
+            &mut heldout_got,
+        ),
+    ] {
+        if !on || engines::write_once(arm) {
+            continue;
+        }
+        prime_fresh_pool(prime_bytes_for(size, plan.bound_bytes()))?;
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        // An engine sized to its store is told the values it will hold:
+        // under an engine of one value a key, each is an entry of its own.
+        engines::set_store_keys(size);
+        engines::set_store_bound(plan.bound_bytes());
+        engines::set_store_value(shape.mean_size());
+        let mut e = engines::open(arm, dir, map_gb)?;
+        let c0 = counting.begin();
+        let reads = plan.divided(shape.keys_for(size));
+        let got = multi::run(
+            e.as_mut(),
+            arm,
+            size,
+            reads,
+            plan.batch,
+            &shape,
+            plan.keys,
+            plan.compress,
+        )?;
+        counting.end(c0, workload, "", None, reads);
+        *slot = Some(got);
+        drop(e);
+        release_freed_memory();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     // The recovery workloads, each on a store of its own: the ordered
     // load's batches and then the shuffled load's, committed by a process
     // that is killed where the last was acknowledged, and the store it
@@ -3937,6 +4042,8 @@ fn one_pass(
             f64::NAN
         },
         beside,
+        multi: multi_got,
+        heldout: heldout_got,
         prime_us_per_page: prime_a.max(prime_b),
         rewarms,
         load_ops_s: if passes.load {
@@ -8872,6 +8979,12 @@ mod tests {
         assert!(some.read && some.scan_threaded && some.lag);
         assert!(!some.load && !some.read_threaded && !some.scan && !some.mixes);
         assert!(!some.scan_mixed);
+        // The held-out workload is in no row of the series and no pairing,
+        // and no list of passes names it: a release's row alone runs it.
+        assert!(!Passes::all().heldout && !Passes::paired().heldout && !all.heldout);
+        let why = Passes::parse("read,heldout").unwrap_err();
+        assert!(why.contains("read only at a release"), "{why}");
+        assert!(Passes::all().multi && Passes::paired().multi);
         let err = Passes::parse("read,scna").unwrap_err();
         assert!(err.contains("scna"), "{err}");
         assert!(Passes::parse("").is_err());

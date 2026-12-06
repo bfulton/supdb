@@ -203,19 +203,31 @@ pub fn render_all(runs: &Path, out: &Path, scale: Scale) -> io::Result<Vec<Rende
     if !written.is_empty() {
         write_index(out, &written)?;
     }
-    // The newest class's set, among the classes of the numbered keys: the
-    // series the documents' figures are of. A row of another shape of keys
-    // is a series beside it, drawn under its own class above, and takes
-    // this copy only where no row of numbered keys is there to.
-    let newest = |numbered: bool| {
+    // The newest class's set, among the classes of the suite's own shape:
+    // the series the documents' figures are of. A row of another shape of
+    // keys or values is a series beside it, drawn under its own class
+    // above; the newest of ids takes a copy of its own beside it
+    // (`LATEST_IDS`), so that every figure of numbered keys has the same
+    // figure of ids at a path that survives a change of host.
+    let newest = |want: &dyn Fn(&Row) -> bool| {
         latest
             .iter()
-            .filter(|(_, r)| !numbered || r.keys.is_numbered())
+            .filter(|(_, r)| want(r))
             .max_by_key(|(_, r)| r.utc.clone())
+            .map(|(c, _)| c.clone())
     };
-    if let Some((class, _)) = newest(true).or_else(|| newest(false)) {
+    let ids = |r: &Row| r.keys == crate::workload::KeyShape::Ids && r.value_size == VALUE_SIZE;
+    let copies = [
+        (
+            newest(&|r: &Row| r.suite_shape()).or_else(|| newest(&|_: &Row| true)),
+            LATEST,
+        ),
+        (newest(&ids), LATEST_IDS),
+    ];
+    for (class, dir) in copies {
+        let Some(class) = class else { continue };
         let from = out.join(class.replace('/', "_"));
-        let to = out.join(LATEST);
+        let to = out.join(dir);
         std::fs::create_dir_all(&to)?;
         for r in written.clone() {
             if r.path.starts_with(&from) {
@@ -235,6 +247,11 @@ pub fn render_all(runs: &Path, out: &Path, scale: Scale) -> io::Result<Vec<Rende
 /// The directory under a scale's figures that holds a copy of the newest
 /// class's set.
 pub const LATEST: &str = "latest";
+
+/// The directory under a scale's figures that holds a copy of the newest
+/// set of ids (`KeyShape::Ids`), beside `LATEST`: the same figures over keys
+/// that are no run of numbers.
+pub const LATEST_IDS: &str = "latest-ids";
 
 /// The order a figure's curves are drawn in, the first last and so on
 /// top: the arms either roster names, in the rosters' order with the
@@ -907,6 +924,8 @@ mod tests {
                 killed: vec![],
                 resumptions: vec![],
                 keys: Default::default(),
+                value_size: crate::run::VALUE_SIZE,
+                compress: crate::run::COMPRESS,
                 build: String::new(),
                 measurements: vec![m("supdb", 2.0e6), m("lmdb", 1.0e6)],
             }
@@ -1022,6 +1041,8 @@ mod tests {
                 killed: vec![],
                 resumptions: vec![],
                 keys: Default::default(),
+                value_size: crate::run::VALUE_SIZE,
+                compress: crate::run::COMPRESS,
                 build: String::new(),
                 measurements,
             }

@@ -1,0 +1,377 @@
+//! Keys of several values: what the store is named for, and what no other
+//! workload of the suite writes or reads.
+//!
+//! A store of `size` values over `size / 8` keys, each key given its
+//! values one round at a time, a round a pass over the keys in an order of
+//! its own, committed in the plan's batches, so a key's values land in
+//! different commits as a log's entries for one subject do; then point
+//! reads of a key's every value. supdb appends a value to its key
+//! (`Engine::appends`) and reads a key's values with one read; an engine
+//! of one value a key is given each value under a key of its own, the key
+//! and the value's round as four bytes, big-endian, after it, so a key's
+//! values are adjacent, and reads a key's values by a scan of as many
+//! entries from its first, or by a get of each where it has no ordered
+//! scan. That is how a user of LMDB or RocksDB keeps several values a key.
+//!
+//! The held-out workload (`HELDOUT`) is the same machinery over a shape
+//! nothing else in the suite has: random ids for keys, one to sixteen
+//! values a key, and values of 8 bytes to 4 KiB drawn log-uniformly, so
+//! some lie inline and some in value blocks. It is kept out of every
+//! pairing and every row but a release's (`Passes::heldout`), so a default
+//! chosen on the rest is read once on a shape it was not chosen on.
+
+use crate::engines::{Batch, Engine};
+use crate::hist::Hist;
+use crate::workload::{mix64, KeyDist, KeyGen, KeyMap, KeyShape, Payload, Permutation, Rng};
+use std::time::Instant;
+
+/// The workload of keys of several values, in every row.
+pub const MULTI_WORKLOAD: &str = "multi";
+/// The held-out workload, in a release's row alone.
+pub const HELDOUT_WORKLOAD: &str = "heldout";
+
+/// How many values each key holds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Values {
+    /// Every key the same count.
+    Each(u32),
+    /// Each key a count drawn from one to this, as a function of the key.
+    UpTo(u32),
+}
+
+/// How long each value is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Sizes {
+    /// Every value the same length.
+    Each(usize),
+    /// Each value a length drawn log-uniformly between the two, as a
+    /// function of its key and round.
+    LogUniform(usize, usize),
+}
+
+/// A workload of keys of several values: its counts, lengths and keys.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shape {
+    pub values: Values,
+    pub sizes: Sizes,
+    /// The keys' shape; `None` for the plan's.
+    pub keys: Option<KeyShape>,
+    pub salt: u64,
+}
+
+/// The roster's workload: eight values a key of the plan's length.
+pub fn multi(value_size: usize) -> Shape {
+    Shape {
+        values: Values::Each(8),
+        sizes: Sizes::Each(value_size),
+        keys: None,
+        salt: 0x3E17,
+    }
+}
+
+/// The held-out workload's shape.
+pub const HELDOUT: Shape = Shape {
+    values: Values::UpTo(16),
+    sizes: Sizes::LogUniform(8, 4096),
+    keys: Some(KeyShape::Ids),
+    salt: 0x4E1D,
+};
+
+impl Shape {
+    /// The most values a key holds.
+    fn most(&self) -> u32 {
+        match self.values {
+            Values::Each(n) | Values::UpTo(n) => n,
+        }
+    }
+
+    /// The longest value.
+    fn longest(&self) -> usize {
+        match self.sizes {
+            Sizes::Each(n) => n,
+            Sizes::LogUniform(_, hi) => hi,
+        }
+    }
+
+    /// The keys a store of `size` values has: as many as gives it `size`
+    /// values at the mean count, at least one.
+    pub fn keys_for(&self, size: u64) -> u64 {
+        let mean2 = match self.values {
+            Values::Each(n) => 2 * n as u64,
+            Values::UpTo(n) => n as u64 + 1,
+        };
+        (size * 2 / mean2).max(1)
+    }
+
+    /// Key `k`'s count of values.
+    pub fn count(&self, k: u64) -> u32 {
+        match self.values {
+            Values::Each(n) => n,
+            Values::UpTo(n) => 1 + (mix64(k ^ self.salt) % n as u64) as u32,
+        }
+    }
+
+    /// The length of key `k`'s value of round `r`.
+    pub fn size(&self, k: u64, r: u32) -> usize {
+        match self.sizes {
+            Sizes::Each(n) => n,
+            Sizes::LogUniform(lo, hi) => {
+                let u = (mix64(k.wrapping_mul(0x9E37_79B9) ^ ((r as u64) << 48) ^ !self.salt) >> 11)
+                    as f64
+                    / (1u64 << 53) as f64;
+                let len = (lo as f64) * (hi as f64 / lo as f64).powf(u);
+                (len as usize).clamp(lo, hi)
+            }
+        }
+    }
+
+    /// The mean length of a value, for an engine that sizes itself to the
+    /// store it is about to hold (`engines::set_store_value`).
+    pub fn mean_size(&self) -> u64 {
+        match self.sizes {
+            Sizes::Each(n) => n as u64,
+            Sizes::LogUniform(lo, hi) => ((hi - lo) as f64 / (hi as f64 / lo as f64).ln()) as u64,
+        }
+    }
+
+    /// The bytes key `k`'s values hold together.
+    pub fn bytes_of(&self, k: u64) -> u64 {
+        (0..self.count(k)).map(|r| self.size(k, r) as u64).sum()
+    }
+}
+
+/// What a workload of keys of several values measured.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Multi {
+    /// Values appended a second, the closing sync inside the window.
+    pub appends_s: f64,
+    /// Keys read whole a second.
+    pub reads_s: f64,
+    /// The p99 of a key's read, microseconds.
+    pub read_p99_us: f64,
+}
+
+/// A key's sixteen bytes, and for an engine of one value a key the
+/// round's four bytes after them.
+fn key_of(km: &KeyMap, k: u64, r: Option<u32>, buf: &mut [u8; 20]) -> usize {
+    let mut kb = [0u8; 16];
+    km.key_into(k, &mut kb);
+    buf[..16].copy_from_slice(&kb);
+    match r {
+        Some(r) => {
+            buf[16..].copy_from_slice(&r.to_be_bytes());
+            20
+        }
+        None => 16,
+    }
+}
+
+/// Run `shape` over a fresh store `e` of `size` values: the appends in
+/// rounds, then `reads` point reads of a key's every value, each read's
+/// bytes held to what the key was given.
+pub fn run(
+    e: &mut dyn Engine,
+    arm: &str,
+    size: u64,
+    reads: u64,
+    batch: usize,
+    shape: &Shape,
+    plan_keys: KeyShape,
+    compress: f64,
+) -> Result<Multi, String> {
+    let native = e.appends();
+    let can_scan = e.features().ordered_scan;
+    let keys = shape.keys_for(size);
+    let km = KeyMap::new(shape.keys.unwrap_or(plan_keys), keys);
+    let payload = Payload::new(shape.longest(), compress, shape.salt);
+    let mut vrng = Rng::new(shape.salt ^ 0xA11);
+    let mut buf = Batch::with_capacity(batch, shape.longest());
+    let mut kb = [0u8; 20];
+    let mut values = 0u64;
+    let t = Instant::now();
+    for r in 0..shape.most() {
+        let perm = Permutation::new(keys, shape.salt ^ ((r as u64 + 1) << 20));
+        for i in 0..keys {
+            let k = perm.at(i);
+            if shape.count(k) <= r {
+                continue;
+            }
+            let n = key_of(&km, k, (!native).then_some(r), &mut kb);
+            buf.push(&kb[..n], &payload.get(&mut vrng)[..shape.size(k, r)]);
+            values += 1;
+            if buf.len() == batch {
+                buf.flush(e)?;
+            }
+        }
+    }
+    buf.flush(e)?;
+    e.sync()?;
+    let append_s = t.elapsed().as_secs_f64();
+
+    let seed = shape.salt ^ 0x2EAD;
+    let mut g = KeyGen::new(KeyDist::Uniform, keys, seed);
+    let mut h = Hist::new();
+    let mut got = 0u64;
+    let t = Instant::now();
+    for _ in 0..reads {
+        let k = g.next();
+        let t0 = Instant::now();
+        let bytes = if native {
+            let n = key_of(&km, k, None, &mut kb);
+            e.get(&kb[..n])?
+        } else if can_scan {
+            let n = key_of(&km, k, Some(0), &mut kb);
+            e.range(&kb[..n], shape.count(k) as usize)?
+        } else {
+            let mut b = 0;
+            for r in 0..shape.count(k) {
+                let n = key_of(&km, k, Some(r), &mut kb);
+                b += e.get(&kb[..n])?;
+            }
+            b
+        };
+        h.record(t0.elapsed().as_nanos() as u64);
+        got += bytes as u64;
+    }
+    let read_s = t.elapsed().as_secs_f64();
+    // What the reads should have handed back, from the same draws again,
+    // outside the clock.
+    let mut g = KeyGen::new(KeyDist::Uniform, keys, seed);
+    let want: u64 = (0..reads).map(|_| shape.bytes_of(g.next())).sum();
+    if got != want {
+        return Err(format!(
+            "{arm} at {size}: reads of keys of several values handed back {got} bytes \
+             where the keys were given {want}; a read of another store is not a measurement"
+        ));
+    }
+    Ok(Multi {
+        appends_s: values as f64 / append_s,
+        reads_s: reads as f64 / read_s,
+        read_p99_us: h.percentile(99.0) as f64 / 1e3,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both shapes over an engine that appends (supdb) and two of one
+    /// value a key, one with an ordered scan (LMDB, RocksDB): every read
+    /// hands back every byte its key was given, which `run` holds, and
+    /// the counts are of the store's values and keys.
+    #[test]
+    fn keys_of_several_values_read_back_whole_on_every_engine() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-multi-{}", std::process::id()));
+        for arm in ["supdb", "lmdb", "rocksdb-tuned"] {
+            for shape in [multi(100), HELDOUT] {
+                let dir = root.join(arm);
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let mut e = crate::engines::open(arm, &dir, 1).unwrap();
+                assert_eq!(e.appends(), arm == "supdb", "{arm}");
+                let got = run(
+                    e.as_mut(),
+                    arm,
+                    4_000,
+                    300,
+                    100,
+                    &shape,
+                    KeyShape::Numbered,
+                    0.5,
+                )
+                .unwrap_or_else(|e| panic!("{arm}: {e}"));
+                assert!(got.appends_s > 0.0 && got.reads_s > 0.0 && got.read_p99_us > 0.0);
+                drop(e);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An engine of one value a key whose scan hands back nothing is held
+    /// to what its keys were given, and refused with the bytes named.
+    #[test]
+    fn a_read_of_several_values_that_comes_back_short_is_refused() {
+        let root =
+            std::env::temp_dir().join(format!("supdb-bench-multi-short-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // Values appended to an engine of one value a key under the key
+        // alone: each round replaces the last, and a key reads back one
+        // value where it was given eight.
+        struct OneValue(Box<dyn Engine>);
+        impl Engine for OneValue {
+            fn name(&self) -> &'static str {
+                "one-value"
+            }
+            fn features(&self) -> crate::engines::Features {
+                self.0.features()
+            }
+            fn appends(&self) -> bool {
+                true
+            }
+            fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> crate::engines::Res<()> {
+                self.0.write_batch(items)
+            }
+            fn get(&mut self, key: &[u8]) -> crate::engines::Res<usize> {
+                self.0.get(key)
+            }
+            fn range(&mut self, from: &[u8], n: usize) -> crate::engines::Res<usize> {
+                self.0.range(from, n)
+            }
+            fn sync(&mut self) -> crate::engines::Res<()> {
+                self.0.sync()
+            }
+            fn size_bytes(&self) -> u64 {
+                0
+            }
+            fn thread_reader(&self) -> crate::engines::Res<crate::engines::ReaderOpener> {
+                self.0.thread_reader()
+            }
+        }
+        let mut e = OneValue(crate::engines::open("lmdb", &root, 1).unwrap());
+        let why = run(
+            &mut e,
+            "one-value",
+            800,
+            50,
+            100,
+            &multi(100),
+            KeyShape::Numbered,
+            0.5,
+        )
+        .unwrap_err();
+        assert!(
+            why.contains("handed back 5000 bytes where the keys were given 40000"),
+            "{why}"
+        );
+        drop(e);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The roster's shape gives every key eight values of the plan's
+    /// length and a store of `size` values; the held-out one counts from
+    /// one to sixteen and lengths from 8 bytes to 4 KiB, both reached and
+    /// neither passed, over a store of about `size` values.
+    #[test]
+    fn the_shapes_hold_their_counts_and_lengths() {
+        let m = multi(100);
+        assert_eq!(m.keys_for(80_000), 10_000);
+        assert!((0..1000).all(|k| m.count(k) == 8 && m.size(k, 3) == 100));
+        assert_eq!(m.bytes_of(7), 800);
+        let h = HELDOUT;
+        let keys = h.keys_for(85_000);
+        assert_eq!(keys, 10_000);
+        let counts: Vec<u32> = (0..keys).map(|k| h.count(k)).collect();
+        assert_eq!(*counts.iter().min().unwrap(), 1);
+        assert_eq!(*counts.iter().max().unwrap(), 16);
+        let total: u64 = counts.iter().map(|&c| c as u64).sum();
+        assert!((80_000..90_000).contains(&total), "{total}");
+        let sizes: Vec<usize> = (0..keys)
+            .flat_map(|k| (0..h.count(k)).map(move |r| h.size(k, r)))
+            .collect();
+        assert!(sizes.iter().all(|&s| (8..=4096).contains(&s)));
+        assert!(sizes.iter().any(|&s| s < 16) && sizes.iter().any(|&s| s > 3000));
+        // Past the engine's inline bound and under it, both.
+        assert!(sizes.iter().any(|&s| s > 256) && sizes.iter().any(|&s| s <= 256));
+    }
+}

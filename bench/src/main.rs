@@ -15,7 +15,8 @@ static ALLOC: supdb_bench::alloc_census::Counting = supdb_bench::alloc_census::C
 const USAGE: &str = "\
 usage:
   bench run --scale quick|full [--out DIR] [--arms a,b,...] [--top KEYS] [--bottom KEYS] [--reps N]
-            [--keys numbered|ids] [--fresh-process|--one-process] [--passes a,b,...]
+            [--keys numbered|ids] [--value-size BYTES] [--compress FRACTION]
+            [--fresh-process|--one-process] [--passes a,b,...] [--release]
   bench run --scale ooc --bound BYTES [--ops-div N] [the options above]
   bench run --resume DIR [--reps N] [--resume-passes]
   bench ab --arms A,B [--size KEYS] [--reps N] [--len ENTRIES] [--pairs TEXT] [--bound BYTES] [--passes a,b,...]
@@ -40,6 +41,13 @@ run    measures every arm over the size ladder and writes runs/<scale>/<utc>-<sh
                a dense run of numbers; ids: sixteen hex digits of a random 64-bit id). A row
                of ids is a series of its own: its class ends in /kids, and the gate and the
                figures read it beside the numbered rows of the same machine, never with them
+       --value-size the bytes of each value (default 100); a row of another length is a series
+               of its own, its class ending in /v<BYTES>
+       --compress the fraction of each value that compresses (default 0.5); a row of another is
+               a series of its own, its class ending in /c<hundredths>
+       --release a release's row: every pass and the held-out workload, which no pairing and
+               no other row reads, so a default chosen on the rest is read on a shape it was
+               not chosen on
        --bound the memory the run may use, in bytes, enforced by a cgroup: required at ooc,
                refused at quick and full. Under cgroup v1 the run makes a group of its own
                and moves into it before anything is measured; under v2 alone it attaches to
@@ -263,6 +271,8 @@ fn cmd_machine() -> i32 {
         killed: vec![],
         resumptions: vec![],
         keys: Default::default(),
+        value_size: run::VALUE_SIZE,
+        compress: run::COMPRESS,
         build: String::new(),
         measurements: vec![],
     };
@@ -610,6 +620,9 @@ fn cmd_resume(dir: &Path, a: Args) -> i32 {
         "--bottom",
         "--ops-div",
         "--keys",
+        "--value-size",
+        "--compress",
+        "--release",
         "--fresh-process",
         "--one-process",
     ] {
@@ -925,6 +938,38 @@ fn cmd_run(a: Args) -> i32 {
         plan.reps = r as usize;
     }
     plan.keys = keys;
+    // The values' length and compressibility: the suite's 100 bytes, half
+    // of each a phrase that compresses, unless named. A row of either
+    // named is a series of its own (`Row::class`).
+    if let Some(text) = a.get("--value-size") {
+        match a.num("--value-size") {
+            Some(v) if (1..=1 << 20).contains(&v) => plan.value_size = v as usize,
+            _ => {
+                eprintln!(
+                    "--value-size takes a length in bytes from 1 to 1 MiB, not {text:?}\n\n{USAGE}"
+                );
+                return 2;
+            }
+        }
+    }
+    if let Some(text) = a.get("--compress") {
+        match text.parse::<f64>() {
+            Ok(c) if (0.0..=1.0).contains(&c) => plan.compress = c,
+            _ => {
+                eprintln!("--compress takes a fraction from 0 to 1, not {text:?}\n\n{USAGE}");
+                return 2;
+            }
+        }
+    }
+    // A release's row: every pass of the series and the held-out workload,
+    // which no pairing and no other row reads (`Passes::heldout`).
+    if a.has("--release") {
+        if a.get("--passes").is_some() {
+            eprintln!("--release is a row of every pass, and takes no --passes\n\n{USAGE}");
+            return 2;
+        }
+        plan.passes.heldout = true;
+    }
     // A row of some passes is not a row of the series: the gate's window
     // and the figures read `<out>/<scale>/`, and a row there that lacks most
     // of its quantities would stand in both as one of the last ten. It is

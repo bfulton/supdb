@@ -307,7 +307,7 @@ impl KeyShape {
 /// SplitMix64's finalizer: a bijection of the 64-bit words whose output
 /// bits each depend on every input bit.
 #[inline]
-fn mix64(mut z: u64) -> u64 {
+pub fn mix64(mut z: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)

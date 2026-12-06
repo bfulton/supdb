@@ -405,6 +405,14 @@ pub trait Engine {
         Ok(())
     }
 
+    /// Whether `write_batch` appends a value to its key rather than
+    /// replacing what the key holds, so a key read back hands back every
+    /// value it was given: supdb's, the store of several values a key
+    /// (`multi`). False for an engine of one value a key.
+    fn appends(&self) -> bool {
+        false
+    }
+
     /// The count that says the ordered load took the engine's append verb:
     /// the records it appended, for an engine that has one (LMDB).
     fn appended(&self) -> Option<u64> {
@@ -6179,6 +6187,9 @@ impl Engine for Supdb {
         let db = self.db.as_mut().ok_or("db closed")?;
         db.append_batch(items);
         db.commit().map_err(|e| e.to_string())
+    }
+    fn appends(&self) -> bool {
+        true
     }
     fn update_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
         let db = self.db.as_mut().ok_or("db closed")?;

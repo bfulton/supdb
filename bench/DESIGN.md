@@ -26,6 +26,8 @@ The workloads below, plus four floors. Each yields one or more quantities.
 | `recover` | a fresh store given the `load` workload's batches by a process of its own, each committed under the arm's guarantee with no sync behind the last, and one batch more staged and never committed; the process killed there, and the store it left opened in the run's process | open ms, first read µs; for a buffered arm, acknowledged batches not recovered |
 | `recover-shuffled` | the same after the `load-shuffled` workload's batches | the same |
 | `beside` | on the store the lag sweep leaves, last: the arm's own handle updates keys drawn uniformly over the store, a store's worth (the divided count out of core), in batches, while one thread of its own reads keys drawn uniformly, every read and every commit timed; the reader takes the last commit before the read that follows it (`ThreadReader::fresh`, a new read transaction for LMDB and nothing for the engines whose every read takes the state standing), so each engine's reads see what its own handle would and no reader holds a writer's pages | reads/s, p50, p99 and p99.9 µs of a read; p99 and p99.9 µs of a commit; updates/s |
+| `multi` | on a store of its own, keys of eight values each: `size` values over `size/8` keys, given a value a key a round over eight rounds, each round the keys in an order of its own and committed in the plan's batches, then uniform point reads of a key's every value. supdb appends a value to its key and reads a key whole (`Engine::appends`); an engine of one value a key is given each value under the key and the round's four bytes, big-endian, and reads a key's values by a scan of as many entries from its first, or by a get of each without an ordered scan, as a user of it keeps several values a key (`multi.rs`) | values/s appended, the closing sync in the window; keys/s read whole; p99 µs of a key's read |
+| `heldout` | the held-out workload: `multi`'s machinery over a shape no other workload has, random ids for keys, one to sixteen values a key and values of 8 bytes to 4 KiB drawn log-uniformly, inline and in value blocks both (`multi::HELDOUT`). In a release's row alone (`bench run --release`): no pairing and no other row runs it and no list of passes names it, so every default is chosen without it and read on it once, at the release | the same |
 | `wal-floor` | framed 1,000-record batches appended to one file, one `fdatasync` each, no engine | ops/s |
 | `scan-floor` | one `mmap` sequential walk of a file the top rung's size (capped at 4 GiB), no engine | bytes/s |
 | `mem-floor` | one dependent load at a time around a permutation of a 64 MiB buffer's cache lines, no engine | chases/s |
@@ -788,11 +790,18 @@ point reads and the scans at every rung, or the job fails naming the
 quantity; the margin the cells hold is the job's summary (`docs/engine.md`,
 the comparators' check).
 
-What the suite's shape reaches in each engine. Every key holds one
-100-byte value, appended at the load and replaced by a `put` after it, so
-every supdb value lies inline in its index record (`Options::inline_bytes`
-is 256): no pass writes or reads a value block, and the block format's
-numbers are the tests' and the probes', never a row's. The tuned RocksDB
+What the suite's shape reaches in each engine. Every key of the series'
+workloads but `multi` holds one 100-byte value, appended at the load and
+replaced by a `put` after it, so every supdb value of a row of the suite's
+shape lies inline in its index record (`Options::inline_bytes` is 256).
+`multi` reads keys of eight values. A row of another value length is a
+series of its own (`bench run --value-size 1024`, its class ending in
+`/v1024`), whose every value is past `inline_bytes` and so in a value
+block; a row of ids is one too (`--keys ids`), and the figures copy the
+newest ids set beside the newest numbered one (`latest-ids/` beside
+`latest/`), so every figure of numbered keys has its figure of ids at the
+same name. The held-out workload reads both shapes at once, once a
+release. The tuned RocksDB
 arms size their write buffers to the store, a thirty-second of its
 records between 64 KiB and the 128 MB RocksDB's tuning guide gives a bulk
 load, four deep and merged two at a time, with files of two buffers, a
@@ -1060,6 +1069,15 @@ out-of-core regime reached under a memory bound.
 | `quick` | 300 000 keys | 5 | every pull request, on a GitHub Actions runner |
 | `full` | the rung at which the store is at least 1.5× the machine's memory | 7 | on demand or scheduled, on a quiet machine |
 | `ooc` | ten million keys, from three million, under `--bound BYTES`: each pass's process in a group of its own with that memory limit, made for the pass and joined before the process runs anything, the run's own process in none of them -- under cgroup v1 under a group the run makes and never enters, under cgroup v2 beside a leaf the run moves itself into in a delegated service (`systemd-run -p Delegate=yes -p MemorySwapMax=0`); a v2 group that is not delegated and has the limit on it is shared by the run and its passes, held to the bound | 3 | on demand, on a quiet Linux machine with the cgroup v1 memory controller writable (`scripts/ooc.sh`), or by hand on a hosted runner (`ooc-hosted.yml`), its own class |
+
+A release's row is `bench run --scale full --release`, on a quiet
+machine at the commit tagged: every workload of a `full` row and the
+held-out one (`heldout`), which nothing else runs. A default is chosen on
+the series and its pairings and never on the held-out workload, so its
+cells say, once a release, whether what the defaults were tuned on is
+what they are good at. A row with held-out cells banks under `runs/full/`
+like any other, and the gate reads those cells against releases alone,
+since no other row carries them.
 
 `ooc` exists because every banked row is in-core: `full`'s top was never
 reached. The bound is the row's class (`/b<MiB>m`), since a store past it
