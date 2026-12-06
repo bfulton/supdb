@@ -10,6 +10,17 @@ from either source.
 - A durable commit is one log append and one `fdatasync`: the WAL's, or, for
   keys arriving above the store's greatest, the segment they are written
   into. Batches are atomic, and `Txn` builds one.
+- A commit that returns `Err` has committed none of its batch and left none
+  of it staged, so no later commit carries it: a write refused for its size
+  fails the commit that would have carried it, and a store that cannot land
+  a seal refuses a commit before anything of the batch reaches the log.
+  `rollback` drops what is staged. The one exception is a failed sync: the
+  batch is read by nothing from then on, whether a reopened store holds it
+  is not known until it is reopened, and the store answers no commit before
+  then.
+- Under a policy that syncs at the commit, no other handle reads a batch
+  until its sync has returned. Between the syncs of `EveryN`, and under
+  `Explicit`, a handle reads a batch from its commit.
 - The log is laid in 4096-byte pages, each beginning with a header that
   names the commits a sync had made durable when it was written; the page
   a commit begins in is given a new one at each commit. Damage to a commit
@@ -121,12 +132,15 @@ let mut db = Db::create(std::path::Path::new("./store"), Options::default())?;
 db.append(b"user:42", b"logged in");
 db.append(b"user:42", b"opened report");
 db.put(b"config", b"v2");            // replace: delete and append in one batch
-db.commit()?;                        // the durability point
+db.commit()?;                        // the durability point: Err is none of the batch
+
+db.append(b"user:42", b"mistyped");
+db.rollback()?;                      // drop what is staged
 
 let mut tx = db.begin();             // atomic: all of it or none of it
 tx.append(b"user:42", b"logged out");
 tx.delete(b"config");
-tx.commit()?;
+tx.commit()?;                        // or tx.abort()
 
 db.put_if(b"config", None, b"v3")?;  // only where the newest value is the one named
 
