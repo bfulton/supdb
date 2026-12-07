@@ -31923,6 +31923,17 @@ impl Reader {
         if snap {
             self.shared.readers.page_set(slot, 0);
         }
+        // What the snapshot held, swept by its end: a handle's operations
+        // unpin and sweep nothing, and the segment work, gone quiet past
+        // its sweep with the snapshot's pin standing, sleeps on this
+        // (`Shared::sweep_quiet`). The gate after the unpin is the reader's
+        // side of the pair `Readers::unpin` names.
+        if self.shared.retired.len() > 0 {
+            self.sweep_retired_states();
+        }
+        if self.shared.retired_z.len() > 0 {
+            self.sweep_retired_z();
+        }
     }
 
     fn segs(&self) -> &[std::sync::Arc<Seg>] {

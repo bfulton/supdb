@@ -23532,8 +23532,8 @@ fn retire_under_a_snapshot(db: &mut Db, h: &Reader) -> Reader {
 
 /// The thread going quiet with a retired state waiting sweeps it past a
 /// barrier on every thread (`Shared::sweep_quiet`), and sleeps with no poll
-/// though the snapshot's pin still holds the state: the snapshot's release
-/// and its next read, whose leave reads the list waiting, free it.
+/// though the snapshot's pin still holds the state: the snapshot's
+/// release, whose sweep reads the list waiting past its unpin, frees it.
 #[test]
 fn a_store_asleep_with_a_state_held_frees_it_at_the_holders_leave() {
     let (d, mut db, h) = store_at_rest("idle-held", common::options());
