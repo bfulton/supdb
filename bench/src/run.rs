@@ -49,10 +49,21 @@ macro_rules! by_width {
     ($w:expr, $f:ident :: <N> ( $($a:expr),* $(,)? )) => {
         match $w {
             16 => $f::<16>($($a),*),
-            crate::workload::KEY_MAX => $f::<{ crate::workload::KEY_MAX }>($($a),*),
+            crate::workload::KEY_MAX => {
+                crate::run::apart(|| $f::<{ crate::workload::KEY_MAX }>($($a),*))
+            }
             w => Err(format!("no pass is built for keys of {w} bytes")),
         }
     };
+}
+
+/// The call of a pass of the long keys, kept out of the caller the
+/// sixteen-byte pass is inlined into, so that the default shape's pass is
+/// laid out as it was while the keys had one width.
+#[cold]
+#[inline(never)]
+pub(crate) fn apart<R>(f: impl FnOnce() -> R) -> R {
+    f()
 }
 pub const VALUE_SIZE: usize = 100;
 /// The fraction of each value that compresses, the suite's half
@@ -3718,7 +3729,9 @@ pub fn one_pass_child(spec_path: &Path) -> Result<(), String> {
 
 /// The single-threaded scans of `one_pass`, `scans` of `len` entries
 /// from keys of `g`, at the keys' width `N` (`by_width`); each timed
-/// alone into `op_us` where `per_op`.
+/// alone into `op_us` where `per_op`. Inlined, as the loop was in
+/// `one_pass` while the keys had one width.
+#[inline(always)]
 fn scan_pass<const N: usize>(
     e: &mut dyn Engine,
     km: &KeyMap,
@@ -4479,7 +4492,7 @@ fn crash_load_into<const N: usize>(
     let mut kb = [0u8; N];
     for i in 0..spec.size {
         km.key_into(load_key(perm, i), &mut kb);
-        buf.push(&kb, payload.get(&mut vrng));
+        buf.push_key(&kb, payload.get(&mut vrng));
         if buf.len() == spec.batch {
             buf.flush(e)?;
         }
@@ -4487,7 +4500,7 @@ fn crash_load_into<const N: usize>(
     buf.flush(e)?;
     for i in spec.size..spec.size + spec.batch as u64 {
         km.key_into(i, &mut kb);
-        buf.push(&kb, payload.get(&mut vrng));
+        buf.push_key(&kb, payload.get(&mut vrng));
     }
     buf.stage(e)
 }
@@ -4792,7 +4805,7 @@ fn lag_sweep_w<const N: usize>(
         let tw = Instant::now();
         while updated < want {
             km.key_into(ug.next(), &mut kb);
-            buf.push(&kb, payload.get(&mut vrng));
+            buf.push_key(&kb, payload.get(&mut vrng));
             updated += 1;
             if buf.len() == plan.batch {
                 buf.flush_updates(e)?;
@@ -5968,7 +5981,7 @@ fn threaded_mix_w<const N: usize>(
                                     bytes += w.get(&kb)? as u64;
                                     reads += 1;
                                 } else {
-                                    wbuf.push(&kb, payload.get(&mut vrng));
+                                    wbuf.push_key(&kb, payload.get(&mut vrng));
                                 }
                             }
                             ThreadedMix::Rmw => {
@@ -5978,7 +5991,7 @@ fn threaded_mix_w<const N: usize>(
                                     Some(read) => bytes += read? as u64,
                                     None => {
                                         bytes += w.get(&kb)? as u64;
-                                        wbuf.push(&kb, v);
+                                        wbuf.push_key(&kb, v);
                                     }
                                 }
                             }
@@ -6379,12 +6392,12 @@ fn ycsb_w<const N: usize>(
             kinds.add_get(t0);
         } else if roll < pread + pupd {
             km.key_into(existing(&mut keys, committed), &mut kb);
-            wbuf.push(&kb, payload.get(&mut vrng));
+            wbuf.push_key(&kb, payload.get(&mut vrng));
             wbuf_is_insert = false;
         } else if roll < pread + pupd + pins {
             km.key_into(size + *inserted, &mut kb);
             *inserted += 1;
-            wbuf.push(&kb, payload.get(&mut vrng));
+            wbuf.push_key(&kb, payload.get(&mut vrng));
             wbuf_is_insert = true;
         } else if roll < pread + pupd + pins + pscan {
             km.key_into(existing(&mut keys, committed), &mut kb);
@@ -6396,7 +6409,7 @@ fn ycsb_w<const N: usize>(
             let t0 = kinds.start();
             e.get(&kb)?;
             kinds.add_get(t0);
-            wbuf.push(&kb, payload.get(&mut vrng));
+            wbuf.push_key(&kb, payload.get(&mut vrng));
             wbuf_is_insert = false;
         }
         if wbuf.len() >= YCSB_BATCH {
@@ -6470,7 +6483,7 @@ pub fn replay_row<E: Engine>(
     match plan.keys.key_len() {
         16 => replay_row_w::<16, E>(e, size, plan, phase),
         crate::workload::KEY_MAX => {
-            replay_row_w::<{ crate::workload::KEY_MAX }, E>(e, size, plan, phase)
+            apart(|| replay_row_w::<{ crate::workload::KEY_MAX }, E>(e, size, plan, phase))
         }
         w => Err(format!("no pass is built for keys of {w} bytes")),
     }
@@ -6618,7 +6631,7 @@ fn load_w<const N: usize>(
     phase_mark(e.name(), "load", "start");
     for i in 0..size {
         km.key_into(order(i), &mut kb);
-        buf.push(&kb, payload.get(&mut vrng));
+        buf.push_key(&kb, payload.get(&mut vrng));
         if buf.len() == plan.batch {
             let t0 = Instant::now();
             buf.flush(e)?;

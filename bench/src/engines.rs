@@ -172,6 +172,20 @@ impl Batch {
     }
 
     pub fn push(&mut self, key: &[u8], value: &[u8]) {
+        self.put(key, value);
+    }
+
+    /// `push` of a key of a pass's width: each width's copy of the key is
+    /// of a length the compiler knows, as it was while the suite's keys
+    /// had one width. Out of line, as the one-width `push` was, so the
+    /// passes take the instructions they took then.
+    #[inline(never)]
+    pub fn push_key<const N: usize>(&mut self, key: &[u8; N], value: &[u8]) {
+        self.put(key, value);
+    }
+
+    #[inline(always)]
+    fn put(&mut self, key: &[u8], value: &[u8]) {
         self.keys.extend_from_slice(key);
         self.vals.extend_from_slice(value);
         self.ends
