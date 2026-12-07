@@ -23620,3 +23620,32 @@ fn a_commit_wakes_the_upkeep_thread_asleep() {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The look at whether the store is short of memory keeps its clock while
+/// the segment work sleeps where no controller runs to be woken by the
+/// reads the look's word is for (`Maint::clock_due`): under the raw form
+/// alone (`ZPages::Off`), a store of partitions at rest sleeps with that
+/// look's deadline, and with the look taken off it sleeps with none.
+#[test]
+fn a_store_with_no_controller_keeps_the_memory_looks_clock() {
+    for short in [true, false] {
+        let opts = Options {
+            zpages: supdb::ZPages::Off,
+            forms_fit_when_short: short,
+            ..common::options()
+        };
+        let (d, db, h) = store_at_rest(&format!("idle-short-{short}"), opts);
+        let c = idle(&h);
+        if short {
+            assert!(
+                c.clock_sleeps > 0 && c.sleeps == 0,
+                "the look's clock: {c:?}"
+            );
+        } else {
+            assert!(c.sleeps > 0 && c.clock_sleeps == 0, "no clock: {c:?}");
+        }
+        drop(h);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
