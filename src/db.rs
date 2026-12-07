@@ -68627,7 +68627,7 @@ impl Maint {
     fn join_compact(&mut self) -> Result<()> {
         loop {
             while !self.compacting.is_empty() {
-                self.join_landing(0)?;
+                self.join_merge(0).inspect_err(|_| self.owed_lost())?;
             }
             if !self.flush_owed {
                 return Ok(());
@@ -68640,20 +68640,18 @@ impl Maint {
     /// and the rest left running.
     fn join_finished(&mut self) -> Result<()> {
         while let Some(i) = self.compacting.iter().position(|m| m.handle.is_finished()) {
-            self.join_landing(i)?;
+            self.join_merge(i).inspect_err(|_| self.owed_lost())?;
         }
         self.pay_owed()
     }
 
-    /// `join_merge`, and where its landing fails with nothing left in
-    /// flight, what a drain owed dropped with it (`flush_owed`): owed is
-    /// never left with no merge in flight to pay it.
-    fn join_landing(&mut self, i: usize) -> Result<()> {
-        let out = self.join_merge(i);
-        if out.is_err() && self.compacting.is_empty() {
+    /// A landing failed: with nothing left in flight, what a drain owed
+    /// goes with it (`flush_owed`), never left with no merge to pay it.
+    #[cold]
+    fn owed_lost(&mut self) {
+        if self.compacting.is_empty() {
             self.flush_owed = false;
         }
-        out
     }
 
     /// What a drain left owed while merges ran (`flush_owed`), scheduled
