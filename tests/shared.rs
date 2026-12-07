@@ -2219,3 +2219,45 @@ fn a_handle_past_the_tables_first_slots_writes_the_shared_table() {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A closure that panics inside a read-modify-write leaves no mark of its
+/// stripe on its thread (`Unwound`): another thread's rmw of the key then
+/// holds the same stripe, and a read of the key on the first thread waits
+/// for it and reads its put, where a mark left standing would serve the
+/// read the value the hold is replacing. On the lean path and the layered.
+#[test]
+fn a_closure_that_panics_leaves_no_mark_of_its_hold_on_its_thread() {
+    let _w = Watchdog::arm("a read waited a minute on another thread's rmw");
+    let d = scratch("rmw-panic-mark");
+    let db = Db::create(&d, options(1 << 20)).unwrap();
+    let r = db.reader().unwrap();
+    for (key, second) in [
+        (&b"the same length"[..], &b"bbbb"[..]),
+        (b"another length", b"longer"),
+    ] {
+        assert!(r.put(key, b"aaaa").unwrap());
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            r.rmw(key, b"cccc", |_| std::panic::panic_any("the closure's"))
+        }));
+        assert!(caught.is_err());
+        let holder = db.reader().unwrap();
+        let (held_tx, held) = std::sync::mpsc::channel();
+        let (go_tx, go) = std::sync::mpsc::channel::<()>();
+        let t = std::thread::spawn(move || {
+            assert!(holder
+                .rmw(key, second, |_| {
+                    held_tx.send(()).unwrap();
+                    go.recv().unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                })
+                .unwrap());
+        });
+        held.recv().unwrap();
+        go_tx.send(()).unwrap();
+        assert_eq!(handle_values(&r, key), vec![second.to_vec()]);
+        t.join().unwrap();
+    }
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
