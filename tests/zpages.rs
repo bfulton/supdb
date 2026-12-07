@@ -80,8 +80,8 @@ struct Segment {
 /// the pages `fill_group` builds over them, each decoded and held to its
 /// images and to the check a reader's first decode makes.
 fn check_segment(path: &Path) -> Segment {
-    let src = MmapBytes::open(path).unwrap();
-    let blob = Blob::open(MmapBytes::open(path).unwrap()).unwrap();
+    let src = unsafe { MmapBytes::open(path) }.unwrap();
+    let blob = Blob::open(unsafe { MmapBytes::open(path) }.unwrap()).unwrap();
     let off = blob.index_offset();
     let sec = src.slice_at(off, (src.len() - off) as usize).unwrap();
     let idx = FlatIndex::parse(sec).expect("a flat index");
@@ -1898,9 +1898,9 @@ struct Regions {
 /// as it left it.
 #[cfg(target_os = "linux")]
 fn regions_of(seg: &Path) -> Regions {
-    let src = MmapBytes::open(seg).unwrap();
+    let src = unsafe { MmapBytes::open(seg) }.unwrap();
     let blob = Blob::open_with(
-        MmapBytes::open(seg).unwrap(),
+        unsafe { MmapBytes::open(seg) }.unwrap(),
         supdb::BlobOptions {
             verify_checksums: false,
             verify_index: false,
@@ -1929,11 +1929,11 @@ fn regions_of(seg: &Path) -> Regions {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn the_forms_build_thread_takes_the_idle_io_class_and_records_it() {
-    // The build and the warm take the device at the idle I/O class, and the
-    // build thread reads its class back from the kernel and counts it: so
-    // the class is held to what the kernel says, not to what the thread
-    // asked.
+fn the_forms_build_thread_takes_the_lowest_best_effort_io_and_records_it() {
+    // The build and the warm take the device at the best-effort class's
+    // lowest level, seven, and the build thread reads its class and level
+    // back from the kernel and counts them: so they are held to what the
+    // kernel says, not to what the thread asked.
     let dir = scratch("ioclass-true");
     let mut db = Db::create(&dir, forced(|_| {})).unwrap();
     let _model = ordered_load(&mut db, 8000, 0xD21);
@@ -1942,31 +1942,37 @@ fn the_forms_build_thread_takes_the_idle_io_class_and_records_it() {
     assert_eq!(c.form_files, 1);
     assert!(c.build_starts >= 1, "a build ran");
     assert_eq!(
-        c.build_io_class, 3,
-        "the build thread's class, as the kernel reports it"
+        (c.build_io_class, c.build_io_level),
+        (2, 7),
+        "the build thread's class and level, as the kernel reports them"
     );
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn the_forms_build_thread_takes_the_idle_scheduling_class_unless_told_to_keep_its_stores() {
-    // The build thread of a store in the clear takes the idle scheduling
-    // class, and reads its class back from the kernel and counts it; told
-    // not to (`Options::zpages_build_idle`, a test's seam), it keeps the
-    // class of the store's threads, which is this test's.
-    for (idle, name) in [(true, "cpuclass-idle"), (false, "cpuclass-kept")] {
+fn the_forms_build_thread_keeps_the_stores_scheduling_class() {
+    // The build thread never takes the idle scheduling class, whose
+    // threads run only when nothing else wants their core, since it takes
+    // locks the store's other threads wait on; it reads its class back
+    // from the kernel and counts it. Told to keep the store's I/O class
+    // too (`Options::zpages_build_low_io`, a test's seam), it asks the
+    // block layer nothing, and reports this test's thread's class.
+    for (low, name) in [(true, "cpuclass-low"), (false, "cpuclass-kept")] {
         let dir = scratch(name);
-        // In files of its own: a store in one file is read through the
-        // vault, whose builder keeps its class whatever the option says.
-        let mut db = Db::create(&dir, forced_files(|o| o.zpages_build_idle = idle)).unwrap();
+        let mut db = Db::create(&dir, forced_files(|o| o.zpages_build_low_io = low)).unwrap();
         let _model = ordered_load(&mut db, 8000, 0xD22);
         db.zpages_settle().unwrap();
         let c = db.zpage_counts();
-        assert!(c.build_starts >= 1, "premise: a build ran, idle {idle}");
+        assert!(c.build_starts >= 1, "premise: a build ran, low {low}");
         assert_eq!(
-            c.build_cpu_idle,
-            u64::from(idle),
-            "the build thread's scheduling class, as the kernel reports it, idle {idle}"
+            c.build_cpu_idle, 0,
+            "the build thread's scheduling class, as the kernel reports it, low {low}"
+        );
+        let want = if low { (2, 7) } else { (0, 0) };
+        assert_eq!(
+            (c.build_io_class, c.build_io_level),
+            want,
+            "the build thread's I/O class and level, low {low}"
         );
     }
 }
@@ -5319,6 +5325,13 @@ fn the_second_forms_settle_is_woken_by_a_warms_end() {
         "warms and no build: {c:?}"
     );
     assert!(c.job_ends > ends, "the warms' ends counted: {c:?}");
+    // A thread's I/O class is Linux's: elsewhere the counts read zeros.
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        (c.warm_io_class, c.warm_io_level),
+        (2, 7),
+        "the warm thread's I/O class and level, as the kernel reports them"
+    );
     assert!(parks > 0, "the settle waited for the held warm");
     assert!(
         woken >= 1,
@@ -6191,7 +6204,7 @@ fn an_attached_form_file_is_warmed_once_per_process_unless_the_warm_is_off() {
     };
     let page = supdb::bytes::os_page_size();
     let resident = |p: &Path| -> (usize, usize) {
-        let m = MmapBytes::open(p).unwrap();
+        let m = unsafe { MmapBytes::open(p) }.unwrap();
         let len = m.len() as usize;
         let all = len.div_ceil(page);
         let share = m.resident_share(0, len).expect("the kernel says");
@@ -6857,7 +6870,7 @@ fn populations_of(dir: &Path) -> (u64, u64, u64) {
         let r = regions_of(&p);
         hash += r.hash.1 as u64;
         records += r.rec.1 as u64;
-        let blob = Blob::open(MmapBytes::open(&p).unwrap()).unwrap();
+        let blob = Blob::open(unsafe { MmapBytes::open(&p) }.unwrap()).unwrap();
         sections += blob.index_bytes() as u64;
     }
     (hash, records, sections)
@@ -7351,9 +7364,9 @@ fn wait_tick_past(db: &Db, was: u64) {
 }
 
 /// How long a wait gives a job of the controller's the wall before it is
-/// read as stuck. The builder's builds and warms run at the idle CPU class
-/// (`idle_cpu_priority`), which runs only when no other thread wants the
-/// core, so on a host whose every core is busy -- four copies of this
+/// read as stuck. The builder's builds and warms ran at the idle CPU class,
+/// which runs only when no other thread wants the core, when this was
+/// measured: on a host whose every core is busy -- four copies of this
 /// binary at once -- a build of milliseconds took thirteen seconds, and one
 /// waited for by the wall still ran past thirty.
 const JOB_WALL: std::time::Duration = std::time::Duration::from_secs(300);

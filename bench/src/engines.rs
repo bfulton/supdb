@@ -354,6 +354,24 @@ pub trait Engine {
         Ok(())
     }
     fn size_bytes(&self) -> u64;
+    /// The snapshot cell's settled store (`run::snapshot_hold`): whatever
+    /// the engine does in the background with the writes since the last
+    /// sync, done -- supdb's memtable sealed and its merges joined,
+    /// RocksDB's memtable flushed and its levels compacted -- so that what
+    /// a snapshot kept is read beside a store that kept nothing it did not
+    /// have to. After a `sync`, outside every timed window. Nothing, for an
+    /// engine that applies its writes in place.
+    fn compact(&mut self) -> Res<()> {
+        Ok(())
+    }
+    /// A snapshot of the store as it stands, held on a thread of its own
+    /// until the hold is dropped: supdb's `Reader::snapshot`, LMDB's read
+    /// transaction, RocksDB's `GetSnapshot`. What it keeps beside a rewrite
+    /// of the store is the `snapshot-hold` cell (`run::snapshot_hold`).
+    /// None for an engine with no snapshot to hold, which has no cell.
+    fn hold_snapshot(&mut self) -> Res<Option<SnapshotHold>> {
+        Ok(None)
+    }
     /// A reader for a thread of its own, made here on the thread that
     /// owns the engine and opened on the thread that reads through it.
     /// Two steps because the engines differ in which one binds to a
@@ -454,6 +472,71 @@ pub trait ThreadReader {
     fn get(&mut self, key: &[u8]) -> Res<usize>;
     /// Bytes visited scanning `n` entries from `from`.
     fn range(&mut self, from: &[u8], n: usize) -> Res<usize>;
+}
+
+/// A snapshot held on a thread of its own (`Engine::hold_snapshot`): the
+/// thread takes it, says so, and holds it until the hold is dropped, which
+/// joins the thread. A thread, since LMDB's read transaction is bound to
+/// the thread that begins it and the arm's own thread holds one of its own,
+/// and a borrow of RocksDB's handle cannot outlive the call that took it.
+pub struct SnapshotHold {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SnapshotHold {
+    /// `hold` run on a thread of the hold's: it takes its snapshot and
+    /// calls `Holding::until_dropped` with the snapshot alive, which says
+    /// it was taken and returns once the hold is dropped. The hold is
+    /// returned here once the snapshot has been taken.
+    pub fn on_thread<F>(hold: F) -> Res<SnapshotHold>
+    where
+        F: FnOnce(Holding) -> Res<()> + Send + 'static,
+    {
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let (taken, took) = std::sync::mpsc::channel::<Res<()>>();
+        let thread = std::thread::Builder::new()
+            .name("bench-snapshot".into())
+            .spawn(move || {
+                let said = taken.clone();
+                if let Err(e) = hold(Holding { taken, stopped }) {
+                    let _ = said.send(Err(e));
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let hold = SnapshotHold {
+            stop: Some(stop),
+            thread: Some(thread),
+        };
+        match took.recv() {
+            Ok(Ok(())) => Ok(hold),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err("the snapshot's thread ended before it took one".into()),
+        }
+    }
+}
+
+/// The hold's side of a `SnapshotHold`, handed to the thread that holds.
+pub struct Holding {
+    taken: std::sync::mpsc::Sender<Res<()>>,
+    stopped: std::sync::mpsc::Receiver<()>,
+}
+
+impl Holding {
+    /// The snapshot is taken: said, and held until the hold is dropped.
+    pub fn until_dropped(self) {
+        let _ = self.taken.send(Ok(()));
+        let _ = self.stopped.recv();
+    }
+}
+
+impl Drop for SnapshotHold {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 /// Becomes a `ThreadReader` on the thread that calls it; see
@@ -644,10 +727,12 @@ pub struct Supdb {
     /// (`Options::forms_fit_when_short` off). `supdb-nofitshort`, and
     /// `supdb-nozpagesnofitshort` beside `supdb-nozpages`, durable.
     nofitshort: bool,
-    /// The seal and merge threads at the block layer's idle I/O class
-    /// (`Options::background_io` Idle), so the readers' faults are served
-    /// before the merges' reads and writes. `supdb-bgidle`, durable.
-    bgidle: bool,
+    /// The seal and merge threads at the block layer's lowest best-effort
+    /// level (`Options::background_io` Low), so that a scheduler that
+    /// weighs levels serves the readers' faults before the merges' reads
+    /// and writes; under mq-deadline, which queues by class alone, the
+    /// default's shape. `supdb-bglow`, durable.
+    bglow: bool,
     /// The settle's patch loop asking for the next block form's buffers
     /// alone, its header read cold (`Options::settle_form_ahead` zero):
     /// `supdb-settleformnear`.
@@ -1222,10 +1307,12 @@ struct Policy {
     /// (`Options::forms_fit_when_short` off). `supdb-nofitshort`, and
     /// `supdb-nozpagesnofitshort` beside `supdb-nozpages`, durable.
     nofitshort: bool,
-    /// The seal and merge threads at the block layer's idle I/O class
-    /// (`Options::background_io` Idle), so the readers' faults are served
-    /// before the merges' reads and writes. `supdb-bgidle`, durable.
-    bgidle: bool,
+    /// The seal and merge threads at the block layer's lowest best-effort
+    /// level (`Options::background_io` Low), so that a scheduler that
+    /// weighs levels serves the readers' faults before the merges' reads
+    /// and writes; under mq-deadline, which queues by class alone, the
+    /// default's shape. `supdb-bglow`, durable.
+    bglow: bool,
     /// The settle's patch loop asking for the next block form's buffers
     /// alone, its header read cold (`Options::settle_form_ahead` zero):
     /// `supdb-settleformnear`.
@@ -1651,7 +1738,7 @@ impl Default for Policy {
             heldfiles: false,
             mmapthr: false,
             nofitshort: false,
-            bgidle: false,
+            bglow: false,
             settleformnear: false,
             settlegallop: false,
             settlepatchwhole: false,
@@ -3192,17 +3279,18 @@ impl Supdb {
         )
     }
 
-    /// `supdb` with its seal and merge threads at the block layer's idle
-    /// I/O class (`Options::background_io` Idle), `supdb-bgidle`: against
-    /// `supdb` it prices the class on the lag sweep under a bound, where
+    /// `supdb` with its seal and merge threads at the block layer's lowest
+    /// best-effort level (`Options::background_io` Low), `supdb-bglow`:
+    /// against `supdb` it prices the level on the lag sweep under a bound,
+    /// where
     /// the full rewrite's merges read and write gigabytes at the device
     /// inside the pass whose scans fault behind them, and on the loads,
     /// whose seals the class would hold behind the commits' own I/O.
-    pub fn create_bgidle(path: &Path) -> Res<Supdb> {
+    pub fn create_bglow(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
             path,
             Policy {
-                bgidle: true,
+                bglow: true,
                 ..Policy::default()
             },
         )
@@ -4320,7 +4408,7 @@ impl Supdb {
             heldfiles,
             mmapthr,
             nofitshort,
-            bgidle,
+            bglow,
             settleformnear,
             settlegallop,
             settlepatchwhole,
@@ -4504,8 +4592,8 @@ impl Supdb {
             held_bursts_lend: !heldfiles,
             malloc_mmap_threshold: if mmapthr { 128 << 10 } else { 0 },
             forms_fit_when_short: !nofitshort,
-            background_io: if bgidle {
-                supdb::BackgroundIo::Idle
+            background_io: if bglow {
+                supdb::BackgroundIo::Low
             } else {
                 supdb::BackgroundIo::Normal
             },
@@ -4812,7 +4900,7 @@ impl Supdb {
             heldfiles,
             mmapthr,
             nofitshort,
-            bgidle,
+            bglow,
             settleformnear,
             settlegallop,
             settlepatchwhole,
@@ -5863,8 +5951,8 @@ impl Engine for Supdb {
                 "supdb-ingestmmapthr"
             };
         }
-        if self.bgidle {
-            return "supdb-bgidle";
+        if self.bglow {
+            return "supdb-bglow";
         }
         if self.nofitshort {
             return if self.zpages_off {
@@ -6868,6 +6956,19 @@ impl Engine for Supdb {
         }
         Ok(Box::new(move || Ok(Box::new(r) as Box<dyn ThreadReader>)))
     }
+    fn hold_snapshot(&mut self) -> Res<Option<SnapshotHold>> {
+        let db = self.db.as_ref().ok_or("db closed")?;
+        // A handle of its own, claimed here, whose snapshot is the store as
+        // the last commit left it.
+        let r = db.reader().map_err(|e| e.to_string())?;
+        SnapshotHold::on_thread(move |holding| {
+            r.snapshot();
+            holding.until_dropped();
+            drop(r);
+            Ok(())
+        })
+        .map(Some)
+    }
     fn thread_writers(&mut self, n: usize) -> Res<Vec<WriterOpener<'_>>> {
         let db = self.db.as_mut().ok_or("db closed")?;
         // The readers claimed here, as `thread_reader` claims them, and
@@ -6956,6 +7057,13 @@ impl Engine for Supdb {
     /// the `lagcounters` line counts them.
     fn settle(&mut self) -> Res<()> {
         if let Some(db) = self.db.as_mut() {
+            db.settle().map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+    fn compact(&mut self) -> Res<()> {
+        if let Some(db) = self.db.as_mut() {
+            db.flush().map_err(|e| e.to_string())?;
             db.settle().map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -7260,6 +7368,23 @@ impl Engine for Rocks {
             Ok(Box::new(RocksReader { db, read }) as Box<dyn ThreadReader>)
         }))
     }
+    fn hold_snapshot(&mut self) -> Res<Option<SnapshotHold>> {
+        let db = self.db.clone();
+        SnapshotHold::on_thread(move |holding| {
+            let snap = db.snapshot();
+            holding.until_dropped();
+            drop(snap);
+            Ok(())
+        })
+        .map(Some)
+    }
+    /// The memtable flushed and every level compacted: RocksDB's old
+    /// versions are dropped by a compaction unless a snapshot holds them.
+    fn compact(&mut self) -> Res<()> {
+        self.db.flush().map_err(|e| e.to_string())?;
+        self.db.compact_range::<&[u8], &[u8]>(None, None);
+        Ok(())
+    }
     fn thread_writers(&mut self, n: usize) -> Res<Vec<WriterOpener<'_>>> {
         // The handle is shared for writes as for reads: RocksDB queues the
         // threads' batches and writes them as a group.
@@ -7552,6 +7677,18 @@ impl Engine for Lmdb {
             let txn = env.static_read_txn().map_err(|e| e.to_string())?;
             Ok(Box::new(LmdbReader { db, txn }) as Box<dyn ThreadReader>)
         }))
+    }
+    fn hold_snapshot(&mut self) -> Res<Option<SnapshotHold>> {
+        // Begun on the hold's thread, as a thread reader's is, since the
+        // arm's own thread may hold a read transaction of its own.
+        let env = self.env.clone();
+        SnapshotHold::on_thread(move |holding| {
+            let txn = env.static_read_txn().map_err(|e| e.to_string())?;
+            holding.until_dropped();
+            drop(txn);
+            Ok(())
+        })
+        .map(Some)
     }
     fn thread_writers(&mut self, n: usize) -> Res<Vec<WriterOpener<'_>>> {
         // The arm's own held read transaction goes first: it would pin the
@@ -8230,14 +8367,14 @@ impl Engine for Segment {
         let plain = self.plain.clone();
         w.finish(1).map_err(e)?;
         if self.envelope == Envelope::None {
-            let src = supdb::MmapBytes::open(&plain).map_err(e)?;
+            let src = unsafe { supdb::MmapBytes::open(&plain) }.map_err(e)?;
             let blob = Box::new(supdb::Blob::open(src).map_err(e)?);
             self.blob = Some(SegBlob::Plain(blob).into());
             return Ok(());
         }
         let stored = self.dir.join("segment.sup.enc");
         {
-            let src = supdb::MmapBytes::open(&plain).map_err(e)?;
+            let src = unsafe { supdb::MmapBytes::open(&plain) }.map_err(e)?;
             let mut out = std::fs::File::create(&stored).map_err(e)?;
             supdb::crypt::encrypt(&src, &mut out, &Gcm::new(), &Default::default()).map_err(e)?;
             out.sync_all().map_err(e)?;
@@ -8247,7 +8384,7 @@ impl Engine for Segment {
         if self.envelope == Envelope::Bounded {
             opts.keep_bytes = 0;
         }
-        let src = supdb::MmapBytes::open(&stored).map_err(e)?;
+        let src = unsafe { supdb::MmapBytes::open(&stored) }.map_err(e)?;
         let src = supdb::crypt::Encrypted::open_with(src, Gcm::new(), &opts).map_err(e)?;
         let blob = Box::new(supdb::Blob::open(src).map_err(e)?);
         self.blob = Some(SegBlob::Enc(blob).into());
@@ -8486,7 +8623,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-oidxsync"
         | "supdb-mmapthr"
         | "supdb-nofitshort"
-        | "supdb-bgidle"
+        | "supdb-bglow"
         | "supdb-nozpagesnofitshort"
         | "supdb-settleformnear"
         | "supdb-settlegallop"
@@ -9369,7 +9506,7 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
             dir,
         )?,
         "supdb-nofitshort" => supdb_arm(Supdb::create_nofitshort, dir)?,
-        "supdb-bgidle" => supdb_arm(Supdb::create_bgidle, dir)?,
+        "supdb-bglow" => supdb_arm(Supdb::create_bglow, dir)?,
         "supdb-nozpagesnofitshort" => supdb_arm(Supdb::create_nozpages_nofitshort, dir)?,
         "supdb-settleformnear" => supdb_arm(
             |d| {
@@ -11649,7 +11786,7 @@ mod tests {
         };
         let base = Supdb::create(&dir("base")).unwrap();
         let b = base.db.as_ref().unwrap().options();
-        for arm in ["supdb-nofitshort", "supdb-bgidle"] {
+        for arm in ["supdb-nofitshort", "supdb-bglow"] {
             assert_eq!(
                 open(arm, &dir(&format!("{arm}-open")), 1).unwrap().name(),
                 arm
@@ -11660,11 +11797,11 @@ mod tests {
         let short = Supdb::create_nofitshort(&dir("short")).unwrap();
         {
             {
-                let z = Supdb::create_bgidle(&dir("bgidle")).unwrap();
+                let z = Supdb::create_bglow(&dir("bglow")).unwrap();
                 assert_eq!(z.features(), base.features());
                 let o = z.db.as_ref().unwrap().options();
                 assert_eq!(b.background_io, supdb::BackgroundIo::Normal);
-                assert_eq!(o.background_io, supdb::BackgroundIo::Idle);
+                assert_eq!(o.background_io, supdb::BackgroundIo::Low);
                 assert_eq!(
                     (
                         o.zpages,

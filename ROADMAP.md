@@ -1394,12 +1394,16 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   the check on and off, and the default is chosen by them: verified at the
   open, or at a block's first read with the open's cost flat in the store's
   size.
-- [ ] **A snapshot's hold, counted, and a table of readers that says when
-  it is full.** A reader's pin holds every state retired after it, whatever
-  the reader goes on to read, and the readers' table is `READER_SLOTS`,
-  256. Done when the bytes a held snapshot keeps beside a rewrite of the
-  store are a quantity of a row, and the reader past the table's last slot
-  is served, or refused by words a test holds.
+- [ ] **A snapshot's hold against the comparators.** The `snapshot-hold`
+  cell reads what a snapshot held across a rewrite of the store keeps, and
+  the comparators keep less: at a hundred thousand keys supdb kept 5.4
+  bytes on disk and 5.0 anonymous bytes a byte stored, LMDB 1.2 and none,
+  RocksDB 1.0 and none (`bench run --scale quick --top 100000 --bottom
+  100000 --reps 1 --passes load,lag --arms supdb,lmdb,rocksdb-tuned --out
+  DIR`, at `29bb04a0`). A reader's pin holds every state retired after
+  it, whatever the reader goes on to read. Done when the cell is no worse
+  than the comparators' at every rung, or `bench/DESIGN.md` states what is
+  kept as the price of something.
 - [ ] **The pins and the stripes under a model checker.** The epoch scheme,
   the sequence locks and the retire lists are held by stress tests and by
   reading; ThreadSanitizer runs over the shared table alone
@@ -1457,13 +1461,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   `tests/common` has the one helper, a coverage run names the engine's
   lines no test reaches, and a scheduled job runs the fuzz for hours under
   each switch and banks what it finds.
-- [ ] **A read-modify-write's closure that reads the store.** `Reader::rmw`
-  runs its closure inside the hold of the key's stripe where the live table
-  holds the key whole, and a read or a write of that key from the closure
-  waits for that hold for good: the doc says the closure must not, and
-  nothing refuses it, since a check on the read path is an instruction
-  every read pays. Done when a build with debug assertions refuses it by
-  words a test holds and `cost` reads the release build no dearer.
 - [ ] **A batch that overwrote in place cannot be dropped.** Under
   `Options::put_in_place` (the prototype `supdb-heldinplace`) a put writes
   over the value the table holds, so a failed commit or a `rollback` of a

@@ -556,13 +556,29 @@ pub const WILLNEED_PIECE: usize = 128 << 10;
 
 #[cfg(not(target_family = "wasm"))]
 impl MmapBytes {
-    pub fn open(path: &std::path::Path) -> Result<MmapBytes> {
+    /// The file at `path`, mapped for reading.
+    ///
+    /// # Safety
+    ///
+    /// The file must not be cut short, and its mapped bytes must not be
+    /// written, by this process or any other, for as long as the mapping
+    /// or any slice lent from it lives. A read of a page a file no longer
+    /// holds ends the process with `SIGBUS`, and bytes changed under a
+    /// lent slice break what Rust's references promise. A store's own
+    /// files keep this contract while the store is open (`README.md`).
+    pub unsafe fn open(path: &std::path::Path) -> Result<MmapBytes> {
         let file = std::fs::File::open(path)?;
-        // SAFETY: same contract `Reader::open` takes -- the file must not be
-        // truncated underneath the mapping. supdb only ever appends and the
-        // write-once shape this serves seals the object before any reader
-        // sees it.
+        // SAFETY: the caller's contract, above.
         Ok(MmapBytes::from_map(unsafe { memmap2::Mmap::map(&file)? }))
+    }
+
+    /// `open` for a file of a store, which the store's contract keeps
+    /// whole and unchanged while it is open: it writes a file it has
+    /// named never again, and another process's change is the README's
+    /// contract with the host.
+    pub(crate) fn open_store(path: &std::path::Path) -> Result<MmapBytes> {
+        // SAFETY: the store's contract, above.
+        unsafe { MmapBytes::open(path) }
     }
 
     /// A mapping already made, under the contract `open` takes.
@@ -1038,7 +1054,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("supdb-next-resident-pages-{}", std::process::id()));
         std::fs::write(&path, vec![7u8; len]).unwrap();
-        let m = MmapBytes::open(&path).unwrap();
+        let m = MmapBytes::open_store(&path).unwrap();
         let sum: u64 = (0..len)
             .step_by(page)
             .map(|o| u64::from(m.slice_at(o as u64, 1).unwrap()[0]))
@@ -1095,7 +1111,7 @@ mod tests {
         }
         f.write_all(&[9u8; 100]).unwrap();
         drop(f);
-        let m = MmapBytes::open(&path).unwrap();
+        let m = MmapBytes::open_store(&path).unwrap();
         assert_eq!(m.resident_share(0, len), Some(1.0), "in the page cache");
         assert_eq!(
             m.mapped_share(0, len),
@@ -1154,7 +1170,7 @@ mod tests {
         }
         let path = std::env::temp_dir().join(format!("supdb-next-touch-{}", std::process::id()));
         std::fs::write(&path, &body).unwrap();
-        let m = MmapBytes::open(&path).unwrap();
+        let m = MmapBytes::open_store(&path).unwrap();
         assert_eq!(m.touch(0, len), 22, "every page, the short last one too");
         assert_eq!(m.touch(0, len + 3 * page), 22, "clamped to the file");
         assert_eq!(m.touch(0, 1), 1, "the range's first page");

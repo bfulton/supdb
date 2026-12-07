@@ -270,21 +270,14 @@ impl Drop for Hold {
 /// in which the segment work took a merge's outputs in whole, and the
 /// cache held five to nine times its budget. A thread cannot leave the
 /// class again without a privilege the store does not ask for, so a
-/// thread that will hold stays out of it (`db::idle_cpu_priority`).
+/// thread that will hold stays out of it, and no thread of the store
+/// enters it (`db::low_io_priority`).
 #[inline]
 fn idle_class_holds_nothing() {
-    #[cfg(all(debug_assertions, target_os = "linux"))]
-    {
-        // SAFETY: a call that takes no pointer and reads the calling
-        // thread's policy.
-        let policy = unsafe { libc::sched_getscheduler(0) };
-        assert_ne!(
-            policy,
-            libc::SCHED_IDLE,
-            "a thread of the idle scheduling class holds the cache: the evictor waits for it \
-             to run, and it runs only when nothing else wants its core"
-        );
-    }
+    super::onefile::idle_class_refused(
+        "the cache: the evictor waits for it to run, and it runs only when nothing else \
+         wants its core",
+    );
 }
 
 /// Count a pin of the other kind taken or given up, under debug assertions:
@@ -3563,7 +3556,7 @@ mod tests {
         }
         use crate::bytes::Bytes;
         let paged = crate::bytes::MmapBytes::paged(p.clone());
-        let mapped = crate::bytes::MmapBytes::open(&flat).unwrap();
+        let mapped = crate::bytes::MmapBytes::open_store(&flat).unwrap();
         let page = crate::bytes::os_page_size();
         for (off, n) in [(0, len), (page, 2 * page), (len / 2 + 7, 100), (len - 1, 1)] {
             assert_eq!(
@@ -3794,7 +3787,7 @@ mod tests {
     }
 
     /// The calling thread put in the scheduling class `policy`: the
-    /// test's, as `db::idle_cpu_priority` does for a form builder. Its one
+    /// test's, as a form builder once took the idle one. Its one
     /// caller is a test of a check made under debug assertions.
     #[cfg(debug_assertions)]
     fn set_policy(policy: libc::c_int) {

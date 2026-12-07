@@ -4497,18 +4497,21 @@ fn a_batch_without_its_commit_frame_is_lost_whole() {
 }
 
 #[test]
-fn idle_io_priority_and_sync_spreading_change_nothing_observable() {
+fn low_io_priority_and_sync_spreading_change_nothing_observable() {
     // These two knobs move where the seal's and merge's bytes go and when;
     // neither may change what a reader sees, through seals, merges and a
-    // reopen. The idle class may be ignored by the host's scheduler and
-    // the syscall may fail -- both are silent by design, and the store
-    // must be identical either way.
+    // reopen. The lowered level may be ignored by the host's scheduler
+    // and the syscall may fail -- both are silent by design, and the store
+    // must be identical either way. Under `SUPDB_TEST_ONEFILE` the seal and
+    // merge threads take the store's table across their I/O, which a
+    // thread of the idle I/O class is refused under debug assertions
+    // (`onefile::idle_class_refused`).
     use supdb::BackgroundIo;
     let d = dir("ioprio");
     let opts = Options {
         seal_bytes: 256 << 10,
         l0_trigger: 3,
-        background_io: BackgroundIo::Idle,
+        background_io: BackgroundIo::Low,
         seal_sync_every: 64 << 10,
         partition_bytes: Some(512 << 10),
         ..common::options()
@@ -11071,23 +11074,6 @@ fn readers_through_seals_and_merges(name: &str, zpages: bool, cache: bool) {
             "the scans went through the form files: {c:?}"
         );
     }
-}
-
-/// The reader table has a slot for each handle and no more: the handle
-/// past the last slot is refused, and a dropped handle's slot is free
-/// again.
-#[test]
-fn the_reader_table_has_a_slot_for_each_handle() {
-    let d = dir("reader-slots");
-    let db = Db::create(&d, common::options()).unwrap();
-    let mut held = Vec::new();
-    while let Ok(r) = db.reader() {
-        held.push(r);
-    }
-    assert_eq!(held.len(), 256, "the table's slots, all claimed");
-    assert!(db.reader().is_err(), "one more is refused");
-    held.pop();
-    assert!(db.reader().is_ok(), "a dropped handle's slot is free");
 }
 
 /// What a reopen replays from the WAL was committed before the crash, and
@@ -23476,7 +23462,13 @@ fn store_at_rest(name: &str, opts: Options) -> (PathBuf, Db, Reader) {
 #[test]
 fn an_idle_store_sleeps_until_woken() {
     let opts = common::options();
-    let auto = opts.zpages == supdb::ZPages::Auto;
+    // The controller runs where it is not inert (`z_auto_inert`): under
+    // `Auto`, publishing in the background, on Linux. Elsewhere the store
+    // reads as `Off`: no read wakes the work, and the look at memory keeps
+    // its clock.
+    let auto = opts.zpages == supdb::ZPages::Auto
+        && opts.publish_in_background
+        && cfg!(target_os = "linux");
     let (d, mut db, h) = store_at_rest("idle-sleeps", opts);
     let a = idle(&h);
     // A stretch of wall with nothing done is the quantity, so the test
@@ -23486,8 +23478,8 @@ fn an_idle_store_sleeps_until_woken() {
     let b = idle(&h);
     let clock = b.clock_sleeps - a.clock_sleeps;
     assert!(
-        b.turns - a.turns <= clock + 1,
-        "the loop turned with nothing to do: {a:?} then {b:?}"
+        b.wakes - a.wakes <= clock + 1,
+        "the loop woke with nothing to do: {a:?} then {b:?}"
     );
     if auto {
         assert_eq!(clock, 0, "a sleep with a deadline under the controller");
@@ -23502,7 +23494,7 @@ fn an_idle_store_sleeps_until_woken() {
             .unwrap();
         assert_eq!(got, vec![b"value".to_vec()]);
         wait_for("the read's wake", || idle(&h).read_wakes > b.read_wakes);
-        wait_for("the loop's turn after it", || idle(&h).turns > b.turns);
+        wait_for("the loop out of its sleep", || idle(&h).wakes > b.wakes);
     }
     // The segment work answers after its sleeps: a flush is its to land.
     db.flush().unwrap();
@@ -23511,42 +23503,42 @@ fn an_idle_store_sleeps_until_woken() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A scan wakes the segment work asleep where no read does: under the raw
-/// form alone (`ZPages::Off`) a read is asked nothing of the controller,
-/// and the idle plan, which plans a merge where a scan has come since its
-/// last look (`Options::merge_plan_idle`), is woken by the scan's count
-/// (`Reader::count_scan_life`).
+/// The idle plan's clock (`Maint::clock_due`): a scan asks nothing of the
+/// segment work asleep, so where the store holds what a plan would merge
+/// -- a piece over its partitions -- the work sleeps with a deadline of
+/// the plan's look and makes it, and with the piece merged away it sleeps
+/// with none. Under the raw form alone (`ZPages::Off`) and with the look
+/// at memory taken off, nothing else gives it a deadline.
 #[test]
-fn a_scan_wakes_an_idle_store() {
+fn a_store_with_pieces_keeps_the_idle_plans_clock() {
     let opts = Options {
         zpages: supdb::ZPages::Off,
+        forms_fit_when_short: false,
         ..common::options()
     };
-    let (d, db, h) = store_at_rest("idle-scan", opts);
+    let (d, mut db, h) = store_at_rest("idle-plan", opts);
     let a = idle(&h);
-    // A commit after the rest, so that the handle's scan is counted: a
-    // handle counts its scans once a commit.
-    drop(h);
-    let mut db = db;
-    db.put(b"\xff", b"tail");
+    assert_eq!(a.clock_sleeps, 0, "premise: partitions alone, no deadline");
+    for i in 0..100u32 {
+        db.put(&i.to_be_bytes(), b"piece");
+    }
     db.commit().unwrap();
-    let h = db.reader().unwrap();
-    wait_for("the store asleep again", || {
-        let c = idle(&h);
-        c.sleeps + c.clock_sleeps > a.sleeps + a.clock_sleeps
+    db.seal().unwrap();
+    wait_for("the piece landed", || db.levels().1 > 0);
+    wait_for("a sleep with the plan's deadline", || {
+        idle(&h).clock_sleeps > a.clock_sleeps
     });
-    let b = idle(&h);
-    let mut n = 0u64;
-    h.scan(&0u32.to_be_bytes(), 10, kv(&mut |_, _| n += 1))
-        .unwrap();
-    assert_eq!(n, 10);
-    wait_for("the scan's wake", || idle(&h).scan_wakes > b.scan_wakes);
-    assert_eq!(
-        idle(&h).read_wakes,
-        b.read_wakes,
-        "a read under Off woke it"
-    );
     db.flush().unwrap();
+    assert_eq!(db.levels().1, 0, "premise: the flush merged the piece");
+    let b = idle(&h);
+    wait_for("a sleep with no deadline", || idle(&h).sleeps > b.sleeps);
+    let c = idle(&h);
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert_eq!(
+        idle(&h).clock_sleeps,
+        c.clock_sleeps,
+        "a deadline with nothing for a plan"
+    );
     drop(h);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
@@ -23610,6 +23602,181 @@ fn a_commit_wakes_the_upkeep_thread_asleep() {
     round(&mut db, "the wake of the lend after a take back");
     db.flush().unwrap();
     drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The look at whether the store is short of memory keeps its clock while
+/// the segment work sleeps where no controller runs to be woken by the
+/// reads the look's word is for (`Maint::clock_due`): under the raw form
+/// alone (`ZPages::Off`), a store of partitions at rest sleeps with that
+/// look's deadline, and with the look taken off it sleeps with none.
+#[test]
+fn a_store_with_no_controller_keeps_the_memory_looks_clock() {
+    for short in [true, false] {
+        let opts = Options {
+            zpages: supdb::ZPages::Off,
+            forms_fit_when_short: short,
+            ..common::options()
+        };
+        let (d, db, h) = store_at_rest(&format!("idle-short-{short}"), opts);
+        let c = idle(&h);
+        if short {
+            assert!(
+                c.clock_sleeps > 0 && c.sleeps == 0,
+                "the look's clock: {c:?}"
+            );
+        } else {
+            assert!(c.sleeps > 0 && c.clock_sleeps == 0, "no clock: {c:?}");
+        }
+        drop(h);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A seal handed while the segment work is on its way to a sleep is landed:
+/// the loop reads its jobs again past the idle flag rather than trusting
+/// the unpark the hand gave, which a wait in the turn's own work takes --
+/// the hold here (`Db::hold_idle_sleep`) parks as the turn's holds do
+/// (`Db::hold_one_look`). Read over, the job sat in the channel under a
+/// sleep with no deadline, and the seal landed never.
+#[test]
+fn a_seal_handed_on_the_way_to_a_sleep_is_landed() {
+    let opts = common::options();
+    // A sleep with no deadline is the controller's (`an_idle_store_sleeps_until_woken`):
+    // elsewhere the loop keeps the memory look's clock, and a job read over
+    // waits for the clock's next look, which the premise below would not
+    // tell from a landing.
+    let auto = opts.zpages == supdb::ZPages::Auto
+        && opts.publish_in_background
+        && cfg!(target_os = "linux");
+    let (d, mut db, h) = store_at_rest("idle-handed", opts);
+    if !auto {
+        assert!(
+            idle(&h).clock_sleeps > 0,
+            "a sleep with the clock's deadline"
+        );
+        drop(h);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+        return;
+    }
+    for i in 20_000..21_000u32 {
+        db.put(&i.to_be_bytes(), b"value");
+    }
+    db.commit().unwrap();
+    let held = idle(&h).held;
+    db.hold_idle_sleep(true);
+    // Woken by a read, the loop looks twice more before it sleeps again,
+    // and the second look meets the hold.
+    let mut got = Vec::new();
+    h.read_all(&7u32.to_be_bytes(), vf(&mut |v| got.push(v.to_vec())))
+        .unwrap();
+    assert_eq!(got, vec![b"value".to_vec()]);
+    wait_for("the loop held on its way to a sleep", || {
+        idle(&h).held > held
+    });
+    let before = idle(&h);
+    db.seal().unwrap();
+    assert!(db.in_flight().0, "the seal in flight");
+    // The hold's wait parks for a while past the hand: the hand's unpark is
+    // taken there.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    db.hold_idle_sleep(false);
+    let t = std::time::Instant::now();
+    while db.in_flight().0 {
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(20),
+            "the loop slept over a seal handed on its way to a sleep: {before:?} then {:?}",
+            idle(&h)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    // Found where the loop would have slept: the case the test is for,
+    // not a look that went on turning.
+    assert!(
+        idle(&h).late_jobs > before.late_jobs,
+        "the seal was not found past the flag: {before:?} then {:?}",
+        idle(&h)
+    );
+    db.flush().unwrap();
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The reader table past its first 256 callers' slots: a handle past them
+/// is served, from a chunk the table makes, and a pin there holds a
+/// retired state as a pin in the first array does -- the snapshot of the
+/// last handle, in the second chunk, keeps the state the writer replaced
+/// after it, and reads it, with every other handle dropped. A slot given
+/// back past the array is claimed again before a chunk more is made.
+#[test]
+fn a_reader_past_the_tables_first_slots_is_served_and_its_pin_holds() {
+    let d = dir("readers-past");
+    let mut db = Db::open(&d, Options::default()).unwrap();
+    db.put(b"k", b"v1");
+    db.commit().unwrap();
+    // The first array's 256, the first chunk's 256, and three of the
+    // second's.
+    let mut held: Vec<Reader> = (0..256 + 256 + 3)
+        .map(|i| {
+            db.reader()
+                .unwrap_or_else(|e| panic!("handle {i} refused: {e}"))
+        })
+        .collect();
+    let read = |r: &Reader| {
+        let mut got = Vec::new();
+        r.read_all(b"k", vf(&mut |v| got.push(v.to_vec()))).unwrap();
+        got
+    };
+    for r in &held {
+        assert_eq!(read(r), vec![b"v1".to_vec()]);
+    }
+    let last = held.pop().unwrap();
+    last.snapshot();
+    drop(held);
+    db.put(b"k", b"v2");
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.settle().unwrap();
+    assert!(
+        db.retired_states() >= 1,
+        "the state the snapshot past the first array holds is kept"
+    );
+    assert_eq!(
+        read(&last),
+        vec![b"v1".to_vec()],
+        "the snapshot reads its view"
+    );
+    // The slots given back are claimed again: as many handles as before
+    // are served with the last still held.
+    let again: Vec<Reader> = (0..256 + 256 + 2).map(|_| db.reader().unwrap()).collect();
+    for r in &again {
+        assert_eq!(read(r), vec![b"v2".to_vec()]);
+    }
+    drop(again);
+    last.set_isolation(Isolation::Latest);
+    assert_eq!(
+        read(&last),
+        vec![b"v2".to_vec()],
+        "released: the latest commit"
+    );
+    drop(last);
+    db.append(b"j", b"x");
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.settle().unwrap();
+    let since = std::time::Instant::now();
+    while db.retired_states() != 0 {
+        assert!(
+            since.elapsed() < std::time::Duration::from_secs(60),
+            "nothing pins the retired states: {} left",
+            db.retired_states()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }

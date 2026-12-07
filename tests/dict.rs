@@ -233,8 +233,9 @@ fn expected(whole: &Blob<MmapBytes>, lo: &[u8], hi: Option<&[u8]>) -> Vec<(Vec<u
 }
 
 fn check_shape(path: &Path, all: &[(Vec<u8>, Vec<Vec<u8>>)], shape: &str) {
-    let whole = Blob::open(MmapBytes::open(path).unwrap()).expect("whole open");
-    let lending = SparseBlob::open(MmapBytes::open(path).unwrap()).expect("sparse open, lending");
+    let whole = Blob::open(unsafe { MmapBytes::open(path) }.unwrap()).expect("whole open");
+    let lending =
+        SparseBlob::open(unsafe { MmapBytes::open(path) }.unwrap()).expect("sparse open, lending");
     let log = Rc::new(RefCell::new(Vec::new()));
     let sparse = SparseBlob::open(Recording {
         data: std::fs::read(path).unwrap(),
@@ -473,7 +474,7 @@ fn a_source_that_serves_only_what_was_ensured_is_enough() {
     build_segment(&path, &all);
     let data = std::fs::read(&path).unwrap();
     let object_len = data.len() as u64;
-    let whole = Blob::open(MmapBytes::open(&path).unwrap()).unwrap();
+    let whole = Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).unwrap();
 
     let src = Ensured {
         data: data.clone(),
@@ -605,7 +606,7 @@ fn a_resident_directory_plans_no_first_phase_and_agrees() {
         }
         let data = std::fs::read(&path).unwrap();
         let object_len = data.len() as u64;
-        let whole = Blob::open(MmapBytes::open(&path).unwrap()).unwrap();
+        let whole = Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).unwrap();
         let head = data[..open_probe() as usize].to_vec();
         let src = Ensured {
             data: data.clone(),
