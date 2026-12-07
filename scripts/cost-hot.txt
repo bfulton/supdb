@@ -364,10 +364,15 @@ scan_at_probe::scans
 ~merge: supdb::db::MemTable::push_record 3.501
 # rebuild_index: work +13.178, merge +19.650, land +38.960, the doubling
 # the base inlined into index_insert, now made by the room ahead of the
-# append; left MemTable::index_insert -13.180, -33.653 and -38.987.
+# append; left MemTable::index_insert -13.180, -33.653 and -38.987. On
+# land the doubling carries the reader table's walk, inlined where its
+# reclaim asks the oldest pin, which the readers' line above prices at 120
+# over the run in index_insert: here in rebuild_index, 3,896,072 over the
+# run where it read 3,895,952 before the readers' merge
+# (`sh scripts/cost.sh 80ca119 land`), the bound its count rounded up.
 ~work: supdb::db::MemTable::rebuild_index 13.178
 ~merge: supdb::db::MemTable::rebuild_index 19.651
-~land: supdb::db::MemTable::rebuild_index 38.960
+~land: supdb::db::MemTable::rebuild_index 38.962
 # Wal::replay_frames: merge +5.060, a replayed record's room inlined into
 # the replay; left as above in the same run.
 ~merge: supdb::db::Wal::replay_frames 5.060
