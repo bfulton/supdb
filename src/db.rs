@@ -71499,6 +71499,107 @@ mod shared_table {
         }
     }
 
+    /// Eight writers released together each insert keys of their own, so
+    /// that the entry numbers they claim run across several of the slab's
+    /// blocks at once (`SLAB_BLOCK` entries a block), each block made by
+    /// whichever claim reaches it first and every number claimed only
+    /// once its block stands (`MemTable::claim_shared`): every number is
+    /// written once, the slab's length reaches every number claimed, and
+    /// every key is found by its entry.
+    #[test]
+    fn claims_across_the_slabs_blocks_under_contention_write_every_number() {
+        const WRITERS: u64 = 8;
+        const EACH: u64 = (2 * super::SLAB_BLOCK as u64 + 777) / WRITERS;
+        let m = table(1 << 30);
+        let go = std::sync::Barrier::new(WRITERS as usize);
+        std::thread::scope(|s| {
+            for w in 0..WRITERS {
+                let (m, go) = (&m, &go);
+                s.spawn(move || {
+                    let mut l = TableLocal::default();
+                    go.wait();
+                    for i in 0..EACH {
+                        let k = key(w * EACH + i);
+                        assert!(m.write_shared(
+                            &mut l,
+                            None,
+                            m.hash(&k),
+                            &k,
+                            SharedWrite::Put(b"v")
+                        ));
+                    }
+                });
+            }
+        });
+        let st = m.shared.as_deref().unwrap();
+        let n = (WRITERS * EACH) as usize;
+        assert!(
+            n > 2 * super::SLAB_BLOCK,
+            "the premise: claims across three blocks"
+        );
+        assert_eq!(st.claimed.load(Acquire), n, "a number a key");
+        assert_eq!(m.len(), n, "the length reaches every number claimed");
+        let mut seen = vec![false; n];
+        for id in 0..n {
+            let e = m.entry(id);
+            assert_ne!(MemTable::head(e), NO_CHUNK, "entry {id} written");
+            let k = m.key_of(e);
+            let i = u64::from_be_bytes(k[..8].try_into().unwrap()) as usize;
+            assert!(!seen[i], "key {i} entered twice");
+            seen[i] = true;
+        }
+        for i in 0..n as u64 {
+            assert_eq!(
+                head_value(&m, &key(i)),
+                Some(Some(b"v".to_vec())),
+                "key {i}"
+            );
+        }
+    }
+
+    /// A table refused the slab block its first entry's number falls in:
+    /// the write is refused before the number is claimed, so the slab's
+    /// length and the claimed count stand together and nothing waits on
+    /// a number nobody can write; the table is full, the refusal kept.
+    #[test]
+    fn a_slab_block_refused_claims_no_number() {
+        let pool = std::sync::Arc::new(super::blocks::BlockPool::new(0, false));
+        let m = MemTable::new_shared(
+            BlockShape {
+                index_populated: false,
+                fold_hash: true,
+                pool: Some(pool.clone()),
+            },
+            1 << 24,
+            0,
+            false,
+            true,
+            RECORDS.with(|r| r.get()),
+            false,
+            false,
+            LAZY.with(|r| r.get()),
+        )
+        .unwrap();
+        pool.refusal.arm(super::blocks::FOR_SLAB, u8::MAX, 0, 1);
+        let mut l = TableLocal::default();
+        let k = key(7);
+        assert!(!m.write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"v")));
+        assert_eq!(pool.refusal.refused(), 1, "the premise, the block refused");
+        let st = m.shared.as_deref().unwrap();
+        assert_eq!(st.claimed.load(Acquire), 0, "no number claimed");
+        assert_eq!(m.len(), 0);
+        assert!(
+            m.shared_full() && m.shared_refusal().is_some(),
+            "full, the refusal kept"
+        );
+        assert_eq!(head_value(&m, &k), None, "nothing of the write read");
+    }
+
+    #[test]
+    fn a_slab_block_refused_claims_no_number_as_records() {
+        as_records(a_slab_block_refused_claims_no_number);
+    }
+
     /// Four writers released together put one set of keys over and over --
     /// each first round a race to make the keys' entries -- and delete some
     /// of them, while two threads read: no read sees a value that is not
