@@ -6346,6 +6346,62 @@ fn a_store_checked_at_first_read_refuses_the_read_that_meets_damage() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Checked as it is read (`KeyCheck::AtFirstRead`), the open still reads a
+/// segment's first key, for the prefix every seek of its ordered index
+/// tests against: a byte of that key changed on the device is refused at
+/// the open, in the checksum's words, where a prefix learned from it would
+/// answer seeks from bytes nobody wrote.
+#[test]
+fn a_store_checked_at_first_read_refuses_an_open_whose_first_key_is_damaged() {
+    let d = dir("check-at-first-read-key0");
+    let o = common::files(Options {
+        zpages: supdb::ZPages::Off,
+        ..common::options()
+    });
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    for k in 0..2000u32 {
+        db.append(
+            format!("key-{k:05}").as_bytes(),
+            format!("value-{k:05}").as_bytes(),
+        );
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    assert_eq!(db.levels(), (1, 0), "one partition");
+    db.close().unwrap();
+    let seg = common::store_names(&d)
+        .into_iter()
+        .find(|n| n.starts_with("par-") && n.ends_with(".sup"))
+        .expect("the partition's file");
+    let path = d.join(&seg);
+    let mut bytes = std::fs::read(&path).unwrap();
+    // The record's key, the one just before the first key's value.
+    let value = bytes
+        .windows(11)
+        .position(|w| w == b"value-00000")
+        .expect("the first key's value inline in its record");
+    let key = bytes[..value]
+        .windows(9)
+        .rposition(|w| w == b"key-00000")
+        .expect("the first key in its record");
+    bytes[key + 6] ^= 0x01;
+    std::fs::write(&path, &bytes).unwrap();
+    let e = Db::open(
+        &d,
+        Options {
+            key_check: supdb::KeyCheck::AtFirstRead,
+            ..o
+        },
+    )
+    .err()
+    .expect("the first key's damage refused at the open");
+    assert!(
+        e.to_string().contains("key index checksum mismatch"),
+        "the refusal names the checksum: {e}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A conditional write applies only where the key's newest value is the
 /// one expected (`Db::put_if`, `Db::delete_if`, and a transaction's): the
 /// writer's check reads its staged writes, a transaction's its own staged

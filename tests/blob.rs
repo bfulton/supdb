@@ -513,6 +513,27 @@ fn a_flip_is_found_by_the_first_read_that_touches_it() {
     let (crc_off, shift) = (hdr.crc_off, hdr.piece_shift);
     let lead = key_off % (1usize << shift);
     let flipped = scratch("lazy-flipped");
+    // A flip in the section's header lies in a piece the open's parse read,
+    // which the open verifies before it hands the reader over: refused,
+    // by the parse where the word it lies in says what no section does and
+    // by the piece's word where the parse takes it.
+    let mut by_word = 0;
+    for rel in [1usize, 9, 64, 150, 170, 185] {
+        let mut bytes = clean.clone();
+        bytes[key_off + rel] ^= 0x40;
+        std::fs::write(&flipped, &bytes).unwrap();
+        let src = MmapBytes::open(&flipped).unwrap();
+        let e = Blob::open_checked_as_read(src, BlobOptions::default())
+            .err()
+            .unwrap_or_else(|| panic!("a flip in the header at {rel} opened"));
+        let e = e.to_string();
+        by_word += usize::from(e.contains("checksum mismatch"));
+        assert!(
+            e.contains("checksum mismatch") || e.contains("not the flat format"),
+            "a flip in the header at {rel} refused for another reason: {e}"
+        );
+    }
+    assert!(by_word > 0, "no flip in the header was the parse's to take");
     let (mut opened, mut refused, mut handed_any) = (0, 0, 0u64);
     for i in 0..26 {
         let rel = i * crc_off / 26 + crc_off / 52;

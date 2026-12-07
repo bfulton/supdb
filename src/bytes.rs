@@ -580,9 +580,6 @@ impl Paging for CheckedMap {
     }
     fn place(&self, off: u64, len: usize) -> Option<*const u8> {
         let end = off.checked_add(len as u64)?;
-        if end > self.map.lend {
-            return None;
-        }
         let from = self.check.source(self.whole(), off, len)?;
         from.get(off as usize..end as usize).map(<[u8]>::as_ptr)
     }

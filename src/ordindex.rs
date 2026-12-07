@@ -1887,6 +1887,71 @@ mod tests {
         p
     }
 
+    /// An index whose checksum holds over facts that do not lie where the
+    /// header says they must -- straight after heads that start straight
+    /// after the header, and up to the checksum -- is refused: a check
+    /// behind the checksum, held to firing by forging the checksum over
+    /// each misplacement (`facts_fill`, `facts_span`). The index as written
+    /// opens, and its facts read back (`read_facts`).
+    #[test]
+    fn a_forged_index_whose_facts_do_not_lie_after_its_heads_is_refused() {
+        let owned: Vec<Vec<u8>> = (0u32..100)
+            .map(|i| format!("{i:016}").into_bytes())
+            .collect();
+        let keys: Vec<&[u8]> = owned.iter().map(|k| k.as_slice()).collect();
+        let whole = with_facts(build(&keys), b"the facts of a piece");
+        let p = write(&whole, "facts-whole");
+        assert!(
+            OrdIndex::open(&p, keys.len()).is_ok(),
+            "as written it opens"
+        );
+        assert_eq!(
+            read_facts(&p),
+            Some((b"the facts of a piece".to_vec(), keys.len())),
+            "its facts read back"
+        );
+        let _ = std::fs::remove_file(&p);
+        let word = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+        let forge = |f: &dyn Fn(&mut Vec<u8>)| {
+            let mut b = whole.clone();
+            f(&mut b);
+            let body = b.len() - 4;
+            let c = crc32(&b[..body]);
+            b[body..].copy_from_slice(&c.to_le_bytes());
+            b
+        };
+        let set =
+            |b: &mut Vec<u8>, at: usize, v: u64| b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        let forged: [(&str, Vec<u8>); 4] = [
+            (
+                "heads past the header",
+                forge(&|b| set(b, 24, HEADER as u64 + 8)),
+            ),
+            (
+                "facts past the heads",
+                forge(&|b| {
+                    let at = word(b, FACTS_AT);
+                    set(b, FACTS_AT, at + 8);
+                    let len = word(b, FACTS_LEN_AT);
+                    set(b, FACTS_LEN_AT, len - 8);
+                }),
+            ),
+            (
+                "facts short of the checksum",
+                forge(&|b| {
+                    let len = word(b, FACTS_LEN_AT);
+                    set(b, FACTS_LEN_AT, len - 1);
+                }),
+            ),
+            ("facts of no length", forge(&|b| set(b, FACTS_LEN_AT, 0))),
+        ];
+        for (what, bytes) in forged {
+            let p = write(&bytes, "facts-forged");
+            assert!(OrdIndex::open(&p, keys.len()).is_err(), "{what} opened");
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+
     fn check_all(keys: &[&[u8]], name: &str) {
         let p = write(&build(keys), name);
         let idx = OrdIndex::open(&p, keys.len()).expect("opens");
