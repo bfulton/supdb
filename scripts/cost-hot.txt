@@ -191,6 +191,39 @@ supdb::db::zlz4::
 ~land: std::thread::functions::park_timeout 0.03
 ~land: std::sys::pal::unix::time::Timespec::now 0.11
 ~commit_durable,commit_buffered: supdb::db::AlignedWriter::landed 0.002
+# The table full by its records (`MemTable::note_records`), read at a new
+# block of its log. Counted against 80ca119 at 8354fc1a's tree, its hook
+# run inline in the push cost two saved registers at every push; out of
+# the push's line (`Slab::grow`), `MemTable::log_write` is inlined into its
+# callers, and what it was moves to them: log_write 3,000,028 -> 0 in work
+# (-10 an op) and 3,000,112 -> 0 in land (-30), with Db::put_pinned
+# 23,640,984 -> 25,240,964 in work (+5.333) and 23,598,599 -> 25,198,503
+# in land (+15.999); 4,300,082 -> 0 in the merge (-21.5), with
+# MemTable::write 4,800,000 -> 6,400,016 (+8). Read by instruction, the
+# base's out-of-line log_write is a clone specialised to a new entry
+# (`or $0x80000000`), the others inlined into the callers, its hot path 30
+# instructions with four registers saved; the head's, made out of line by
+# `#[inline(never)]`, 29 with three, and the probes' totals rose with it
+# (work +1.73 an op, merge +3.12), so it is left to the compiler. The
+# probes' totals at the head: work -3.9 an op, merge -5.4, land -15.0.
+~work: supdb::db::Db::put_pinned 5.4
+~land: supdb::db::Db::put_pinned 16.1
+~merge: supdb::db::MemTable::write 8.1
+# And the block's allocation and the hook, out of the push's line: in land
+# Slab::grow 0 -> 328 over the run and note_records 0 -> 184, with
+# log_write's -30 an op beside them, where the push they left lost its
+# allocation's call.
+~land: supdb::db::Slab::grow 0.004
+~land: supdb::db::MemTable::note_records 0.002
+# What a fresh table and a creation buy, once a table and once a creation,
+# never a write: the table's start in the log and its records bound stored
+# where it is made (`Db::fresh_table`, inlined into Db::seal_table: +80 over
+# land's run, 0.0008 an op), and the listing a creation makes of its
+# directory to tell an unfinished creation's names from a store's
+# (`Db::create`: vault::names 10,112 -> 12,698 over the merge's run, 0.013
+# an op).
+~land: supdb::db::Db::seal_table 0.001
+~merge: supdb::db::vault::names 0.014
 # A library function a `~` line names, under a toggle, is held to its bound
 # in place of the library tests (scripts/cost-diff.py): here glibc's, whose
 # counts follow the heap the run has left and the addresses that gives its
