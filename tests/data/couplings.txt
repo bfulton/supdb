@@ -90,7 +90,7 @@ src/db.rs	Db::open	dirkey	code	3	stays	the open names the mode; S5 takes one cip
 src/db.rs	Db::open	paged	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::open	pager	code	6	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::open	vault (field or module word)	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
-src/db.rs	Db::open	vault/pager method	code	7	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
+src/db.rs	Db::open	vault/pager method	code	8	stays	the open names the mode; S5 takes one cipher token (cipher_controller call); and asks the vault whether its sweep is due before it decides its refusals (Vault::sweep_due)
 src/db.rs	Db::open	vault::Held	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::open	vault::fitted	code	1	stays	the open gives its listing the slot's name for each segment the directory holds under a shorter one, a name past what a directory takes, before any check or sweep reads the listing
 src/db.rs	Db::open	vault::Vault	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
