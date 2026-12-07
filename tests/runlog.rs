@@ -3358,6 +3358,74 @@ fn damage_a_header_names_is_refused_before_a_run_standing_is_taken() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// What the open would refuse is decided before it removes anything: a
+/// store left with a seal's segment renamed into place and no slot naming
+/// it -- an orphan, which the open sweeps (`Db::hold_seal_durable`, then a
+/// kill) -- and damage in its log that a page header names, with no run
+/// standing, is refused in the headers' words, the orphan where it lay and
+/// every file as found. Its copy with the log whole opens and sweeps it.
+#[test]
+fn a_refusal_of_the_log_leaves_an_orphan_where_it_lay() {
+    let opts = Options {
+        sync: SyncPolicy::Always,
+        seal_bytes: 1 << 20,
+        ..common::options()
+    };
+    let d = dir("refused-orphan");
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    logged_batch(&mut db, 0);
+    db.hold_seal_durable(true);
+    db.seal().unwrap();
+    let t = std::time::Instant::now();
+    while db.levels().1 == 0 {
+        assert!(t.elapsed().as_secs() < 60, "the seal's publish");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    for b in 1..4 {
+        logged_batch(&mut db, b);
+    }
+    let live = {
+        let (p, _, _) = db.wal_durable();
+        p.file_name().unwrap().to_string_lossy().into_owned()
+    };
+    db.crash();
+    let found = files_of(&d);
+    // The premise: the open of a copy, the log whole, removes a file.
+    let copy = dir("refused-orphan-copy");
+    for (n, b) in &found {
+        std::fs::write(copy.join(n), b).unwrap();
+    }
+    drop(Db::open(&copy, opts.clone()).unwrap());
+    let kept: Vec<String> = files_of(&copy).into_iter().map(|(n, _)| n).collect();
+    let swept: Vec<&String> = found
+        .iter()
+        .map(|(n, _)| n)
+        .filter(|n| !kept.contains(n) && !n.starts_with("wal-") && !n.starts_with("direct-"))
+        .collect();
+    assert!(!swept.is_empty(), "premise: the open sweeps an orphan: {kept:?}");
+    let _ = std::fs::remove_dir_all(&copy);
+    let file = std::fs::read(d.join(&live)).unwrap();
+    assert!(file.len() > 3 * 4096, "premise: the log past three pages");
+    let mut bad = file.clone();
+    bad[file.len() / 2] ^= 1;
+    std::fs::write(d.join(&live), &bad).unwrap();
+    let found = files_of(&d);
+    match Db::open(&d, opts) {
+        Ok(_) => panic!("damage a page header names opened"),
+        Err(e) => assert!(
+            e.to_string()
+                .contains("a page of the log says every commit below sequence"),
+            "refused in the headers' words: {e}"
+        ),
+    }
+    assert!(
+        files_of(&d) == found,
+        "the refused open changed the directory: {:?}",
+        files_of(&d).iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Every file of the directory with its bytes, by name.
 fn files_of(d: &Path) -> Vec<(String, Vec<u8>)> {
     let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(d)

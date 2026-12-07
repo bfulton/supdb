@@ -3649,6 +3649,14 @@ fn a_retired_log_put_back_from_another_history_is_refused() {
     // The copy from before the cut put back.
     restore(&dir, &ran_on);
     std::fs::write(dir.join(&first), &whole).unwrap();
+    // And an envelope no slot names, which the open sweeps
+    // (`Vault::sweep`): the refusal is decided before it is removed.
+    let envelope = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .find(|n| n.starts_with("x-") && n.len() == 34)
+        .expect("premise: an envelope");
+    std::fs::copy(dir.join(&envelope), dir.join(format!("x-{}", "e".repeat(32)))).unwrap();
     let before = snapshot(&dir);
     let e = match Db::open(&dir, opts()) {
         Ok(db) => {

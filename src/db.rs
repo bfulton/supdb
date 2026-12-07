@@ -45058,6 +45058,36 @@ impl Db {
         {
             let _ = vault::remove_file(dir.join(onefile::NAME));
         }
+        // What the replay below would refuse, decided here, before the
+        // open removes or writes anything: the log walked dry wherever
+        // something stands to go or to be written before the replay --
+        // a run to take, an orphan or a temp name to sweep, a slot to
+        // write -- so a refusal leaves the directory as found. Nothing in
+        // the walk reads what the sweeps take: the log's files, the runs'
+        // and the ranges' are none of theirs.
+        let acts = !had_manifest
+            || had_pending
+            || upgrade
+            || MANIFEST_SLOTS.iter().any(|n| listed.binary_search_by(|l| l.as_str().cmp(n)).is_err())
+            || (held.is_none() && listed.iter().any(|n| n == DIR_LOST_MARK))
+            || on_disk.iter().any(|n| !live.contains(n))
+            || listed.iter().any(|n| {
+                (n.starts_with("compact-") || n.starts_with("seal-")) && n.ends_with(".tmp")
+            })
+            || (one.is_none()
+                && listed
+                    .binary_search_by(|n| n.as_str().cmp(onefile::NAME))
+                    .is_ok())
+            || held.as_ref().is_some_and(|h| h.vault().sweep_due());
+        let dry_walked = Db::log_named_past_runs(
+            dir,
+            &listed,
+            sealed,
+            &live,
+            &run_walks,
+            held.is_some(),
+            acts,
+        )?;
         // A store from before manifests gets one here, naming what the
         // scan found: its next seal renames a segment into place before
         // the fsync, and a crash between would otherwise leave a `seg-`
@@ -45144,7 +45174,6 @@ impl Db {
         // The page headers held to where the history ends before anything
         // below takes a run into a piece, writes the range it holds or
         // removes a file: a refusal leaves the directory as found.
-        let dry_walked = Db::log_named_past_runs(dir, &listed, sealed, &live, &run_walks)?;
         let mut direct_tmps: Vec<(u64, PathBuf)> = Vec::new();
         let mut covs: Vec<(u64, u64)> = Vec::new();
         // Each run this open takes, by its start and its first key
@@ -46966,10 +46995,11 @@ impl Db {
         live: &[String],
         walks: &RunWalks,
     ) -> Result<bool> {
-        let acted = listed.iter().any(|n| {
-            Db::cov_range(n).is_some()
-                || (n.starts_with("direct-") && !vault::len(dir.join(n)).is_ok_and(|l| l == 0))
-        });
+        let acted = acts
+            || listed.iter().any(|n| {
+                Db::cov_range(n).is_some()
+                    || (n.starts_with("direct-") && !vault::len(dir.join(n)).is_ok_and(|l| l == 0))
+            });
         if !acted {
             return Ok(false);
         }
@@ -46983,7 +47013,10 @@ impl Db {
         for &id in &chain {
             named = named.max(Wal::durable_named(&Db::wal_path(dir, id), id)?);
         }
-        if named <= sealed {
+        // With no header past the slot, nothing to refuse for a header;
+        // and nothing for two histories in the clear, where the replay
+        // asks no record of it (`Wal::overlap`).
+        if named <= sealed && !sealed_floor {
             return Ok(false);
         }
         let mut covs: Vec<(u64, u64)> = listed
@@ -47018,6 +47051,7 @@ impl Db {
                 covs.push((start, start + len));
             } else if len > 0 {
                 runs.insert(start, len);
+    #[allow(clippy::too_many_arguments)]
             }
         }
         let mut fill = |mut next: u64, upto: u64| -> Result<u64> {
@@ -47029,6 +47063,8 @@ impl Db {
                 } else {
                     return Ok(next);
                 }
+        sealed_floor: bool,
+        acts: bool,
             }
         };
         let mut at = sealed;
@@ -47038,7 +47074,7 @@ impl Db {
                 &Db::wal_path(dir, id),
                 id,
                 at,
-                at,
+                if sealed_floor { sealed } else { at },
                 i == 0,
                 None,
                 |_, _, _, _| {},
