@@ -4,7 +4,7 @@
 #
 #   sh scripts/cost-red.sh
 #
-# Ten steps, each a fact about the job and not about the engine:
+# Eleven steps, each a fact about the job and not about the engine:
 #   A. the comparator (scripts/cost-diff.py) over made-up counts: a hot
 #      function that gains while the total stands still is red; a total that
 #      gains in no hot function is green; a side whose toggle collected
@@ -83,12 +83,19 @@
 #      (`copy_bytewise`) begins with the load and the branch of B, against
 #      HEAD: exit 1, `cost: RED`, the gain reported in the read's function
 #      and in the update's, which the copy is inlined into.
+#   R. the probes' link: a program built here, padded with thread-local
+#      data until lld lays its data segment on the page where its RELRO
+#      segment ends, which valgrind reads no symbols of with RELRO and whose
+#      toggle collects nothing -- the job's NO SYMBOLS -- and which, linked
+#      with the flag scripts/cost.sh links its probes with
+#      (`cost.sh --probe-link`), valgrind reads and counts. The same program
+#      off that page, with RELRO, is read: the layout is the cause.
 # S, B, T and C count the point read alone, U the scan, K the ordered load
 # and Q the shared table, and all seven build in the count's own target, at its fixed path
 # (scripts/cost.sh), which keeps RocksDB built from one run to the next.
 # Everything else is made under COST_RED_DIR (default
 # $TMPDIR/supdb-cost-red-PID) and removed at the end, pass or fail.
-# COST_RED_STEPS (default `A G V S B U K T C Q`) runs the steps it names, in the order
+# COST_RED_STEPS (default `A G R V S B U K T C Q`) runs the steps it names, in the order
 # named, and each step's checks are the ones above whichever runs. The last
 # line is `cost-red: ok` or names the step that went wrong; exit 0 or 1.
 #
@@ -601,11 +608,92 @@ echo "cost-red: Q ok"
 rm -rf "$R/h"
 }
 
+step_R() {
+# R. A probe laid out where valgrind reads no symbols, and the link that
+# leaves it none of that layout.
+r="$R/relro"
+mkdir -p "$r"
+gen() { # pad -> $r/p.rs
+    cat >"$r/p.rs" <<RS
+thread_local!(static PAD: [u8; $1] = const { [1u8; $1] });
+#[inline(never)]
+fn work(n: u64) -> u64 {
+    let mut s = 0u64;
+    for i in 0..n {
+        s = s.wrapping_mul(31).wrapping_add(i ^ PAD.with(|p| p[(i as usize) % p.len()] as u64));
+    }
+    s
+}
+fn main() {
+    let n: u64 = std::env::args().nth(1).map_or(1000, |a| a.parse().unwrap());
+    println!("{}", work(n));
+}
+RS
+}
+mk() { # out [link flag]: built by the repository's toolchain
+    (cd "$ROOT" && rustc -O ${2:+-C "link-arg=$2"} -o "$r/$1" "$r/p.rs") >"$r/$1.log" 2>&1 ||
+        fail "R: the program did not build; see $r/$1.log"
+}
+# The writable segments as (vaddr, file offset end) and RELRO's end.
+layout() { # binary -> `relro_file_end%page data_vaddr%page writable_loads`
+    readelf -lW "$1" | python3 -I -c '
+import sys
+rw, relro = [], None
+for l in sys.stdin:
+    p = l.split()
+    if p and p[0] == "LOAD" and p[-2] == "RW":
+        rw.append(int(p[2], 16))
+    if p and p[0] == "GNU_RELRO":
+        relro = (int(p[1], 16) + int(p[4], 16)) % 4096
+print("none" if relro is None else relro, rw[-1] % 4096 if rw else "none", len(rw))'
+}
+read_syms() { # binary -> 1 where valgrind read its symbols and the toggle counted
+    valgrind -v --tool=callgrind --callgrind-out-file="$r/cg.out" --collect-atstart=no \
+        --toggle-collect='p::work' "$1" 100000 >/dev/null 2>"$r/vg.log" || fail "R: valgrind failed; see $r/vg.log"
+    if grep -q "Reading syms from $1\$" "$r/vg.log" &&
+        callgrind_annotate --auto=no --inclusive=no "$r/cg.out" | grep -q 'p::work'; then
+        echo 1
+    else
+        echo 0
+    fi
+}
+pad=8
+fit=""
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    gen "$pad"
+    mk on
+    set -- $(layout "$r/on")
+    if [ "$1" = 0 ]; then
+        fit=$pad
+        break
+    fi
+    pad=$((pad + 4096 - $1))
+done
+[ -n "$fit" ] || fail "R: no padding laid RELRO's file bytes to end on a page"
+[ "$2" = 0 ] && [ "$3" = 2 ] ||
+    fail "R: the fitted program's data segment is not on the page RELRO ends at ($*)"
+[ "$(read_syms "$r/on")" = 0 ] ||
+    fail "R: valgrind read the symbols of a program whose data segment begins where RELRO ends, so the step no longer shows the layout it guards"
+link=$(sh "$ROOT/scripts/cost.sh" --probe-link)
+[ -n "$link" ] || fail "R: cost.sh named no probe link"
+mk off_flag "$link"
+set -- $(layout "$r/off_flag")
+[ "$1" = none ] && [ "$3" = 1 ] || fail "R: linked with $link the program still has RELRO or two writable segments ($*)"
+[ "$(read_syms "$r/off_flag")" = 1 ] || fail "R: linked with $link valgrind read no symbols of the program"
+gen 8
+mk off_page
+set -- $(layout "$r/off_page")
+[ "$2" != 0 ] || fail "R: the control's data segment is on a page boundary too"
+[ "$(read_syms "$r/off_page")" = 1 ] || fail "R: valgrind read no symbols of the program off the page, RELRO kept"
+echo "cost-red: R ok (padding $fit)"
+rm -rf "$r"
+}
+
 # The steps with no edit of the tree have nothing to anchor.
-anchored && default="V B U K T C Q" || default="A G V S B U K T C Q"
+anchored && default="V B U K T C Q" || default="A G R V S B U K T C Q"
 for step in ${COST_RED_STEPS:-$default}; do
     case $step in
-    A | G | V | S | B | U | K | T | C | Q) "step_$step" ;;
+    A | G | R | V | S | B | U | K | T | C | Q) "step_$step" ;;
     *) fail "no step $step" ;;
     esac
 done
