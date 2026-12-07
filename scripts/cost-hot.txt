@@ -224,6 +224,35 @@ supdb::db::zlz4::
 # an op).
 ~land: supdb::db::Db::seal_table 0.001
 ~merge: supdb::db::vault::names 0.014
+# The ordered index bound to its segment's key section
+# (`ordindex::SOURCE_AT`), counted against 80ca119 at 945ffaf4's tree. Its
+# finishes and its open moved under new names, one function a caller where
+# the bound and the unbound share it: OrdIndex::open -> OrdIndex::over
+# (load 137,674 -> 137,672 over the run, merge 1,655,430 -> 1,655,368, land
+# 276,840 -> 276,820), Composer::finish -> Composer::finish_source (load
+# 137,582 -> 137,586, merge 550,762 -> 550,798) and Builder::finish ->
+# Builder::finish_source (merge 15,001,110 -> 15,001,128), the few
+# instructions past the move the header word's store.
+~load_durable,load_buffered: supdb::ordindex::OrdIndex::over 1.4
+~load_durable,load_buffered: supdb::ordindex::Composer::finish_source 1.4
+~merge: supdb::ordindex::OrdIndex::over 8.3
+~merge: supdb::ordindex::Composer::finish_source 2.8
+~merge: supdb::ordindex::Builder::finish_source 75.1
+~land: supdb::ordindex::OrdIndex::over 2.8
+# And what the binding reads: each segment's open takes its checksum row's
+# CRC (`Blob::z_source_facts`, its header parsed and the row hashed), once a
+# segment and never a read -- merge 0 -> 12,069 over the run for the facts,
+# crc32_from +3,661 and Header::parse +3,038 beside them; land 0 -> 2,464,
+# Header::parse +980, Seg::open_full +234 -- and the seal's writer hashes the
+# row it writes (crc32_from 0 -> 776, Header::parse 276 -> 392).
+~merge: supdb::blob::Blob::z_source_facts 0.07
+~merge: supdb::block::crc32_from 0.02
+~merge: supdb::flatindex::Header::parse 0.02
+~land: supdb::blob::Blob::z_source_facts 0.03
+~land: supdb::flatindex::Header::parse 0.011
+~land: supdb::db::Seg::open_full 0.003
+~seal: supdb::block::crc32_from 0.009
+~seal: supdb::flatindex::Header::parse 0.002
 # A library function a `~` line names, under a toggle, is held to its bound
 # in place of the library tests (scripts/cost-diff.py): here glibc's, whose
 # counts follow the heap the run has left and the addresses that gives its
