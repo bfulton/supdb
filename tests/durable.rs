@@ -16786,7 +16786,7 @@ impl LogCut<'_> {
                     } else if k == TEAR_HEADER_NOISE {
                         // The header's sixteen bytes neither the old nor the
                         // new: a sector the cut tore inside the rewrite.
-                        let at = if p == 0 { log_head(&base) } else { 0 };
+                        let at = if p == 0 { log_head(base) } else { 0 };
                         for (n, b) in page.iter_mut().skip(at).take(16).enumerate() {
                             *b ^= 0xa5 ^ n as u8;
                         }
