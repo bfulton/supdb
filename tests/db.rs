@@ -6346,11 +6346,42 @@ fn a_store_checked_at_first_read_refuses_the_read_that_meets_damage() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Checked as it is read (`KeyCheck::AtFirstRead`), an open that rebuilds a
+/// segment's ordered index read every key to do it, unverified: the
+/// segment is opened again verifying its keys, as an open that checks at
+/// the open opens it, and a damaged piece is refused there, in the
+/// checksum's words, where the segment would otherwise stand on an index
+/// built from bytes nobody wrote.
+#[test]
+fn a_store_checked_at_first_read_verifies_a_segment_whose_index_it_rebuilt() {
+    let (d, o) = damaged_partition_store("check-at-first-read-rebuilt");
+    let ords = ord_names(&d);
+    assert!(!ords.is_empty(), "the partition's index");
+    for n in &ords {
+        std::fs::remove_file(d.join(n)).unwrap();
+    }
+    let e = Db::open(
+        &d,
+        Options {
+            key_check: supdb::KeyCheck::AtFirstRead,
+            ..o
+        },
+    )
+    .err()
+    .expect("the damage refused at the open that rebuilt the index");
+    assert!(
+        e.to_string().contains("key index checksum mismatch"),
+        "the refusal names the checksum: {e}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Checked as it is read (`KeyCheck::AtFirstRead`), the open still reads a
 /// segment's first key, for the prefix every seek of its ordered index
 /// tests against: a byte of that key changed on the device is refused at
 /// the open, in the checksum's words, where a prefix learned from it would
-/// answer seeks from bytes nobody wrote.
+/// answer seeks from bytes nobody wrote. The first key here is longer than
+/// a piece, so the byte lies past the piece the open's parse reads.
 #[test]
 fn a_store_checked_at_first_read_refuses_an_open_whose_first_key_is_damaged() {
     let d = dir("check-at-first-read-key0");
@@ -6358,7 +6389,10 @@ fn a_store_checked_at_first_read_refuses_an_open_whose_first_key_is_damaged() {
         zpages: supdb::ZPages::Off,
         ..common::options()
     });
+    let mut first = b"a".to_vec();
+    first.extend(std::iter::repeat_n(b'k', 20_000));
     let mut db = Db::create(&d, o.clone()).unwrap();
+    db.append(&first, b"the first value");
     for k in 0..2000u32 {
         db.append(
             format!("key-{k:05}").as_bytes(),
@@ -6375,16 +6409,14 @@ fn a_store_checked_at_first_read_refuses_an_open_whose_first_key_is_damaged() {
         .expect("the partition's file");
     let path = d.join(&seg);
     let mut bytes = std::fs::read(&path).unwrap();
-    // The record's key, the one just before the first key's value.
-    let value = bytes
-        .windows(11)
-        .position(|w| w == b"value-00000")
-        .expect("the first key's value inline in its record");
-    let key = bytes[..value]
-        .windows(9)
-        .rposition(|w| w == b"key-00000")
+    // The first record's key: past its first sixteen KiB, a piece on.
+    let key = bytes
+        .windows(64)
+        .position(|w| w[0] == b'a' && w[1..].iter().all(|&b| b == b'k'))
         .expect("the first key in its record");
-    bytes[key + 6] ^= 0x01;
+    let at = key + 18_000;
+    assert_eq!(bytes[at], b'k', "inside the first key");
+    bytes[at] ^= 0x01;
     std::fs::write(&path, &bytes).unwrap();
     let e = Db::open(
         &d,

@@ -189,6 +189,45 @@ fn files_holding(dir: &Path, needle: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// Checked as it is read (`KeyCheck::AtFirstRead`), a store under a cipher
+/// opens as one checked at its open does: every chunk it decrypts is held
+/// to its tag (`Bytes::authenticated`), so the open leaves no section's
+/// checks to its reads and decrypts no more than the open at the open,
+/// where taking the checks would have read every key section whole.
+#[test]
+fn a_store_under_a_cipher_checked_at_first_read_decrypts_no_more_at_its_open() {
+    let n = 30_000;
+    let dir = scratch("keycheck");
+    {
+        let mut db = Db::create(&dir, under(1)).unwrap();
+        fill(&mut db, n);
+        db.close().unwrap();
+    }
+    let open = |check: supdb::KeyCheck| {
+        let db = Db::open(
+            &dir,
+            Options {
+                key_check: check,
+                ..under(1)
+            },
+        )
+        .unwrap();
+        let fills = db.cipher_counts().unwrap().cache.fills;
+        let lazy = db.segments_checked_as_read();
+        holds(&db, n);
+        db.close().unwrap();
+        (fills, lazy)
+    };
+    let (at_open, _) = open(supdb::KeyCheck::AtOpen);
+    let (first, lazy) = open(supdb::KeyCheck::AtFirstRead);
+    assert_eq!(lazy, 0, "no section's checks left to the reads");
+    assert!(
+        first <= at_open,
+        "the open checked at first read decrypted {first} chunks, the one at the open {at_open}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A store under a cipher reads as itself, before and after it is
 /// reopened, and nothing it was given is in its directory: not a key, not a
 /// value, and not in a file's name, where a plain store's partitions carry
