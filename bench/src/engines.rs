@@ -8988,6 +8988,21 @@ pub fn takes_key_len(arm: &str, len: usize) -> bool {
     arm != "faster" || len == 16
 }
 
+/// The roster's arms a row of keys of `len` bytes runs without, each with
+/// why (`takes_key_len`): what a row of such keys and the run's header say,
+/// so that a reader of either sees why a column is missing.
+pub fn left_out(len: usize) -> Vec<(String, String)> {
+    ARMS.iter()
+        .filter(|a| !takes_key_len(a, len))
+        .map(|a| {
+            (
+                a.to_string(),
+                format!("its binding takes sixteen-byte keys, and these are {len}"),
+            )
+        })
+        .collect()
+}
+
 pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
     Ok(match arm {
         "supdb" => supdb_arm(Supdb::create, dir)?,
@@ -11390,6 +11405,12 @@ mod tests {
             .filter(|a| !takes_key_len(a, KeyShape::Long.key_len()))
             .collect();
         assert!(refused.iter().all(|a| *a == "faster"), "{refused:?}");
+        let said: Vec<String> = left_out(KeyShape::Long.key_len())
+            .into_iter()
+            .map(|(a, _)| a)
+            .collect();
+        assert_eq!(said, refused, "the row says what the roster left out");
+        assert!(left_out(16).is_empty());
         assert!(!takes_key_len("faster", KeyShape::Long.key_len()));
     }
 

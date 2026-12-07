@@ -279,6 +279,7 @@ fn cmd_machine() -> i32 {
         value_size: run::VALUE_SIZE,
         compress: run::COMPRESS,
         build: String::new(),
+        left_out: Vec::new(),
         measurements: vec![],
     };
     println!("class: {}", probe.class());
@@ -1074,7 +1075,14 @@ fn cmd_run(a: Args) -> i32 {
         },
         match plan.keys {
             supdb_bench::workload::KeyShape::Numbered => String::new(),
-            k => format!(", {} for keys", k.name()),
+            k => format!(
+                ", {} for keys{}",
+                k.name(),
+                engines::left_out(k.key_len())
+                    .iter()
+                    .map(|(a, why)| format!("; {a} left out: {why}"))
+                    .collect::<String>()
+            ),
         }
     );
     let mut log = |s: &str| eprintln!("{s}");

@@ -2320,6 +2320,7 @@ fn row_of(
         value_size: plan.value_size,
         compress: plan.compress,
         build: build().to_string(),
+        left_out: crate::engines::left_out(plan.keys.key_len()),
     }
 }
 

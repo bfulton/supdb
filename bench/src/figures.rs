@@ -1344,6 +1344,7 @@ mod tests {
                 value_size: crate::run::VALUE_SIZE,
                 compress: crate::run::COMPRESS,
                 build: String::new(),
+                left_out: Vec::new(),
                 measurements: vec![m("supdb", 2.0e6), m("lmdb", 1.0e6)],
             }
         };
@@ -1593,6 +1594,7 @@ mod tests {
                 value_size: crate::run::VALUE_SIZE,
                 compress: crate::run::COMPRESS,
                 build: String::new(),
+                left_out: Vec::new(),
                 measurements,
             }
         };
