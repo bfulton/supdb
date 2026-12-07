@@ -336,11 +336,6 @@ scan_at_probe::scans
 # asked the filter -48.8 an op, `locate` -15.2, the total down 8.7 against
 # the filter apart from its hash, at 013eae6c.
 ~read_z: supdb::db::zfile::ZFile::locate::{closure#0} 55
-# libc's compare under the fence search moves with the heap's addresses,
-# which start past the binary and move with its size: at 872ce360 its calls
-# are the base's (563,969 and 564,117, by caller alike), the instructions
-# of those `ZFence::entry_of` makes 2.92M -> 3.53M, read_z's total -72.6.
-~read_z: __memcmp_avx2_movbe 3.5
 ~load_durable,load_buffered: supdb::db::Db::append_pinned 2
 # In `work` (total -20.2) the live table's hash inlined into the put and
 # the delete where `mem_hash` took FNV-1a's word as a call of its own.
