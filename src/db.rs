@@ -62593,7 +62593,7 @@ impl Maint {
             // answered once, at its landing, and the pieces it would have
             // merged stay as they are, durable and read, until its inputs
             // change.
-            if !self.merges_refused.is_empty()
+            if self.refusals_standing()
                 && self.compacting.is_empty()
                 && self
                     .segs()
@@ -68911,6 +68911,21 @@ impl Maint {
     /// partition and the pieces aligned to it, rewritten as one partition
     /// with the same fence. The second reads and writes O(range) where the
     /// first is O(store), which is what the merge measurements convicted.
+    /// Whether a refused merge stands (`merges_refused`), its sets read
+    /// against the partitions live now: a set with an input no longer live
+    /// is one whose inputs changed, and is dropped wherever the list is
+    /// read, since a plan that finds nothing to merge never reaches it.
+    fn refusals_standing(&mut self) -> bool {
+        if self.merges_refused.is_empty() {
+            return false;
+        }
+        let live: std::collections::HashSet<String> =
+            self.segs().iter().map(|s| s.name.clone()).collect();
+        self.merges_refused
+            .retain(|r| r.iter().all(|n| live.contains(n)));
+        !self.merges_refused.is_empty()
+    }
+
     fn start_compact(&mut self, fences: Option<Vec<Fence>>) -> Result<()> {
         if !self.compacting.is_empty() {
             let joins =
@@ -68987,13 +69002,8 @@ impl Maint {
             return Ok(());
         }
         // A merge over inputs whose merge refused its output meets the
-        // same refusal: it is not planned again until they change. A set
-        // with an input no longer live is one that changed.
-        if !self.merges_refused.is_empty() {
-            let live: std::collections::HashSet<String> =
-                self.segs().iter().map(|s| s.name.clone()).collect();
-            self.merges_refused
-                .retain(|r| r.iter().all(|n| live.contains(n)));
+        // same refusal: it is not planned again until they change.
+        if self.refusals_standing() {
             let mut asked = inputs.clone();
             asked.sort_unstable();
             if self.merges_refused.contains(&asked) {
@@ -75190,6 +75200,76 @@ mod wakes {
             after.0 - before.0,
             after.1 - before.1
         );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod merges_refused {
+    use super::*;
+
+    /// A refused merge's inputs are kept as refused only while each of
+    /// them is live: once a later merge retires them, the next plan drops
+    /// the set, so that the list holds no more than the refusals standing.
+    #[test]
+    fn a_refused_set_whose_inputs_retire_is_dropped_at_the_next_plan() {
+        let dir =
+            std::env::temp_dir().join(format!("supdb-next-refused-pruned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut opts = Options {
+            seal_bytes: 8 << 10,
+            partition_bytes: Some(1 << 30),
+            l0_trigger: 2,
+            publish_in_background: false,
+            upkeep: Upkeep::Inline,
+            sync: SyncPolicy::Always,
+            ..Options::default()
+        };
+        opts.segment.max_recs = 24 << 10;
+        opts.merge_past_recs = true;
+        let mut db = Db::create(&dir, opts).unwrap();
+        let mut refused = false;
+        for round in 0..12u32 {
+            for i in 0..200u32 {
+                db.append(
+                    format!("k{i:05}").as_bytes(),
+                    format!("v{round}-{i:040}").as_bytes(),
+                );
+            }
+            db.commit().unwrap();
+            db.seal().unwrap();
+            if db.settle().is_err() {
+                refused = true;
+                break;
+            }
+        }
+        assert!(refused, "premise: a merge was refused");
+        let held = db.with_maint(|m| m.merges_refused.clone());
+        assert_eq!(held.len(), 1, "premise: the refusal is kept: {held:?}");
+        // Every key deleted: the merge over the refused inputs and the
+        // deletes fits, lands, and retires the refused set's inputs.
+        for i in 0..200u32 {
+            db.delete(format!("k{i:05}").as_bytes());
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+        db.flush().unwrap();
+        let live: Vec<String> =
+            db.with_maint(|m| m.segs().iter().map(|s| s.name.clone()).collect());
+        assert!(
+            held[0].iter().all(|n| !live.contains(n)),
+            "premise: the refused inputs retired: {held:?} live {live:?}"
+        );
+        db.append(b"z", b"z");
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+        db.flush().unwrap();
+        let left = db.with_maint(|m| m.merges_refused.clone());
+        assert!(left.is_empty(), "a set of retired inputs kept: {left:?}");
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
