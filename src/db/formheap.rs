@@ -11,9 +11,12 @@
 //! arena's pages under that arena's lock.
 //!
 //! Here the heap maps chunks of `CHUNK` bytes (`blocks::map_aligned`) and
-//! hands out runs of whole pages from them (`Runs`): a buffer of more than
-//! `SLAB_MAX` bytes is a run of its own, and the smaller ones are slots of
-//! a slab, a run cut into slots of one size class (`Class`). A run freed
+//! hands out runs of `GRANULE`-byte granules from them (`Runs`): a buffer
+//! of more than `SLAB_MAX` bytes is a run of its own, rounded up by less
+//! than a granule, and the smaller ones are slots of a slab, a run cut
+//! into slots of one size class (`Class`). Runs of whole pages left the
+//! sparse forms' buffers of two to eight kilobytes rounded up by 46% where
+//! glibc packs them to sixteen bytes. A run freed
 //! joins the free runs beside it, so any later buffer of any size takes
 //! its pages: a form that grows leaves its old pages to the next build
 //! whatever size that build asks, where classes that each kept their own
@@ -24,21 +27,23 @@
 //!
 //! How free memory goes back:
 //! - a run freed is dirty: resident, kept for the next runs, which take
-//!   the best-fitting free run holding a dirty page before a clean one,
-//!   so pages already faulted in are taken again before fresh ones;
+//!   the best-fitting free run holding a dirty granule before a clean
+//!   one, so pages already faulted in are taken again before fresh ones;
 //! - a slab whose slots have all gone is a run freed, one empty slab of
 //!   each class kept for the next slot;
-//! - `purge` gives every dirty page back (`MADV_DONTNEED`, in runs of
-//!   adjacent pages) under the runs' lock, and unmaps every chunk with no
-//!   live page but one; the store asks it when its forms have freed a
+//! - `purge` gives back every whole page inside a free run
+//!   (`MADV_DONTNEED`, in runs of adjacent pages) under the runs' lock,
+//!   and unmaps every chunk with no granule handed out but one; a page a
+//!   free run shares with a run handed out stays, its free granules dirty,
+//!   as glibc's trim leaves a free chunk's edges; the store asks it when its forms have freed a
 //!   stride and the dirty pages are a stride (`Options::forms_trim_bytes`),
 //!   on the trim thread. The heap is the process's: a purge one store's
 //!   stride asks for gives back every store's dirty pages.
 //!
 //! What stays resident beyond the bytes in use is then the dirty pages,
 //! under a stride between purges, the free slots of slabs with a live slot
-//! (`Census::slack`), and each chunk's first page, its bookkeeping: all
-//! counted. A buffer of more than `MAX_RUN` bytes is a mapping of its own,
+//! (`Census::slack`), the pages free runs share with runs handed out, and
+//! each chunk's first granules, its bookkeeping: all counted. A buffer of more than `MAX_RUN` bytes is a mapping of its own,
 //! unmapped at its free.
 
 use super::blocks;
@@ -50,12 +55,14 @@ use std::sync::Mutex;
 /// bookkeeping by its address.
 const CHUNK: usize = 1 << 20;
 
-/// The most pages a chunk has, at the smallest page: the bookkeeping's
-/// arrays are this long, and a larger page uses the first of them.
-const MAX_PAGES: usize = CHUNK / 4096;
+/// A run's unit, and every run's alignment.
+const GRANULE: usize = 256;
+
+/// The granules of a chunk.
+const GRANULES: usize = CHUNK / GRANULE;
 
 /// The largest slot of a slab; a buffer above it is a run of its own.
-pub(crate) const SLAB_MAX: usize = 2048;
+pub(crate) const SLAB_MAX: usize = 224;
 
 /// The largest run carved from a chunk; a buffer above it is a mapping
 /// of its own.
@@ -63,7 +70,7 @@ pub(crate) const MAX_RUN: usize = 512 << 10;
 
 /// The slab classes: 16 to 64 bytes by 16, then four to each doubling up
 /// to `SLAB_MAX`, so a slot is at most a quarter larger than its buffer.
-const CLASSES: usize = 4 + 4 * 5;
+const CLASSES: usize = 4 + 4 + 3;
 
 /// The class of a buffer of `n` bytes, `0 < n <= SLAB_MAX`.
 #[inline]
@@ -89,53 +96,47 @@ const fn class_size(c: usize) -> usize {
     base + ((c - 4) % 4 + 1) * (base / 4)
 }
 
-/// The pages of one of class `c`'s slabs: enough for eight slots.
-#[inline]
-fn slab_pages(c: usize) -> usize {
-    (8 * class_size(c)).div_ceil(blocks::page_size())
-}
+/// The granules of a slab, a page's worth at the smallest page.
+const SLAB_GRANULES: usize = 16;
 
-/// The pages a chunk has, the first its bookkeeping's.
-#[inline]
-fn chunk_pages() -> usize {
-    CHUNK / blocks::page_size()
-}
-
-/// A chunk's bookkeeping, in its first page, which no run takes.
+/// A chunk's bookkeeping, in its first granules (`META`), which no run
+/// takes.
 #[repr(C)]
 struct Meta {
-    /// Each page of a slab: one more than its class and place
+    /// Each granule of a slab: one more than its class and place
     /// (`slab_tag`), read by a free without the runs' lock; zero for every
-    /// other page.
-    tag: [AtomicU32; MAX_PAGES],
-    /// At a free run's first page, its length in pages; zero elsewhere.
-    free_len: [u16; MAX_PAGES],
-    /// At a free run's last page, one more than its first page's index;
-    /// zero elsewhere.
-    free_head: [u16; MAX_PAGES],
-    /// The free pages possibly resident, a bit each.
-    dirty: [u64; MAX_PAGES / 64],
-    /// The chunk's free pages.
-    free_pages: u32,
+    /// other granule.
+    tag: [AtomicU32; GRANULES],
+    /// At a free run's first granule, its length in granules; zero
+    /// elsewhere.
+    free_len: [u16; GRANULES],
+    /// At a free run's last granule, one more than its first granule's
+    /// index; zero elsewhere.
+    free_head: [u16; GRANULES],
+    /// The free granules possibly resident, a bit each.
+    dirty: [u64; GRANULES / 64],
+    /// The chunk's free granules.
+    free_granules: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<Meta>() <= 4096);
+/// The granules the bookkeeping takes at each chunk's start.
+const META: usize = std::mem::size_of::<Meta>().div_ceil(GRANULE);
 
-/// A free run, ordered by length, then chunk, then first page: the first
-/// of a set at or past `(n, 0, 0)` is the best fit for `n` pages, the
-/// lowest address among the runs of that length.
+/// A free run, ordered by length, then chunk, then first granule: the
+/// first of a set at or past `(n, 0, 0)` is the best fit for `n`
+/// granules, the lowest address among the runs of that length.
 type Run = (u32, usize, u32);
 
 /// The free runs of every chunk and their counts.
 pub(crate) struct Runs {
-    /// Free runs holding a dirty page, and the others.
+    /// Free runs holding a dirty granule, and the others.
     dirty: BTreeSet<Run>,
     clean: BTreeSet<Run>,
     /// The chunks mapped, by their start.
     chunks: Vec<usize>,
-    /// Dirty pages, and pages handed out (slabs' and buffers').
-    dirty_pages: usize,
-    used_pages: usize,
+    /// Dirty granules, and granules handed out (slabs' and buffers').
+    dirty_granules: usize,
+    used_granules: usize,
 }
 
 static RUNS: Mutex<Runs> = Mutex::new(Runs::new());
@@ -174,8 +175,8 @@ impl Runs {
             dirty: BTreeSet::new(),
             clean: BTreeSet::new(),
             chunks: Vec::new(),
-            dirty_pages: 0,
-            used_pages: 0,
+            dirty_granules: 0,
+            used_granules: 0,
         }
     }
 
@@ -208,25 +209,25 @@ impl Runs {
         m.free_head[start + len - 1] = 0;
     }
 
-    /// A chunk mapped, its pages past the first one clean free run.
+    /// A chunk mapped, its granules past the bookkeeping one clean free
+    /// run.
     #[cold]
     #[inline(never)]
     fn map_chunk(&mut self) {
         let base = blocks::map_aligned(CHUNK, CHUNK) as usize;
         CHUNKS_MAPPED.fetch_add(1, Ordering::Relaxed);
-        let n = chunk_pages();
         // SAFETY: the chunk just mapped, zero, nobody's yet.
-        unsafe { meta(base) }.free_pages = (n - 1) as u32;
+        unsafe { meta(base) }.free_granules = (GRANULES - META) as u32;
         self.chunks.push(base);
-        self.put(base, 1, n - 1);
+        self.put(base, META, GRANULES - META);
     }
 
-    /// A run of `n` pages, `0 < n < chunk_pages()`: of the free runs at
-    /// least that long, the shortest holding a dirty page, else the
+    /// A run of `n` granules, `0 < n <= GRANULES - META`: of the free runs
+    /// at least that long, the shortest holding a dirty granule, else the
     /// shortest clean one, else a chunk mapped for it; the rest of the run
     /// it is cut from stays free. Its address.
     pub(crate) fn take(&mut self, n: usize) -> usize {
-        debug_assert!(n > 0 && n < chunk_pages());
+        debug_assert!(n > 0 && n <= GRANULES - META);
         let at = (n as u32, 0, 0);
         let (len, base, start) = match self.dirty.range(at..).next() {
             Some(&r) => r,
@@ -252,37 +253,40 @@ impl Runs {
                 cleaned += 1;
             }
         }
-        m.free_pages -= n as u32;
-        self.dirty_pages -= cleaned;
-        self.used_pages += n;
-        base + start * blocks::page_size()
+        m.free_granules -= n as u32;
+        self.dirty_granules -= cleaned;
+        self.used_granules += n;
+        base + start * GRANULE
     }
 
-    /// The run of `n` pages at `p`, from `take`, freed: dirty, and joined
-    /// with the free runs on either side of it.
+    /// The run of `n` granules at `p`, from `take`, freed: dirty, and
+    /// joined with the free runs on either side of it.
     pub(crate) fn give(&mut self, p: usize, n: usize) {
         let base = p & !(CHUNK - 1);
-        let mut start = (p - base) / blocks::page_size();
+        let mut start = (p - base) / GRANULE;
         let mut len = n;
-        let pages = chunk_pages();
         // SAFETY: a chunk this heap mapped, the run's.
         let m = unsafe { meta(base) };
-        debug_assert!(start >= 1 && start + n <= pages);
+        debug_assert!(start >= META && start + n <= GRANULES);
         for k in start..start + n {
-            debug_assert!(!bit(&m.dirty, k), "a free page freed again");
+            debug_assert!(!bit(&m.dirty, k), "a free granule freed again");
             m.dirty[k / 64] |= 1 << (k % 64);
         }
-        m.free_pages += n as u32;
+        m.free_granules += n as u32;
         let (prev_head, next_len) = (
-            if start > 1 { m.free_head[start - 1] } else { 0 },
-            if start + n < pages {
+            if start > META {
+                m.free_head[start - 1]
+            } else {
+                0
+            },
+            if start + n < GRANULES {
                 m.free_len[start + n]
             } else {
                 0
             },
         );
-        self.dirty_pages += n;
-        self.used_pages -= n;
+        self.dirty_granules += n;
+        self.used_granules -= n;
         if prev_head != 0 {
             let ps = prev_head as usize - 1;
             // SAFETY: as above.
@@ -298,13 +302,14 @@ impl Runs {
         self.put(base, start, len);
     }
 
-    /// The run of `n` pages at `p` made `more` pages longer where it stands,
-    /// from the free run that begins where it ends, if that is long enough;
-    /// whether it was. The pages taken leave the dirty count as a take's do.
+    /// The run of `n` granules at `p` made `more` granules longer where it
+    /// stands, from the free run that begins where it ends, if that is
+    /// long enough; whether it was. The granules taken leave the dirty
+    /// count as a take's do.
     pub(crate) fn extend(&mut self, p: usize, n: usize, more: usize) -> bool {
         let base = p & !(CHUNK - 1);
-        let next = (p - base) / blocks::page_size() + n;
-        if next >= chunk_pages() {
+        let next = (p - base) / GRANULE + n;
+        if next >= GRANULES {
             return false;
         }
         // SAFETY: a chunk this heap mapped, the run's.
@@ -325,55 +330,75 @@ impl Runs {
                 cleaned += 1;
             }
         }
-        m.free_pages -= more as u32;
-        self.dirty_pages -= cleaned;
-        self.used_pages += more;
+        m.free_granules -= more as u32;
+        self.dirty_granules -= cleaned;
+        self.used_granules += more;
         true
     }
 
-    /// Every dirty page given back (`MADV_DONTNEED`), in runs of adjacent
-    /// dirty pages, and every chunk with no page handed out unmapped but
-    /// the last; the pages given, the unmapped chunks' included.
+    /// The whole pages inside each free run holding a dirty granule given
+    /// back (`MADV_DONTNEED`), in runs of adjacent pages, their granules
+    /// clean after; a page the run shares with a run handed out, or with
+    /// the bookkeeping, keeps its dirty granules, resident. Then every
+    /// chunk with no granule handed out unmapped, but the last where
+    /// `keep_one`. The granules given, the unmapped chunks' included.
     pub(crate) fn purge(&mut self, keep_one: bool) -> usize {
         let page = blocks::page_size();
+        let per = page / GRANULE;
         let mut given = 0;
         let dirty: Vec<Run> = std::mem::take(&mut self.dirty).into_iter().collect();
         for (len, base, start) in dirty {
             let (len, start) = (len as usize, start as usize);
+            // The pages wholly inside the run.
+            let (lo, hi) = (start.div_ceil(per), (start + len) / per);
             // SAFETY: a chunk this heap mapped.
             let m = unsafe { meta(base) };
-            let mut k = start;
-            while k < start + len {
-                if !bit(&m.dirty, k) {
-                    k += 1;
-                    continue;
+            let mut q = lo;
+            while q < hi {
+                let s = q;
+                while q < hi && (q * per..(q + 1) * per).any(|k| bit(&m.dirty, k)) {
+                    for k in q * per..(q + 1) * per {
+                        if bit(&m.dirty, k) {
+                            m.dirty[k / 64] &= !(1 << (k % 64));
+                            given += 1;
+                        }
+                    }
+                    q += 1;
                 }
-                let s = k;
-                while k < start + len && bit(&m.dirty, k) {
-                    m.dirty[k / 64] &= !(1 << (k % 64));
-                    k += 1;
+                if q > s {
+                    // SAFETY: whole pages inside a free run of this chunk,
+                    // under the runs' lock, so none is handed out
+                    // meanwhile; the bookkeeping is in the chunk's first
+                    // granules, outside every run.
+                    unsafe { blocks::drop_pages((base + s * page) as *mut u8, (q - s) * page) };
+                } else {
+                    q += 1;
                 }
-                // SAFETY: whole free pages of this chunk, under the runs'
-                // lock, so none is handed out meanwhile; the bookkeeping
-                // is in the chunk's first page, never among these.
-                unsafe { blocks::drop_pages((base + s * page) as *mut u8, (k - s) * page) };
-                given += k - s;
             }
-            self.clean.insert((len as u32, base, start as u32));
+            let still = (start..start + len).any(|k| bit(&m.dirty, k));
+            let run = (len as u32, base, start as u32);
+            if still {
+                self.dirty.insert(run);
+            } else {
+                self.clean.insert(run);
+            }
         }
-        self.dirty_pages -= given;
-        let pages = chunk_pages();
+        self.dirty_granules -= given;
         let mut i = 0;
         while i < self.chunks.len() {
             let base = self.chunks[i];
             // SAFETY: a chunk this heap mapped.
-            let empty = unsafe { meta(base) }.free_pages as usize == pages - 1;
+            let m = unsafe { meta(base) };
+            let empty = m.free_granules as usize == GRANULES - META;
             if empty && (!keep_one || self.chunks.len() > 1) {
-                self.unput(base, 1, pages - 1);
+                let left = (META..GRANULES).filter(|&k| bit(&m.dirty, k)).count();
+                self.dirty_granules -= left;
+                given += left;
+                self.unput(base, META, GRANULES - META);
                 self.chunks.swap_remove(i);
                 CHUNKS_UNMAPPED.fetch_add(1, Ordering::Relaxed);
-                // SAFETY: mapped by `map_aligned` with these, and no page
-                // of it handed out.
+                // SAFETY: mapped by `map_aligned` with these, and no
+                // granule of it handed out.
                 unsafe { blocks::unmap_aligned(base as *mut u8, CHUNK, CHUNK) };
                 continue;
             }
@@ -382,16 +407,34 @@ impl Runs {
         given
     }
 
-    /// The chunks' bytes mapped, the pages free in them, and of those the
-    /// dirty ones.
-    fn counts(&self) -> (usize, usize, usize) {
-        let free: usize = self
-            .chunks
-            .iter()
-            // SAFETY: chunks this heap mapped.
-            .map(|&b| unsafe { meta(b) }.free_pages as usize)
-            .sum();
-        (self.chunks.len() * CHUNK, free, self.dirty_pages)
+    /// The bytes of the pages of each chunk that hold a granule handed out
+    /// or the bookkeeping: what the kernel may hold of the chunks once
+    /// they are purged.
+    fn held_pages(&self) -> usize {
+        let per = blocks::page_size() / GRANULE;
+        let mut pages = 0;
+        for &base in &self.chunks {
+            // SAFETY: a chunk this heap mapped.
+            let m = unsafe { meta(base) };
+            let mut used = vec![true; GRANULES];
+            let mut k = META;
+            while k < GRANULES {
+                let len = m.free_len[k] as usize;
+                if len == 0 {
+                    k += 1;
+                    continue;
+                }
+                used[k..k + len].iter_mut().for_each(|u| *u = false);
+                k += len;
+            }
+            pages += used.chunks(per).filter(|g| g.iter().any(|&u| u)).count();
+        }
+        pages * blocks::page_size()
+    }
+
+    /// The chunks' bytes mapped, and the granules free in them and dirty.
+    fn counts(&self) -> (usize, usize) {
+        (self.chunks.len() * CHUNK, self.dirty_granules)
     }
 }
 
@@ -524,18 +567,16 @@ impl Class {
             }
         };
         let size = class_size(c);
-        let pages = slab_pages(c);
-        let page = blocks::page_size();
-        let base = runs().take(pages);
-        let slots = pages * page / size;
+        let base = runs().take(SLAB_GRANULES);
+        let slots = SLAB_GRANULES * GRANULE / size;
         let header = (slots.div_ceil(64) * 8).div_ceil(size);
         // SAFETY: the run just taken, nobody's but this class's: its
         // bitmap zeroed, since a run taken again holds its last holder's
         // bytes.
         unsafe { std::ptr::write_bytes(base as *mut u8, 0, header * size) };
         let chunk = base & !(CHUNK - 1);
-        let first = (base - chunk) / page;
-        for k in first..first + pages {
+        let first = (base - chunk) / GRANULE;
+        for k in first..first + SLAB_GRANULES {
             // SAFETY: the chunk the run is of.
             unsafe { meta(chunk) }.tag[k].store(slab_tag(c, idx), Ordering::Release);
         }
@@ -571,15 +612,14 @@ impl Class {
         self.spare.push(idx);
         self.count -= 1;
         self.empty -= 1;
-        let pages = slab_pages(c);
-        let page = blocks::page_size();
         let chunk = s.base & !(CHUNK - 1);
-        let first = (s.base - chunk) / page;
-        for k in first..first + pages {
+        let first = (s.base - chunk) / GRANULE;
+        for k in first..first + SLAB_GRANULES {
             // SAFETY: the chunk the slab's run is of.
             unsafe { meta(chunk) }.tag[k].store(0, Ordering::Release);
         }
-        runs().give(s.base, pages);
+        let _ = c;
+        runs().give(s.base, SLAB_GRANULES);
     }
 }
 
@@ -618,18 +658,19 @@ pub(crate) fn alloc(n: usize) -> *mut u8 {
     (base + i * size) as *mut u8
 }
 
-/// A buffer past `SLAB_MAX`: a run, or past `MAX_RUN` a mapping of its
-/// own, in whole pages.
+/// A buffer past `SLAB_MAX`: a run of granules, or past `MAX_RUN` a
+/// mapping of its own in whole pages.
 #[cold]
 #[inline(never)]
 fn alloc_pages(n: usize) -> *mut u8 {
-    let page = blocks::page_size();
-    let len = n.next_multiple_of(page);
+    let len = n.next_multiple_of(GRANULE);
     if len > MAX_RUN {
+        let page = blocks::page_size();
+        let len = n.next_multiple_of(page);
         LARGE_BYTES.fetch_add(len, Ordering::Relaxed);
         return blocks::map_aligned(len, page);
     }
-    runs().take(len / page) as *mut u8
+    runs().take(len / GRANULE) as *mut u8
 }
 
 /// A buffer from `alloc` given back: `bytes` is any count whose slot
@@ -645,10 +686,10 @@ pub(crate) unsafe fn free(p: *mut u8, bytes: usize) {
         return;
     }
     let chunk = p as usize & !(CHUNK - 1);
-    let page = (p as usize - chunk) / blocks::page_size();
-    // SAFETY: the caller's slot is live, so its slab's pages are tagged and
-    // its chunk mapped.
-    let tag = unsafe { meta(chunk) }.tag[page].load(Ordering::Acquire) - 1;
+    let g = (p as usize - chunk) / GRANULE;
+    // SAFETY: the caller's slot is live, so its slab's granules are tagged
+    // and its chunk mapped.
+    let tag = unsafe { meta(chunk) }.tag[g].load(Ordering::Acquire) - 1;
     let (c, idx) = ((tag >> 24) as usize, tag & 0xff_ffff);
     let size = class_size(c);
     let mut cl = class(c);
@@ -685,15 +726,14 @@ pub(crate) unsafe fn free(p: *mut u8, bytes: usize) {
 /// `p` came from `alloc` for `old` bytes and is live.
 #[inline(never)]
 unsafe fn resize_in_place(p: *mut u8, old: usize, new: usize) -> bool {
-    let run = |n: usize| n > SLAB_MAX && n.next_multiple_of(blocks::page_size()) <= MAX_RUN;
+    let run = |n: usize| n > SLAB_MAX && n.next_multiple_of(GRANULE) <= MAX_RUN;
     if !run(old) || !run(new) {
         return false;
     }
-    let page = blocks::page_size();
-    let (from, to) = (old.div_ceil(page), new.div_ceil(page));
+    let (from, to) = (old.div_ceil(GRANULE), new.div_ceil(GRANULE));
     let mut r = runs();
     if to < from {
-        r.give(p as usize + to * page, from - to);
+        r.give(p as usize + to * GRANULE, from - to);
         true
     } else {
         r.extend(p as usize, from, to - from)
@@ -707,9 +747,10 @@ unsafe fn resize_in_place(p: *mut u8, old: usize, new: usize) -> bool {
 #[cold]
 #[inline(never)]
 unsafe fn free_pages(p: *mut u8, bytes: usize) {
-    let page = blocks::page_size();
-    let len = bytes.next_multiple_of(page);
+    let len = bytes.next_multiple_of(GRANULE);
     if len > MAX_RUN {
+        let page = blocks::page_size();
+        let len = bytes.next_multiple_of(page);
         LARGE_BYTES.fetch_sub(len, Ordering::Relaxed);
         // SAFETY: mapped by `map_aligned` with this length, whole pages of
         // the bytes asked, which `bytes` rounds to again.
@@ -717,7 +758,7 @@ unsafe fn free_pages(p: *mut u8, bytes: usize) {
         return;
     }
     let mut r = runs();
-    r.give(p as usize, len / page);
+    r.give(p as usize, len / GRANULE);
     if TENANTS.load(Ordering::Acquire) == 0 {
         r.purge(false);
     }
@@ -776,8 +817,10 @@ fn release_empty() {
 pub(crate) fn slot_bytes(n: usize) -> usize {
     if n == 0 {
         0
-    } else if n > SLAB_MAX {
+    } else if n.next_multiple_of(GRANULE) > MAX_RUN {
         n.next_multiple_of(blocks::page_size())
+    } else if n > SLAB_MAX {
+        n.next_multiple_of(GRANULE)
     } else {
         class_size(class_of(n))
     }
@@ -786,7 +829,7 @@ pub(crate) fn slot_bytes(n: usize) -> usize {
 /// The dirty pages' bytes: free, resident or possibly so, kept for the
 /// next runs.
 pub(crate) fn dirty_bytes() -> usize {
-    runs().dirty_pages * blocks::page_size()
+    runs().dirty_granules * GRANULE
 }
 
 /// Every dirty page given back to the system (`MADV_DONTNEED`) and every
@@ -796,7 +839,7 @@ pub(crate) fn dirty_bytes() -> usize {
 /// thread) gives back every store's dirty pages, the asking store's and
 /// the others'.
 pub(crate) fn purge() -> usize {
-    let bytes = runs().purge(true) * blocks::page_size();
+    let bytes = runs().purge(true) * GRANULE;
     PURGES.fetch_add(1, Ordering::Relaxed);
     PURGED_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
     bytes
@@ -816,8 +859,9 @@ pub(crate) struct Census {
     /// Free bytes of slabs with a live slot, and their headers: resident,
     /// and taken back only by a slot of the class.
     pub(crate) slack: usize,
-    /// The bytes of the pages handed out and the chunks' first pages: all
-    /// the kernel holds of the chunks once they are purged.
+    /// The bytes of the pages holding a granule handed out or the chunks'
+    /// bookkeeping: all the kernel holds of the chunks once they are
+    /// purged.
     pub(crate) held: usize,
     /// Buffers above `MAX_RUN`, mapped each on its own.
     pub(crate) large: usize,
@@ -831,28 +875,27 @@ pub(crate) struct Census {
 /// theirs, and the chunks' residency read from the kernel
 /// (`blocks::resident_of`).
 pub(crate) fn census() -> Census {
-    let page = blocks::page_size();
     let mut out = Census::default();
     let mut slab_bytes = 0;
     let mut slab_live = 0;
     for c in 0..CLASSES {
         let cl = class(c);
-        slab_bytes += cl.count * slab_pages(c) * page;
+        slab_bytes += cl.count * SLAB_GRANULES * GRANULE;
         slab_live += cl.live;
     }
     let r = runs();
-    let (mapped, free, dirty) = r.counts();
+    let (mapped, dirty) = r.counts();
     out.mapped = mapped;
     #[cfg(target_os = "linux")]
     for &b in &r.chunks {
         out.resident += blocks::resident_of(b as *mut u8, CHUNK);
     }
-    out.dirty = dirty * page;
-    out.held = r.chunks.len() * CHUNK - free * page;
-    let run_bytes = r.used_pages * page - slab_bytes;
+    out.dirty = dirty * GRANULE;
+    out.held = r.held_pages();
+    let run_bytes = (r.used_granules * GRANULE).saturating_sub(slab_bytes);
     drop(r);
     out.live = slab_live + run_bytes;
-    out.slack = slab_bytes - slab_live;
+    out.slack = slab_bytes.saturating_sub(slab_live);
     out.large = LARGE_BYTES.load(Ordering::Relaxed);
     out.purges = PURGES.load(Ordering::Relaxed);
     out.purged = PURGED_BYTES.load(Ordering::Relaxed);
@@ -1203,23 +1246,24 @@ mod tests {
         *s
     }
 
-    /// The model of a `Runs`: each chunk's pages, handed out or free, and
-    /// of the free ones the dirty.
+    /// The model of a `Runs`: each chunk's granules, handed out or free,
+    /// and of the free ones the dirty.
     #[derive(Default)]
     struct Model {
-        /// By chunk: whether each page is handed out, and whether dirty.
+        /// By chunk: whether each granule is handed out, the bookkeeping's
+        /// included, and whether dirty.
         used: std::collections::BTreeMap<usize, Vec<bool>>,
         dirty: std::collections::BTreeMap<usize, Vec<bool>>,
     }
 
     impl Model {
         /// The free runs, maximal, as `(len, base, start)`, with whether
-        /// each holds a dirty page.
+        /// each holds a dirty granule.
         fn runs(&self) -> Vec<(Run, bool)> {
             let mut out = Vec::new();
             for (&base, used) in &self.used {
                 let dirty = &self.dirty[&base];
-                let mut k = 1;
+                let mut k = META;
                 while k < used.len() {
                     if used[k] {
                         k += 1;
@@ -1237,7 +1281,7 @@ mod tests {
         }
 
         /// The run `take(n)` must answer: the best fit among the runs
-        /// holding a dirty page, else among the clean ones; none where a
+        /// holding a dirty granule, else among the clean ones; none where a
         /// chunk is to be mapped.
         fn choice(&self, n: usize) -> Option<Run> {
             let runs = self.runs();
@@ -1253,28 +1297,35 @@ mod tests {
 
     /// `Runs` against its model after every step: the free runs it keeps
     /// are the maximal free stretches of each chunk, each recorded by its
-    /// first page's length and its last page's head and in the set its
-    /// dirty pages call for, the dirty count is the dirty pages', and each
-    /// `take` answers the best-fitting run holding a dirty page before the
-    /// best-fitting clean one, cut from its start.
+    /// first granule's length and its last granule's head and in the set
+    /// its dirty granules call for, the dirty count is the dirty granules',
+    /// and each `take` answers the best-fitting run holding a dirty granule
+    /// before the best-fitting clean one, cut from its start.
     fn check(r: &Runs, m: &Model) {
         let runs = m.runs();
-        let mut dirty_pages = 0;
+        let mut dirty_granules = 0;
         for (&base, used) in &m.used {
             // SAFETY: a chunk `r` mapped.
             let meta = unsafe { super::meta(base) };
             let d = &m.dirty[&base];
-            let free = used.iter().skip(1).filter(|u| !**u).count();
-            assert_eq!(meta.free_pages as usize, free, "chunk {base:x}: free pages");
-            for k in 1..used.len() {
-                assert_eq!(bit(&meta.dirty, k), d[k], "chunk {base:x} page {k}: dirty");
-                dirty_pages += usize::from(d[k]);
+            let free = used.iter().filter(|u| !**u).count();
+            assert_eq!(
+                meta.free_granules as usize, free,
+                "chunk {base:x}: free granules"
+            );
+            for k in META..used.len() {
+                assert_eq!(
+                    bit(&meta.dirty, k),
+                    d[k],
+                    "chunk {base:x} granule {k}: dirty"
+                );
+                dirty_granules += usize::from(d[k]);
             }
         }
-        assert_eq!(r.dirty_pages, dirty_pages, "the dirty count");
+        assert_eq!(r.dirty_granules, dirty_granules, "the dirty count");
         let want_dirty: BTreeSet<Run> = runs.iter().filter(|x| x.1).map(|x| x.0).collect();
         let want_clean: BTreeSet<Run> = runs.iter().filter(|x| !x.1).map(|x| x.0).collect();
-        assert_eq!(r.dirty, want_dirty, "the free runs holding a dirty page");
+        assert_eq!(r.dirty, want_dirty, "the free runs holding a dirty granule");
         assert_eq!(r.clean, want_clean, "the clean free runs");
         for ((len, base, start), _) in runs {
             // SAFETY: as above.
@@ -1299,15 +1350,16 @@ mod tests {
     }
 
     /// A run allocator driven at random against its model: takes of one to
-    /// forty pages, gives of runs handed out, each run filled with its own
-    /// byte and read back whole at its give, and purges now and then, after
-    /// which no page is dirty and none of the free ones resident. Every
-    /// step is held to `check`: coalescing, the tags, the sets and the
-    /// choice of run.
+    /// forty granules, gives of runs handed out, runs grown and shrunk in
+    /// place, each run filled with its own byte and read back whole at its
+    /// give, and purges now and then, after which the only dirty granules
+    /// are those of pages a free run shares with a granule handed out, and
+    /// no page wholly inside a free run is resident. Every step is held to
+    /// `check`: coalescing, the tags, the sets and the choice of run.
     #[test]
     fn free_runs_join_their_neighbours_and_the_best_dirty_fit_goes_first() {
         let page = blocks::page_size();
-        let n_pages = chunk_pages();
+        let per = page / GRANULE;
         let mut r = Runs::new();
         let mut m = Model::default();
         let mut live: Vec<(usize, usize, u8)> = Vec::new();
@@ -1320,7 +1372,7 @@ mod tests {
                     let chunks = r.chunks.len();
                     let p = r.take(n);
                     let base = p & !(CHUNK - 1);
-                    let start = (p - base) / page;
+                    let start = (p - base) / GRANULE;
                     match want {
                         Some((_, b, st)) => {
                             assert_eq!(
@@ -1332,12 +1384,12 @@ mod tests {
                         None => {
                             assert_eq!(r.chunks.len(), chunks + 1, "step {step}: a chunk mapped");
                             m.used.insert(base, {
-                                let mut v = vec![false; n_pages];
-                                v[0] = true;
+                                let mut v = vec![false; GRANULES];
+                                v[..META].iter_mut().for_each(|u| *u = true);
                                 v
                             });
-                            m.dirty.insert(base, vec![false; n_pages]);
-                            assert_eq!(start, 1, "step {step}: a fresh chunk's first run");
+                            m.dirty.insert(base, vec![false; GRANULES]);
+                            assert_eq!(start, META, "step {step}: a fresh chunk's first run");
                         }
                     }
                     for k in start..start + n {
@@ -1348,7 +1400,7 @@ mod tests {
                     }
                     let fill = step as u8;
                     // SAFETY: the run just taken, this test's.
-                    unsafe { std::ptr::write_bytes(p as *mut u8, fill, n * page) };
+                    unsafe { std::ptr::write_bytes(p as *mut u8, fill, n * GRANULE) };
                     live.push((p, n, fill));
                 }
                 8 if !live.is_empty() => {
@@ -1357,9 +1409,9 @@ mod tests {
                     let (p, n, fill) = live[i];
                     let to = (next(&mut s) % 40 + 1) as usize;
                     let base = p & !(CHUNK - 1);
-                    let start = (p - base) / page;
+                    let start = (p - base) / GRANULE;
                     if to < n {
-                        r.give(p + to * page, n - to);
+                        r.give(p + to * GRANULE, n - to);
                         for k in start + to..start + n {
                             m.used.get_mut(&base).unwrap()[k] = false;
                             m.dirty.get_mut(&base).unwrap()[k] = true;
@@ -1367,7 +1419,7 @@ mod tests {
                         live[i] = (p, to, fill);
                     } else if to > n {
                         let used = &m.used[&base];
-                        let room = (start + n..n_pages).take_while(|&k| !used[k]).count();
+                        let room = (start + n..GRANULES).take_while(|&k| !used[k]).count();
                         let grew = r.extend(p, n, to - n);
                         assert_eq!(grew, room >= to - n, "step {step}: a run grown in place iff the free run after it is long enough");
                         if grew {
@@ -1378,9 +1430,9 @@ mod tests {
                             // SAFETY: the pages just added to this test's run.
                             unsafe {
                                 std::ptr::write_bytes(
-                                    (p + n * page) as *mut u8,
+                                    (p + n * GRANULE) as *mut u8,
                                     fill,
-                                    (to - n) * page,
+                                    (to - n) * GRANULE,
                                 )
                             };
                             live[i] = (p, to, fill);
@@ -1391,14 +1443,14 @@ mod tests {
                     let i = (next(&mut s) as usize) % live.len();
                     let (p, n, fill) = live.swap_remove(i);
                     // SAFETY: a run this test holds.
-                    let bytes = unsafe { std::slice::from_raw_parts(p as *const u8, n * page) };
+                    let bytes = unsafe { std::slice::from_raw_parts(p as *const u8, n * GRANULE) };
                     assert!(
                         bytes.iter().all(|&b| b == fill),
                         "step {step}: a live run kept"
                     );
                     r.give(p, n);
                     let base = p & !(CHUNK - 1);
-                    let start = (p - base) / page;
+                    let start = (p - base) / GRANULE;
                     for k in start..start + n {
                         m.used.get_mut(&base).unwrap()[k] = false;
                         m.dirty.get_mut(&base).unwrap()[k] = true;
@@ -1406,30 +1458,51 @@ mod tests {
                 }
                 _ => {
                     let before = r.chunks.clone();
-                    r.purge(true);
-                    for d in m.dirty.values_mut() {
-                        d.iter_mut().for_each(|x| *x = false);
+                    // A dirty granule stays dirty where its page holds a
+                    // granule handed out or the bookkeeping; the others
+                    // are given.
+                    let mut want_given = 0;
+                    for (base, d) in m.dirty.iter_mut() {
+                        let used = &m.used[base];
+                        for q in 0..GRANULES / per {
+                            let g = q * per..(q + 1) * per;
+                            if g.clone().all(|k| !used[k]) {
+                                for k in g {
+                                    want_given += usize::from(d[k]);
+                                    d[k] = false;
+                                }
+                            }
+                        }
                     }
+                    let given = r.purge(true);
                     let gone: Vec<usize> = before
                         .into_iter()
                         .filter(|b| !r.chunks.contains(b))
                         .collect();
                     for b in &gone {
                         assert!(
-                            m.used[b].iter().skip(1).all(|u| !u),
+                            m.used[b].iter().skip(META).all(|u| !u),
                             "step {step}: only a chunk with nothing handed out unmapped"
                         );
+                        want_given += m.dirty[b].iter().filter(|d| **d).count();
                         m.used.remove(b);
                         m.dirty.remove(b);
                     }
+                    assert_eq!(given, want_given, "step {step}: the granules given");
                     #[cfg(target_os = "linux")]
                     for ((len, base, start), _) in m.runs() {
                         let (len, start) = (len as usize, start as usize);
-                        assert_eq!(
-                            blocks::resident_of((base + start * page) as *mut u8, len * page),
-                            0,
-                            "step {step}: a purged free run resident"
-                        );
+                        let (lo, hi) = (start.div_ceil(per), (start + len) / per);
+                        if hi > lo {
+                            assert_eq!(
+                                blocks::resident_of(
+                                    (base + lo * page) as *mut u8,
+                                    (hi - lo) * page
+                                ),
+                                0,
+                                "step {step}: a page wholly inside a purged free run resident"
+                            );
+                        }
                     }
                 }
             }
@@ -1445,51 +1518,99 @@ mod tests {
         );
     }
 
-    /// A purge gives back the dirty pages of free runs and no other, held
-    /// to the kernel's count (`mincore`) of the very pages, and leaves the
-    /// runs handed out resident and their bytes as they were.
+    /// A purge gives back the pages wholly inside free runs and no other,
+    /// held to the kernel's count (`mincore`) of the very pages: a page a
+    /// freed run shares with a run handed out stays resident, its freed
+    /// granules dirty, and the runs handed out keep their pages and their
+    /// bytes.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_purge_gives_back_the_free_pages_and_no_other() {
+    fn a_purge_gives_back_the_pages_inside_free_runs_and_no_other() {
         let page = blocks::page_size();
+        let per = page / GRANULE;
         let mut r = Runs::new();
-        let runs: Vec<usize> = (0..12).map(|_| r.take(3)).collect();
+        // Runs of a page and a half, so that runs and pages do not line up.
+        let n = per + per / 2;
+        let runs: Vec<usize> = (0..12).map(|_| r.take(n)).collect();
         for &p in &runs {
             // SAFETY: runs this test holds.
-            unsafe { std::ptr::write_bytes(p as *mut u8, 0xa5, 3 * page) };
+            unsafe { std::ptr::write_bytes(p as *mut u8, 0xa5, n * GRANULE) };
         }
-        let (freed, kept): (Vec<(usize, usize)>, Vec<(usize, usize)>) = runs
-            .iter()
-            .enumerate()
-            .map(|(i, &p)| (i, p))
-            .partition(|(i, _)| i % 3 != 1);
-        for &(_, p) in &freed {
-            r.give(p, 3);
+        let base = runs[0] & !(CHUNK - 1);
+        let (freed, kept): (Vec<usize>, Vec<usize>) =
+            runs.iter()
+                .enumerate()
+                .fold((Vec::new(), Vec::new()), |(mut f, mut k), (i, &p)| {
+                    if i % 3 != 1 {
+                        f.push(p)
+                    } else {
+                        k.push(p)
+                    }
+                    (f, k)
+                });
+        for &p in &freed {
+            r.give(p, n);
         }
-        for &(_, p) in &freed {
-            assert_eq!(
-                blocks::resident_of(p as *mut u8, 3 * page),
-                3 * page,
-                "freed, resident"
-            );
-        }
-        assert_eq!(r.dirty_pages, freed.len() * 3);
+        assert_eq!(r.dirty_granules, freed.len() * n);
         let given = r.purge(true);
-        assert_eq!(given, freed.len() * 3, "the pages given");
-        assert_eq!(r.dirty_pages, 0);
-        for &(_, p) in &freed {
-            assert_eq!(blocks::resident_of(p as *mut u8, 3 * page), 0, "purged");
+        // Which granules are handed out, the bookkeeping's included.
+        let mut used = vec![false; GRANULES];
+        used[..META].iter_mut().for_each(|u| *u = true);
+        for &p in &kept {
+            let s = (p - base) / GRANULE;
+            used[s..s + n].iter_mut().for_each(|u| *u = true);
         }
-        for &(_, p) in &kept {
-            assert_eq!(
-                blocks::resident_of(p as *mut u8, 3 * page),
-                3 * page,
-                "kept"
-            );
+        let mut whole = 0;
+        let mut stay = 0;
+        for &p in &freed {
+            let s = (p - base) / GRANULE;
+            for k in s..s + n {
+                let q = k / per;
+                if (q * per..(q + 1) * per).all(|j| !used[j]) {
+                    whole += 1;
+                } else {
+                    stay += 1;
+                }
+            }
+        }
+        assert!(
+            whole > 0 && stay > 0,
+            "the premise: freed runs both fill pages and share them"
+        );
+        assert_eq!(given, whole, "the granules of pages wholly free given");
+        assert_eq!(
+            r.dirty_granules, stay,
+            "the granules of shared pages stay dirty"
+        );
+        for q in 0..GRANULES / per {
+            let g = q * per..(q + 1) * per;
+            let kept_here = g.clone().any(|j| {
+                kept.iter().any(|&p| {
+                    let s = (p - base) / GRANULE;
+                    (s..s + n).contains(&j)
+                })
+            });
+            let any_used = g.clone().any(|j| used[j]);
+            let res = blocks::resident_of((base + q * page) as *mut u8, page);
+            if kept_here {
+                assert_eq!(res, page, "page {q}, which a kept run holds, resident");
+            } else if !any_used
+                && g.clone().any(|j| {
+                    j >= META
+                        && freed.iter().any(|&p| {
+                            let s = (p - base) / GRANULE;
+                            (s..s + n).contains(&j)
+                        })
+                })
+            {
+                assert_eq!(res, 0, "page {q}, wholly free, given back");
+            }
+        }
+        for &p in &kept {
             // SAFETY: a run this test holds.
-            let b = unsafe { std::slice::from_raw_parts(p as *const u8, 3 * page) };
+            let b = unsafe { std::slice::from_raw_parts(p as *const u8, n * GRANULE) };
             assert!(b.iter().all(|&x| x == 0xa5), "a kept run's bytes");
-            r.give(p, 3);
+            r.give(p, n);
         }
         r.purge(false);
         assert!(r.chunks.is_empty());
@@ -1506,6 +1627,7 @@ mod tests {
             .map(class_size)
             .chain([
                 SLAB_MAX + 1,
+                GRANULE + 1,
                 3 * blocks::page_size() + 5,
                 MAX_RUN,
                 MAX_RUN + 1,

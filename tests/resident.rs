@@ -48,10 +48,11 @@ fn store_with_forms(name: &str, keys: u32) -> (Db, std::path::PathBuf) {
 
 /// A store's freed forms go back to the system: they are the heap's dirty
 /// pages, their chunks kept mapped, resident and counted as resident
-/// beyond use, until a purge gives every one of them back -- the chunks
-/// none of whose slots is live unmapped, the kernel's count of the rest
-/// (`mincore`) fallen to the pages live slots hold, the dirty count to
-/// nothing, and the resident count beyond use by most of what the kernel
+/// beyond use, until a purge gives back every page no live buffer holds
+/// -- the chunks none of whose granules is handed out unmapped, the
+/// kernel's count of the rest (`mincore`) fallen to the pages live
+/// buffers hold, the dirty count to the free granules sharing those
+/// pages, and the resident count beyond use by most of what the kernel
 /// let go. Once the last store closes nothing of the heap is left, mapped
 /// or resident.
 #[test]
@@ -79,8 +80,18 @@ fn a_purge_gives_the_kernel_back_the_pages_of_a_closed_stores_forms() {
     let beyond = Db::resident_beyond_use();
     let gave = Db::trim_now();
     let purged = Db::form_heap();
-    assert_eq!(gave, freed.dirty, "the purge gives every dirty page");
-    assert_eq!(purged.dirty, 0, "nothing dirty after a purge: {purged:?}");
+    // Every dirty granule but those of pages a free run shares with a
+    // buffer handed out, which stay resident and counted dirty: under a
+    // page a chunk with a live granule.
+    assert_eq!(
+        gave + purged.dirty,
+        freed.dirty,
+        "the purge gives every dirty granule it does not leave: {freed:?} -> {purged:?}"
+    );
+    assert!(
+        purged.dirty <= (purged.mapped / (1 << 20)) * 4096 * 64 && purged.dirty * 100 <= freed.dirty,
+        "what a purge leaves dirty is the edges of free runs: {purged:?}"
+    );
     assert!(
         purged.resident <= purged.held && purged.held <= freed.held,
         "the kernel holds the pages live slots hold and no other: {freed:?} -> {purged:?}"
