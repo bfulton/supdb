@@ -589,6 +589,11 @@ impl Words {
         }
     }
 
+    /// Out of line: a lent section's borrow is inlined into every lookup,
+    /// and this arm beside it kept a value of the key search's loop out of
+    /// its register (`scan_at`'s probe, three loads a search).
+    #[cold]
+    #[inline(never)]
     pub(crate) fn bytes(&self) -> &[u8] {
         // SAFETY: `words` owns at least `len` initialised bytes, and `u8`
         // asks no alignment of them.
