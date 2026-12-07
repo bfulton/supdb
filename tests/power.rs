@@ -874,6 +874,24 @@ fn faulted_history(
 /// answers the failure, and the store reopens, dropped and torn, to a
 /// prefix of what was committed that holds everything a call promised.
 fn every_failed(name: &str, opts: Options, n: usize, kept: Kept, hits: fn(&str, &Path) -> bool) {
+    every_failed_beside(name, opts, n, kept, hits, None);
+}
+
+/// `every_failed`, with the syncs `park` names held at their tickets
+/// (`cutfs::Session::before_ticket`) until the failure is made, for at most
+/// fifty milliseconds: a sync of another description beside the failed one
+/// then comes after it, and is owed its error. The count of syncs answered
+/// so.
+fn every_failed_beside(
+    name: &str,
+    opts: Options,
+    n: usize,
+    kept: Kept,
+    hits: fn(&str, &Path) -> bool,
+    park: Option<fn(&str, &Path) -> bool>,
+) -> u64 {
+    let made = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut owed = 0;
     let d = dir(name);
     let s = cutfs::watch(&[&d]);
     // The count of the calls the rule names.
@@ -889,6 +907,19 @@ fn every_failed(name: &str, opts: Options, n: usize, kept: Kept, hits: fn(&str, 
     let total = seen.load(std::sync::atomic::Ordering::Relaxed);
     assert!(total > 0, "{name}: the history made none of the calls");
     s.restore(Mode::Drop);
+    if let Some(park) = park {
+        let made = made.clone();
+        s.before_ticket(std::sync::Arc::new(move |w: &str, p: &Path| {
+            if park(w, p) {
+                let t = std::time::Instant::now();
+                while !made.load(std::sync::atomic::Ordering::Acquire)
+                    && t.elapsed() < std::time::Duration::from_millis(50)
+                {
+                    std::thread::yield_now();
+                }
+            }
+        }));
+    }
     let mut fails = Vec::new();
     let mut answered = 0;
     for k in 1..=total {
@@ -898,6 +929,8 @@ fn every_failed(name: &str, opts: Options, n: usize, kept: Kept, hits: fn(&str, 
             }
             sync_dir(&d);
             s.restore(Mode::Drop);
+            made.store(false, std::sync::atomic::Ordering::Release);
+            let made = made.clone();
             let mut left = k;
             let (acked, done, wrong) = faulted_history(
                 &d,
@@ -910,6 +943,7 @@ fn every_failed(name: &str, opts: Options, n: usize, kept: Kept, hits: fn(&str, 
                     if left > 0 && hits(w, p) {
                         left -= 1;
                         if left == 0 {
+                            made.store(true, std::sync::atomic::Ordering::Release);
                             return Some(libc::EIO);
                         }
                     }
@@ -918,6 +952,7 @@ fn every_failed(name: &str, opts: Options, n: usize, kept: Kept, hits: fn(&str, 
             );
             answered += u64::from(s.faults() > 0);
             let trail = s.trail();
+            owed += trail.iter().filter(|l| l.contains("is owed errno")).count() as u64;
             if !wrong.is_empty() {
                 fails.push(format!("{name}, failure {k}: {wrong:?}"));
             }
@@ -937,6 +972,7 @@ fn every_failed(name: &str, opts: Options, n: usize, kept: Kept, hits: fn(&str, 
     let _ = std::fs::remove_dir_all(&d);
     assert!(fails.is_empty(), "{}", fails.join("\n\n"));
     assert!(answered > 0, "{name}: no failure was made");
+    owed
 }
 
 fn named(p: &Path, prefix: &str) -> bool {
@@ -1016,6 +1052,60 @@ fn a_full_device_fails_a_write_and_the_store_commits_once_space_is_freed() {
     }
 }
 
+/// The layer's own litmus: a sync of one description beside a failed sync
+/// of another description of the same file is before the failure on both
+/// counts or after it on both. Parked at its ticket while the other fails,
+/// the sync is owed the error; one that returns is one whose bytes a cut
+/// keeps -- never the bytes lost with no error answered.
+#[test]
+fn a_sync_beside_another_descriptions_failure_is_before_it_or_after_it_on_both_counts() {
+    use std::os::unix::fs::FileExt;
+    let d = dir("layer-owed-race");
+    let f = d.join("file");
+    std::fs::write(&f, vec![1u8; 4096]).unwrap();
+    sync_dir(&d);
+    std::fs::File::open(&f).unwrap().sync_all().unwrap();
+    let s = cutfs::watch(&[&d]);
+    let a = std::fs::OpenOptions::new().write(true).open(&f).unwrap();
+    let b = std::fs::OpenOptions::new().write(true).open(&f).unwrap();
+    a.write_all_at(&[2u8; 4096], 0).unwrap();
+    let parked = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let release = std::sync::Arc::new(std::sync::Barrier::new(2));
+    {
+        let (parked, release) = (parked.clone(), release.clone());
+        s.before_ticket(std::sync::Arc::new(move |w: &str, p: &Path| {
+            if w == "fsync" && p.ends_with("file") {
+                parked.wait();
+                release.wait();
+            }
+        }));
+    }
+    s.fault(Box::new(|w: &str, p: &Path| {
+        (w == "fdatasync" && p.ends_with("file")).then_some(libc::EIO)
+    }));
+    let synced = std::thread::spawn(move || a.sync_all().is_ok());
+    parked.wait();
+    assert!(
+        b.sync_data().is_err(),
+        "premise: the other description's sync fails"
+    );
+    release.wait();
+    let returned = synced.join().unwrap();
+    assert_eq!(s.faults(), 1, "premise: one failure");
+    s.restore(Mode::Drop);
+    drop(s);
+    let kept = std::fs::read(&f).unwrap();
+    assert!(
+        !returned || kept == vec![2u8; 4096],
+        "a sync after the failure returned and its bytes were lost"
+    );
+    assert!(
+        !returned,
+        "a sync parked past the failure is owed its error"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The log's device errors (ROADMAP, "A log's device errors held on a
 /// device that makes them"): its fdatasync failed at each of its calls.
 #[test]
@@ -1033,6 +1123,26 @@ fn a_failed_sync_of_a_run_is_kept_and_the_store_reopens_to_what_returned() {
     let run = |w: &str, p: &Path| w == "fdatasync" && named(p, "direct-");
     every_failed("fail-run-always", base(), 24, Kept::Everything, run);
     every_failed("fail-run-every", every(3), 24, Kept::Everything, run);
+}
+
+/// The same with the run's helper's sync of its file parked until the
+/// writer's has failed, so that the helper comes after the failure: it is
+/// owed the error, and the close it was for is kept as failed.
+#[test]
+fn a_failed_sync_of_a_run_beside_its_helpers_sync_is_kept_and_the_store_reopens_to_what_returned() {
+    let run = |w: &str, p: &Path| w == "fdatasync" && named(p, "direct-");
+    let helper = |w: &str, p: &Path| w == "fsync" && named(p, "direct-");
+    let mut owed = 0;
+    for (name, opts) in [
+        ("fail-run-beside-always", base()),
+        ("fail-run-beside-every", every(3)),
+    ] {
+        owed += every_failed_beside(name, opts, 24, Kept::Everything, run, Some(helper));
+    }
+    assert!(
+        owed > 0,
+        "premise: a helper's sync was owed the writer's error"
+    );
 }
 
 /// A seal's failed fsync (ROADMAP, "A seal's failed sync held on a

@@ -126,6 +126,12 @@ pub type Skip = Box<dyn FnMut(&str, &Path) -> bool + Send>;
 /// opened after.
 pub type Fault = Box<dyn FnMut(&str, &Path) -> Option<i32> + Send>;
 
+/// A seam a sync passes once its step is taken and before it takes its
+/// ticket and reads what it is owed (`Session::before_ticket`), called
+/// with the call's name and path outside every lock of the layer: a test
+/// parks a sync there to widen a race with another's.
+pub type Hook = Arc<dyn Fn(&str, &Path) + Send + Sync>;
+
 struct Sess {
     roots: Vec<PathBuf>,
     dirs: HashMap<PathBuf, DirLog>,
@@ -139,6 +145,7 @@ struct Sess {
     skipped: u64,
     fault: Option<Fault>,
     faults: u64,
+    before_ticket: Option<Hook>,
     /// Each file a failed sync lost pages of: its synced bytes and its
     /// bytes when the sync failed, the pages that differ between them lost
     /// unless written again since.
@@ -494,30 +501,41 @@ fn on_sync(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_long {
         });
         return failed(e);
     }
-    // An error owed this description since another's sync failed.
-    let owed = enter(|| {
-        let id = id_of_fd(fd)?;
-        let mut st = state();
-        let s = st.sessions.get_mut(sid).and_then(|s| s.as_mut())?;
-        let i = s.owed.iter().position(|&(o, x, _)| o == fd && x == id)?;
-        let (_, _, e) = s.owed.remove(i);
-        s.trail.push(format!(
-            "   (this {what} is owed errno {e} by a failed sync of the file)"
-        ));
-        Some(e)
+    let hook = enter(|| {
+        let st = state();
+        st.sessions
+            .get(sid)
+            .and_then(|s| s.as_ref())
+            .and_then(|s| s.before_ticket.clone())
     })
     .flatten();
-    if let Some(e) = owed {
-        return failed(e);
+    if let Some(h) = hook {
+        h(what, &p);
     }
     let _g = GATE.read().unwrap_or_else(|e| e.into_inner());
     // What the sync covers is what stood as it began, read under the
     // session's lock with a ticket, so that of two syncs of one file the
-    // one that began later is the one kept, whichever returns last.
+    // one that began later is the one kept, whichever returns last. The
+    // error owed this description since another's sync failed is read
+    // under the same hold of the lock as the ticket: a sync is before a
+    // failure on both counts or after it on both, owed nothing and
+    // covering what it read, or owed the error and covering what the
+    // failure did not lose -- never the second's bytes with the first's
+    // answer.
     let seen = enter(|| {
         let mut st = state();
+        let id = id_of_fd(fd);
         let ticket = match st.sessions.get_mut(sid).and_then(|s| s.as_mut()) {
             Some(s) => {
+                let owed =
+                    id.and_then(|id| s.owed.iter().position(|&(o, x, _)| o == fd && x == id));
+                if let Some(i) = owed {
+                    let (_, _, e) = s.owed.remove(i);
+                    s.trail.push(format!(
+                        "   (this {what} is owed errno {e} by a failed sync of the file)"
+                    ));
+                    return Err(e);
+                }
                 s.tick += 1;
                 s.tick
             }
@@ -529,7 +547,6 @@ fn on_sync(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_long {
         let seen = if is_dir {
             (true, None, Some(list(&p)))
         } else {
-            let id = id_of_fd(fd);
             let bytes = std::fs::read(format!("/proc/self/fd/{fd}")).ok();
             if let (Some(id), Some(b), Some(s)) = (
                 id,
@@ -541,8 +558,13 @@ fn on_sync(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_long {
             (false, id.zip(bytes), None)
         };
         drop(st);
-        (ticket, seen)
+        Ok((ticket, seen))
     });
+    let seen = match seen {
+        Some(Err(e)) => return failed(e),
+        Some(Ok(x)) => Some(x),
+        None => None,
+    };
     let r = real();
     if let Some((ticket, (_, Some((id, _)), _))) = &seen {
         let (ticket, id) = (*ticket, *id);
@@ -912,6 +934,7 @@ pub fn watch(roots: &[&Path]) -> Session {
             skipped: 0,
             fault: None,
             faults: 0,
+            before_ticket: None,
             lossy: HashMap::new(),
             inflight: HashMap::new(),
             owed: Vec::new(),
@@ -1034,6 +1057,12 @@ impl Session {
     /// A rule naming calls to fail as a device would.
     pub fn fault(&self, f: Fault) {
         self.with(|s| s.fault = Some(f));
+    }
+
+    /// A seam every sync in the session passes before its ticket
+    /// (`Hook`).
+    pub fn before_ticket(&self, h: Hook) {
+        self.with(|s| s.before_ticket = Some(h));
     }
 
     /// The calls the rule failed.
