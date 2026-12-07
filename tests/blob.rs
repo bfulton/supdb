@@ -491,6 +491,37 @@ fn a_section_verified_at_first_read_answers_the_same() {
     }
 }
 
+/// A section's checks say every piece is verified (`PieceChecks::all`) at
+/// the verification of its last piece and not one piece before: what a
+/// promotion asks before it opens a segment's new name unchecked
+/// (`db::Seg::key_checks_pending`), so a piece left over would be read
+/// unchecked after it. Each piece verified on its own, in order, the count
+/// rising one a piece.
+#[test]
+fn a_sections_checks_say_all_only_once_its_last_piece_is_verified() {
+    let path = scratch("lazy-all");
+    build_opts(&path, 3000, false, 256, false);
+    let bytes = std::fs::read(&path).unwrap();
+    let (off, len) = {
+        let b = Blob::open(MmapBytes::open(&path).unwrap()).expect("blob open");
+        (b.index_offset() as usize, b.index_bytes())
+    };
+    let sec = &bytes[off..off + len];
+    let hdr = supdb::flatindex::Header::parse(sec).expect("the section's header");
+    let checks = supdb::flatindex::PieceChecks::new(hdr.crc_off, hdr.piece_shift, off as u64);
+    let ranges: Vec<(usize, usize)> =
+        supdb::flatindex::pieces(hdr.crc_off, hdr.piece_shift, off as u64).collect();
+    assert_eq!(ranges.len(), checks.pieces());
+    assert!(ranges.len() > 4, "the fixture spans several pieces");
+    for (i, &(a, b)) in ranges.iter().enumerate() {
+        assert!(!checks.all(), "every piece said verified before piece {i}");
+        assert!(checks.ensure(sec, a, b), "piece {i} holds its word");
+        assert_eq!(checks.verified(), i as u64 + 1);
+    }
+    assert!(checks.all(), "every piece verified");
+    assert_eq!(checks.failed(), None);
+}
+
 /// A byte flipped anywhere in the bytes a section's row covers is found by
 /// a reader that verifies at first read (`Blob::open_checked_as_read`):
 /// the open refuses it where the flip lies in a piece the open's parse
