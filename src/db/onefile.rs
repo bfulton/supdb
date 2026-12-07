@@ -54,6 +54,7 @@
 // store kept in one, opened, written, synced and mapped here.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
+use super::vault;
 use crate::bytes::MmapBytes;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File as OsFile, OpenOptions};
@@ -937,8 +938,8 @@ impl One {
     /// alone (`ExtFile::sync`), which answers its writes' errors.
     pub(crate) fn sync(&self) -> Result<()> {
         let b = self.sync_begun.fetch_add(1, Ordering::AcqRel) + 1;
-        self.failed_sync(FAIL_TABLE)?;
-        self.file.sync_data()?;
+        self.failed_sync(FAIL_TABLE).map_err(vault::sync_failed)?;
+        self.file.sync_data().map_err(vault::sync_failed)?;
         self.sync_done.fetch_max(b, Ordering::AcqRel);
         self.news.fetch_add(1, Ordering::AcqRel);
         Ok(())
@@ -1937,12 +1938,12 @@ impl ExtFile {
             // before it.
             let m = self.u.one.marks.load(Ordering::Acquire);
             self.heard.fetch_max(m, Ordering::AcqRel);
-            return Err(e);
+            return Err(vault::sync_failed(e));
         }
-        self.os.sync_data()?;
+        self.os.sync_data().map_err(vault::sync_failed)?;
         let marks = self.u.one.marks.load(Ordering::Acquire);
         if marks != 0 {
-            self.hear(marks)?;
+            self.hear(marks).map_err(vault::sync_failed)?;
         }
         self.u.one.sync_done.fetch_max(b, Ordering::AcqRel);
         self.u.ext.covered.fetch_max(w + 1, Ordering::AcqRel);

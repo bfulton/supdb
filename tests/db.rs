@@ -19527,8 +19527,9 @@ fn a_store_from_before_the_pending_flags_opens_with_both_slots_rewritten() {
 /// sync of the records was answered as a flush that had made them
 /// durable. Past the answer the store names nothing durable until it is
 /// reopened -- the segment's records are on no device the store can
-/// vouch for -- every flush answers the failure, a commit is durable in
-/// the log, and a reopen reads every key.
+/// vouch for -- and the failure is kept (`Db::lost`): every commit and
+/// flush after it answers it, a batch after it is refused whole, and a
+/// reopen reads every key acknowledged before it.
 #[test]
 fn a_failed_presync_is_the_flushs_answer() {
     let d = dir("presyncfail");
@@ -19551,18 +19552,18 @@ fn a_failed_presync_is_the_flushs_answer() {
         db.flush().is_err(),
         "the records' failed sync is the flush's answer"
     );
-    // A commit is durable in the log as before; the segment the failed
-    // sync covered is named durable by nothing, and every flush says so
-    // until the store is reopened.
+    // The segment the failed sync covered is named durable by nothing,
+    // and every call says so until the store is reopened: a commit after
+    // it is refused.
     db.append(b"k9999", b"z");
-    db.commit().unwrap();
-    let e = db
-        .flush()
-        .expect_err("a flush after a failed presync lands nothing");
-    assert!(
-        e.to_string().contains("the records' sync failed"),
-        "the flush after answers the records' failed sync: {e}"
-    );
+    for (what, r) in [("a commit", db.commit()), ("a flush", db.flush())] {
+        let e = r.expect_err(what);
+        assert!(
+            e.to_string().contains("the records' sync failed")
+                && e.to_string().contains("until it is reopened"),
+            "{what} after answers the records' failed sync, kept: {e}"
+        );
+    }
     drop(db);
     let db = Db::open(&d, opts).unwrap();
     for c in 0u32..500 {
@@ -19572,7 +19573,10 @@ fn a_failed_presync_is_the_flushs_answer() {
             "every key of the run the failed sync was reported for"
         );
     }
-    assert_eq!(read_vec(&db, b"k9999"), vec![b"z".to_vec()]);
+    assert!(
+        read_vec(&db, b"k9999").is_empty(),
+        "the batch refused after the failure"
+    );
 }
 
 /// A direct run's close on the writer (`Options::close_readable_inline`)

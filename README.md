@@ -12,12 +12,15 @@ from either source.
   into. Batches are atomic, and `Txn` builds one.
 - A commit that returns `Err` has committed none of its batch and left none
   of it staged, so no later commit carries it: a write refused for its size
-  fails the commit that would have carried it, and a store that cannot land
-  a seal refuses a commit before anything of the batch reaches the log.
-  `rollback` drops what is staged. The one exception is a failed sync: the
-  batch is read by nothing from then on, whether a reopened store holds it
-  is not known until it is reopened, and the store answers no commit before
-  then.
+  fails the commit that would have carried it. `rollback` drops what is
+  staged. The one exception is a failed sync: the batch is read by nothing
+  from then on, and whether a reopened store holds it is not known until
+  it is reopened.
+- A failed sync of any of the store's files, a seal that fails, and a
+  write that cannot be put back are kept: from then on the store refuses
+  every commit, `sync`, `flush` and `settle`, in the failure's own words,
+  until it is reopened, a commit before anything of its batch reaches the
+  log. Reads go on, and the reopen replays every log no manifest covers.
 - Under a policy that syncs at the commit, no other handle reads a batch
   until its sync has returned. Between the syncs of `EveryN`, and under
   `Explicit`, a handle reads a batch from its commit.

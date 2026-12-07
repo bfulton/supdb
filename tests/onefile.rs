@@ -1210,8 +1210,9 @@ fn a_place_holding_another_files_first_page_is_refused_by_its_row_in(
 /// A seal whose segment's sync -- the sync of the data file through the
 /// segment's own handle, which is the segment's durability in one file --
 /// fails between its readable landing and its manifest: no manifest names
-/// the seal, the queue stops and every flush and settle answers the
-/// failure until the store is reopened, reads go on, and the store a kill
+/// the seal, the queue stops and the failure is kept (`Db::lost`): every
+/// commit, sync, flush and settle answers it until the store is reopened,
+/// reads go on, and the store a kill
 /// then leaves reopens with every commit, from its log; so does one whose
 /// failed seal's room a power cut took back, its bytes zeroes.
 #[test]
@@ -1272,14 +1273,19 @@ fn a_seal_whose_data_file_sync_fails_is_named_by_no_manifest_in(
     for (what, r) in [
         ("a flush", db.flush()),
         ("a settle", db.settle()),
+        ("a commit", db.commit()),
+        ("a sync", db.sync()),
         ("a flush again", db.flush()),
     ] {
         let e = r
             .err()
             .unwrap_or_else(|| panic!("{tag}{what} after the failed sync: Ok"));
         assert!(
-            e.to_string().contains("the data file's fdatasync failed"),
-            "{tag}{what}: not the failed sync's answer: {e}"
+            e.to_string().contains("the data file's fdatasync failed")
+                && e.to_string().contains(
+                    "the store refuses every commit, sync, flush and settle until it is reopened"
+                ),
+            "{tag}{what}: not the kept failure's answer: {e}"
         );
     }
     assert!(db.seals_wedged(), "{tag}: the queue stopped");

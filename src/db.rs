@@ -471,49 +471,34 @@ fn get_uvarint(buf: &[u8], p: &mut usize) -> Option<u64> {
 ///
 /// A seal that fails to make its segments durable -- a failed fsync of
 /// their data or of the directory that names them, a failed envelope
-/// under a cipher, a failed presync of a closing run's records -- is never
-/// tried again, and the seal queue stops until the store is reopened: no
-/// seal lands, nothing names the failed seal's segments durable or covers
-/// their sequence, and the log that holds their writes stays. The store's
-/// segment work writes no manifest from its first look at the queue after
-/// the failure; a merge in flight then finishes and is held, and its
-/// outputs are swept at the open. The first call that answers the caller
-/// after the failure answers it: a `flush` whose seal's landing or whose
-/// run's presync fails, a `settle` or `seal` that lands the failed seal,
-/// or, for a failure the store's segment work meets on its own, the first
-/// commit, `seal`, `flush` or `settle` after it. From then, every `flush`
-/// and every `settle` (and so `Db::zpages_settle` under `ZPages::Always`,
-/// which settles first) answers it in words that say a seal failed and
-/// why, until the store is reopened, and so does every call
-/// that has to land a seal: with the segment work on a thread of its own
-/// (`Options::publish_in_background`), a `seal` once the frozen tables
-/// have no room; with the segment work inline, every `seal`. A commit at
-/// the seal threshold with no seal to take its table is refused before
-/// anything of its batch reaches the log, and commits nothing
-/// (`Db::commit`): the commit that first finds its seal refused has
-/// committed its batch and answers `Ok`, and every commit after it answers
-/// the failure for as long as the live table stands at the threshold. A
-/// `sync` answers a seal's failure only where it reaches
-/// what the `sync` promises (`Db::sync`): a hashed table's commits are in
-/// the log, which stays; a run closed with commits no sync covered is
-/// synced by the next sync through a handle the writer has held on its
-/// file since it was made, which hears of the seal's failed fsync or
-/// presync of the file, and that sync keeps the failure as a failed sync
-/// of the run's file is kept; and a failed fsync of the directory is heard
-/// by the writer's own handle on it at the next barrier, whose names are
-/// guarded. Every party that syncs the store's directory -- the writer,
-/// the segment work, each merge -- does so through a handle of its own
-/// held from before the names it covers, so a failure one reports is
-/// reported to each other's next fsync, and a seal whose landing hears of
-/// one fails and stops the queue. Other commits are durable in the log as
-/// their policy makes them. Reads
-/// go on. Two writes need room in the frozen tables, and are dropped
-/// where the stopped queue leaves none: a write that ends an ordered run,
-/// whose close freezes the run's table, and the first write after a
-/// `sync` handed the live table to a seal (`Options::adaptive_shape`,
-/// with the segment work on a thread of its own), which freezes the
-/// handed table. From such a dropped write on, every commit, `sync` and
-/// `flush` answers the failure until the store is reopened.
+/// under a cipher, a failed presync of a closing run's records -- a
+/// manifest slot whose write or fdatasync fails, and any other failed sync
+/// or barrier of the store's files, a merge's or a promotion's among them,
+/// is never tried again and is kept, as a failed sync of the log is: the
+/// seal queue stops, no seal lands and no manifest is written, nothing
+/// names the failed seal's segments durable or covers their sequence, and
+/// the log that holds their writes stays; a merge in flight finishes and
+/// is held, and its outputs are swept at the open. From the failure on,
+/// every commit, `sync`, `flush` and `settle` (and so `Db::zpages_settle`
+/// under `ZPages::Always`, which settles first) answers it, of its kind
+/// and in its own words after words that say the store refuses them until
+/// it is reopened. A commit is refused before anything of its batch
+/// reaches the log, and its batch is dropped. A commit made before the
+/// failure stays as its policy made it: one whose sync returned is durable
+/// in the log, which the open replays. The store keeps the first failure
+/// it meets and answers that one. Every party that syncs the store's
+/// directory -- the writer, the segment work, each merge -- does so
+/// through a handle of its own held from before the names it covers, so a
+/// failure one reports is reported to each other's next fsync, and kept by
+/// whichever hears it. Reads go on. A write the store takes before the
+/// commit that refuses it is dropped where it needs room in the frozen
+/// tables and the stopped queue leaves none: a write that ends an ordered
+/// run, whose close freezes the run's table, and the first write after a
+/// `sync` handed the live table to a seal (`Options::adaptive_shape`, with
+/// the segment work on a thread of its own), which freezes the handed
+/// table. A failed write that is put back -- the log's, a run's, a merge's
+/// whose output is dropped with its inputs standing -- is answered once,
+/// by the call that met it or by the next commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncPolicy {
     /// One fdatasync per commit. Durable per batch, LMDB's boundary.
@@ -558,9 +543,9 @@ pub enum SyncPolicy {
     /// device kept of the rest; so is a failed write whose bytes cannot be
     /// cut back off the log. A seal that fails drops no held batch: only a
     /// manifest on the device covers one, and none names the failed seal's
-    /// segments, so its batches stay held for a `sync` to write and to
-    /// promise, which it does whatever the seal's failure, as a `sync`
-    /// answers nothing of it.
+    /// segments, so its batches stay held, and are written to the log's
+    /// file where the store is dropped; a `sync` after the failure answers
+    /// it and promises nothing.
     Explicit,
 }
 
@@ -5620,21 +5605,37 @@ const FAIL_SYNC_LOOSE: u8 = 2;
 const FAIL_SYNC_DIR: u8 = 4;
 const WATCH_SYNC_LIVE: u8 = 8;
 
-/// What every commit, sync and flush answers once the store has kept an
-/// error it cannot take back (`Db::lost`): the kept error, in words that
-/// say what the store is doing about it.
 /// The most plaintext one sealed log record holds: its length's word.
 const RECORD_MAX: usize = u32::MAX as usize;
 
-fn lost_answer(e: &std::io::Error) -> std::io::Error {
-    std::io::Error::new(
-        e.kind(),
-        format!(
-            "the log may not hold what the store acknowledged after a device error, \
-             so the store answers no commit, sync or flush until it is reopened: {e}"
-        ),
-    )
+/// What the store answers once it has kept a failure it cannot take back
+/// (`Db::lost`): `words`, what failed and why, of the failure's `kind`,
+/// after words that say what the store does about it.
+fn kept_answer(kind: std::io::ErrorKind, words: &str) -> std::io::Error {
+    std::io::Error::new(kind, format!("{KEPT_PREFIX}: {words}"))
 }
+
+/// The words every kept failure's answer begins with (`kept_answer`).
+const KEPT_PREFIX: &str =
+    "the store refuses every commit, sync, flush and settle until it is reopened";
+
+/// What failed, as a kept failure names it: the log's sync or a write of
+/// it that could not be put back (`Db::keep_lost`); a seal's step
+/// (`Maint::stop_seals`); a manifest slot's write or fdatasync; any other
+/// sync or barrier, which `vault` marks (`vault::SyncFailed`); and the
+/// segment work's thread, gone (`Db::go_away`).
+const KEPT_LOG: &str = "the log may not hold what the store acknowledged after a device error";
+const KEPT_SEAL: &str = "a seal failed to make its segments durable";
+const KEPT_SLOT: &str = "a manifest slot failed to be written and synced";
+const KEPT_SYNC: &str = "a sync of the store's files failed";
+const KEPT_GONE: &str = "the store's segment work has stopped";
+
+/// A kept answer again, for the next call (`Db::lost`): `io::Error` is
+/// not `Clone`.
+fn kept_copy(e: &std::io::Error) -> std::io::Error {
+    std::io::Error::new(e.kind(), e.to_string())
+}
+
 const WAL_DEL: u8 = 1;
 const WAL_COMMIT: u8 = 2;
 
@@ -10179,7 +10180,7 @@ impl AlignedWriter {
         if let Some(h) = &self.helper {
             let code = h.shared.error.load(AtomicOrdering::Acquire);
             if code != 0 {
-                return Err(std::io::Error::from_raw_os_error(code));
+                return Err(vault::sync_failed(std::io::Error::from_raw_os_error(code)));
             }
             h.shared
                 .synced
@@ -10761,7 +10762,7 @@ impl WriterHelper {
         self.stop();
         match self.shared.error.load(AtomicOrdering::Acquire) {
             0 => {}
-            code => return Err(std::io::Error::from_raw_os_error(code)),
+            code => return Err(vault::sync_failed(std::io::Error::from_raw_os_error(code))),
         }
         let from = self.shared.hash_from.load(AtomicOrdering::Acquire);
         if from == u64::MAX {
@@ -23111,15 +23112,15 @@ impl<R: MergeRest> Emitter<'_, R> {
             // came first.
             let (seg, ord) = w
                 .finish_unsynced()
-                .map_err(|e| err(&format!("compact finish: {e}")))?;
+                .map_err(|e| vault::context(e, "compact finish"))?;
             self.syncs += flushes.load(AtomicOrdering::Relaxed);
             write_ord(self.dir, &p.name, &ord, self.ord_durable)?;
             seg.sync_all()
-                .map_err(|e| err(&format!("compact finish: {e}")))?;
+                .map_err(|e| vault::context(e, "compact finish"))?;
         } else {
             let ord = w
                 .finish()
-                .map_err(|e| err(&format!("compact finish: {e}")))?;
+                .map_err(|e| vault::context(e, "compact finish"))?;
             self.syncs += flushes.load(AtomicOrdering::Relaxed);
             write_ord(self.dir, &p.name, &ord, self.ord_durable)?;
         }
@@ -23321,7 +23322,7 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
                 .map_err(|e| err(&format!("compact create: {e}")))?;
             let ord = w
                 .finish()
-                .map_err(|e| err(&format!("compact finish: {e}")))?;
+                .map_err(|e| vault::context(e, "compact finish"))?;
             write_ord(&dir, &name, &ord, ord_durable)?;
             vault::rename(&tmp, dir.join(&name))?;
             empties.push(name);
@@ -26352,28 +26353,30 @@ struct Shared {
     /// `forms_at` and `forms_complete` as they were, which is the state a
     /// reader meets between a publish's slots and its position.
     forms_position_hold: std::sync::atomic::AtomicBool,
-    /// A seal failed -- its landing, or the step that makes its segments
-    /// durable, before its readable landing or after it, or the presync of
-    /// a closing run's records -- and no seal lands from here until the
-    /// store is reopened (`Shared::wedge`), and the segment work writes no
-    /// manifest from its first look at the queue after it
-    /// (`Maint::seals_stopped`). A manifest written after it would name a
-    /// segment whose bytes or whose directory entry may not be on the
-    /// device, or cover the failed seal's sequence with its segments
-    /// unnamed, and a reopen would skip the WAL that holds its writes; and
-    /// the fsync is not tried again, since Linux reports a writeback error
-    /// once and a retry answers `Ok` over pages it marked clean. Readers go
-    /// on reading what was published. The writer's waits for room in the
-    /// frozen list read this and fail instead of waiting on a landing that
-    /// will not come, and every `flush` and `settle` answers it
-    /// (`Shared::wedged_err`, `SyncPolicy`); a reopen replays every WAL the
-    /// manifest does not cover and sweeps the segments it does not name.
+    /// The segment work's failure is kept (`Shared::wedge`): a seal
+    /// failed -- its landing, or the step that makes its segments durable,
+    /// before its readable landing or after it, or the presync of a
+    /// closing run's records -- or a manifest slot's write or fdatasync, or
+    /// any other sync or barrier of the store's files (`vault::SyncFailed`).
+    /// No seal lands from here until the store is reopened, and the
+    /// segment work writes no manifest from its first look after it
+    /// (`Maint::seals_stopped`, `Maint::seal_between_phases`). A manifest
+    /// written after it would name a segment whose bytes or whose
+    /// directory entry may not be on the device, or cover the failed
+    /// seal's sequence with its segments unnamed, and a reopen would skip
+    /// the WAL that holds its writes; and the fsync is not tried again,
+    /// since Linux reports a writeback error once and a retry answers `Ok`
+    /// over pages it marked clean. Readers go on reading what was
+    /// published. The writer's waits for room in the frozen list read this
+    /// and fail instead of waiting on a landing that will not come, and the
+    /// writer keeps the failure the first time it looks (`Db::lost`), so
+    /// that every commit, `sync`, `flush` and `settle` answers it; a reopen
+    /// replays every WAL the manifest does not cover and sweeps the
+    /// segments it does not name.
     seal_wedged: std::sync::atomic::AtomicBool,
-    /// The segment work's thread panicked (`Db::go_away`), which stopped
-    /// the seal queue with the panic as its cause.
-    maint_gone: std::sync::atomic::AtomicBool,
-    /// Why the queue stopped: the first failure's kind and words, which
-    /// every answer of the stopped queue carries (`Shared::wedged_err`).
+    /// Why the queue stopped: the first failure's kind, and what failed and
+    /// why in its own words, which the store's answer carries
+    /// (`Shared::kept_err`).
     wedge_cause: std::sync::Mutex<Option<(std::io::ErrorKind, String)>>,
     /// A test's: the next readable landing fails as a `Seg::open` would.
     fail_landing: std::sync::atomic::AtomicBool,
@@ -27350,57 +27353,67 @@ impl Shared {
         self.z_job_wakers.set_floor(floor);
     }
 
-    /// The seal queue stopped for good (`seal_wedged`), with `e` kept as
-    /// why: the first failure, and no later one.
+    /// The store keeps a failure of its segment work (`Db::lost`): the
+    /// seal queue stopped for good (`seal_wedged`), `what` failed and `e`
+    /// why kept as its cause -- the first failure, and no later one -- and
+    /// the store's answer left for the writer in place of whatever error
+    /// was waiting (`maint_err`). Swapped in, not put where the slot is
+    /// empty: a merge's failure waiting there took the place of the first
+    /// version's, and the commits after the one that answered the merge
+    /// answered `Ok`. The flag is set before the swap, so a writer that
+    /// takes the answer, or anything that was waiting, reads the stop and
+    /// keeps it (`Db::refuse_for_maint`), and a commit whose look came
+    /// before the swap is one ordered before the failure.
     #[cold]
     #[inline(never)]
-    fn wedge(&self, e: &std::io::Error) {
+    fn wedge(&self, what: &str, e: &std::io::Error) {
         // The flag set under the cause's lock, so a reader that sees it
-        // and asks for the cause (`wedged_err`) waits for the cause.
+        // and asks for the cause (`kept_err`) waits for the cause.
         let mut cause = self.wedge_cause.lock().unwrap_or_else(|p| p.into_inner());
         if cause.is_none() {
-            *cause = Some((e.kind(), e.to_string()));
+            *cause = Some((e.kind(), format!("{what}: {e}")));
         }
         self.seal_wedged.store(true, AtomicOrdering::Release);
         drop(cause);
-        // The writer's wait for room reads the stop as its answer: a stop
-        // with no error posted, the segment work's thread's panic, ends
-        // it here alone. The wait for a seal's phase reads it too, but
-        // nothing stops the queue while another thread waits there: its
-        // waiter is the thread that holds the segment work, which raises
-        // a stop itself, and the writer's own stop (its run's failed
-        // presync) comes before it hands the drain that would wait.
+        let p = Box::into_raw(Box::new(self.kept_err()));
+        let old = self.maint_err.swap(p, AtomicOrdering::AcqRel);
+        if !old.is_null() {
+            // SAFETY: put by `put_maint_err` or here, and the swap made it
+            // this call's.
+            drop(unsafe { Box::from_raw(old) });
+        }
+        // The writer's wait for room reads the stop as its answer. The
+        // wait for a seal's phase reads it too, but nothing stops the
+        // queue while another thread waits there: its waiter is the
+        // thread that holds the segment work, which raises a stop itself,
+        // and the writer's own stop (its run's failed presync) comes
+        // before it hands the drain that would wait.
         self.room_wakers.wake();
     }
 
-    /// The answer of a store whose seal queue stopped (`seal_wedged`):
-    /// what stopped it, in the failure's own words.
+    /// The store's answer once its segment work's failure is kept
+    /// (`seal_wedged`): what failed and why, in the failure's own words
+    /// and of its kind (`kept_answer`).
     #[cold]
     #[inline(never)]
-    fn wedged_err(&self) -> std::io::Error {
+    fn kept_err(&self) -> std::io::Error {
         let cause = self
             .wedge_cause
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         let (kind, why) =
-            cause.unwrap_or_else(|| (std::io::ErrorKind::Other, "a seal failed".to_string()));
-        let what = if self.maint_gone.load(AtomicOrdering::Acquire) {
-            "the store's segment work has stopped"
-        } else {
-            "a seal failed to make its segments durable"
-        };
-        std::io::Error::new(
-            kind,
-            format!(
-                "{what}, and no seal lands and no manifest is written until the store is \
-                 reopened: {why}"
-            ),
-        )
+            cause.unwrap_or_else(|| (std::io::ErrorKind::Other, KEPT_SEAL.to_string()));
+        kept_answer(kind, &why)
     }
 
     /// `e` kept for the writer's next commit, unless an error is waiting.
     fn put_maint_err(&self, e: std::io::Error) {
+        // A failed sync or barrier, whoever met it, is kept, never
+        // answered once (`Db::lost`).
+        if vault::is_sync_failure(&e) {
+            return self.wedge(KEPT_SYNC, &e);
+        }
         let p = Box::into_raw(Box::new(e));
         if self
             .maint_err
@@ -28413,18 +28426,22 @@ pub struct Db {
     /// which goes with the batch it was part of where that batch is
     /// dropped (`rollback`); any other error kept there is answered.
     pending_refusal: bool,
-    /// The first error after which the device may not hold what the store
-    /// told it to: a failed fdatasync or fsync of the log -- the live file,
-    /// a loose one, the directory a rotation owes its new file -- or a
-    /// failed write of the log whose bytes could not be cut back off it.
-    /// Linux reports a writeback error once per open file description and
-    /// marks the pages clean, so a later sync of the same file answers
-    /// `Ok` over bytes that never reached the device: nothing is retried,
-    /// and every commit, sync and flush after it answers with this until
-    /// the store is reopened (`Db::keep_lost`), through `pending_err`,
-    /// which is filled again each time it is taken while this stands, so
-    /// the check every such call makes already is the only one. Reads go
-    /// on.
+    /// The store's kept failure, as its answer (`kept_answer`): the first
+    /// error after which the device may not hold what the store told it
+    /// to. The writer's own -- a failed fdatasync or fsync of the log (the
+    /// live file, a loose one, the directory a rotation owes its new
+    /// file), a failed write of the log whose bytes could not be cut back
+    /// off it (`Db::keep_lost`) -- or its segment work's, taken the first
+    /// time the writer looks (`Db::keep_wedged`): a seal's step, a manifest
+    /// slot's write or fdatasync, any other failed sync or barrier, which
+    /// stop the seal queue (`Shared::wedge`). Linux reports a writeback
+    /// error once per open file description and marks the pages clean, so
+    /// a later sync of the same file answers `Ok` over bytes that never
+    /// reached the device: nothing is retried, and every commit, `sync`,
+    /// `flush` and `settle` after it answers this until the store is
+    /// reopened, through `pending_err`, which is filled again each time it
+    /// is taken while this stands, so the check every such call makes
+    /// already is the only one. Reads go on.
     lost: Option<std::io::Error>,
     /// A test's: the next sync of the live log (`FAIL_SYNC_LIVE`), of a
     /// loose file (`FAIL_SYNC_LOOSE`) or of the directory a rotation owes
@@ -43224,18 +43241,49 @@ impl Db {
         Ok(())
     }
 
-    /// `e` kept as the store's lost durability (`Db::lost`), the first
-    /// such error and no later one, and what every call answers from here
-    /// on: this one, and through `pending_err` the next.
+    /// `e`, a failure of the log, kept as the store's lost durability
+    /// (`Db::lost`), unless a failure is kept already: what every call
+    /// answers from here on, this one, and through `pending_err` the next.
     #[cold]
     #[inline(never)]
     fn keep_lost(&mut self, e: std::io::Error) -> std::io::Error {
-        let first = self.lost.get_or_insert(e);
-        let answer = lost_answer(first);
+        self.keep(kept_answer(e.kind(), &format!("{KEPT_LOG}: {e}")))
+    }
+
+    /// The segment work's kept failure (`Shared::wedge`) kept as the
+    /// store's (`Db::lost`), unless one is kept already, and answered.
+    #[cold]
+    #[inline(never)]
+    fn keep_wedged(&mut self) -> std::io::Error {
+        let answer = self.shared.kept_err();
+        self.keep(answer)
+    }
+
+    /// `answer` kept (`Db::lost`) where nothing is, and the kept answer
+    /// given: to this call, and through `pending_err` to the next.
+    fn keep(&mut self, answer: std::io::Error) -> std::io::Error {
+        let first = self.lost.get_or_insert(answer);
+        let out = kept_copy(first);
         if self.pending_err.is_none() {
-            self.pending_err = Some(lost_answer(first));
+            self.pending_err = Some(kept_copy(first));
         }
-        answer
+        out
+    }
+
+    /// An error the writer met on its way to the segment work's answer, or
+    /// in it: a failed sync or barrier is kept by the segment work, which
+    /// stops its queue (`Shared::put_maint_err`), and once the queue has
+    /// stopped every error is the kept failure (`Db::keep_wedged`).
+    #[cold]
+    #[inline(never)]
+    fn heard(&mut self, e: std::io::Error) -> std::io::Error {
+        if vault::is_sync_failure(&e) && !self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
+            self.shared.wedge(KEPT_SYNC, &e);
+        }
+        if self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
+            return self.keep_wedged();
+        }
+        e
     }
 
     /// `pending_err`'s error, taken as the answer of the call that found
@@ -43245,7 +43293,7 @@ impl Db {
     #[inline(never)]
     fn answer_pending(&mut self, e: std::io::Error) -> std::io::Error {
         if let Some(l) = &self.lost {
-            self.pending_err = Some(lost_answer(l));
+            self.pending_err = Some(kept_copy(l));
         }
         e
     }
@@ -43794,7 +43842,6 @@ impl Db {
             merge_hold: std::sync::atomic::AtomicU8::new(0),
             forms_position_hold: std::sync::atomic::AtomicBool::new(false),
             seal_wedged: std::sync::atomic::AtomicBool::new(false),
-            maint_gone: std::sync::atomic::AtomicBool::new(false),
             wedge_cause: std::sync::Mutex::new(None),
             fail_landing: std::sync::atomic::AtomicBool::new(false),
             presync_seam: std::sync::atomic::AtomicU8::new(0),
@@ -45256,7 +45303,6 @@ impl Db {
             merge_hold: std::sync::atomic::AtomicU8::new(0),
             forms_position_hold: std::sync::atomic::AtomicBool::new(false),
             seal_wedged: std::sync::atomic::AtomicBool::new(false),
-            maint_gone: std::sync::atomic::AtomicBool::new(false),
             wedge_cause: std::sync::Mutex::new(None),
             fail_landing: std::sync::atomic::AtomicBool::new(false),
             presync_seam: std::sync::atomic::AtomicU8::new(0),
@@ -46451,7 +46497,8 @@ impl Db {
                 self.rehold();
                 let room = self.state().frozen.len() < FROZEN_CAP;
                 if !room && self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
-                    let _ = self.keep_lost(e);
+                    drop(e);
+                    let _ = self.keep_wedged();
                     return false;
                 }
                 self.pending_err.get_or_insert(e);
@@ -46676,7 +46723,7 @@ impl Db {
         // commit's (`Db::lost`), with nothing read or staged: `true` said
         // of a write the store had dropped, or would never make durable.
         if let Some(l) = &self.lost {
-            return Err(lost_answer(l));
+            return Err(kept_copy(l));
         }
         let _op = self.op();
         if self.mem().shared.is_some() {
@@ -46701,7 +46748,7 @@ impl Db {
         // A write the stage dropped behind a seal queue that stopped keeps
         // its refusal (`writes_go`, `leave_direct`), which is the answer.
         if let Some(l) = &self.lost {
-            return Err(lost_answer(l));
+            return Err(kept_copy(l));
         }
         Ok(true)
     }
@@ -46825,7 +46872,8 @@ impl Db {
                 Ok(()) => return true,
                 Err(e) => {
                     if self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
-                        let _ = self.keep_lost(e);
+                        drop(e);
+                        let _ = self.keep_wedged();
                         return false;
                     }
                     self.pending_err.get_or_insert(e);
@@ -46885,11 +46933,12 @@ impl Db {
     /// is no part of the commit, and a failure of it does not fail the
     /// commit that came before it: it is kept for the next `commit`,
     /// which answers it once and commits nothing, as the first commit
-    /// after a failure the segment work met on its own does. A store
-    /// whose seal queue has stopped (`SyncPolicy`) refuses so every
-    /// commit made while its live table stands at the seal threshold
-    /// with no seal to take it, before anything of the batch reaches the
-    /// log.
+    /// after a failure the segment work met on its own does. A failed
+    /// sync or barrier, a seal's step or a manifest slot's is the
+    /// store's to keep (`SyncPolicy`, `Db::lost`): the commit that meets
+    /// it, and every commit after it until the store is reopened, is
+    /// refused before anything of its batch reaches the log. A commit
+    /// whose check came before the failure is one made before it.
     ///
     /// A store whose handles write its live table
     /// (`Options::shared_writers`, or a table shared on demand) stages
@@ -47071,37 +47120,14 @@ impl Db {
     /// A commit refused by a failure of the store's segment work that no
     /// call has answered yet (`Shared::take_maint_err`), or of what a
     /// commit before this one did after its batch was committed
-    /// (`Db::owe`): answered once, with what was staged dropped. Where
-    /// the seal queue has stopped and the live table still stands at its
-    /// threshold with no seal to take it, the next commit is refused the
-    /// same way, before any of its batch reaches the log, and so every
-    /// commit until the store is reopened or its table is under the
-    /// threshold again.
+    /// (`Db::owe`): answered once, with what was staged dropped -- unless
+    /// the segment work's queue has stopped, whose failure is kept
+    /// (`Shared::wedge`): this commit and every call after it answer that
+    /// until the store is reopened (`Db::lost`).
     #[inline(never)]
     fn refuse_for_maint(&mut self, e: std::io::Error) -> std::io::Error {
-        let e = self.fail_staged(e);
-        if self.lost.is_none() && self.seal_refused() {
-            self.shared.put_maint_err(self.shared.wedged_err());
-        }
-        e
-    }
-
-    /// Whether a seal the live table is due would be refused: the seal
-    /// queue stopped (`Shared::seal_wedged`), the table at its threshold,
-    /// and no room for it among the frozen tables -- none ever, with the
-    /// segment work inline, which lands a seal before it freezes the
-    /// next.
-    #[cold]
-    #[inline(never)]
-    fn seal_refused(&self) -> bool {
-        if !self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
-            return false;
-        }
-        let threshold = self.threshold_for(self.opts.seal_idle && self.read_mode.2);
-        if self.mem_bytes < threshold && !self.mem().shared_full() {
-            return false;
-        }
-        matches!(self.maint, MaintHome::Here(_)) || !self.frozen_room().1
+        let e = self.heard(e);
+        self.fail_staged(e)
     }
 
     /// A failure of what a commit did after its batch was committed
@@ -47115,7 +47141,10 @@ impl Db {
     #[inline(never)]
     fn owe(&mut self, e: std::io::Error) {
         if self.lost.is_none() {
-            self.shared.put_maint_err(e);
+            let e = self.heard(e);
+            if self.lost.is_none() {
+                self.shared.put_maint_err(e);
+            }
         }
     }
 
@@ -47317,8 +47346,8 @@ impl Db {
         let refusal = std::mem::take(&mut self.pending_refusal);
         let dropped = self.drop_staged();
         if let Some(l) = &self.lost {
-            let e = lost_answer(l);
-            self.pending_err = Some(lost_answer(l));
+            let e = kept_copy(l);
+            self.pending_err = Some(kept_copy(l));
             return Err(e);
         }
         match pending {
@@ -47422,8 +47451,11 @@ impl Db {
     /// by an empty one. Room for the frozen table is waited for first, as
     /// `leave_direct` waits; behind a seal queue that stopped there is
     /// none to come, and the failure is kept with the run left as it is.
-    /// A store that has kept a failure leaves an open run alone: its
-    /// writer may hold part of a batch (`run_commit_failed`).
+    /// A store that has kept a failure leaves an open run's writer alone:
+    /// it may hold part of a batch (`run_commit_failed`), which no commit
+    /// marker covers and no later call writes. The table drops what is
+    /// staged all the same, so that a commit the kept failure refuses
+    /// leaves nothing of its batch read, by the writer's own reads either.
     #[cold]
     #[inline(never)]
     fn drop_staged_run(&mut self) -> Result<()> {
@@ -47433,13 +47465,17 @@ impl Db {
         }
         if self.direct.is_some() {
             if self.lost.is_some() {
+                self.r
+                    .mem()
+                    .truncate_entries(self.wkey.writing(), committed);
                 return Ok(());
             }
             while let Err(e) = self.land_seal() {
                 self.rehold();
                 let room = self.state().frozen.len() < FROZEN_CAP;
                 if !room && self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
-                    return Err(self.keep_lost(e));
+                    drop(e);
+                    return Err(self.keep_wedged());
                 }
                 self.owe(e);
                 if room {
@@ -47463,6 +47499,13 @@ impl Db {
     /// frames otherwise. What `sync` and `flush` do before anything else.
     fn commit_staged(&mut self) -> Result<()> {
         if let Some(e) = self.pending_err.take() {
+            return Err(self.refuse_commit(e));
+        }
+        // A stop of the seal queue the writer has not yet looked at is the
+        // kept failure (`Shared::wedge`), which this `sync` or `flush`
+        // answers, as every call after it does (`Db::lost`).
+        if self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
+            let e = self.keep_wedged();
             return Err(self.refuse_commit(e));
         }
         // As in `commit`: nothing is staged after a hand-off.
@@ -48262,7 +48305,7 @@ impl Db {
                 };
                 self.shared.drain_steps.stamp(14);
                 if let Err(e) = r {
-                    self.shared.wedge(&e);
+                    self.shared.wedge(KEPT_SEAL, &e);
                     self.presync_failed = Some(e);
                 }
             }
@@ -49309,10 +49352,19 @@ impl Db {
     /// the level-0 count says so). For an experiment that wants a store in a
     /// known shape before it measures.
     ///
-    /// After a seal failed to make its segments durable every settle
-    /// answers the failure until the store is reopened (`SyncPolicy`).
+    /// A failure the store keeps (`SyncPolicy`, `Db::lost`) is the answer
+    /// of the settle that meets it and of every settle after it until the
+    /// store is reopened, which waits for nothing.
     pub fn settle(&mut self) -> Result<()> {
         let _op = self.op();
+        // The kept failure first (`Db::lost`): the writer's own, or the
+        // segment work's that it has not yet looked at.
+        if let Some(l) = &self.lost {
+            return Err(kept_copy(l));
+        }
+        if self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
+            return Err(self.keep_wedged());
+        }
         // The upkeep first: every join after it touches the writer's
         // upkeep, and a touch takes it back from the thread untouched.
         self.join_upkeep();
@@ -49346,29 +49398,17 @@ impl Db {
     /// of an ordered run's file every `sync` answers that error until the
     /// store is reopened (`SyncPolicy`).
     ///
-    /// A seal that fails, at any step, stops the seal queue until the store
-    /// is reopened (`SyncPolicy`), and a `sync` answers the failure where
-    /// it reaches what the `sync` promises and nowhere else, so its `Ok`
-    /// stays the durability of every commit before it. A hashed table's
-    /// seal holds commits the log holds, and the log stays: the `sync`
-    /// syncs it and answers `Ok`, as the commits after the failure do. A
-    /// run of ordered ingest that closed with commits no sync had covered
-    /// is synced by the `sync` through the writer's own handle on its
-    /// file, open since the file was made, which hears of a failed sync of
-    /// the file whoever made it -- the seal's fsync, the presync of its
-    /// records -- and the failure is kept: this `sync`, and every commit,
-    /// `sync` and `flush` after it, answers it until the store is
-    /// reopened. A run every commit of which a sync had covered owes
-    /// nothing, and its seal's failure is nothing the `sync` answers. A
-    /// failed fsync of the store's directory, whoever's, is heard by the
-    /// writer's own handle on the directory at the `sync`'s barrier, and
-    /// the names the barrier is for are guarded as after a failed barrier
-    /// of the writer's own: `Ok` once the guards are durable, the kept
-    /// failure where they cannot be made. Once a write was dropped for
-    /// want of room behind the stopped queue -- a write that ends an
-    /// ordered run, or the first write after a `sync` handed the live table
-    /// to a seal -- every `sync` answers the failure until the store is
-    /// reopened. `flush` and `settle` answer every seal failure.
+    /// A failure the store keeps (`SyncPolicy`, `Db::lost`) -- a failed
+    /// sync of the log or of an ordered run's file, a seal that fails at
+    /// any step, a manifest slot's failed write or fdatasync, any other
+    /// failed sync or barrier of the store's files -- is this `sync`'s
+    /// answer, and every `sync`'s after it until the store is reopened,
+    /// whatever the log holds: it promises nothing then. A failed fsync of
+    /// the store's directory that the writer's own handle on it hears at
+    /// the `sync`'s barrier, before any other party keeps it, has the
+    /// names the barrier is for guarded as after a failed barrier of the
+    /// writer's own: `Ok` once the guards are durable, the kept failure
+    /// where they cannot be made.
     pub fn sync(&mut self) -> Result<()> {
         // With no frames, nothing but a segment holds a commit: the sync's
         // promise is the drain's (`Options::held_frames`).
@@ -49494,11 +49534,11 @@ impl Db {
             // there is room as any table is, so the writes after it go to
             // the log as every commit's after the failure does.
             if let Some(e) = self.shared.take_maint_err() {
-                return Err(e);
+                return Err(self.heard(e));
             }
             let wedged = self.shared.seal_wedged.load(AtomicOrdering::Acquire);
             if wedged && !room {
-                return Err(self.shared.wedged_err());
+                return Err(self.keep_wedged());
             }
             if room {
                 if self.freeze_table(&handed) {
@@ -49541,14 +49581,13 @@ impl Db {
     /// replayed ones among them, the flush answers only once the slot that
     /// names the segment is synced.
     ///
-    /// After a failed sync of the log or of an ordered run's file a flush
-    /// seals nothing and answers that error, as every flush does until the
-    /// store is reopened (`SyncPolicy`). A flush whose seal fails to make
-    /// its segments durable -- the presync of a run's records among the
-    /// steps -- answers that failure in its own words, as the first flush
-    /// after a seal failure the segment work met on its own may, and every
-    /// flush after that lands nothing and answers it in words that say a
-    /// seal failed and why, until the store is reopened (`SyncPolicy`).
+    /// A failure the store keeps (`SyncPolicy`, `Db::lost`) -- a failed
+    /// sync of the log or of an ordered run's file, a seal that fails to
+    /// make its segments durable, the presync of a run's records among its
+    /// steps, a manifest slot's failed write or fdatasync, any other failed
+    /// sync or barrier of the store's files -- is the answer of the flush
+    /// that meets it and of every flush after it until the store is
+    /// reopened, which seals nothing.
     pub fn flush(&mut self) -> Result<()> {
         let _op = self.op();
         self.shared.drain_steps.stamp(0);
@@ -49618,9 +49657,12 @@ impl Db {
                 let _ = self.note_loose_run(run);
             }
         }
-        if let Some(e) = presync {
-            return Err(e);
+        // The presync's failure stopped the queue (`Shared::wedge`), and is
+        // kept: this flush's answer, and every call's after it.
+        if presync.is_some() {
+            return Err(self.keep_wedged());
         }
+        let sealed = sealed.map_err(|e| self.heard(e));
         if sealed.is_ok() {
             // Every seal handed before the drain has landed with its
             // fsyncs done, or the drain was answered at its seal's readable
@@ -51318,7 +51360,7 @@ impl Db {
                 // A panic here leaves nothing to land a seal or write a
                 // manifest for the rest of the open, which is the seal
                 // queue stopped: the writer's waits for room and for a
-                // landing answer that (`Shared::wedged_err`), where they
+                // landing answer that (`Shared::kept_err`), where they
                 // would otherwise wait for a landing nobody makes.
                 if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.run(rx)))
                 {
@@ -51327,10 +51369,12 @@ impl Db {
                         .map(|s| s.to_string())
                         .or_else(|| p.downcast_ref::<String>().cloned())
                         .unwrap_or_else(|| "a panic".to_string());
-                    shared.maint_gone.store(true, AtomicOrdering::Release);
-                    shared.wedge(&std::io::Error::other(format!(
-                        "the segment work's thread panicked: {why}"
-                    )));
+                    shared.wedge(
+                        KEPT_GONE,
+                        &std::io::Error::other(format!(
+                            "the segment work's thread panicked: {why}"
+                        )),
+                    );
                     std::panic::resume_unwind(p);
                 }
             })?;
@@ -51400,10 +51444,10 @@ impl Db {
             }
             by_bytes |= ahead < FROZEN_CAP;
             if let Some(e) = self.shared.take_maint_err() {
-                return Err(e);
+                return Err(self.heard(e));
             }
             if self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
-                return Err(self.shared.wedged_err());
+                return Err(self.keep_wedged());
             }
             waited = true;
             waiting.count_park();
@@ -51412,7 +51456,7 @@ impl Db {
         }
         drop(waiting);
         if let Some(e) = self.shared.take_maint_err() {
-            return Err(e);
+            return Err(self.heard(e));
         }
         if waited {
             let c = &self.shared.seal_counts;
@@ -51540,7 +51584,11 @@ impl Db {
     /// the writer's held state moved to what it published.
     fn maint_request(&mut self, ask: MaintAsk) -> Result<()> {
         let rx = match &mut self.maint {
-            MaintHome::Here(_) => return self.with_maint(|m| m.answer(ask)),
+            MaintHome::Here(_) => {
+                return self
+                    .with_maint(|m| m.answer(ask))
+                    .map_err(|e| self.heard(e))
+            }
             MaintHome::Away(a) => {
                 let (tx, rx) = std::sync::mpsc::channel();
                 if let Some(jobs) = &a.tx {
@@ -51558,10 +51606,10 @@ impl Db {
             .unwrap_or_else(|_| Err(err("the store's segment work has stopped")));
         self.rehold();
         if let Some(e) = self.shared.take_maint_err() {
-            answered?;
-            return Err(e);
+            answered.map_err(|e| self.heard(e))?;
+            return Err(self.heard(e));
         }
-        answered
+        answered.map_err(|e| self.heard(e))
     }
 
     /// `f` run on the store's segment work, inline: the state the writer's
@@ -52321,8 +52369,8 @@ impl Db {
         self.direct.as_ref().map(|d| d.w.0.attends())
     }
 
-    /// Whether a seal's landing has failed and the seals behind it stopped;
-    /// see `Shared::seal_wedged`.
+    /// Whether the segment work's failure is kept and the seal queue
+    /// stopped; see `Shared::seal_wedged`.
     #[doc(hidden)]
     pub fn seals_wedged(&self) -> bool {
         self.shared.seal_wedged.load(AtomicOrdering::Acquire)
@@ -59406,9 +59454,10 @@ struct Maint {
     /// sealing would otherwise never see it.
     flush_merge: bool,
     /// The seal queue stopped (`Shared::wedge`): a seal this work landed
-    /// or joined failed, or, seen at this work's next look at the queue
-    /// (`seal_phases_due`), the writer's presync of a closing run's
-    /// records did. The failed seal's segments may be published and
+    /// or joined failed, a slot's write or sync or another sync of this
+    /// work's failed (`stop_seals_as`), or, seen at this work's next look
+    /// at the queue (`seal_phases_due`), the writer's presync of a closing
+    /// run's records did, or a sync the writer heard. The failed seal's segments may be published and
     /// are durable never, so the work holds every manifest from here as it
     /// holds one while a seal is between its phases
     /// (`seal_between_phases`).
@@ -59921,6 +59970,13 @@ impl Maint {
             }
             MaintJob::Ask(ask, reply) => {
                 let out = self.answer(ask);
+                // A failed sync or barrier kept here, before this thread
+                // writes anything more (`post`).
+                if let Err(e) = &out {
+                    if vault::is_sync_failure(e) {
+                        self.stop_seals_as(KEPT_SYNC, e);
+                    }
+                }
                 // Unpinned before the answer goes: the writer's operation
                 // ends on the reply and sweeps what the answer's publishes
                 // retired, and a slot still pinned here kept those states
@@ -59930,7 +59986,7 @@ impl Maint {
                 // A drain's slot made durable once the writer has its
                 // answer, off its wait.
                 if let Err(e) = self.sync_owed_slot(true) {
-                    self.shared.put_maint_err(e);
+                    self.post(e);
                 }
             }
             MaintJob::Pause(..) => unreachable!("taken by the loop, before a pin"),
@@ -60102,7 +60158,7 @@ impl Maint {
         let posted = std::mem::take(&mut self.stop_posted);
         if let Err(e) = done {
             if !posted {
-                self.shared.put_maint_err(e);
+                self.post(e);
             }
         }
         drop(op);
@@ -60250,20 +60306,38 @@ impl Maint {
     #[cold]
     #[inline(never)]
     fn stop_seals(&mut self, e: &std::io::Error) {
+        self.stop_seals_as(KEPT_SEAL, e);
+    }
+
+    /// The segment work's failure kept (`Db::lost`): `what` failed and
+    /// `e` why. No manifest is written from here (`seals_stopped`), and the
+    /// queue stops for the life of the open, with the store's answer left
+    /// for the writer in place of whatever was waiting (`Shared::wedge`),
+    /// so that a commit whose look comes after it refuses before it takes
+    /// anything, and every call after it answers it until the store is
+    /// reopened. On the segment work's own turn the answer is all the
+    /// turn's end has to post: it posts nothing more (`stop_posted`).
+    #[cold]
+    #[inline(never)]
+    fn stop_seals_as(&mut self, what: &str, e: &std::io::Error) {
         self.seals_stopped = true;
-        // On the segment work's own turn the failure reaches the writer as
-        // an error its next commit takes: posted here, before the queue is
-        // marked stopped and before the seal is counted out of those in
-        // flight, so that whoever sees either finds it waiting and no
-        // commit after the failure answers Ok while the turn goes on
-        // (`SyncPolicy`: the first commit after it answers it). Posted the
-        // once: the turn's end does not post it again.
-        if self.collecting && !self.stop_posted {
-            self.shared
-                .put_maint_err(std::io::Error::new(e.kind(), e.to_string()));
+        if self.collecting {
             self.stop_posted = true;
         }
-        self.shared.wedge(e);
+        self.shared.wedge(what, e);
+    }
+
+    /// An error the segment work met, left for the writer
+    /// (`Shared::put_maint_err`): a failed sync or barrier kept here, on
+    /// the work's own thread, before it writes anything more
+    /// (`stop_seals_as`); any other answered once.
+    #[cold]
+    #[inline(never)]
+    fn post(&mut self, e: std::io::Error) {
+        if vault::is_sync_failure(&e) {
+            return self.stop_seals_as(KEPT_SYNC, &e);
+        }
+        self.shared.put_maint_err(e);
     }
 
     /// Whether a seal's segments are published and not yet durable: the
@@ -60280,7 +60354,9 @@ impl Maint {
     /// for the writer's word (`SealJob::awaits_writer`), its segments live
     /// only once its readable landing has held this window shut.
     fn seal_between_phases(&self) -> bool {
-        self.sealing.front().is_some_and(|s| s.landed) || self.seals_stopped
+        self.sealing.front().is_some_and(|s| s.landed)
+            || self.seals_stopped
+            || self.shared.seal_wedged.load(AtomicOrdering::Acquire)
     }
 
     /// Partition a store that has pieces and no partition; see
@@ -60337,7 +60413,7 @@ impl Maint {
                     _ => Ok(()),
                 };
                 if let Err(e) = done {
-                    self.shared.put_maint_err(e);
+                    self.post(e);
                 }
             }
             drop(op);
@@ -60353,7 +60429,7 @@ impl Maint {
             Err(e) => Err(e),
         };
         if let Err(e) = done {
-            self.shared.put_maint_err(e);
+            self.post(e);
         }
         drop(op);
     }
@@ -60385,7 +60461,7 @@ impl Maint {
         if self.sealing.front().is_some_and(|j| j.early) {
             let op = self.op();
             if let Err(e) = self.land_front(false) {
-                self.shared.put_maint_err(e);
+                self.post(e);
             }
             drop(op);
         }
@@ -60495,7 +60571,7 @@ impl Maint {
         }
         if list {
             if let Err(e) = self.publish() {
-                self.shared.put_maint_err(e);
+                self.post(e);
             }
         }
         drop(op);
@@ -60775,7 +60851,7 @@ impl Maint {
     /// landing (`land_durable`). `draining` books the waits as a flush's.
     fn join_seal(&mut self, draining: bool) -> Result<()> {
         if self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
-            return Err(self.shared.wedged_err());
+            return Err(self.shared.kept_err());
         }
         while let Some(front) = self.sealing.front() {
             let draining = draining || front.draining;
@@ -60995,7 +61071,9 @@ impl Maint {
                 self.slot_sync_due.is_none(),
                 "a pending landing over a slot owed its fdatasync"
             );
-            let (slot, _) = self.write_slot(to, covered, &live, names)?;
+            let (slot, _) = self
+                .write_slot(to, covered, &live, names)
+                .map_err(|e| self.slot_failed(e))?;
             let dir = self.dir_held.try_clone()?;
             if self.sync_helper.is_none() {
                 self.sync_helper = Some(SyncHelper::spawn()?);
@@ -61006,7 +61084,9 @@ impl Maint {
                     .shared
                     .fail_slot_sync
                     .swap(false, AtomicOrdering::AcqRel);
-            helper.start(slot, dir, fail)?;
+            if let Err(e) = helper.start(slot, dir, fail) {
+                return Err(self.slot_failed(e));
+            }
             Some(to)
         } else {
             None
@@ -61043,7 +61123,9 @@ impl Maint {
             // durable landing writes nothing. The slot names the seal before
             // this one durable too, so what that seal's landing deferred
             // retires.
-            self.sync_helper.as_ref().expect("started above").wait()?;
+            if let Err(e) = self.sync_helper.as_ref().expect("started above").wait() {
+                return Err(self.slot_failed(e));
+            }
             self.slot.landed(to);
             self.slot_unsynced = false;
             self.slot_synced(to, self.manifest_seq);
@@ -61345,7 +61427,7 @@ impl Maint {
         let done = self.plan_merges(base);
         SealCounts::add(&self.shared.seal_counts.plans, 1);
         if let Err(e) = done {
-            self.shared.put_maint_err(e);
+            self.post(e);
         }
         drop(op);
     }
@@ -62197,7 +62279,9 @@ impl Maint {
         let to = self.slot.next();
         self.watch_slot(to, self.manifest_seq, true);
         let live = self.live_names();
-        let (f, _) = self.write_slot(to, self.covered_seq, &live, &[])?;
+        let (f, _) = self
+            .write_slot(to, self.covered_seq, &live, &[])
+            .map_err(|e| self.slot_failed(e))?;
         if self.shared.seal_hold.load(AtomicOrdering::Relaxed) & SEAL_HOLD_OWED_SLOT != 0 {
             self.shared
                 .owed_slots_held
@@ -62271,7 +62355,7 @@ impl Maint {
                     |n| n.checked_sub(1),
                 );
             }
-            self.sync_slot(&f)?;
+            self.sync_slot(&f).map_err(|e| self.slot_failed(e))?;
             // The owed slot is the one the last durable publish did not
             // write, of the sequence last written (`slot_sync_due`).
             let slot = self.slot.next();
@@ -62337,6 +62421,19 @@ impl Maint {
             }
         }
         self.needs_log
+    }
+
+    /// A manifest slot's write or fdatasync failed: kept (`stop_seals_as`).
+    /// The slot on the device is not known to be the one written, whole or
+    /// torn, nor the one before it, and a sync of it again answers `Ok`
+    /// over pages Linux marked clean: no manifest is written from here,
+    /// and an open takes the newest slot that reads whole, over the logs
+    /// the manifest it names does not cover.
+    #[cold]
+    #[inline(never)]
+    fn slot_failed(&mut self, e: std::io::Error) -> std::io::Error {
+        self.stop_seals_as(KEPT_SLOT, &e);
+        e
     }
 
     /// A slot's file fdatasynced: what a publish's own sync and a drain's
@@ -62504,8 +62601,10 @@ impl Maint {
         let live = self.live_names();
         // A slot owed its sync is superseded by this one, and what
         // waited behind it retires once this one is durable.
-        let (f, owed) = self.write_slot(to, self.covered_seq, &live, &[])?;
-        self.sync_slot(&f)?;
+        let (f, owed) = self
+            .write_slot(to, self.covered_seq, &live, &[])
+            .map_err(|e| self.slot_failed(e))?;
+        self.sync_slot(&f).map_err(|e| self.slot_failed(e))?;
         self.slot.landed(to);
         self.slot_unsynced = false;
         self.slot_synced(to, self.manifest_seq);
@@ -73717,15 +73816,17 @@ mod one_file_marks {
             e.to_string().contains("the data file's fdatasync failed"),
             "the seal's failure: {e}"
         );
-        db.commit().expect("the failure answered once by a commit");
-        db.sync()
-            .expect("the sync answers Ok over the log, which holds the failed seal's commits");
-        for (what, r) in [("a flush", db.flush()), ("a settle", db.settle())] {
+        // Kept (`Db::lost`): every call after it answers it.
+        for (what, r) in [
+            ("a commit after", db.commit()),
+            ("a sync", db.sync()),
+            ("a flush", db.flush()),
+            ("a settle", db.settle()),
+        ] {
             let e = r.expect_err(what);
             assert!(
-                e.to_string().contains("no seal lands")
-                    && e.to_string().contains("fdatasync failed"),
-                "{what} answers the stopped queue: {e}"
+                e.to_string().contains(KEPT_PREFIX) && e.to_string().contains("fdatasync failed"),
+                "{what} answers the kept failure: {e}"
             );
         }
         reads(&db, &model, "after the failure");
@@ -73738,9 +73839,11 @@ mod one_file_marks {
     /// output, its description opened before, is inside its own sync: the
     /// error is the data file's and may be any of its pages, the merge's
     /// among them, so the merge's sync fails too and its outputs are named
-    /// by no manifest. Nothing stopped: the first commit answers the
-    /// merge's failure, and the store goes on, a merge landing at the next
-    /// settle and the store a kill leaves reopening whole.
+    /// by no manifest. A failed sync is kept (`Db::lost`), a merge's as a
+    /// seal's: the queue stops, the first commit answers the merge's
+    /// failure and every call after it does, no merge lands, and the store
+    /// a kill leaves reopens whole. Once nothing stopped, and a merge landed
+    /// at the next settle.
     #[test]
     fn a_merge_hears_a_failed_sync_of_the_data_file_through_another_description() {
         let (mut db, d, opts, p, mut model) = merge_parked("other", |_| {});
@@ -73767,24 +73870,27 @@ mod one_file_marks {
             p.one.heard() > heard,
             "the merge's sync heard the table's failure"
         );
-        assert!(!db.seals_wedged(), "a merge's failure stops no seal");
-        let e = db
-            .commit()
-            .expect_err("the first commit answers the merge's failure");
-        assert!(
-            e.to_string().contains("compact finish"),
-            "the merge's failure: {e}"
-        );
+        assert!(db.seals_wedged(), "a merge's failed sync stops the queue");
+        for (what, r) in [
+            ("the first commit", db.commit()),
+            ("a commit after", db.commit()),
+            ("a sync", db.sync()),
+            ("a flush", db.flush()),
+            ("a settle", db.settle()),
+        ] {
+            let e = r.expect_err(what);
+            assert!(
+                e.to_string().contains(KEPT_PREFIX)
+                    && e.to_string().contains("compact finish")
+                    && e.to_string().contains("fdatasync failed"),
+                "{what} answers the merge's kept failure: {e}"
+            );
+        }
         assert_eq!(
             db.levels(),
             (1, 2),
             "the merge's inputs stand, its outputs named by none"
         );
-        db.commit().expect("the failure answered once by a commit");
-        db.sync().expect("a sync after it");
-        db.flush().expect("a flush after it");
-        db.settle().expect("a settle after it");
-        assert_eq!(db.levels(), (1, 0), "a merge lands after the failed one");
         reads(&db, &model, "after the failure");
         drop(p);
         reopened(db, &d, &opts, &mut model, "other");
