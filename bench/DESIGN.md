@@ -245,7 +245,7 @@ the core's own caches the control, read first, had the lines the
 read-through left in the core, and with no churn at all the cold rounds
 after it read 7-13% slower and passed in four attempts of twenty. An
 attempt that fails is taken again once, the whole of it in its order, and
-a second failure refuses the pass with what both read: a control the
+a second failure refuses the cell with what both read: a control the
 machine disturbs reads as dear as the cold rounds, the reading thread's own
 CPU doubled across it with the engine's counts the same, once in some fifty
 passes of the forms arm and once in some eight hundred of the others, where
@@ -261,6 +261,38 @@ cold. The pass line prints both prices and who ran across each side
 CPU and its preemptions). The cell runs in core alone: under a bound the
 churn's buffer would be charged to the pass's group, and out of core a
 first touch is the device's.
+
+A refusal is a verdict on one cell, and the host can earn it as well as
+the store. In about a fifth of the attempts at ten thousand keys here the
+reader's warm reads cost near memory's price for the whole attempt: a
+chase of the harness's own memory beside each round read 90-113 ns a step
+where it read 36-55 in the other attempts, in step with the control's
+rounds (r 0.87-0.94 by arm), on every vCPU, and in a third of the attempts
+after the vCPUs had idled four seconds; the cold rounds read memory's price
+either way. FASTER's cold get adds the fewest misses to the most fixed
+work, so its first attempt failed most, 20 of 100 against supdb's 11 and
+LMDB's 4, and its cell was refused most, where FASTER's own threads ran
+0-0.8 ms across a cell and its reads were made cold in every cell whose
+control was warm (`cold_sign supdb,lmdb-nosync,faster 10000 100`, with
+`COLD_SIGN_CHASE=32768 COLD_SIGN_ROUNDS=1` for the chase and
+`COLD_SIGN_SLEEP_MS=4000` for the pause, `examples/cold_sign.rs`). So the
+premise's verdict is the cell's and never the run's: a refused cell is left
+out of its row, named with both attempts' counts (`Row::cold_refused`), and
+the run goes on, where the refusal had ended the run and every cell before
+it. Placement is an attempt's, so the gate prints a refusal in some reps
+of an arm's rung and fails the row on one in every rep, which is the
+store's or the churn's, an engine change the churn no longer reaches as
+much as a host (`gate::every_rep_refused`). And the churn itself is held to
+evicting by a test of its own, since a churn broken outright reads every
+cell refused and the run green: a ring of the harness's memory, chased in
+the cell's order after the core's own walk and after the churn, reads the
+slower after the churn by the same sign test (`run::churn_contrast`,
+`the_churn_makes_memory_of_no_stores_cold`). Who ran across each side counts
+the threads that lived across it alone: the process's clock books a
+thread's last stretch at its exit, which for the churn's own threads came
+after their join and inside the cold round, 17-59 ms over a cell's cold
+rounds where every thread that outlived the cell ran under one, and it was
+once read as the store's threads running.
 
 Priced as a definition step by alternated runs with and without it, two
 sittings in opposite orders, the cells it cannot reach (every phase before

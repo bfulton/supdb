@@ -577,3 +577,62 @@ fn copy_dir(from: &Path, to: &Path) {
         }
     }
 }
+
+/// A refused cold cell is its pass's, kept in the ledger beside it: a run
+/// cut after a rep whose cell was refused and taken up names that refusal
+/// in its row, replayed, beside the one the resumed rep makes, with no
+/// sample of either. The cells are handed to the passes
+/// (`SUPDB_BENCH_COLD_CELL`), each in a process of its own.
+#[test]
+fn a_refused_cold_cell_is_replayed_into_the_row_a_resume_writes() {
+    let _alone = alone();
+    if supdb_bench::run::cold_cache_bytes().is_none() {
+        eprintln!("the machine read no last-level cache: no cold cell");
+        return;
+    }
+    let base = scratch("refused");
+    let (out, tmp) = (base.join("out"), base.join("tmp"));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let seam = ("SUPDB_BENCH_COLD_CELL", "refuse");
+    let cut = run(
+        &out,
+        &tmp,
+        "supdb",
+        "2",
+        &[("SUPDB_BENCH_STOP_AFTER", "10000-1"), seam],
+        &[],
+    );
+    let (_, err) = text(&cut);
+    assert_eq!(cut.status.code(), Some(1), "the cut run fails: {err}");
+    let ledger = ledger_in(&out);
+    assert!(ledger.join("refused-10000-1-supdb.json").exists());
+    let taken = bench()
+        .args(["run", "--resume"])
+        .arg(&ledger)
+        .env("TMPDIR", &tmp)
+        .env(seam.0, seam.1)
+        .output()
+        .unwrap();
+    let (_, err) = text(&taken);
+    assert!(taken.status.success(), "the resume: {err}");
+    let row = row_in(&out.join("quick"));
+    let reps: Vec<u64> = row["cold_refused"]
+        .as_array()
+        .expect("the refusals are named")
+        .iter()
+        .map(|r| {
+            assert_eq!(r["arm"], "supdb");
+            r["rep"].as_u64().unwrap()
+        })
+        .collect();
+    assert_eq!(reps, vec![1, 2], "rep 1's replayed, rep 2's made: {row}");
+    assert!(
+        !counts(&row).contains_key(&(
+            "read-cold".to_string(),
+            "supdb".to_string(),
+            "reads_per_s".to_string()
+        )),
+        "no sample of a refused cell"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
