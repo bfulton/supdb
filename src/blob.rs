@@ -824,7 +824,7 @@ pub struct BlobOptions {
     /// the same reason.
     pub verify_index: bool,
     /// Under `verify_index`, a section held whole is verified a piece at a
-    /// time as its reads first touch each (`flatindex::Checked`), and not
+    /// time as its reads first touch each (`flatindex::Pieces::checked`), and not
     /// at the open, which then verifies only the pieces its own parse reads:
     /// the header's. A read that meets a piece that fails its word reads it
     /// as bytes the section does not hold and the failure is kept
@@ -873,7 +873,7 @@ enum Index {
     },
     /// A section held whole whose pieces are verified as reads first touch
     /// them (`BlobOptions::verify_index_lazily`): read through its checks
-    /// (`flatindex::Checked`) and never as a plain slice, so a reader that
+    /// (`flatindex::Pieces::checked`) and never as a plain slice, so a reader that
     /// verified its section at the open, `Flat`, takes no test of it.
     Lazy {
         key: Sec,
@@ -1219,10 +1219,6 @@ macro_rules! indexed {
     ($self:expr, |$sec:ident, $idx:ident| $body:expr, $none:expr) => {
         if let Some(($sec, $idx)) = $self.flat() {
             $body
-        } else if let Some(($sec, $idx)) = $self.checked() {
-            // A section held whole and verified as it is read: until its
-            // last piece is, after which `flat` takes it.
-            $body
         } else if let Some(($sec, $idx)) = $self.pieces() {
             // Off the path of a reader that holds its section whole, and
             // said to be.
@@ -1284,7 +1280,7 @@ impl<B: Bytes> Blob<B> {
                         idx.piece_shift,
                         sb.key_off,
                     ));
-                    let again = FlatIndex::parse_in(flatindex::Checked::new(sec, &chk));
+                    let again = FlatIndex::parse_in(Pieces::checked(&src, sb.key_off, sec, &chk));
                     if again.is_none() {
                         let p = chk.failed().unwrap_or(0);
                         return Err(corrupt(&format!(
@@ -1374,7 +1370,7 @@ impl<B: Bytes> Blob<B> {
     /// `flat` whatever is left to verify: for a hint, which reads nothing it
     /// trusts -- an address asked of the cache or the kernel -- and for the
     /// lazily verified arms, which verify what they read
-    /// (`flatindex::Checked`, `Blob::ensure_key_span`).
+    /// (`flatindex::Pieces::checked`).
     #[inline(always)]
     fn flat_raw(&self) -> Option<(&[u8], &FlatIndex)> {
         match &self.index {
@@ -1400,16 +1396,6 @@ impl<B: Bytes> Blob<B> {
     #[inline(always)]
     fn pending_checks(&self) -> Option<&flatindex::PieceChecks> {
         self.lazy_checks().filter(|c| !c.all())
-    }
-
-    /// The section read through its pieces' checks, where pieces are left
-    /// to verify (`BlobOptions::verify_index_lazily`): what `indexed!`
-    /// takes where `flat` has none, before the section by the piece.
-    #[inline]
-    fn checked(&self) -> Option<(flatindex::Checked<'_>, &FlatIndex)> {
-        let chk = self.lazy_checks()?;
-        let (sec, idx) = self.flat_raw()?;
-        Some((flatindex::Checked::new(sec, chk), idx))
     }
 
     /// Every piece of the section verified, for a reader about to lend the
@@ -1469,7 +1455,13 @@ impl<B: Bytes> Blob<B> {
     fn pieces(&self) -> Option<(Pieces<'_, B>, &FlatIndex)> {
         match &self.index {
             Index::Flat { key, idx } => Some((key.pieces(&self.src)?, idx)),
-            Index::Lazy { .. } | Index::Sparse(_) => None,
+            // Held whole and read by the piece through its checks, out of
+            // line of the section held whole and verified at the open.
+            Index::Lazy { key, idx, chk } => Some((
+                Pieces::checked(&self.src, key.off(), key.get(&self.src).ok()?, chk),
+                idx,
+            )),
+            Index::Sparse(_) => None,
         }
     }
 
@@ -1659,9 +1651,6 @@ impl<B: Bytes> Blob<B> {
     #[cold]
     #[inline(never)]
     fn seek_pieces(&self, key: &[u8]) -> usize {
-        if let Some((sec, idx)) = self.checked() {
-            return idx.seek_with(sec, key, true);
-        }
         match self.pieces() {
             Some((sec, idx)) => idx.seek_with(sec, key, true),
             None => self.keys(),
@@ -1675,7 +1664,7 @@ impl<B: Bytes> Blob<B> {
     /// the directory's own lines nothing is read here.
     #[cfg(not(target_family = "wasm"))]
     pub fn prefetch_ranks(&self, rank: usize, n: usize, cap: usize) {
-        let Some((sec, idx)) = self.flat_raw() else {
+        let Some((sec, idx)) = self.flat() else {
             return;
         };
         let Some((recs, dir)) = idx.regions(sec) else {
@@ -1862,9 +1851,6 @@ impl<B: Bytes> Blob<B> {
     #[cold]
     #[inline(never)]
     fn record_offset_by_piece(&self, rank: usize) -> Option<u64> {
-        if let Some((sec, idx)) = self.checked() {
-            return self.record_offset_in(sec, idx, rank);
-        }
         let (sec, idx) = self.pieces()?;
         self.record_offset_in(sec, idx, rank)
     }
@@ -1895,7 +1881,7 @@ impl<B: Bytes> Blob<B> {
     /// not a fill of its own (`Reader::scan_seek`).
     #[cfg(not(target_family = "wasm"))]
     pub fn prefetch_dir(&self, rank: usize, n: usize) {
-        let Some((sec, idx)) = self.flat_raw() else {
+        let Some((sec, idx)) = self.flat() else {
             return;
         };
         let Some((_, dir)) = idx.regions(sec) else {
@@ -1921,7 +1907,7 @@ impl<B: Bytes> Blob<B> {
     /// scan's limit is the failure the checked profile exists for.
     #[cfg(not(target_family = "wasm"))]
     pub fn prefetch_ranks_est(&self, rank: usize, n: usize, cap: usize) {
-        let Some((sec, idx)) = self.flat_raw() else {
+        let Some((sec, idx)) = self.flat() else {
             return;
         };
         let Some((recs, dir)) = idx.regions(sec) else {
@@ -2149,18 +2135,6 @@ impl<B: Bytes> Blob<B> {
     #[cold]
     #[inline(never)]
     fn values_at_pieces<F: FnMut(&[u8])>(&self, rank: usize, mut f: F) -> Result<u64> {
-        if let Some((sec, idx)) = self.checked() {
-            let read = idx.with_record_at(sec, rank, |exts, tail| -> Result<u64> {
-                let mut n = 0u64;
-                for e in exts {
-                    n += self.with_run(*e, tail, |run| {
-                        crate::index::each_value(run, e, &mut |v| f(v)).map_err(corrupt)
-                    })?;
-                }
-                Ok(n)
-            });
-            return read.unwrap_or(Ok(0));
-        }
         let Some((sec, idx)) = self.pieces() else {
             return Ok(0);
         };
@@ -2637,7 +2611,7 @@ impl<B: Bytes> Blob<B> {
     /// at every read and would otherwise find the section each time.
     #[cfg(not(target_family = "wasm"))]
     pub fn slot_table(&self) -> Option<(usize, usize)> {
-        let (sec, idx) = self.flat_raw()?;
+        let (sec, idx) = self.flat()?;
         idx.slot_table(sec)
     }
 
@@ -2645,7 +2619,7 @@ impl<B: Bytes> Blob<B> {
     /// reads, as `prefetch_slot` finds it, for a test of a cached one.
     #[cfg(all(test, not(target_family = "wasm")))]
     pub(crate) fn slot_addr(&self, h: u64) -> Option<usize> {
-        let (sec, idx) = self.flat_raw()?;
+        let (sec, idx) = self.flat()?;
         Some(sec.as_ptr() as usize + idx.slot_pos(sec.len(), h)?)
     }
 
@@ -2654,7 +2628,7 @@ impl<B: Bytes> Blob<B> {
     #[cfg(not(target_family = "wasm"))]
     #[inline]
     pub fn prefetch_slot(&self, h: u64) {
-        if let Some((sec, idx)) = self.flat_raw() {
+        if let Some((sec, idx)) = self.flat() {
             if let Some(at) = idx.slot_pos(sec.len(), h) {
                 crate::db::prefetch_lines(sec[at..].as_ptr(), 8);
             }

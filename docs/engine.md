@@ -202,16 +202,18 @@ checkpoint.
   alone and a read that meets a piece that fails its word answers the
   damage; or never, and its doc says what each leaves unchecked. The sparse reader rounds its
   plans to the same pages and verifies each on first use. Checked at
-  first read, a mapped reader verifies a piece through a section type that
-  tests a bit a piece at each touch and hashes a piece the first time
-  (`flatindex::Checked`, `PieceChecks`); a piece that fails stays failed
-  and reads as bytes the section does not hold, and every read of the
-  store ends by asking a process-wide count of such failures, which a store
-  answers with its own segment's damage, so a damaged piece is never an
-  absent key. The fast fixed-record read and the scan's fixed walk verify
-  the spans they read before they read them, a lender of whole regions
-  verifies them first, and a form file's build verifies its source where
-  the open did not.
+  first read, a mapped reader reads its section as one that lends by the
+  piece is read, out of line of the reader that verified at its open, its
+  reads testing a bit a piece and hashing a piece the first time it is
+  touched (`flatindex::Pieces::checked`, `PieceChecks`); a piece that fails
+  stays failed and reads as bytes the section does not hold, and a store
+  whose open left pieces to its reads ends every read where a store under
+  a cipher ends its own (`ATTN_LAZY`, `Reader::end_slow`), which answers a
+  failed piece with its segment's damage, so a damaged piece is never an
+  absent key. A store that verified at its open, or was created, pays no
+  instruction for it. A lender of whole regions verifies them first, a
+  merge's outputs are verified at their landing as before, and a form
+  file's build verifies its source where the open did not.
 - **An open reads a segment's header and nothing else of it, checked at
   first read.** A segment's ordered index is opened, its checksum taken
   and its top level read at the segment's first use of it (`Seg::ord`),
