@@ -67251,7 +67251,6 @@ impl Maint {
             self.opts.zpages_drop_behind && past,
         );
         plan.drop_output = !past;
-        plan.sync = plan.drop_output;
         (plan.stride_sparse, plan.stride_sparse_later) = self.z_sparse_now();
         plan.ahead = ZBUILD_AHEAD;
         plan.group_bytes = zpages::ZGROUP_BYTES;
@@ -68225,11 +68224,6 @@ impl Maint {
         } else {
             self.z_sparse_now()
         };
-        // Only a file written back as it was built: its pages are on the
-        // device and its sync asks for the flush alone; one kept dirty for
-        // the install wrote its pages in its sync, 50-160 ms each at five
-        // million keys on the thread racing the eviction front.
-        plan.sync = plan.drop_output;
         plan.ahead = ZBUILD_AHEAD;
         plan.group_bytes = zpages::ZGROUP_BYTES;
         // The coding: the selector's pick where it chooses one, taken
@@ -68260,14 +68254,6 @@ impl Maint {
         plan.own_decode = true;
         // A partition's own build -- its first, a retry, a rebuild, a build
         // ahead -- asks what the options ask of the stride form.
-        // A conversion's file is kept, serves at once and was written whole
-        // into the page cache beside the mixes it is bought under: synced
-        // here, on the builder's thread, where the builds sync theirs, or
-        // its pages reach the device at the kernel's choosing and their
-        // flush is the next commit's to pay.
-        if convert {
-            plan.sync = true;
-        }
         // A conversion asks for the form its partition is not served in:
         // the stride form alone of a block file's, so that a partition the
         // form declines serves on as it was, and nothing of a stride file's.

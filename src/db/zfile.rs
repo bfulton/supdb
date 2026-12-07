@@ -7446,17 +7446,6 @@ pub(super) struct BuildPlan {
     /// The store's test seams (`Options::zpages_inject`), of which a build
     /// reads the drops it is not to ask (`ZInject::skip_drops`).
     pub inject: Option<std::sync::Arc<ZInject>>,
-    /// The form file synced (`fdatasync`) once it has its name, on the
-    /// build's own thread: its pages reach
-    /// the device by `sync_file_range`, which asks for no flush of the
-    /// device's write-back cache, and the next fsync anyone issues pays
-    /// that flush. The sync asks for that flush alone, and its error is the
-    /// file's: a build that drops its output read every writeback error as
-    /// it dropped each piece (`drop_written_range`), so a flush that fails
-    /// is one a crash may tear the file over, and a file a crash tore is a
-    /// file found on disk, checked page by page as its reads first touch it
-    /// and built again where a page is refused.
-    pub sync: bool,
     /// Whether the build asks for the stride form, and what it builds
     /// where the partition does not qualify.
     pub stride: StrideAsk,
@@ -7527,7 +7516,6 @@ impl BuildPlan {
             life: None,
             drop_output: false,
             inject: None,
-            sync: false,
             stride: StrideAsk::No,
             stride_spans: None,
             stride_sparse: false,
@@ -7915,9 +7903,14 @@ fn build_file_seen(
 }
 
 /// A file either body's writer built, given its name: the cancel's last
-/// look, the test's hold, the rename, under a cipher the file's envelope,
-/// and the sync where the plan asks for it -- the one tail both writers
-/// end in, so that what a name promises is promised once.
+/// look, the test's hold, the file's bytes synced, the rename, and under a
+/// cipher the file's envelope, written and synced before its own name --
+/// the one tail both writers end in, so that what a name promises is
+/// promised once. A form file is named only once its bytes are durable,
+/// as a segment is before a manifest names it, under every policy: named
+/// first, a power cut after the directory's next sync kept the name over
+/// bytes no sync had covered, and the next open refused the file as
+/// damaged.
 fn name_built(
     tmp: &Path,
     out: &Path,
@@ -7937,10 +7930,19 @@ fn name_built(
         // the open after to find as a crash before the rename leaves it.
         return Ok(Outcome::Cancelled);
     }
+    // The bytes before the name, the sync's result checked here: a build
+    // whose sync failed is a build that failed, its file removed, and no
+    // name of it is made.
+    let t = std::time::Instant::now();
+    super::vault::open(tmp)
+        .and_then(|f| f.sync_data())
+        .inspect_err(|_| {
+            let _ = super::vault::remove_file(tmp);
+        })?;
+    b.sync_us = (t.elapsed().as_micros() as u64).max(1);
     super::vault::rename(tmp, out).inspect_err(|_| {
         let _ = super::vault::remove_file(tmp);
     })?;
-    let t = std::time::Instant::now();
     // Under a cipher the file is a memory file until it has its envelope,
     // which is written here, on the build's thread, beside its segment's:
     // from there the store's cache can give its pages back, which is what
@@ -7952,22 +7954,14 @@ fn name_built(
     ) {
         let skip = || plan.drop_skipped();
         let cold: Option<&dyn Fn() -> bool> = plan.drop_output.then_some(&skip);
-        let d = super::vault::persist_form(dir, seg, form, plan.sync, cold).inspect_err(|_| {
+        let d = super::vault::persist_form(dir, seg, form, true, cold).inspect_err(|_| {
             let _ = super::vault::remove_file(out);
         })?;
         b.drops.add(d.asks, d.left);
     }
-    if plan.sync {
-        if let Ok(f) = super::vault::open(out) {
-            let _ = f.sync_data();
-        }
-        b.sync_us = (t.elapsed().as_micros() as u64).max(1);
-    } else {
-        // In a store kept in one file a manifest lists the form file only
-        // once a sync has covered it, and a build that asks for none is
-        // covered by the store's next (`vault::ride`).
-        super::vault::ride(out);
-    }
+    // In a store kept in one file a manifest lists the form file only once
+    // a sync has covered it (`vault::ride`).
+    super::vault::ride(out);
     Ok(Outcome::Built(b))
 }
 
