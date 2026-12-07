@@ -2306,6 +2306,19 @@ impl FlatIndex {
         FlatIndex::parse_in(sec)
     }
 
+    /// The bytes of the section `parse` read: the header, and the fence's
+    /// last offset word where the section has a fence (an empty range
+    /// where it has none). What a reader that verifies its pieces as they
+    /// are read verifies at its open (`blob::Blob::open_checked_as_read`).
+    pub(crate) fn parsed_ranges(&self, len: usize) -> [(usize, usize); 2] {
+        let fence = if self.fence_n > 0 {
+            (self.fence_offs.1 - 4, self.fence_offs.1)
+        } else {
+            (0, 0)
+        };
+        [(0, HEADER.min(len)), fence]
+    }
+
     /// `parse` over a section however its reader holds it: the header's
     /// words, the section's length, and the one word of the fence's
     /// offsets that says how long its keys are.

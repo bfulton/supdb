@@ -3948,38 +3948,87 @@ impl Blob<crate::bytes::MmapBytes> {
         src: crate::bytes::MmapBytes,
         opts: BlobOptions,
     ) -> Result<(Self, Option<std::sync::Arc<flatindex::PieceChecks>>)> {
-        let sb = open_head(&src)?;
-        let len = sb.key_stored as usize;
-        let hdr = src
-            .slice_at(sb.key_off, len)
-            .and_then(flatindex::Header::parse);
-        let Some(hdr) = hdr.filter(|h| h.crc_off != 0) else {
-            return Ok((Blob::open_with(src, opts)?, None));
+        // Opened unverified, then the pieces its parse read verified and
+        // the source swapped for the checked one: `open_with` stays the one
+        // open, whose callers are what they were.
+        let blob = Blob::open_with(
+            src,
+            BlobOptions {
+                verify_index: false,
+                ..opts
+            },
+        )?;
+        let (off, len, idx) = match &blob.index {
+            Index::Flat { key, idx } if idx.crc_off != 0 && opts.verify_index => {
+                (key.off(), key.len(), idx)
+            }
+            _ => return Ok((blob, None)),
         };
-        named_row(hdr.crc_off)?;
         let checks = std::sync::Arc::new(flatindex::PieceChecks::new(
-            hdr.crc_off,
-            hdr.piece_shift,
-            sb.key_off,
+            idx.crc_off,
+            idx.piece_shift,
+            off,
         ));
-        let check = std::sync::Arc::new(KeyPieces {
-            off: sb.key_off,
-            len,
-            checks: checks.clone(),
-        });
-        let src = match crate::bytes::MmapBytes::checked(src, check) {
+        let ranges = idx.parsed_ranges(len);
+        let Blob {
+            src,
+            index,
+            blk,
+            blocks,
+            generation,
+            timestamp,
+            block_sums,
+            opts: held,
+            verified,
+            open_ahead,
+            id,
+            decodes,
+        } = blob;
+        let src = match src.slice_at(off, len) {
+            Some(sec) => {
+                for (a, b) in ranges {
+                    if !checks.ensure(sec, a, b) {
+                        let p = checks.failed().unwrap_or(0);
+                        return Err(corrupt(&format!(
+                            "key index checksum mismatch in piece {p}"
+                        )));
+                    }
+                }
+                let check = std::sync::Arc::new(KeyPieces {
+                    off,
+                    len,
+                    checks: checks.clone(),
+                });
+                crate::bytes::MmapBytes::checked(src, check)
+            }
+            None => Err(src),
+        };
+        let src = match src {
             Ok(src) => src,
+            // Not a mapped file lent whole: opened again as `open_with`
+            // opens it, verified as that open verifies, nothing left to
+            // the reads.
             Err(src) => return Ok((Blob::open_with(src, opts)?, None)),
         };
-        // The checked mapping lends only what its pieces hold, so the open
-        // reads no row of its own (`Bytes::authenticated`); a piece its
-        // parse read and found damaged is named as the open would name it.
-        match Blob::open_with(src, opts) {
-            Ok(blob) => Ok((blob, Some(checks))),
-            Err(e) => Err(match checks.failed() {
-                Some(p) => corrupt(&format!("key index checksum mismatch in piece {p}")),
-                None => e,
-            }),
-        }
+        Ok((
+            Blob {
+                src,
+                index,
+                blk,
+                blocks,
+                generation,
+                timestamp,
+                block_sums,
+                opts: BlobOptions {
+                    verify_index: opts.verify_index,
+                    ..held
+                },
+                verified,
+                open_ahead,
+                id,
+                decodes,
+            },
+            Some(checks),
+        ))
     }
 }

@@ -1974,7 +1974,7 @@ fn a_store_checked_at_first_read_opens_its_indexes_at_their_first_use() {
     };
     let d = dir("ord-first-use");
     // Written under the check at first read: its pieces' indexes carry
-    // their facts (`SegmentOptions::index_facts`).
+    // their facts (`KeyCheck::AtFirstRead`).
     let mut db = Db::create(&d, opts(supdb::KeyCheck::AtFirstRead)).unwrap();
     for k in 0u32..2_000 {
         db.append(

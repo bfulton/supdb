@@ -13445,13 +13445,6 @@ pub struct SegmentOptions {
     /// Off.
     #[doc(hidden)]
     pub buffers_mapped: bool,
-    /// Whether a level-0 piece's ordered index carries the Bloom and the
-    /// tombstone flags its writer composed (`piece_facts`), for an open
-    /// that takes them from there rather than walking the piece: a store's
-    /// that checks its sections as they are read (`KeyCheck::AtFirstRead`),
-    /// as a `Db` sets it for its jobs. Off, the index is as it was.
-    #[doc(hidden)]
-    pub index_facts: bool,
 }
 
 impl SegmentOptions {
@@ -13581,7 +13574,6 @@ impl Default for SegmentOptions {
             fail_helper_syncs: None,
             helper_fault: None,
             buffers_mapped: false,
-            index_facts: false,
         }
     }
 }
@@ -13598,15 +13590,7 @@ impl Default for SegmentOptions {
 /// tombstone, and whether the keys are deferred -- kept by the table that
 /// streams them and handed to the finish, the ordered index composed from
 /// there too.
-struct PieceWriter(
-    Box<SegmentWriter>,
-    crate::ordindex::Builder,
-    Tombs,
-    bool,
-    /// Whether the piece's ordered index carries its facts
-    /// (`SegmentOptions::index_facts`).
-    bool,
-);
+struct PieceWriter(Box<SegmentWriter>, crate::ordindex::Builder, Tombs, bool);
 
 /// What a piece's records say of its deletes, which its landing knows from
 /// its writer and its open otherwise walks the records for
@@ -13618,6 +13602,20 @@ struct Tombs {
     /// Whether any record holds no value: a delete of a key nothing was
     /// written to after it. No partition holds such a record (`Seg::bare`).
     bare: bool,
+}
+
+/// A finished piece's ordered index with its facts carried in it, where
+/// the store checks its sections as they are read (`KeyCheck::AtFirstRead`) and the
+/// landing has them (`PieceWriter::landing_facts`): so that an open of the
+/// piece takes them from there rather than walking it (`Seg::open_full`).
+/// Out of line of a seal of a store that writes none.
+#[cold]
+#[inline(never)]
+fn ord_with_facts(ord: Vec<u8>, facts: Option<&(BlockedBloom, Tombs)>) -> Vec<u8> {
+    match facts {
+        Some((b, t)) => crate::ordindex::with_facts(ord, &piece_facts(b, *t)),
+        None => ord,
+    }
 }
 
 /// A level-0 piece's facts as its ordered index carries them
@@ -13692,7 +13690,6 @@ impl PieceWriter {
             crate::ordindex::Builder::new_in(opts.maps()),
             Tombs::default(),
             false,
-            opts.index_facts,
         ))
     }
 
@@ -13710,7 +13707,6 @@ impl PieceWriter {
             crate::ordindex::Builder::new(),
             Tombs::default(),
             true,
-            opts.index_facts,
         ))
     }
 
@@ -13916,26 +13912,8 @@ impl PieceWriter {
     /// `finish` with the segment's fsync left to the caller: the segment's
     /// file, complete and unsynced, and the ordered index's bytes.
     fn finish_unsynced(self) -> Result<(vault::File, Vec<u8>)> {
-        self.finish_unsynced_with(None)
-    }
-
-    /// `finish_unsynced` with the landing's facts carried in the ordered
-    /// index (`piece_facts`), where the caller took them from the writer
-    /// (`landing_facts`), so that an open of the piece takes them from
-    /// there rather than walking it.
-    fn finish_unsynced_with(
-        self,
-        facts: Option<&(BlockedBloom, Tombs)>,
-    ) -> Result<(vault::File, Vec<u8>)> {
         let file = (*self.0).finish_unsynced(1)?;
-        let ord = self.1.finish();
-        Ok((
-            file,
-            match facts.filter(|_| self.4) {
-                Some((b, t)) => crate::ordindex::with_facts(ord, &piece_facts(b, *t)),
-                None => ord,
-            },
-        ))
+        Ok((file, self.1.finish()))
     }
 
     /// `finish_unsynced` for deferred keys (`set_deferred_keys`): the
@@ -13959,14 +13937,7 @@ impl PieceWriter {
             crate::ordindex::Composer::new(n, src.key_at(0), src.key_at(n - 1))
         };
         let (file, made) = (*self.0).finish_unsynced_from(1, src, &mut |k| ord.push(k), bloom)?;
-        // The facts carried in the index too, so that an open of the piece
-        // takes them from there rather than walking it (`Seg::open_full`).
-        let ord = ord.finish();
-        let ord = match made.as_ref().filter(|_| self.4) {
-            Some(b) => crate::ordindex::with_facts(ord, &piece_facts(b, tombs)),
-            None => ord,
-        };
-        Ok((file, ord, made.map(|b| (b, tombs))))
+        Ok((file, ord.finish(), made.map(|b| (b, tombs))))
     }
 
     /// `SegmentWriter::finished_len_bound`, the fence's keys from `src`
@@ -14232,7 +14203,20 @@ impl Seg {
         verify: bool,
         key_check: KeyCheck,
     ) -> Result<Seg> {
-        Seg::open_full(dir, name, random, advise_ord, verify, key_check, None)
+        match key_check {
+            KeyCheck::AtFirstRead => {
+                Seg::open_full::<true>(dir, name, random, advise_ord, verify, true, None)
+            }
+            k => Seg::open_full::<false>(
+                dir,
+                name,
+                random,
+                advise_ord,
+                verify,
+                k == KeyCheck::AtOpen,
+                None,
+            ),
+        }
     }
 
     /// `open` for a segment this process has just written and synced:
@@ -14247,15 +14231,7 @@ impl Seg {
         verify: bool,
         facts: Option<(BlockedBloom, Tombs)>,
     ) -> Result<Seg> {
-        Seg::open_full(
-            dir,
-            name,
-            random,
-            advise_ord,
-            verify,
-            KeyCheck::Never,
-            facts,
-        )
+        Seg::open_full::<false>(dir, name, random, advise_ord, verify, false, facts)
     }
 
     /// What an open of segment `name` that failed with `e` answers. Under
@@ -14279,13 +14255,19 @@ impl Seg {
         )
     }
 
-    fn open_full(
+    /// `open` and `open_landed`, one copy for a segment whose key section
+    /// is checked at a read's first touch (`FIRST_READ`,
+    /// `KeyCheck::AtFirstRead`) and one for a segment checked at its open
+    /// where `verify_index` says so, and not at all where it does not: the
+    /// second is the open of a store that checks at its open, and nothing
+    /// of the first is in it.
+    fn open_full<const FIRST_READ: bool>(
         dir: &Path,
         name: &str,
         random: bool,
         advise_ord: bool,
         verify: bool,
-        key_check: KeyCheck,
+        verify_index: bool,
         facts: Option<(BlockedBloom, Tombs)>,
     ) -> Result<Seg> {
         let src = vault::map(dir.join(name)).map_err(|e| {
@@ -14298,17 +14280,30 @@ impl Seg {
             ))
         })?;
         let file_len = crate::bytes::Bytes::len(&src);
-        let bopts = crate::blob::BlobOptions {
-            verify_checksums: verify,
-            verify_index: key_check != KeyCheck::Never,
-            ..Default::default()
-        };
-        let (blob, key_checks) = if key_check == KeyCheck::AtFirstRead {
-            Blob::open_checked_as_read(src, bopts)
+        let mut key_checks = None;
+        let blob = if FIRST_READ {
+            let (blob, checks) = Blob::open_checked_as_read(
+                src,
+                crate::blob::BlobOptions {
+                    verify_checksums: verify,
+                    verify_index,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| Seg::refused(dir, name, e))?;
+            key_checks = checks;
+            blob
         } else {
-            Blob::open_with(src, bopts).map(|b| (b, None))
-        }
-        .map_err(|e| Seg::refused(dir, name, e))?;
+            Blob::open_with(
+                src,
+                crate::blob::BlobOptions {
+                    verify_checksums: verify,
+                    verify_index,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| Seg::refused(dir, name, e))?
+        };
         if random {
             blob.advise_random();
         } else {
@@ -14331,31 +14326,18 @@ impl Seg {
         let oname = Db::ord_name_for(name).ok_or_else(|| err("segment name is malformed"))?;
         // The common prefix, once, off the first key, so a seek's prefix
         // check reads no record.
-        let key0_len = blob.key_at(0).map_or(0, |k| k.len() as u32);
+        let mut key0_len = 0u32;
         // Checked as it is read, the index's checksum and its top level are
         // left to its first use (`OrdIndex::open_deferred`): its open reads
         // it whole for both, and a store's indexes are a byte in nine of its
         // segments. A store under a cipher reads its index by the piece and
         // takes no checksum of it, so its open reads none of it already.
-        let lazy_ord = key_checks.is_some();
-        let (mut ord, ord_rebuilt) = if lazy_ord {
-            match crate::ordindex::OrdIndex::open_deferred(
-                &dir.join(&oname),
-                &dir.join(name),
-                blob.keys(),
-            ) {
-                Ok(ord) => (ord, false),
-                Err(_) => {
-                    Seg::open_ord(dir, name, &oname, &blob, key_check == KeyCheck::AtFirstRead)
-                        .map_err(|e| Seg::refused(dir, name, e))?
-                }
-            }
-        } else {
-            Seg::open_ord(dir, name, &oname, &blob, key_check == KeyCheck::AtFirstRead)
-                .map_err(|e| Seg::refused(dir, name, e))?
-        };
+        let (mut ord, ord_rebuilt) =
+            Seg::open_ord::<FIRST_READ>(dir, name, &oname, &blob, key_checks.is_some())
+                .map_err(|e| Seg::refused(dir, name, e))?;
         if let Some(first) = blob.key_at(0) {
             ord.learn_prefix(first);
+            key0_len = first.len() as u32;
         }
         // Taken from the POLICY, not from the phase the store is in. The
         // segment's advice follows the workload and `Db::advise` flips it;
@@ -14390,7 +14372,8 @@ impl Seg {
             };
             let (bloom, tombs) = match facts {
                 Some(f) => f,
-                None => Seg::facts_or_walk(&blob, &ord, &mut facts_walked)?,
+                None if FIRST_READ => Seg::facts_or_walk(&blob, &ord, &mut facts_walked)?,
+                None => Seg::bloom_and_tombs(&blob)?,
             };
             let Tombs { any: tombs, bare } = tombs;
             return Ok(Seg {
@@ -14487,7 +14470,8 @@ impl Seg {
         // is bounded where the level below it is not.
         let (bloom, tombs) = match facts {
             Some(f) => f,
-            None => Seg::facts_or_walk(&blob, &ord, &mut facts_walked)?,
+            None if FIRST_READ => Seg::facts_or_walk(&blob, &ord, &mut facts_walked)?,
+            None => Seg::bloom_and_tombs(&blob)?,
         };
         let Tombs { any: tombs, bare } = tombs;
         Ok(Seg {
@@ -14556,13 +14540,27 @@ impl Seg {
     /// segment's keys exactly as its writer composed it, written synced
     /// under its name, and mapped. The walk is one pass over the key
     /// section, on an open after a crash and nowhere else.
-    fn open_ord(
+    fn open_ord<const FIRST_READ: bool>(
         dir: &Path,
         name: &str,
         oname: &str,
         blob: &Blob<MmapBytes>,
-        facts: bool,
+        defer: bool,
     ) -> Result<(crate::ordindex::OrdIndex, bool)> {
+        // Checked as it is read, the index's checksum and its top level are
+        // left to its first use (`OrdIndex::open_deferred`): its open reads
+        // it whole for both, and a store's indexes are a byte in nine of its
+        // segments. A store under a cipher reads its index by the piece and
+        // takes no checksum of it, so its open reads none of it already.
+        if FIRST_READ && defer {
+            if let Ok(ord) = crate::ordindex::OrdIndex::open_deferred(
+                &dir.join(oname),
+                &dir.join(name),
+                blob.keys(),
+            ) {
+                return Ok((ord, false));
+            }
+        }
         let path = dir.join(oname);
         let first = match crate::ordindex::OrdIndex::open(&path, blob.keys()) {
             Ok(ord) => return Ok((ord, false)),
@@ -14575,14 +14573,15 @@ impl Seg {
         );
         Seg::for_each_key(blob, |k| b.push(k))?;
         // A level-0 piece's index carries its facts where the store's writers
-        // write them (`SegmentOptions::index_facts`), so that the open after
+        // write them (`KeyCheck::AtFirstRead`), so that the open after
         // this one walks nothing.
-        let mut ord_bytes = b.finish();
-        if facts && !name.starts_with("par-") {
+        if FIRST_READ && !name.starts_with("par-") {
             let (bloom, tombs) = Seg::bloom_and_tombs(blob)?;
-            ord_bytes = crate::ordindex::with_facts(ord_bytes, &piece_facts(&bloom, tombs));
+            let ord = crate::ordindex::with_facts(b.finish(), &piece_facts(&bloom, tombs));
+            write_ord(dir, name, &ord, true)?;
+        } else {
+            write_ord(dir, name, &b.finish(), true)?;
         }
-        write_ord(dir, name, &ord_bytes, true)?;
         let ord = crate::ordindex::OrdIndex::open(&path, blob.keys()).map_err(|e| {
             err(&format!(
                 "ordered index rebuilt after `{first}` and refused again: {e}"
@@ -43801,9 +43800,6 @@ impl Db {
         let mut s = opts.segment.clone();
         // A store's jobs map their large arrays whatever its memory.
         s.buffers_mapped = true;
-        // And carry a piece's facts in its index where the store's open is to
-        // take them from there (`Seg::facts_or_walk`).
-        s.index_facts = opts.key_check == KeyCheck::AtFirstRead;
         s
     }
 
@@ -48443,6 +48439,7 @@ impl Db {
         // The finish: the trailer composed and written, the Bloom and the
         // ordered index with it, from the table where the writer kept no
         // key copies and from its own copies otherwise, on the seal thread.
+        let index_facts = self.opts.key_check == KeyCheck::AtFirstRead;
         let finish = {
             let shared = shared.clone();
             move |w: PieceWriter, keys: &MemTable| {
@@ -48456,9 +48453,14 @@ impl Db {
                 } else {
                     let fact = if ahead { None } else { w.landing_facts() };
                     let (seg, ord) = w
-                        .finish_unsynced_with(fact.as_ref())
+                        .finish_unsynced()
                         .map_err(|e| err(&format!("direct finish: {e}")))?;
                     (seg, ord, fact)
+                };
+                let ord = if index_facts {
+                    ord_with_facts(ord, fact.as_ref())
+                } else {
+                    ord
                 };
                 shared.drain_steps.stamp(3);
                 debug_assert!(
@@ -49155,6 +49157,7 @@ impl Db {
         let sync_every = self.opts.seal_sync_every;
         let inline_max = self.opts.inline_bytes;
         let ord_durable = self.opts.ord_durable;
+        let index_facts = self.opts.key_check == KeyCheck::AtFirstRead;
         let end_seq = self.wal.seq;
         let limit = self.partition_limit();
         let mem = table.clone();
@@ -49390,7 +49393,7 @@ impl Db {
                 let tmp = dir.join(format!("seal-{id:08}.tmp"));
                 let _ = vault::remove_file(tmp.as_path());
                 let whole = ranges.len() == 1 && lo.is_empty() && hi.is_none();
-                let ord;
+                let mut ord;
                 let seg;
                 let tombs;
                 let fact;
@@ -49526,9 +49529,12 @@ impl Db {
                         None => {
                             fact = if ahead { None } else { w.landing_facts() };
                             (seg, ord) = w
-                                .finish_unsynced_with(fact.as_ref())
+                                .finish_unsynced()
                                 .map_err(|e| err(&format!("seal finish: {e}")))?;
                         }
+                    }
+                    if index_facts {
+                        ord = ord_with_facts(ord, fact.as_ref());
                     }
                     debug_assert!(
                         bound.is_none_or(|b| seg.len().is_ok_and(|n| n <= b)),

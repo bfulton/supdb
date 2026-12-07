@@ -478,6 +478,18 @@ fn facts_span(
     }
 }
 
+/// That a file whose heads do not reach its checksum has facts filling
+/// the rest (`facts_span`), and the heads at their place: an error where
+/// it has not. Out of line of the open of a file that carries none.
+#[cold]
+#[inline(never)]
+fn facts_fill(heads_at: usize, want: usize, body: usize, at: u64, len: u64) -> Result<()> {
+    match facts_span(at, len, heads_at as u64, want, body)? {
+        Some(_) if heads_at == HEADER => Ok(()),
+        _ => Err(bad("heads do not fill the file")),
+    }
+}
+
 /// The bytes every key shares, from the first and the last: the keys are
 /// sorted, so no key between them can differ earlier than those two do.
 fn common_prefix(first: &[u8], last: &[u8]) -> usize {
@@ -558,9 +570,6 @@ pub struct OrdIndex {
     /// seeks of them, and a seek that finds one gone waits on the device;
     /// a copy in the process's own memory is not the cache's to take.
     heads: std::sync::atomic::AtomicPtr<u8>,
-    /// Where the facts lie in the file, and their length
-    /// (`Composer::finish_with`).
-    facts: Option<(usize, usize)>,
     /// A mapped file opened with its checksum left to the first read of its
     /// heads (`open_deferred`); none for one checked at its open and for a
     /// mapping read by the piece, which takes no checksum.
@@ -661,12 +670,11 @@ impl OrdIndex {
         let want = n
             .checked_mul(HEAD)
             .ok_or_else(|| bad("key count overflows"))?;
-        // The facts, where the file carries them, lie between the heads and
-        // the checksum, and the heads fill what is before them.
-        let facts = facts_span(rd(FACTS_AT), rd(FACTS_LEN_AT), heads_at as u64, want, body)?;
-        let heads_end = facts.map_or(body, |(at, _)| at);
-        if heads_at != HEADER || heads_at.checked_add(want) != Some(heads_end) {
-            return Err(bad("heads do not fill the file"));
+        // A file that carries facts has them between its heads and its
+        // checksum, the heads filling what is before them (`facts_span`),
+        // asked only of a file whose heads do not reach its checksum.
+        if heads_at != HEADER || heads_at.checked_add(want) != Some(body) {
+            facts_fill(heads_at, want, body, rd(FACTS_AT), rd(FACTS_LEN_AT))?;
         }
         let top = if paged {
             Vec::new()
@@ -698,7 +706,6 @@ impl OrdIndex {
             advised: std::sync::atomic::AtomicBool::new(false),
             top_eager: top,
             top_late: std::sync::OnceLock::new(),
-            facts,
             deferred: (defer && !map_piecewise).then(|| {
                 Box::new(Deferred {
                     seg: std::path::PathBuf::new(),
@@ -713,7 +720,12 @@ impl OrdIndex {
     /// none. Checked by the file's checksum where its open took it, and by
     /// their own where the caller takes it.
     pub(crate) fn facts(&self) -> Option<&[u8]> {
-        let (at, len) = self.facts?;
+        let head = self.map.slice_at(0, HEADER)?;
+        let rd = |at: usize| u64::from_le_bytes(head[at..at + 8].try_into().expect("eight bytes"));
+        let body = (self.map.len() as usize).checked_sub(4)?;
+        let want = self.n.checked_mul(HEAD)?;
+        let (at, len) =
+            facts_span(rd(FACTS_AT), rd(FACTS_LEN_AT), HEADER as u64, want, body).ok()??;
         self.map.slice_at(at as u64, len)
     }
 
