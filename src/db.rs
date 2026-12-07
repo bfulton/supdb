@@ -60471,6 +60471,7 @@ impl Maint {
     /// rest woke its thread a hundred times a second for the life of the
     /// store, and a look at every turn of a busy store's loop cost the
     /// loads twelve thousand instructions by `cost`.
+    #[inline]
     fn second_look(&mut self) {
         let now = std::time::Instant::now();
         if self
@@ -60479,6 +60480,14 @@ impl Maint {
         {
             return;
         }
+        self.second_look_due(now);
+    }
+
+    /// `second_look` past its clock, out of line: once a second, so the
+    /// loop it is a turn of keeps the shape it had.
+    #[cold]
+    #[inline(never)]
+    fn second_look_due(&mut self, now: std::time::Instant) {
         self.short_last = Some(now);
         if self.opts.forms_fit_when_short {
             self.short_look();
