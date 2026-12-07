@@ -512,14 +512,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   of ids, a quick row of 1 KB values (`--value-size 1024`) and a release's
   row (`--release`) are banked at the final tree, and every figure of
   numbered keys has its figure of ids beside it.
-- [ ] **An interval that is one, and a gate that sees a tenth.** A cell's
-  interval is a bootstrap of the median of three, five or seven samples,
-  which is the samples' range (`bench/src/lib.rs` says so), and `bench
-  gate` fails a quantity only where it is worse than every row of its
-  window with no overlap. Done when a cell's interval is of enough
-  alternated samples to exclude a tenth, by the rule `CLAUDE.md` holds a
-  pairing to, and the gate is held to failing a row made a tenth slower by
-  hand and to passing its own history.
 - [ ] **Latency past one quantity.** Each load records the p99 of its
   commits, and `beside` the p50, p99 and p99.9 of a read and the p99 and
   p99.9 of a commit while the arm's own handle rewrites the store, every
