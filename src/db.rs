@@ -43257,6 +43257,16 @@ impl Db {
         self.keep(answer)
     }
 
+    /// `keep_wedged` for a call that met the stopped queue as `e`, which the
+    /// kept failure answers in its place: one out-of-line call where the
+    /// call it replaced was one (`writes_go`, `leave_direct`).
+    #[cold]
+    #[inline(never)]
+    fn keep_wedged_over(&mut self, e: std::io::Error) -> std::io::Error {
+        drop(e);
+        self.keep_wedged()
+    }
+
     /// `answer` kept (`Db::lost`) where nothing is, and the kept answer
     /// given: to this call, and through `pending_err` to the next.
     fn keep(&mut self, answer: std::io::Error) -> std::io::Error {
@@ -46493,8 +46503,7 @@ impl Db {
                 self.rehold();
                 let room = self.state().frozen.len() < FROZEN_CAP;
                 if !room && self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
-                    drop(e);
-                    let _ = self.keep_wedged();
+                    let _ = self.keep_wedged_over(e);
                     return false;
                 }
                 self.pending_err.get_or_insert(e);
@@ -46859,14 +46868,6 @@ impl Db {
         if self.mem_handed.is_none() {
             return true;
         }
-        self.writes_go_handed()
-    }
-
-    /// `writes_go` once a `sync` has handed the live table: out of line,
-    /// so the question every write asks stays a load and a branch.
-    #[cold]
-    #[inline(never)]
-    fn writes_go_handed(&mut self) -> bool {
         loop {
             // A handed table not yet replaced has its seal in flight, or
             // the seal has stopped the queue before it was counted out
@@ -46876,8 +46877,7 @@ impl Db {
                 Ok(()) => return true,
                 Err(e) => {
                     if self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
-                        drop(e);
-                        let _ = self.keep_wedged();
+                        let _ = self.keep_wedged_over(e);
                         return false;
                     }
                     self.pending_err.get_or_insert(e);
@@ -47475,8 +47475,7 @@ impl Db {
                 self.rehold();
                 let room = self.state().frozen.len() < FROZEN_CAP;
                 if !room && self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
-                    drop(e);
-                    return Err(self.keep_wedged());
+                    return Err(self.keep_wedged_over(e));
                 }
                 self.owe(e);
                 if room {
