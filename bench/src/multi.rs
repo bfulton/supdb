@@ -169,16 +169,17 @@ fn key_of(km: &KeyMap, k: u64, r: Option<u32>, buf: &mut [u8; 20]) -> usize {
 /// Run `shape` over a fresh store `e` of `size` values: the appends in
 /// rounds, then `reads` point reads of a key's every value, each read's
 /// bytes held to what the key was given.
+/// The plan gives the batch, the keys' shape where the shape names none,
+/// and the values' compressibility.
 pub fn run(
     e: &mut dyn Engine,
     arm: &str,
     size: u64,
     reads: u64,
-    batch: usize,
+    plan: &crate::run::Plan,
     shape: &Shape,
-    plan_keys: KeyShape,
-    compress: f64,
 ) -> Result<Multi, String> {
+    let (batch, plan_keys, compress) = (plan.batch, plan.keys, plan.compress);
     let native = e.appends();
     let can_scan = e.features().ordered_scan;
     let keys = shape.keys_for(size);
@@ -255,6 +256,13 @@ pub fn run(
 mod tests {
     use super::*;
 
+    /// A plan of the suite's keys and values, in batches of a hundred.
+    fn plan() -> crate::run::Plan {
+        let mut p = crate::run::Plan::new(crate::Scale::Quick, vec![], 4_000, 4);
+        p.batch = 100;
+        p
+    }
+
     /// Both shapes over an engine that appends (supdb) and two of one
     /// value a key, one with an ordered scan (LMDB, RocksDB): every read
     /// hands back every byte its key was given, which `run` holds, and
@@ -274,17 +282,8 @@ mod tests {
                 std::fs::create_dir_all(&dir).unwrap();
                 let mut e = crate::engines::open(arm, &dir, 1).unwrap();
                 assert_eq!(e.appends(), arm == "supdb", "{arm}");
-                let got = run(
-                    e.as_mut(),
-                    arm,
-                    4_000,
-                    300,
-                    100,
-                    &shape,
-                    KeyShape::Numbered,
-                    0.5,
-                )
-                .unwrap_or_else(|e| panic!("{arm}: {e}"));
+                let got = run(e.as_mut(), arm, 4_000, 300, &plan(), &shape)
+                    .unwrap_or_else(|e| panic!("{arm}: {e}"));
                 assert!(got.appends_s > 0.0 && got.reads_s > 0.0 && got.read_p99_us > 0.0);
                 drop(e);
             }
@@ -335,17 +334,7 @@ mod tests {
             }
         }
         let mut e = OneValue(crate::engines::open("lmdb", &root, 1).unwrap());
-        let why = run(
-            &mut e,
-            "one-value",
-            800,
-            50,
-            100,
-            &multi(100),
-            KeyShape::Numbered,
-            0.5,
-        )
-        .unwrap_err();
+        let why = run(&mut e, "one-value", 800, 50, &plan(), &multi(100)).unwrap_err();
         assert!(
             why.contains("handed back 5000 bytes where the keys were given 40000"),
             "{why}"

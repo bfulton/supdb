@@ -3996,16 +3996,7 @@ fn one_pass(
         let mut e = engines::open(arm, dir, map_gb)?;
         let c0 = counting.begin();
         let reads = plan.divided(shape.keys_for(size));
-        let got = multi::run(
-            e.as_mut(),
-            arm,
-            size,
-            reads,
-            plan.batch,
-            &shape,
-            plan.keys,
-            plan.compress,
-        )?;
+        let got = multi::run(e.as_mut(), arm, size, reads, plan, &shape)?;
         counting.end(c0, workload, "", None, reads);
         *slot = Some(got);
         drop(e);
