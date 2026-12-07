@@ -268,6 +268,18 @@ fn holds_a_prefix(
     at_least: usize,
     at_most: usize,
 ) -> Result<usize, String> {
+    holds_a_prefix_but(d, opts, at_least, at_most, &[])
+}
+
+/// `holds_a_prefix`, with the commits `refused` answered as writes the
+/// store did not take (`Db::commit`): none of their values in any prefix.
+fn holds_a_prefix_but(
+    d: &Path,
+    opts: &Options,
+    at_least: usize,
+    at_most: usize,
+    refused: &[usize],
+) -> Result<usize, String> {
     let db = match Db::open(d, opts.clone()) {
         Ok(db) => db,
         // A cut inside the creation, which never returned: no store, said
@@ -289,7 +301,7 @@ fn holds_a_prefix(
     let got: Vec<Vec<Vec<u8>>> = (0..37).map(|k| read_vec(&db, &key(k))).collect();
     for k in at_least..=at_most {
         let mut want: Vec<Vec<Vec<u8>>> = vec![Vec::new(); 37];
-        for i in 0..k * 3 {
+        for i in (0..k * 3).filter(|i| !refused.contains(&(i / 3))) {
             want[i % 37].push(val(i));
         }
         if want == got {
@@ -793,8 +805,11 @@ enum Kept {
 
 /// A history under `opts` whose calls `fault` fails as a device would:
 /// the commits a returned call promised, the commits that may stand (each
-/// that returned, and the first that failed), and each answer after the
-/// first failure that the failure's `Kept` says is an error and was not.
+/// that returned, and the first that failed), each answer after the first
+/// failure that the failure's `Kept` says is an error and was not, and the
+/// commits refused where the failure is kept for flushes alone: a commit
+/// that meets the segment work's error is refused, its writes not taken
+/// (`Db::commit`), and the commits after it go on.
 fn faulted_history(
     d: &Path,
     opts: &Options,
@@ -802,7 +817,7 @@ fn faulted_history(
     n: usize,
     kept: Kept,
     fault: cutfs::Fault,
-) -> (usize, usize, Vec<String>) {
+) -> (usize, usize, Vec<String>, Vec<usize>) {
     let mut db = Db::create(d, opts.clone()).unwrap();
     s.fault(fault);
     let always = matches!(opts.sync, SyncPolicy::Always);
@@ -810,6 +825,7 @@ fn faulted_history(
     let mut wrong: Vec<String> = Vec::new();
     let mut failed = false;
     let mut stopped = false;
+    let mut refused = Vec::new();
     for c in 0..n {
         for j in 0..3 {
             let i = c * 3 + j;
@@ -826,6 +842,10 @@ fn faulted_history(
                 }
             }
             Ok(()) => {}
+            Err(_) if kept == Kept::Flushes && !stopped => {
+                refused.push(c);
+                failed = true;
+            }
             Err(_) => {
                 if !stopped {
                     done = c + 1;
@@ -866,7 +886,7 @@ fn faulted_history(
     }
     s.cut_now();
     drop(db);
-    (acked, done, wrong)
+    (acked, done, wrong, refused)
 }
 
 /// Each call the rule names failed in turn, the k-th for each k up to the
@@ -932,7 +952,7 @@ fn every_failed_beside(
             made.store(false, std::sync::atomic::Ordering::Release);
             let made = made.clone();
             let mut left = k;
-            let (acked, done, wrong) = faulted_history(
+            let (acked, done, wrong, refused) = faulted_history(
                 &d,
                 &opts,
                 &s,
@@ -957,7 +977,7 @@ fn every_failed_beside(
                 fails.push(format!("{name}, failure {k}: {wrong:?}"));
             }
             s.restore(mode);
-            if let Err(e) = holds_a_prefix(&d, &opts, acked, done) {
+            if let Err(e) = holds_a_prefix_but(&d, &opts, acked, done, &refused) {
                 fails.push(format!(
                     "{name}, failure {k}, {mode:?}: {e}; {acked} commits promised\n  {}",
                     trail.join("\n  ")
