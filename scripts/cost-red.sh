@@ -371,12 +371,12 @@ same_as_head B
 copy "$R/h"
 edit "$R/h/src/db.rs" \
     '        let _entered = self.enter();
-        let r = self.read_all_in::<F, false>(key, f);' \
+        self.read_all_in::<F, false>(key, f)' \
     '        if std::hint::black_box(&self.shared.pager).is_some() {
             std::hint::black_box(());
         }
         let _entered = self.enter();
-        let r = self.read_all_in::<F, false>(key, f);'
+        self.read_all_in::<F, false>(key, f)'
 st=$(job "$R/h" B)
 if anchored; then echo "cost-red: B's edits apply"; rm -rf "$R/h"; return 0; fi
 shown B
