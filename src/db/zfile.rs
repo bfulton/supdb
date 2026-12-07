@@ -12797,9 +12797,15 @@ mod tests {
 
         // A place that names another key's record, forged: the compare
         // there refuses it and the search answers.
-        let (k0, k1) = (&keys[10], &keys[11]);
-        let h0 = crate::db::BlockedBloom::hash(&zfile.key_hash, k0);
-        let h1 = crate::db::BlockedBloom::hash(&zfile.key_hash, k1);
+        // The key table is direct-mapped and the segment's seed is drawn,
+        // so a later key may have taken a key's slot: the pair is a key
+        // whose place stands and the key before it.
+        let word = |k: &[u8]| crate::db::BlockedBloom::hash(&zfile.key_hash, k);
+        let i1 = (11..keys.len())
+            .find(|&i| memo.key_at(zfile.id, word(&keys[i])).is_some())
+            .expect("a key whose place stands after every read");
+        let (k0, k1) = (&keys[i1 - 1], &keys[i1]);
+        let (h0, h1) = (word(k0), word(k1));
         let at1 = memo.key_at(zfile.id, h1).expect("a key just read");
         memo.key_put(zfile.id, h0, at1.0, at1.1, at1.2);
         memo.take_point();
@@ -12823,13 +12829,19 @@ mod tests {
         // A memo of one slot: a key's place outlives the group it names,
         // and a place whose group the memo let go is the search.
         let small = ZMemo::with(1, 1 << 20).point(false, true);
-        let (ka, kb) = (&keys[0], &keys[keys.len() - 1]);
+        // The first key and the last whose slot is not the first's, so
+        // that the second read displaces the first's group and not its
+        // place, under any draw of the seed.
+        let ka = &keys[0];
+        let kb = keys
+            .iter()
+            .rev()
+            .find(|k| Memo::key_slot(word(k)).0 != Memo::key_slot(word(ka)).0)
+            .expect("a key of another slot");
         assert!(z_values(&small, &zfile, &fx.blob, ka).is_some());
         assert!(z_values(&small, &zfile, &fx.blob, kb).is_some());
         assert!(
-            small
-                .key_at(zfile.id, crate::db::BlockedBloom::hash(&zfile.key_hash, ka))
-                .is_some(),
+            small.key_at(zfile.id, word(ka)).is_some(),
             "the first key's place stands"
         );
         small.take_point();
