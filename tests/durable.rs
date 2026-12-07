@@ -19138,6 +19138,10 @@ fn capped(cap: usize, bg: bool) -> Options {
         ..base()
     };
     o.segment.max_recs = cap;
+    // The merge's cut by the limit off, so that a merge meets the
+    // writer's refusal behind it; the cut has a test of its own
+    // (`the_smallest_records_are_cut_below_the_limit_and_never_refused`).
+    o.merge_past_recs = true;
     o
 }
 
@@ -19197,11 +19201,18 @@ fn a_merge_past_the_limit_under_a_cipher_is_refused_once() {
 fn merge_refused(opts: Options, name: &str) {
     let d = dir(name);
     let mut db = Db::create(&d, opts.clone()).unwrap();
-    let first = rounds(&mut db, 0, 4);
-    let refused: Vec<usize> = (0..first.len()).filter(|&i| first[i].is_err()).collect();
-    assert_eq!(refused.len(), 1, "one refusal in the rounds: {first:?}");
+    // Rounds until the first refusal.
+    let mut first: Vec<Result<(), String>> = Vec::new();
+    let mut done = 0u32;
+    while !first.iter().any(|r| r.is_err()) {
+        assert!(done < 12, "no refusal in {done} rounds: {first:?}");
+        first.extend(rounds(&mut db, done, 1));
+        done += 1;
+    }
     assert!(
-        first[refused[0]]
+        first
+            .last()
+            .unwrap()
             .as_ref()
             .unwrap_err()
             .contains("key section exceeds"),
@@ -19232,10 +19243,10 @@ fn merge_refused(opts: Options, name: &str) {
             vf(&mut |v| got.push(v.to_vec())),
         )
         .unwrap();
-        assert_eq!(got.len(), 4, "key {i}");
+        assert_eq!(got.len(), done as usize, "key {i}");
     }
     // A new piece changes the inputs: planned, and refused again.
-    let more = rounds(&mut db, 4, 1);
+    let more = rounds(&mut db, done, 1);
     assert!(
         more[0]
             .as_ref()
@@ -19257,7 +19268,83 @@ fn merge_refused(opts: Options, name: &str) {
     let mut got = Vec::new();
     db.read_all(b"k00007", vf(&mut |v| got.push(v.to_vec())))
         .unwrap();
-    assert_eq!(got.len(), 5);
+    assert_eq!(got.len(), done as usize + 1);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The smallest records -- the empty key, empty values, keys of a byte --
+/// under a key section's limit a test lowered: a load, flushes, merges and
+/// the splits of partitions grown past it, in the clear, with the segment
+/// work on a thread, in one file and under a cipher, with no refusal:
+/// every segment is cut below the limit by its records as well as its
+/// bytes (the seal's threshold, the merge's count of keys). Its mutant,
+/// the merge's cut by the limit taken out, meets the writer's refusal.
+#[test]
+fn the_smallest_records_are_cut_below_the_limit_and_never_refused() {
+    let mut forms = vec![
+        ("clear", capped(256 << 10, false)),
+        ("bg", capped(256 << 10, true)),
+    ];
+    let mut one = capped(256 << 10, false);
+    one.one_file = true;
+    forms.push(("one", one));
+    #[cfg(target_os = "linux")]
+    {
+        let mut c = capped(256 << 10, false);
+        c.encryption =
+            supdb::Encryption::Cipher(supdb::StoreCipher::new(Gcm::new(&[0x5a; 32]), Gcm::new));
+        forms.push(("cipher", c));
+    }
+    for (name, mut opts) in forms {
+        opts.seal_bytes = 1 << 20;
+        opts.merge_past_recs = false;
+        let d = dir(&format!("dur-small-recs-{name}"));
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        let mut keys: Vec<Vec<u8>> = vec![Vec::new()];
+        keys.extend((0u8..=255).map(|b| vec![b]));
+        keys.extend((0u16..10_000).map(|i| i.to_be_bytes().to_vec()));
+        let mut n = 0u64;
+        for round in 0..40 {
+            for (i, k) in keys.iter().enumerate() {
+                db.append(k, b"");
+                n += 1;
+                if i % 100 == 99 {
+                    db.commit()
+                        .unwrap_or_else(|e| panic!("{name}: commit {round}: {e}"));
+                }
+            }
+            db.commit()
+                .unwrap_or_else(|e| panic!("{name}: commit {round}: {e}"));
+            if round % 8 == 7 {
+                db.flush()
+                    .unwrap_or_else(|e| panic!("{name}: flush {round}: {e}"));
+                db.settle()
+                    .unwrap_or_else(|e| panic!("{name}: settle {round}: {e}"));
+            }
+        }
+        db.flush()
+            .unwrap_or_else(|e| panic!("{name}: the last flush: {e}"));
+        db.settle()
+            .unwrap_or_else(|e| panic!("{name}: the last settle: {e}"));
+        let parts = db.partition_ranges().len();
+        let mut held = 0u64;
+        for k in &keys {
+            held += db.read_all(k, vf(&mut |_| {})).unwrap();
+        }
+        assert_eq!(held, n, "{name}: every value reads");
+        assert!(
+            parts > 1,
+            "{name}: premise: the store split, {parts} partitions"
+        );
+        db.close().unwrap();
+        let db = Db::open(&d, opts).unwrap();
+        let mut again = 0u64;
+        for k in &keys {
+            again += db.read_all(k, vf(&mut |_| {})).unwrap();
+        }
+        assert_eq!(again, n, "{name}: every value reads after a reopen");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

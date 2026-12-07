@@ -1722,6 +1722,12 @@ pub struct Options {
     /// would, with that file made and the directory fsynced once before it.
     #[doc(hidden)]
     pub fail_open_dir_sync: bool,
+    /// A test's: a merge cuts its outputs by its count of keys alone, as
+    /// before the key section's limit was a cut of its own, so that the
+    /// writer's refusal behind the cut is reached and its answer held
+    /// (`SegmentOptions::max_recs`). Off but in a test.
+    #[doc(hidden)]
+    pub merge_past_recs: bool,
     /// A test's: the first manifest slot the open writes is torn, the
     /// first half of its image written and the write failed, and the open
     /// answers that failure (`Db::tear_next_slot_write` is the segment
@@ -4613,6 +4619,7 @@ impl Default for Options {
             fail_open_slot_sync: false,
             fail_open_other_slot_sync: false,
             fail_open_dir_sync: false,
+            merge_past_recs: false,
             tear_open_slot_write: false,
             fail_open_pending_sync: false,
             zpages_eager: true,
@@ -8796,6 +8803,11 @@ impl SegBlob {
     /// Keys in the segment.
     fn keys(&self) -> usize {
         self.0.keys()
+    }
+
+    /// The bytes of the segment's record region.
+    fn record_region_bytes(&self) -> usize {
+        self.0.record_region_bytes()
     }
 
     /// The segment's blob id.
@@ -20830,6 +20842,21 @@ fn cipher_controller(opts: &mut Options) {
 /// published snapshot, replaced a state and freed it under the writer's
 /// read, and the suite's unpinned arm faulted in a third of its runs once
 /// the segment work moved to a thread of its own.
+/// The most a write's record takes in a segment past its key's and its
+/// value's bytes: a record's header, its extent written whole, and a
+/// value's length.
+const RECORD_OVERHEAD: usize = 32;
+
+/// The seal's threshold held to half the key section's limit
+/// (`SegmentOptions::max_recs`), and a commit seals as well where its
+/// table's records would pass that half (`RECORD_OVERHEAD`), so a seal
+/// writes no key section past the limit and the seal queue never meets
+/// the writer's refusal of one. A batch larger than the limit in one
+/// commit is one table, and the refusal stands behind it.
+fn hold_seal_under_recs(opts: &mut Options) {
+    opts.seal_bytes = opts.seal_bytes.min(opts.segment.max_recs / 2);
+}
+
 fn check_options(opts: &Options) -> Result<()> {
     if !opts.held_frames && !matches!(opts.sync, SyncPolicy::Explicit) {
         return Err(err(
@@ -44037,6 +44064,7 @@ impl Db {
     #[inline(never)]
     pub fn create(dir: &Path, mut opts: Options) -> Result<Db> {
         check_options(&opts)?;
+        hold_seal_under_recs(&mut opts);
         let starts_random = opts.read_advice.starts_random();
         // The door (tests/data/door.txt): the store's real directory, which holds the marker before
         // any vault exists.
@@ -44625,6 +44653,7 @@ impl Db {
     /// before the open removes anything.
     pub fn open(dir: &Path, mut opts: Options) -> Result<Db> {
         check_options(&opts)?;
+        hold_seal_under_recs(&mut opts);
         // A creation a crash ended before its first slot landed made no
         // store: said so, with nothing changed, and not read as a store's
         // damage (`Db::create`, which takes such a directory again).
@@ -47733,7 +47762,16 @@ impl Db {
             let threshold = self.threshold_for(self.opts.seal_idle && self.read_mode.2);
             // A shared table counts nothing toward the threshold, which is its
             // cap: it seals where a write found it full.
-            let due = self.mem_bytes >= threshold || self.mem().shared_full();
+            //
+            // And where its records would pass half the key section's limit
+            // (`SegmentOptions::max_recs`): a table counts a write at its
+            // key's and value's bytes, which the smallest records outrun
+            // by a record's header, its extent and its value's length, at
+            // most `RECORD_OVERHEAD` a write.
+            let recs = self.mem_bytes + RECORD_OVERHEAD * self.mem().log_len();
+            let due = self.mem_bytes >= threshold
+                || recs >= self.opts.segment.max_recs / 2
+                || self.mem().shared_full();
             // For a store that shares on demand as for one that always does:
             // a shared table made after this commit takes the threshold this
             // commit found. No test tells the two apart where the threshold is
@@ -68662,7 +68700,40 @@ impl Maint {
             .map(|s| s.blob.keys())
             .sum();
         let per_key = (bytes as f64 / live_keys.max(1) as f64).max(1.0);
-        let max_keys = ((pb as f64 / per_key) as usize).max(1_000);
+        // And no output's records past the key section's limit
+        // (`SegmentOptions::max_recs`): a quarter under it, by the inputs'
+        // records over the fewest distinct keys the output can hold -- the
+        // most keys of one input, or of its partitions together. An output
+        // key's record is at most its
+        // records in the inputs together, so that is no fewer bytes a key
+        // than the output's records take; and it reads the records alone,
+        // since a file's own overhead, its head, index and filter, is most
+        // of a small partition's bytes, and counted, it cut the partitions
+        // smaller at every merge. The same count the slicer cuts by.
+        // The partitions among the inputs are disjoint, so their keys
+        // together are distinct keys of the output too.
+        let (most_keys, part_keys, recs_bytes) = self
+            .segs()
+            .iter()
+            .filter(|s| inputs.contains(&s.name))
+            .fold((0usize, 0usize, 0usize), |(k, p, r), s| {
+                let part = if s.level > 0 { s.blob.keys() } else { 0 };
+                (
+                    k.max(s.blob.keys()),
+                    p + part,
+                    r + s.blob.record_region_bytes(),
+                )
+            });
+        let distinct = most_keys.max(part_keys).max(1);
+        let per_out_key = (recs_bytes as f64 / distinct as f64).max(1.0);
+        let recs_keys = if self.opts.merge_past_recs {
+            usize::MAX
+        } else {
+            (self.opts.segment.max_recs as f64 * 0.75 / per_out_key) as usize
+        };
+        let max_keys = ((pb as f64 / per_key) as usize)
+            .max(1_000)
+            .min(recs_keys.max(1));
         let end_seq = self.covered_seq;
         // A split can turn one fence into several, so ids are reserved
         // generously; gaps in the sequence cost nothing.
