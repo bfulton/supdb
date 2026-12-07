@@ -49,7 +49,9 @@
 //! - `ZFUZZ_SEEDS`: a comma separated list of seeds in place of the range.
 //! - `ZFUZZ_KEYCHECK=1`: the `z` store checks its key sections as they are
 //!   read (`KeyCheck::AtFirstRead`), where `r` checks them at its open; a
-//!   range whose reopens left no segment's checks to its reads fails.
+//!   range whose reopens left no segment's checks to its reads fails, and
+//!   under `ZFUZZ_CIPHER`, whose envelopes are checked as they are read,
+//!   one whose reopens left any.
 //! - `ZFUZZ_PIN_CFG=n`: every seed runs seed `n`'s configuration (its
 //!   `StrideSteer` with it) and draws its own operations, the ones that
 //!   follow its own configuration's draws, so that a range is that many
@@ -3966,10 +3968,19 @@ fn run_range() {
         assert!(one > 0, "no store kept a file in its data file");
     }
     // And one under `ZFUZZ_KEYCHECK` read through no segment whose checks
-    // its open left to its reads unless a reopen left some.
+    // its open left to its reads unless a reopen left some -- in the clear:
+    // a store under a cipher reads envelopes whose tags it checks, and
+    // leaves no section's checks to its reads (`Bytes::authenticated`).
     if keycheck_on() && ran > 0 {
         eprintln!("seeds {from}..{to}: segments checked as they are read at the reopens {lazy}");
-        assert!(lazy > 0, "no reopen left a segment's checks to its reads");
+        if under_cipher() {
+            assert_eq!(
+                lazy, 0,
+                "a store under a cipher left a section's checks to its reads"
+            );
+        } else {
+            assert!(lazy > 0, "no reopen left a segment's checks to its reads");
+        }
     }
 }
 
