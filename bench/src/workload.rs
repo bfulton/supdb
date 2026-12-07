@@ -314,7 +314,9 @@ impl std::ops::Deref for KeyBuf {
     type Target = [u8];
     #[inline]
     fn deref(&self) -> &[u8] {
-        &self.b[..self.len]
+        debug_assert!(self.len <= KEY_MAX);
+        // SAFETY: every write of `len` is 16 or `KEY_MAX`, within `b`.
+        unsafe { self.b.get_unchecked(..self.len) }
     }
 }
 
@@ -516,22 +518,34 @@ impl KeyMap {
     /// The key of index `n`, into a caller-owned buffer.
     #[inline]
     pub fn key_into(&self, n: u64, buf: &mut KeyBuf) {
-        match (&self.ids, self.shape) {
-            (Some(ids), _) => {
-                id_key_into(ids.of(n), buf.b.first_chunk_mut().unwrap());
-                buf.len = 16;
-            }
-            (None, KeyShape::Long) => {
-                let (head, tail) = buf.b.split_at_mut(LONG_PREFIX.len());
-                head.copy_from_slice(LONG_PREFIX);
-                db_key_into(n, tail.first_chunk_mut().unwrap());
-                buf.len = KEY_MAX;
-            }
-            (None, _) => {
-                db_key_into(n, buf.b.first_chunk_mut().unwrap());
-                buf.len = 16;
-            }
+        // The sixteen-byte shapes in the loop as they were before a key
+        // had a length of its own, and the long one out of it: a key is
+        // made at every operation of every arm, the comparators' too.
+        if self.shape == KeyShape::Long {
+            return Self::long_into(n, buf);
         }
+        let head: &mut [u8; 16] = buf
+            .b
+            .first_chunk_mut()
+            .expect("a key buffer holds sixteen bytes");
+        match &self.ids {
+            None => db_key_into(n, head),
+            Some(ids) => id_key_into(ids.of(n), head),
+        }
+        buf.len = 16;
+    }
+
+    /// `key_into` for the long keys (`KeyShape::Long`).
+    #[inline(never)]
+    fn long_into(n: u64, buf: &mut KeyBuf) {
+        let (head, tail) = buf.b.split_at_mut(LONG_PREFIX.len());
+        head.copy_from_slice(LONG_PREFIX);
+        db_key_into(
+            n,
+            tail.first_chunk_mut()
+                .expect("a key buffer holds the long keys"),
+        );
+        buf.len = KEY_MAX;
     }
 }
 

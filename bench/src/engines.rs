@@ -172,7 +172,12 @@ impl Batch {
     }
 
     pub fn push(&mut self, key: &[u8], value: &[u8]) {
-        self.keys.extend_from_slice(key);
+        // A key of sixteen bytes copied as sixteen, as one whose length
+        // the compiler knew was, before keys came in more than one length.
+        match <&[u8; 16]>::try_from(key) {
+            Ok(k) => self.keys.extend_from_slice(k),
+            Err(_) => self.keys.extend_from_slice(key),
+        }
         self.vals.extend_from_slice(value);
         self.ends
             .push((self.keys.len() as u32, self.vals.len() as u32));
