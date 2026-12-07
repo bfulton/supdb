@@ -30329,9 +30329,22 @@ impl Reader {
                 return Ok(true);
             }
         }
-        // Full for a block refused answers the refusal, not a commit and a
-        // write again (`MemTable::full_answer`).
-        let done = mem.write_shared(&mut l, Some(&self.shared.readers), hash, key, w)?;
+        let done = mem.write_shared(&mut l, Some(&self.shared.readers), hash, key, w);
+        if let Ok(true) = done {
+            return Ok(true);
+        }
+        Self::shared_not_written(done)
+    }
+
+    /// A handle's write the table did not take: full for a block refused
+    /// answers the refusal, not a commit and a write again
+    /// (`MemTable::full_answer`); full under this thread's own hold answers
+    /// the hold's refusal (`stripe_refusal`); full else is `false`. Out of
+    /// line, so the write that lands tests one answer.
+    #[cold]
+    #[inline(never)]
+    fn shared_not_written(done: Result<bool>) -> Result<bool> {
+        let done = done?;
         if !done {
             if let Some(e) = stripe_refusal() {
                 return Err(e);
