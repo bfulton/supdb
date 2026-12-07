@@ -38,7 +38,6 @@ supdb::db::Reader::leave_looked
 supdb::db::Reader::advise
 supdb::db::State::pieces_over
 supdb::db::Seg::may_hold_kw
-supdb::db::Seg::rehash
 supdb::flatindex::Seed::hash
 supdb::db::key_cmp
 supdb::blob::Blob::read_exts
@@ -333,6 +332,10 @@ scan_at_probe::scans
 ~read_z: supdb::db::zfile::ZMemo::key_put 0.04
 ~read_z: supdb::db::zfile::Opened::bytes 0.01
 ~load_durable,load_buffered: supdb::db::Db::append_pinned 2
+# In `work` (total -20.2) the live table's hash inlined into the put and
+# the delete where `mem_hash` took FNV-1a's word as a call of its own.
+~work: supdb::db::Db::append_pinned 0.67
+~work: supdb::db::Db::delete 0.04
 # In `merge` (total -122.8) the filter's fill takes the segment's word
 # (`add_word`, +84.0) where it took the key by `BlockedBloom::hash`,
 # `insert` and `add_fnv` (-148.0), the writer's `end_with` -37.8 and
@@ -370,9 +373,9 @@ scan_at_probe::scans
 ~seal: str::trim_matches 0.005
 ~seal: supdb::db::SegmentWriter::create 0.005
 ~seal: supdb::flatindex::Header::parse 0.005
-# The shared table's mixed reads and updates (totals -63.6, -68.2): the
+# The shared table's mixed reads and updates (totals -64.6, -68.2): the
 # table's hash of every length inlined where `mem_hash` took FNV-1a's word
 # (-90.9 in each).
-~shared_read_mixed: supdb::db::Reader::read_shared_records 25.3
+~shared_read_mixed: supdb::db::Reader::read_shared_records 27.3
 ~shared_read_mixed: shared_copy::reads 2
 ~shared_update_mixed: supdb::db::Reader::write_shared 22.7
