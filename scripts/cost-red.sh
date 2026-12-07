@@ -48,8 +48,9 @@
 #      differing between the two sides.
 #   S. the job over a scratch copy of this tree as it stands, against HEAD:
 #      exit 0, `cost: green`, the two sides' probe binaries the same bytes,
-#      both sides' read probe counted under SUPDB_IDLE_SLEEP=off by its own
-#      line (`supdb-idle off=1 sleeps=0`, and `off=0` run without it), and
+#      both sides' read probe counted under SUPDB_IDLE_SLEEP=off by the
+#      engine's line at its close (`supdb-idle off=1 sleeps=0`, and none run
+#      without it), and
 #      no hot function of the point read's toggle moved by one
 #      instruction -- the two sides are built at one path in one target, so
 #      a head whose engine is the base's builds nothing the base did not,
@@ -387,17 +388,17 @@ tail -1 "$R/S.log" | grep -qx 'cost: green' || fail "S: the verdict line is not 
     fail "S: the tree against itself built probe binaries that differ between the sides"
 grep -q '^== read (toggle)' "$R/S.log" && grep -q 'on no line), 0 of them moved, ' "$R/S.log" ||
     fail "S: the tree against itself moved a hot function under the toggle"
-# Counted under SUPDB_IDLE_SLEEP=off on both sides, by the probes' own
-# line; and the line tells the switch from its absence: the probe run
-# natively without it reads the switch off.
+# Counted under SUPDB_IDLE_SLEEP=off on both sides, by the engine's own
+# line at each close; and the line is the switch's: the probe run natively
+# without it prints none.
 for side in base head; do
-    grep -qx 'supdb-idle off=1 sleeps=0' "$R/w/out/$side.read.stdout" ||
+    grep -qx 'supdb-idle off=1 sleeps=0' "$R/w/out/$side.read.vg" ||
         fail "S: the $side read probe did not count with its store's threads kept awake"
 done
 probe=/tmp/supdb-cost/t/release/examples/read_only
 [ -x "$probe" ] || fail "S: no read probe at $probe to run without the switch"
-(cd "$R" && env -u SUPDB_IDLE_SLEEP "$probe" supdb 2000 1 n-none) | grep -q '^supdb-idle off=0 ' ||
-    fail "S: without SUPDB_IDLE_SLEEP the read probe's line still reads the switch on"
+! (cd "$R" && env -u SUPDB_IDLE_SLEEP "$probe" supdb 2000 1 n-none 2>&1) | grep -q '^supdb-idle ' ||
+    fail "S: without SUPDB_IDLE_SLEEP the read probe's store still printed the switch's line"
 echo "cost-red: S ok"
 rm -rf "$R/h"
 }

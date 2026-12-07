@@ -24092,9 +24092,9 @@ fn idle_sleep_off() -> bool {
 /// and the upkeep thread's (`idle_process_counts`).
 static IDLE_PROCESS_SLEEPS: AtomicU64 = AtomicU64::new(0);
 
-/// A probe's: whether this process reads `SUPDB_IDLE_SLEEP=off`, and how
-/// many times any store's threads fell asleep in it, so that a count taken
-/// under the switch says by count that it was (scripts/cost.sh).
+/// A test's: whether this process reads `SUPDB_IDLE_SLEEP=off`, and how
+/// many times any store's threads fell asleep in it -- what a store's close
+/// prints under the switch (`supdb-idle`, read by scripts/cost.sh).
 #[doc(hidden)]
 pub fn idle_process_counts() -> (bool, u64) {
     (
@@ -69371,6 +69371,16 @@ impl Drop for Db {
         // The guards of this store's names are its files' now: the next
         // open finds them beside their files and keeps them again.
         vault::forget_guards(&self.dir);
+        // Under `SUPDB_IDLE_SLEEP=off`, the process's sleeps said at each
+        // close, so that a count taken under the switch says so by count
+        // (scripts/cost.sh); the probes are the base's and the head's
+        // alike, and only an engine that knows the switch prints this.
+        if idle_sleep_off() {
+            eprintln!(
+                "supdb-idle off=1 sleeps={}",
+                IDLE_PROCESS_SLEEPS.load(AtomicOrdering::Relaxed)
+            );
+        }
     }
 }
 

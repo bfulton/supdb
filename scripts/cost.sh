@@ -32,8 +32,9 @@
 # one wake a sleep, 94 instructions in the point read's probe, a sleep at
 # most every second quiet look -- fell inside a probe's toggle or outside
 # it by the wall clock against valgrind's, so one tree counted twice moved
-# (cost-red's step S). Each probe prints `supdb-idle off=1 sleeps=0` at its
-# end, which the run holds it to (`run`).
+# (cost-red's step S). Under the switch each store's close prints
+# `supdb-idle off=1 sleeps=0` on stderr, which the run holds every head
+# probe to (`run`).
 #
 # The probes carry no RELRO segment: each is linked with -z norelro, on
 # both sides alike. valgrind 3.22 reads no symbols of a binary lld laid out
@@ -416,16 +417,19 @@ run() { # side name
     fi
     rm -rf "$t"
     # The store's threads kept from sleeping (the header says why), by the
-    # probe's own count: a probe that prints its line prints it as the
-    # switch's, and the head's every probe prints it. A base older than
-    # the switch prints none.
-    # A line a time: a probe run twice over (cost-red's step C) prints two.
-    idle=$(grep '^supdb-idle ' "$W/out/$side.$name.stdout" || true)
+    # engine's own count: under the switch every store's close prints the
+    # process's sleeps on stderr (into the .vg file), and the head's every
+    # probe closes one. A base older than the switch prints none. A line a
+    # time: a probe run twice over (cost-red's step C) prints more than one.
+    idle=$(grep '^supdb-idle ' "$W/out/$side.$name.vg" || true)
     slept=$(printf '%s\n' "$idle" | grep -v -x -e 'supdb-idle off=1 sleeps=0' -e '' | head -1 || true)
     if [ -n "$slept" ]; then
         echo "cost: $side $name ran with the store's threads let sleep ($slept): SUPDB_IDLE_SLEEP=off did not reach it"
         exit 2
     fi
+    # The seal and scan_at probes open no store, only a segment's writer
+    # and its reader, so no thread of a store's runs in them to sleep.
+    case $name in seal | scan_at) idle=none ;; esac
     if [ "$side" = head ] && [ -z "$idle" ]; then
         echo "cost: head $name printed no supdb-idle line, so nothing says its store's threads were kept awake"
         exit 2

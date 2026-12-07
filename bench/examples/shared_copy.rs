@@ -240,7 +240,6 @@ fn rmws_of(
 }
 
 fn main() {
-    let _idle = supdb_bench::IdleLine;
     let args: Vec<String> = std::env::args().collect();
     let size: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(100_000);
     let mixed = match args.get(2).map(String::as_str) {

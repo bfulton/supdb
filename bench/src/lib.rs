@@ -15,21 +15,6 @@ compile_error!(
 
 #[cfg(feature = "alloc-census")]
 pub mod alloc_census;
-
-/// What a cost probe prints at its end (scripts/cost.sh): whether the
-/// engine read `SUPDB_IDLE_SLEEP=off`, and how many times any store's
-/// threads fell asleep in the process -- a count taken under the switch
-/// says so by count, `supdb-idle off=1 sleeps=0`. Made first in `main`,
-/// printed when `main` returns, whatever path it returns by.
-pub struct IdleLine;
-
-impl Drop for IdleLine {
-    fn drop(&mut self) {
-        let (off, sleeps) = supdb::db::idle_process_counts();
-        println!("supdb-idle off={} sleeps={sleeps}", u8::from(off));
-    }
-}
-
 pub mod bound;
 pub mod engines;
 pub mod env;

@@ -32,7 +32,6 @@ fn scans(blob: &Blob<MmapBytes>, starts: &[[u8; 16]], len: usize) -> (usize, u64
 }
 
 fn main() {
-    let _idle = supdb_bench::IdleLine;
     let args: Vec<String> = std::env::args().collect();
     let n: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(100_000);
     let count: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1000);

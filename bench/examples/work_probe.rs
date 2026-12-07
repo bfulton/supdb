@@ -28,7 +28,6 @@ fn key(i: u64) -> [u8; 16] {
 }
 
 fn main() {
-    let _idle = supdb_bench::IdleLine;
     let n: u64 = std::env::args()
         .nth(1)
         .and_then(|a| a.parse().ok())
