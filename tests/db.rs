@@ -17337,6 +17337,52 @@ fn the_frozen_tables_bound_is_taken_from_the_memory_available() {
     }
 }
 
+/// A caller's handle claimed where the block tables it would make, beside
+/// those standing, pass the block cache's budget keeps none
+/// (`Reader::tables_refused`): its scans take the merge path and answer
+/// as the writer's, and the tables standing are the writer's alone. Under
+/// a budget that holds both, a handle claimed the same way makes its own
+/// and gives them back at its drop. The writer's tables are held to
+/// standing at the fixture, or the budget would refuse nothing of theirs.
+#[test]
+fn a_handle_whose_tables_pass_the_cache_budget_scans_without_them() {
+    for (name, budget, refused) in [
+        ("tables-refused", 1usize << 10, true),
+        ("tables-made", 1usize << 30, false),
+    ] {
+        let (db, m, _) = partitions_under_a_piece(
+            name,
+            Options {
+                scan_cache_bytes: budget,
+                ..common::options()
+            },
+        );
+        m.check(&db, &format!("{name}: the writer"));
+        let (writer_tables, r0) = db.tables_held();
+        assert!(writer_tables > 0, "{name}: the writer's scans made tables");
+        let off0 = db.forms_off_counts()[2];
+        let r = db.reader().unwrap();
+        m.check(&r, &format!("{name}: the handle"));
+        let (now, refusals) = db.tables_held();
+        let off = db.forms_off_counts()[2] - off0;
+        if refused {
+            assert_eq!(refusals - r0, 1, "{name}: the handle refused its tables");
+            assert_eq!(now, writer_tables, "{name}: the writer's tables alone");
+            assert!(off > 0, "{name}: the handle's scans took the merge path");
+        } else {
+            assert_eq!(refusals - r0, 0, "{name}: nothing refused");
+            assert!(now > writer_tables, "{name}: the handle made its own");
+            assert_eq!(off, 0, "{name}: every scan on the block path");
+            drop(r);
+            assert_eq!(
+                db.tables_held().0,
+                writer_tables,
+                "{name}: the handle's tables given back at its drop"
+            );
+        }
+    }
+}
+
 /// The seal grows with the store no further than the frozen tables' bytes
 /// (`Options::frozen_bytes`), and `seal_bytes` stays its floor: one store's
 /// shape under no bound but the count, under a bound below the grown seal,

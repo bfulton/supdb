@@ -25401,6 +25401,42 @@ struct BlockTable {
     /// to (`CachedBlock::identity_for`). The blob's own id unless a merge
     /// rewrote the partition over its keys (`Options::identity_by_keys`).
     keyseq: KeySeq,
+    /// The table's per-block vectors, counted with every handle's
+    /// (`Shared::tables_bytes`) while it stands.
+    _charge: TableCharge,
+}
+
+/// The bytes a block table spends a block in the vectors that stand
+/// beside every block (`BlockTable`): its form, its merged copy, its
+/// reads, its scan mark, its place in the built list, its dirty flag and
+/// the list of keys filed into it -- what the census's `tab_aux` counts.
+const TABLE_BYTES_A_BLOCK: u64 = (2 * std::mem::size_of::<Option<std::sync::Arc<Cached>>>()
+    + 3 * std::mem::size_of::<u32>()
+    + std::mem::size_of::<bool>()
+    + std::mem::size_of::<Vec<(u32, u32)>>()) as u64;
+
+/// A block table's bytes counted in `Shared::tables_bytes` from its making
+/// to its drop.
+struct TableCharge {
+    to: std::sync::Arc<AtomicU64>,
+    bytes: u64,
+}
+
+impl TableCharge {
+    fn new(to: &std::sync::Arc<AtomicU64>, nblocks: usize) -> TableCharge {
+        let bytes = nblocks as u64 * TABLE_BYTES_A_BLOCK;
+        to.fetch_add(bytes, AtomicOrdering::Relaxed);
+        TableCharge {
+            to: to.clone(),
+            bytes,
+        }
+    }
+}
+
+impl Drop for TableCharge {
+    fn drop(&mut self) {
+        self.to.fetch_sub(self.bytes, AtomicOrdering::Relaxed);
+    }
 }
 
 impl BlockTable {
@@ -26638,6 +26674,12 @@ struct Shared {
     /// The block cache's automatic budget as resolved at open
     /// (`Options::scan_cache_auto`), zero for none.
     auto_cache_bytes: usize,
+    /// The bytes of every handle's block tables' per-block vectors
+    /// (`TableCharge`), which a caller's handle claimed past the cache's
+    /// budget does not add to (`Reader::tables_refused`).
+    tables_bytes: std::sync::Arc<AtomicU64>,
+    /// Caller's handles claimed with no block tables (`tables_refused`).
+    tables_refusals: AtomicU64,
     /// The times a handle's automatic budget bound.
     cache_bindings: AtomicU64,
     /// The times a handle's automatic budget grew into the room the
@@ -36891,7 +36933,13 @@ impl Reader {
         // own starts show (the threaded scans beside the mixes read 0.85x
         // with every handle keeping none). The test is in the scan and
         // the rest out of line: called whole, the scan paid the call.
-        if !self.opts.scan_forms_off_unreused || self.slot.is_some() {
+        // A caller's handle claimed past the block cache's budget keeps
+        // none for its life (`Reader::tables_refused`), and no handle
+        // goes off by the reuse below.
+        if self.slot.is_some() {
+            return self.forms_off_now.get();
+        }
+        if !self.opts.scan_forms_off_unreused {
             return false;
         }
         // Out of the compact form's gate with the forms kept, the answer is
@@ -40378,6 +40426,7 @@ impl Reader {
             layout: self.layout_of_seg(seg),
             blob: seg.blob.id(),
             keyseq: seg.keyseq,
+            _charge: TableCharge::new(&self.shared.tables_bytes, nblocks),
         })
     }
 
@@ -41746,6 +41795,13 @@ impl Reader {
                 }
             }
         }
+        // Every handle's tables, this one's among them: the threads' are
+        // in no handle's census but their own.
+        put(
+            &mut out,
+            "tab_all",
+            self.shared.tables_bytes.load(AtomicOrdering::Relaxed),
+        );
         let misc = (fs.pending.borrow().capacity() * 16
             + fs.snap_added.borrow().capacity() * 4
             + fs.snap_stale.borrow().bits.capacity() * 8
@@ -43990,6 +44046,8 @@ impl Db {
             keep_bytes: Db::resolve_keep_bytes(&opts),
             frozen_bytes: Db::resolve_frozen_bytes(&opts),
             auto_cache_bytes: Db::resolve_auto_cache(&opts),
+            tables_bytes: Default::default(),
+            tables_refusals: AtomicU64::new(0),
             cache_bindings: AtomicU64::new(0),
             cache_growths: AtomicU64::new(0),
             cache_copies_grants: AtomicU64::new(0),
@@ -45452,6 +45510,8 @@ impl Db {
             keep_bytes: Db::resolve_keep_bytes(&opts),
             frozen_bytes: Db::resolve_frozen_bytes(&opts),
             auto_cache_bytes: Db::resolve_auto_cache(&opts),
+            tables_bytes: Default::default(),
+            tables_refusals: AtomicU64::new(0),
             cache_bindings: AtomicU64::new(0),
             cache_growths: AtomicU64::new(0),
             cache_copies_grants: AtomicU64::new(0),
@@ -50991,6 +51051,42 @@ impl Reader {
         )
     }
 
+    /// Whether a caller's handle claimed now keeps no block tables, and
+    /// so no forms, for its life, its scans taking the merge path
+    /// (`forms_off_scan`): where the tables it would make over the
+    /// partitions, beside every table standing (`Shared::tables_bytes`),
+    /// pass the block cache's budget. Each handle makes its own, a
+    /// partition at a time as its scans reach it, and their vectors stand
+    /// beside every block whatever the forms hold: at thirty million keys
+    /// under 332 MiB they were 24 MB a handle, 74 MB across the threaded
+    /// scans beside the writes, outside every budget, and the cache those
+    /// tables hang forms on is a cache far below the store's working set.
+    /// Under no budget nothing is refused.
+    #[inline(never)]
+    fn tables_refused(&self) -> bool {
+        if !self.cache_on() {
+            return false;
+        }
+        let budget = if self.opts.scan_cache_bytes > 0 {
+            self.opts.scan_cache_bytes as u64
+        } else {
+            self.shared.auto_cache_bytes as u64
+        };
+        if budget == 0 {
+            return false;
+        }
+        let np = self.segs().partition_point(|s| s.level > 0);
+        let blocks: u64 = self.segs()[..np].iter().map(|s| s.blocks() as u64).sum();
+        let standing = self.shared.tables_bytes.load(AtomicOrdering::Relaxed);
+        let refused = standing.saturating_add(blocks * TABLE_BYTES_A_BLOCK) > budget;
+        if refused {
+            self.shared
+                .tables_refusals
+                .fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        refused
+    }
+
     /// A handle for the engine's own use -- the builder ahead's -- which
     /// claims a slot like any other but is not one of the caller's, so it
     /// cannot be what turns the maintenance regime on for itself.
@@ -51020,6 +51116,7 @@ impl Reader {
         // a half instructions a key of the writer's round, in a function
         // no line of it runs (the same count's `work` at `e002b04`).
         let rests = self.shared.pager.is_some();
+        let tables_off = counted && self.tables_refused();
         let r = Reader {
             shared: self.shared.clone(),
             counted,
@@ -51031,7 +51128,7 @@ impl Reader {
                 LOOKS_NONE
             },
             scan_ns: std::cell::Cell::new([0; 6]),
-            forms_off_now: std::cell::Cell::new(false),
+            forms_off_now: std::cell::Cell::new(tables_off),
             ord_served: std::cell::Cell::new(0),
             lone_reads: std::cell::Cell::new(0),
             lean_ops: std::cell::Cell::new(0),
@@ -51783,6 +51880,16 @@ impl Db {
     pub fn frozen_tables(&self) -> usize {
         let _op = self.op();
         self.state().frozen.len()
+    }
+
+    /// The bytes every handle's block tables stand in now, and the
+    /// caller's handles claimed with none (`Reader::tables_refused`).
+    #[doc(hidden)]
+    pub fn tables_held(&self) -> (u64, u64) {
+        (
+            self.shared.tables_bytes.load(AtomicOrdering::Relaxed),
+            self.shared.tables_refusals.load(AtomicOrdering::Relaxed),
+        )
     }
 
     /// A test's: the bytes `Options::frozen_bytes` is held against as the
@@ -54180,6 +54287,7 @@ impl Reader {
                 layout: 0,
                 blob: seg.blob.id(),
                 keyseq: seg.keyseq,
+                _charge: TableCharge::new(&self.shared.tables_bytes, nblocks),
             };
             if table.clean_throughout() {
                 continue;
