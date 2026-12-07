@@ -5,15 +5,20 @@
 //!
 //!   restart DIR SIZE ROUNDS ARM[:open|:first|:never]...
 //!
-//! Loads SIZE keys of the suite's shape in key order under the first ARM
-//! into DIR, syncs and closes it, once. Then ROUNDS times, for each ARM in
+//! Loads SIZE keys of the suite's shape under the first ARM into DIR, in
+//! key order or, with `RESTART_SHUFFLED=1`, in an order that visits every
+//! key once at a stride, syncs and settles it and closes it, once. Then ROUNDS times, for each ARM in
 //! an order that turns from one round to the next: the store's files are
 //! dropped from the page cache where the round is cold (odd rounds) and
 //! left there where it is warm (even rounds), the store is opened under the
 //! ARM's options, and the line printed is the open's wall, the process's
 //! device reads over it, the first thousand uniform point reads' wall,
 //! and a pass of SIZE/10 uniform point reads and of SIZE/1000 scans of a
-//! hundred entries after them, each with the device bytes it read.
+//! hundred entries after them, each with the device bytes it read; then
+//! the time to warm, the store's settle (`Engine::settle`, which under
+//! `KeyCheck::AtFirstRead` verifies the pieces no read touched and returns
+//! the segments to the plain mapping) and its wall from the open, and the
+//! warm rate, a second pass of SIZE/10 uniform point reads after it.
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use supdb_bench::engines::{self, Batch};
@@ -54,6 +59,14 @@ fn dont_need(f: &std::fs::File) {
 #[cfg(not(target_os = "linux"))]
 fn dont_need(_: &std::fs::File) {}
 
+fn gcd(a: u64, b: u64) -> u64 {
+    if b == 0 {
+        a
+    } else {
+        gcd(b, a % b)
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 4 {
@@ -68,11 +81,24 @@ fn main() {
     if !dir.exists() {
         std::fs::create_dir_all(&dir).unwrap();
         let payload = Payload::new(100, 0.5, 0xE1);
-        let mut e = engines::open(&arms[0], &dir, 4).unwrap();
+        // The first ARM's engine, without the check its name may carry.
+        let first = arms[0].split_once(':').map_or(arms[0].as_str(), |(a, _)| a);
+        let mut e = engines::open(first, &dir, 4).unwrap();
         let mut vrng = Rng::new(0xE1);
         let mut buf = Batch::with_capacity(1000, payload.value_size());
+        let shuffled = std::env::var("RESTART_SHUFFLED").is_ok_and(|v| v == "1");
+        // A stride prime to SIZE visits every key once, out of order.
+        let stride = if shuffled {
+            let mut s = size / 2 + 7919;
+            while gcd(s, size) != 1 {
+                s += 1;
+            }
+            s
+        } else {
+            1
+        };
         for i in 0..size {
-            db_key_into(i, &mut kb);
+            db_key_into(i * stride % size, &mut kb);
             buf.push(&kb, payload.get(&mut vrng));
             if buf.len() == 1000 {
                 buf.flush(e.as_mut()).unwrap();
@@ -92,6 +118,7 @@ fn main() {
             }
             let io0 = IoCounters::read_now();
             let t = Instant::now();
+            let opened = t;
             // An ARM may name the check its open takes after a colon: `open`,
             // `first` or `never` (`supdb::KeyCheck`), the arm's own otherwise.
             let (name, check) = match arm.split_once(':') {
@@ -127,9 +154,22 @@ fn main() {
             }
             let scan_s = entries as f64 / t.elapsed().as_secs_f64();
             let scan_mb = IoCounters::read_now().since(&io2).read_bytes as f64 / 1e6;
+            let io3 = IoCounters::read_now();
+            let t = Instant::now();
+            e.settle().unwrap();
+            let settle_ms = t.elapsed().as_secs_f64() * 1e3;
+            let warm_ms = opened.elapsed().as_secs_f64() * 1e3;
+            let settle_mb = IoCounters::read_now().since(&io3).read_bytes as f64 / 1e6;
+            let t = Instant::now();
+            for _ in 0..size / 10 {
+                db_key_into(g.next(), &mut kb);
+                e.get(&kb).unwrap();
+            }
+            let warm_s = (size / 10) as f64 / t.elapsed().as_secs_f64();
             println!(
                 "round {round} {} {arm:22} open {open_ms:8.1} ms {open_mb:8.1} MB  first 1000 gets {first_ms:7.1} ms  \
-                 reads {reads_s:10.0}/s {reads_mb:8.1} MB  scans {scan_s:11.0} entries/s {scan_mb:8.1} MB",
+                 reads {reads_s:10.0}/s {reads_mb:8.1} MB  scans {scan_s:11.0} entries/s {scan_mb:8.1} MB  \
+                 settle {settle_ms:8.1} ms {settle_mb:8.1} MB  warm at {warm_ms:8.1} ms  warm reads {warm_s:10.0}/s",
                 if cold { "cold" } else { "warm" },
             );
             drop(e);
