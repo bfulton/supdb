@@ -32301,12 +32301,24 @@ impl State {
             return 0;
         }
         part_by(Some(&*self.fence_words), np, key, || {
-            match &self.fence_tails {
-                Some(t) => t.place(key),
-                None => self.segs[..np]
-                    .partition_point(|s| s.hi.as_ref().is_some_and(|h| h.as_slice() <= key)),
-            }
+            self.part_past_words(key)
         })
+    }
+
+    /// `part_of` for a state whose fences are not all words: past the
+    /// bytes they share where the state has them laid out so
+    /// (`fence_tails`), else by their bytes. Out of the read's line, so
+    /// that a state of words reads the instructions it read before the
+    /// tails were a search.
+    #[inline(never)]
+    #[cold]
+    fn part_past_words(&self, key: &[u8]) -> usize {
+        let np = self.parts;
+        match &self.fence_tails {
+            Some(t) => t.place(key),
+            None => self.segs[..np]
+                .partition_point(|s| s.hi.as_ref().is_some_and(|h| h.as_slice() <= key)),
+        }
     }
 
     /// `pieces_over(self.parts, at)` by the runs the publish took
