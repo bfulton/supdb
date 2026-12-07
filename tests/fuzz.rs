@@ -2580,6 +2580,9 @@ struct Stats {
     /// checks to their reads (`Db::segments_checked_as_read`): what says a
     /// run under `ZFUZZ_KEYCHECK` read through those checks.
     lazy: u64,
+    /// And of those, the segments returned to the plain mapping once their
+    /// pieces were verified (`Db::key_check_counts`), at the opens' ends.
+    returned: u64,
     /// The reads and scans the `z` store answered through a form file,
     /// summed over its opens: what says a run with the compact form
     /// forced read through one.
@@ -2992,6 +2995,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         reopens: 0,
         tailed: [0; 2],
         lazy: 0,
+        returned: 0,
         abandons: 0,
         bindings: 0,
         beside: 0,
@@ -3395,6 +3399,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     count_heads(&mut st, &z);
                     count_heads(&mut st, &r);
                     st.stride.add(&z.zpage_counts());
+                    st.returned += z.key_check_counts()[0];
                     let every = matches!(cfg.sync, SyncPolicy::EveryN(_));
                     let synced = every && env_flag("ZFUZZ_SYNCVARY") && rng.chance(50);
                     if synced {
@@ -3747,6 +3752,7 @@ fn run_range() {
     let (mut evicted, mut fills, mut zreads) = (0u64, 0u64, 0u64);
     let mut one = 0u64;
     let mut lazy = 0u64;
+    let mut returned = 0u64;
     let mut tailed = [0u64; 2];
     for seed in seeds {
         // The seeds whose held log builds no frames, from the draws alone.
@@ -3775,6 +3781,7 @@ fn run_range() {
                 fills += s.fills;
                 one += s.one;
                 lazy += s.lazy;
+                returned += s.returned;
                 tailed[0] += s.tailed[0];
                 tailed[1] += s.tailed[1];
                 zreads += s.zreads;
@@ -3974,7 +3981,9 @@ fn run_range() {
     // a store under a cipher reads envelopes whose tags it checks, and
     // leaves no section's checks to its reads (`Bytes::authenticated`).
     if keycheck_on() && ran > 0 {
-        eprintln!("seeds {from}..{to}: segments checked as they are read at the reopens {lazy}");
+        eprintln!(
+            "seeds {from}..{to}: segments checked as they are read at the reopens {lazy}, returned to the plain mapping {returned}"
+        );
         if under_cipher() {
             assert_eq!(
                 lazy, 0,
@@ -3982,6 +3991,7 @@ fn run_range() {
             );
         } else {
             assert!(lazy > 0, "no reopen left a segment's checks to its reads");
+            assert!(returned > 0, "no segment returned to the plain mapping");
         }
     }
 }
