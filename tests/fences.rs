@@ -1869,7 +1869,9 @@ fn tied_keys_through_a_stores_life(arm: &str, opts: &dyn Fn() -> Options, expect
         db.flush().unwrap();
         db.settle().unwrap();
         // The premise: the store is cut, and where the shape is one prefix
-        // every cut is a fence longer than a word, at most a fence's cap.
+        // every cut is a fence longer than a word; where each key is a
+        // prefix of the next, to past the 1,024 bytes a fence was once
+        // held to.
         let parts = db.partition_ranges();
         assert!(parts.len() >= 3, "{what}: {} partitions", parts.len());
         let long = parts.iter().filter(|p| p.lo.len() > 16).count();
@@ -1877,10 +1879,12 @@ fn tied_keys_through_a_stores_life(arm: &str, opts: &dyn Fn() -> Options, expect
             assert_eq!(long, parts.len() - 1, "{what}: fences past a word");
         }
         assert!(long > 0, "{what}: no fence past a word");
-        assert!(
-            parts.iter().all(|p| p.lo.len() <= 1024),
-            "{what}: a fence past the cap"
-        );
+        if shape == "prefix-of-next" {
+            assert!(
+                parts.iter().any(|p| p.lo.len() > 1024),
+                "{what}: no fence past a kibibyte"
+            );
+        }
         any_fitted |= !short_names(&d).is_empty();
         hold_store(&format!("{what}, loaded"), &db, &model);
 
