@@ -274,11 +274,6 @@ impl Wrapped {
         w.b[..b.len()].copy_from_slice(b);
         Some(w)
     }
-
-    /// Whether this is a wrap of v0.1.0's form.
-    pub(crate) fn is_v2(&self) -> bool {
-        usize::from(self.len) == WRAPPED_V2
-    }
 }
 
 impl std::fmt::Debug for Wrapped {
@@ -331,6 +326,9 @@ pub struct StoreCipher {
     data: Arc<Maker>,
     key_id: u64,
     cache: Option<u64>,
+    /// The mark the caller holds of the store, which an open holds it to
+    /// (`StoreCipher::expect`).
+    expect: Option<CipherMark>,
     beside: bool,
     drops_keep: bool,
     room: Option<Arc<RoomFn>>,
@@ -363,6 +361,7 @@ impl StoreCipher {
             data: Arc::new(move |k| pager::secret_aead(|| data(k))),
             key_id: 0,
             cache: None,
+            expect: None,
             beside: false,
             drops_keep: false,
             room: None,
@@ -453,6 +452,20 @@ impl StoreCipher {
         self.beside
     }
 
+    /// The store opened is to be the one `mark` is of, as far on as it says
+    /// (`Db::cipher_mark`): an open refuses, with the directory as found,
+    /// a store of another id -- another store under the same key, put in
+    /// this one's place whole -- and a store whose history ends before the
+    /// mark's sequence: one taken back to an earlier copy of itself, or
+    /// whose log was cut at a record's end. Nothing inside a directory can
+    /// say that a newer one existed; the mark, kept by the caller outside
+    /// it, does. A `create` given one is refused: a new store is no store
+    /// a mark was taken of.
+    pub fn expect(mut self, mark: CipherMark) -> StoreCipher {
+        self.expect = Some(mark);
+        self
+    }
+
     /// The caller's name for its key, written in the store's marker in the
     /// clear and read back by `key_id` without the key: how a caller with
     /// several keys finds the one a store wants. Zero unless set.
@@ -463,6 +476,11 @@ impl StoreCipher {
 }
 
 impl StoreCipher {
+    /// The mark the caller holds, if it gave one.
+    pub(crate) fn expected(&self) -> Option<CipherMark> {
+        self.expect
+    }
+
     /// The caller's cipher, or the failure to place it.
     fn master(&self) -> Result<&DynWrap> {
         match &*self.master {
@@ -478,6 +496,62 @@ impl std::fmt::Debug for StoreCipher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "StoreCipher {{ key_id: {} }}", self.key_id)
     }
+}
+
+/// Where a store under a cipher stands, as the caller holds it outside the
+/// store: the store's id, and a sequence below which every commit was
+/// durable when a call that promises durability returned (`Db::sync`,
+/// `Db::flush`, a commit the policy synced). Read after such a call
+/// (`Db::cipher_mark`), kept wherever the caller keeps what it trusts, and
+/// given back to the open (`StoreCipher::expect`), which refuses a store of
+/// another id or one whose history ends before the mark. A mark never
+/// names a commit a crash can take: what it says is what the store had
+/// put on the device.
+///
+/// What a mark does not see is a store run on from an earlier copy of
+/// itself while the caller opened it without the mark: two histories of
+/// one store, either of which may stand further on than the mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CipherMark {
+    store: [u8; 16],
+    seq: u64,
+}
+
+impl CipherMark {
+    /// The mark's bytes, to be kept: the store's id and the sequence,
+    /// little-endian.
+    pub fn to_bytes(&self) -> [u8; 24] {
+        let mut b = [0u8; 24];
+        b[..16].copy_from_slice(&self.store);
+        b[16..].copy_from_slice(&self.seq.to_le_bytes());
+        b
+    }
+
+    /// A mark from the bytes `to_bytes` gave.
+    pub fn from_bytes(b: [u8; 24]) -> CipherMark {
+        CipherMark {
+            store: b[..16].try_into().unwrap(),
+            seq: u64::from_le_bytes(b[16..].try_into().unwrap()),
+        }
+    }
+
+    /// The store's id (`supdb::cipher_store_id`).
+    pub fn store(&self) -> [u8; 16] {
+        self.store
+    }
+
+    /// The sequence below which every commit was durable.
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    pub(crate) fn new(store: [u8; 16], seq: u64) -> CipherMark {
+        CipherMark { store, seq }
+    }
+}
+
+fn hex16(b: &[u8; 16]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 /// A key the store drew, zeroed where it is dropped. In a box of its own,
@@ -2073,6 +2147,13 @@ impl Vault {
                 "a store under a cipher is made in an empty directory, and this one is not",
             ));
         }
+        if cipher.expect.is_some() {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "a store is made with a mark of a store given (StoreCipher::expect): a new store \
+                 is no store a mark was taken of",
+            ));
+        }
         // Before the marker: a platform with no memory files makes no store.
         drop(memfile()?);
         let key = Key::draw()?;
@@ -2105,6 +2186,21 @@ impl Vault {
             Err(e) => return Err(e),
         };
         let m = marker_read(&bytes)?;
+        // Another store under the same key, put in this one's place whole,
+        // is refused by its id before the caller's key is asked of it.
+        if let Some(mark) = cipher.expect {
+            if mark.store != m.store_id {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    format!(
+                        "refused: the directory holds the store {}, and the mark the caller \
+                         holds is of the store {}: another store; nothing was removed",
+                        hex16(&m.store_id),
+                        hex16(&mark.store)
+                    ),
+                ));
+            }
+        }
         let key = marker_unwrap(&m, cipher.master()?)?;
         let owed = if m.version == MARKER_V2 {
             Some(marker_bytes(

@@ -4384,3 +4384,208 @@ fn a_log_file_from_another_history_after_a_cut_is_refused() {
 fn a_log_file_from_another_history_behind_its_own_is_refused() {
     splice_after_a_cut_is_refused(true);
 }
+
+/// The directory as a power cut leaves the store `db` keeps in it: every
+/// file as it stands, the live log cut to what an fdatasync covered.
+fn power_cut_copy(db: &Db, dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let (log, synced, _) = db.wal_durable();
+    let name = log.file_name().unwrap().to_string_lossy().into_owned();
+    let mut s = snapshot(dir);
+    for (n, b) in &mut s {
+        if *n == name {
+            b.truncate(synced as usize);
+        }
+    }
+    s
+}
+
+/// The mark a caller holds of a store (`Db::cipher_mark`,
+/// `StoreCipher::expect`), under each sync policy. A mark names only what a
+/// crash cannot take: one taken after a commit the policy did not sync
+/// says no more than the last sync did, and a power cut after any mark
+/// opens under it with every commit the mark names. A copy of the
+/// directory from before a mark -- the store taken back -- is refused
+/// under it, and so is another store of the same key put in its place,
+/// each with the directory as found; a store of v0.1.0's marker opens
+/// under a mark as any does; and a store is not made under one.
+#[test]
+fn a_store_behind_the_mark_or_another_store_is_refused() {
+    use supdb::SyncPolicy;
+    for (p, policy) in [
+        SyncPolicy::Always,
+        SyncPolicy::EveryN(3),
+        SyncPolicy::Explicit,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = scratch(&format!("mark-{p}"));
+        let opts = |c: StoreCipher| Options {
+            encryption: Encryption::Cipher(c),
+            sync: policy,
+            direct_ingest: false,
+            ..small()
+        };
+        let round = |db: &mut Db, r: u32| {
+            for i in 0..30 {
+                db.put(&k(i), &v(i, r));
+            }
+            db.commit().unwrap();
+        };
+        let mut db = Db::create(&dir, opts(cipher(51))).unwrap();
+        let start = db.cipher_mark().expect("a store under a cipher has a mark");
+        assert_eq!(
+            Some(start.store()),
+            supdb::cipher_store_id(&dir).unwrap(),
+            "{policy:?}: the mark's store is the marker's"
+        );
+        round(&mut db, 0);
+        db.sync().unwrap();
+        let early = power_cut_copy(&db, &dir);
+        let first = db.cipher_mark().unwrap();
+        for r in 1..4 {
+            round(&mut db, r);
+        }
+        // A commit the policy may not have synced: the mark says no more
+        // than the store put on the device.
+        let unsynced = db.cipher_mark().unwrap();
+        if matches!(policy, SyncPolicy::Explicit) {
+            assert_eq!(unsynced, first, "{policy:?}: a mark past the last sync");
+        }
+        db.sync().unwrap();
+        let mark = db.cipher_mark().unwrap();
+        assert!(
+            mark.seq() > first.seq(),
+            "{policy:?}: the sync moved the mark"
+        );
+        assert_eq!(
+            supdb::CipherMark::from_bytes(mark.to_bytes()),
+            mark,
+            "the mark's bytes"
+        );
+        round(&mut db, 4);
+        // A flush makes every commit durable, the log synced or not: the
+        // mark says so.
+        let at_flush = {
+            let f = scratch(&format!("mark-flush-{p}"));
+            let mut fdb = Db::create(&f, opts(cipher(53))).unwrap();
+            round(&mut fdb, 0);
+            let m0 = fdb.cipher_mark().unwrap();
+            round(&mut fdb, 1);
+            fdb.flush().unwrap();
+            let m1 = fdb.cipher_mark().unwrap();
+            assert!(m1.seq() > m0.seq(), "{policy:?}: the flush moved the mark");
+            round(&mut fdb, 2);
+            let cut = power_cut_copy(&fdb, &f);
+            drop(fdb);
+            restore(&f, &cut);
+            holds_at_least(&Db::open(&f, opts(cipher(53).expect(m1))).unwrap(), 1);
+            let _ = std::fs::remove_dir_all(&f);
+            m1
+        };
+        assert!(at_flush.seq() > 0);
+        let cut = power_cut_copy(&db, &dir);
+        drop(db);
+        // A power cut after the mark opens under it, every commit it names
+        // there.
+        for m in [unsynced, mark] {
+            restore(&dir, &cut);
+            let db = Db::open(&dir, opts(cipher(51).expect(m)))
+                .unwrap_or_else(|e| panic!("{policy:?}: a power cut under its mark: {e}"));
+            let mut got = Vec::new();
+            db.read_all(&k(0), vf(&mut |x| got.push(x.to_vec())))
+                .unwrap();
+            assert!(
+                got.last() == Some(&v(0, 3)) || got.last() == Some(&v(0, 4)),
+                "{policy:?}: what the mark names, after the cut"
+            );
+        }
+        // The store taken back, before the mark: refused, as found.
+        restore(&dir, &early);
+        let before = snapshot(&dir);
+        let e = Db::open(&dir, opts(cipher(51).expect(mark)))
+            .err()
+            .unwrap_or_else(|| panic!("{policy:?}: a store taken back opened under the mark"))
+            .to_string();
+        assert!(
+            e.contains("the mark the caller holds says every commit below"),
+            "{policy:?}: {e}"
+        );
+        assert!(
+            snapshot(&dir) == before,
+            "{policy:?}: the directory was changed"
+        );
+        // Under the mark taken then, it opens.
+        holds_rounds(&Db::open(&dir, opts(cipher(51).expect(first))).unwrap(), 0);
+        // Another store under the same key in its place: refused by its
+        // id, as found.
+        let other = scratch(&format!("mark-other-{p}"));
+        {
+            let mut db = Db::create(&other, opts(cipher(51))).unwrap();
+            round(&mut db, 9);
+            db.sync().unwrap();
+        }
+        let before = snapshot(&other);
+        let e = Db::open(&other, opts(cipher(51).expect(mark)))
+            .err()
+            .unwrap_or_else(|| panic!("{policy:?}: another store opened under the mark"))
+            .to_string();
+        assert!(
+            e.contains("and the mark the caller holds is of the store"),
+            "{policy:?}: {e}"
+        );
+        assert!(
+            snapshot(&other) == before,
+            "{policy:?}: the directory was changed"
+        );
+        // A store of v0.1.0's marker: as any.
+        restore(&dir, &cut);
+        marker_as_v2(&dir, &Gcm::new(&[51; 32]));
+        drop(Db::open(&dir, opts(cipher(51).expect(mark))).unwrap());
+        restore(&dir, &early);
+        marker_as_v2(&dir, &Gcm::new(&[51; 32]));
+        assert!(Db::open(&dir, opts(cipher(51).expect(mark))).is_err());
+        let _ = std::fs::remove_dir_all(&other);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    // A store is not made under a mark.
+    let dir = scratch("mark-create");
+    let mark = supdb::CipherMark::from_bytes([1; 24]);
+    let e = Db::create(&dir, under_cipher(cipher(52).expect(mark)))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        e.contains("a new store is no store a mark was taken of"),
+        "{e}"
+    );
+}
+
+/// Options under `c`, as `under` gives them for a cipher of its own.
+fn under_cipher(c: StoreCipher) -> Options {
+    Options {
+        encryption: Encryption::Cipher(c),
+        ..small()
+    }
+}
+
+/// The store holds the values of round `r` or a later one.
+fn holds_at_least(db: &Db, r: u32) {
+    for i in 0..30 {
+        let mut got = Vec::new();
+        db.read_all(&k(i), vf(&mut |x| got.push(x.to_vec())))
+            .unwrap();
+        let last = got.last().expect("a value");
+        assert!((r..r + 8).any(|q| *last == v(i, q)), "key {i}");
+    }
+}
+
+/// The store holds the values of round `r` and no later one.
+fn holds_rounds(db: &Db, r: u32) {
+    for i in 0..30 {
+        let mut got = Vec::new();
+        db.read_all(&k(i), vf(&mut |x| got.push(x.to_vec())))
+            .unwrap();
+        assert_eq!(got.last(), Some(&v(i, r)), "key {i}");
+    }
+}

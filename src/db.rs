@@ -28588,6 +28588,10 @@ pub struct Db {
     wal_dir_unsynced: bool,
     /// Commits written since the last barrier, for `SyncPolicy::EveryN`.
     unsynced: u32,
+    /// The sequence below which every commit was durable when a `flush`
+    /// last returned: its segments named by a slot on the device. Beside
+    /// the log's own (`Wal::durable`), what a mark says (`cipher_mark`).
+    flushed: u64,
     /// The sequence the last commit with no frames ended at
     /// (`Options::held_frames` off): that commit and every one before it
     /// are in the memtable alone until a manifest on the device covers it
@@ -42835,6 +42839,21 @@ impl Db {
         vault::one_of(dir)?.bytes(name)
     }
 
+    /// Where the store stands, for the caller to hold outside it
+    /// (`CipherMark`, `StoreCipher::expect`): the store's id, and the
+    /// sequence below which every commit was durable when the last call
+    /// that promises durability returned -- a `sync`, a `flush`, a commit
+    /// the policy synced -- and nothing past that, so a crash takes nothing
+    /// it names. Read after such a call returned; nothing for a store not
+    /// under a cipher.
+    pub fn cipher_mark(&self) -> Option<vault::CipherMark> {
+        let v = self.vault.as_ref()?;
+        Some(vault::CipherMark::new(
+            v.vault().store_id(),
+            self.wal.durable.max(self.flushed),
+        ))
+    }
+
     /// What the store has done with its cipher since it was opened, or
     /// nothing for a store that has none (`Encryption::Cipher`).
     pub fn cipher_counts(&self) -> Option<vault::CipherCounts> {
@@ -44143,6 +44162,7 @@ impl Db {
             upkeep_hand: Hand::Lend,
             upkeep_file_first: false,
             unsynced: 0,
+            flushed: 0,
             unframed_to: 0,
             phase_ns: [0; 3],
             draining: false,
@@ -44235,6 +44255,12 @@ impl Db {
         // cipher given to a store in the clear is refused, since the store
         // would go on in the clear. And a store under a cipher is refused
         // where it is given anything else.
+        // The mark the caller holds of the store, which the walk of the log
+        // holds where the history ends to (`StoreCipher::expect`).
+        let expect = match &opts.encryption {
+            Encryption::Cipher(c) => c.expected(),
+            _ => None,
+        };
         let held = match std::mem::take(&mut opts.encryption) {
             Encryption::None => {
                 dirkey::refuse_locked(dir)?;
@@ -45035,6 +45061,23 @@ impl Db {
         if named > from {
             return Err(Wal::named_past(named, from));
         }
+        // A store behind the mark the caller holds: taken back to an earlier
+        // copy of itself, or its log cut at a record's end, past commits a
+        // sync had made durable and the caller was told were. Nothing in
+        // the directory says a newer one existed; the mark does.
+        if let Some(mark) = expect {
+            if from < mark.seq() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "refused: the store's history ends at sequence {from}, and the mark the \
+                         caller holds says every commit below {} was durable: the store was \
+                         taken back, or its log cut; nothing was removed",
+                        mark.seq()
+                    ),
+                ));
+            }
+        }
         // The open has decided the store is what it reads: a marker of
         // v0.1.0's layout is written anew as of this one's, before anything
         // is removed and before the store writes a file of this layout's
@@ -45645,6 +45688,7 @@ impl Db {
             upkeep_hand: Hand::Lend,
             upkeep_file_first: false,
             unsynced: 0,
+            flushed: 0,
             unframed_to: 0,
             phase_ns: [0; 3],
             draining: false,
@@ -49735,6 +49779,15 @@ impl Db {
     /// flush after that lands nothing and answers it in words that say a
     /// seal failed and why, until the store is reopened (`SyncPolicy`).
     pub fn flush(&mut self) -> Result<()> {
+        self.flush_drain()?;
+        // Every commit so far is in a segment a slot on the device names:
+        // what a mark may say (`cipher_mark`).
+        self.flushed = self.flushed.max(self.wal.seq);
+        Ok(())
+    }
+
+    /// `flush`'s drain, whose `Ok` makes every commit before it durable.
+    fn flush_drain(&mut self) -> Result<()> {
         let _op = self.op();
         self.shared.drain_steps.stamp(0);
         self.commit_staged()?;
