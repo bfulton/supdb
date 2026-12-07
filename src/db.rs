@@ -71935,6 +71935,27 @@ mod put_index {
         }
     }
 
+    /// Seeds of two words chosen by hand, a count's pin or a test's, key
+    /// the table's hash as a draw does: every secret is spread from the
+    /// words (`Seed::from_words`), so seeds of the words 1 to 128 and twice
+    /// them walk over numbered keys as the reference family does.
+    #[test]
+    fn a_seed_of_small_words_walks_as_a_drawn_one() {
+        let keys: Vec<Vec<u8>> = (0..10_000usize)
+            .map(|i| format!("{i:016}").into_bytes())
+            .collect();
+        let reference = family(&keys, 128, |d, _, i| {
+            let s = splitmix(1_000_003 + d);
+            splitmix(splitmix(s ^ i as u64).wrapping_add(s))
+        });
+        let pinned = family(&keys, 128, |d, k, _| {
+            flatindex::Seed::from_words([d + 1, 2 * (d + 1)]).table_hash(k)
+        });
+        if let Err(e) = walks_as_random(&pinned, &reference) {
+            panic!("seeds of small words: {e}");
+        }
+    }
+
     /// A hint ahead of a probe asks for the probe's own slot: from the slot
     /// `hint_slot` names, the walk a probe takes reaches each key's entry
     /// before a vacant slot, where a slot taken from other bits of the hash
