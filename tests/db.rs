@@ -23547,7 +23547,14 @@ fn a_store_asleep_with_a_state_held_frees_it_at_the_holders_leave() {
         db.retired_states() > 0,
         "premise: the snapshot holds the state"
     );
+    let slept = idle(&h);
     held.set_isolation(Isolation::Latest);
+    assert_eq!(db.retired_states(), 0, "the release swept what it held");
+    assert_eq!(
+        idle(&h).wakes,
+        slept.wakes,
+        "the loop woke between its sleep and the release"
+    );
     let mut got = Vec::new();
     held.read_all(&7u32.to_be_bytes(), vf(&mut |v| got.push(v.to_vec())))
         .unwrap();
@@ -23558,6 +23565,110 @@ fn a_store_asleep_with_a_state_held_frees_it_at_the_holders_leave() {
         "the holder's leave swept what it held"
     );
     drop(held);
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A handle's read in flight, whose leave sweeps nothing, holding a state
+/// across the segment work's quiet sweep: the read is a callback the test
+/// holds open, and the state the writer retires under it.
+struct OpenRead {
+    go: std::sync::mpsc::Sender<()>,
+    done: std::thread::JoinHandle<()>,
+}
+
+fn open_read(db: &Db) -> OpenRead {
+    let r = db.reader().unwrap();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (inside, entered) = std::sync::mpsc::channel::<()>();
+    let done = std::thread::spawn(move || {
+        r.read_all(
+            &7u32.to_be_bytes(),
+            vf(&mut |_| {
+                let _ = inside.send(());
+                let _ = wait.recv();
+            }),
+        )
+        .unwrap();
+    });
+    entered.recv().unwrap();
+    OpenRead { go, done }
+}
+
+impl OpenRead {
+    fn end(self) {
+        self.go.send(()).unwrap();
+        self.done.join().unwrap();
+    }
+}
+
+/// A state retired under a read held open (`open_read`) as the store goes
+/// quiet: the quiet sweep finds the read's pin, which is no snapshot's,
+/// and the loop looks again at the floor instead of sleeping with no
+/// deadline; once the read ends, the next look frees the state and the
+/// loop sleeps.
+#[test]
+fn a_read_in_flight_across_a_quiet_sweep_is_looked_past_at_the_floor() {
+    let (d, mut db, h) = store_at_rest("idle-read", common::options());
+    let read = open_read(&db);
+    let before = db.retired_states();
+    db.put(&7u32.to_be_bytes(), b"later");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    assert!(
+        db.retired_states() > before,
+        "premise: a state the read holds"
+    );
+    let a = idle(&h);
+    wait_for("quiet sweeps that found the read", || {
+        idle(&h).quiet_sweeps >= a.quiet_sweeps + 2
+    });
+    let b = idle(&h);
+    assert_eq!(
+        b.sleeps + b.clock_sleeps,
+        a.sleeps + a.clock_sleeps,
+        "a sleep with a read holding a state: {a:?} then {b:?}"
+    );
+    read.end();
+    wait_for("the state freed at a look", || db.retired_states() == 0);
+    wait_for("a sleep once nothing waits", || {
+        let c = idle(&h);
+        c.sleeps + c.clock_sleeps > b.sleeps + b.clock_sleeps
+    });
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The race between the quiet sweep's look at the pins and a read's end,
+/// held wide by a seam (`Reader::hold_quiet_sweep`): the sweep past the
+/// barrier keeps the state the read holds, the read ends before the look,
+/// and the look finds no read in flight. The state is freed by the sweep
+/// the quiet sweep makes after its look, before the loop sleeps: the loop
+/// never sleeps with no deadline while a read that held something at its
+/// sweep stands, so there is no later event it waits on.
+#[test]
+fn a_read_ending_between_the_quiet_sweep_and_its_look_is_freed_before_the_sleep() {
+    let (d, mut db, h) = store_at_rest("idle-race", common::options());
+    let read = open_read(&db);
+    h.hold_quiet_sweep(true);
+    db.put(&7u32.to_be_bytes(), b"later");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    assert!(db.retired_states() > 0, "premise: a state the read holds");
+    wait_for("the quiet sweep held at its look", || {
+        h.quiet_sweep_holding()
+    });
+    assert!(db.retired_states() > 0, "premise: the sweep kept the state");
+    read.end();
+    let a = idle(&h);
+    h.hold_quiet_sweep(false);
+    wait_for("a sleep after the look", || {
+        let c = idle(&h);
+        c.sleeps + c.clock_sleeps > a.sleeps + a.clock_sleeps
+    });
+    assert_eq!(db.retired_states(), 0, "the sweep after the look freed it");
     drop(h);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);

@@ -26,6 +26,10 @@
 #                     the quiet sweep read the list empty, which the
 #                     reader's leave read past too, waits for a sweep that
 #                     never comes;
+#   the look at reads a quiet sweep's look at the pins gone, or its sweep
+#                     after the look (`sweep_quiet_lists`): a handle's read,
+#                     whose leave sweeps nothing, holds a state past the
+#                     sweep and leaves it behind as the thread sleeps;
 #   the publish       the compare-and-swap an unconditional swap
 #                     (`publish_over`): two publishers both replace the
 #                     state one of them read, which is retired twice;
@@ -78,6 +82,7 @@ db::loom_models::two_publishers_retire_each_replaced_state_once
 db::loom_models::a_stripe_reader_never_keeps_a_torn_copy
 db::loom_models::a_stripe_hold_excludes_another
 db::loom_models::a_retirement_beside_a_thread_going_quiet_leaves_nothing_behind
+db::loom_models::a_handles_read_ending_beside_a_quiet_sweep_leaves_nothing_behind
 "
 
 # run DIR TARGET LOG [FILTER...]: the models of DIR, the log to LOG; the
@@ -194,6 +199,33 @@ fn asleep_seen(flag: &crate::sync::AtomicBool) -> bool {
     let _ = flag.load(AtomicOrdering::SeqCst);
     false
 }
+EOF
+
+red relook src/db.rs db::loom_models::a_handles_read_ending_beside_a_quiet_sweep_leaves_nothing_behind \
+  "a retired state left behind past every pin" <<'EOF'
+    if rd.read_in_flight(below, snapshot) {
+        return QuietEnd::Floor;
+    }
+=>
+    if rd.read_in_flight(below, snapshot) && false {
+        return QuietEnd::Floor;
+    }
+EOF
+
+red resweep src/db.rs db::loom_models::a_handles_read_ending_beside_a_quiet_sweep_leaves_nothing_behind \
+  "a retired state left behind past every pin" <<'EOF'
+    if rd.read_in_flight(below, snapshot) {
+        return QuietEnd::Floor;
+    }
+    for l in lists {
+        l.sweep_past(rd);
+    }
+    QuietEnd::Sleep
+=>
+    if rd.read_in_flight(below, snapshot) {
+        return QuietEnd::Floor;
+    }
+    QuietEnd::Sleep
 EOF
 
 echo "loom: ok ($n models)"

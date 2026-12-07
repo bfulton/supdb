@@ -17451,6 +17451,17 @@ impl Readers {
         std::sync::atomic::compiler_fence(AtomicOrdering::SeqCst);
     }
 
+    /// Whether a pin older than `below` stands that is no snapshot's,
+    /// `snapshot` saying of a slot whether its pin is (`WriteCount`'s
+    /// flag, set after a snapshot's pin and cleared before its unpin): a
+    /// read in flight that may hold something retired before `below`.
+    fn read_in_flight(&self, below: u64, snapshot: impl Fn(usize) -> bool) -> bool {
+        self.slots.iter().enumerate().any(|(i, s)| {
+            let e = s.epoch.load(AtomicOrdering::SeqCst);
+            e != 0 && e != u64::MAX && e < below && !snapshot(i)
+        })
+    }
+
     /// A barrier on every thread of the process, for a thread about to go
     /// quiet with something retired and still waiting (`Shared::sweep_quiet`):
     /// whether there was one to issue. Under the model, a meeting with each
@@ -25327,6 +25338,9 @@ const KEPT_CHAINED: u8 = 32;
 /// `Shared::kept_hold`'s bit for the writer held between the two reads of
 /// its ask, in place of the freeze's (`Db::look_inside_a_freeze`).
 const KEPT_HOLD_ASK: u8 = 64;
+/// `Shared::kept_hold`'s bit for a quiet sweep held between its sweep and
+/// its look at the pins (`Reader::hold_quiet_sweep`).
+const KEPT_HOLD_QUIET: u8 = 128;
 
 /// What a publish keeps in `State::replaced`: the tables live from the
 /// upkeep's last look, `from` (`u64::MAX` before any), on, within `bytes`
@@ -42926,6 +42940,20 @@ impl Reader {
             .store(true, AtomicOrdering::Relaxed);
     }
 
+    /// A test's hold: a quiet sweep (`Shared::sweep_quiet`) waits between
+    /// its sweep past the barrier and its look at the pins that hold what
+    /// is left, while `on`.
+    #[doc(hidden)]
+    pub fn hold_quiet_sweep(&self, on: bool) {
+        Db::set_hold_bit(&self.shared.kept_hold, KEPT_HOLD_QUIET, on);
+    }
+
+    /// Whether a quiet sweep waits at `hold_quiet_sweep`: for a test.
+    #[doc(hidden)]
+    pub fn quiet_sweep_holding(&self) -> bool {
+        self.shared.kept_holding.load(AtomicOrdering::Acquire) & KEPT_HOLD_QUIET != 0
+    }
+
     /// The store's threads at rest, counted, from any handle of the store
     /// and from the writer: see `IdleWakes`.
     #[doc(hidden)]
@@ -55521,9 +55549,10 @@ impl Reader {
                 // their word, which the loop's top reads.
                 // The thread going quiet sweeps what is retired and waits,
                 // past a barrier on every thread (`Shared::sweep_quiet`), as
-                // the segment work's does; where there is no barrier, it
-                // polls at its back-off's top while anything waits.
-                if asleep && shared.sweep_quiet() {
+                // the segment work's does; where a read in flight holds
+                // what is left, or there is no barrier, it polls at its
+                // back-off's top while anything waits.
+                if asleep && matches!(shared.sweep_quiet(), QuietEnd::Floor | QuietEnd::NoBarrier) {
                     lend.state.fetch_and(!LEND_ASLEEP, AtomicOrdering::AcqRel);
                     asleep = false;
                 }
@@ -60075,6 +60104,10 @@ struct Maint {
     /// How many of the loop's looks at itself in a row have found nothing
     /// in flight and nothing owed (`Maint::second_look`).
     quiet_looks: u32,
+    /// The last quiet sweep left something retired that a read in flight
+    /// holds, or had no barrier to issue: the next turn's look goes quiet
+    /// again at once, off the look's once-a-second clock (`fall_asleep`).
+    quiet_relook: bool,
     /// When the last build was collected, for the trace's gap between one
     /// build and the next (`SUPDB_ZPAGES_TRACE`).
     z_last_collect: Option<std::time::Instant>,
@@ -60377,25 +60410,101 @@ impl Shared {
     /// no instruction added to a read. Whether something waits that this
     /// could not see to: no barrier to issue (a kernel without
     /// `membarrier`), where the caller keeps polling as it did.
-    fn sweep_quiet(&self) -> bool {
-        let rd = &self.readers;
-        let mut swept = 0;
-        let mut short = false;
-        for q in [
-            sweep_quiet_in(rd, &self.retired),
-            sweep_quiet_in(rd, &self.retired_z),
-            sweep_quiet_in(rd, &self.retired_forms),
-            sweep_quiet_in(rd, &self.retired_snaps),
-            sweep_quiet_in(rd, &self.retired_heads),
-        ] {
-            swept += usize::from(q != Quiet::Nothing);
-            short |= q == Quiet::NoBarrier;
-        }
-        if swept > 0 {
+    fn sweep_quiet(&self) -> QuietEnd {
+        let lists: [&dyn QuietList; 5] = [
+            &self.retired,
+            &self.retired_z,
+            &self.retired_forms,
+            &self.retired_snaps,
+            &self.retired_heads,
+        ];
+        let end = sweep_quiet_lists(
+            &self.readers,
+            &lists,
+            |slot| self.write_counts[slot].1.load(AtomicOrdering::SeqCst),
+            || Db::kept_held(self, KEPT_HOLD_QUIET),
+        );
+        if end != QuietEnd::Nothing {
             IdleCounts::add(&self.idle.quiet_sweeps);
         }
-        short
+        end
     }
+}
+
+/// How a quiet sweep ends (`sweep_quiet_lists`), and so how its thread
+/// sleeps.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum QuietEnd {
+    /// Nothing waited in any list.
+    Nothing,
+    /// Swept past a barrier on every thread, and nothing is left but what
+    /// a snapshot's pin holds, which its release sweeps: asleep with no
+    /// deadline.
+    Sleep,
+    /// Swept past the barrier, and a read in flight -- a pin that is no
+    /// snapshot's -- holds what is left: the thread looks again at the
+    /// floor (`MAINT_POLL`) until none does.
+    Floor,
+    /// Something waited and there is no barrier to issue: the thread polls
+    /// as it did before there was one.
+    NoBarrier,
+}
+
+/// A retire list as a quiet sweep reads and sweeps it.
+trait QuietList {
+    fn len_quiet(&self) -> usize;
+    fn sweep_past(&self, rd: &Readers);
+}
+
+impl<T> QuietList for RetireList<T> {
+    fn len_quiet(&self) -> usize {
+        RetireList::len_quiet(self)
+    }
+    fn sweep_past(&self, rd: &Readers) {
+        self.sweep(|low| rd.oldest_for(low));
+    }
+}
+
+/// The quiet sweep over `lists` (`Shared::sweep_quiet`), its flag raised
+/// by its caller: where anything waits, a barrier on every thread
+/// (`Readers::quiet_barrier`) and every list swept. What is left is held
+/// by pins that stood at the sweep. A snapshot's pin, which `snapshot`
+/// says of a slot, sweeps at its release (`Reader::release`); a read's pin
+/// in flight sweeps at no leave of a handle's (`Reader::leave_by`), so
+/// where one older than the epoch the barrier was issued at stands, the
+/// thread looks again at the floor. Where none does, every list is swept
+/// once more: a read whose pin held something at the first sweep and has
+/// ended since is past it now, and a pin taken since is at an epoch past
+/// everything that waits. `hold` is a test's seam between the first sweep
+/// and the look at the pins.
+fn sweep_quiet_lists(
+    rd: &Readers,
+    lists: &[&dyn QuietList],
+    snapshot: impl Fn(usize) -> bool,
+    hold: impl Fn(),
+) -> QuietEnd {
+    let waiting = || lists.iter().any(|l| l.len_quiet() > 0);
+    if !waiting() {
+        return QuietEnd::Nothing;
+    }
+    let below = rd.epoch.load(AtomicOrdering::SeqCst);
+    if !rd.quiet_barrier() {
+        return QuietEnd::NoBarrier;
+    }
+    for l in lists {
+        l.sweep_past(rd);
+    }
+    if !waiting() {
+        return QuietEnd::Sleep;
+    }
+    hold();
+    if rd.read_in_flight(below, snapshot) {
+        return QuietEnd::Floor;
+    }
+    for l in lists {
+        l.sweep_past(rd);
+    }
+    QuietEnd::Sleep
 }
 
 /// The flag a thread going quiet raises before its quiet sweep
@@ -60415,32 +60524,6 @@ fn raise_asleep(flag: &crate::sync::AtomicBool) {
 #[inline]
 fn asleep_seen(flag: &crate::sync::AtomicBool) -> bool {
     flag.load(AtomicOrdering::SeqCst)
-}
-
-/// One retire list's part of a quiet sweep (`Shared::sweep_quiet`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Quiet {
-    /// Nothing waited in it.
-    Nothing,
-    /// Swept past a barrier on every thread.
-    Swept,
-    /// Something waited and there is no barrier to issue.
-    NoBarrier,
-}
-
-/// `list`, about to be left by a thread going quiet, read past the flag
-/// its retirements read: where anything waits there, a barrier on every
-/// thread and the list swept (`Shared::sweep_quiet`). A barrier a list:
-/// five at most, at a sleep that finds every list waiting.
-fn sweep_quiet_in<T>(rd: &Readers, list: &RetireList<T>) -> Quiet {
-    if list.len_quiet() == 0 {
-        return Quiet::Nothing;
-    }
-    if !rd.quiet_barrier() {
-        return Quiet::NoBarrier;
-    }
-    list.sweep(|low| rd.oldest_for(low));
-    Quiet::Swept
 }
 
 /// `item`, which its caller has just replaced in what readers follow,
@@ -60759,6 +60842,21 @@ impl Maint {
     /// store, and a look at every turn of a busy store's loop cost the
     /// loads twelve thousand instructions by `cost`.
     fn second_look(&mut self) {
+        if std::mem::take(&mut self.quiet_relook) {
+            // A quiet sweep's look again at the floor (`fall_asleep`): off
+            // the second's clock, and asleep at once where nothing has come
+            // in flight meanwhile.
+            if self.idle_now() {
+                let wait = self.fall_asleep();
+                if let Some(d) = wait {
+                    std::thread::park_timeout(d);
+                }
+                self.awake(wait.is_none());
+            } else {
+                self.quiet_looks = 0;
+            }
+            return;
+        }
         let now = std::time::Instant::now();
         if self
             .short_last
@@ -60892,10 +60990,29 @@ impl Maint {
         }
         // After the flag, which a retirement from here on reads and wakes
         // the thread by (`Shared::owe`): what is retired and waits, swept
-        // past a barrier on every thread. Where there is no barrier to
-        // issue, the loop polls while anything waits, as it did.
-        if self.shared.sweep_quiet() {
-            return Some(self.poll_floor());
+        // past a barrier on every thread.
+        match self.shared.sweep_quiet() {
+            QuietEnd::Nothing | QuietEnd::Sleep => {}
+            // A read in flight holds what is left, and a handle's leave
+            // sweeps nothing: the loop looks again at the floor, its next
+            // turn's look made at once (`quiet_relook`), until no such pin
+            // stands. The sleeper bounds this wait, where CLAUDE.md has
+            // whoever changes the condition bound a sleeper's sleep: the
+            // condition's changer is every read's unpin, and to have it
+            // wake the loop would put a load and a test of the retire
+            // lists on every read of every handle. The wait is a read's
+            // length, at a poll of the floor, and only where a read held
+            // something retired as the loop went quiet.
+            QuietEnd::Floor => {
+                self.quiet_relook = true;
+                return Some(MAINT_POLL);
+            }
+            // No barrier to issue: the loop polls while anything waits, as
+            // it did before there was one.
+            QuietEnd::NoBarrier => {
+                self.quiet_relook = true;
+                return Some(self.poll_floor());
+            }
         }
         IdleCounts::add(if clock.is_some() {
             &self.shared.idle.clock_sleeps
@@ -61434,6 +61551,7 @@ impl Maint {
             merge_why: (0, false),
             short_last: None,
             quiet_looks: 0,
+            quiet_relook: false,
             z_last_collect: None,
             z_epoch: std::time::Instant::now(),
             z_last_step: None,

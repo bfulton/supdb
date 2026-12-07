@@ -23,7 +23,7 @@
 
 use super::{
     asleep_seen, publish_over, raise_asleep, retire_in, seq_begin, seq_kept, seq_write_begin,
-    shared_lock, shared_release, sweep_quiet_in, Quiet, Readers, RetireList,
+    shared_lock, shared_release, sweep_quiet_lists, QuietEnd, QuietList, Readers, RetireList,
 };
 use crate::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64};
 use loom::cell::UnsafeCell;
@@ -175,9 +175,28 @@ impl World {
 
     /// The thread that retires going quiet (`Shared::sweep_quiet`, as the
     /// segment work's sleep calls it).
+    /// A quiet sweep that finds a read in flight holding what is left
+    /// looks again (`Maint::fall_asleep`'s look at the floor) until it can
+    /// sleep. No pin of the models is a snapshot's.
     fn quiet(&self) {
-        let q = sweep_quiet_in(&self.readers, &self.retired);
-        assert_ne!(q, Quiet::NoBarrier, "the model has its barrier");
+        loop {
+            let lists: [&dyn QuietList; 1] = [&*self.retired];
+            match sweep_quiet_lists(&self.readers, &lists, |_| false, || {}) {
+                QuietEnd::Nothing | QuietEnd::Sleep => return,
+                QuietEnd::Floor => crate::sync::spin_loop(),
+                QuietEnd::NoBarrier => panic!("the model has its barrier"),
+            }
+        }
+    }
+
+    /// A handle's read (`Reader::leave_by`'s second branch): pinned, the
+    /// state read, unpinned, and no sweep, a handle's leave sweeping
+    /// nothing.
+    fn handle_read(&self, slot: usize) {
+        self.readers.pin(slot);
+        read(self.state.load(Acquire));
+        let _step = self.readers.landing.hold(slot);
+        self.readers.unpin(slot);
     }
 
     /// After every thread has ended: what is retired has all been freed,
@@ -263,6 +282,27 @@ fn a_retirement_beside_a_thread_going_quiet_leaves_nothing_behind() {
             // Woken: the thread turns, and goes quiet again.
             w.quiet();
         }
+        w.settled(1);
+    });
+}
+
+/// A handle's read against the thread going quiet: the read's pin holds
+/// what a publish retired, the quiet sweep past the barrier keeps it and
+/// looks at the pins, and the read's unpin, which sweeps nothing, comes
+/// before that look, after it, or between the look and the sleep. The
+/// thread looks again while the read stands (`QuietEnd::Floor`) and, once
+/// it does not, sweeps again before it sleeps: nothing is left once both
+/// have ended, though no sweep follows the read's.
+#[test]
+fn a_handles_read_ending_beside_a_quiet_sweep_leaves_nothing_behind() {
+    model(3, || {
+        let w = World::new(2);
+        let (rs, ws) = (w.claim(), w.claim());
+        let r = w.clone();
+        let reader = loom::thread::spawn(move || r.handle_read(rs));
+        w.publish(ws);
+        w.quiet();
+        reader.join().unwrap();
         w.settled(1);
     });
 }
