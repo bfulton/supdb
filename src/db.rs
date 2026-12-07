@@ -42940,7 +42940,8 @@ impl Reader {
             .store(true, AtomicOrdering::Relaxed);
     }
 
-    /// A test's hold: a quiet sweep (`Shared::sweep_quiet`) waits between
+    /// A test's hold: the segment work's quiet sweep (`Shared::sweep_quiet`,
+    /// `seam`; the upkeep thread's is not held) waits between
     /// its sweep past the barrier and its look at the pins that hold what
     /// is left, while `on`.
     #[doc(hidden)]
@@ -55552,7 +55553,12 @@ impl Reader {
                 // the segment work's does; where a read in flight holds
                 // what is left, or there is no barrier, it polls at its
                 // back-off's top while anything waits.
-                if asleep && matches!(shared.sweep_quiet(), QuietEnd::Floor | QuietEnd::NoBarrier) {
+                if asleep
+                    && matches!(
+                        shared.sweep_quiet(false),
+                        QuietEnd::Floor | QuietEnd::NoBarrier
+                    )
+                {
                     lend.state.fetch_and(!LEND_ASLEEP, AtomicOrdering::AcqRel);
                     asleep = false;
                 }
@@ -60399,18 +60405,11 @@ impl Shared {
     }
 
     /// What a thread about to go quiet does once, after it has raised the
-    /// flag a retirement reads (`owe`): where anything waits in a retire
-    /// list, a barrier on every thread (`Readers::quiet_barrier`), then
-    /// every list swept. A reader whose unpin came before the barrier
-    /// reached its thread is seen unpinned by the sweep after it; one whose
-    /// unpin came after reads each list's length past a full fence, sees
-    /// what waits there, and sweeps it at its leave; a pin the sweep still
-    /// finds is one that stands, and its leave sweeps. So nothing a reader
-    /// sweeps for is left waiting once every pin has left, with no poll and
-    /// no instruction added to a read. Whether something waits that this
-    /// could not see to: no barrier to issue (a kernel without
-    /// `membarrier`), where the caller keeps polling as it did.
-    fn sweep_quiet(&self) -> QuietEnd {
+    /// flag a retirement reads (`owe`): the quiet sweep over every retire
+    /// list (`sweep_quiet_lists`), which says how the thread may sleep.
+    /// `seam` where the segment work calls it, whose sweep a test may hold
+    /// (`Reader::hold_quiet_sweep`).
+    fn sweep_quiet(&self, seam: bool) -> QuietEnd {
         let lists: [&dyn QuietList; 5] = [
             &self.retired,
             &self.retired_z,
@@ -60422,7 +60421,11 @@ impl Shared {
             &self.readers,
             &lists,
             |slot| self.write_counts[slot].1.load(AtomicOrdering::SeqCst),
-            || Db::kept_held(self, KEPT_HOLD_QUIET),
+            || {
+                if seam {
+                    Db::kept_held(self, KEPT_HOLD_QUIET)
+                }
+            },
         );
         if end != QuietEnd::Nothing {
             IdleCounts::add(&self.idle.quiet_sweeps);
@@ -60991,7 +60994,7 @@ impl Maint {
         // After the flag, which a retirement from here on reads and wakes
         // the thread by (`Shared::owe`): what is retired and waits, swept
         // past a barrier on every thread.
-        match self.shared.sweep_quiet() {
+        match self.shared.sweep_quiet(true) {
             QuietEnd::Nothing | QuietEnd::Sleep => {}
             // A read in flight holds what is left, and a handle's leave
             // sweeps nothing: the loop looks again at the floor, its next
