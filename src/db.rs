@@ -14319,7 +14319,7 @@ impl Seg {
         // The common prefix, once, off the first key, so a seek's prefix
         // check reads no record.
         let mut key0_len = 0u32;
-        let (mut ord, ord_rebuilt) = Seg::open_ord(dir, name, &oname, &blob, lazy.as_deref_mut())
+        let (mut ord, ord_rebuilt) = Seg::open_ord(dir, name, &oname, &blob, &mut lazy)
             .map_err(|e| Seg::refused(dir, name, e))?;
         if let Some(first) = blob.key_at(0) {
             ord.learn_prefix(first);
@@ -14355,7 +14355,7 @@ impl Seg {
             };
             let (bloom, tombs) = match facts {
                 Some(f) => f,
-                None => Seg::facts_or_walk(&blob, &ord, lazy.as_deref_mut())?,
+                None => Seg::facts_or_walk(&blob, &ord, &mut lazy)?,
             };
             let Tombs { any: tombs, bare } = tombs;
             return Ok(Seg {
@@ -14450,7 +14450,7 @@ impl Seg {
         // is bounded where the level below it is not.
         let (bloom, tombs) = match facts {
             Some(f) => f,
-            None => Seg::facts_or_walk(&blob, &ord, lazy.as_deref_mut())?,
+            None => Seg::facts_or_walk(&blob, &ord, &mut lazy)?,
         };
         let Tombs { any: tombs, bare } = tombs;
         Ok(Seg {
@@ -14523,7 +14523,7 @@ impl Seg {
         name: &str,
         oname: &str,
         blob: &Blob<MmapBytes>,
-        mut lazy: Option<&mut SegLazy>,
+        lazy: &mut Option<Box<SegLazy>>,
     ) -> Result<(crate::ordindex::OrdIndex, bool)> {
         // Checked as it is read, the index's checksum and its top level are
         // left to its first use (`OrdIndex::open_deferred`): its open reads
@@ -14577,9 +14577,9 @@ impl Seg {
     fn facts_or_walk(
         blob: &Blob<MmapBytes>,
         ord: &crate::ordindex::OrdIndex,
-        lazy: Option<&mut SegLazy>,
+        lazy: &mut Option<Box<SegLazy>>,
     ) -> Result<(BlockedBloom, Tombs)> {
-        let Some(lazy) = lazy else {
+        let Some(lazy) = lazy.as_deref_mut() else {
             return Seg::bloom_and_tombs(blob);
         };
         match ord.facts().and_then(|f| stored_facts(f, blob.keys())) {
