@@ -219,6 +219,18 @@ checkpoint.
   open at the open is the one it was, and the first-read open wraps it. A
   merge's outputs are verified at their landing as before, and a form
   file's build verifies its source where the open did not.
+- **Checked at first read, a segment returns to the plain mapping once
+  every piece is verified.** The upkeep verifies the pieces no read has
+  touched, a batch at a time within a turn's budget, asking the kernel
+  ahead where the store reads ahead (`Maint::key_check_step`); a segment
+  whose every piece holds is opened again on its file's mapping with the
+  Bloom and tombstone flags its first open found, and published in its
+  place, found by its identity in the list as it stands
+  (`Maint::key_check_return`). A read pinned to the state before keeps
+  the checked reader it took. Once no segment is left to its reads the
+  store clears `ATTN_LAZY`, and a handle drops the route at its next read,
+  so its reads are a store's that verified at its open. A segment with a
+  failed piece is never returned, and the store keeps the route.
 - **Checked at first read, an open takes a level-0 piece's facts from its
   ordered index.** A level-0 piece's ordered index carries the Bloom and
   the tombstone flags its writer composed (`piece_facts`: the Bloom's

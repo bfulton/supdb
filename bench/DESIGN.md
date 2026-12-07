@@ -667,6 +667,28 @@ as the recovery's close left it on the device, its log included: the
 bytes an open reads before it can answer anything, which a store sized
 for its device pays at every restart.
 
+The default checks the key sections at the open, and its cold open's bytes
+are the price of that, accepted: a record lies inline in its key section, so
+the section is most of the store, and the open reads all of it, where an open
+checked at first read reads the ordered indexes' bytes (about eight a key,
+checked at every open) and the sections' headers. What the price buys is the
+reads after it. Checked at first read, a store's first reads fault its key
+sections in a page at a time and hash each piece as they meet it, and its
+time to warm, the open to the settle that has verified every piece and
+returned the segments to the plain mapping, is longer than the open that
+read everything at once; the warm rate after the return is the same. Paired
+in two sittings, the arms' order flipped, at three and ten million keys,
+ordered and shuffled, cold, the open checked at the open read 455-462 MB in
+188-245 ms at three million against 28 MB in 22-29 ms, and 1.51-1.57 GB in
+679-773 ms at ten million against 89-91 MB in 61-73 ms; the first thousand
+point reads after it took 0.6-1.0 ms at three million and 0.8-2.9 at ten
+million against 330-430 ms and 450-640 ms, and the time to warm 0.36-0.44 s
+against 2.8-3.2 s, and 1.30-1.42 s against 1.81-2.11 s
+(`RESTART_SHUFFLED=0|1 cargo run --release --example restart -- DIR SIZE 4
+supdb:open supdb:first`, and the arms the other way, at `b103833c`). An
+open checked at first read is the store's for a restart whose reads are few
+or late, and the default is the one whose reads come first.
+
 A supdb arm's recovery also records what its open replayed: the log's
 bytes it walked, the WAL's valid frames and the files of the runs of
 ordered ingest it took, and the live table's bytes the replay rebuilt
