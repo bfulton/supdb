@@ -11714,18 +11714,39 @@ fn owed_store(name: &str, away: bool) -> (PathBuf, Options, Db) {
     load(&mut db, first);
     db.hold_merge_landing(true);
     db.flush().unwrap();
-    assert_eq!(db.merges_in_flight(), 1, "{name}: the first flush's merge, held");
+    assert_eq!(
+        db.merges_in_flight(),
+        1,
+        "{name}: the first flush's merge, held"
+    );
     load(&mut db, second);
     let before = db.seal_waits();
-    assert_eq!((before.drains_owed, before.flush_owed_paid), (0, 0), "{name}");
+    assert_eq!(
+        (before.drains_owed, before.flush_owed_paid),
+        (0, 0),
+        "{name}"
+    );
     let watch = Watchdog::arm("a flush that does not partition joined the merge in flight");
     db.flush().unwrap();
     drop(watch);
     let after = db.seal_waits();
-    assert_eq!(after.drains_owed, 1, "{name}: the drain found the merge in flight");
-    assert_eq!(after.flush_owed_paid, 0, "{name}: paid before the merge landed");
-    assert_eq!(db.merges_in_flight(), 1, "{name}: the merge still in flight");
-    assert!(db.levels().1 >= 1, "{name}: the second flush's pieces stand");
+    assert_eq!(
+        after.drains_owed, 1,
+        "{name}: the drain found the merge in flight"
+    );
+    assert_eq!(
+        after.flush_owed_paid, 0,
+        "{name}: paid before the merge landed"
+    );
+    assert_eq!(
+        db.merges_in_flight(),
+        1,
+        "{name}: the merge still in flight"
+    );
+    assert!(
+        db.levels().1 >= 1,
+        "{name}: the second flush's pieces stand"
+    );
     (d, o, db)
 }
 
@@ -11776,7 +11797,11 @@ fn a_flush_that_does_not_partition_leaves_a_merge_in_flight_to_land() {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert_eq!(db.seal_waits().flush_owed_paid, 1, "away {away}: the landing paid what was owed");
+        assert_eq!(
+            db.seal_waits().flush_owed_paid,
+            1,
+            "away {away}: the landing paid what was owed"
+        );
         let (parts, pieces) = db.levels();
         assert!(
             parts >= 1 && pieces == 0,
@@ -11797,10 +11822,17 @@ fn a_settle_after_a_drain_that_owed_leaves_nothing_owed() {
         let (_d, _o, mut db) = owed_store(&format!("flush-owes-settle-{away}"), away);
         db.hold_merge_landing(false);
         db.settle().unwrap();
-        assert_eq!(db.seal_waits().flush_owed_paid, 1, "away {away}: the settle paid what was owed");
+        assert_eq!(
+            db.seal_waits().flush_owed_paid,
+            1,
+            "away {away}: the settle paid what was owed"
+        );
         assert_eq!(db.merges_in_flight(), 0, "away {away}: nothing in flight");
         let (parts, pieces) = db.levels();
-        assert!(parts >= 1 && pieces == 0, "away {away}: {parts} partitions, {pieces} pieces");
+        assert!(
+            parts >= 1 && pieces == 0,
+            "away {away}: {parts} partitions, {pieces} pieces"
+        );
         owed_every_key(&db, &format!("away {away}, settled"));
         db.close().unwrap();
     }
