@@ -10693,7 +10693,18 @@ mod tests {
     fn the_tuned_rocksdb_store_compacts_before_its_reads() {
         let root = std::env::temp_dir().join(format!("supdb-bench-levels-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let n = 30_000u64;
+        // A store whose one flush wrote level 0 alone: one level, and no
+        // file below it.
+        set_store_keys(30_000);
+        set_store_value(100);
+        let mut one = Rocks::create_tuned(&root.join("one")).unwrap();
+        one.write_batch(&[(b"k", &[1u8; 100][..])]).unwrap();
+        one.db.flush().unwrap();
+        assert_eq!(one.sst_levels(), Some((1, 0)));
+        drop(one);
+        // Enough flushes that their compactions outlast the writes: the
+        // sync is what waits them out.
+        let n = 300_000u64;
         set_store_keys(n);
         set_store_value(100);
         let mut e = Rocks::create_tuned(&root.join("rocks")).unwrap();
@@ -10719,7 +10730,7 @@ mod tests {
             "no file below level 0: the store never compacted"
         );
         assert!(levels >= 1);
-        for i in (0..n).step_by(97) {
+        for i in (0..n).step_by(997) {
             assert_eq!(e.get(&key(i)).unwrap(), 100, "key {i}");
         }
         drop(e);

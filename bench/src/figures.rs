@@ -1003,13 +1003,30 @@ mod tests {
                 "{n} is the ids' copy"
             );
         }
-        let mut long = row("20260104T000000Z", "New Host");
-        long.value_size = 1024;
-        long.write(&runs).unwrap();
-        let with_long = root.join("figs-long");
-        render_all(&runs, &with_long, Scale::Quick).unwrap();
-        assert_eq!(names(&with_long.join(LATEST)), names(&latest));
-        assert_eq!(names(&with_long.join(LATEST_IDS)), names(&ids_dir));
+        for keys in [
+            crate::workload::KeyShape::Numbered,
+            crate::workload::KeyShape::Ids,
+        ] {
+            let mut long = row("20260104T000000Z", "New Host");
+            long.value_size = 1024;
+            long.keys = keys;
+            long.write(&runs).unwrap();
+            let with_long = root.join("figs-long");
+            let _ = std::fs::remove_dir_all(&with_long);
+            render_all(&runs, &with_long, Scale::Quick).unwrap();
+            for (dir, of) in [(LATEST, &newer), (LATEST_IDS, &ids)] {
+                assert!(!names(&with_long.join(dir)).is_empty());
+                for n in names(&with_long.join(dir)) {
+                    let text = std::fs::read_to_string(with_long.join(dir).join(&n)).unwrap();
+                    assert!(text.contains(&of.class()), "{dir}/{n} is {}'s", of.class());
+                    assert!(
+                        !text.contains("/v1024"),
+                        "{dir}/{n} is no row of other values"
+                    );
+                }
+            }
+            std::fs::remove_file(runs.join("quick").join(long.file_name())).unwrap();
+        }
         // Alone under a runs directory, the row of ids is what there is.
         let only = root.join("runs-ids");
         ids.write(&only).unwrap();

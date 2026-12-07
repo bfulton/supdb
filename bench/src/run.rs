@@ -8371,17 +8371,20 @@ mod tests {
     /// more often than there were commits.
     #[test]
     fn reads_beside_a_rewrite_are_timed_and_see_each_commit() {
-        let plan = Plan::new(Scale::Quick, vec![], 5_000, 4);
+        let plan = Plan::new(Scale::Quick, vec![], 5_500, 4);
         let payload = Payload::new(100, 0.5, 0xE1);
         let mut e = rewriting(100, false);
-        let b = beside_rewrite(&mut e, "rewriting", 5_000, &plan, &payload).unwrap();
-        assert_eq!(e.batches, 5, "a store's worth in batches of a thousand");
-        assert_eq!(b.commits, 5);
+        let b = beside_rewrite(&mut e, "rewriting", 5_500, &plan, &payload).unwrap();
+        assert_eq!(
+            e.batches, 6,
+            "a store's worth in batches of a thousand, the last short"
+        );
+        assert_eq!(b.commits, 6);
         assert!(b.reads > 0 && b.reads_s > 0.0);
         let fresh = e.freshened.load(std::sync::atomic::Ordering::Relaxed);
         assert!(
-            (1..=5).contains(&fresh),
-            "freshened {fresh} times over 5 commits"
+            (1..=6).contains(&fresh),
+            "freshened {fresh} times over 6 commits"
         );
         assert!(b.read_p50_us <= b.read_p99_us && b.read_p99_us <= b.read_p999_us);
         assert!(
@@ -8403,6 +8406,11 @@ mod tests {
         let mut e = rewriting(100, false);
         let (_, _, p99) = load(&mut e, 2_500, &plan, &payload, |i| i).unwrap();
         assert_eq!(e.batches, 3);
+        assert!(p99 >= 2_000.0, "{p99}");
+        // Full batches alone.
+        let mut e = rewriting(100, false);
+        let (_, _, p99) = load(&mut e, 2_000, &plan, &payload, |i| i).unwrap();
+        assert_eq!(e.batches, 2);
         assert!(p99 >= 2_000.0, "{p99}");
         let mut e = rewriting(100, false);
         let (_, _, p99) = load(&mut e, 10, &plan, &payload, |i| i).unwrap();
