@@ -60534,7 +60534,7 @@ impl Maint {
     fn idle_now(&mut self) -> bool {
         // A drain's owed scheduling (`flush_owed`) is owed to a merge in
         // flight, which the first term asks after: the last landing takes
-        // it (`join_merge`).
+        // it (`Maint::join_merge`).
         debug_assert!(!self.flush_owed || !self.compacting.is_empty());
         if !(self.sealing.is_empty()
             && self.compacting.is_empty()
@@ -68641,11 +68641,28 @@ impl Maint {
         self.compacting.iter().any(|m| m.handle.is_finished())
     }
 
+    /// Collect merge `i` (`land_merge`), and where it is the last in
+    /// flight, schedule what a drain left owed while it ran
+    /// (`flush_owed`): taken before the landing and paid after it, so that
+    /// nothing is left owed with nothing in flight to pay it, a landing
+    /// that fails included.
+    fn join_merge(&mut self, i: usize) -> Result<()> {
+        let owed = self.compacting.len() == 1 && std::mem::take(&mut self.flush_owed);
+        self.land_merge(i)?;
+        if owed {
+            SealCounts::add(&self.shared.seal_counts.flush_owed_paid, 1);
+            self.flush_schedule()?;
+        }
+        Ok(())
+    }
+
     /// Collect merge `i`: swap its outputs in, name them in the manifest --
     /// the atomic instant -- and only then delete the inputs. The merges
     /// still in flight hold none of its inputs, so the set it publishes
-    /// keeps theirs live for their own landings.
-    fn join_merge(&mut self, i: usize) -> Result<()> {
+    /// keeps theirs live for their own landings. Inlined into its one
+    /// caller, as the body it was.
+    #[inline(always)]
+    fn land_merge(&mut self, i: usize) -> Result<()> {
         let Merging {
             inputs,
             handle,
@@ -68657,10 +68674,6 @@ impl Maint {
         self.shared
             .in_merge
             .store(self.compacting.len(), AtomicOrdering::Release);
-        // A drain's owed scheduling is taken with the last merge in flight
-        // and paid once it has landed (`flush_owed`): owed is never left
-        // with nothing in flight to pay it, a failed landing's included.
-        let owed = self.compacting.is_empty() && std::mem::take(&mut self.flush_owed);
         if self.compacting.is_empty() {
             self.flush_merge = false;
         }
@@ -68748,12 +68761,6 @@ impl Maint {
             .seal_counts
             .merge_ns
             .fetch_add(t.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
-        // What a drain left owed while this merge ran, scheduled at the
-        // last landing of those in flight (`flush_owed`).
-        if owed {
-            SealCounts::add(&self.shared.seal_counts.flush_owed_paid, 1);
-            self.flush_schedule()?;
-        }
         Ok(())
     }
 }
