@@ -103,10 +103,14 @@ fn main() {
         b.commit().expect("commit beside");
         b.sync().expect("sync beside");
         b.settle().expect("settle beside");
-        assert!(
-            b.partition_ranges().len() > 1,
-            "the store beside is cut: its names carry long fences"
-        );
+        // The premise, read off the directory as any release lays it out:
+        // a partition there under the short form a name past a
+        // directory's length is given (`vault::fitted`).
+        let fitted = std::fs::read_dir(&beside_dir)
+            .expect("the store beside")
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains("-="));
+        assert!(fitted, "the store beside is cut: its names carry long fences");
         b
     });
     let sink = round(&dir, opts, n, long);
