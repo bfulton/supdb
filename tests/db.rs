@@ -1953,15 +1953,18 @@ fn ord_names(d: &std::path::Path) -> Vec<String> {
 }
 
 /// Checked as it is read (`KeyCheck::AtFirstRead`), an open leaves each
-/// segment's ordered index to the segment's first use of it, and takes a
-/// level-0 piece's Bloom and tombstone flags from the facts its index
+/// segment's ordered index's checksum to the index's first use, and takes
+/// a level-0 piece's Bloom and tombstone flags from the facts its index
 /// carries rather than walking the piece (`Db::level0_facts_walked`). An
 /// index damaged on the device -- a flipped byte, in its heads or in its
-/// facts -- is no refusal: the facts that do not check out are walked for,
-/// the index is rebuilt in memory from the segment's keys at its first use
-/// and counted (`Db::ord_rebuilt`), every key and every deletion reads as
-/// written, and nothing is written over the damaged files, which an open
-/// that checks at the open then rebuilds as the writer wrote them.
+/// facts, as a power cut leaves an index a merge wrote unsynced -- is no
+/// refusal: the facts that do not check out are walked for, the heads are
+/// composed again in memory from the segment's keys at the index's first
+/// use and counted (`Db::ord_rebuilt`), every key and every deletion reads
+/// as written, and nothing is written over the damaged files, which an
+/// open that checks at the open then rebuilds as the writer wrote them. A
+/// header whose prefix is not the keys' is the one damage the heads cannot
+/// be composed again under, and every read of the store answers it.
 #[test]
 fn a_store_checked_at_first_read_opens_its_indexes_at_their_first_use() {
     let opts = |check: supdb::KeyCheck| Options {
@@ -2011,6 +2014,19 @@ fn a_store_checked_at_first_read_opens_its_indexes_at_their_first_use() {
         assert_eq!(n, 2_000 - 2_000usize.div_ceil(7));
         assert_eq!(read_vec(db, b"key-00500"), vec![b"v-500".to_vec()]);
         assert!(read_vec(db, b"key-00497").is_empty());
+        // A scan from inside the keys' range: a seek of every index past the
+        // prefix check, which a scan from the empty key is answered by.
+        let mut got = Vec::new();
+        db.scan(b"key-01000", 3, kv(&mut |k, _| got.push(k.to_vec())))
+            .unwrap();
+        assert_eq!(
+            got,
+            [
+                b"key-01000".to_vec(),
+                b"key-01002".to_vec(),
+                b"key-01003".to_vec()
+            ]
+        );
     };
 
     // Whole: every piece's facts from its index, and nothing rebuilt.
@@ -2070,9 +2086,40 @@ fn a_store_checked_at_first_read_opens_its_indexes_at_their_first_use() {
     assert_eq!(db.ord_rebuilt(), ords.len() as u64);
     reads_whole(&db);
     db.close().unwrap();
+    for (n, bytes) in ords.iter().zip(&written) {
+        assert_eq!(
+            &std::fs::read(d.join(n)).unwrap(),
+            bytes,
+            "{n} rebuilt differently"
+        );
+    }
     let db = Db::open(&d, opts(supdb::KeyCheck::AtFirstRead)).unwrap();
     reads_whole(&db);
     assert_eq!(db.ord_rebuilt(), 0, "the rebuilt files read whole");
+    drop(db);
+
+    // A header's prefix that is not the keys' (`pfx`, the third word):
+    // opened, the heads under it not to be composed again, and answered.
+    for n in &ords {
+        let mut bytes = std::fs::read(d.join(n)).unwrap();
+        assert_eq!(bytes[16], 5, "the keys share `key-0`");
+        bytes[16] = 4;
+        std::fs::write(d.join(n), &bytes).unwrap();
+    }
+    let db = Db::open(&d, opts(supdb::KeyCheck::AtFirstRead)).unwrap();
+    let e = db
+        .scan(b"key-01000", 3, |_, _| {})
+        .err()
+        .expect("the damage answered");
+    assert!(
+        e.to_string()
+            .contains("ordered index's checksum does not match"),
+        "the refusal names the index: {e}"
+    );
+    assert!(
+        db.read_all(b"key-00500", |_| {}).is_err(),
+        "every read after it is refused"
+    );
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }

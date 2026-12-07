@@ -565,20 +565,6 @@ impl MmapBytes {
         Ok(MmapBytes::from_map(unsafe { memmap2::Mmap::map(&file)? }))
     }
 
-    /// `bytes` copied into an anonymous mapping of their own, read-only
-    /// once filled: for a structure built in memory that its readers take
-    /// as they take a file's mapping (an ordered index rebuilt at a
-    /// segment's first seek, `db::Seg::ord`).
-    pub(crate) fn anon_copy(bytes: &[u8]) -> Result<MmapBytes> {
-        let mut m = memmap2::MmapMut::map_anon(bytes.len().max(1))?;
-        m[..bytes.len()].copy_from_slice(bytes);
-        let map = m.make_read_only()?;
-        let mut b = MmapBytes::from_map(map);
-        b.lend = bytes.len() as u64;
-        b.len = bytes.len() as u64;
-        Ok(b)
-    }
-
     /// A mapping already made, under the contract `open` takes.
     pub fn from_map(map: memmap2::Mmap) -> MmapBytes {
         MmapBytes {

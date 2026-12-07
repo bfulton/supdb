@@ -833,6 +833,9 @@ impl<'a> Sect<'a> for &'a [u8] {
     }
 }
 
+/// Failures of pieces read lazily, in this process (`blob::key_damage_seen`).
+pub static KEY_DAMAGE_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The pieces of a section held whole that a reader verifies as it first
 /// touches them (`Checked`), where the open verified none
 /// (`blob::BlobOptions::verify_index_lazily`): the row's place and the
@@ -841,9 +844,6 @@ impl<'a> Sect<'a> for &'a [u8] {
 /// between threads; a piece verified twice by two of them is a race nobody
 /// loses, and a piece that failed stays failed: its bit is never set, and
 /// every touch of it fails again.
-/// Failures of pieces read lazily, in this process (`blob::key_damage_seen`).
-pub static KEY_DAMAGE_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 pub struct PieceChecks {
     /// Where the row begins in the section: the bytes the pieces cover.
     crc_off: usize,
@@ -2760,33 +2760,11 @@ impl FlatIndex {
         key: &[u8],
         h: u64,
     ) -> Option<Option<CompactFixed<'a>>> {
-        self.find_fixed_hashed_with(sec, key, h, |_, _| true)
-    }
-
-    /// `find_fixed_hashed` with every span of the section it reads held to
-    /// `ok` first, by its section-relative bounds: a slot before its word
-    /// is read, a record's header before it is parsed and the record whole
-    /// before it is lent. A span `ok` refuses ends the search with `None`,
-    /// as a record of another shape does, and the caller reads the key the
-    /// general way, where the refusal is answered (`PieceChecks`). The
-    /// unchecked search passes a test that is always true, compiled away.
-    #[inline(always)]
-    pub(crate) fn find_fixed_hashed_with<'a>(
-        &self,
-        sec: &'a [u8],
-        key: &[u8],
-        h: u64,
-        ok: impl Fn(usize, usize) -> bool,
-    ) -> Option<Option<CompactFixed<'a>>> {
         let hash = sec.get(self.hash.0..self.hash.1)?;
         let recs = sec.get(self.recs.0..self.recs.1)?;
         let tag = ((h >> 56) | 1) & 0xff;
         let mut s = (h as usize) & self.mask;
         for _ in 0..self.hash_cap {
-            let at = self.hash.0 + s * SLOT;
-            if !ok(at, at + 8) {
-                return None;
-            }
             let packed = rd_u64(hash, s * SLOT)?;
             if packed == 0 {
                 return Some(None);
@@ -2794,14 +2772,7 @@ impl FlatIndex {
             if packed >> 56 == tag {
                 let off = (packed & 0x00ff_ffff_ffff_ffff) as usize;
                 self.ask_record(recs, off);
-                let r = self.recs.0.checked_add(off)?;
-                if !ok(r, r.checked_add(4)?) {
-                    return None;
-                }
                 let c = compact_fixed_tomb_at(recs, off)?;
-                if !ok(r, self.recs.0.checked_add(c.next)?) {
-                    return None;
-                }
                 if key_eq(c.key, key) {
                     return Some(Some(c));
                 }
@@ -2827,21 +2798,7 @@ impl FlatIndex {
         h: u64,
         f: &mut impl FnMut(&[u8]),
     ) -> Option<u64> {
-        self.read_fixed_hashed_with(sec, key, h, f, |_, _| true)
-    }
-
-    /// `read_fixed_hashed` with its spans held to `ok`
-    /// (`find_fixed_hashed_with`).
-    #[inline]
-    pub fn read_fixed_hashed_with(
-        &self,
-        sec: &[u8],
-        key: &[u8],
-        h: u64,
-        f: &mut impl FnMut(&[u8]),
-        ok: impl Fn(usize, usize) -> bool,
-    ) -> Option<u64> {
-        Some(match self.find_fixed_hashed_with(sec, key, h, ok)? {
+        Some(match self.find_fixed_hashed(sec, key, h)? {
             Some(c) => each_fixed(c.run, c.records, f),
             None => 0,
         })
