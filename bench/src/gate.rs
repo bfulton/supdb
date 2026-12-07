@@ -142,17 +142,34 @@ pub fn is_comparator(arm: &str) -> bool {
     )
 }
 
-/// Whether a quantity moves with the machine. The byte ratios are counts
-/// of what the engine wrote and stored -- they came back identical to
-/// three decimals across hosts that moved every rate by half, and the
+/// Whether an arm's quantity moves with the machine. The byte ratios are
+/// counts of what the engine wrote and stored -- they came back identical
+/// to three decimals across hosts that moved every rate by half, and the
 /// device's count of the load repeats between reps to a fortieth at ten
 /// thousand keys and three places at three hundred thousand -- so they
-/// are judged whatever the floors say. Everything else is a rate or a
-/// latency, and a bounded row's counts per operation are the device's
-/// and the kernel's as much as the engine's: readahead, reclaim and the
-/// host's cache of reads move every one of them.
-pub fn machine_dependent(quantity: &str) -> bool {
-    !matches!(quantity, "device_bytes_per_byte" | "bytes_on_disk_per_byte")
+/// are judged whatever the floors say, but for the device's bytes of an
+/// arm whose ingest run a hand-off cuts (`cut_by_hand_off`): where the
+/// hand-off cuts the run depends on how fast the host runs the writer
+/// against it, so the run's length moves by whole writes with the host,
+/// and a hosted quick row on a host out of band read four of those cells
+/// worse by one 124,024-byte write of the run file, every other file's
+/// bytes and syncs identical. Everything else is a rate or a latency, and
+/// a bounded row's counts per operation are the device's and the
+/// kernel's as much as the engine's: readahead, reclaim and the host's
+/// cache of reads move every one of them.
+pub fn machine_dependent(arm: &str, quantity: &str) -> bool {
+    match quantity {
+        "bytes_on_disk_per_byte" => false,
+        "device_bytes_per_byte" => cut_by_hand_off(arm),
+        _ => true,
+    }
+}
+
+/// The arms whose ordered ingest writes a run a hand-off cuts: the
+/// buffered arm and its kin (`supdb-ingest*`) and the arms of the held
+/// log (`supdb-held*`).
+fn cut_by_hand_off(arm: &str) -> bool {
+    arm.starts_with("supdb-ingest") || arm.starts_with("supdb-held")
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -555,7 +572,7 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
         if f.verdict != Verdict::Regressed
             || is_floor(&f.workload)
             || is_comparator(&f.arm)
-            || !machine_dependent(&f.quantity)
+            || !machine_dependent(&f.arm, &f.quantity)
         {
             continue;
         }
@@ -972,6 +989,68 @@ mod tests {
         assert_eq!(ratio.verdict, Verdict::Regressed, "{text}");
     }
 
+    /// The device's bytes of an arm whose ingest a hand-off cuts move with
+    /// the host: a row of `supdb-ingest` whose device bytes sit one run
+    /// write above every prior row's reads no verdict on a host out of
+    /// band, and worse on one in band; the same shift on `supdb`, whose
+    /// writes no timing cuts, reads worse on either.
+    #[test]
+    fn device_bytes_cut_by_a_hand_off_move_with_the_host() {
+        let device = |mut r: Row, v: f64| {
+            for arm in ["supdb", "supdb-ingest", "supdb-heldnoframes"] {
+                r.measurements.push(Measurement {
+                    workload: "load".into(),
+                    arm: arm.into(),
+                    guarantee: Guarantee::Durable,
+                    size: Some(100_000),
+                    quantity: "device_bytes_per_byte".into(),
+                    unit: "B/B".into(),
+                    samples: vec![v; 5],
+                });
+            }
+            r
+        };
+        let dir = fixture_with_control(6);
+        for p in std::fs::read_dir(dir.join("quick")).unwrap() {
+            let p = p.unwrap().path();
+            device(Row::read(&p).unwrap(), 1.3925).write(&dir).unwrap();
+        }
+        let shifted = |wal: f64, scan: f64, mem: f64| {
+            let r = row(
+                "20260201T000000Z",
+                4,
+                [100.0, 101.0, 99.0, 100.5, 100.0],
+                [5.0, 5.2, 4.9, 5.1, 5.0],
+            );
+            // One write of the run file, 124,024 bytes over 100,000
+            // records of 116, above the window's 1.3925.
+            device(with_control(r, wal, scan, mem, 1.44), 1.3925 + 0.0107)
+        };
+        let verdict = |rep: &Report, arm: &str| {
+            rep.findings
+                .iter()
+                .find(|f| f.arm == arm && f.quantity == "device_bytes_per_byte")
+                .expect("the device's bytes are a finding")
+                .verdict
+                .clone()
+        };
+        let out = gate(&shifted(600_000.0, 6.0e9, 1_800_000.0), &dir).unwrap();
+        assert!(!out.host_out_of_band().is_empty(), "{}", out.render());
+        assert_eq!(verdict(&out, "supdb-ingest"), Verdict::NoVerdict);
+        assert_eq!(verdict(&out, "supdb-heldnoframes"), Verdict::NoVerdict);
+        assert_eq!(verdict(&out, "supdb"), Verdict::Regressed);
+        let inband = gate(&shifted(1_000_000.0, 9.0e9, 3_000_000.0), &dir).unwrap();
+        assert!(inband.host_out_of_band().is_empty(), "{}", inband.render());
+        assert_eq!(verdict(&inband, "supdb-ingest"), Verdict::Regressed);
+        assert_eq!(verdict(&inband, "supdb-heldnoframes"), Verdict::Regressed);
+        assert_eq!(verdict(&inband, "supdb"), Verdict::Regressed);
+        assert!(machine_dependent("supdb-ingest", "device_bytes_per_byte"));
+        assert!(!machine_dependent("supdb", "device_bytes_per_byte"));
+        assert!(!machine_dependent("supdb-ingest", "bytes_on_disk_per_byte"));
+        assert!(!machine_dependent("lmdb-nosync", "device_bytes_per_byte"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The control in band is the case the gate exists for.
     #[test]
     fn a_regression_on_a_machine_in_band_still_fails() {
@@ -1295,7 +1374,7 @@ mod tests {
                 format!("{base}_lag100pct"),
             ] {
                 assert_eq!(higher_is_better(&q), Some(false), "{q}");
-                assert!(machine_dependent(&q), "{q}");
+                assert!(machine_dependent("supdb", &q), "{q}");
                 assert_eq!(crate::run::count_of(&q), Some(base), "{q}");
             }
         }
