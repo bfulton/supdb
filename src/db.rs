@@ -607,44 +607,72 @@ pub enum BackgroundIo {
     Idle,
 }
 
-/// Lower the calling thread's I/O priority to the idle class. Linux only;
-/// elsewhere a no-op. A failure is ignored on purpose: a scheduler that does
-/// not honour classes leaves the writes where they were, which is a fact
-/// about the host that the measurement records rather than an error.
+/// What a thread of the store's asks of the block layer for its own I/O
+/// (`io_priority`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IoAsk {
+    /// The idle class: served behind everything else, the commit path's
+    /// barrier above all, and under mq-deadline behind it for as long as
+    /// its aging allows, ten seconds by default; under BFQ with no bound.
+    /// A seal's and a merge's under `BackgroundIo::Idle`.
+    Idle,
+    /// The best-effort class at its lowest priority, seven: served after
+    /// the store's other threads' requests, and never starved by either
+    /// scheduler. The form builder's and the warm thread's, which take the
+    /// store's locks across the I/O they issue -- a store kept in one
+    /// file holds its table across a growth's `fallocate` and copy
+    /// (`onefile::ExtFile::grow`) -- so that a writer waiting on one of
+    /// those locks waits for I/O the device serves.
+    Low,
+}
+
+/// Ask the block layer for the calling thread's I/O priority (`IoAsk`).
+/// Linux only; elsewhere a no-op. A failure is ignored on purpose: a
+/// scheduler that does not honour classes leaves the writes where they
+/// were, which is a fact about the host that the measurement records
+/// rather than an error.
 // The door (tests/data/door.txt): not a file: a thread's I/O class.
 #[allow(clippy::disallowed_methods)]
-fn idle_io_priority() {
+fn io_priority(ask: IoAsk) {
+    // The class in bits 13 and up of the priority value, the level in the
+    // bits below: idle is 3, best effort 2.
+    let _ = ask;
     #[cfg(target_os = "linux")]
+    // SAFETY: a call that takes no pointer, on the calling thread's own
+    // I/O priority (IOPRIO_WHO_PROCESS = 1, who = 0 is this thread).
     unsafe {
-        // IOPRIO_WHO_PROCESS = 1, who = 0 is this thread, class IDLE = 3
-        // sits in bits 13 and up of the priority value.
+        let value: libc::c_int = match ask {
+            IoAsk::Idle => 3 << 13,
+            IoAsk::Low => (2 << 13) | 7,
+        };
         let _ = libc::syscall(
             libc::SYS_ioprio_set,
             1 as libc::c_int,
             0 as libc::c_int,
-            (3 << 13) as libc::c_int,
+            value,
         );
     }
 }
 
-/// The calling thread's I/O class as the kernel reports it: 3 idle, 2 best
-/// effort, 1 real time, 0 none, which the kernel serves as best effort at
-/// the thread's nice level. Zero where the call is not had or fails.
+/// The calling thread's I/O class and its level as the kernel reports
+/// them: the class 3 idle, 2 best effort, 1 real time, 0 none, which the
+/// kernel serves as best effort at the thread's nice level, and the level
+/// within it. Zeros where the call is not had or fails.
 // The door (tests/data/door.txt): not a file: a thread's I/O class.
 #[allow(clippy::disallowed_methods)]
-fn io_priority_class() -> u64 {
+fn io_priority_class() -> (u64, u64) {
     #[cfg(target_os = "linux")]
     unsafe {
         let v = libc::syscall(libc::SYS_ioprio_get, 1 as libc::c_int, 0 as libc::c_int);
         if v < 0 {
-            0
+            (0, 0)
         } else {
-            (v as u64) >> 13
+            ((v as u64) >> 13, (v as u64) & 0x1fff)
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        0
+        (0, 0)
     }
 }
 
@@ -1106,9 +1134,13 @@ pub struct ZCounts {
     /// on the thread after it chose: 3 idle, 2
     /// best effort, 0 none, which is best effort at the thread's nice.
     pub build_io_class: u64,
+    /// The level within that class the kernel reported for the last build
+    /// thread: 7 where it asked the lowest best-effort level
+    /// (`Options::zpages_build_low_io`).
+    pub build_io_level: u64,
     /// Whether the kernel reported the last build thread in the idle
-    /// scheduling class, read on the thread after it chose: 1 where it
-    /// was, 0 where it kept its store's (`Options::zpages_build_idle`).
+    /// scheduling class, read on the thread before its build: never, since
+    /// no thread of the store takes that class.
     pub build_cpu_idle: u64,
     /// The raw record bytes the builds asked for ahead of their walks
     /// (`ZBUILD_AHEAD`).
@@ -4300,19 +4332,18 @@ pub struct Options {
     /// conversion's file in the cache as it is written.
     #[doc(hidden)]
     pub zpages_convert_drops_output: bool,
-    /// Whether the form builder's thread takes the idle scheduling class
-    /// over a store in the clear (`idle_cpu_priority`), which it does: the
-    /// forms are derived data, built behind the readers' cores. A test's
-    /// seam: false keeps the thread in its store's class, for a test whose
-    /// subject is what the builder makes and not when it is given a core.
-    /// The idle class runs only where nothing else wants the core, and
-    /// beside four busy threads on four cores the differential fuzz's
-    /// conversions, each a build, came to none or one in twenty-four seeds
-    /// where thirty-two land on a quiet machine, and its own check that a
-    /// partition changed form failed four runs of six. The class the
-    /// kernel reports is counted (`ZCounts::build_cpu_idle`).
+    /// Whether the form builder's thread and the warm thread ask the block
+    /// layer for the best-effort class at its lowest level, seven, which
+    /// they do: the forms are derived data, written and read behind the
+    /// store's other I/O. Neither thread leaves the store's scheduling
+    /// class: each takes locks the store's other threads wait on, and a
+    /// thread of the idle class holding one is a wait as long as the
+    /// busiest core's work (`pager::idle_class_refused`). A test's seam:
+    /// false keeps both in the store's I/O class. The class and level the
+    /// kernel reports are counted (`ZCounts::build_io_class`,
+    /// `ZCounts::build_io_level`).
     #[doc(hidden)]
-    pub zpages_build_idle: bool,
+    pub zpages_build_low_io: bool,
     /// The stride form takes a partition whose keys are numbers with gaps
     /// between them, and keys of hex digits with it (`zfile::BuildPlan::
     /// stride_sparse`, `zpages::StrideSparse`). The form as it shipped holds
@@ -4759,7 +4790,7 @@ impl Default for Options {
             zpages_stride_trust_built: true,
             zpages_stride_convert: true,
             zpages_convert_drops_output: true,
-            zpages_build_idle: true,
+            zpages_build_low_io: true,
             zpages_stride_sparse: false,
             zpages_stride_sparse_waits: true,
         }
@@ -23256,7 +23287,7 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
     } = plan;
     let mut steps = MergeSteps::new();
     if background_io == BackgroundIo::Idle {
-        idle_io_priority();
+        io_priority(IoAsk::Idle);
     }
     let opened = merge_open_inputs(
         &dir,
@@ -32999,6 +33030,7 @@ impl Reader {
             warm_collected: get(&ev.warm_collected),
             job_ends: get(&ev.job_ends),
             build_io_class: get(&ev.build_io_class),
+            build_io_level: get(&ev.build_io_level),
             build_cpu_idle: get(&ev.build_cpu_idle),
             build_ahead_bytes: get(&ev.build_ahead_bytes),
             build_cancelled: get(&ev.build_cancelled),
@@ -49182,7 +49214,7 @@ impl Db {
         let jobs_mapped = opts.maps();
         let job = move |readable: &SealReadable| -> Result<Vec<String>> {
             if background_io == BackgroundIo::Idle {
-                idle_io_priority();
+                io_priority(IoAsk::Idle);
             }
             let counts = &shared.seal_counts;
             let t_job = std::time::Instant::now();
@@ -54372,57 +54404,6 @@ fn cpu_class_idle() -> bool {
     #[cfg(not(target_os = "linux"))]
     {
         false
-    }
-}
-
-/// A probe's, taken out after its pairing: the form builder's and the warm
-/// thread's classes from the environment. `SUPDB_PROBE_IO=be7` asks the
-/// best-effort I/O class at priority 7 where the idle one was asked;
-/// `SUPDB_PROBE_CPU` is `nice0` (the normal class), `nice19` (the normal
-/// class at nice 19), or unset, the idle class where `idle` says.
-#[allow(clippy::disallowed_methods)]
-fn probe_background(idle: bool) {
-    let io = std::env::var("SUPDB_PROBE_IO").unwrap_or_default();
-    if io == "be7" {
-        #[cfg(target_os = "linux")]
-        // SAFETY: a call on the calling thread's own I/O priority.
-        unsafe {
-            let _ = libc::syscall(
-                libc::SYS_ioprio_set,
-                1 as libc::c_int,
-                0 as libc::c_int,
-                ((2 << 13) | 7) as libc::c_int,
-            );
-        }
-    } else {
-        idle_io_priority();
-    }
-    match std::env::var("SUPDB_PROBE_CPU").unwrap_or_default().as_str() {
-        "nice0" => {}
-        "nice19" => {
-            #[cfg(target_os = "linux")]
-            // SAFETY: a call on the calling thread's own nice value.
-            unsafe {
-                let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
-                let _ = libc::setpriority(libc::PRIO_PROCESS, tid, 19);
-            }
-        }
-        _ => {
-            if idle {
-                idle_cpu_priority();
-            }
-        }
-    }
-}
-
-/// Put the calling thread in the idle scheduling class, which runs only
-/// when nothing else wants the core. Linux only; elsewhere a no-op, and
-/// a failure is ignored on purpose, as `idle_io_priority` ignores its.
-fn idle_cpu_priority() {
-    #[cfg(target_os = "linux")]
-    unsafe {
-        let param: libc::sched_param = std::mem::zeroed();
-        let _ = libc::sched_setscheduler(0, libc::SCHED_IDLE, &param);
     }
 }
 
@@ -67832,30 +67813,32 @@ impl Maint {
         // temp name as a build nobody had started.
         zfile::ZEvents::add(&ev.build_starts, 1);
         let io_ev = shared.clone();
-        let build_idle = self.opts.zpages_build_idle;
+        let low_io = self.opts.zpages_build_low_io;
         let live = shared.life.job();
         let spawned = std::thread::Builder::new()
             .name("supdb-zbuild".into())
             .spawn(move || {
                 let _live = live;
                 // Derived data, built when the store is short of memory
-                // and the readers are faulting: the readers' cores first,
-                // and the device's queue too; the class the kernel reports
-                // is counted.
-                let cpu_idle = build_idle && matches!(file, zfile::SegSrc::File(_));
-                probe_background(cpu_idle);
-                io_ev
-                    .z
-                    .build_io_class
-                    .store(io_priority_class(), AtomicOrdering::Relaxed);
-                // Not for a segment read through the cache of a store
-                // under a cipher, which the build holds from its first read
-                // to its last (`pager::Hold`): the idle class runs only when
-                // nothing else wants the core, and the cache gives nothing
-                // back while a hold stands, so a builder off its core
-                // beside four busy threads held the evictor 120 to 400 ms
-                // while the segment work took a merge's outputs in whole,
-                // and the cache held five to nine times its budget.
+                // and the readers are faulting: the device's queue after
+                // the store's other threads, at the lowest best-effort
+                // level and not in the idle class, and the core in the
+                // store's own class. The builder takes what every thread of
+                // the store waits on -- the map lock of the process at each
+                // mapping, a store's table of files in one data file, a
+                // cache's hold under a cipher -- and a thread of the idle
+                // class holding one runs only when nothing else wants its
+                // core: a builder off its core beside four busy threads
+                // held the cipher's evictor 120 to 400 ms. Under debug
+                // assertions the locks refuse a thread of that class
+                // (`pager::idle_class_refused`). The class and level the
+                // kernel reports are counted.
+                if low_io {
+                    io_priority(IoAsk::Low);
+                }
+                let (class, level) = io_priority_class();
+                io_ev.z.build_io_class.store(class, AtomicOrdering::Relaxed);
+                io_ev.z.build_io_level.store(level, AtomicOrdering::Relaxed);
                 io_ev
                     .z
                     .build_cpu_idle
@@ -68229,11 +68212,16 @@ impl Maint {
         let shared = self.shared.clone();
         let hold = self.shared.zbuild_hold.clone();
         let live = self.shared.life.job();
+        let low_io = self.opts.zpages_build_low_io;
         let spawned = std::thread::Builder::new()
             .name("supdb-zwarm".into())
             .spawn(move || {
                 let _live = live;
-                probe_background(true);
+                // As the builder's: the lowest best-effort level, in the
+                // store's own scheduling class (`Maint::z_start`).
+                if low_io {
+                    io_priority(IoAsk::Low);
+                }
                 // A test's hold before the warm reads anything; in a store
                 // that was crashed the warm ends there, its work undone.
                 let r = if zbuild_hold_wait(&hold, ZHOLD_WARM, Some(&shared.life)) {

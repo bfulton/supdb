@@ -6485,6 +6485,8 @@ pub(super) struct ZEvents {
     /// The I/O class the kernel reported for the last build thread
     /// (`ZCounts::build_io_class`).
     pub build_io_class: AtomicU64,
+    /// The level within it (`ZCounts::build_io_level`).
+    pub build_io_level: AtomicU64,
     /// Whether the kernel reported the last build thread in the idle
     /// scheduling class (`ZCounts::build_cpu_idle`).
     pub build_cpu_idle: AtomicU64,

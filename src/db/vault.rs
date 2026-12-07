@@ -5803,7 +5803,7 @@ pub(crate) mod tests {
     }
 
     /// The calling thread put in the scheduling class `policy`, as
-    /// `db::idle_cpu_priority` puts a thread in the idle one.
+    /// a form builder once put itself in the idle one.
     #[cfg(debug_assertions)]
     fn set_policy(policy: libc::c_int) {
         // SAFETY: a parameter block owned here, for the calling thread.
@@ -5816,7 +5816,30 @@ pub(crate) mod tests {
         assert_eq!(unsafe { libc::sched_getscheduler(0) }, policy);
     }
 
-    /// A thread of the idle scheduling class takes none of the locks a
+    /// The calling thread put in the idle I/O class, as a seal or a merge
+    /// puts itself under `BackgroundIo::Idle`.
+    #[cfg(debug_assertions)]
+    fn set_io_idle() {
+        // SAFETY: calls that take no pointer, on the calling thread's own
+        // I/O priority (IOPRIO_WHO_PROCESS = 1, who = 0 is this thread).
+        let (set, got) = unsafe {
+            let set = libc::syscall(
+                libc::SYS_ioprio_set,
+                1 as libc::c_int,
+                0 as libc::c_int,
+                (3 << 13) as libc::c_int,
+            );
+            (
+                set,
+                libc::syscall(libc::SYS_ioprio_get, 1 as libc::c_int, 0 as libc::c_int),
+            )
+        };
+        assert_eq!(set, 0, "ioprio_set: {}", Error::last_os_error());
+        assert_eq!(got >> 13, 3);
+    }
+
+    /// A thread of the idle scheduling class, or of the idle I/O class,
+    /// takes none of the locks a
     /// store's file operations take (`pager::idle_class_refused`): the
     /// door's registry of stores in one file and of stores under a cipher,
     /// a vault's table of files and a data file's table, each refused at
@@ -5855,22 +5878,29 @@ pub(crate) mod tests {
                 ),
             ]
         };
-        for (what, take) in takes() {
-            let r = std::thread::spawn(move || {
-                set_policy(libc::SCHED_IDLE);
-                take();
-            })
-            .join();
-            let e = r.expect_err(what);
-            let said = e
-                .downcast_ref::<String>()
-                .cloned()
-                .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
-                .unwrap_or_default();
-            assert!(
-                said.contains(&format!("idle scheduling class holds {what}")),
-                "{what}: {said}"
-            );
+        // In the idle scheduling class, and then in the idle I/O class.
+        for (cpu, class) in [(true, "idle scheduling class"), (false, "idle I/O class")] {
+            for (what, take) in takes() {
+                let r = std::thread::spawn(move || {
+                    if cpu {
+                        set_policy(libc::SCHED_IDLE);
+                    } else {
+                        set_io_idle();
+                    }
+                    take();
+                })
+                .join();
+                let e = r.expect_err(what);
+                let said = e
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_default();
+                assert!(
+                    said.contains(&format!("{class} holds {what}")),
+                    "{what}: {said}"
+                );
+            }
         }
         for (_, take) in takes() {
             std::thread::spawn(move || {

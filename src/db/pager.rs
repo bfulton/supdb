@@ -270,7 +270,8 @@ impl Drop for Hold {
 /// in which the segment work took a merge's outputs in whole, and the
 /// cache held five to nine times its budget. A thread cannot leave the
 /// class again without a privilege the store does not ask for, so a
-/// thread that will hold stays out of it (`db::idle_cpu_priority`).
+/// thread that will hold stays out of it, and no thread of the store
+/// enters it (`db::IoAsk`).
 #[inline]
 fn idle_class_holds_nothing() {
     idle_class_refused(
@@ -280,7 +281,9 @@ fn idle_class_holds_nothing() {
 }
 
 /// Under debug assertions, that the calling thread, about to take `what`,
-/// is not in the idle scheduling class (`SCHED_IDLE`): a lock a thread of
+/// is not in the idle scheduling class (`SCHED_IDLE`), nor in the idle
+/// I/O class, whose requests a block layer serves behind everyone else's,
+/// under BFQ with no bound: a lock a thread of
 /// the normal class waits on, held by a thread the kernel runs only when
 /// nothing else wants its core, is a wait as long as the busiest core's
 /// work, and a thread cannot leave the class again without a privilege the
@@ -299,6 +302,16 @@ pub(crate) fn idle_class_refused(what: &str) {
             policy,
             libc::SCHED_IDLE,
             "a thread of the idle scheduling class holds {what}"
+        );
+        // SAFETY: as above, a read of the calling thread's own I/O
+        // priority (IOPRIO_WHO_PROCESS = 1, who = 0 is this thread): the
+        // class in bits 13 and up, 3 the idle one.
+        let io = unsafe { libc::syscall(libc::SYS_ioprio_get, 1 as libc::c_int, 0 as libc::c_int) };
+        assert_ne!(
+            io >> 13,
+            3,
+            "a thread of the idle I/O class holds {what}: the block layer serves its requests \
+             behind everything else, and whoever waits on the lock waits for them too"
         );
     }
     #[cfg(not(all(debug_assertions, target_os = "linux")))]
@@ -3812,7 +3825,7 @@ mod tests {
     }
 
     /// The calling thread put in the scheduling class `policy`: the
-    /// test's, as `db::idle_cpu_priority` does for a form builder. Its one
+    /// test's, as a form builder once took the idle one. Its one
     /// caller is a test of a check made under debug assertions.
     #[cfg(debug_assertions)]
     fn set_policy(policy: libc::c_int) {
