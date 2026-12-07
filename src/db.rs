@@ -54121,6 +54121,7 @@ impl Db {
             zfile::build(&self.dir.join(&seg.name), &out, id, end, &{
                 let mut plan =
                     zfile::BuildPlan::new(self.opts.zpages_min_bytes, self.opts.zpages_drop_behind);
+                plan.rides = self.opts.one_file;
                 plan.ahead = ZBUILD_AHEAD;
                 plan.group_bytes = zpages::ZGROUP_BYTES;
                 plan.coding = self.opts.z_coding();
@@ -67250,6 +67251,7 @@ impl Maint {
             self.opts.zpages_min_bytes,
             self.opts.zpages_drop_behind && past,
         );
+        plan.rides = self.opts.one_file;
         plan.drop_output = !past;
         (plan.stride_sparse, plan.stride_sparse_later) = self.z_sparse_now();
         plan.ahead = ZBUILD_AHEAD;
@@ -68210,6 +68212,7 @@ impl Maint {
             self.opts.zpages_min_bytes,
             self.opts.zpages_drop_behind && (!dormant || past),
         );
+        plan.rides = self.opts.one_file;
         // A conversion's file goes the same way where the option says
         // (`Options::zpages_convert_drops_output`), and is asked back
         // where it is taken in: the pages a write leaves in the cache

@@ -7443,6 +7443,12 @@ pub(super) struct BuildPlan {
     /// controller has not bought, beside a raw form that fits its budget,
     /// whose reads want the cache the file would take.
     pub drop_output: bool,
+    /// The store is kept in one file, whose manifest lists a file only
+    /// once a sync of the data file has covered it: the build's file rides
+    /// that sync (`vault::ride`) and syncs nothing of its own before its
+    /// name, which a store of files makes durable at the directory's next
+    /// sync (`name_built`).
+    pub rides: bool,
     /// The store's test seams (`Options::zpages_inject`), of which a build
     /// reads the drops it is not to ask (`ZInject::skip_drops`).
     pub inject: Option<std::sync::Arc<ZInject>>,
@@ -7515,6 +7521,7 @@ impl BuildPlan {
             hold: None,
             life: None,
             drop_output: false,
+            rides: false,
             inject: None,
             stride: StrideAsk::No,
             stride_spans: None,
@@ -7932,14 +7939,19 @@ fn name_built(
     }
     // The bytes before the name, the sync's result checked here: a build
     // whose sync failed is a build that failed, its file removed, and no
-    // name of it is made.
-    let t = std::time::Instant::now();
-    super::vault::open(tmp)
-        .and_then(|f| f.sync_data())
-        .inspect_err(|_| {
-            let _ = super::vault::remove_file(tmp);
-        })?;
-    b.sync_us = (t.elapsed().as_micros() as u64).max(1);
+    // name of it is made. A store kept in one file names a file only once
+    // a sync of its data file has covered it, and the file rides that
+    // sync (`vault::ride`), as an ordered index does.
+    let rides = plan.rides;
+    if !rides {
+        let t = std::time::Instant::now();
+        super::vault::open(tmp)
+            .and_then(|f| f.sync_data())
+            .inspect_err(|_| {
+                let _ = super::vault::remove_file(tmp);
+            })?;
+        b.sync_us = (t.elapsed().as_micros() as u64).max(1);
+    }
     super::vault::rename(tmp, out).inspect_err(|_| {
         let _ = super::vault::remove_file(tmp);
     })?;
@@ -7954,7 +7966,7 @@ fn name_built(
     ) {
         let skip = || plan.drop_skipped();
         let cold: Option<&dyn Fn() -> bool> = plan.drop_output.then_some(&skip);
-        let d = super::vault::persist_form(dir, seg, form, true, cold).inspect_err(|_| {
+        let d = super::vault::persist_form(dir, seg, form, !rides, cold).inspect_err(|_| {
             let _ = super::vault::remove_file(out);
         })?;
         b.drops.add(d.asks, d.left);

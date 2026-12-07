@@ -10475,8 +10475,8 @@ fn builds_ahead_at_landing_start_past_the_percent_and_only_from_resident_records
                 c.ahead_cold,
                 c.build_synced
             ),
-            (0, 0, 0, 0, 0),
-            "{what}: dormant, none cold, kept dirty and not synced: {c:?}"
+            (0, 0, 0, 0, c.builds),
+            "{what}: dormant, none cold, and each file synced before its name: {c:?}"
         );
         let page = 4096usize;
         let (mut cached, mut pages) = (0usize, 0usize);
@@ -18433,11 +18433,11 @@ fn the_controller_converts_a_partition_between_the_block_and_the_stride_forms() 
             (1, 0, 0),
             "{what}: {c:?}"
         );
-        // The conversion's file is kept and serves at once: synced by its
-        // build, where the store's own builds, which keep theirs, sync none.
+        // Every file synced by its build before its name, the
+        // conversion's among them.
         assert_eq!(
-            c.build_synced, 1,
-            "{what}: the conversion's file synced: {c:?}"
+            c.build_synced, c.builds,
+            "{what}: every build's file synced: {c:?}"
         );
         let before = c.stride_reads;
         check(
@@ -18491,11 +18491,11 @@ fn the_controller_converts_a_partition_between_the_block_and_the_stride_forms() 
             "{what}: every partition in the block form again: {:?}",
             strides(&db)
         );
-        // By a build, synced as the one that brought it in was.
+        // By a build, synced as every build's file is.
         let c = db.zpage_counts();
         assert_eq!(
             (c.build_starts, c.build_synced),
-            (asked + 1, 2),
+            (asked + 1, c.builds),
             "{what}: the way back a build: {c:?}"
         );
         check(&r, &model, &keys, &format!("{what}: after"));
