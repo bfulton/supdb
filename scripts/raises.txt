@@ -244,3 +244,6 @@ tests/data/cost-entries.txt	Reader::set_wait_floor	0	1	the woken waits: a test s
 tests/data/door.txt	cfgout src/sync.rs <file>	0	1	the pins, the publish and a stripe's hold under loom (ROADMAP, "The pins and the stripes under a model checker"): the protocols' atomics are the model checker's under cfg(loom), brought in where the door's build brings in std's
 tests/data/door.txt	cfgout src/sync.rs mod model	0	1	the same: the model checker's atomics, wrapped so that a SeqCst write is followed by a SeqCst fence, the mapping loom needs to read the pins' Dekker pair
 tests/data/cost-entries.txt	Reader::idle_counts	0	1	a test seam that counts the turns and sleeps of an idle store's segment work and upkeep thread and what woke them, at no key, entry, block or step of an operation
+tests/data/couplings.txt	src/db.rs pager code	40	41	a snapshot's release unpins sequentially consistent (Readers::unpin_snapshot), the release's half of the pair with the quiet sweep's look, and keeps the unpin's pager::debug_pinned hook as Readers::unpin does
+tests/data/cost-entries.txt	Reader::hold_quiet_sweep	0	1	a test seam that holds the segment work's quiet sweep between its sweep and its look at the pins, at no key, entry, block or step of an operation
+tests/data/cost-entries.txt	Reader::quiet_sweep_holding	0	1	a test seam that reads whether the quiet sweep waits at that hold
