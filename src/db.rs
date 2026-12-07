@@ -51134,6 +51134,14 @@ impl Db {
         self.state().forms_at.load(AtomicOrdering::Acquire)
     }
 
+    /// A test's: the slots the reader table has made, its first array's
+    /// and its chunks', which grows only where a handle finds every slot
+    /// taken (`Grown`).
+    #[doc(hidden)]
+    pub fn reader_slots_made(&self) -> usize {
+        self.shared.readers.slots.iter().count()
+    }
+
     /// PROTOTYPE: how many states a publish replaced are still held for a
     /// reader, for a test to hold the reader table to its word.
     pub fn retired_states(&self) -> usize {
