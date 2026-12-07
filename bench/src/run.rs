@@ -3730,8 +3730,11 @@ fn one_pass(
         // Last on this store and after its counts are read, since it
         // rewrites the store once more under a snapshot and times nothing;
         // in core alone, since what the snapshot keeps under a bound is
-        // what a pass's group is killed for.
-        if passes.lag && plan.bound.is_none() {
+        // what a pass's group is killed for; and on Linux alone, since
+        // both its quantities are read from `/proc` -- the files removed
+        // and still held (`held_deleted_bytes`) and the anonymous bytes --
+        // and read zero elsewhere, a hold that held nothing.
+        if passes.lag && plan.bound.is_none() && cfg!(target_os = "linux") {
             snapshot_held = snapshot_hold(e.as_mut(), arm, dir, size, &km, plan, payload)?;
         }
         drop(e);
@@ -8862,6 +8865,11 @@ mod tests {
         plan.passes = Passes::parse("load,lag").unwrap();
         for arm in ["supdb", "lmdb-nosync"] {
             let one = one_pass(arm, &root.join(arm), 2_000, 1, &plan, &payload, None).unwrap();
+            // Off Linux there is no `/proc` to read what a hold kept from.
+            if !cfg!(target_os = "linux") {
+                assert!(one.snapshot_held.is_none(), "{arm}: a cell off Linux");
+                continue;
+            }
             let held = one
                 .snapshot_held
                 .unwrap_or_else(|| panic!("{arm}: no cell"));
