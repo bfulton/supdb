@@ -5325,6 +5325,8 @@ fn the_second_forms_settle_is_woken_by_a_warms_end() {
         "warms and no build: {c:?}"
     );
     assert!(c.job_ends > ends, "the warms' ends counted: {c:?}");
+    // A thread's I/O class is Linux's: elsewhere the counts read zeros.
+    #[cfg(target_os = "linux")]
     assert_eq!(
         (c.warm_io_class, c.warm_io_level),
         (2, 7),
