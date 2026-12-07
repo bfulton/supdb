@@ -1973,7 +1973,9 @@ fn a_store_checked_at_first_read_opens_its_indexes_at_their_first_use() {
         ..common::files(common::options())
     };
     let d = dir("ord-first-use");
-    let mut db = Db::create(&d, opts(supdb::KeyCheck::AtOpen)).unwrap();
+    // Written under the check at first read: its pieces' indexes carry
+    // their facts (`SegmentOptions::index_facts`).
+    let mut db = Db::create(&d, opts(supdb::KeyCheck::AtFirstRead)).unwrap();
     for k in 0u32..2_000 {
         db.append(
             format!("key-{k:05}").as_bytes(),
@@ -2080,12 +2082,16 @@ fn a_store_checked_at_first_read_opens_its_indexes_at_their_first_use() {
         );
     }
 
-    // Checked at the open, the indexes are rebuilt as the writer wrote
-    // them, facts included.
-    let db = Db::open(&d, opts(supdb::KeyCheck::AtOpen)).unwrap();
+    // Opened under the check at first read, the indexes are rebuilt as
+    // the writer wrote them, facts included, at an open that finds them
+    // missing: an open that checks at the open does the same of torn ones.
+    for n in &ords {
+        std::fs::remove_file(d.join(n)).unwrap();
+    }
+    let db = Db::open(&d, opts(supdb::KeyCheck::AtFirstRead)).unwrap();
     assert_eq!(db.ord_rebuilt(), ords.len() as u64);
     reads_whole(&db);
-    db.close().unwrap();
+    drop(db);
     for (n, bytes) in ords.iter().zip(&written) {
         assert_eq!(
             &std::fs::read(d.join(n)).unwrap(),
@@ -2093,10 +2099,15 @@ fn a_store_checked_at_first_read_opens_its_indexes_at_their_first_use() {
             "{n} rebuilt differently"
         );
     }
-    let db = Db::open(&d, opts(supdb::KeyCheck::AtFirstRead)).unwrap();
+    let db = Db::open(&d, opts(supdb::KeyCheck::AtOpen)).unwrap();
     reads_whole(&db);
     assert_eq!(db.ord_rebuilt(), 0, "the rebuilt files read whole");
-    drop(db);
+    assert_eq!(
+        db.level0_facts_walked(),
+        (0, pieces as u64),
+        "their facts too"
+    );
+    db.close().unwrap();
 
     // A header's prefix that is not the keys' (`pfx`, the third word):
     // opened, the heads under it not to be composed again, and answered.

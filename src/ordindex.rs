@@ -325,26 +325,12 @@ impl Builder {
     }
 
     /// The file's bytes: a header, one head a key, a checksum.
-    pub fn finish(self) -> Vec<u8> {
-        self.finish_with(None)
-    }
-
-    /// `finish` with the facts a segment's open takes from its index
-    /// (`Composer::finish_with`).
-    pub fn finish_with(mut self, facts: Option<&[u8]>) -> Vec<u8> {
+    pub fn finish(mut self) -> Vec<u8> {
         self.starts.push(self.bytes.len() as u32);
         let (starts, bytes) = (&self.starts, &self.bytes);
-        let n = self.n;
-        let key_at = |i: usize| &bytes[starts[i] as usize..starts[i + 1] as usize];
-        let mut c = if n == 0 {
-            Composer::new(0, &[], &[])
-        } else {
-            Composer::new(n, key_at(0), key_at(n - 1))
-        };
-        for i in 0..n {
-            c.push(key_at(i));
-        }
-        c.finish_with(facts)
+        Builder::finish_from(self.n, &|i| {
+            &bytes[starts[i] as usize..starts[i + 1] as usize]
+        })
     }
 
     /// `finish` for keys a caller holds elsewhere -- `n` of them, in key
@@ -417,27 +403,11 @@ impl Composer {
     }
 
     /// The file's bytes: a header, one head a key, a checksum.
-    pub fn finish(self) -> Vec<u8> {
-        self.finish_with(None)
-    }
-
-    /// `finish` with `facts` between the heads and the checksum, named in
-    /// the header (`FACTS_AT`): what a segment's open takes from its index
-    /// rather than walking the segment for it (`db::Seg::open_full`, a
-    /// level-0 piece's Bloom and tombstone flags), covered by the file's
-    /// checksum and by a checksum of their own its reader takes.
-    pub fn finish_with(mut self, facts: Option<&[u8]>) -> Vec<u8> {
+    pub fn finish(mut self) -> Vec<u8> {
         assert_eq!(
             self.pushed, self.n,
             "an ordered index of every key it was told of"
         );
-        if let Some(f) = facts {
-            let at = self.out.len() as u64;
-            self.out.extend_from_slice(f);
-            self.out[FACTS_AT..FACTS_AT + 8].copy_from_slice(&at.to_le_bytes());
-            self.out[FACTS_LEN_AT..FACTS_LEN_AT + 8]
-                .copy_from_slice(&(f.len() as u64).to_le_bytes());
-        }
         let w = |out: &mut Vec<u8>, at: usize, v: u64| {
             out[at..at + 8].copy_from_slice(&v.to_le_bytes());
         };
@@ -463,6 +433,27 @@ impl Composer {
         self.out.extend_from_slice(&crc.to_le_bytes());
         self.out
     }
+}
+
+/// An index's bytes as a `Builder` or a `Composer` finished them, with
+/// `facts` laid between the heads and the checksum and named in the header
+/// (`FACTS_AT`): what a segment's open takes from its index rather than
+/// walking the segment for it (`db::Seg::open_full`, a level-0 piece's
+/// Bloom and tombstone flags). The checksum is taken again over the whole,
+/// the facts covered by it and by a checksum of their own. A step after the
+/// finish and not in it, so that an index written without facts is
+/// composed as it always was.
+pub(crate) fn with_facts(mut bytes: Vec<u8>, facts: &[u8]) -> Vec<u8> {
+    debug_assert!(bytes.len() >= HEADER + 4, "a finished index");
+    let body = bytes.len() - 4;
+    bytes.truncate(body);
+    let at = bytes.len() as u64;
+    bytes.extend_from_slice(facts);
+    bytes[FACTS_AT..FACTS_AT + 8].copy_from_slice(&at.to_le_bytes());
+    bytes[FACTS_LEN_AT..FACTS_LEN_AT + 8].copy_from_slice(&(facts.len() as u64).to_le_bytes());
+    let crc = crc32(&bytes);
+    bytes.extend_from_slice(&crc.to_le_bytes());
+    bytes
 }
 
 /// Where a file's facts lie (`FACTS_AT`): none where both words are zero;
@@ -611,6 +602,7 @@ impl OrdIndex {
     /// bytes a `Builder` composed (`bytes::MmapBytes::anon_copy`).
     /// Its checksum and its top level are left to the first read of its
     /// heads where `defer` says so (`open_deferred`).
+    #[inline(always)]
     pub(crate) fn over(map: MmapBytes, keys: usize, defer: bool) -> Result<OrdIndex> {
         // A mapping that lends by the piece (`Bytes::piecewise`: a store
         // under a cipher's, whose bytes are decrypted as they are asked

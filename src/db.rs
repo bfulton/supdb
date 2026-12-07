@@ -13441,6 +13441,13 @@ pub struct SegmentOptions {
     /// Off.
     #[doc(hidden)]
     pub buffers_mapped: bool,
+    /// Whether a level-0 piece's ordered index carries the Bloom and the
+    /// tombstone flags its writer composed (`piece_facts`), for an open
+    /// that takes them from there rather than walking the piece: a store's
+    /// that checks its sections as they are read (`KeyCheck::AtFirstRead`),
+    /// as a `Db` sets it for its jobs. Off, the index is as it was.
+    #[doc(hidden)]
+    pub index_facts: bool,
 }
 
 impl SegmentOptions {
@@ -13570,6 +13577,7 @@ impl Default for SegmentOptions {
             fail_helper_syncs: None,
             helper_fault: None,
             buffers_mapped: false,
+            index_facts: false,
         }
     }
 }
@@ -13586,7 +13594,15 @@ impl Default for SegmentOptions {
 /// tombstone, and whether the keys are deferred -- kept by the table that
 /// streams them and handed to the finish, the ordered index composed from
 /// there too.
-struct PieceWriter(Box<SegmentWriter>, crate::ordindex::Builder, Tombs, bool);
+struct PieceWriter(
+    Box<SegmentWriter>,
+    crate::ordindex::Builder,
+    Tombs,
+    bool,
+    /// Whether the piece's ordered index carries its facts
+    /// (`SegmentOptions::index_facts`).
+    bool,
+);
 
 /// What a piece's records say of its deletes, which its landing knows from
 /// its writer and its open otherwise walks the records for
@@ -13672,6 +13688,7 @@ impl PieceWriter {
             crate::ordindex::Builder::new_in(opts.maps()),
             Tombs::default(),
             false,
+            opts.index_facts,
         ))
     }
 
@@ -13689,6 +13706,7 @@ impl PieceWriter {
             crate::ordindex::Builder::new(),
             Tombs::default(),
             true,
+            opts.index_facts,
         ))
     }
 
@@ -13906,8 +13924,14 @@ impl PieceWriter {
         facts: Option<&(BlockedBloom, Tombs)>,
     ) -> Result<(vault::File, Vec<u8>)> {
         let file = (*self.0).finish_unsynced(1)?;
-        let facts = facts.map(|(b, t)| piece_facts(b, *t));
-        Ok((file, self.1.finish_with(facts.as_deref())))
+        let ord = self.1.finish();
+        Ok((
+            file,
+            match facts.filter(|_| self.4) {
+                Some((b, t)) => crate::ordindex::with_facts(ord, &piece_facts(b, *t)),
+                None => ord,
+            },
+        ))
     }
 
     /// `finish_unsynced` for deferred keys (`set_deferred_keys`): the
@@ -13933,12 +13957,12 @@ impl PieceWriter {
         let (file, made) = (*self.0).finish_unsynced_from(1, src, &mut |k| ord.push(k), bloom)?;
         // The facts carried in the index too, so that an open of the piece
         // takes them from there rather than walking it (`Seg::open_full`).
-        let facts = made.as_ref().map(|b| piece_facts(b, tombs));
-        Ok((
-            file,
-            ord.finish_with(facts.as_deref()),
-            made.map(|b| (b, tombs)),
-        ))
+        let ord = ord.finish();
+        let ord = match made.as_ref().filter(|_| self.4) {
+            Some(b) => crate::ordindex::with_facts(ord, &piece_facts(b, tombs)),
+            None => ord,
+        };
+        Ok((file, ord, made.map(|b| (b, tombs))))
     }
 
     /// `SegmentWriter::finished_len_bound`, the fence's keys from `src`
@@ -14312,11 +14336,14 @@ impl Seg {
                 blob.keys(),
             ) {
                 Ok(ord) => (ord, false),
-                Err(_) => Seg::open_ord(dir, name, &oname, &blob)
-                    .map_err(|e| Seg::refused(dir, name, e))?,
+                Err(_) => {
+                    Seg::open_ord(dir, name, &oname, &blob, key_check == KeyCheck::AtFirstRead)
+                        .map_err(|e| Seg::refused(dir, name, e))?
+                }
             }
         } else {
-            Seg::open_ord(dir, name, &oname, &blob).map_err(|e| Seg::refused(dir, name, e))?
+            Seg::open_ord(dir, name, &oname, &blob, key_check == KeyCheck::AtFirstRead)
+                .map_err(|e| Seg::refused(dir, name, e))?
         };
         if let Some(first) = blob.key_at(0) {
             ord.learn_prefix(first);
@@ -14522,6 +14549,7 @@ impl Seg {
         name: &str,
         oname: &str,
         blob: &Blob<MmapBytes>,
+        facts: bool,
     ) -> Result<(crate::ordindex::OrdIndex, bool)> {
         let path = dir.join(oname);
         let first = match crate::ordindex::OrdIndex::open(&path, blob.keys()) {
@@ -14534,15 +14562,15 @@ impl Seg {
             blob.keys() * blob.key_at(0).map_or(0, |k| k.len()),
         );
         Seg::for_each_key(blob, |k| b.push(k))?;
-        // A level-0 piece's index carries its facts, as its writer wrote them
-        // (`piece_facts`), so that the open after this one walks nothing.
-        let facts = if name.starts_with("par-") {
-            None
-        } else {
+        // A level-0 piece's index carries its facts where the store's writers
+        // write them (`SegmentOptions::index_facts`), so that the open after
+        // this one walks nothing.
+        let mut ord_bytes = b.finish();
+        if facts && !name.starts_with("par-") {
             let (bloom, tombs) = Seg::bloom_and_tombs(blob)?;
-            Some(piece_facts(&bloom, tombs))
-        };
-        write_ord(dir, name, &b.finish_with(facts.as_deref()), true)?;
+            ord_bytes = crate::ordindex::with_facts(ord_bytes, &piece_facts(&bloom, tombs));
+        }
+        write_ord(dir, name, &ord_bytes, true)?;
         let ord = crate::ordindex::OrdIndex::open(&path, blob.keys()).map_err(|e| {
             err(&format!(
                 "ordered index rebuilt after `{first}` and refused again: {e}"
@@ -43761,6 +43789,9 @@ impl Db {
         let mut s = opts.segment.clone();
         // A store's jobs map their large arrays whatever its memory.
         s.buffers_mapped = true;
+        // And carry a piece's facts in its index where the store's open is to
+        // take them from there (`Seg::facts_or_walk`).
+        s.index_facts = opts.key_check == KeyCheck::AtFirstRead;
         s
     }
 
