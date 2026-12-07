@@ -337,7 +337,7 @@ impl KeyShape {
     }
 
     /// The bytes of a key of this shape.
-    pub fn len(self) -> usize {
+    pub fn key_len(self) -> usize {
         match self {
             KeyShape::Numbered | KeyShape::Ids => 16,
             KeyShape::Long => KEY_MAX,
@@ -734,7 +734,7 @@ mod tests {
             let km = KeyMap::new(shape, 1_000);
             let mut k = KeyBuf::default();
             km.key_into(7, &mut k);
-            assert_eq!(k.len(), shape.len(), "{}", shape.name());
+            assert_eq!(k.len(), shape.key_len(), "{}", shape.name());
         }
         let km = KeyMap::new(KeyShape::Long, 0);
         let (mut a, mut b) = (KeyBuf::default(), KeyBuf::default());

@@ -21059,12 +21059,9 @@ const NAME_PENDING_BIT: u8 = 0x80;
 /// byte. Anything else -- another kind, a field the writer would not have
 /// made, an upper-case digit -- is a name written whole.
 fn fenced_fields(name: &str) -> Option<(u8, u64, u64, &str, Option<&str>)> {
-    let (kind, rest) = if let Some(r) = name.strip_prefix("par-") {
-        (NAME_PAR, r)
-    } else if let Some(r) = name.strip_prefix("pcs-") {
-        (NAME_PCS, r)
-    } else {
-        return None;
+    let (kind, rest) = match name.strip_prefix("par-") {
+        Some(r) => (NAME_PAR, r),
+        None => (NAME_PCS, name.strip_prefix("pcs-")?),
     };
     let mut f = rest.strip_suffix(".sup")?.split('-');
     let (id, seq, lo, hi) = (f.next()?, f.next()?, f.next()?, f.next()?);
@@ -44662,7 +44659,7 @@ impl Db {
         // log it would take for a damaged one.
         let upgrade = slots
             .iter()
-            .any(|m| m.version < 4 || !matches!(m.format, STORE_FORMAT | STORE_FORMAT_ONE));
+            .any(|m| m.version < 3 || !matches!(m.format, STORE_FORMAT | STORE_FORMAT_ONE));
         // Only the newest slot's pending names are in doubt: the slot
         // before it was written by a publish that waited for that seal's
         // durable landing.

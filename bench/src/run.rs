@@ -1821,7 +1821,7 @@ pub fn run(
         // 994 GB used, and a rung that dies on ENOSPC costs every hour it
         // had already spent. A rung the ledger holds whole runs nothing
         // and is not refused.
-        let need = size * (plan.keys.len() + plan.value_size) as u64 * 3;
+        let need = size * (plan.keys.key_len() + plan.value_size) as u64 * 3;
         if todo.iter().any(|(sz, _, _)| *sz == size) {
             if let Some(free) = free_bytes(root) {
                 if free < need {
@@ -3202,7 +3202,7 @@ fn one_pass(
     // workload, which is a store reopened after its writer was killed.
     let can_reopen = e.features().reopen_for_write;
     let (load_s, wrote) = ordered_load(e.as_mut(), arm, size, plan, payload, &mut counting)?;
-    let stored = size as f64 * (plan.keys.len() + plan.value_size) as f64;
+    let stored = size as f64 * (plan.keys.key_len() + plan.value_size) as f64;
     // Read here so that this and the device bytes describe one moment: what
     // the engine wrote to get there, and what it occupies having got there.
     // Neither follows from the other -- ordered ingest cut supdb's device
