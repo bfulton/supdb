@@ -46392,6 +46392,10 @@ impl Db {
         numbered: bool,
     ) -> Result<RunWalks> {
         let mut walks = RunWalks::new();
+        // Each numbered run's start and its records, and the damaged runs
+        // by their starts, for the history's reach below.
+        let mut starts: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+        let mut damaged: Vec<(u64, std::io::Error)> = Vec::new();
         for name in listed {
             let Some(id) = name
                 .strip_prefix("direct-")
@@ -46418,7 +46422,19 @@ impl Db {
                 _ => {}
             }
             let run = SegmentWriter::walk_run(&tmp)?;
-            run.whole(&tmp)?;
+            // A run whose markers name bytes the walk did not reach is
+            // damage where the history reaches it, and refused then; one
+            // the history does not reach stands past its end and is
+            // removed as it was. Decided below, before anything changes.
+            if let Err(e) = run.whole(&tmp) {
+                match SegmentWriter::run_start_of(&tmp)? {
+                    Some((start, _)) => damaged.push((start, e)),
+                    None => return Err(e),
+                }
+            }
+            if let Some((start, _)) = SegmentWriter::run_start_of(&tmp)? {
+                starts.insert(start, run.len() as u64);
+            }
             // In a store whose runs take numbers, a run with no note to
             // read had none written to the device: the note is the file's
             // first bytes, and any sync of the file that returned covered
@@ -46437,7 +46453,68 @@ impl Db {
             }
             walks.insert(id, run);
         }
+        if !damaged.is_empty() {
+            let reach = Db::history_reach(dir, listed, sealed, &starts)?;
+            if let Some((_, e)) = damaged.into_iter().find(|(start, _)| *start <= reach) {
+                return Err(e);
+            }
+        }
         Ok(walks)
+    }
+
+    /// Where the history an open takes ends, worked out from what is read
+    /// and nothing written: the log's frames from `sealed` on, each gap in
+    /// their sequence filled from the ranges an earlier open noted and the
+    /// runs by their starts and their walks' records (`starts`), as the
+    /// open's own pass fills it (`fill_runs`).
+    fn history_reach(
+        dir: &Path,
+        listed: &[String],
+        sealed: u64,
+        starts: &std::collections::BTreeMap<u64, u64>,
+    ) -> Result<u64> {
+        let covs: Vec<(u64, u64)> = listed
+            .iter()
+            .filter_map(|n| Db::cov_range(n))
+            .filter(|&(_, b)| b > sealed)
+            .collect();
+        let mut fill = |mut next: u64, upto: u64| -> Result<u64> {
+            while next < upto {
+                if let Some(&(_, b)) = covs.iter().find(|&&(a, b)| a <= next && next < b) {
+                    next = b;
+                } else if let Some(&n) = starts.get(&next).filter(|&&n| n > 0) {
+                    next += n;
+                } else {
+                    break;
+                }
+            }
+            Ok(next)
+        };
+        let mut chain: Vec<u64> = Vec::new();
+        for name in listed {
+            if let Some(id) = name.strip_prefix("wal-").filter(|r| !r.ends_with(".aside")) {
+                chain.push(id.parse().map_err(|_| err("wal file name is malformed"))?);
+            }
+        }
+        chain.sort_unstable();
+        let mut at = sealed;
+        for (i, &id) in chain.iter().enumerate() {
+            let (next, _, ended) = Wal::replay(
+                &Db::wal_path(dir, id),
+                id,
+                at,
+                at,
+                i == 0,
+                None,
+                |_, _, _, _| {},
+                &mut fill,
+            )?;
+            at = next;
+            if ended {
+                return Ok(at);
+            }
+        }
+        fill(at, u64::MAX)
     }
 
     /// Where a run with no note to read starts, said by a piece name its

@@ -4015,3 +4015,63 @@ fn a_runs_file_cut_at_any_page_opens_under_every_n() {
 fn a_runs_file_cut_at_any_page_opens_under_explicit() {
     run_cut_matrix("explicit4", RunCut::Explicit(4), 0x52c7_0004);
 }
+
+/// A run damaged inside commits a later marker names synced: refused
+/// where the history reaches it, with the directory as found; and where
+/// the history ends before it -- the run before it cut short -- removed as
+/// any run past the end is, since what it lost was never reachable. Both
+/// decided before the open changes anything.
+#[test]
+fn a_damaged_run_is_refused_where_the_history_reaches_it_and_removed_where_not() {
+    for reached in [true, false] {
+        let d = dir(&format!("damaged-reach-{reached}"));
+        let mut db = Db::create(&d, torn(buffered())).unwrap();
+        let (mut n, _) = two_runs(&mut db, &d, 2);
+        db.sync().unwrap();
+        for _ in 0..2 {
+            ordered_batch(&mut db, n);
+            n += 1;
+        }
+        db.crash();
+        // Damage inside the second run's first commit, which the sync
+        // covered and the markers after it name.
+        {
+            use std::os::unix::fs::FileExt;
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(run_file(&d, 1))
+                .unwrap();
+            f.write_all_at(&[0xa5u8; 512], 16 << 10).unwrap();
+        }
+        if !reached {
+            let first = run_file(&d, 0);
+            let len = std::fs::metadata(&first).unwrap().len();
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&first)
+                .unwrap();
+            f.set_len(len - (256 << 10)).unwrap();
+        }
+        let before = names(&d, "");
+        let r = Db::open(&d, inline(buffered()));
+        if reached {
+            let e = r
+                .err()
+                .expect("a damaged run the history reaches is refused");
+            assert!(e.to_string().contains("refused"), "{e}");
+            assert_eq!(
+                names(&d, ""),
+                before,
+                "the refused open changed the directory"
+            );
+        } else {
+            let db = r.expect("a damaged run past the history's end is no refusal");
+            let kept = (0..n).take_while(|&b| holds(&db, b)).count() as u64;
+            for b in kept..n {
+                assert!(!holds(&db, b), "batch {b} is there and batch {kept} is not");
+            }
+            assert!(begun_runs(&d).is_empty(), "{:?}", begun_runs(&d));
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
