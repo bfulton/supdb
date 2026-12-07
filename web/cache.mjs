@@ -139,6 +139,8 @@ export class CachedBytes {
     c.slotPage = new Int32Array(c.words.buffer, META_HEAD * 4, c.slots);
     c.ref = new Uint8Array(c.slots);
     c.hand = 0;
+    // The slots that hold no page, taken from the end.
+    c.free = [];
     c.slotOf = new Map();
     c.stale = null;
     // Whether a page was written to the data file since its last flush.
@@ -153,6 +155,7 @@ export class CachedBytes {
       c.meta.truncate(0);
       c.meta.flush();
       c.data.truncate(c.slots * c.ps);
+      for (let s = c.slots - 1; s >= 0; s--) c.free.push(s);
       const r = await c.fetch(0, c.ps); // clamped inside once total is known
       c.length = r.total;
       c.install(0, 1, r.bytes.subarray(0, Math.min(r.bytes.length, c.length)), new Set([0]));
@@ -172,9 +175,14 @@ export class CachedBytes {
       if (w[0] !== this.ps || w[1] !== this.slots || w[4] !== META_MAGIC) return false;
       this.words.set(w);
       this.length = w[2] + w[3] * 2 ** 32;
-      for (let s = 0; s < this.slots; s++) {
+      for (let s = this.slots - 1; s >= 0; s--) {
         const p = this.slotPage[s];
-        if (p > 0) this.slotOf.set(p - 1, s);
+        if (p > 0) {
+          this.slotOf.set(p - 1, s);
+        } else {
+          this.slotPage[s] = 0;
+          this.free.push(s);
+        }
       }
       return true;
     } catch {
@@ -287,10 +295,13 @@ export class CachedBytes {
       if (last && p === last[0] + last[1]) last[1] += 1;
       else runs.push([p, 1]);
     }
-    // Every slot the plan writes taken first, and the map without the
-    // pages they held flushed once, before any of them is written over;
-    // then each run fetched into its slots, and the pages flushed before
-    // the map that names them.
+    // Every slot the plan writes taken first, and where a page had to go
+    // for them the map without it flushed once, before any slot is
+    // written over; then each run fetched into its slots. The map that
+    // names them is written at the next eviction or the close, each after
+    // the pages are flushed (`forget`, `persist`): a map that reaches the
+    // device names no page that did not, and one that does not reach it
+    // costs the pages since its last write a fetch.
     const slots = this.take(missing.length, needed);
     try {
       let i = 0;
@@ -306,9 +317,13 @@ export class CachedBytes {
       }
     } finally {
       // A slot taken and not written holds nothing.
-      for (const s of slots) if (this.slotPage[s] === -1) this.slotPage[s] = 0;
+      for (const s of slots) {
+        if (this.slotPage[s] === -1) {
+          this.slotPage[s] = 0;
+          this.free.push(s);
+        }
+      }
     }
-    this.persist();
   }
 
   /// Put `n` pages from page `p0` on, the bytes of `bytes`, into slots,
@@ -319,53 +334,55 @@ export class CachedBytes {
     this.fill(this.take(n, pinned), p0, bytes);
   }
 
-  /// `n` slots taken for a plan, evicting by CLOCK where none is free and
-  /// never a page in `pinned`. Each is marked taken (-1 in the map, which
-  /// a map written then reads back as none) until `fill` writes it.
+  /// `n` slots taken for a plan, from the free ones, evicting by CLOCK
+  /// where too few are free and never a page in `pinned`. Each is marked
+  /// taken (-1 in the map, which a map written then reads back as none)
+  /// until `fill` writes it.
+  ///
+  /// An eviction frees an eighth of the slots beyond what the plan needs
+  /// (none in a cache of fewer than eight), so that the map's flush it
+  /// costs (`forget`) is paid once for the plans that fill them, and not
+  /// at every plan.
   ///
   /// Nothing here or in `fill` awaits, and the order is the cache's whole
   /// defence against a worker killed part way and a machine that fails:
-  /// the slots are taken, the map is written without the pages they held
-  /// and flushed, and only then are the slots written. It returns or throws
-  /// with no page forgotten here that the map in the file still names.
+  /// the pages are evicted, the map is written without them and flushed,
+  /// and only then are their slots written. It returns or throws with no
+  /// page forgotten here that the map in the file still names.
   take(n, pinned) {
-    const slots = new Array(n);
-    let evicted = false;
-    for (let i = 0; i < n; i++) {
-      let s = -1;
-      for (let step = 0; step < 2 * this.slots + 1; step++) {
+    if (this.free.length < n) {
+      const want = Math.min(this.slots, n - this.free.length + (this.slots >> 3));
+      let evicted = 0;
+      for (let step = 0; step < 2 * this.slots + 1 && evicted < want; step++) {
         const cand = this.hand;
         this.hand = (this.hand + 1) % this.slots;
         const resident = this.slotPage[cand] - 1;
-        if (resident === -1) {
-          s = cand;
-          break;
-        }
-        // -2: a slot this call has already taken.
-        if (resident === -2 || pinned.has(resident)) continue;
+        if (resident < 0 || pinned.has(resident)) continue;
         if (this.ref[cand]) {
           this.ref[cand] = 0;
           continue;
         }
         this.slotOf.delete(resident);
+        this.slotPage[cand] = 0;
+        this.free.push(cand);
         this.stats.evicted += 1;
-        evicted = true;
-        s = cand;
-        break;
+        evicted += 1;
       }
-      if (s === -1) {
-        // Cannot happen while ensure() checks needed.size <= slots, and if it
-        // ever does, failing is better than evicting a pinned page.
-        for (let j = 0; j < i; j++) this.slotPage[slots[j]] = 0;
-        if (evicted) this.forget();
-        const e = new Error("supdb cache: every slot is pinned");
-        e.name = "SupdbCacheBudget";
-        throw e;
-      }
+      if (evicted) this.forget();
+    }
+    if (this.free.length < n) {
+      // Cannot happen while ensure() checks needed.size <= slots, and if it
+      // ever does, failing is better than evicting a pinned page.
+      const e = new Error("supdb cache: every slot is pinned");
+      e.name = "SupdbCacheBudget";
+      throw e;
+    }
+    const slots = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const s = this.free.pop();
       this.slotPage[s] = -1;
       slots[i] = s;
     }
-    if (evicted) this.forget();
     return slots;
   }
 

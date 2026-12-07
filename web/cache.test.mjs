@@ -247,9 +247,9 @@ function unasked(c, o, what) {
 // run of two pages, the tail page, pages fetched again after eviction.
 const SCRIPT = [[[1, 1]], [[3, 1], [5, 1]], [[6, 2]], [[8, 1]], [[9, 1]], [[1, 1], [3, 1]], [[6, 1]], [[0, 1]]];
 
-async function session(st, o, log, slots = 3) {
+async function session(st, o, log, slots = 3, script = SCRIPT) {
   const c = await o.open(st, log, slots);
-  for (const plan of SCRIPT) {
+  for (const plan of script) {
     await c.ensure(plan.map(([p, n]) => [p * o.ps, Math.min(n * o.ps, o.len - p * o.ps)]));
   }
   return c;
@@ -355,10 +355,10 @@ sweeps.push(await killedAnywhere(1001, 9 * 1001 + 1));
 // The session killed at each of its calls, or not at all, and the machine
 // failing then: the next session over what the flushes covered, with none
 // of the rest and with some of it under several seeds.
-async function poweredAnywhere(ps, len, seeds) {
+async function poweredAnywhere(ps, len, seeds, slots = 3, script = SCRIPT) {
   const o = new Obj(0, len, ps);
   const whole = new Storage();
-  (await session(whole, o, [])).close();
+  (await session(whole, o, [], slots, script)).close();
   const calls = whole.calls;
   let states = 0;
   let resumed = 0;
@@ -367,12 +367,17 @@ async function poweredAnywhere(ps, len, seeds) {
     const st = new Storage();
     st.killAt = k;
     try {
-      (await session(st, o, [])).close();
+      (await session(st, o, [], slots, script)).close();
     } catch (e) {
       assert.ok(e instanceof Killed, `kill ${k}: ${e.stack}`);
     }
     for (let seed = 0; seed < seeds; seed++) {
-      const r = await reread(st.afterPower(seed * 7919 + k), o, `ps ${ps}, the machine failed at call ${k}, seed ${seed}`);
+      const r = await reread(
+        st.afterPower(seed * 7919 + k),
+        o,
+        `ps ${ps}, ${slots} slots, the machine failed at call ${k}, seed ${seed}`,
+        slots,
+      );
       states += 1;
       if (r.resumed) {
         resumed += 1;
@@ -413,6 +418,22 @@ async function poweredAnywhere(ps, len, seeds) {
 const powered = [];
 powered.push(await poweredAnywhere(4096, 9 * 4096 + 1234, 16));
 powered.push(await poweredAnywhere(1001, 9 * 1001 + 1, 16));
+// Sixteen slots over forty pages: an eviction frees two beyond what its
+// plan needs (`take`), so later plans fill slots no flush of the map
+// freed for them, and a map on the device must still name none of them.
+{
+  const script = [];
+  for (let i = 0; i < 24; i++) {
+    script.push([[(i * 7) % 40, 1 + (i % 3)], [(i * 11 + 3) % 40, 1]]);
+  }
+  const big = new Storage();
+  const o = new Obj(0, 40 * 1001 + 5, 1001);
+  const c = await session(big, o, [], 16, script);
+  // The premise: evictions freed slots ahead of the plans that took them.
+  assert.ok(c.stats.evicted > 16 && c.free.length > 0, `evicted ${c.stats.evicted}, ${c.free.length} free`);
+  c.close();
+  powered.push(await poweredAnywhere(1001, 40 * 1001 + 5, 4, 16, script));
+}
 
 // ---- a session that ended whole -------------------------------------------
 

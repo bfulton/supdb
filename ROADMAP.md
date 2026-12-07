@@ -641,20 +641,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   read. Done when `bench ab --arms supdb,supdb --size 10000000 --bound
   1342177280 --ops-div 10 --passes load,read,scan,mixes,lag` has been run
   with the two binaries alternated, two sittings, and its cells read.
-- [ ] **The range cache across a machine crash.** The browser's cache
-  (`web/cache.mjs`) keeps its map true across a worker killed between any
-  two of its writes, by their order (`web/cache.test.mjs`): the pages a
-  plan writes are in the file before the map names them. It flushes the
-  map and not the pages, so after a machine crash a map on the device can
-  name a slot whose page never reached it, and the next session serves the
-  slot's old bytes as that page. The two cures each cost a path that is
-  fast today: a sum per slot checked at a page's first read in a session,
-  or a flush of the data file before the map's. Done when a session that
-  begins after such a crash serves no page the map names wrongly, by a test
-  over a storage that drops what no flush covered, with a plan's fill and a
-  reloaded session's first reads no slower than at this entry's commit
-  (`node web/cache.test.mjs` beside a timing of both).
-
 ## Low priority
 
 - [ ] **The ARM Linux runners' class names no CPU.** The suite reads the
