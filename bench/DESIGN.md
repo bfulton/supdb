@@ -246,7 +246,7 @@ the core's own caches the control, read first, had the lines the
 read-through left in the core, and with no churn at all the cold rounds
 after it read 7-13% slower and passed in four attempts of twenty. An
 attempt that fails is taken again once, the whole of it in its order, and
-a second failure refuses the pass with what both read: a control the
+a second failure refuses the cell with what both read: a control the
 machine disturbs reads as dear as the cold rounds, the reading thread's own
 CPU doubled across it with the engine's counts the same, once in some fifty
 passes of the forms arm and once in some eight hundred of the others, where
@@ -262,6 +262,38 @@ cold. The pass line prints both prices and who ran across each side
 CPU and its preemptions). The cell runs in core alone: under a bound the
 churn's buffer would be charged to the pass's group, and out of core a
 first touch is the device's.
+
+A refusal is a verdict on one cell, and the host can earn it as well as
+the store. In about a fifth of the attempts at ten thousand keys here the
+reader's warm reads cost near memory's price for the whole attempt: a
+chase of the harness's own memory beside each round read 90-113 ns a step
+where it read 36-55 in the other attempts, in step with the control's
+rounds (r 0.87-0.94 by arm), on every vCPU, and in a third of the attempts
+after the vCPUs had idled four seconds; the cold rounds read memory's price
+either way. FASTER's cold get adds the fewest misses to the most fixed
+work, so its first attempt failed most, 20 of 100 against supdb's 11 and
+LMDB's 4, and its cell was refused most, where FASTER's own threads ran
+0-0.8 ms across a cell and its reads were made cold in every cell whose
+control was warm (`cold_sign supdb,lmdb-nosync,faster 10000 100`, with
+`COLD_SIGN_CHASE=32768 COLD_SIGN_ROUNDS=1` for the chase and
+`COLD_SIGN_SLEEP_MS=4000` for the pause, `examples/cold_sign.rs`). So the
+premise's verdict is the cell's and never the run's: a refused cell is left
+out of its row, named with both attempts' counts (`Row::cold_refused`), and
+the run goes on, where the refusal had ended the run and every cell before
+it. Placement is an attempt's, so the gate prints a refusal in some reps
+of an arm's rung and fails the row on one in every rep, which is the
+store's or the churn's, an engine change the churn no longer reaches as
+much as a host (`gate::every_rep_refused`). And the churn itself is held to
+evicting by a test of its own, since a churn broken outright reads every
+cell refused and the run green: a ring of the harness's memory, chased in
+the cell's order after the core's own walk and after the churn, reads the
+slower after the churn by the same sign test (`run::churn_contrast`,
+`the_churn_makes_memory_of_no_stores_cold`). Who ran across each side counts
+the threads that lived across it alone: the process's clock books a
+thread's last stretch at its exit, which for the churn's own threads came
+after their join and inside the cold round, 17-59 ms over a cell's cold
+rounds where every thread that outlived the cell ran under one, and it was
+once read as the store's threads running.
 
 Priced as a definition step by alternated runs with and without it, two
 sittings in opposite orders, the cells it cannot reach (every phase before
@@ -395,6 +427,38 @@ history is the device's from there. The sync ahead of the load moved
 its rate by no more than the sitting moved the shuffled load, which no
 sync reaches
 (`bench/CLAUDE.md`, the device bytes that were the process's).
+
+The device's bytes are two things in one count, and the row carries them
+apart: what the process handed the kernel through its write calls across
+the same window (`handed_bytes_per_byte`, `wchar` from `/proc/self/io`,
+read between the two syncs that bound the device's count), and the rest
+(`fs_bytes_per_byte`): the filesystem's own journal and metadata blocks,
+less what the page cache folded, so `lmdb-nosync`, which rewrites pages
+the device writes once, reads a remainder below zero. The bytes handed are
+the store's files and the harness's own writes to the byte, every arm of
+the quick roster, two loads each at ten thousand keys, held to the write
+calls strace counts in the window (`strace -f -y -e
+trace=write,pwrite64,writev,pwritev,pwritev2,syncfs` around `bench run
+--scale quick --top 10000 --reps 1 --arms ARM --passes load`, at the commit
+of this paragraph). FASTER writes its log and index by libaio, which the
+count does not see, so its arm has no split and its total is judged whole
+(`engines::Features::write_calls`). The remainder moves in the device's
+own steps, whole 4 KiB blocks, with when the journal commits: on the hosted
+runners every sample of every supdb arm's load differs from the others by
+whole blocks, a row one to six blocks above a window of three read worse
+than it, and the files' bytes are the same in both loads strace counts. The
+bytes handed agree to the byte between reps for every arm and rung but six
+supdb arms below three hundred thousand keys, which differ by one 91-byte
+write of the store's manifest slot: the store's upkeep thread writes it as
+the load's `sync` ends, and it falls inside the window in some reps and
+after it in others (`bench run --scale quick --reps 3 --passes load`). So
+each of the three is judged at the resolution its window shows: a cell
+reads worse only when it lies above the window's highest sample by more
+than the window's range of samples, which is strict wherever the window
+agrees to the byte (`gate::judged_by_range`). Where every row of the window
+holds the split, the bytes handed and the remainder are judged and the
+total is shown; where it does not, or the arm has no split, the total is
+judged by the same rule.
 
 Bytes on disk per byte stored is
 a state: what the store's files hold once the load is done and before any
@@ -1032,7 +1096,13 @@ the store's blocks after the load, read while it is open, count the log's
 whole allocation. RocksDB's `bytes_on_disk_per_byte` at three hundred
 thousand keys read 4.36 after the change and 1.03 before, falling toward
 the stored bytes as the store grows past one write buffer, and the first
-Linux row after it is a definition step for that quantity.
+Linux row after it is a definition step for that quantity. The hosted x86
+runners' class had banked no row since: its three rows before it read
+RocksDB at 1.04-1.07, and the three quick rows after it at 130.93 at ten
+thousand keys and 4.36 at three hundred thousand, 151.88 MB at every rung,
+which the base's own binary reads here to the kilobyte (`bench run --scale
+quick --top 300000 --reps 1 --arms rocksdb-tuned --passes load`, at
+`a54478a`: 151,883,776 bytes at each rung).
 
 ## Scale
 
@@ -1556,8 +1626,8 @@ it does.
 
 Either control withholds; neither ever fails. A floor or a comparator below
 its window is the machine, and the run did not choose its machine. What
-keeps its verdict whatever they say is `device_bytes_per_byte` and
-`bytes_on_disk_per_byte`: counts of what the engine wrote and stored,
+keeps its verdict whatever they say is `device_bytes_per_byte`, its two
+parts and `bytes_on_disk_per_byte`: counts of what the engine wrote and stored,
 which came back identical to three decimals across hosts that moved every
 rate by half, and the device's count repeats between reps to a fortieth
 at the smallest rung and to three places at the quick scale's top.

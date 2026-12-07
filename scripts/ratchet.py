@@ -160,7 +160,18 @@ REGISTRY = {
 }
 
 # Text files under tests/data that are no list held here, each with why.
-NOT_HELD = {}
+NOT_HELD = {
+    "tests/data/v0.1.0/files-cipher/expected.txt": "what a store v0.1.0 wrote holds, read by tests/v010.rs; no list",
+    "tests/data/v0.1.0/files-cipher/store/LOCK": "a store v0.1.0 wrote, read by tests/v010.rs; no list",
+    "tests/data/v0.1.0/files-clear/expected.txt": "what a store v0.1.0 wrote holds, read by tests/v010.rs; no list",
+    "tests/data/v0.1.0/files-clear/store/LOCK": "a store v0.1.0 wrote, read by tests/v010.rs; no list",
+    "tests/data/v0.1.0/gen.rs": "the program that wrote the v0.1.0 stores (tests/v010.rs); no list",
+    "tests/data/v0.1.0/make.sh": "the script that rebuilds the v0.1.0 stores (tests/v010.rs); no list",
+    "tests/data/v0.1.0/onefile-cipher/expected.txt": "what a store v0.1.0 wrote holds, read by tests/v010.rs; no list",
+    "tests/data/v0.1.0/onefile-cipher/store/LOCK": "a store v0.1.0 wrote, read by tests/v010.rs; no list",
+    "tests/data/v0.1.0/onefile-clear/expected.txt": "what a store v0.1.0 wrote holds, read by tests/v010.rs; no list",
+    "tests/data/v0.1.0/onefile-clear/store/LOCK": "a store v0.1.0 wrote, read by tests/v010.rs; no list",
+}
 
 
 def git(root, *args):

@@ -63,6 +63,14 @@ pub struct Features {
     pub reopen_for_write: bool,
     pub read_your_writes: bool,
     pub ordered_scan: bool,
+    /// Whether every byte the engine writes to its files goes through the
+    /// process's write calls, which `/proc/self/io` counts (`wchar`), and
+    /// not through a mapping or asynchronous I/O, which it does not: where
+    /// it does, the load's device bytes are split into the bytes handed the
+    /// kernel and the filesystem's (`run::LoadBytes`); where not, they are
+    /// judged whole. Not a matching axis: it is how the engine writes, and
+    /// nothing a user is promised.
+    pub write_calls: bool,
 }
 
 impl Features {
@@ -6226,6 +6234,7 @@ impl Engine for Supdb {
             reopen_for_write: true,
             read_your_writes: true,
             ordered_scan: true,
+            write_calls: true,
         }
     }
     fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
@@ -7342,6 +7351,7 @@ impl Engine for Rocks {
             reopen_for_write: true,
             read_your_writes: true,
             ordered_scan: true,
+            write_calls: true,
         }
     }
     fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
@@ -7643,6 +7653,7 @@ impl Engine for Lmdb {
             reopen_for_write: true,
             read_your_writes: true,
             ordered_scan: true,
+            write_calls: true,
         }
     }
     fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
@@ -8091,6 +8102,10 @@ impl Engine for Faster {
             reopen_for_write: false,
             read_your_writes: true,
             ordered_scan: false,
+            // Its log and index go to their files by libaio (`io_submit`),
+            // which a process's write count (`wchar`) does not see: the
+            // load's device bytes are judged whole for it, with no split.
+            write_calls: false,
         }
     }
     fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
@@ -8326,6 +8341,7 @@ impl Engine for Segment {
             reopen_for_write: false,
             read_your_writes: false,
             ordered_scan: true,
+            write_calls: true,
         }
     }
     fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
@@ -10590,11 +10606,13 @@ mod tests {
             reopen_for_write: true,
             read_your_writes: true,
             ordered_scan: true,
+            write_calls: true,
         };
         let bare = Features {
             transactions: false,
             reopen_for_write: false,
             ordered_scan: false,
+            write_calls: true,
             ..full
         };
         let none: Vec<&str> = Vec::new();
@@ -10613,6 +10631,7 @@ mod tests {
         // excuse or refuse on its own.
         let no_scan = Features {
             ordered_scan: false,
+            write_calls: true,
             ..full
         };
         assert_eq!(unexcused(("supdb-held", &full), ("faster", &no_scan)), none);
@@ -10659,6 +10678,7 @@ mod tests {
             reopen_for_write: false,
             read_your_writes: false,
             ordered_scan: false,
+            write_calls: true,
         };
         for axis in full.unmatched(&flipped) {
             assert!(full.has(axis) != flipped.has(axis), "{axis}");
@@ -10779,6 +10799,7 @@ mod tests {
             reopen_for_write: true,
             read_your_writes: true,
             ordered_scan: true,
+            write_calls: true,
         };
         let durable = Features {
             durable_commit: true,
