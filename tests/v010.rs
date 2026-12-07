@@ -197,11 +197,28 @@ fn premise(dir: &Path, one_file: bool, n: u8) {
     }
 }
 
+/// The store read under each check of its key sections (`KeyCheck`): its
+/// segments' ordered indexes carry no facts, and under `AtFirstRead` its
+/// level-0 pieces are opened verified and their facts written back.
 fn reads_the_v010_store(name: &str, one_file: bool) {
-    let e = expected(name);
-    let d = copy(name);
+    for check in [
+        supdb::KeyCheck::AtOpen,
+        supdb::KeyCheck::AtFirstRead,
+        supdb::KeyCheck::Never,
+    ] {
+        reads_the_v010_store_under(name, one_file, check);
+    }
+}
+
+fn reads_the_v010_store_under(fixture: &str, one_file: bool, check: supdb::KeyCheck) {
+    let e = expected(fixture);
+    let d = copy(fixture);
+    let name = &format!("{fixture} under {check:?}");
     premise(&d, one_file, e.cipher);
-    let opts = || options(one_file, e.cipher);
+    let opts = || Options {
+        key_check: check,
+        ..options(one_file, e.cipher)
+    };
 
     let mut db = Db::open(&d, opts()).unwrap_or_else(|err| panic!("{name}: open: {err}"));
     let mut want = e.keys.clone();
