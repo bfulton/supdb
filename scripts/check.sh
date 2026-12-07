@@ -202,6 +202,11 @@ for g in $groups; do
       ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1 \
         ZFUZZ_FROM=0 ZFUZZ_TO=24 \
         cargo test --profile checked --test fuzz fuzz_range -- --exact
+      # The same, the store under a cipher: its sealed log and runs fail
+      # and put back as a store in the clear does, each way counted.
+      ZFUZZ_CIPHER=1 ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 \
+        ZFUZZ_SYNCVARY=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
+        cargo test --profile checked --test fuzz fuzz_range -- --exact
       ;;
     stride)
       say "stride"

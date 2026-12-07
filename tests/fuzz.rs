@@ -100,10 +100,9 @@
 //!   the stores are read against it there through the writers and the
 //!   handles. Not in a seed whose handles write, whose shared table
 //!   stages nothing, nor in one whose `z` overwrites puts in place, whose
-//!   batch cannot be dropped; and no log write is failed under
-//!   `ZFUZZ_CIPHER`, where a run's batch that fails in the log is kept
-//!   as a failed sync is. A range in which no batch was dropped out of a
-//!   table, or one of the three ways never came, fails.
+//!   batch cannot be dropped. Under `ZFUZZ_CIPHER` as under any other
+//!   mode. A range in which no batch was dropped out of a table, or one
+//!   of the three ways never came, fails.
 //! - `ZFUZZ_SHAPES`: the key shapes a seed may draw from, as indexes from 0
 //!   to 9 separated by commas.
 //! - `ZFUZZ_SETTLEBUILDS=1`: the `z` store's commits near reads file their
@@ -1614,7 +1613,7 @@ fn drop_batch(
         Op::Delete(k) => d.delete(k),
         Op::Put(k, v) => d.put(k, v),
     };
-    match rng.below(if always && !under_cipher() { 4 } else { 3 }) {
+    match rng.below(if always { 4 } else { 3 }) {
         0 => {
             z.rollback().map_err(|e| format!("rollback z: {e}"))?;
             r.rollback().map_err(|e| format!("rollback r: {e}"))?;
@@ -1625,7 +1624,7 @@ fn drop_batch(
             });
             rolled[0] += 1;
         }
-        1 if !under_cipher() => {
+        1 => {
             let after = rng.below(40);
             let mut ok = [false; 2];
             for (i, d) in [&mut *z, &mut *r].into_iter().enumerate() {
@@ -3828,14 +3827,10 @@ fn run_range() {
             rolled[0], rolled[1], rolled[2], rolled[3], rolled[4]
         );
         // Asked to drop batches, a range that never dropped one out of a
-        // table, or never came one of the ways, tested nothing of it. No
-        // log write is failed under a cipher.
-        // Nor a run's write, in a range of the gate's length.
-        let ways = if under_cipher() {
-            rolled[0] > 0 && rolled[2] > 0
-        } else {
-            !rolled[..3].contains(&0) && (ran < 24 || rolled[4] > 0)
-        };
+        // table, or never came one of the ways, tested nothing of it: under
+        // a cipher too, whose log and runs are sealed. Nor a run's write,
+        // in a range of the gate's length.
+        let ways = !rolled[..3].contains(&0) && (ran < 24 || rolled[4] > 0);
         if bad.is_empty() && ran > 0 && !(ways && rolled[3] > 0) {
             bad.push(format!(
                 "ZFUZZ_ROLLBACK dropped no batch one of its ways, or none out of a table, in {ran} seeds: {rolled:?}"
