@@ -64,7 +64,9 @@ one shape of them (`bench run --keys`, `bench ab --keys`,
   to a store. Neighbours agree for sixty bytes and more, so the bounds an
   engine keeps between its pieces of the key space are longer than any
   sixteen-byte key's, and the stored bytes a key are sixty-four. FASTER's
-  arm takes sixteen-byte keys alone and refuses the shape.
+  arm takes sixteen-byte keys alone: a row of this shape runs the roster
+  without it, and a run or a pairing that names it is refused before
+  anything is measured (`engines::takes_key_len`).
 
 The workloads, the sizes and the quantities are the same over any shape. What
 differs is what an engine can make of a key, which is part of what is
