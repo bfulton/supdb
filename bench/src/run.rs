@@ -8924,6 +8924,8 @@ mod tests {
                 reopen_for_write: false,
                 read_your_writes: true,
                 ordered_scan: true,
+                // It writes no file: no load bytes to split.
+                write_calls: false,
             }
         }
         fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> engines::Res<()> {
