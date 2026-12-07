@@ -597,54 +597,84 @@ pub const MERGE_AHEAD_WINDOW: usize = 4 << 20;
 /// (`ZCounts::build_ahead_bytes`).
 const ZBUILD_AHEAD: usize = 4 << 20;
 
-/// I/O priority for the seal and merge threads. `Idle` asks the block layer
-/// to serve everything else -- the commit path's barrier above all -- before
-/// this thread's pages; the commit phase was measured slowing whenever a
-/// seal ran beside it, and this is the answer priced against that.
+/// I/O priority for the seal and merge threads. `Low` asks the block layer
+/// for the best-effort class at its lowest level, seven, so that a
+/// scheduler that weighs levels serves the store's other I/O -- the commit
+/// path's barrier above all -- before these threads' pages; the commit
+/// phase was measured slowing whenever a seal ran beside it. On a
+/// scheduler that queues by class alone (mq-deadline) it reads as
+/// `Normal`. No thread of the store asks for the idle class: these
+/// threads take locks every file operation of the process can wait on,
+/// whenever a store kept in one file or under a cipher is open in it, and
+/// an idle-class request waits behind everyone's (`onefile::idle_class_refused`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackgroundIo {
     Normal,
-    Idle,
+    Low,
 }
 
-/// Lower the calling thread's I/O priority to the idle class. Linux only;
-/// elsewhere a no-op. A failure is ignored on purpose: a scheduler that does
-/// not honour classes leaves the writes where they were, which is a fact
-/// about the host that the measurement records rather than an error.
+/// Ask the block layer for the best-effort class at its lowest level,
+/// seven, for the calling thread's I/O: served after the store's other
+/// threads' requests where a scheduler weighs levels, and never starved by
+/// one, as the idle class can be -- served behind everything else, under
+/// mq-deadline for as long as its aging allows, ten seconds by default, and
+/// under BFQ with no bound. The form builder, the warm thread, and the seal
+/// and merge threads under `BackgroundIo::Low` take the store's locks
+/// across the I/O they issue -- a store kept in one file holds its table
+/// across a growth's `fallocate` and copy (`onefile::ExtFile::grow`) -- so
+/// a writer waiting on one of those locks waits for I/O the device serves.
+/// Linux only; elsewhere a no-op. A failure is ignored on purpose: a
+/// scheduler that does not honour classes leaves the writes where they
+/// were, which is a fact about the host that the measurement records
+/// rather than an error.
 // The door (tests/data/door.txt): not a file: a thread's I/O class.
 #[allow(clippy::disallowed_methods)]
-fn idle_io_priority() {
+fn low_io_priority() {
     #[cfg(target_os = "linux")]
+    // SAFETY: a call that takes no pointer, on the calling thread's own
+    // I/O priority (IOPRIO_WHO_PROCESS = 1, who = 0 is this thread): the
+    // class in bits 13 and up, best effort 2, and the level below them.
     unsafe {
-        // IOPRIO_WHO_PROCESS = 1, who = 0 is this thread, class IDLE = 3
-        // sits in bits 13 and up of the priority value.
         let _ = libc::syscall(
             libc::SYS_ioprio_set,
             1 as libc::c_int,
             0 as libc::c_int,
-            (3 << 13) as libc::c_int,
+            ((2 << 13) | 7) as libc::c_int,
         );
     }
 }
 
-/// The calling thread's I/O class as the kernel reports it: 3 idle, 2 best
-/// effort, 1 real time, 0 none, which the kernel serves as best effort at
-/// the thread's nice level. Zero where the call is not had or fails.
+/// The form builder's or the warm thread's I/O asked for, where `low`
+/// says (`Options::zpages_build_low_io`), and the class and level the
+/// kernel then reports kept in `class` and `level`.
+fn low_background(low: bool, class: &AtomicU64, level: &AtomicU64) {
+    if low {
+        low_io_priority();
+    }
+    let (c, l) = io_priority_class();
+    class.store(c, AtomicOrdering::Relaxed);
+    level.store(l, AtomicOrdering::Relaxed);
+}
+
+/// The calling thread's I/O class and its level as the kernel reports
+/// them: the class 3 idle, 2 best effort, 1 real time, 0 none, which the
+/// kernel serves as best effort at the thread's nice level, and the level
+/// within it. Zeros where the call is not had or fails.
 // The door (tests/data/door.txt): not a file: a thread's I/O class.
 #[allow(clippy::disallowed_methods)]
-fn io_priority_class() -> u64 {
+fn io_priority_class() -> (u64, u64) {
     #[cfg(target_os = "linux")]
     unsafe {
         let v = libc::syscall(libc::SYS_ioprio_get, 1 as libc::c_int, 0 as libc::c_int);
         if v < 0 {
-            0
+            (0, 0)
         } else {
-            (v as u64) >> 13
+            ((v as u64) >> 13, (v as u64) & 0x1fff)
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        0
+        (0, 0)
     }
 }
 
@@ -1106,9 +1136,17 @@ pub struct ZCounts {
     /// on the thread after it chose: 3 idle, 2
     /// best effort, 0 none, which is best effort at the thread's nice.
     pub build_io_class: u64,
+    /// The level within that class the kernel reported for the last build
+    /// thread: 7 where it asked the lowest best-effort level
+    /// (`Options::zpages_build_low_io`).
+    pub build_io_level: u64,
+    /// The I/O class and level the kernel reported for the last warm
+    /// thread, as for a build thread's (`build_io_class`, `build_io_level`).
+    pub warm_io_class: u64,
+    pub warm_io_level: u64,
     /// Whether the kernel reported the last build thread in the idle
-    /// scheduling class, read on the thread after it chose: 1 where it
-    /// was, 0 where it kept its store's (`Options::zpages_build_idle`).
+    /// scheduling class, read on the thread before its build: never, since
+    /// no thread of the store takes that class.
     pub build_cpu_idle: u64,
     /// The raw record bytes the builds asked for ahead of their walks
     /// (`ZBUILD_AHEAD`).
@@ -4300,19 +4338,18 @@ pub struct Options {
     /// conversion's file in the cache as it is written.
     #[doc(hidden)]
     pub zpages_convert_drops_output: bool,
-    /// Whether the form builder's thread takes the idle scheduling class
-    /// over a store in the clear (`idle_cpu_priority`), which it does: the
-    /// forms are derived data, built behind the readers' cores. A test's
-    /// seam: false keeps the thread in its store's class, for a test whose
-    /// subject is what the builder makes and not when it is given a core.
-    /// The idle class runs only where nothing else wants the core, and
-    /// beside four busy threads on four cores the differential fuzz's
-    /// conversions, each a build, came to none or one in twenty-four seeds
-    /// where thirty-two land on a quiet machine, and its own check that a
-    /// partition changed form failed four runs of six. The class the
-    /// kernel reports is counted (`ZCounts::build_cpu_idle`).
+    /// Whether the form builder's thread and the warm thread ask the block
+    /// layer for the best-effort class at its lowest level, seven, which
+    /// they do: the forms are derived data, written and read behind the
+    /// store's other I/O. Neither thread leaves the store's scheduling
+    /// class: each takes locks the store's other threads wait on, and a
+    /// thread of the idle class holding one is a wait as long as the
+    /// busiest core's work (`onefile::idle_class_refused`). A test's seam:
+    /// false keeps both in the store's I/O class. The class and level the
+    /// kernel reports are counted (`ZCounts::build_io_class`,
+    /// `ZCounts::build_io_level`).
     #[doc(hidden)]
-    pub zpages_build_idle: bool,
+    pub zpages_build_low_io: bool,
     /// The stride form takes a partition whose keys are numbers with gaps
     /// between them, and keys of hex digits with it (`zfile::BuildPlan::
     /// stride_sparse`, `zpages::StrideSparse`). The form as it shipped holds
@@ -4763,7 +4800,7 @@ impl Default for Options {
             zpages_stride_trust_built: true,
             zpages_stride_convert: true,
             zpages_convert_drops_output: true,
-            zpages_build_idle: true,
+            zpages_build_low_io: true,
             zpages_stride_sparse: false,
             zpages_stride_sparse_waits: true,
         }
@@ -23672,8 +23709,8 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
         zfinish,
     } = plan;
     let mut steps = MergeSteps::new();
-    if background_io == BackgroundIo::Idle {
-        idle_io_priority();
+    if background_io == BackgroundIo::Low {
+        low_io_priority();
     }
     let opened = merge_open_inputs(
         &dir,
@@ -24344,6 +24381,12 @@ pub struct IdleWakes {
     pub clock_sleeps: u64,
     /// The reads that woke it from one.
     pub read_wakes: u64,
+    /// Its looks a test's hold stopped on the way to a sleep
+    /// (`Db::hold_idle_sleep`).
+    pub held: u64,
+    /// The jobs it found handed when it read its channel again past the
+    /// idle flag, where it would otherwise have slept (`Maint::second_look_due`).
+    pub late_jobs: u64,
     /// The upkeep thread's parks, its sleeps with no deadline, and the
     /// commits that woke it from one.
     pub upkeep_parks: u64,
@@ -24366,6 +24409,8 @@ struct IdleCounts {
     sleeps: AtomicU64,
     clock_sleeps: AtomicU64,
     read_wakes: AtomicU64,
+    held: AtomicU64,
+    late_jobs: AtomicU64,
 }
 
 impl IdleCounts {
@@ -24380,6 +24425,8 @@ impl IdleCounts {
             sleeps: g(&self.sleeps),
             clock_sleeps: g(&self.clock_sleeps),
             read_wakes: g(&self.read_wakes),
+            held: g(&self.held),
+            late_jobs: g(&self.late_jobs),
             upkeep_parks: g(&lend.parks),
             upkeep_sleeps: g(&lend.sleeps),
             upkeep_wakes: g(&lend.wakes),
@@ -33459,6 +33506,9 @@ impl Reader {
             warm_collected: get(&ev.warm_collected),
             job_ends: get(&ev.job_ends),
             build_io_class: get(&ev.build_io_class),
+            build_io_level: get(&ev.build_io_level),
+            warm_io_class: get(&ev.warm_io_class),
+            warm_io_level: get(&ev.warm_io_level),
             build_cpu_idle: get(&ev.build_cpu_idle),
             build_ahead_bytes: get(&ev.build_ahead_bytes),
             build_cancelled: get(&ev.build_cancelled),
@@ -49860,8 +49910,8 @@ impl Db {
         // As the seal's writer has them (`Shared::job_buffers`, above).
         let jobs_mapped = opts.maps();
         let job = move |readable: &SealReadable| -> Result<Vec<String>> {
-            if background_io == BackgroundIo::Idle {
-                idle_io_priority();
+            if background_io == BackgroundIo::Low {
+                low_io_priority();
             }
             let counts = &shared.seal_counts;
             let t_job = std::time::Instant::now();
@@ -53360,6 +53410,16 @@ impl Db {
         self.set_seal_hold(SEAL_HOLD_LOOK, on);
     }
 
+    /// A test's: while `on`, the segment work's look that would sleep
+    /// where it finds the store at rest -- the second in a row -- waits
+    /// before it looks, counted in `IdleWakes::held`. The wait parks, as a
+    /// wait in the turn's own work does, and takes the unpark of a job
+    /// handed while it stands.
+    #[doc(hidden)]
+    pub fn hold_idle_sleep(&self, on: bool) {
+        self.set_seal_hold(SEAL_HOLD_IDLE, on);
+    }
+
     /// A test's: while `on`, a publish of the forms swaps them into their
     /// slots and leaves the position they are current to and their
     /// completeness where they were, as a reader finds them between the
@@ -55096,17 +55156,6 @@ fn cpu_class_idle() -> bool {
     #[cfg(not(target_os = "linux"))]
     {
         false
-    }
-}
-
-/// Put the calling thread in the idle scheduling class, which runs only
-/// when nothing else wants the core. Linux only; elsewhere a no-op, and
-/// a failure is ignored on purpose, as `idle_io_priority` ignores its.
-fn idle_cpu_priority() {
-    #[cfg(target_os = "linux")]
-    unsafe {
-        let param: libc::sched_param = std::mem::zeroed();
-        let _ = libc::sched_setscheduler(0, libc::SCHED_IDLE, &param);
     }
 }
 
@@ -59712,6 +59761,9 @@ const SEAL_HOLD_FAILED: u8 = 16;
 /// kept in one file, with nothing of the look read yet
 /// (`Db::hold_one_look`).
 const SEAL_HOLD_LOOK: u8 = 64;
+/// The segment work's look that would sleep held before it looks
+/// (`Db::hold_idle_sleep`).
+const SEAL_HOLD_IDLE: u8 = 128;
 
 /// A test's holds on the merge (`Shared::merge_hold`): the merge thread
 /// held before it returns its outputs; a planned merge made to wait for the
@@ -60979,7 +61031,7 @@ impl Maint {
             self.shape_if_read(false);
             self.z_step();
             self.one_look(false);
-            self.second_look();
+            self.second_look(&rx);
             self.sweep_spares();
             self.run_spare_look();
             std::thread::park_timeout(self.poll_floor());
@@ -61236,7 +61288,7 @@ impl Maint {
     /// store, and a look at every turn of a busy store's loop cost the
     /// loads twelve thousand instructions by `cost`.
     #[inline]
-    fn second_look(&mut self) {
+    fn second_look(&mut self, rx: &std::sync::mpsc::Receiver<MaintJob>) {
         let now = std::time::Instant::now();
         if self
             .short_last
@@ -61244,17 +61296,27 @@ impl Maint {
         {
             return;
         }
-        self.second_look_due(now);
+        self.second_look_due(now, rx);
     }
 
     /// `second_look` past its clock, out of line: once a second, so the
     /// loop it is a turn of keeps the shape it had.
     #[cold]
     #[inline(never)]
-    fn second_look_due(&mut self, now: std::time::Instant) {
+    fn second_look_due(
+        &mut self,
+        now: std::time::Instant,
+        rx: &std::sync::mpsc::Receiver<MaintJob>,
+    ) {
         self.short_last = Some(now);
         if self.opts.forms_fit_when_short {
             self.short_look();
+        }
+        if self.quiet_looks >= 1
+            && self.shared.seal_hold.load(AtomicOrdering::Relaxed) & SEAL_HOLD_IDLE != 0
+        {
+            IdleCounts::add(&self.shared.idle.held);
+            seal_hold_wait(&self.shared, SEAL_HOLD_IDLE);
         }
         if !self.idle_now() {
             self.quiet_looks = 0;
@@ -61264,11 +61326,49 @@ impl Maint {
         if self.quiet_looks < 2 {
             return;
         }
-        let wait = self.fall_asleep();
-        if let Some(d) = wait {
-            std::thread::park_timeout(d);
+        let Some(d) = self.fall_asleep() else {
+            self.quiet_looks = 0;
+            return;
+        };
+        // The jobs channel read again past the flag. A job handed since
+        // the turn's read of it gave an unpark alone, which a wait in the
+        // turn's own work takes (a test's hold of the turn,
+        // `Db::hold_one_look`), and the park below then slept over it
+        // with no deadline. The words `idle_now` read are read after any
+        // such wait; a job handed after this read is unparked after it,
+        // and nothing parks between. Not the store-buffering shape: no
+        // side that hands a job reads the flag. Every send unparks the
+        // thread after it, whatever the flag (`hand_seal`,
+        // `maint_request`, the pause and the panic seams), and the close
+        // drops the sender before its unpark, so the order is the
+        // channel's: a send before this read is found here, and one
+        // after it is followed by an unpark the park takes.
+        match rx.try_recv() {
+            Ok(job) => {
+                self.awake(false);
+                IdleCounts::add(&self.shared.idle.late_jobs);
+                match job {
+                    MaintJob::Pause(here, until) => {
+                        let _ = here.send(());
+                        let _ = until.recv();
+                    }
+                    job => self.handle(job),
+                }
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.awake(false);
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
-        self.awake(wait.is_none());
+        IdleCounts::add(if d < IDLE_FOREVER {
+            &self.shared.idle.clock_sleeps
+        } else {
+            &self.shared.idle.sleeps
+        });
+        std::thread::park_timeout(d);
+        self.awake(true);
     }
 
     /// Whether nothing is in flight and nothing is owed: no seal, merge,
@@ -61379,11 +61479,6 @@ impl Maint {
         if self.z_auto {
             self.shared.zgate.sleep();
         }
-        IdleCounts::add(if clock.is_some() {
-            &self.shared.idle.clock_sleeps
-        } else {
-            &self.shared.idle.sleeps
-        });
         Some(clock.unwrap_or(IDLE_FOREVER))
     }
 
@@ -61393,18 +61488,19 @@ impl Maint {
     /// again, as it does where it did not sleep at all; a wake of the
     /// clock's, a job's or a landing's leaves it to sleep at the next
     /// look that finds it at rest.
-    fn awake(&mut self, missed: bool) {
-        if missed {
-            self.quiet_looks = 0;
-            return;
-        }
+    /// `slept` false where the reads past the flag found work and the
+    /// thread never parked: the flag and the mark taken down, no wake
+    /// counted.
+    fn awake(&mut self, slept: bool) {
         let mine = self
             .shared
             .idle_asleep
             .0
             .swap(false, AtomicOrdering::SeqCst);
         self.shared.zgate.wake();
-        IdleCounts::add(&self.shared.idle.wakes);
+        if slept {
+            IdleCounts::add(&self.shared.idle.wakes);
+        }
         if !mine {
             self.quiet_looks = 0;
         }
@@ -68547,32 +68643,27 @@ impl Maint {
         // temp name as a build nobody had started.
         zfile::ZEvents::add(&ev.build_starts, 1);
         let io_ev = shared.clone();
-        let build_idle = self.opts.zpages_build_idle;
+        let low_io = self.opts.zpages_build_low_io;
         let live = shared.life.job();
         let spawned = std::thread::Builder::new()
             .name("supdb-zbuild".into())
             .spawn(move || {
                 let _live = live;
                 // Derived data, built when the store is short of memory
-                // and the readers are faulting: the readers' cores first,
-                // and the device's queue too; the class the kernel reports
-                // is counted.
-                idle_io_priority();
-                io_ev
-                    .z
-                    .build_io_class
-                    .store(io_priority_class(), AtomicOrdering::Relaxed);
-                // Not for a segment read through the cache of a store
-                // under a cipher, which the build holds from its first read
-                // to its last (`pager::Hold`): the idle class runs only when
-                // nothing else wants the core, and the cache gives nothing
-                // back while a hold stands, so a builder off its core
-                // beside four busy threads held the evictor 120 to 400 ms
-                // while the segment work took a merge's outputs in whole,
-                // and the cache held five to nine times its budget.
-                if build_idle && matches!(file, zfile::SegSrc::File(_)) {
-                    idle_cpu_priority();
-                }
+                // and the readers are faulting: the device's queue after
+                // the store's other threads, at the lowest best-effort
+                // level and not in the idle class, and the core in the
+                // store's own class. The builder takes what every thread of
+                // the store waits on -- the map lock of the process at each
+                // mapping, a store's table of files in one data file, a
+                // cache's hold under a cipher -- and a thread of the idle
+                // class holding one runs only when nothing else wants its
+                // core: a builder off its core beside four busy threads
+                // held the cipher's evictor 120 to 400 ms. Under debug
+                // assertions the locks refuse a thread of that class
+                // (`onefile::idle_class_refused`). The class and level the
+                // kernel reports are counted.
+                low_background(low_io, &io_ev.z.build_io_class, &io_ev.z.build_io_level);
                 io_ev
                     .z
                     .build_cpu_idle
@@ -68946,12 +69037,14 @@ impl Maint {
         let shared = self.shared.clone();
         let hold = self.shared.zbuild_hold.clone();
         let live = self.shared.life.job();
+        let low_io = self.opts.zpages_build_low_io;
         let spawned = std::thread::Builder::new()
             .name("supdb-zwarm".into())
             .spawn(move || {
                 let _live = live;
-                idle_io_priority();
-                idle_cpu_priority();
+                // As the builder's: the lowest best-effort level, in the
+                // store's own scheduling class (`Maint::z_start`).
+                low_background(low_io, &shared.z.warm_io_class, &shared.z.warm_io_level);
                 // A test's hold before the warm reads anything; in a store
                 // that was crashed the warm ends there, its work undone.
                 let r = if zbuild_hold_wait(&hold, ZHOLD_WARM, Some(&shared.life)) {
