@@ -19614,6 +19614,9 @@ fn the_lean_direct_run_writes_the_walks_bytes() {
                 ..common::options()
             };
             let mut db = Db::create(&d, opts.clone()).unwrap();
+            // One seed for both shapes: a run draws its own (`RUN_NOTE_SEEDED`),
+            // which its note and every marker's CRC carry.
+            db.fix_run_seed(0x5eed);
             let mut c = 0;
             for (i, (k, v)) in keys.iter().enumerate() {
                 db.append(k, v);

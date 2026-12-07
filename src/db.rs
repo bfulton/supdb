@@ -12339,13 +12339,18 @@ impl SegmentWriter {
     /// The sequence number this segment's first record takes, for a run
     /// of ordered ingest (`run_note`): into the file's head, before the
     /// first key.
-    pub(crate) fn set_run_start(&mut self, seq: u64, chained: bool) -> Result<()> {
+    pub(crate) fn set_run_start(
+        &mut self,
+        seq: u64,
+        chained: bool,
+        seed: Option<u64>,
+    ) -> Result<()> {
         if self.pos != crate::format::SUPER {
             return Err(err(
                 "segment writer: a run's start is said before its first key",
             ));
         }
-        let seed = draw_run_seed(seq);
+        let seed = seed.unwrap_or_else(|| draw_run_seed(seq));
         let note = run_note(seq, chained, Some(seed));
         self.out.patch_head(RUN_NOTE_OFF, &note)?;
         self.out.patch_head(RUN_NOTE_COPY, &note)?;
@@ -14058,8 +14063,8 @@ impl PieceWriter {
         self.0.set_marks(on)
     }
 
-    fn set_run_start(&mut self, seq: u64, chained: bool) -> Result<()> {
-        self.0.set_run_start(seq, chained)
+    fn set_run_start(&mut self, seq: u64, chained: bool, seed: Option<u64>) -> Result<()> {
+        self.0.set_run_start(seq, chained, seed)
     }
 
     /// `SegmentWriter::set_merge_output`.
@@ -29024,6 +29029,9 @@ pub struct Db {
     /// What the overwrites of the batch being staged wrote over, where the
     /// log builds no frames (`Undo`).
     undo: Undo,
+    /// A test's: the seed every run takes in place of a drawn one
+    /// (`Db::fix_run_seed`).
+    run_seed: Option<u64>,
     /// The segment ordered ingest streams into, while one is open. The
     /// memtable is ordered exactly while a run is forming or open.
     direct: Option<Direct>,
@@ -44693,6 +44701,7 @@ impl Db {
                 on: undo_on,
                 ..Undo::default()
             },
+            run_seed: None,
             direct: None,
             mem_handed: None,
             read_mode: (0, 0, true),
@@ -46250,6 +46259,7 @@ impl Db {
                 on: undo_on,
                 ..Undo::default()
             },
+            run_seed: None,
             direct: None,
             mem_handed: None,
             read_mode: (0, 0, true),
@@ -48666,7 +48676,7 @@ impl Db {
             // a sync by policy would find nothing to do for: the open
             // refuses a gap before a run that says so (`RUN_NOTE_CHAINED`).
             let chained = !self.owes_sync();
-            w.set_run_start(self.wal.seq, chained)?;
+            w.set_run_start(self.wal.seq, chained, self.run_seed)?;
             // The table keeps the keys; the writer counts them and the
             // close reads them from there.
             w.set_deferred_keys()?;
@@ -51412,6 +51422,14 @@ impl Db {
     /// seal, the freeze or another reader had not sorted them first.
     pub fn frozen_sorts(&self) -> u64 {
         self.shared.frozen_sorts.load(AtomicOrdering::Relaxed)
+    }
+
+    /// A test's: every run this writer begins takes `seed` in place of
+    /// one drawn (`draw_run_seed`), so two stores given the same writes
+    /// write the same bytes.
+    #[doc(hidden)]
+    pub fn fix_run_seed(&mut self, seed: u64) {
+        self.run_seed = Some(seed);
     }
 
     /// PROTOTYPE: the puts this store's writer has made over the value a
