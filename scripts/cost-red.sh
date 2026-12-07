@@ -30,7 +30,10 @@
 #      under a toggle one that names libc's function holds it to the bound
 #      in place of the library tests, red past it where the tests read noise
 #      and green under it where they read red, while a library function no
-#      line names in the probe is held to the tests beside it. A listing whose functions do not sum to its program total,
+#      line names in the probe is held to the tests beside it; a `~` line
+#      may name a library function's monomorphs over the engine's types,
+#      `<path> (over the engine)`, and holds them to its bound both ways.
+#      A listing whose functions do not sum to its program total,
 #      or that has none, is red, and a mode the comparator does not know is
 #      refused.
 #   G. the group: `check.sh cost` exits non-zero where cost-red.sh fails, and
@@ -291,6 +294,20 @@ base_rows 3,000,000 2,500,000 48,000,000 1,000,000 1,000,000 1,000,000 1,000,000
     fail "A: under a toggle, beside a ~ line's library function, one no line names was not held to the library tests"
 [ "$(diffs a21 toggle "$OWN")" = 1 ] && grep -q 'LIBRARY GAINED: __memcpy_avx_unaligned_erms ' "$R/fx/a21.out" ||
     fail "A: under a toggle, a library function in a probe its ~ line does not name was not held to the library tests"
+# A `~` line may name a library function's monomorphs over the engine's
+# types as the comparator keys them, `<path> (over the engine)`: it holds
+# them to its bound, red past it and green under it, and is no line the
+# comparator refuses.
+printf '%s\n' 'supdb::db::Reader::read_all' \
+    '~a32,a33: alloc::raw_vec::RawVec::grow_one (over the engine) 3' >"$hot"
+m='<alloc::raw_vec::RawVec<supdb::db::Seg>>::grow_one'
+{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,000,000 "$m" "$STD"; } >"$R/fx/base"
+{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,250,000 "$m" "$STD"; } >"$R/fx/a32"
+{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,400,000 "$m" "$STD"; } >"$R/fx/a33"
+[ "$(diffs a32 toggle "$OWN")" = 0 ] ||
+    fail "A: under a toggle, a library monomorph over the engine under its ~ line's bound was not green: $(cat "$R/fx/a32.out")"
+[ "$(diffs a33 toggle "$OWN")" = 1 ] && grep -q 'grow_one (over the engine)' "$R/fx/a33.out" ||
+    fail "A: under a toggle, a library monomorph over the engine past its ~ line's bound was not red: $(cat "$R/fx/a33.out")"
 # A listing cut short of its program total: callgrind_annotate's default
 # threshold leaves out the functions under it, and a cost added to one of
 # them would read as nothing on both sides.
