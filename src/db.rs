@@ -6175,26 +6175,33 @@ impl Wal {
         // whatever the cursor says.
         let mut file = vault::open_append(path)?;
         let mut written = file.len()?;
-        // A sealed file that holds no record and whose link is not the
-        // history the walk ends at -- its header over nothing, after a power
-        // loss took the unsynced tail of the file before it -- is begun again
-        // after that history, so that what this open writes in it is held to
-        // the history it follows (`Wal::replay_view`).
-        if let (true, Some(v), Some(want)) =
-            (written > 0, path.parent().and_then(vault::under), after)
-        {
+        // The file replay accepted, if it is sealed: its key from its header,
+        // and the records from here under nonces this open draws. One that
+        // holds no record and whose link is not the history the walk ends
+        // at -- its header over nothing, after a power loss took the
+        // unsynced tail of the file before it -- is begun again after that
+        // history, so that what this open writes in it is held to the
+        // history it follows (`Wal::replay_view`).
+        let mut sealed = None;
+        if let (true, Some(v)) = (written > 0, path.parent().and_then(vault::under)) {
             let mut h = [0u8; WAL_SEALED_LEN];
             let h = &mut h[..(written as usize).min(WAL_SEALED_LEN)];
             file.seek(SeekFrom::Start(0))?;
             file.read_exact(h)?;
-            if let Sealed::Open(e, k) = Wal::sealed(&v, id, h)? {
-                let page = if k & WAL_PAGED != 0 { WAL_PAGE_HEAD } else { 0 };
-                let bare = written <= (wal_sealed_len(&e) + page) as u64;
-                if bare && e.link().is_some_and(|l| l != want) {
-                    file.set_len(0)?;
-                    file.seek(SeekFrom::Start(0))?;
-                    written = 0;
-                }
+            let (e, kind) = match Wal::sealed(&v, id, h)? {
+                Sealed::Open(e, kind) => (e, kind),
+                Sealed::Torn => return Err(err("a sealed log's header is cut short")),
+                Sealed::Another => return Err(not_this_log()),
+            };
+            let paged = kind & WAL_PAGED != 0;
+            let head = wal_sealed_len(&e) as u64 + if paged { WAL_PAGE_HEAD as u64 } else { 0 };
+            let bare = written <= head;
+            if bare && matches!((after, e.link()), (Some(w), Some(l)) if l != w) {
+                file.set_len(0)?;
+                file.seek(SeekFrom::Start(0))?;
+                written = 0;
+            } else {
+                sealed = Some((e, kind, head));
             }
         }
         let loose;
@@ -6211,23 +6218,12 @@ impl Wal {
             loose = kind != WAL_CHAINED;
             after_run = kind == WAL_LOOSE_RUN;
             paged = true;
-        } else if let Some(v) = path.parent().and_then(vault::under) {
-            // The file replay accepted: its key from its header, and the
-            // records from here under nonces this open draws.
-            let mut h = [0u8; WAL_SEALED_LEN];
-            let h = &mut h[..(written as usize).min(WAL_SEALED_LEN)];
-            file.seek(SeekFrom::Start(0))?;
-            file.read_exact(h)?;
-            let (mut e, kind) = match Wal::sealed(&v, id, h)? {
-                Sealed::Open(e, kind) => (e, kind),
-                Sealed::Torn => return Err(err("a sealed log's header is cut short")),
-                Sealed::Another => return Err(not_this_log()),
-            };
+        } else if let Some((mut e, kind, h)) = sealed {
             paged = kind & WAL_PAGED != 0;
             let kind = kind & !WAL_PAGED;
             loose = kind != WAL_CHAINED;
             after_run = kind == WAL_LOOSE_RUN;
-            head = wal_sealed_len(&e) as u64 + if paged { WAL_PAGE_HEAD as u64 } else { 0 };
+            head = h;
             // Appended after the last record the open's walk kept, whose
             // tag the next file's link is; a file cut to its header follows
             // what its own link says.
