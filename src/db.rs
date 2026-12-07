@@ -14293,7 +14293,7 @@ impl Seg {
         .map_err(|e| Seg::refused(dir, name, e))?;
         let mut lazy: Option<Box<SegLazy>> = None;
         if key_check == KeyCheck::AtFirstRead {
-            blob = Seg::open_lazily(dir, name, blob, verify, &mut lazy)?;
+            Seg::open_lazily(dir, name, &mut blob, verify, &mut lazy)?;
         }
         if random {
             blob.advise_random();
@@ -14592,18 +14592,18 @@ impl Seg {
 
     /// The segment's reader, opened unverified, made one that leaves its key
     /// section's pieces to their first reads (`KeyCheck::AtFirstRead`,
-    /// `Blob::checked_as_read`), and `lazy` made to keep the checks. Out of
+    /// `Blob::check_as_read`), and `lazy` made to keep the checks. Out of
     /// line of an open that checks at the open.
     #[inline(never)]
     fn open_lazily(
         dir: &Path,
         name: &str,
-        blob: Blob<MmapBytes>,
+        blob: &mut Blob<MmapBytes>,
         verify: bool,
         lazy: &mut Option<Box<SegLazy>>,
-    ) -> Result<Blob<MmapBytes>> {
-        let (blob, keys) = blob
-            .checked_as_read(crate::blob::BlobOptions {
+    ) -> Result<()> {
+        let keys = blob
+            .check_as_read(crate::blob::BlobOptions {
                 verify_checksums: verify,
                 ..Default::default()
             })
@@ -14613,7 +14613,7 @@ impl Seg {
             ord: None,
             facts_walked: false,
         }));
-        Ok(blob)
+        Ok(())
     }
 
     /// The ordered index of a segment whose key section is checked as it

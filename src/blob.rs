@@ -2453,7 +2453,6 @@ impl<B: Bytes> Blob<B> {
     /// (`FlatIndex::slot_table`), for a reader that asks for slots' lines
     /// at every read and would otherwise find the section each time.
     #[cfg(not(target_family = "wasm"))]
-    #[inline(always)]
     pub fn slot_table(&self) -> Option<(usize, usize)> {
         let (sec, idx) = self.flat()?;
         idx.slot_table(sec)
@@ -3947,101 +3946,79 @@ impl Blob<crate::bytes::MmapBytes> {
         src: crate::bytes::MmapBytes,
         opts: BlobOptions,
     ) -> Result<(Self, Option<std::sync::Arc<flatindex::PieceChecks>>)> {
-        // Opened unverified, then the pieces its parse read verified and
-        // the source swapped for the checked one: `open_with` stays the one
-        // open, whose callers are what they were.
-        Blob::open_with(
+        // Opened unverified, then its source made the checked one in place
+        // (`check_as_read`): `open_with` stays the one open, whose callers
+        // are what they were.
+        let mut blob = Blob::open_with(
             src,
             BlobOptions {
                 verify_index: false,
                 ..opts
             },
-        )?
-        .checked_as_read(opts)
+        )?;
+        let checks = blob.check_as_read(opts)?;
+        Ok((blob, checks))
     }
 
-    /// `open_checked_as_read` after the open: a reader opened with its key
-    /// section unverified, its source swapped for the checked one and the
-    /// pieces its open's parse read verified, where `opts` asks for the
-    /// section verified; handed back as it came where it does not, or the
-    /// section has no row.
+    /// `open_checked_as_read` after the open, in place: a reader opened with
+    /// its key section unverified has its source made the checked one and
+    /// the pieces its open's parse read verified, where `opts` asks for
+    /// the section verified (`BlobOptions::verify_index`). A section with
+    /// no row, a source that has checked what it lends
+    /// (`Bytes::authenticated`) and a reader not asked to verify are left
+    /// as they are, with no checks; a source that cannot be made the
+    /// checked one has every piece verified here, as `open_with` would.
     #[doc(hidden)]
-    pub fn checked_as_read(
-        self,
+    pub fn check_as_read(
+        &mut self,
         opts: BlobOptions,
-    ) -> Result<(Self, Option<std::sync::Arc<flatindex::PieceChecks>>)> {
-        let blob = self;
-        let (off, len, idx) = match &blob.index {
+    ) -> Result<Option<std::sync::Arc<flatindex::PieceChecks>>> {
+        let (off, len, idx) = match &self.index {
             Index::Flat { key, idx } if idx.crc_off != 0 && opts.verify_index => {
                 (key.off(), key.len(), idx)
             }
-            _ => return Ok((blob, None)),
+            _ => return Ok(None),
         };
+        if self.src.authenticated() {
+            return Ok(None);
+        }
         let checks = std::sync::Arc::new(flatindex::PieceChecks::new(
             idx.crc_off,
             idx.piece_shift,
             off,
         ));
+        let mismatch = |checks: &flatindex::PieceChecks| {
+            let p = checks.failed().unwrap_or(0);
+            corrupt(&format!("key index checksum mismatch in piece {p}"))
+        };
         let ranges = idx.parsed_ranges(len);
-        let Blob {
-            src,
-            index,
-            blk,
-            blocks,
-            generation,
-            timestamp,
-            block_sums,
-            opts: held,
-            verified,
-            open_ahead,
-            id,
-            decodes,
-        } = blob;
-        let src = match src.slice_at(off, len) {
-            Some(sec) => {
-                for (a, b) in ranges {
-                    if !checks.ensure(sec, a, b) {
-                        let p = checks.failed().unwrap_or(0);
-                        return Err(corrupt(&format!(
-                            "key index checksum mismatch in piece {p}"
-                        )));
-                    }
-                }
-                let check = std::sync::Arc::new(KeyPieces {
-                    off,
-                    len,
-                    checks: checks.clone(),
-                });
-                crate::bytes::MmapBytes::checked(src, check)
+        let crc_off = idx.crc_off;
+        let sec = self
+            .src
+            .slice_at(off, len)
+            .ok_or_else(|| short(off, len, self.src.len()))?;
+        for (a, b) in ranges {
+            if !checks.ensure(sec, a, b) {
+                return Err(mismatch(&checks));
             }
-            None => Err(src),
-        };
-        let src = match src {
-            Ok(src) => src,
-            // Not a mapped file lent whole: opened again as `open_with`
-            // opens it, verified as that open verifies, nothing left to
-            // the reads.
-            Err(src) => return Ok((Blob::open_with(src, opts)?, None)),
-        };
-        Ok((
-            Blob {
-                src,
-                index,
-                blk,
-                blocks,
-                generation,
-                timestamp,
-                block_sums,
-                opts: BlobOptions {
-                    verify_index: opts.verify_index,
-                    ..held
-                },
-                verified,
-                open_ahead,
-                id,
-                decodes,
-            },
-            Some(checks),
-        ))
+        }
+        let check = std::sync::Arc::new(KeyPieces {
+            off,
+            len,
+            checks: checks.clone(),
+        });
+        if !self.src.check_in_place(check) {
+            // Lent as it lies: every piece verified now.
+            let sec = self
+                .src
+                .slice_at(off, len)
+                .ok_or_else(|| short(off, len, self.src.len()))?;
+            if !checks.ensure(sec, 0, crc_off) {
+                return Err(mismatch(&checks));
+            }
+            return Ok(None);
+        }
+        self.opts.verify_index = opts.verify_index;
+        Ok(Some(checks))
     }
 }

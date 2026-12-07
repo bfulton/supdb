@@ -695,6 +695,22 @@ impl MmapBytes {
         })))
     }
 
+    /// `checked` in place: this mapping made the checked one where it can
+    /// be, and left as it is where it cannot (`checked`'s `Err`); whether
+    /// it was made so.
+    pub(crate) fn check_in_place(&mut self, check: std::sync::Arc<dyn LendCheck>) -> bool {
+        // SAFETY: the value is read out of `self` and a value written back
+        // with nothing between that can unwind: `checked` tests the mapping
+        // and makes an `Arc`, whose failure to allocate aborts.
+        let map = unsafe { std::ptr::read(self) };
+        let (map, made) = match MmapBytes::checked(map, check) {
+            Ok(m) => (m, true),
+            Err(m) => (m, false),
+        };
+        unsafe { std::ptr::write(self, map) };
+        made
+    }
+
     /// A paged mapping: nothing of it is lent but through `pager`.
     #[doc(hidden)]
     pub(crate) fn paged(pager: std::sync::Arc<dyn Paging>) -> MmapBytes {
