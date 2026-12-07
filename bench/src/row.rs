@@ -200,6 +200,11 @@ pub struct Row {
     /// (`bench/.cargo/config.toml`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub build: String,
+    /// The roster's arms the row runs without, each with why: an arm that
+    /// cannot take the keys' shape (`engines::left_out`). Absent from the
+    /// file where none is, every row before the field among them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<(String, String)>,
 }
 
 impl Row {
@@ -385,6 +390,7 @@ mod tests {
             resumptions: vec![],
             keys: KeyShape::Numbered,
             build: "rustflags: -Ctarget-cpu=x86-64-v3".into(),
+            left_out: Vec::new(),
             measurements: vec![Measurement {
                 workload: "read".into(),
                 arm: "supdb".into(),

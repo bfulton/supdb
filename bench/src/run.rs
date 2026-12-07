@@ -2084,6 +2084,7 @@ fn row_of(
         resumptions: resumptions.to_vec(),
         keys: plan.keys,
         build: build().to_string(),
+        left_out: crate::engines::left_out(plan.keys.key_len()),
     }
 }
 
