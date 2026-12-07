@@ -42,11 +42,6 @@ pub(crate) const MAGIC: u64 = 0x5355_5044_4200_0008;
 /// and its key index is of the version that hashes by FNV-1a.
 pub(crate) const MAGIC_FNV: u64 = 0x5355_5044_4200_0007;
 
-/// The records' layout, which a derived file that copies records verbatim
-/// names (`db::zpages`): that of 0007, which 0008 did not change, so a
-/// form file of a segment of either attaches to the other's records.
-pub(crate) const REC_MAGIC: u64 = MAGIC_FNV;
-
 /// The superblock page: two slots in the first sector-pair of the file, which
 /// a writer alternates between.
 ///

@@ -1939,7 +1939,10 @@ impl<B: Bytes> Blob<B> {
             generation: self.generation,
             row_crc: block::crc32(row),
             rec_version: flatindex::REC_VERSION,
-            rec_magic: crate::format::REC_MAGIC,
+            // The records' layout, which a form file that copies records
+            // verbatim names: 0007's, which 0008 did not change, so a form
+            // file of a segment of either attaches to the other's records.
+            rec_magic: crate::format::MAGIC_FNV,
         })
     }
 
