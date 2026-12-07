@@ -124,18 +124,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   thousand keys reads 0.85x of FASTER and the full rewrite at a hundred
   thousand 0.96x in the quick row at `33bc663`. Done when both read level
   or ahead in both orders.
-- [ ] **The held log's shuffled load reads two shapes.** At three million
-  keys under `supdb-heldnoframes` the shuffled load ends in 1.1 to 1.3 s or
-  in 2.4 to 3.0 s, at `80ca119` and at `31a8362` alike, ten loads of
-  thirty-six the short one in each: the commits take 0.53 to 0.65 s in both
-  shapes, and the closing `sync` waits a quarter to two fifths of a second
-  or one and a half to two, with under fifty milliseconds of the writer's
-  own CPU (`bench/scripts/pair.sh SUPDB_LOAD_PHASES=1 supdb-heldnoframes
-  supdb-heldnoframes 3000000 --passes load --reps 8`, its `loadphases`
-  lines). The ordered load beside it ends in 0.58 to 0.85 s in every one.
-  Done when what the closing `sync` waits for is counted beside the shapes,
-  and the load ends in the short shape or the wait is shown to be work the
-  sync owes.
 - [ ] **The buffered arm against LMDB without sync.** The quick row at
   `33bc663` reads its scan pass at 0.93x to 0.96x, its scrambled E at
   0.89x and the pass after a full rewrite at 0.88x at three hundred
