@@ -27,7 +27,7 @@ fn with_the_switch_set_a_store_at_rest_never_sleeps() {
     h.scan(&0u32.to_be_bytes(), 100, kv(&mut |_, _| n += 1))
         .unwrap();
     assert_eq!(n, 100);
-    assert_eq!(supdb::db::idle_process_counts().0, true, "the switch read");
+    assert!(supdb::db::idle_process_counts().0, "the switch read");
     // A stretch of wall with nothing done is the quantity: unset, the loop
     // sleeps within two quiet looks a second apart and the upkeep thread a
     // second past its last pass.
