@@ -622,6 +622,12 @@ fn virtualised() -> String {
 pub struct IoCounters {
     pub write_bytes: u64,
     pub read_bytes: u64,
+    /// Bytes the process handed the kernel through its write calls
+    /// (`wchar`): what it asked written, whether or not the device ever
+    /// wrote it, and nothing written through a mapping or by asynchronous
+    /// I/O. Zero off Linux, where the load's device bytes, the one
+    /// quantity read beside it, are omitted.
+    pub handed_bytes: u64,
 }
 
 impl IoCounters {
@@ -638,6 +644,7 @@ impl IoCounters {
                 match k {
                     "write_bytes" => c.write_bytes = v,
                     "read_bytes" => c.read_bytes = v,
+                    "wchar" => c.handed_bytes = v,
                     _ => {}
                 }
             }
@@ -659,6 +666,7 @@ impl IoCounters {
             IoCounters {
                 write_bytes: ru.ri_diskio_byteswritten,
                 read_bytes: ru.ri_diskio_bytesread,
+                handed_bytes: 0,
             }
         } else {
             IoCounters::default()
@@ -669,6 +677,7 @@ impl IoCounters {
         IoCounters {
             write_bytes: self.write_bytes.saturating_sub(earlier.write_bytes),
             read_bytes: self.read_bytes.saturating_sub(earlier.read_bytes),
+            handed_bytes: self.handed_bytes.saturating_sub(earlier.handed_bytes),
         }
     }
 }
