@@ -25798,9 +25798,10 @@ struct State {
     /// does not move when the record format changes the file's density.
     data_bytes: u64,
     /// The seal's threshold as the partitions stand, before the share of
-    /// the store a live table may take (`Db::seal_base_of`): made where
-    /// `data_bytes` is, so a commit reads it and computes nothing.
-    seal_base: usize,
+    /// the store a live table may take (`Db::seal_base_of`): made at the
+    /// first commit that asks over this set of partitions and read by the
+    /// rest, where every commit computed it.
+    seal_base: std::sync::OnceLock<usize>,
     /// Whether every level-0 piece is aligned to a partition -- its fence
     /// one partition's -- so a read finds the pieces over its key by
     /// binary search instead of a walk over all of them; see
@@ -32351,7 +32352,9 @@ impl Reader {
     fn threshold_for(&self, idle: bool) -> usize {
         let _e = self.enter();
         let st = self.state();
-        let base = st.seal_base;
+        let base = *st
+            .seal_base
+            .get_or_init(|| Db::seal_base_of(&self.opts, self.shared.frozen_bytes, st.data_bytes));
         if idle {
             return base;
         }
@@ -43851,8 +43854,7 @@ impl Db {
         let mean_key_bytes = 0;
         let store_bytes = 0;
         let data_bytes = 0;
-        let frozen_bytes = Db::resolve_frozen_bytes(&opts);
-        let seal_base = Db::seal_base_of(&opts, frozen_bytes, data_bytes);
+        let seal_base = std::sync::OnceLock::new();
         let l0_aligned = false;
         let segs_tombs = false;
         let segs_bare = false;
@@ -44048,7 +44050,7 @@ impl Db {
             upkeep: Lend::default(),
             upkeep_lives: AtomicU64::new(u64::MAX),
             keep_bytes: Db::resolve_keep_bytes(&opts),
-            frozen_bytes,
+            frozen_bytes: Db::resolve_frozen_bytes(&opts),
             auto_cache_bytes: Db::resolve_auto_cache(&opts),
             tables_bytes: Default::default(),
             tables_refusals: AtomicU64::new(0),
@@ -45313,8 +45315,7 @@ impl Db {
         let mean_key_bytes = Db::mean_key_bytes_of(&segs);
         let store_bytes = Db::store_bytes_of(dir, &segs);
         let data_bytes = Db::data_bytes_of(&segs);
-        let frozen_bytes = Db::resolve_frozen_bytes(&opts);
-        let seal_base = Db::seal_base_of(&opts, frozen_bytes, data_bytes);
+        let seal_base = std::sync::OnceLock::new();
         let segs_tombs = segs.iter().any(|s| s.tombs);
         let segs_bare = segs.iter().any(|s| s.level > 0 && s.bare);
         let parts_scan = !segs_bare && segs.first().is_some_and(|s| s.level > 0);
@@ -45515,7 +45516,7 @@ impl Db {
             upkeep: Lend::default(),
             upkeep_lives: AtomicU64::new(u64::MAX),
             keep_bytes: Db::resolve_keep_bytes(&opts),
-            frozen_bytes,
+            frozen_bytes: Db::resolve_frozen_bytes(&opts),
             auto_cache_bytes: Db::resolve_auto_cache(&opts),
             tables_bytes: Default::default(),
             tables_refusals: AtomicU64::new(0),
@@ -48832,7 +48833,7 @@ impl Db {
             mean_key_bytes: cur.mean_key_bytes,
             store_bytes: cur.store_bytes,
             data_bytes: cur.data_bytes,
-            seal_base: cur.seal_base,
+            seal_base: cur.seal_base.clone(),
             l0_aligned: cur.l0_aligned,
             parts: cur.parts,
             piece_runs: cur.piece_runs.clone(),
@@ -50255,7 +50256,7 @@ impl Db {
             mean_key_bytes: cur.mean_key_bytes,
             store_bytes: cur.store_bytes,
             data_bytes: cur.data_bytes,
-            seal_base: cur.seal_base,
+            seal_base: cur.seal_base.clone(),
             l0_aligned: cur.l0_aligned,
             parts: cur.parts,
             piece_runs: cur.piece_runs.clone(),
@@ -50372,9 +50373,8 @@ impl Db {
     /// over the bound; with the growth alone held to an eighth of the
     /// budget, 43.5 MB there, those three tables stood at 98 MB of arena
     /// blocks in the lag sweep's bursts, beside the form files' resident
-    /// parts, and the bound killed the process there. Made where the
-    /// partitions' bytes are, at every publish of the segment set, so a
-    /// commit computes nothing of it.
+    /// parts, and the bound killed the process there. Made once a set of
+    /// partitions (`State::seal_base`).
     fn seal_base_of(opts: &Options, frozen_bytes: u64, data_bytes: u64) -> usize {
         let sized = data_bytes.saturating_mul(DATA_PER_FILE.1) / DATA_PER_FILE.0;
         let grown = sized / opts.l0_trigger.max(1).saturating_mul(4) as u64;
@@ -50569,7 +50569,7 @@ impl Db {
                 mean_key_bytes: cur.mean_key_bytes,
                 store_bytes: cur.store_bytes,
                 data_bytes: cur.data_bytes,
-                seal_base: cur.seal_base,
+                seal_base: cur.seal_base.clone(),
                 l0_aligned: cur.l0_aligned,
                 parts: cur.parts,
                 piece_runs: cur.piece_runs.clone(),
@@ -62045,7 +62045,6 @@ impl Maint {
         let mean_key_bytes = Db::mean_key_bytes_of(&segs);
         let store_bytes = Db::store_bytes_of(&self.dir, &segs);
         let data_bytes = Db::data_bytes_of(&segs);
-        let seal_base = Db::seal_base_of(&self.opts, self.shared.frozen_bytes, data_bytes);
         self.shared
             .raw_ahead
             .store(raw_ahead_on(data_bytes), AtomicOrdering::Relaxed);
@@ -62118,7 +62117,7 @@ impl Maint {
                 mean_key_bytes,
                 store_bytes,
                 data_bytes,
-                seal_base,
+                seal_base: std::sync::OnceLock::new(),
                 l0_aligned,
                 parts,
                 piece_runs: piece_runs.clone(),
