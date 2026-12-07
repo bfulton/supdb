@@ -297,6 +297,22 @@ supdb::blob::Blob::values_at_pieces
 supdb::flatindex::stream_record_tail_at
 supdb::ordindex::Builder::
 supdb::ordindex::OrdIndex::whole_key_at
+# A manifest's version-4 body (`db::manifest_names_v4`) reads each name's
+# fields at every publish -- its kind, id and sequence, and its fences
+# against the fence before -- where a version-3 body copied each name whole
+# in hex: in `land`, manifest_encode_body +8,020 over the run, the number
+# reader in fenced_fields +2,830, manifest_names_v4::fence +520 and
+# fence_shared +300; in `merge`, manifest_encode_body +8,456 and
+# fenced_fields +3,113 (COST_BASE=80ca119, the tree at 0f45a0f3's
+# successor). Each probe's whole count falls with it, land 5.16 an op and
+# merge 11.36, the body that the slot's checksum and write take being a
+# third of the bytes. Bounds of three times the move, rounded up.
+~land: supdb::db::manifest_encode_body 0.25
+~land: supdb::db::fenced_fields 0.09
+~land: supdb::db::manifest_names_v4::fence 0.02
+~land: supdb::db::fence_shared 0.01
+~merge: supdb::db::manifest_encode_body 0.13
+~merge: supdb::db::fenced_fields 0.05
 # The probes' own toggled functions: their sources are the head's on both
 # sides, so what they gain is engine code inlined into them.
 <supdb_bench::engines::Supdb as supdb_bench::engines::Engine>::get

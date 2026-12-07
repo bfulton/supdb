@@ -6078,43 +6078,20 @@ type SsSlot = (u64, u64, Vec<(String, bool)>);
 
 /// What the newest valid slot says: its publish sequence, the log
 /// sequence it covers, and the names it calls live with their pending
-/// flags. Version 3: an eight-byte magic, the version byte, the sequence,
-/// the body's length and its CRC, then the covered sequence, a count, and
-/// per name a u16 length, the bytes and a flag byte. A slot that does not
-/// parse is passed over, so a slot read while the engine writes it is
-/// not mistaken for one; `None` where no slot parses.
+/// flags (`common::plain_slot`). A slot that does not parse is passed
+/// over, so a slot read while the engine writes it is not mistaken for
+/// one; `None` where no slot parses.
 fn ss_newest(d: &Path) -> Option<SsSlot> {
     let mut best: Option<SsSlot> = None;
     for slot in ["manifest", "manifest.alt"] {
         let Ok(b) = std::fs::read(d.join(slot)) else {
             continue;
         };
-        if b.len() < 37 || &b[..8] != b"SUPDBMAN" || b[8] != 3 {
+        let Some(m) = common::plain_slot(&b).filter(|m| m.version >= 3) else {
             continue;
-        }
-        let seq = u64::from_le_bytes(b[9..17].try_into().unwrap());
-        let body = &b[25..];
-        let covered = u64::from_le_bytes(body[..8].try_into().unwrap());
-        let n = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
-        let mut p = 12;
-        let mut names = Vec::new();
-        let mut whole = true;
-        for _ in 0..n {
-            let Some(l) = body.get(p..p + 2) else {
-                whole = false;
-                break;
-            };
-            let l = u16::from_le_bytes(l.try_into().unwrap()) as usize;
-            p += 2;
-            let (Some(name), Some(flag)) = (body.get(p..p + l), body.get(p + l)) else {
-                whole = false;
-                break;
-            };
-            names.push((String::from_utf8_lossy(name).into_owned(), flag & 1 != 0));
-            p += l + 1;
-        }
-        if whole && best.as_ref().is_none_or(|x| seq > x.0) {
-            best = Some((seq, covered, names));
+        };
+        if best.as_ref().is_none_or(|x| m.seq > x.0) {
+            best = Some((m.seq, m.covered, m.names));
         }
     }
     best
@@ -8586,7 +8563,7 @@ const OS_SLOTS: [&str; 2] = ["manifest", "manifest.alt"];
 /// slot's, where the tag binds it -- or `None` for an empty or
 /// unrecognised one.
 fn os_seq_of(bytes: &[u8]) -> Option<u64> {
-    let plain = bytes.len() >= 25 && &bytes[..8] == b"SUPDBMAN" && matches!(bytes[8], 2 | 3);
+    let plain = bytes.len() >= 25 && &bytes[..8] == b"SUPDBMAN" && matches!(bytes[8], 2..=4);
     let sealed = bytes.len() >= 21 && &bytes[..9] == b"SUPDBMAE\x01";
     if !(plain || sealed) {
         return None;
@@ -8600,7 +8577,7 @@ fn os_seq_of(bytes: &[u8]) -> Option<u64> {
 fn os_torn(held: &[u8], seq: u64) -> Vec<u8> {
     let mut t = held.to_vec();
     if t.len() < 25 {
-        t = b"SUPDBMAN\x03".to_vec();
+        t = b"SUPDBMAN\x04".to_vec();
         t.extend_from_slice(&seq.to_le_bytes());
         t.extend_from_slice(&[0u8; 8]);
     }
@@ -10125,30 +10102,42 @@ fn a_torn_second_seal_slot(tag: &str, base: Options) {
     os_round(&mut db, &mut model, "r0", 0, OS_KEYS);
     db.flush().unwrap();
     db.settle().unwrap();
-    // A seal in flight when the flush's own seal is handed: the drain
-    // lands both. Timing, so repeated until the tear was met.
-    let mut n = OS_KEYS;
-    let mut answers = Vec::new();
-    let mut torn = false;
-    for attempt in 0..20u32 {
-        os_round(&mut db, &mut model, &format!("a{attempt}"), n, OS_KEYS / 2);
-        n += OS_KEYS / 2;
-        db.seal().unwrap();
-        os_round(&mut db, &mut model, &format!("b{attempt}"), n, 100);
-        n += 100;
-        db.tear_next_slot_write();
-        answers.push(db.flush().err().map(|e| e.to_string()));
-        answers.push(db.settle().err().map(|e| e.to_string()));
-        torn = answers
+    // A seal in flight when the flush's own seal is handed, held there
+    // through the seam rather than met by timing: the segment work's poll
+    // lands no seal while the hold stands, and the drain's own join is
+    // not held, so the drain lands both. The first seal is waited for
+    // until a poll has met its readable phase under the hold, which is
+    // the shape a slow runner leaves: a seal finished before the flush.
+    // The round may reach `seal_bytes` and hand a seal of its own, which
+    // a writer's join (room for the next freeze) lands past the hold: it is
+    // landed before the hold, and the seal held is the one `seal` hands of
+    // a table a few more keys keep from reading empty.
+    let n = OS_KEYS;
+    os_round(&mut db, &mut model, "a", n, OS_KEYS / 2);
+    db.settle().unwrap();
+    os_round(&mut db, &mut model, "a2", n + OS_KEYS / 2, 100);
+    let polls = db.seal_waits().readable_held;
+    db.hold_readable_landing(true);
+    db.seal().unwrap();
+    assert!(db.in_flight().0, "{tag}: the seal held is in flight");
+    wait_for("the first seal's readable phase held", || {
+        db.seal_waits().readable_held > polls
+    });
+    os_round(&mut db, &mut model, "b", n + OS_KEYS / 2 + 100, 100);
+    db.tear_next_slot_write();
+    let answers = [
+        db.flush().err().map(|e| e.to_string()),
+        db.settle().err().map(|e| e.to_string()),
+    ];
+    db.hold_readable_landing(false);
+    // The tear fires only at a slot written while a drain's slot is owed
+    // its fdatasync, and a drain leaves one owed only at its own landing:
+    // a tear means the drain wrote two slots, one per seal.
+    assert!(
+        answers
             .iter()
             .flatten()
-            .any(|e| e.contains("a test tore this manifest slot write"));
-        if torn {
-            break;
-        }
-    }
-    assert!(
-        torn,
+            .any(|e| e.contains("a test tore this manifest slot write")),
         "{tag}: no drain landed a second seal over an owed slot; the case was not reached: \
          {answers:?}"
     );
@@ -10330,7 +10319,7 @@ fn an_upgrade_never_writes_first_over_the_slot_the_store_was_read_from() {
     for slot in OS_SLOTS {
         assert_eq!(
             std::fs::read(d.join(slot)).unwrap()[8],
-            3,
+            4,
             "{slot} rewritten in this version"
         );
     }
@@ -10523,25 +10512,12 @@ fn oo_seq(bytes: &[u8]) -> Option<u64> {
     Some(u64::from_le_bytes(bytes[9..17].try_into().unwrap()))
 }
 
-/// A plain version-3 slot's covered sequence and names, each with its
-/// pending flag.
+/// A plain slot's covered sequence and names, each with its pending flag,
+/// of this version (`common::plain_slot`).
 fn oo_names(bytes: &[u8]) -> (u64, Vec<(String, bool)>) {
-    assert_eq!(&bytes[..9], b"SUPDBMAN\x03", "a plain slot of this version");
-    let len = u32::from_le_bytes(bytes[17..21].try_into().unwrap()) as usize;
-    let body = &bytes[25..25 + len];
-    let covered = u64::from_le_bytes(body[..8].try_into().unwrap());
-    let n = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
-    let (mut p, mut out) = (12usize, Vec::with_capacity(n));
-    for _ in 0..n {
-        let l = u16::from_le_bytes(body[p..p + 2].try_into().unwrap()) as usize;
-        p += 2;
-        out.push((
-            String::from_utf8(body[p..p + l].to_vec()).unwrap(),
-            body[p + l] & 1 != 0,
-        ));
-        p += l + 1;
-    }
-    (covered, out)
+    assert_eq!(&bytes[..9], b"SUPDBMAN\x04", "a plain slot of this version");
+    let m = common::plain_slot(bytes).expect("a whole slot");
+    (m.covered, m.names)
 }
 
 /// The two slots' paths, newest first by their sequence.
@@ -12594,26 +12570,15 @@ fn a_torn_publish_over_an_owed_slot(tag: &str, base: Options) {
 /// A plain slot of this version: `whole`'s manifest under the sequence
 /// `seq`, each of `pending` flagged pending, its checksum made again.
 fn osl_pending_of(whole: &[u8], seq: u64, pending: &[String]) -> Vec<u8> {
-    assert_eq!(&whole[..9], b"SUPDBMAN\x03", "a plain slot of this version");
-    let len = u32::from_le_bytes(whole[17..21].try_into().unwrap()) as usize;
-    let mut body = whole[25..25 + len].to_vec();
-    let n = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
-    let mut p = 12usize;
-    for _ in 0..n {
-        let l = u16::from_le_bytes(body[p..p + 2].try_into().unwrap()) as usize;
-        let name = std::str::from_utf8(&body[p + 2..p + 2 + l]).unwrap();
+    assert_eq!(&whole[..9], b"SUPDBMAN\x04", "a plain slot of this version");
+    let mut m = common::plain_slot(whole).expect("a whole slot");
+    m.seq = seq;
+    for (name, flag) in &mut m.names {
         if pending.iter().any(|x| x == name) {
-            body[p + 2 + l] = 1;
+            *flag = true;
         }
-        p += 2 + l + 1;
     }
-    let crc = common::crc32c_from(common::crc32c_from(0, &seq.to_le_bytes()), &body);
-    let mut out = b"SUPDBMAN\x03".to_vec();
-    out.extend_from_slice(&seq.to_le_bytes());
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    out.extend_from_slice(&crc.to_le_bytes());
-    out.extend_from_slice(&body);
-    out
+    common::plain_slot_bytes(&m)
 }
 
 /// The other slot passed over because it is the newest and its pending

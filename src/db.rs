@@ -7755,25 +7755,18 @@ const WAL_COMMIT_BODY: usize = 8 + 1 + 4;
 /// probe while a narrow one loses a key.
 const FENCE_MAX: usize = 16;
 
-/// The longest fence a cut makes. A segment's name carries its fences in
-/// hex and a manifest holds a name under a sixteen-bit length, so a fence
-/// has a bound, and this one keeps a name in a few kilobytes: two keys
-/// that agree in this many bytes are not cut between, and stay in one
-/// partition as keys agreeing in sixteen once did.
-const FENCE_CAP: usize = 1024;
-
 /// How many bytes of `k` make the fence that opens at it, above `prev`:
 /// one past what the two share, and `FENCE_MAX` at least where `k` has
-/// them. Nothing where `k` is not above `prev`, or where the fence would
-/// pass `FENCE_CAP`.
+/// them. Nothing where `k` is not above `prev`. A fence is a prefix of a
+/// key, so it is as long as a key can be (`MAX_KEY_LEN`) at the most, and
+/// a manifest writes it under that length (`manifest_names_v4`).
 #[inline]
 fn fence_len_above(prev: &[u8], k: &[u8]) -> Option<usize> {
     let lcp = prev.iter().zip(k).take_while(|(a, b)| a == b).count();
     if lcp == k.len() || prev.get(lcp).is_some_and(|&p| p > k[lcp]) {
         return None;
     }
-    let need = (lcp + 1).max(k.len().min(FENCE_MAX));
-    (need <= FENCE_CAP).then_some(need)
+    Some((lcp + 1).max(k.len().min(FENCE_MAX)))
 }
 
 /// The fence that opens at `k` above `prev` (`fence_len_above`): a prefix
@@ -9200,15 +9193,19 @@ mod fence_cuts {
             "a key of a word, then longer"
         );
         assert_eq!(f(&[0xff; 20], &[0xff; 21]), Some(vec![0xff; 21]));
-        let mut long = vec![7u8; FENCE_CAP + 8];
+        // Keys as long as a key can be, apart at their last byte: the
+        // fence is the whole key, as a fence of any length is made.
+        let mut long = vec![7u8; MAX_KEY_LEN];
         let before = long.clone();
         *long.last_mut().unwrap() = 8;
-        assert_eq!(f(&before, &long), None, "past the cap");
-        long[FENCE_CAP - 1] = 9;
         assert_eq!(
             f(&before, &long),
-            Some(long[..FENCE_CAP].to_vec()),
-            "at the cap"
+            Some(long.clone()),
+            "a fence of a key's whole length"
+        );
+        assert_eq!(
+            f(&before[..1030], &long[..1031]),
+            Some(long[..1031].to_vec())
         );
     }
 
@@ -9228,13 +9225,13 @@ mod fence_cuts {
             x ^= x << 17;
             x
         };
-        let capped = vec![b'c'; FENCE_CAP + 3];
+        let past_a_kib = vec![b'c'; 1027];
         let prefixes: [&[u8]; 5] = [
             b"",
             b"0123456789abcdef",
             b"https://example.com/u/",
             &[0xff; 18],
-            &capped,
+            &past_a_kib,
         ];
         let alphabet = [0u8, 1, b'a', b'b', 0xfe, 0xff];
         let (mut cut_long, mut slices_made) = (0usize, 0usize);
@@ -9293,7 +9290,7 @@ mod fence_cuts {
                     "a fence of no width: {f:?}"
                 );
                 assert!(
-                    f.0.len() <= FENCE_CAP && f.1.as_ref().is_none_or(|h| h.len() <= FENCE_CAP)
+                    f.0.len() <= MAX_KEY_LEN && f.1.as_ref().is_none_or(|h| h.len() <= MAX_KEY_LEN)
                 );
                 for r in a..b {
                     assert!(!std::mem::replace(&mut taken[r], true), "rank {r} twice");
@@ -20903,7 +20900,19 @@ fn check_options(opts: &Options) -> Result<()> {
 /// Behind those, four bytes of checks (`MANIFEST_CLEAN`), read and written
 /// the same way: a reader from before them stops at the word before, and a
 /// body without them says nothing, which is what such a release writes.
-const MANIFEST_MAGIC: &[u8; 9] = b"SUPDBMAN\x03";
+///
+/// A version-4 body is a version-3 body whose names are written by their
+/// fields (`manifest_names_v4`): a partition's or a piece's name as its
+/// kind, its id, its sequence and its two fences, each fence the bytes it
+/// shares with the fence written before it and the rest, so a boundary two
+/// partitions share is written once and a fence's bytes once, not twice in
+/// hex; any other name whole, under a four-byte length. A version-3 reader
+/// would take a version-4 body's first bytes for a name's length and read
+/// on, so the magic moves and it refuses the slot as a newer release's.
+const MANIFEST_MAGIC: &[u8; 9] = b"SUPDBMAN\x04";
+/// A version-3 manifest's magic, which this release reads and a test
+/// writes as the release before it did (`manifest_encode_as`).
+const MANIFEST_MAGIC_V3: &[u8; 9] = b"SUPDBMAN\x03";
 /// The magic's bytes before the version byte: a manifest that carries them
 /// with a version past this one's is a newer release's, refused as one.
 const MANIFEST_HEAD: &[u8; 8] = b"SUPDBMAN";
@@ -20952,30 +20961,45 @@ const MANIFEST_CLEAN: u32 = 1;
 /// number between is a store's kept in one file
 /// (`STORE_FORMAT_ONE_BEFORE`).
 ///
+/// Version 6 has a manifest name a partition by its fields, each fence
+/// front-coded and under a length a key's own fits (`MANIFEST_MAGIC`,
+/// `manifest_names_v4`), where a name was written whole in hex under a
+/// two-byte length, which held a fence to 1,024 bytes; and a store kept in
+/// one file lists its files' names under four-byte lengths. A release from
+/// before it refuses the slot's magic as a newer release's. A store of
+/// version 4, 2 or 1 reads as it did and is a version-6 store from the
+/// open on, both slots rewritten. Version 5 is a store's kept in one file
+/// beside version 4 (`STORE_FORMAT_ONE_V4`).
+///
 /// What a release promises: it opens a store of any version from
 /// `STORE_FORMAT_OLDEST` to its own, and refuses any other with an error
 /// that names the store's version and the ones it reads, so it never opens
 /// a store it would misread. A store whose manifests record no version was
 /// written before versions were, and is version 1; its files' magics hold
 /// it to that as they did before.
-pub const STORE_FORMAT: u32 = 4;
+pub const STORE_FORMAT: u32 = 6;
 
 /// The format version of a store kept in one file (`Options::one_file`):
-/// version 4's log, its runs and its segments' bytes, with the segments,
-/// their ordered indexes and their form files extents of the store's data
-/// file, which each manifest lists the places of behind its own bytes
-/// (`onefile::One::image`). A release from before it finds none of the
-/// files such a manifest names, so the version says it first.
-pub const STORE_FORMAT_ONE: u32 = 5;
+/// version 6's log, its runs, its segments' bytes and its manifests, with
+/// the segments, their ordered indexes and their form files extents of the
+/// store's data file, which each manifest lists the places of behind its
+/// own bytes (`onefile::One::image`). A release from before it finds none
+/// of the files such a manifest names, so the version says it first.
+pub const STORE_FORMAT_ONE: u32 = 7;
+
+/// A store kept in one file as it was beside version 4, its names under
+/// two-byte lengths: read, and `STORE_FORMAT_ONE` from the open on, as a
+/// version-4 store of files is version 6.
+const STORE_FORMAT_ONE_V4: u32 = 5;
 
 /// A store kept in one file as it was beside version 2, its runs of the
 /// markers before version 4's: read, and `STORE_FORMAT_ONE` from the open
-/// on, as a version-2 store of files is version 4.
+/// on, as a version-2 store of files is version 6.
 const STORE_FORMAT_ONE_BEFORE: u32 = 3;
 
 /// Whether `format` is of a store kept in one file.
 fn store_format_in_one(format: u32) -> bool {
-    format == STORE_FORMAT_ONE || format == STORE_FORMAT_ONE_BEFORE
+    format == STORE_FORMAT_ONE || format == STORE_FORMAT_ONE_V4 || format == STORE_FORMAT_ONE_BEFORE
 }
 
 /// The oldest store format version this release opens.
@@ -21184,7 +21208,7 @@ fn manifest_encode_as(
     pending: &[String],
     format: Option<u32>,
 ) -> Vec<u8> {
-    manifest_encode_with(seq, covered_seq, names, pending, format, 0, false)
+    manifest_encode_body(seq, covered_seq, names, pending, format, 0, false, false)
 }
 
 /// `manifest_encode_as` with the log file the slot needs behind the format
@@ -21202,17 +21226,52 @@ fn manifest_encode_with(
     needs_log: u64,
     clean: bool,
 ) -> Vec<u8> {
+    manifest_encode_body(
+        seq,
+        covered_seq,
+        names,
+        pending,
+        format,
+        needs_log,
+        clean,
+        true,
+    )
+}
+
+/// `manifest_encode_with` in a version-4 body where `v4`, else in the
+/// version-3 body a release before it wrote, every name whole under a
+/// two-byte length -- which a name past 65,535 bytes does not fit, and a
+/// test's store of the release before never holds.
+#[allow(clippy::too_many_arguments)]
+fn manifest_encode_body(
+    seq: u64,
+    covered_seq: u64,
+    names: &[String],
+    pending: &[String],
+    format: Option<u32>,
+    needs_log: u64,
+    clean: bool,
+    v4: bool,
+) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&covered_seq.to_le_bytes());
     body.extend_from_slice(&(names.len() as u32).to_le_bytes());
-    for n in names {
-        body.extend_from_slice(&(n.len() as u16).to_le_bytes());
-        body.extend_from_slice(n.as_bytes());
-        body.push(if pending.contains(n) {
-            MANIFEST_PENDING
-        } else {
-            0
-        });
+    if v4 {
+        // A partition's fields and the few bytes its fences do not share
+        // with the fences before them: once, where the body grew a step at
+        // a time.
+        body.reserve(names.len() * 40 + 32);
+        manifest_names_v4(&mut body, names, pending);
+    } else {
+        for n in names {
+            body.extend_from_slice(&(n.len() as u16).to_le_bytes());
+            body.extend_from_slice(n.as_bytes());
+            body.push(if pending.contains(n) {
+                MANIFEST_PENDING
+            } else {
+                0
+            });
+        }
     }
     if let Some(f) = format {
         body.extend_from_slice(&f.to_le_bytes());
@@ -21222,12 +21281,225 @@ fn manifest_encode_with(
     }
     let crc = block::crc32_resume(crc32(&seq.to_le_bytes()), &body);
     let mut out = Vec::with_capacity(body.len() + 25);
-    out.extend_from_slice(MANIFEST_MAGIC);
+    out.extend_from_slice(if v4 {
+        MANIFEST_MAGIC
+    } else {
+        MANIFEST_MAGIC_V3
+    });
     out.extend_from_slice(&seq.to_le_bytes());
     out.extend_from_slice(&(body.len() as u32).to_le_bytes());
     out.extend_from_slice(&crc.to_le_bytes());
     out.extend_from_slice(&body);
     out
+}
+
+/// A version-4 name's kind (`manifest_names_v4`): written whole, a
+/// partition's (`par-`) or an aligned piece's (`pcs-`); the high bit is
+/// `MANIFEST_PENDING`'s.
+const NAME_WHOLE: u8 = 0;
+const NAME_PAR: u8 = 1;
+const NAME_PCS: u8 = 2;
+const NAME_PENDING_BIT: u8 = 0x80;
+
+/// The fields of a partition's or a piece's name: its kind, id, sequence
+/// and fences, each fence as the name holds it, in hex, where the name's
+/// numbers are as the writer makes them. Its fences are as `hex` writes
+/// them -- lower-case pairs -- where `fence_shared` takes each in turn;
+/// then writing the fields back (`fenced_name`) gives the name byte for
+/// byte. Anything else -- another kind, a field the writer would not have
+/// made, an upper-case digit -- is a name written whole.
+fn fenced_fields(name: &str) -> Option<(u8, u64, u64, &str, Option<&str>)> {
+    let (kind, rest) = match name.strip_prefix("par-") {
+        Some(r) => (NAME_PAR, r),
+        None => (NAME_PCS, name.strip_prefix("pcs-")?),
+    };
+    let mut f = rest.strip_suffix(".sup")?.split('-');
+    let (id, seq, lo, hi) = (f.next()?, f.next()?, f.next()?, f.next()?);
+    if f.next().is_some() {
+        return None;
+    }
+    // A number as `{:0w}` writes it: digits alone, `w` of them at least,
+    // and no zero ahead of a longer one.
+    // Read in one pass.
+    let number = |t: &str, w: usize| -> Option<u64> {
+        if t.len() < w || (t.len() > w && t.starts_with('0')) {
+            return None;
+        }
+        t.bytes().try_fold(0u64, |v, b| {
+            b.is_ascii_digit()
+                .then(|| v.checked_mul(10)?.checked_add(u64::from(b - b'0')))
+                .flatten()
+        })
+    };
+    let (id, seq) = (number(id, 8)?, number(seq, 16)?);
+    Some((kind, id, seq, lo, (!hi.is_empty()).then_some(hi)))
+}
+
+/// How many bytes the fence `f`, in hex, shares with `prev`, a fence in
+/// hex already checked so: the characters the two share, eight at a time,
+/// and the rest of `f` checked as `hex` writes it. Nothing where `f` is
+/// not. A partition's lower fence is the upper fence before it, and is
+/// one compare.
+fn fence_shared(prev: &str, f: &str) -> Option<usize> {
+    let (a, b) = (prev.as_bytes(), f.as_bytes());
+    let mut n = 0;
+    while n + 8 <= a.len().min(b.len()) && a[n..n + 8] == b[n..n + 8] {
+        n += 8;
+    }
+    while n < a.len().min(b.len()) && a[n] == b[n] {
+        n += 1;
+    }
+    let n = n & !1;
+    let ok = b.len().is_multiple_of(2)
+        && b[n..]
+            .iter()
+            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
+    ok.then_some(n / 2)
+}
+
+/// The bytes of `hex`, lower-case pairs `fenced_fields` has checked, onto
+/// `out`.
+fn unhex_onto(out: &mut Vec<u8>, hex: &str) {
+    let nibble = |b: u8| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
+    out.extend(
+        hex.as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[h, l]| nibble(h) << 4 | nibble(l)),
+    );
+}
+
+/// The name of a partition or a piece of `kind` from its fields
+/// (`fenced_fields`).
+fn fenced_name(kind: u8, id: u64, seq: u64, lo: &[u8], hi: Option<&[u8]>) -> String {
+    let head = if kind == NAME_PCS { "pcs" } else { "par" };
+    format!(
+        "{head}-{id:08}-{seq:016}-{}-{}.sup",
+        fence_hex(lo),
+        hi.map(fence_hex).unwrap_or_default()
+    )
+}
+
+/// `names` into a version-4 body: each a kind byte, with the pending bit
+/// for a name of `pending`, then a partition's or a piece's id, sequence
+/// and fences, each fence the length it shares with the fence written
+/// before it and the rest of its bytes (`fenced_fields`), or any other name
+/// whole.
+fn manifest_names_v4(body: &mut Vec<u8>, names: &[String], pending: &[String]) {
+    // Fences front-coded on their hex, so that only the bytes past what a
+    // fence shares with the one before it are decoded: a partition's lower
+    // fence is the upper fence written just before it, and decodes to
+    // nothing.
+    fn fence(body: &mut Vec<u8>, f: &str, shared: usize) {
+        let shared = shared.min(u16::MAX as usize);
+        body.extend_from_slice(&(shared as u16).to_le_bytes());
+        body.extend_from_slice(&((f.len() / 2 - shared) as u32).to_le_bytes());
+        unhex_onto(body, &f[2 * shared..]);
+    }
+    let mut prev: &str = "";
+    for n in names {
+        let flag = if pending.contains(n) {
+            NAME_PENDING_BIT
+        } else {
+            0
+        };
+        // Each fence checked against the one before it, before anything of
+        // the name is written.
+        let fields = fenced_fields(n).and_then(|(kind, id, seq, lo, hi)| {
+            let lo_shared = fence_shared(prev, lo)?;
+            let hi_shared = match hi {
+                Some(h) => Some(fence_shared(lo, h)?),
+                None => None,
+            };
+            Some((kind, id, seq, (lo, lo_shared), hi.zip(hi_shared)))
+        });
+        match fields {
+            Some((kind, id, seq, (lo, lo_shared), hi)) => {
+                body.push(kind | flag);
+                body.extend_from_slice(&id.to_le_bytes());
+                body.extend_from_slice(&seq.to_le_bytes());
+                fence(body, lo, lo_shared);
+                prev = lo;
+                match hi {
+                    Some((h, h_shared)) => {
+                        body.push(1);
+                        fence(body, h, h_shared);
+                        prev = h;
+                    }
+                    None => body.push(0),
+                }
+            }
+            None => {
+                body.push(NAME_WHOLE | flag);
+                body.extend_from_slice(&(n.len() as u32).to_le_bytes());
+                body.extend_from_slice(n.as_bytes());
+            }
+        }
+    }
+}
+
+/// The `n` names of a version-4 body from `at` (`manifest_names_v4`), the
+/// pending ones beside them, and where the names end.
+fn manifest_names_v4_parse(
+    body: &[u8],
+    mut at: usize,
+    n: usize,
+) -> Result<(Vec<String>, Vec<String>, usize)> {
+    let short = || err("manifest is truncated");
+    let take = |at: &mut usize, k: usize| -> Result<&[u8]> {
+        let b = body
+            .get(*at..at.checked_add(k).ok_or_else(short)?)
+            .ok_or_else(short)?;
+        *at += k;
+        Ok(b)
+    };
+    let mut names = names_for(n, body.len());
+    // A name is five bytes at the least, a kind and a length: a count past
+    // what the rest of the body holds is a slot cut short.
+    if n > body.len().saturating_sub(at) / 5 {
+        return Err(short());
+    }
+    let mut pending = Vec::new();
+    let mut prev: Vec<u8> = Vec::new();
+    for _ in 0..n {
+        let k = take(&mut at, 1)?[0];
+        let name = match k & !NAME_PENDING_BIT {
+            NAME_WHOLE => {
+                let l = u32::from_le_bytes(take(&mut at, 4)?.try_into().unwrap()) as usize;
+                String::from_utf8(take(&mut at, l)?.to_vec())
+                    .map_err(|_| err("manifest name is not utf8"))?
+            }
+            kind @ (NAME_PAR | NAME_PCS) => {
+                let id = u64::from_le_bytes(take(&mut at, 8)?.try_into().unwrap());
+                let seq = u64::from_le_bytes(take(&mut at, 8)?.try_into().unwrap());
+                let mut fence = |at: &mut usize| -> Result<Vec<u8>> {
+                    let shared = u16::from_le_bytes(take(at, 2)?.try_into().unwrap()) as usize;
+                    let rest = u32::from_le_bytes(take(at, 4)?.try_into().unwrap()) as usize;
+                    let mut f = prev
+                        .get(..shared)
+                        .ok_or_else(|| err("manifest fence shares more than the fence before it"))?
+                        .to_vec();
+                    f.extend_from_slice(take(at, rest)?);
+                    prev.clone_from(&f);
+                    Ok(f)
+                };
+                let lo = fence(&mut at)?;
+                let hi = match take(&mut at, 1)?[0] {
+                    0 => None,
+                    1 => Some(fence(&mut at)?),
+                    _ => return Err(err("manifest fence's tag is neither none nor one")),
+                };
+                fenced_name(kind, id, seq, &lo, hi.as_deref())
+            }
+            _ => return Err(err("manifest name's kind is unknown")),
+        };
+        if k & NAME_PENDING_BIT != 0 {
+            pending.push(name.clone());
+        }
+        names.push(name);
+    }
+    Ok((names, pending, at))
 }
 
 /// The bytes a manifest's file holds: the manifest's own, or, for a store
@@ -21483,6 +21755,12 @@ thread_local! {
 fn manifest_parse(buf: &[u8]) -> Result<Manifest> {
     let (version, seq, at) = if buf.len() >= 25 && &buf[..9] == MANIFEST_MAGIC {
         (
+            4u8,
+            u64::from_le_bytes(buf[9..17].try_into().unwrap()),
+            17usize,
+        )
+    } else if buf.len() >= 25 && &buf[..9] == MANIFEST_MAGIC_V3 {
+        (
             3u8,
             u64::from_le_bytes(buf[9..17].try_into().unwrap()),
             17usize,
@@ -21524,10 +21802,12 @@ fn manifest_parse(buf: &[u8]) -> Result<Manifest> {
     }
     let covered = u64::from_le_bytes(body[..8].try_into().unwrap());
     let n = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
-    let mut names = names_for(n, body.len());
-    let mut pending = Vec::new();
-    let mut p = 12usize;
-    for _ in 0..n {
+    let (mut names, mut pending, mut p) = if version >= 4 {
+        manifest_names_v4_parse(body, 12, n)?
+    } else {
+        (names_for(n, body.len()), Vec::new(), 12usize)
+    };
+    for _ in 0..if version >= 4 { 0 } else { n } {
         let l = u16::from_le_bytes(
             body.get(p..p + 2)
                 .ok_or_else(|| err("manifest is truncated"))?
@@ -21634,6 +21914,161 @@ fn manifest_read_all(dir: &Path) -> Result<(Vec<Manifest>, [Option<vault::File>;
 }
 
 #[cfg(test)]
+mod manifest_names {
+    use super::*;
+
+    /// A name of each kind and shape a manifest can hold: partitions that
+    /// tile the key space, their boundaries shared; a piece with no upper
+    /// fence; fences of a key's whole length and none; and names written
+    /// whole -- another kind's, and partitions' names their fields would
+    /// not give back, by an upper-case digit, a zero ahead of a long id or
+    /// a field too many.
+    fn names() -> Vec<String> {
+        let long_a: Vec<u8> = (0..MAX_KEY_LEN).map(|i| (i % 251) as u8).collect();
+        let mut long_b = long_a.clone();
+        *long_b.last_mut().unwrap() ^= 0xff;
+        let fences: Vec<Vec<u8>> = vec![
+            b"".to_vec(),
+            b"tenants/acme/0000000000000001".to_vec(),
+            b"tenants/acme/0000000000000002".to_vec(),
+            b"tenants/acme/00000000000000020".to_vec(),
+            long_a.clone(),
+            long_b.clone(),
+        ];
+        let mut out = Vec::new();
+        for (i, w) in fences.windows(2).enumerate() {
+            out.push(fenced_name(NAME_PAR, 10 + i as u64, 77, &w[0], Some(&w[1])));
+        }
+        out.push(fenced_name(NAME_PAR, 99, 78, &long_b, None));
+        out.push(fenced_name(
+            NAME_PCS,
+            123_456_789,
+            u64::MAX,
+            &fences[2],
+            None,
+        ));
+        out.push(fenced_name(NAME_PCS, 7, 0, &[], Some(&[0xff; 3])));
+        out.push("seg-00000001-0000000000000005.sup".to_string());
+        out.push("par-00000001-0000000000000005-AB-.sup".to_string());
+        out.push("par-00000001-0000000000000005-abc-.sup".to_string());
+        out.push("par-1-0000000000000005-ab-.sup".to_string());
+        out.push("par-012345678-0000000000000005-ab-.sup".to_string());
+        out.push("par-00000001-0000000000000005-ab-cd-ef.sup".to_string());
+        out.push("pcs-1-2-3.sup".to_string());
+        out
+    }
+
+    /// Every name comes back from a version-4 body as it went in, the
+    /// pending ones flagged, and a name the fields would not give back is
+    /// written whole.
+    #[test]
+    fn a_version_4_body_gives_back_every_name_it_was_given() {
+        let names = names();
+        for (i, n) in names.iter().enumerate() {
+            let fields = fenced_fields(n).filter(|&(_, _, _, lo, hi)| {
+                fence_shared("", lo).is_some() && hi.is_none_or(|h| fence_shared("", h).is_some())
+            });
+            let whole = i >= 8;
+            assert_eq!(fields.is_none(), whole, "{n:.80}");
+            if let Some((k, id, seq, lo, hi)) = fields {
+                let (lo, hi) = (unhex(lo).unwrap(), hi.map(|h| unhex(h).unwrap()));
+                assert_eq!(&fenced_name(k, id, seq, &lo, hi.as_deref()), n);
+            }
+        }
+        let pending = vec![names[1].clone(), names[9].clone()];
+        let bytes = manifest_encode_with(5, 4, &names, &pending, Some(STORE_FORMAT), 3, true);
+        assert_eq!(&bytes[..9], MANIFEST_MAGIC);
+        let m = manifest_parse(&bytes).unwrap();
+        assert_eq!(
+            (m.version, m.seq, m.covered, m.format),
+            (4, 5, 4, STORE_FORMAT)
+        );
+        assert_eq!((m.needs_log, m.clean), (3, true));
+        assert_eq!(m.names, names);
+        assert_eq!(m.pending, pending);
+        // A name past what a two-byte length holds, which a version-3 body
+        // could not write.
+        assert!(names.iter().any(|n| n.len() > u16::MAX as usize));
+    }
+
+    /// A version-3 body, the release before's, reads as it did.
+    #[test]
+    fn a_version_3_body_reads_as_it_did() {
+        let names: Vec<String> = names()
+            .into_iter()
+            .filter(|n| n.len() <= u16::MAX as usize)
+            .collect();
+        let pending = vec![names[0].clone()];
+        let bytes = manifest_encode_as(5, 4, &names, &pending, Some(4));
+        assert_eq!(&bytes[..9], MANIFEST_MAGIC_V3);
+        let m = manifest_parse(&bytes).unwrap();
+        assert_eq!((m.version, m.format), (3, 4));
+        assert_eq!(m.names, names);
+        assert_eq!(m.pending, pending);
+    }
+
+    /// The boundaries partitions share are written once and a fence's
+    /// bytes not again in hex: a store's names of fences of sixty-odd
+    /// bytes, a few thousand of them, take tens of bytes a partition where
+    /// a version-3 body took three hundred.
+    #[test]
+    fn a_partition_of_long_fences_takes_tens_of_bytes() {
+        let fence = |i: u64| {
+            format!("tenants/acme-corporation/regions/eu-west/orders/{i:016}").into_bytes()
+        };
+        let n = 3000u64;
+        let names: Vec<String> = (0..n)
+            .map(|i| {
+                let lo = if i == 0 { Vec::new() } else { fence(i * 997) };
+                let hi = (i + 1 < n).then(|| fence((i + 1) * 997));
+                fenced_name(NAME_PAR, 100 + i, 5_000, &lo, hi.as_deref())
+            })
+            .collect();
+        let v4 = manifest_encode_with(1, 1, &names, &[], Some(STORE_FORMAT), 0, false).len();
+        let v3 = manifest_encode_as(1, 1, &names, &[], Some(STORE_FORMAT)).len();
+        let (a, b) = (v4 as f64 / n as f64, v3 as f64 / n as f64);
+        assert!(a < 40.0 && b > 250.0, "{a:.1} and {b:.1} bytes a partition");
+        assert_eq!(
+            manifest_parse(&manifest_encode_with(1, 1, &names, &[], None, 0, false))
+                .unwrap()
+                .names,
+            names
+        );
+    }
+
+    /// A body whose words name what it cannot hold, its checksum made over
+    /// it, is refused by those words and never read past: a fence that
+    /// shares more than the fence before it has, a kind no release writes,
+    /// a tag that is neither, and a length past the body.
+    #[test]
+    fn a_forged_body_is_refused_by_its_words() {
+        let names = vec![
+            fenced_name(NAME_PAR, 1, 2, b"", Some(b"m")),
+            fenced_name(NAME_PAR, 3, 2, b"m", None),
+        ];
+        let good = manifest_encode_with(5, 4, &names, &[], Some(STORE_FORMAT), 0, false);
+        assert_eq!(manifest_parse(&good).unwrap().names, names);
+        let forge = |at: usize, put: &[u8]| {
+            let mut b = good.clone();
+            b[25 + at..25 + at + put.len()].copy_from_slice(put);
+            let crc = block::crc32_resume(crc32(&b[9..17]), &b[25..]);
+            b[21..25].copy_from_slice(&crc.to_le_bytes());
+            manifest_parse(&b).map(|m| m.names)
+        };
+        // Body: covered (8), count (4), then the first name: kind (1), id
+        // (8), seq (8), its lower fence's shared length (2).
+        let lo_shared = 12 + 1 + 16;
+        let said = |r: Result<Vec<String>>| r.unwrap_err().to_string();
+        assert!(said(forge(lo_shared, &1u16.to_le_bytes())).contains("shares more"));
+        assert!(said(forge(12, &[9])).contains("kind is unknown"));
+        // The first name's upper-fence tag, past its lower fence of none.
+        let tag = lo_shared + 2 + 4;
+        assert!(said(forge(tag, &[2])).contains("neither"));
+        assert!(said(forge(lo_shared + 2, &u32::MAX.to_le_bytes())).contains("truncated"));
+    }
+}
+
+#[cfg(test)]
 mod store_format {
     use super::*;
 
@@ -21686,8 +22121,10 @@ mod store_format {
     /// kind for a boundary a run of ordered ingest left unsynced, and the
     /// run's place in the sequence with it: the note in a run's file, in
     /// its two kinds. Version 4 moves the tag of a run's commit marker,
-    /// which names what a sync had covered; version 3 is a version-2 store
-    /// kept in one file, and 5 a version-4 one.
+    /// which names what a sync had covered; version 6 moves the manifest's,
+    /// whose body writes a partition's name by its fields; version 3 is a
+    /// version-2 store kept in one file, 5 a version-4 one and 7 a
+    /// version-6 one.
     ///
     /// The form file's two magics are a pair because a form file holds one
     /// of two bodies, and the stride form's magic joined version 2 without
@@ -21698,9 +22135,9 @@ mod store_format {
     /// refusal, never a misread, so nothing a release reads changed.
     #[test]
     fn store_format_names_the_files_magics() {
-        let version_4 = (
+        let version_6 = (
             0x5355_5044_4200_0007u64,
-            *b"SUPDBMAN\x03",
+            *b"SUPDBMAN\x04",
             (*b"SUPDBWL", 4u8, 5u8, 6u8),
             0x3144_524f_4450_5553u64,
             (*b"SUPDZPG2", *b"SUPDZST1"),
@@ -21716,10 +22153,17 @@ mod store_format {
             (RUN_NOTE_MAGIC, RUN_NOTE_CHAINED),
             DIRECT_MARK_NAMED,
         );
-        assert_eq!((STORE_FORMAT_ONE_BEFORE, STORE_FORMAT_ONE), (3, 5));
+        assert_eq!(
+            (
+                STORE_FORMAT_ONE_BEFORE,
+                STORE_FORMAT_ONE_V4,
+                STORE_FORMAT_ONE
+            ),
+            (3, 5, 7)
+        );
         assert_eq!(
             (STORE_FORMAT, now),
-            (4, version_4),
+            (6, version_6),
             "a file's magic moved without the store's format version: \
              move STORE_FORMAT, this table and STORE_FORMAT_OLDEST together"
         );
@@ -22049,6 +22493,92 @@ mod store_format {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A store kept in one file as version 4's was (`STORE_FORMAT_ONE_V4`)
+    /// -- version-3 slots, each with its table's names under two-byte
+    /// lengths -- is read, and is `STORE_FORMAT_ONE` from its open on, in
+    /// both slots, with the wide table.
+    #[test]
+    fn a_store_in_one_file_of_version_4_is_this_formats_from_its_open() {
+        let d = fresh("format-one-v4");
+        let opts = Options {
+            one_file: true,
+            ..Options::default()
+        };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for i in 0..1000u32 {
+            db.append(format!("k{i:05}").as_bytes(), b"v");
+        }
+        db.commit().unwrap();
+        db.close().unwrap();
+        let mut moved = 0;
+        for name in MANIFEST_SLOTS {
+            let Ok(b) = std::fs::read(d.join(name)) else {
+                continue;
+            };
+            let Ok(m) = manifest_parse(&b) else {
+                continue;
+            };
+            let len = u32::from_le_bytes(b[17..21].try_into().unwrap()) as usize;
+            let section = &b[25 + len..];
+            let section = &section[..onefile::One::section_len(section).unwrap()];
+            let mut old = manifest_encode_as(
+                m.seq,
+                m.covered,
+                &m.names,
+                &m.pending,
+                Some(STORE_FORMAT_ONE_V4),
+            );
+            old.extend_from_slice(&onefile::One::narrowed(m.seq, section));
+            std::fs::write(d.join(name), old).unwrap();
+            moved += 1;
+        }
+        let before = manifest_read_all(&d).unwrap().0;
+        assert!(
+            moved > 0
+                && before
+                    .iter()
+                    .all(|m| (m.version, m.format) == (3, STORE_FORMAT_ONE_V4))
+                && before.iter().any(|m| !m.extents.is_empty()),
+            "the premise: every slot version 4's, its table read: {:?}",
+            before
+                .iter()
+                .map(|m| (m.version, m.format, m.extents.len()))
+                .collect::<Vec<_>>()
+        );
+        let db = Db::open(&d, opts.clone()).expect("a store in one file of version 4");
+        let slots = manifest_read_all(&d).unwrap().0;
+        assert!(
+            slots.len() == 2
+                && slots
+                    .iter()
+                    .all(|m| (m.version, m.format) == (4, STORE_FORMAT_ONE)),
+            "a slot of version 4's outlived the open: {:?}",
+            slots
+                .iter()
+                .map(|m| (m.version, m.format))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(db.count(b"k00999").unwrap(), 1);
+        drop(db);
+        // The wide tables the open wrote, read back: the files they name
+        // are the files the narrow ones named, and the store reopens.
+        let rows = |ms: &[Manifest]| {
+            let mut v: Vec<String> = ms
+                .iter()
+                .flat_map(|m| m.extents.iter().map(|r| r.0.clone()))
+                .collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        let after = manifest_read_all(&d).unwrap().0;
+        assert_eq!(rows(&after), rows(&before), "the files the tables name");
+        let db = Db::open(&d, opts.clone()).expect("the store reopens");
+        assert_eq!(db.count(b"k00999").unwrap(), 1);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// A store kept in one file as it was before version 4
     /// (`STORE_FORMAT_ONE_BEFORE`) is read, and is `STORE_FORMAT_ONE` from
     /// its open on, in both slots, as a store of files of the version
@@ -22133,7 +22663,8 @@ mod store_format {
             newer.to_string(),
             format!(
                 "the store at /store is format version {}, a newer release's; \
-                 this release reads versions 1 to 4, and 5, a store kept in one file",
+                 this release reads versions 1 to {STORE_FORMAT}, and {STORE_FORMAT_ONE}, \
+                 a store kept in one file",
                 STORE_FORMAT_ONE + 1
             )
         );
@@ -22207,7 +22738,8 @@ mod store_format {
         let before = the_directory(&d);
         let e = Db::open(&d, Options::default()).err().expect("refused");
         assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{e}");
-        assert!(e.to_string().contains("manifest version 4"), "{e}");
+        let version = format!("manifest version {}", MANIFEST_MAGIC[8] + 1);
+        assert!(e.to_string().contains(&version), "{e}");
         assert_eq!(the_directory(&d), before);
         // A slot of garbage beside a valid one is still a torn write.
         std::fs::write(d.join(slot_after(&m, m.seq + 1)), b"SUPDBMXN torn").unwrap();
@@ -22881,12 +23413,12 @@ impl<'a> Slicer<'a> {
     /// the key pushed before it where that key was longer than a word
     /// too, and otherwise by its first sixteen bytes, which are above a
     /// key of a word or less unless they are that key. Held equal to the
-    /// key before it -- so, or because no fence of `FENCE_CAP` bytes
-    /// parts the two, where it is held as that one was -- it is in that
+    /// key before it -- so where no fence parts the two, which is where
+    /// it is that key, and it is held as that one was -- it is in that
     /// key's run, and a bound drawn from the run cuts ahead of the whole
     /// of it, at the fence its first key opens. The first of a walk has
     /// no key held before it; no fence parting it from the key before, it
-    /// is held cut to the cap, which is at or below it and cuts nothing.
+    /// is held whole, which is at it and cuts nothing.
     fn hold_long(&mut self, k: &[u8]) {
         let n = if self.prev_at == self.total {
             fence_len_above(&self.prev, k)
@@ -22895,7 +23427,7 @@ impl<'a> Slicer<'a> {
         };
         match n {
             Some(n) => self.held.push(&k[..n]),
-            None if self.held.is_empty() => self.held.push(&k[..k.len().min(FENCE_CAP)]),
+            None if self.held.is_empty() => self.held.push(k),
             None => self.held.push_last_again(),
         }
     }
@@ -22975,7 +23507,7 @@ impl<'a> Slicer<'a> {
                 // slice is named by the bounds that cut it and never by
                 // its position among them: a bound is the fence of a key
                 // as it was held, so a run of keys no fence parts
-                // (`FENCE_CAP`) gives a bound at or below the run's first
+                // (one key, held again) gives a bound at or below the run's first
                 // key, which may cut nothing and make no slice, and a
                 // piece named by position carried the fence
                 // of the slice before it and refused its own first key

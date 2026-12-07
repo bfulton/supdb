@@ -63,6 +63,14 @@ pub struct Features {
     pub reopen_for_write: bool,
     pub read_your_writes: bool,
     pub ordered_scan: bool,
+    /// Whether every byte the engine writes to its files goes through the
+    /// process's write calls, which `/proc/self/io` counts (`wchar`), and
+    /// not through a mapping or asynchronous I/O, which it does not: where
+    /// it does, the load's device bytes are split into the bytes handed the
+    /// kernel and the filesystem's (`run::LoadBytes`); where not, they are
+    /// judged whole. Not a matching axis: it is how the engine writes, and
+    /// nothing a user is promised.
+    pub write_calls: bool,
 }
 
 impl Features {
@@ -164,6 +172,20 @@ impl Batch {
     }
 
     pub fn push(&mut self, key: &[u8], value: &[u8]) {
+        self.put(key, value);
+    }
+
+    /// `push` of a key of a pass's width: each width's copy of the key is
+    /// of a length the compiler knows, as it was while the suite's keys
+    /// had one width. Out of line, as the one-width `push` was, so the
+    /// passes take the instructions they took then.
+    #[inline(never)]
+    pub fn push_key<const N: usize>(&mut self, key: &[u8; N], value: &[u8]) {
+        self.put(key, value);
+    }
+
+    #[inline(always)]
+    fn put(&mut self, key: &[u8], value: &[u8]) {
         self.keys.extend_from_slice(key);
         self.vals.extend_from_slice(value);
         self.ends
@@ -6178,6 +6200,7 @@ impl Engine for Supdb {
             reopen_for_write: true,
             read_your_writes: true,
             ordered_scan: true,
+            write_calls: true,
         }
     }
     fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
@@ -7283,6 +7306,7 @@ impl Engine for Rocks {
             reopen_for_write: true,
             read_your_writes: true,
             ordered_scan: true,
+            write_calls: true,
         }
     }
     fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
@@ -7567,6 +7591,7 @@ impl Engine for Lmdb {
             reopen_for_write: true,
             read_your_writes: true,
             ordered_scan: true,
+            write_calls: true,
         }
     }
     fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
@@ -8003,6 +8028,10 @@ impl Engine for Faster {
             reopen_for_write: false,
             read_your_writes: true,
             ordered_scan: false,
+            // Its log and index go to their files by libaio (`io_submit`),
+            // which a process's write count (`wchar`) does not see: the
+            // load's device bytes are judged whole for it, with no split.
+            write_calls: false,
         }
     }
     fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
@@ -8238,6 +8267,7 @@ impl Engine for Segment {
             reopen_for_write: false,
             read_your_writes: false,
             ordered_scan: true,
+            write_calls: true,
         }
     }
     fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
@@ -8781,6 +8811,29 @@ pub fn reopen_with(
     REOPEN_VERIFY.with(|r| r.set(verify));
     let _reset = Reset;
     open(arm, dir, map_gb)
+}
+
+/// Whether `arm` takes keys of `len` bytes: FASTER's takes the sixteen of
+/// the numbered keys and the ids alone (`faster_get`), so a row of longer
+/// keys runs without it, and a run that names it with them is refused
+/// before anything is measured. A cell an arm cannot have is no sample.
+pub fn takes_key_len(arm: &str, len: usize) -> bool {
+    arm != "faster" || len == 16
+}
+
+/// The roster's arms a row of keys of `len` bytes runs without, each with
+/// why (`takes_key_len`): what a row of such keys and the run's header say,
+/// so that a reader of either sees why a column is missing.
+pub fn left_out(len: usize) -> Vec<(String, String)> {
+    ARMS.iter()
+        .filter(|a| !takes_key_len(a, len))
+        .map(|a| {
+            (
+                a.to_string(),
+                format!("its binding takes sixteen-byte keys, and these are {len}"),
+            )
+        })
+        .collect()
 }
 
 pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
@@ -10533,11 +10586,13 @@ mod tests {
             reopen_for_write: true,
             read_your_writes: true,
             ordered_scan: true,
+            write_calls: true,
         };
         let bare = Features {
             transactions: false,
             reopen_for_write: false,
             ordered_scan: false,
+            write_calls: true,
             ..full
         };
         let none: Vec<&str> = Vec::new();
@@ -10556,6 +10611,7 @@ mod tests {
         // excuse or refuse on its own.
         let no_scan = Features {
             ordered_scan: false,
+            write_calls: true,
             ..full
         };
         assert_eq!(unexcused(("supdb-held", &full), ("faster", &no_scan)), none);
@@ -10602,6 +10658,7 @@ mod tests {
             reopen_for_write: false,
             read_your_writes: false,
             ordered_scan: false,
+            write_calls: true,
         };
         for axis in full.unmatched(&flipped) {
             assert!(full.has(axis) != flipped.has(axis), "{axis}");
@@ -10722,6 +10779,7 @@ mod tests {
             reopen_for_write: true,
             read_your_writes: true,
             ordered_scan: true,
+            write_calls: true,
         };
         let durable = Features {
             durable_commit: true,
@@ -11027,6 +11085,30 @@ mod tests {
             Some(64 << 20),
             "supdb-cipher64's is its policy's"
         );
+    }
+
+    /// FASTER's arm takes sixteen-byte keys alone: a roster over the long
+    /// keys leaves it out and nothing else, and the keys of sixteen bytes
+    /// leave the roster whole.
+    #[test]
+    fn only_fasters_arm_refuses_the_long_keys() {
+        use crate::workload::KeyShape;
+        for shape in [KeyShape::Numbered, KeyShape::Ids] {
+            assert!(ARMS.iter().all(|a| takes_key_len(a, shape.key_len())));
+        }
+        let refused: Vec<&str> = ARMS
+            .iter()
+            .copied()
+            .filter(|a| !takes_key_len(a, KeyShape::Long.key_len()))
+            .collect();
+        assert!(refused.iter().all(|a| *a == "faster"), "{refused:?}");
+        let said: Vec<String> = left_out(KeyShape::Long.key_len())
+            .into_iter()
+            .map(|(a, _)| a)
+            .collect();
+        assert_eq!(said, refused, "the row says what the roster left out");
+        assert!(left_out(16).is_empty());
+        assert!(!takes_key_len("faster", KeyShape::Long.key_len()));
     }
 
     /// `supdb-nocacheordread` is the nocache policy with `ordread` alone

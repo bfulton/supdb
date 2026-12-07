@@ -24,8 +24,10 @@
 //! stated once, in DESIGN.md; this is the code for it. A row that carries
 //! a kill (`Row::killed`) is not the series' whatever its cells read: its
 //! roster did not fit its bound, so the gate names every kill and fails.
+//! A cold cell the premise refused (`Row::cold_refused`) is named; one
+//! refused in every rep of an arm's rung fails the row (`every_rep_refused`).
 
-use crate::row::{Kill, Row};
+use crate::row::{ColdRefused, Kill, Row};
 use crate::stats::{Samples, CI_CONF, CI_RESAMPLES};
 use std::collections::HashMap;
 use std::io;
@@ -51,6 +53,7 @@ pub fn higher_is_better(quantity: &str) -> Option<bool> {
         "entries_per_s_lag10pct" | "entries_per_s_lag100pct" => true,
         "updates_per_s_lag1pct" | "updates_per_s_lag10pct" | "updates_per_s_lag100pct" => true,
         "p50_us" | "p99_us" | "device_bytes_per_byte" | "bytes_on_disk_per_byte" => false,
+        "handed_bytes_per_byte" | "fs_bytes_per_byte" => false,
         // The recovery workloads': the open of a crashed store, and the
         // first read through it.
         // And a buffered arm's batches that went with its process.
@@ -131,6 +134,41 @@ pub fn is_comparator(arm: &str) -> bool {
     )
 }
 
+/// A cell of a row: its workload, arm, rung and quantity.
+type CellKey = (String, String, Option<u64>, String);
+
+/// Whether a cell is judged by the window's range rather than by its CIs:
+/// worse only when it lies above the window's highest sample by more than
+/// the window's range of samples, better the mirror. The load's
+/// filesystem bytes (`fs_bytes_per_byte`, the device's bytes less those
+/// the process handed the kernel) always: they are whole blocks of the
+/// journal and the metadata, which move with when the journal commits, and
+/// with what the page cache folded. And the device's bytes of a cell whose
+/// window does not yet hold the split into the bytes handed and the
+/// filesystem's in every row: once it does, those two are judged and the
+/// total is the sum of what they say (`device_bytes_shown`).
+fn judged_by_range(k: &CellKey, prior: &HashMap<CellKey, Vec<(f64, f64)>>) -> bool {
+    match k.3.as_str() {
+        "handed_bytes_per_byte" | "fs_bytes_per_byte" => true,
+        "device_bytes_per_byte" => !device_bytes_shown(k, prior),
+        _ => false,
+    }
+}
+
+/// Whether a device-bytes cell's window holds its split in every row: as
+/// many prior rows with the bytes handed as with the device's bytes.
+fn device_bytes_shown(k: &CellKey, prior: &HashMap<CellKey, Vec<(f64, f64)>>) -> bool {
+    let rows_of = |q: &str| {
+        prior
+            .get(&(k.0.clone(), k.1.clone(), k.2, q.to_string()))
+            .map_or(0, Vec::len)
+    };
+    let device = rows_of("device_bytes_per_byte");
+    device > 0
+        && rows_of("handed_bytes_per_byte") == device
+        && rows_of("fs_bytes_per_byte") == device
+}
+
 /// Whether a quantity moves with the machine. The byte ratios are counts
 /// of what the engine wrote and stored -- they came back identical to
 /// three decimals across hosts that moved every rate by half, and the
@@ -141,7 +179,13 @@ pub fn is_comparator(arm: &str) -> bool {
 /// and the kernel's as much as the engine's: readahead, reclaim and the
 /// host's cache of reads move every one of them.
 pub fn machine_dependent(quantity: &str) -> bool {
-    !matches!(quantity, "device_bytes_per_byte" | "bytes_on_disk_per_byte")
+    !matches!(
+        quantity,
+        "device_bytes_per_byte"
+            | "handed_bytes_per_byte"
+            | "fs_bytes_per_byte"
+            | "bytes_on_disk_per_byte"
+    )
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -186,14 +230,20 @@ pub struct Report {
     pub findings: Vec<Finding>,
     /// The row's kills, a retaken rep's among them: any one fails it.
     pub killed: Vec<Kill>,
+    /// The row's refused cold cells (`Row::cold_refused`), printed.
+    pub cold_refused: Vec<ColdRefused>,
+    /// The arms and rungs whose cold cell was refused in every rep, which
+    /// fail the row (`every_rep_refused`).
+    pub cold_refused_every_rep: Vec<(String, u64)>,
 }
 
 impl Report {
     /// Whether the row fails the gate: an engine quantity worse than its
-    /// window (`regressed`), or a pass the bound killed, which no cell of
-    /// the row can answer for.
+    /// window (`regressed`), a pass the bound killed, which no cell of
+    /// the row can answer for, or a cold cell refused in every rep of an
+    /// arm's rung (`every_rep_refused`).
     pub fn failed(&self) -> bool {
-        self.regressed() || !self.killed.is_empty()
+        self.regressed() || !self.killed.is_empty() || !self.cold_refused_every_rep.is_empty()
     }
 
     /// A floor or a comparator below its window is the machine, never the
@@ -376,8 +426,48 @@ impl Report {
                 which.join("; ")
             ));
         }
+        if !self.cold_refused.is_empty() {
+            let which: Vec<String> = self
+                .cold_refused
+                .iter()
+                .map(ColdRefused::describe)
+                .collect();
+            out.push_str(&format!(
+                "cold reads refused: {} cell{} left out, the premise failed in both attempts ({})\n",
+                self.cold_refused.len(),
+                if self.cold_refused.len() == 1 { "" } else { "s" },
+                which.join("; ")
+            ));
+        }
+        for (arm, size) in &self.cold_refused_every_rep {
+            out.push_str(&format!(
+                "COLD REFUSED IN EVERY REP: {arm} at {size} keys; the store's or the churn's, \
+                 not the host's\n"
+            ));
+        }
         out
     }
+}
+
+/// The arms and rungs whose cold cell the premise refused in every rep the
+/// row ran: a refusal and no sample of the cell. Placement is the host's
+/// and an attempt's, so a refusal in some reps is the host's and is
+/// printed; one in all of them is the store's, or a churn that no longer
+/// reaches it, which an engine change can make as well as a host.
+pub fn every_rep_refused(row: &Row) -> Vec<(String, u64)> {
+    let mut out: Vec<(String, u64)> = Vec::new();
+    for r in &row.cold_refused {
+        let sampled = row.measurements.iter().any(|m| {
+            m.workload == crate::run::COLD_WORKLOAD
+                && m.arm == r.arm
+                && m.size == Some(r.size)
+                && !m.samples.is_empty()
+        });
+        if !sampled && !out.iter().any(|(a, z)| *a == r.arm && *z == r.size) {
+            out.push((r.arm.clone(), r.size));
+        }
+    }
+    out
 }
 
 /// A floor finding that says the machine is out of band: below the
@@ -426,9 +516,10 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
     let window: Vec<&Row> = all.iter().rev().take(WINDOW).collect();
 
     // Prior CIs and medians by key.
-    type Key = (String, String, Option<u64>, String);
+    type Key = CellKey;
     let mut prior: HashMap<Key, Vec<(f64, f64)>> = HashMap::new();
     let mut prior_med: HashMap<Key, Vec<f64>> = HashMap::new();
+    let mut prior_samples: HashMap<Key, Vec<f64>> = HashMap::new();
     for r in &window {
         for m in r.measurements.iter().filter(|m| !is_audit(&m.workload)) {
             let k = (
@@ -442,6 +533,10 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
                 .entry(k.clone())
                 .or_default()
                 .push(s.median_ci(CI_CONF, CI_RESAMPLES));
+            prior_samples
+                .entry(k.clone())
+                .or_default()
+                .extend(m.samples.iter().copied());
             prior_med.entry(k).or_default().push(s.median());
         }
     }
@@ -487,6 +582,37 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
             let (lo, hi) = med_envelope.expect("history counted above");
             let worse = if up { med < lo } else { med > hi };
             let better = if up { med > hi } else { med < lo };
+            let v = if worse {
+                Verdict::Regressed
+            } else if better {
+                Verdict::Flagged
+            } else {
+                Verdict::Within
+            };
+            (v, Some((lo, hi)))
+        } else if k.3 == "device_bytes_per_byte" && device_bytes_shown(&k, &prior) {
+            // Its parts are judged, each at its own resolution: the total
+            // is shown and judged once, through them.
+            (Verdict::Within, None)
+        } else if judged_by_range(&k, &prior) {
+            // The device's bytes carry the filesystem's own, which move by
+            // whole blocks with when its journal commits: judged at the
+            // resolution the window shows, worse only above the window's
+            // top by more than its range (`judged_by_range`).
+            let v = prior_samples.get(&k).map(Vec::as_slice).unwrap_or(&[]);
+            let lo = v.iter().copied().fold(f64::INFINITY, f64::min);
+            let hi = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let range = hi - lo;
+            let worse = if up {
+                ci.1 < lo - range
+            } else {
+                ci.0 > hi + range
+            };
+            let better = if up {
+                ci.0 > hi + range
+            } else {
+                ci.1 < lo - range
+            };
             let v = if worse {
                 Verdict::Regressed
             } else if better {
@@ -559,6 +685,8 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
         prior_rows: window.len(),
         findings,
         killed: row.killed.clone(),
+        cold_refused: row.cold_refused.clone(),
+        cold_refused_every_rep: every_rep_refused(row),
     })
 }
 
@@ -612,9 +740,11 @@ mod tests {
             scale: Scale::Quick,
             machine: machine(cpus),
             killed: vec![],
+            cold_refused: vec![],
             resumptions: vec![],
             keys: Default::default(),
             build: String::new(),
+            left_out: Vec::new(),
             measurements: vec![m("reads_per_s", "reads/s", reads), m("p99_us", "µs", p99)],
         }
     }
@@ -736,9 +866,11 @@ mod tests {
                 scale: Scale::Quick,
                 machine: machine(4),
                 killed: vec![],
+                cold_refused: vec![],
                 resumptions: vec![],
                 keys: Default::default(),
                 build: String::new(),
+                left_out: Vec::new(),
                 measurements: vec![
                     q("scan", "supdb", "entries_per_s", "entries/s", scan_supdb),
                     q("scan", "lmdb", "entries_per_s", "entries/s", scan_lmdb),
@@ -809,9 +941,11 @@ mod tests {
                 scale: Scale::Quick,
                 machine: machine(4),
                 killed: vec![],
+                cold_refused: vec![],
                 resumptions: vec![],
                 keys: Default::default(),
                 build: String::new(),
+                left_out: Vec::new(),
                 measurements: vec![q("supdb", 100.0), q("lmdb", lmdb)],
             }
         };
@@ -881,6 +1015,271 @@ mod tests {
             assert!(rep.failed(), "the kill fails it\n{text}");
             assert!(text.ends_with(&format!("{line}\n")), "{text}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cold cell refused in some reps of an arm's rung is printed and
+    /// fails nothing, the host's placement being an attempt's; refused in
+    /// every rep, which leaves the cell no sample, it fails the row by the
+    /// arm and rung, whatever the rest of the row reads.
+    #[test]
+    fn a_cold_cell_refused_in_every_rep_fails_the_row_and_in_some_does_not() {
+        let dir = fixture_with_control(6);
+        let clean = with_control(
+            row(
+                "20260201T000000Z",
+                4,
+                [100.0, 101.0, 99.5, 100.2, 100.8],
+                [5.0, 5.1, 5.0, 5.2, 4.9],
+            ),
+            1_000_000.0,
+            9.0e9,
+            3_000_000.0,
+            1.44,
+        );
+        let refused = |arm: &str, rep: usize| ColdRefused {
+            arm: arm.into(),
+            size: 10_000,
+            rep,
+            rounds: 32,
+            first_slower: 19,
+            first_cold_ns: 599.0,
+            first_unchurned_ns: 544.0,
+            slower: 22,
+            cold_ns: 657.0,
+            unchurned_ns: 866.0,
+            words: "the cell cannot say its reads were cold".into(),
+        };
+        let cold = |arm: &str, samples: Vec<f64>| Measurement {
+            workload: crate::run::COLD_WORKLOAD.into(),
+            arm: arm.into(),
+            guarantee: Guarantee::Durable,
+            size: Some(10_000),
+            quantity: "reads_per_s".into(),
+            unit: "reads/s".into(),
+            samples,
+        };
+        // Refused in rep 2 of two, read in rep 1: the host's.
+        let mut some = clean.clone();
+        some.measurements.push(cold("supdb", vec![2.0e6]));
+        some.cold_refused = vec![refused("supdb", 2)];
+        let rep = gate(&some, &dir).unwrap();
+        let text = rep.render();
+        assert!(!rep.failed(), "{text}");
+        assert!(rep.cold_refused_every_rep.is_empty(), "{text}");
+        assert!(
+            text.contains(
+                "cold reads refused: 1 cell left out, the premise failed in both attempts \
+                 (supdb at rep 2 of 10000 keys, cold slower in 19 and 22 of 32, 599 ns a get \
+                 against 544 and 657 against 866)"
+            ),
+            "{text}"
+        );
+        // Refused in both reps, no sample: the store's or the churn's.
+        let mut all = clean.clone();
+        all.cold_refused = vec![refused("supdb", 1), refused("supdb", 2)];
+        let rep = gate(&all, &dir).unwrap();
+        let text = rep.render();
+        assert!(!rep.regressed(), "no cell is worse\n{text}");
+        assert!(rep.failed(), "{text}");
+        assert_eq!(
+            rep.cold_refused_every_rep,
+            vec![("supdb".to_string(), 10_000)]
+        );
+        assert!(
+            text.ends_with(
+                "COLD REFUSED IN EVERY REP: supdb at 10000 keys; the store's or the churn's, \
+                 not the host's\n"
+            ),
+            "{text}"
+        );
+        // Another arm's sample does not answer for it.
+        all.measurements.push(cold("lmdb", vec![1.0e6, 1.1e6]));
+        assert!(gate(&all, &dir).unwrap().failed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The load's device quantities are judged by the window's range, in
+    /// the steps the device counts in: a cell one step past the window's
+    /// top plus its range reads worse and one at that edge reads green,
+    /// with a range of zero as much as one of two steps. Where the window
+    /// holds the split, the parts are judged and the total is shown; where
+    /// it does not, the total is judged by the same rule. Values in
+    /// sixteenths of a sixteenth, so that every sum is exact.
+    #[test]
+    fn device_quantities_are_judged_by_the_windows_range_in_its_steps() {
+        const STEP: f64 = 1.0 / 256.0;
+        let load = |q: &str, samples: Vec<f64>| Measurement {
+            workload: "load".into(),
+            arm: "supdb".into(),
+            guarantee: Guarantee::Durable,
+            size: Some(10_000),
+            quantity: q.into(),
+            unit: "B/B".into(),
+            samples,
+        };
+        let fresh = |r: Row| {
+            let mut r = r;
+            r.measurements.retain(|m| m.workload != "load");
+            r
+        };
+        // A window of six rows, each with these quantities' samples.
+        let window = |qs: &[(&str, Vec<f64>)]| {
+            let dir = fixture_with_control(6);
+            for p in std::fs::read_dir(dir.join("quick")).unwrap() {
+                let p = p.unwrap().path();
+                let mut r = fresh(Row::read(&p).unwrap());
+                for (q, v) in qs {
+                    r.measurements.push(load(q, v.clone()));
+                }
+                std::fs::remove_file(&p).unwrap();
+                r.write(&dir).unwrap();
+            }
+            dir
+        };
+        let new_row = |qs: &[(&str, f64)]| {
+            let mut r = fresh(with_control(
+                row(
+                    "20260201T000000Z",
+                    4,
+                    [100.0, 101.0, 99.5, 100.2, 100.8],
+                    [5.0, 5.1, 5.0, 5.2, 4.9],
+                ),
+                1_000_000.0,
+                9.0e9,
+                3_000_000.0,
+                1.44,
+            ));
+            for (q, v) in qs {
+                r.measurements.push(load(q, vec![*v; 5]));
+            }
+            r
+        };
+        let verdict = |dir: &std::path::Path, r: &Row, q: &str| {
+            gate(r, dir)
+                .unwrap()
+                .findings
+                .into_iter()
+                .find(|f| f.workload == "load" && f.quantity == q)
+                .unwrap_or_else(|| panic!("no finding for {q}"))
+                .verdict
+        };
+        let base = 1.5;
+        // The total alone, its window two steps wide: top 1.5 + 2 steps.
+        let dir = window(&[(
+            "device_bytes_per_byte",
+            vec![base, base + STEP, base, base + 2.0 * STEP, base],
+        )]);
+        let edge = base + 4.0 * STEP;
+        for (v, want) in [
+            (edge, Verdict::Within),
+            (edge + STEP, Verdict::Regressed),
+            (base - 2.0 * STEP, Verdict::Within),
+            (base - 3.0 * STEP, Verdict::Flagged),
+        ] {
+            let r = new_row(&[("device_bytes_per_byte", v)]);
+            assert_eq!(verdict(&dir, &r, "device_bytes_per_byte"), want, "{v}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        // A window that agrees to the byte: a range of zero, strict.
+        let dir = window(&[("device_bytes_per_byte", vec![base; 5])]);
+        for (v, want) in [(base, Verdict::Within), (base + STEP, Verdict::Regressed)] {
+            let r = new_row(&[("device_bytes_per_byte", v)]);
+            assert_eq!(verdict(&dir, &r, "device_bytes_per_byte"), want, "{v}");
+        }
+        // The split new in the row and not in the window: the total is
+        // still judged, the parts have no history.
+        let r = new_row(&[
+            ("device_bytes_per_byte", base + STEP),
+            ("handed_bytes_per_byte", 1.25),
+            ("fs_bytes_per_byte", base + STEP - 1.25),
+        ]);
+        assert_eq!(
+            verdict(&dir, &r, "device_bytes_per_byte"),
+            Verdict::Regressed
+        );
+        assert_eq!(
+            verdict(&dir, &r, "handed_bytes_per_byte"),
+            Verdict::InsufficientHistory(0)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        // The split in every row of the window: the bytes handed spread a
+        // step, as a racing slot write spreads them, the filesystem's two.
+        let handed = vec![1.25, 1.25 + STEP, 1.25, 1.25, 1.25];
+        let fs = vec![0.25, 0.25 + STEP, 0.25, 0.25 + 2.0 * STEP, 0.25];
+        let device: Vec<f64> = handed.iter().zip(&fs).map(|(h, f)| h + f).collect();
+        let dir = window(&[
+            ("device_bytes_per_byte", device),
+            ("handed_bytes_per_byte", handed),
+            ("fs_bytes_per_byte", fs),
+        ]);
+        let (h_edge, fs_edge) = (1.25 + 2.0 * STEP, 0.25 + 4.0 * STEP);
+        // Both parts at their edges: the total is six steps past the
+        // window's top, past its own edge of four, and is shown, judged
+        // through its parts.
+        let r = new_row(&[
+            ("device_bytes_per_byte", h_edge + fs_edge),
+            ("handed_bytes_per_byte", h_edge),
+            ("fs_bytes_per_byte", fs_edge),
+        ]);
+        assert_eq!(verdict(&dir, &r, "device_bytes_per_byte"), Verdict::Within);
+        assert_eq!(verdict(&dir, &r, "handed_bytes_per_byte"), Verdict::Within);
+        assert_eq!(verdict(&dir, &r, "fs_bytes_per_byte"), Verdict::Within);
+        assert!(!gate(&r, &dir).unwrap().failed());
+        // One step past either part's edge.
+        let r = new_row(&[
+            ("device_bytes_per_byte", h_edge + fs_edge + STEP),
+            ("handed_bytes_per_byte", h_edge),
+            ("fs_bytes_per_byte", fs_edge + STEP),
+        ]);
+        assert_eq!(verdict(&dir, &r, "fs_bytes_per_byte"), Verdict::Regressed);
+        assert_eq!(verdict(&dir, &r, "device_bytes_per_byte"), Verdict::Within);
+        let r = new_row(&[
+            ("device_bytes_per_byte", h_edge + STEP + 0.25),
+            ("handed_bytes_per_byte", h_edge + STEP),
+            ("fs_bytes_per_byte", 0.25),
+        ]);
+        assert_eq!(
+            verdict(&dir, &r, "handed_bytes_per_byte"),
+            Verdict::Regressed
+        );
+        assert!(gate(&r, &dir).unwrap().failed());
+        let _ = std::fs::remove_dir_all(&dir);
+        // The split in half the window's rows: the total is still judged,
+        // and a total past its edge reads worse though its parts do not.
+        let dir = fixture_with_control(6);
+        let mut paths: Vec<_> = std::fs::read_dir(dir.join("quick"))
+            .unwrap()
+            .map(|p| p.unwrap().path())
+            .collect();
+        paths.sort();
+        for (i, p) in paths.iter().enumerate() {
+            let mut r = fresh(Row::read(p).unwrap());
+            r.measurements.push(load(
+                "device_bytes_per_byte",
+                vec![1.5, 1.5 + STEP, 1.5, 1.5, 1.5],
+            ));
+            if i % 2 == 0 {
+                r.measurements.push(load(
+                    "handed_bytes_per_byte",
+                    vec![1.25, 1.25 + STEP, 1.25, 1.25, 1.25],
+                ));
+                r.measurements
+                    .push(load("fs_bytes_per_byte", vec![0.25; 5]));
+            }
+            std::fs::remove_file(p).unwrap();
+            r.write(&dir).unwrap();
+        }
+        let r = new_row(&[
+            ("device_bytes_per_byte", 1.5 + 3.0 * STEP),
+            ("handed_bytes_per_byte", 1.25 + 2.0 * STEP),
+            ("fs_bytes_per_byte", 0.25),
+        ]);
+        assert_eq!(
+            verdict(&dir, &r, "device_bytes_per_byte"),
+            Verdict::Regressed
+        );
+        assert_eq!(verdict(&dir, &r, "handed_bytes_per_byte"), Verdict::Within);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -49,30 +49,16 @@ fn manifest_seq_of(bytes: &[u8]) -> Option<u64> {
     }
     match bytes[8] {
         1 => Some(0),
-        2 | 3 if bytes.len() >= 25 => Some(u64::from_le_bytes(bytes[9..17].try_into().unwrap())),
+        2..=4 if bytes.len() >= 25 => Some(u64::from_le_bytes(bytes[9..17].try_into().unwrap())),
         _ => None,
     }
 }
 
-/// A version-3 manifest's names, each with its pending flag
-/// (`Options::manifest_pending`): the body behind the 25-byte header is
-/// the covered sequence, a count, and per name a u16 length, the bytes
-/// and a flag byte.
-fn manifest_names_v3(bytes: &[u8]) -> Vec<(String, bool)> {
-    assert_eq!(bytes[8], 3, "a version-3 manifest");
-    let body = &bytes[25..];
-    let n = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
-    let mut p = 12;
-    let mut out = Vec::with_capacity(n);
-    for _ in 0..n {
-        let l = u16::from_le_bytes(body[p..p + 2].try_into().unwrap()) as usize;
-        p += 2;
-        let name = String::from_utf8(body[p..p + l].to_vec()).unwrap();
-        p += l;
-        out.push((name, body[p] & 1 != 0));
-        p += 1;
-    }
-    out
+/// A manifest's names of this version, each with its pending flag
+/// (`Options::manifest_pending`), read by `common::plain_slot`.
+fn manifest_names_v4(bytes: &[u8]) -> Vec<(String, bool)> {
+    assert_eq!(bytes[8], 4, "a version-4 manifest");
+    common::plain_slot(bytes).expect("a whole slot").names
 }
 
 /// The newest manifest in `d`, by its publish sequence, with the slot it
@@ -9436,7 +9422,7 @@ fn a_manifest_publish_spares_the_newest_durable_slot_and_the_open_takes_the_newe
     for slot in MANIFEST_SLOTS {
         assert_eq!(
             std::fs::read(d2.join(slot)).unwrap()[8],
-            3,
+            4,
             "{slot} rewritten in this version at the open"
         );
     }
@@ -19574,13 +19560,13 @@ fn a_pending_manifest_is_the_store_only_once_its_segment_reads_back_whole() {
         // in whichever order its shape has: wait for both.
         wait_for("the piece's publish and its pending slot", || {
             db.levels().1 == 1
-                && manifest_names_v3(&newest_manifest(&d).1)
+                && manifest_names_v4(&newest_manifest(&d).1)
                     .iter()
                     .any(|(_, p)| *p)
         });
         assert!(db.in_flight().0, "held before its fsync");
         let (_, bytes) = newest_manifest(&d);
-        let names = manifest_names_v3(&bytes);
+        let names = manifest_names_v4(&bytes);
         assert_eq!(names.len(), 1, "the slot names the seal's piece: {names:?}");
         assert!(names[0].1, "named pending while the fsync is to come");
         let seg = d.join(&names[0].0);
@@ -19614,7 +19600,7 @@ fn a_pending_manifest_is_the_store_only_once_its_segment_reads_back_whole() {
         }
         let (_, bytes) = newest_manifest(&d);
         assert!(
-            manifest_names_v3(&bytes).iter().all(|(_, p)| !p),
+            manifest_names_v4(&bytes).iter().all(|(_, p)| !p),
             "the open leaves every name durable"
         );
         drop(db);
@@ -19689,7 +19675,7 @@ fn a_segment_of_a_newer_writers_flags_is_refused_or_swept_by_where_it_stands() {
             wait_for("the seal's publish", || {
                 common::seg_names(&d).len() > before.len()
                     && (at != "pending"
-                        || manifest_names_v3(&newest_manifest(&d).1)
+                        || manifest_names_v4(&newest_manifest(&d).1)
                             .iter()
                             .any(|(_, p)| *p))
             });
@@ -19741,7 +19727,7 @@ fn a_clean_close_leaves_no_pending_name() {
     db.settle().unwrap();
     db.close().unwrap();
     let (_, bytes) = newest_manifest(&d);
-    let names = manifest_names_v3(&bytes);
+    let names = manifest_names_v4(&bytes);
     assert!(!names.is_empty(), "the slot names the store's segments");
     assert!(names.iter().all(|(_, p)| !p), "none pending: {names:?}");
 }
@@ -19775,7 +19761,7 @@ fn a_store_from_before_the_pending_flags_opens_with_both_slots_rewritten() {
     // it after one more publish.
     let (_, bytes) = newest_manifest(&d);
     let seq = manifest_seq_of(&bytes).unwrap();
-    let names: Vec<String> = manifest_names_v3(&bytes)
+    let names: Vec<String> = manifest_names_v4(&bytes)
         .into_iter()
         .map(|(n, _)| n)
         .collect();
@@ -19792,8 +19778,8 @@ fn a_store_from_before_the_pending_flags_opens_with_both_slots_rewritten() {
     }
     for slot in MANIFEST_SLOTS {
         let b = std::fs::read(d.join(slot)).unwrap();
-        assert_eq!(b[8], 3, "{slot} rewritten in this version");
-        let mut got: Vec<String> = manifest_names_v3(&b).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(b[8], 4, "{slot} rewritten in this version");
+        let mut got: Vec<String> = manifest_names_v4(&b).into_iter().map(|(n, _)| n).collect();
         let mut want = names.clone();
         got.sort();
         want.sort();

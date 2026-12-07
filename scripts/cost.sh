@@ -17,24 +17,37 @@
 # in every crate's metadata hash and in the paths the binaries carry, so
 # their layout moved with it. Counted against itself from two checkouts,
 # b3a043dc read libc's compare in scan_s at 19 instructions a scan on one
-# side and 23 on the other, and at one checkout's path valgrind read no
-# symbols of scan_at_probe at all -- of sixteen probe binaries, the one
-# whose RELRO segment ended on a page boundary -- so the toggle never fired
-# and the probe read empty on every count. Built at one path under
-# COST_DIR, the layout still followed COST_DIR: of one tree at two of them,
-# valgrind read scan_at_probe's symbols at one and at the other none, and
-# with the path padded to one length the two builds' segments were still
-# sixteen bytes apart, since the crate's hash, and with it how its code is
-# cut and laid out, follows what the path says and not only its length; the
-# target's path is in the binaries as well (bench/src/env.rs includes a
-# file the build writes). So the paths are fixed: one tree builds to one
-# layout on any machine and for anyone who counts it, whose binaries
-# valgrind reads or does not every time. One count at a time holds them,
+# side and 23 on the other. Built at one path under COST_DIR, the layout
+# still followed COST_DIR, and with the path padded to one length the two
+# builds' segments were still sixteen bytes apart, since the crate's hash,
+# and with it how its code is cut and laid out, follows what the path says
+# and not only its length; the target's path is in the binaries as well
+# (bench/src/env.rs includes a file the build writes). So the paths are
+# fixed: one tree builds to one layout on any machine and for anyone who
+# counts it.
+#
+# The probes carry no RELRO segment: each is linked with -z norelro, on
+# both sides alike. valgrind 3.22 reads no symbols of a binary lld laid out
+# with its data segment beginning on the page where its RELRO segment ends,
+# two writable segments back to back: the toggle never fires and the probe
+# reads empty. lld pads RELRO's end to a page and places the data segment
+# at that page plus RELRO's file offset within a page, so a tree lands
+# there wherever RELRO's bytes end on a page in the file: shared_copy at
+# 78c8d59d, where valgrind read the other eight probes. (scan_at_probe's
+# loss, at one checkout's path, was recorded as its RELRO ending on a page,
+# which every probe's does, so its layout is not known.) Without RELRO the
+# writable data is one segment, and
+# there is no such boundary for a layout to land on. The probes are
+# measured and never shipped, and the flag reaches the link alone, not the
+# code (`build`). scripts/cost-red.sh's step R builds the layout on
+# purpose and holds it to reading no symbols without the flag and counting
+# with it. One count at a time holds them,
 # by a lock (/tmp/supdb-cost/lock) a second count is refused at; the target
 # is kept from one count to the next, so RocksDB is built once, and
 # `rm -rf /tmp/supdb-cost` takes it back.
 #
 #   sh scripts/cost.sh BASE [probe ...]
+#   sh scripts/cost.sh --probe-link   (the flag the probes are linked with)
 #
 # Exits 1 where a hot function gains past its slack on any probe, or where
 # a probe's toggle collected nothing, or valgrind read no symbols of a
@@ -81,6 +94,12 @@
 # clock-driven work move with the machine's load as well
 # (scripts/cost-hot.txt).
 set -eu
+# The probes' link (the header says why), and the red step's way to read it.
+PROBE_LINK=-Wl,-z,norelro
+if [ "${1:-}" = --probe-link ]; then
+    echo "$PROBE_LINK"
+    exit 0
+fi
 BASE=${1:?usage: cost.sh BASE [probe ...]}
 shift
 ROOT=$(git rev-parse --show-toplevel)
@@ -117,6 +136,23 @@ probe() { # name -> "ops|toggle|binary|args"; the toggle one argument, spaces an
     commit_durable) echo "100000|$WB|load_only|supdb 100000 1" ;;
     commit_buffered) echo "100000|$WB|load_only|supdb-ingest 100000 1" ;;
     work) echo "300000||work_probe|100000 whole" ;;
+    # Two probes of keys behind a namespace of forty-eight bytes, whose
+    # partitions' names carry fences past what a directory takes: the point
+    # reads and counts of a settled store of them (`work_probe::reads`),
+    # and the suite's round on the writer's thread with a store of them
+    # opened beside it first, so that every call through the door is made
+    # in a process that has met a long name (`vault::LONG_NAMES`,
+    # `work_probe::round`). Each store of long keys is cut whole at its
+    # first partitioning (`cut`), and each probe counts under a toggle,
+    # since what the store's threads do around them follows the clock: of
+    # the whole process, two counts of one build read 12 instructions an
+    # operation apart. Named, never in the default set: a base from before
+    # fences past sixteen bytes (#79) holds such keys in one partition and
+    # makes no such names, so a count against it prices that change and
+    # not the one counted, and they are counted against a base that cuts
+    # such keys (`sh scripts/cost.sh a54478a work_long work_beside`).
+    work_long) echo "150000|work_probe::reads|work_probe|100000 cut long" ;;
+    work_beside) echo "300000|work_probe::round|work_probe|100000 whole beside" ;;
     merge) echo "200000||merge_walk|100000 4 1" ;;
     land) echo "100000|land_probe::rounds|land_probe|50000 8 4" ;;
     seal) echo "100000|seal_probe::seal|seal_probe|25000 4" ;;
@@ -341,13 +377,18 @@ print(f"the head's {len(files)} files: {written} written, {removed} of BASE's re
 PY
 }
 build() { # side: the build directory built into the one target, its probes copied out
-    args=""
-    for e in $EX; do args="$args --example $e"; done
-    # shellcheck disable=SC2086
-    if ! (cd "$SRC/bench" && CARGO_TARGET_DIR="$T" cargo build --release $args) >"$W/out/build-$1.log" 2>&1; then
-        echo "cost: the $1 build failed; see $W/out/build-$1.log"
-        exit 2
-    fi
+    # One probe at a time, its link given the probes' flag: arguments after
+    # `--` reach the probe's own compile alone, so every crate under it is
+    # built as `cargo build` builds it, and a RUSTFLAGS would replace the
+    # suite's own flags, which its build refuses (bench/build.rs).
+    : >"$W/out/build-$1.log"
+    for e in $EX; do
+        if ! (cd "$SRC/bench" && CARGO_TARGET_DIR="$T" cargo rustc --release --example "$e" -- -C "link-arg=$PROBE_LINK") \
+            >>"$W/out/build-$1.log" 2>&1; then
+            echo "cost: the $1 build failed; see $W/out/build-$1.log"
+            exit 2
+        fi
+    done
     mkdir -p "$BIN/$1"
     for e in $EX; do
         cp "$T/release/examples/$e" "$BIN/$1/$e" ||

@@ -238,6 +238,7 @@ impl Engine for Hot {
             reopen_for_write: false,
             read_your_writes: true,
             ordered_scan: false,
+            write_calls: true,
         }
     }
     fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
