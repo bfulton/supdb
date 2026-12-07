@@ -8549,9 +8549,14 @@ fn a_seal_failure_behind_a_waiting_error_is_kept() {
         ss_put(&mut db, &mut model, &ss_key(k), "v");
     }
     db.commit().unwrap();
+    // The seal handed and held before its fsync, then the error left
+    // waiting, then the fsync failed.
+    db.hold_seal_durable(true);
+    db.seal().unwrap();
+    wait_for("the seal's publish", || db.levels().1 == 1);
     db.put_segment_work_err("a test's error of the segment work");
     db.fail_next_seal_sync();
-    db.seal().unwrap();
+    db.hold_seal_durable(false);
     wait_for("the seal's failure", || {
         db.seals_wedged() && !db.in_flight().0
     });
