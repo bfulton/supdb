@@ -213,11 +213,12 @@ fn a_null_from_the_allocator_refuses_the_batch() {
 
 /// A run of ordered ingest's stream, refused its next block: the run's file
 /// is the table's log, and the record is taken back before anything names
-/// it (`MemTable::append_ordered`). Values small enough to go direct, a
-/// megabyte and more of them, so the stream steps to a block of its own.
+/// it (`MemTable::append_ordered`). Values small enough to go direct
+/// (`Options::inline_bytes`), a megabyte and more of them, so the stream
+/// steps to a block of its own.
 #[test]
 fn a_refused_stream_block_refuses_a_runs_batch() {
-    let val = vec![3u8; 1 << 10];
+    let val = vec![3u8; 200];
     a_refused_batch(
         "stream",
         opts(),
@@ -231,18 +232,18 @@ fn a_refused_stream_block_refuses_a_runs_batch() {
             assert!(run_open(d), "the premise, a run");
         },
         &|db| {
-            for i in 10..1210 {
+            for i in 10..6010 {
                 db.append(format!("run-{i:04}").as_bytes(), &val);
             }
         },
-        &[b"run-0010", b"run-1209"],
+        &[b"run-0010", b"run-6009"],
     );
 }
 
-/// A run left for values too large to go direct, refused a block as its
-/// records move into the hashed table (`Db::leave_direct`, each record's
-/// room made before it moves): the write that ended the run is refused,
-/// the run and its batch as they stood.
+/// A run left for a value too large to go direct, refused a block as the
+/// batch's records move into the hashed table (`Db::leave_direct`, each
+/// record's room made before it moves): the write that ended the run is
+/// refused, the run and its batch as they stood.
 #[test]
 fn a_refused_block_as_a_run_is_left_refuses_the_batch() {
     let val = vec![3u8; 300 << 10];
@@ -259,9 +260,10 @@ fn a_refused_block_as_a_run_is_left_refuses_the_batch() {
             assert!(run_open(d), "the premise, a run");
         },
         &|db| {
-            for i in 10..16 {
-                db.append(format!("run-{i:04}").as_bytes(), &val);
+            for i in 10..15 {
+                db.append(format!("run-{i:04}").as_bytes(), b"v");
             }
+            db.append(b"run-0015", &val);
         },
         &[b"run-0010", b"run-0015"],
     );
