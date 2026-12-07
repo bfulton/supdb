@@ -23788,10 +23788,6 @@ struct SealCounts {
     /// Drains that paid the sync they owed beside their seal
     /// (`Options::drain_syncs_beside`).
     drains_beside: AtomicU64,
-    /// Retired segments the segment work's thread dropped last, and the
-    /// time the drops took (`Maint::retired_segs`).
-    retired_freed: AtomicU64,
-    retired_free_ns: AtomicU64,
     /// Drains that found a merge in flight and left their scheduling owed
     /// to its landing (`Maint::flush_owed`), and the landings that paid
     /// it.
@@ -23871,8 +23867,6 @@ impl SealCounts {
             batches_dropped: get(&self.batches_dropped),
             drains_early: get(&self.drains_early),
             drains_beside: get(&self.drains_beside),
-            retired_freed: get(&self.retired_freed),
-            retired_free_ns: get(&self.retired_free_ns),
             drains_owed: get(&self.drains_owed),
             flush_owed_paid: get(&self.flush_owed_paid),
             closes_inline: get(&self.closes_inline),
@@ -24058,10 +24052,6 @@ pub struct SealWaits {
     /// Drains that paid the sync they owed beside their seal
     /// (`Options::drain_syncs_beside`).
     pub drains_beside: u64,
-    /// Retired segments whose last reference the segment work's thread
-    /// dropped, unmapping their files there, and the nanoseconds it took.
-    pub retired_freed: u64,
-    pub retired_free_ns: u64,
     /// Drains that did not partition and found a merge in flight, which
     /// they did not join, leaving what they schedule to its landing.
     pub drains_owed: u64,
@@ -59779,15 +59769,6 @@ struct Maint {
     /// Files retired for the idle tick to unlink, off the path of whoever
     /// waits for the landing that retired them.
     spares: Vec<PathBuf>,
-    /// Segments a publish of this work's took out of the live set, held
-    /// so that the last reference to each, and with it the unmapping of
-    /// its files, is dropped by this thread at its turns
-    /// (`Maint::free_retired`) and not by whichever thread's sweep frees
-    /// the state that held it -- the writer's, at the end of the flush
-    /// that waited for the landing, 18-25 ms a retired piece of a
-    /// shuffled load at three million keys. Where the segment work has a
-    /// thread of its own; inline the state's sweep drops them.
-    retired_segs: Vec<std::sync::Arc<Seg>>,
     /// A merge a flush that does not partition started in the background:
     /// collected at the first commit after it finishes, where a merge the
     /// seals start waits for the next seal, since a store that has stopped
@@ -60565,7 +60546,6 @@ impl Maint {
             && self.z_sampling.is_none()
             && self.z_rewarm.is_none()
             && self.spares.is_empty()
-            && self.retired_segs.is_empty()
             && !self.flush_owed
             && self.retiring_tmps.is_empty()
             && !self.seal_between_phases())
@@ -61155,7 +61135,6 @@ impl Maint {
             needs_log,
             retiring_tmps: Vec::new(),
             spares: Vec::new(),
-            retired_segs: Vec::new(),
             compacting: Vec::new(),
             sealing: std::collections::VecDeque::new(),
             seals_stopped: false,
@@ -62124,15 +62103,6 @@ impl Maint {
         mut segs: Vec<std::sync::Arc<Seg>>,
         landed: Option<&std::sync::Arc<MemTable>>,
     ) {
-        if self.wake.is_some() {
-            let gone: Vec<std::sync::Arc<Seg>> = self
-                .segs()
-                .iter()
-                .filter(|s| !segs.iter().any(|n| std::sync::Arc::ptr_eq(n, s)))
-                .cloned()
-                .collect();
-            self.retired_segs.extend(gone);
-        }
         let l0_aligned = sort_segs(&mut segs);
         let (parts, piece_runs, fence_words) = State::placing(&segs, l0_aligned);
         // One fresh table for every attempt: a landing that lost the swap
@@ -68393,41 +68363,6 @@ impl Maint {
     fn sweep_spares(&mut self) {
         for p in std::mem::take(&mut self.spares) {
             let _ = vault::remove_file(p);
-        }
-        self.free_retired();
-    }
-
-    /// The retired segments this thread holds (`retired_segs`), given
-    /// back without waiting for anyone. The states that held them are
-    /// swept first, each freed only past every pin, as any sweep frees
-    /// one; a segment nobody else holds then is dropped, its mappings
-    /// unmapped here, one a turn, so that an ask that comes meanwhile
-    /// waits for one unmapping at most, and the rest stay owed to the
-    /// next turn, which `idle_now` keeps coming. A segment still held
-    /// where no retired state is left to sweep is held by a reader's own
-    /// reference, whose drop unmaps it where it is dropped: this thread's
-    /// reference goes, and nothing is owed for it.
-    fn free_retired(&mut self) {
-        if self.retired_segs.is_empty() {
-            return;
-        }
-        if self.shared.retired.len() > 0 {
-            self.sweep_retired_states();
-        }
-        let pending = self.shared.retired.len() > 0;
-        if let Some(i) = self
-            .retired_segs
-            .iter()
-            .position(|s| std::sync::Arc::strong_count(s) == 1)
-        {
-            let seg = self.retired_segs.swap_remove(i);
-            let t = std::time::Instant::now();
-            drop(seg);
-            let c = &self.shared.seal_counts;
-            SealCounts::add(&c.retired_freed, 1);
-            SealCounts::add(&c.retired_free_ns, t.elapsed().as_nanos() as u64);
-        } else if !pending {
-            self.retired_segs.clear();
         }
     }
 
